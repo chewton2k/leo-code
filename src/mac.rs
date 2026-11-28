@@ -9,6 +9,48 @@ mod imp {
         }
     }
 
+    pub fn watch_image_paste(on: impl Fn(Vec<u8>) + 'static) {
+        use objc2_app_kit::{
+            NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventMask, NSEventModifierFlags,
+            NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+        };
+        use objc2_foundation::{NSArray, NSDictionary};
+        use std::ptr::NonNull;
+        use std::sync::Once;
+
+        static INSTALL: Once = Once::new();
+        let Some(_mtm) = MainThreadMarker::new() else { return };
+        INSTALL.call_once(|| {
+            let v = NSString::from_str("v");
+            let handler = block2::RcBlock::new(move |event: NonNull<NSEvent>| {
+                // AppKit calls the monitor on the main thread with a live event.
+                let png = unsafe {
+                    let key_event = event.as_ref();
+                    if !key_event.modifierFlags().contains(NSEventModifierFlags::NSEventModifierFlagCommand)
+                        || !key_event.charactersIgnoringModifiers().is_some_and(|key| key.isEqualToString(&v))
+                    {
+                        return event.as_ptr();
+                    }
+                    let board = NSPasteboard::generalPasteboard();
+                    if board.availableTypeFromArray(&NSArray::from_slice(&[NSPasteboardTypeString])).is_some() {
+                        return event.as_ptr();
+                    }
+                    board.dataForType(NSPasteboardTypePNG).or_else(|| {
+                        let tiff = board.dataForType(NSPasteboardTypeTIFF)?;
+                        NSBitmapImageRep::imageRepWithData(&tiff)?
+                            .representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+                    })
+                };
+                if let Some(png) = png.filter(|data| !data.is_empty()) {
+                    on(png.bytes().to_vec());
+                }
+                event.as_ptr()
+            });
+            // The monitor lives for the whole app, so its token is never released.
+            std::mem::forget(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler) });
+        });
+    }
+
     /// Move the traffic lights into leo's 52px top bar, as leo notes does (Tauri's
     /// traffic_light_position): grow the title bar container, then place the three buttons.
     pub fn place_traffic_lights(x: f64, y: f64) {
@@ -68,6 +110,7 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     pub fn hide_app() {}
+    pub fn watch_image_paste(_: impl Fn(Vec<u8>) + 'static) {}
     pub fn place_traffic_lights(_: f64, _: f64) {}
     pub fn show_for_tests() {}
     pub fn window_number() -> Option<isize> {

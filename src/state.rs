@@ -318,6 +318,8 @@ pub struct State {
     /// Latest Codex plan window, from `account/rateLimits/updated`. Not persisted.
     #[serde(skip)]
     pub codex_limits: Option<Limits>,
+    #[serde(skip)]
+    pub claude_limits: Vec<(String, f64, Option<i64>)>,
     /// One-time message for the user, e.g. that saved state had to be recovered.
     #[serde(skip)]
     pub notice: Option<String>,

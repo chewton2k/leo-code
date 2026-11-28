@@ -325,9 +325,18 @@ fn control_response(request: &str, response: Value) -> Value {
     json!({"type": "control_response", "response": {"subtype": "success", "request_id": request, "response": response}})
 }
 
+fn upsert_limit(limits: &mut Vec<(String, f64, Option<i64>)>, window: String, percent: f64, resets_at: Option<i64>) {
+    if let Some(limit) = limits.iter_mut().find(|limit| limit.0 == window) {
+        *limit = (window, percent, resets_at);
+    } else {
+        limits.push((window, percent, resets_at));
+    }
+}
+
 fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
     for (window, percent, resets_at) in rate_windows(v) {
         core.usage_warn("Claude", &window, percent, resets_at);
+        core.update(|st| upsert_limit(&mut st.claude_limits, window, percent, resets_at));
     }
     let (turn, ready) = {
         let active = proc.turn.lock().unwrap();
@@ -816,6 +825,14 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, Ev::Permission { name, .. } if name == "Bash")));
         assert!(evs.iter().any(|e| matches!(e, Ev::ToolResult { .. })));
         assert!(matches!(evs.last(), Some(Ev::Result { error: None, text: Some(_) })));
+    }
+
+    #[test]
+    fn upsert_limit_replaces_an_existing_window() {
+        let mut limits = Vec::new();
+        upsert_limit(&mut limits, "five_hour".into(), 32.0, None);
+        upsert_limit(&mut limits, "five_hour".into(), 77.0, Some(1_795_884_600));
+        assert_eq!(limits, vec![("five_hour".to_string(), 77.0, Some(1_795_884_600))]);
     }
 
     #[test]

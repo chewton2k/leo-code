@@ -183,10 +183,6 @@ impl App {
                 }
                 blot(&mut head_ui, 18.0, ink);
                 head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
-                head_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(8.0);
-                    keycap(ui, "⌘N");
-                });
                 ui.add_space(4.0);
                 if self.show_settings {
                     // Settings take over the sidebar, as in T3 and leo notes.
@@ -216,6 +212,7 @@ impl App {
                 if row(ui, "New thread", false, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
                     ui.label(RichText::new("New thread").color(p().muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⌘N"));
                 })
                 .clicked()
                 {

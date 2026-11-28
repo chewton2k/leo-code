@@ -190,6 +190,9 @@ impl App {
     pub(super) fn header(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         let item_spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
+        let bar = egui::Rect::from_min_size(ui.available_rect_before_wrap().min, egui::vec2(ui.available_width(), 52.0));
+        let resp = ui.interact(bar, ui.id().with("top-bar"), Sense::click_and_drag());
+        window_drag(ui, &resp);
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
@@ -224,9 +227,8 @@ impl App {
                             let model = model_label(&self.core.lock(), &t.model);
                             format!("{model} · {}", effort_label(t.effort.as_deref().unwrap_or("default")))
                         });
-                        let usage = t.map(|t| self.core.lock().usage_with_workers(&t.id)).unwrap_or_default();
-                        let total = usage.input + usage.cached + usage.output;
-                        let tokens = (total > 0).then(|| format!("· {} tokens", compact(total)));
+                        let context = t.map(|t| 100.0 * t.context_tokens as f64 / t.effective_context_window() as f64);
+                        let percent = context.map(|pct| format!("{pct:.0}%"));
                         let swarm = t
                             .and_then(|t| self.core.workers_settled(&t.id))
                             .filter(|(done, total)| done < total)
@@ -235,24 +237,20 @@ impl App {
                             1 => "1 overlap".to_string(),
                             n => format!("{n} overlaps"),
                         });
-                        let context = t.filter(|t| t.context_tokens > 0).map(|t| format!("· {} context", compact(t.context_tokens)));
                         let model_width = model.as_deref().map_or(0.0, |s| tag_width(s) + 13.0 + 2.0 * gap);
-                        let tokens_width = tokens.as_deref().map_or(0.0, |s| tag_width(s) + gap);
-                        let context_width = context.as_deref().map_or(0.0, |s| tag_width(s) + gap);
+                        let usage_width = percent.as_deref().map_or(0.0, |s| 48.0 + tag_width(s) + 2.0 * gap);
                         let swarm_width = swarm.as_deref().map_or(0.0, |s| tag_width(s) + gap) + overlap.as_deref().map_or(0.0, |s| tag_width(s) + gap);
                         let min_title_width = 140.0;
-                        // Whole tags drop in this order, never to an ellipsis: context, tokens, swarm and overlap, model.
+                        // Drop usage first, then swarm and overlap, then model.
                         let fits = |used: f32| width - used >= min_title_width;
                         let show_model = fits(model_width);
                         let show_swarm = show_model && fits(model_width + swarm_width);
-                        let show_tokens = show_swarm && fits(model_width + swarm_width + tokens_width);
-                        let show_context = show_tokens && fits(model_width + swarm_width + tokens_width + context_width);
+                        let show_usage = show_swarm && fits(model_width + swarm_width + usage_width);
                         let show_overlap = show_swarm;
                         let title_width = (width
                             - if show_model { model_width } else { 0.0 }
                             - if show_swarm { swarm_width } else { 0.0 }
-                            - if show_tokens { tokens_width } else { 0.0 }
-                            - if show_context { context_width } else { 0.0 })
+                            - if show_usage { usage_width } else { 0.0 })
                         .max(min_title_width)
                         .min(width);
                         ui.allocate_ui(egui::vec2(title_width, ui.spacing().interact_size.y), |ui| {
@@ -280,18 +278,8 @@ impl App {
                                     .collect();
                                 ui.add(egui::Label::new(tag(&overlap).color(p().bad)).truncate()).on_hover_text(pairs.join("\n"));
                             }
-                            if let Some(tokens) = tokens.filter(|_| show_tokens) {
-                                let u = &usage;
-                                ui.add(egui::Label::new(tag(&tokens)).truncate()).on_hover_text(format!(
-                                    "Billed for this thread incl. workers: {} in, {} read from cache, {} out over {} turns",
-                                    compact(u.input),
-                                    compact(u.cached),
-                                    compact(u.output),
-                                    u.turns
-                                ));
-                            }
-                            if let Some(context) = context.filter(|_| show_context) {
-                                ui.add(egui::Label::new(tag(&context)).truncate()).on_hover_text("Prompt size of the latest model call");
+                            if show_usage && let (Some(pct), Some(label)) = (context, percent) {
+                                self.usage_popover(ui, t, pct, label);
                             }
                         }
                     });
@@ -299,12 +287,74 @@ impl App {
             });
         });
         let r = ui.cursor();
-        let bar = egui::Rect::from_min_max(egui::pos2(r.min.x, r.min.y - 52.0), egui::pos2(r.max.x, r.min.y));
-        let resp = ui.interact(bar, ui.id().with("top-bar"), Sense::click_and_drag());
-        window_drag(ui, &resp);
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
         ui.add_space(8.0);
         ui.spacing_mut().item_spacing.y = item_spacing;
+    }
+
+    fn usage_popover(&self, ui: &mut Ui, t: &Thread, percent: f64, label: String) {
+        let galley = ui.painter().layout_no_wrap(label.clone(), mono(12.0), p().faint);
+        let gap = ui.spacing().item_spacing.x;
+        let size = egui::vec2(48.0 + gap + galley.size().x, ui.spacing().interact_size.y);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), format!("Usage, {label} context")));
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(rect.expand(2.0), 4, p().soft());
+        }
+        let bar = egui::Rect::from_min_size(egui::pos2(rect.left(), rect.center().y - 2.0), egui::vec2(48.0, 4.0));
+        usage_bar(ui, bar, percent);
+        ui.painter().galley(egui::pos2(bar.right() + gap, rect.center().y - galley.size().y / 2.0), galley, p().faint);
+
+        egui::Popup::from_toggle_button_response(&response)
+            .id(response.id.with(&t.id))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let (usage, limits) = {
+                    let st = self.core.lock();
+                    let limits = match t.provider {
+                        Provider::Claude => st.claude_limits.clone(),
+                        Provider::Codex => st.codex_limits.iter().map(|l| {
+                            let window = match l.window_mins {
+                                Some(300) => "5 hours".to_string(),
+                                Some(10080) => "7 days".to_string(),
+                                Some(n) => format!("{n} min"),
+                                None => "Plan".to_string(),
+                            };
+                            (window, l.used_percent, l.resets_at)
+                        }).collect(),
+                    };
+                    (st.usage_with_workers(&t.id), limits)
+                };
+                ui.set_width(280.0);
+                ui.label(RichText::new("Context").color(p().text));
+                ui.label(tag(&format!("{} of {} tokens", compact(t.context_tokens), compact(t.effective_context_window()))));
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
+                usage_bar(ui, bar, percent);
+                ui.separator();
+                ui.label(RichText::new("Billed").color(p().text));
+                ui.add(egui::Label::new(tag(&format!(
+                    "For this thread incl. workers: {} in, {} read from cache, {} out over {} turns",
+                    compact(usage.input), compact(usage.cached), compact(usage.output), usage.turns
+                ))).wrap());
+                ui.separator();
+                ui.label(RichText::new("Limits").color(p().text));
+                if limits.is_empty() {
+                    ui.label(tag("No usage limits reported yet"));
+                }
+                for (window, used, reset) in limits {
+                    let window = match window.as_str() {
+                        "five_hour" => "5 hours".to_string(),
+                        "seven_day" => "7 days".to_string(),
+                        "" => "Plan".to_string(),
+                        _ => window.replace('_', " "),
+                    };
+                    let reset = reset.map(|at| format!(" · resets {}", clock(at))).unwrap_or_default();
+                    ui.label(tag(&format!("{window} · {used:.0}%{reset}")));
+                    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
+                    usage_bar(ui, bar, used);
+                }
+            });
     }
 
     pub(super) fn transcript(&mut self, ui: &mut Ui, t: &Thread) {
@@ -737,6 +787,14 @@ impl Overlap {
             (_, true) => Some(&self.a.1),
             _ => None,
         }
+    }
+}
+
+fn usage_bar(ui: &Ui, rect: egui::Rect, percent: f64) {
+    ui.painter().rect_filled(rect, 2, p().line);
+    if percent > 0.0 {
+        let fill = rect.with_max_x(rect.left() + rect.width() * (percent.min(100.0) / 100.0) as f32);
+        ui.painter().rect_filled(fill, 2, if percent >= 90.0 { p().bad } else { p().muted });
     }
 }
 

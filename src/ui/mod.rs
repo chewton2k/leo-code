@@ -653,6 +653,22 @@ impl eframe::App for App {
         }
         if self.first_frame {
             self.first_frame = false;
+            let paste_ctx = ctx.clone();
+            let data_dir = crate::store::Store::default_dir();
+            crate::mac::watch_image_paste(move |bytes| {
+                if !paste_ctx.memory(|m| m.has_focus(composer::draft_id())) {
+                    return;
+                }
+                let ctx = paste_ctx.clone();
+                let dir = data_dir.clone();
+                std::thread::spawn(move || match crate::store::Store::save_attachment(&dir, &bytes) {
+                    Ok(path) => {
+                        composer::add_image(path);
+                        ctx.request_repaint();
+                    }
+                    Err(err) => eprintln!("leo: could not save pasted image: {err}"),
+                });
+            });
             if update::enabled() {
                 ctx.request_repaint();
             }

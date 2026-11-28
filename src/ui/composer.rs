@@ -16,6 +16,17 @@ fn images() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(super) fn draft_id() -> egui::Id {
+    egui::Id::new("composer-draft")
+}
+
+pub(super) fn add_image(path: PathBuf) {
+    let mut imgs = images();
+    if !imgs.contains(&path) {
+        imgs.push(path);
+    }
+}
+
 pub(super) fn take_images() -> Vec<PathBuf> {
     std::mem::take(&mut *images())
 }
@@ -167,10 +178,7 @@ impl App {
         let root = self.menu_scope(t).0;
         for path in files {
             if is_image(&path) {
-                let mut imgs = images();
-                if !imgs.contains(&path) {
-                    imgs.push(path);
-                }
+                add_image(path);
                 continue;
             }
             let shown = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().into_owned();
@@ -265,7 +273,7 @@ impl App {
             .outer_margin(Margin { bottom: 16, ..Default::default() })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                edit_id = ui.make_persistent_id("composer-draft");
+                edit_id = draft_id();
                 // Ordinary typing can return to an unfocused draft without taking Escape from the app.
                 let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
                 let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
@@ -360,6 +368,17 @@ impl App {
                             keycap(ui, "⌘↵");
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let attach = ui.add(egui::Button::new(ico(icon::PAPERCLIP)).frame(false)).on_hover_text("Attach image");
+                            attach.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Attach image"));
+                            if attach.clicked()
+                                && let Some(paths) = rfd::FileDialog::new().set_title("Attach image").add_filter("Images", &IMAGE_EXT).pick_files()
+                            {
+                                for path in paths.into_iter().filter(|path| is_image(path)) {
+                                    add_image(path);
+                                }
+                                self.focus_composer = true;
+                                ui.ctx().request_repaint();
+                            }
                             if let Some(t) = t {
                                 let st = self.core.lock();
                                 let label =

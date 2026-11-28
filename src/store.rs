@@ -229,6 +229,17 @@ impl Store {
         }
     }
 
+    pub fn save_attachment(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+        let dir = dir.join("attachments");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
+        if let Err(err) = atomic_write(&path, bytes) {
+            let _ = fs::remove_file(path.with_extension("tmp"));
+            return Err(err);
+        }
+        Ok(path)
+    }
+
     /// Thread metadata only; transcripts load on demand with `read_items`. If state.json fails
     /// to load, preserve it and try the last good copy.
     pub fn load(&self) -> State {
@@ -372,6 +383,18 @@ mod tests {
 
     fn open(dir: &TestDir) -> Store {
         Store::open(PathBuf::from(dir.file("scratch", b"")).with_file_name("data"))
+    }
+
+    #[test]
+    fn pasted_attachments_use_distinct_paths() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let first = Store::save_attachment(&store.dir, b"first image").unwrap();
+        let second = Store::save_attachment(&store.dir, b"second image").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), Some(store.dir.join("attachments").as_path()));
+        assert_eq!(fs::read(first).unwrap().as_slice(), b"first image");
+        assert_eq!(fs::read(second).unwrap().as_slice(), b"second image");
     }
 
     #[test]
