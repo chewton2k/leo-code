@@ -158,11 +158,13 @@ impl App {
                 let mut head_ui = ui.new_child(egui::UiBuilder::new().max_rect(head).layout(Layout::left_to_right(Align::Center)));
                 head_ui.add_space(if full || !cfg!(target_os = "macos") { 8.0 } else { 76.0 });
                 head_ui.spacing_mut().item_spacing.x = 6.0;
-                blot(&mut head_ui, 18.0, ink);
-                head_ui.label(RichText::new("leo").font(medium(15.0)).color(p().text));
+                // The toggle leads the row, right after the traffic lights, as in macOS sidebar apps.
                 if !self.show_settings {
                     self.sidebar_toggle(&mut head_ui);
+                    head_ui.add_space(2.0);
                 }
+                blot(&mut head_ui, 18.0, ink);
+                head_ui.label(RichText::new("leo").font(medium(15.0)).color(p().text));
                 head_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(8.0);
                     keycap(ui, "⌘N");
