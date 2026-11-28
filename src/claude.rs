@@ -27,6 +27,8 @@ struct ProcTurn {
     inputs: HashMap<String, Value>,
     /// Edit tool-use id -> file, noted once the tool result says the edit succeeded.
     edits: HashMap<String, String>,
+    /// Files whose overwrite was refused once this turn; the retry after a Read goes through.
+    clashed: std::collections::HashSet<String>,
 }
 
 impl Proc {
@@ -399,6 +401,16 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     let msg = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
                     core.log_event("approval", id, json!({"how": "deny", "rule": name}));
                     let _ = proc.write(&deny_response(&request, msg));
+                    continue;
+                }
+                if let Some(file) = input["file_path"].as_str().filter(|f| name == "Write" && std::path::Path::new(&cwd).join(f).is_file())
+                    && let Some(other) = core.write_clash(id, file)
+                    && proc.turn.lock().unwrap().clashed.insert(file.to_string())
+                {
+                    core.log_event("approval", id, json!({"how": "block", "rule": "overwrite"}));
+                    let msg = format!("{file} was just edited by {other}. Read it again and use Edit, so both changes are kept.");
+                    core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Notice, format!("Stopped a rewrite of {file} that would drop {other}'s edit"))));
+                    let _ = proc.write(&deny_response(&request, &msg));
                     continue;
                 }
                 match crate::gate::judge_for(&who, &name, &input, &cwd) {

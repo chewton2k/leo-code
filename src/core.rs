@@ -495,6 +495,14 @@ impl Core {
         }
     }
 
+    /// Name of the thread whose edit a whole-file write of `file` by `thread` would discard; see `overwrite_clash`.
+    pub(crate) fn write_clash(&self, thread: &str, file: &str) -> Option<String> {
+        let st = self.lock();
+        let t = st.thread(thread)?;
+        let root = st.project(&t.project).map(|p| p.path.clone()).unwrap_or_default();
+        overwrite_clash(&st, t, &rel_path(&thread_dir(&st, t), &root, file), unix_now())
+    }
+
     /// Move an idle or failed thread to another provider; a failed thread's last message is sent again there.
     pub fn switch_provider(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) {
         self.ensure_loaded(thread);
@@ -1220,6 +1228,18 @@ fn rel_path(cwd: &str, root: &str, path: &str) -> String {
 
 /// Running workers of the editor's lead that already touched one of `new` and were not told about it
 /// within 2 minutes: (id, name, provider, turn, path). Isolated workers and worktree paths never conflict.
+/// Another thread in the same checkout that edited `path` and is busy or was active in the last ten minutes.
+/// Claude's own stale-file check misses a Write over a file that did not exist when this thread looked.
+fn overwrite_clash(st: &State, editor: &Thread, path: &str, now: i64) -> Option<String> {
+    if editor.cwd.is_some() || editor.touched_paths.iter().any(|p| p == path) {
+        return None;
+    }
+    st.threads
+        .iter()
+        .find(|r| r.id != editor.id && r.project == editor.project && r.cwd.is_none() && r.touched_paths.iter().any(|p| p == path) && (r.busy() || now - r.last_active < 600))
+        .map(|r| r.name.clone())
+}
+
 fn peer_targets(
     st: &State,
     sent: &mut HashMap<(String, String), Instant>,
@@ -1580,6 +1600,22 @@ pub(crate) mod tests {
         let mut isolated_editor = peer("iso-editor", Some("lead"), Status::Running, &[]);
         isolated_editor.cwd = Some("/p/.leo/worktrees/e".into());
         assert!(peer_targets(&st, &mut HashMap::new(), &isolated_editor, &["x".into()], t0).is_empty());
+    }
+
+    #[test]
+    fn a_write_over_a_file_another_live_thread_edited_clashes() {
+        let mut st = State::default();
+        let mut stale = peer("stale", None, Status::Idle, &["notes.txt"]);
+        stale.last_active = 1_000;
+        let mut recent = peer("recent", None, Status::Idle, &["notes.txt"]);
+        recent.last_active = 1_500;
+        st.threads = vec![peer("me", None, Status::Running, &[]), stale, peer("busy", None, Status::Running, &["a.rs"]), recent];
+        let me = st.thread("me").unwrap();
+        assert_eq!(overwrite_clash(&st, me, "notes.txt", 1_700).as_deref(), Some("recent"));
+        assert_eq!(overwrite_clash(&st, me, "a.rs", 99_999).as_deref(), Some("busy"));
+        assert_eq!(overwrite_clash(&st, me, "notes.txt", 99_999), None, "edits older than ten minutes are not live");
+        let mine = peer("mine", None, Status::Running, &["a.rs"]);
+        assert_eq!(overwrite_clash(&st, &mine, "a.rs", 1_700), None, "a thread may rewrite what it wrote itself");
     }
 
     #[test]

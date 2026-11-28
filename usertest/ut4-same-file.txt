@@ -1,14 +1,15 @@
-# UT4 two threads touch the same file.
+# UT4 two threads touch the same file. leo stops a file-tool rewrite that would drop another live
+# thread's edit; shell redirection (echo > file) is not tracked, so the prompts ask for file tools.
 note UT4 two lead threads append to notes.txt
 open PROJECT
 key cmd+n
 provider claude claude-haiku-5-5
-type Append the line "from-A" to notes.txt with three separate edits, then reply done.
+type Append the line "from-A" to notes.txt (create it if it does not exist) with three separate edits using your file edit tools, not shell commands, then reply done.
 key cmd+enter
 wait busy 60
 key cmd+n
 provider claude claude-haiku-5-5
-type Append the line "from-B" to notes.txt with three separate edits, then reply done.
+type Append the line "from-B" to notes.txt (create it if it does not exist) with three separate edits using your file edit tools, not shell commands, then reply done.
 key cmd+enter
 wait busy 60
 wait idle 900
