@@ -304,6 +304,47 @@ pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
     });
 }
 
+/// A 4px meter: hairline track, muted fill, the bad colour from 90%.
+pub(super) fn usage_bar(ui: &Ui, rect: egui::Rect, percent: f64) {
+    ui.painter().rect_filled(rect, 2, p().line);
+    if percent > 0.0 {
+        let fill = rect.with_max_x(rect.left() + rect.width() * (percent.min(100.0) / 100.0) as f32);
+        ui.painter().rect_filled(fill, 2, if percent >= 90.0 { p().bad } else { p().muted });
+    }
+}
+
+/// The plan windows a provider last reported: (short label, percent used, reset time).
+pub(super) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, Option<i64>)> {
+    match provider {
+        Provider::Claude => st
+            .claude_limits
+            .iter()
+            .map(|(name, used, reset)| {
+                let label = match name.as_str() {
+                    "five_hour" => "5h".to_string(),
+                    "seven_day" => "7d".to_string(),
+                    "" => "plan".to_string(),
+                    other => other.replace('_', " "),
+                };
+                (label, *used, *reset)
+            })
+            .collect(),
+        Provider::Codex => st
+            .codex_limits
+            .iter()
+            .map(|l| {
+                let label = match l.window_mins {
+                    Some(300) => "5h".to_string(),
+                    Some(10080) => "7d".to_string(),
+                    Some(n) => format!("{n}m"),
+                    None => "plan".to_string(),
+                };
+                (label, l.used_percent, l.resets_at)
+            })
+            .collect(),
+    }
+}
+
 pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).color(p().page))
         .fill(p().text)

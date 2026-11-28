@@ -312,19 +312,7 @@ impl App {
             .show(|ui| {
                 let (usage, limits) = {
                     let st = self.core.lock();
-                    let limits = match t.provider {
-                        Provider::Claude => st.claude_limits.clone(),
-                        Provider::Codex => st.codex_limits.iter().map(|l| {
-                            let window = match l.window_mins {
-                                Some(300) => "5 hours".to_string(),
-                                Some(10080) => "7 days".to_string(),
-                                Some(n) => format!("{n} min"),
-                                None => "Plan".to_string(),
-                            };
-                            (window, l.used_percent, l.resets_at)
-                        }).collect(),
-                    };
-                    (st.usage_with_workers(&t.id), limits)
+                    (st.usage_with_workers(&t.id), plan_limits(&st, t.provider))
                 };
                 ui.set_width(280.0);
                 ui.label(RichText::new("Context").color(p().text));
@@ -343,12 +331,6 @@ impl App {
                     ui.label(tag("No usage limits reported yet"));
                 }
                 for (window, used, reset) in limits {
-                    let window = match window.as_str() {
-                        "five_hour" => "5 hours".to_string(),
-                        "seven_day" => "7 days".to_string(),
-                        "" => "Plan".to_string(),
-                        _ => window.replace('_', " "),
-                    };
                     let reset = reset.map(|at| format!(" · resets {}", clock(at))).unwrap_or_default();
                     ui.label(tag(&format!("{window} · {used:.0}%{reset}")));
                     let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
@@ -787,14 +769,6 @@ impl Overlap {
             (_, true) => Some(&self.a.1),
             _ => None,
         }
-    }
-}
-
-fn usage_bar(ui: &Ui, rect: egui::Rect, percent: f64) {
-    ui.painter().rect_filled(rect, 2, p().line);
-    if percent > 0.0 {
-        let fill = rect.with_max_x(rect.left() + rect.width() * (percent.min(100.0) / 100.0) as f32);
-        ui.painter().rect_filled(fill, 2, if percent >= 90.0 { p().bad } else { p().muted });
     }
 }
 

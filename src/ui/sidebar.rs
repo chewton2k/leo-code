@@ -284,8 +284,11 @@ impl App {
                 ui.data_mut(|data| data.insert_temp(filter_id, filter));
                 let collapsed_id = egui::Id::new(COLLAPSED);
                 let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
-                let limits = self.core.lock().codex_limits.clone();
-                let footer = if limits.is_some() { 28.0 } else { 0.0 } + 46.0;
+                let limits: Vec<_> = {
+                    let st = self.core.lock();
+                    [Provider::Claude, Provider::Codex].into_iter().flat_map(|pr| plan_limits(&st, pr).into_iter().map(move |l| (pr, l))).collect()
+                };
+                let footer = limits.len() as f32 * 20.0 + if limits.is_empty() { 0.0 } else { 8.0 } + 46.0;
                 egui::ScrollArea::vertical().max_height(ui.available_height() - footer).auto_shrink(false).show(ui, |ui| {
                     let shown = |proj: &&Project| {
                         !filtering
@@ -346,24 +349,20 @@ impl App {
                         self.forget(Some(&id));
                     }
                 }
-                if let Some(l) = limits {
+                // What is left of each plan, always in view, so a spent window is never a surprise.
+                if !limits.is_empty() {
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.add_space(8.0);
-                        let faint = |s: String| RichText::new(s).size(12.0).color(p().faint);
-                        let win = match l.window_mins {
-                            Some(300) => "5h".to_string(),
-                            Some(10080) => "7d".to_string(),
-                            Some(n) => format!("{n}m"),
-                            None => "plan".to_string(),
-                        };
-                        ui.label(faint(format!("Codex {win} · ")));
-                        let pct = RichText::new(format!("{:.0}%", l.used_percent)).size(12.0);
-                        ui.label(pct.color(if l.used_percent >= 90.0 { p().bad } else { p().faint }));
-                        let reset = l.resets_at.map(|r| format!(" · resets {}", clock(r))).unwrap_or_default();
-                        ui.add(egui::Label::new(faint(format!(" used{reset}"))).truncate());
-                    });
+                }
+                for (provider, (window, used, reset)) in &limits {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
+                    let y = rect.center().y;
+                    provider_logo(*provider, 12.0).paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, y), egui::vec2(12.0, 12.0)));
+                    ui.painter().text(egui::pos2(rect.left() + 26.0, y), egui::Align2::LEFT_CENTER, window, mono(11.0), p().faint);
+                    let pct = format!("{used:.0}%");
+                    ui.painter().text(egui::pos2(rect.right() - 8.0, y), egui::Align2::RIGHT_CENTER, &pct, mono(11.0), if *used >= 90.0 { p().bad } else { p().faint });
+                    usage_bar(ui, egui::Rect::from_min_max(egui::pos2(rect.left() + 64.0, y - 2.0), egui::pos2(rect.right() - 44.0, y + 2.0)), *used);
+                    let reset = reset.map(|at| format!(", resets {}", clock(at))).unwrap_or_default();
+                    resp.on_hover_text(format!("{} {window}: {pct} used{reset}", provider.name()));
                 }
                 ui.add_space(4.0);
                 let (divider, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
