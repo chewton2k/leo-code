@@ -399,8 +399,14 @@ impl Core {
                 self.save_thread(t);
                 Some(start)
             } else {
+                // Claude runs a typed /compact itself; Codex needs thread/compact/start.
+                // shortcut: a /compact queued behind a busy turn still goes to Codex as text; route the queue pop too if that matters.
+                let codex_compact = provider == Provider::Codex && text == "/compact" && images.is_empty();
                 let start = begin_turn_with(t, text, images);
-                self.log_turn_start(t, false);
+                if codex_compact {
+                    self.compacting.lock().unwrap().insert(thread.to_string(), t.turn);
+                }
+                self.log_turn_start(t, codex_compact);
                 self.save_thread(t);
                 Some(start)
             };

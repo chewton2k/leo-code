@@ -585,11 +585,11 @@ fn file_verdict(paths: Option<&[String]>, grant_root: bool, project: &str) -> cr
     }
 }
 
-/// Whether a notification ends a compaction: the compaction item completing, or its turn ending.
+/// Whether a notification ends a compaction: its turn ending. The compaction item completes first,
+/// while the compact turn is still active and would refuse the next turn/start.
 fn compaction_done(v: &Value) -> Option<Result<(), String>> {
     let p = &v["params"];
     match v["method"].as_str()? {
-        "item/completed" if p["item"]["type"] == "contextCompaction" => Some(Ok(())),
         "turn/completed" if p["turn"]["status"] == "failed" => {
             Some(Err(p["turn"]["error"]["message"].as_str().unwrap_or("Codex could not compact").into()))
         }
@@ -1359,6 +1359,13 @@ mod tests {
             let (w, status) = run(started, ask);
             assert_eq!((w.as_str(), status), ("", Status::WaitingApproval));
         }
+    }
+
+    #[test]
+    fn compaction_ends_with_its_turn_not_its_item() {
+        assert_eq!(compaction_done(&json!({"method": "item/completed", "params": {"item": {"type": "contextCompaction"}}})), None);
+        assert_eq!(compaction_done(&json!({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})), Some(Ok(())));
+        assert!(matches!(compaction_done(&json!({"method": "turn/completed", "params": {"turn": {"status": "failed"}}})), Some(Err(_))));
     }
 
     #[test]

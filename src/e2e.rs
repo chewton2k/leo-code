@@ -122,6 +122,27 @@ fn e2e_codex_crash_is_per_thread_and_recovers() {
     assert_ok(&e.core.lock().thread(&t).unwrap().clone(), "back");
 }
 
+#[test]
+#[ignore]
+fn e2e_codex_steer_and_compact() {
+    let e = env();
+    let t = e.core.new_thread(&e.project, Provider::Codex, "default", None);
+    e.core.send(&t, "Count from 1 to 300, one number per line, then reply DONE.");
+    assert!(e.core.wait_until(Duration::from_secs(120), |st| st.thread(&t).is_some_and(|x| x.items.iter().any(|i| i.kind == Kind::Assistant))));
+    e.core.steer(&t, "Change of plan: stop counting and end your reply with the word mango.").expect("steer");
+    assert!(e.core.wait_until(Duration::from_secs(300), |st| st.thread(&t).is_some_and(|x| !x.busy())));
+    let th = e.core.lock().thread(&t).unwrap().clone();
+    assert_eq!(th.turn, 1, "the steer folds into the running turn");
+    assert_ok(&th, "mango");
+    e.core.send(&t, "/compact");
+    assert!(e.core.wait_until(Duration::from_secs(300), |st| st.thread(&t).is_some_and(|x| !x.busy())));
+    let th = e.core.lock().thread(&t).unwrap().clone();
+    assert!(th.items.iter().any(|i| i.text == "Compacted the earlier conversation"), "{:?}", th.items.iter().map(|i| &i.text).collect::<Vec<_>>());
+    e.core.send(&t, "Reply with exactly the word: after");
+    assert!(e.core.wait_until(Duration::from_secs(300), |st| st.thread(&t).is_some_and(|x| !x.busy())));
+    assert_ok(&e.core.lock().thread(&t).unwrap().clone(), "after");
+}
+
 // ---- Routing eval: `bench/eval/run.sh` runs these and writes bench/eval/results.md ----
 // Each test builds a tiny git repo, asks a Sonnet lead to delegate, checks the result and prints one `EVAL {json}` line.
 
