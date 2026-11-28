@@ -965,19 +965,7 @@ mod tests {
     use super::*;
     use crate::store::Store;
 
-    struct TestDir(std::path::PathBuf);
-
-    impl TestDir {
-        fn new() -> Self {
-            Self(std::env::temp_dir().join(format!("leo-mcp-{}", uuid::Uuid::new_v4())))
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::core::tests::TestDir;
 
     fn core() -> (Arc<Core>, TestDir) {
         let dir = TestDir::new();

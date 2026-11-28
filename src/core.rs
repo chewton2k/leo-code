@@ -1623,7 +1623,7 @@ pub(crate) mod tests {
         assert!(core.lock().procs.is_empty());
     }
 
-    pub(crate) struct TestDir(std::path::PathBuf);
+    pub(crate) struct TestDir(pub(crate) std::path::PathBuf);
 
     impl TestDir {
         pub(crate) fn new() -> Self {
@@ -1643,7 +1643,13 @@ pub(crate) mod tests {
 
     impl Drop for TestDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            // The store's writer thread may still be finishing a save, which makes one removal fail on a new file.
+            for _ in 0..50 {
+                if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
     }
 
