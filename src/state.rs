@@ -1,0 +1,245 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Claude,
+    Codex,
+}
+
+impl Provider {
+    pub fn name(self) -> &'static str {
+        match self {
+            Provider::Claude => "claude",
+            Provider::Codex => "codex",
+        }
+    }
+    pub fn models(self) -> &'static [&'static str] {
+        match self {
+            Provider::Claude => &["default", "opus", "sonnet", "haiku"],
+            Provider::Codex => &["default"],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    Ask,
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    Idle,
+    Running,
+    WaitingApproval,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Kind {
+    User,
+    Assistant,
+    Tool,
+    /// `request` is the provider's id for the pending question; `answer` is set once answered.
+    Approval {
+        request: String,
+        answer: Option<bool>,
+    },
+    Notice,
+    Child {
+        thread: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Item {
+    pub id: String,
+    pub kind: Kind,
+    pub text: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub done: bool,
+}
+
+impl Item {
+    pub fn new(kind: Kind, text: impl Into<String>) -> Self {
+        Item { id: uuid::Uuid::new_v4().to_string(), kind, text: text.into(), detail: String::new(), done: true }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: String,
+    /// Short animal name with emoji, e.g. "🦊 fox", unique among the project's threads.
+    #[serde(default)]
+    pub name: String,
+    pub project: String,
+    pub parent: Option<String>,
+    pub title: String,
+    pub provider: Provider,
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    pub mode: Mode,
+    pub status: Status,
+    /// Claude session id or Codex thread id, used to resume.
+    pub session: Option<String>,
+    #[serde(default)]
+    pub depth: u8,
+    #[serde(default)]
+    pub final_text: Option<String>,
+    #[serde(skip)]
+    pub items: Vec<Item>,
+}
+
+impl Thread {
+    pub fn item_mut(&mut self, id: &str) -> Option<&mut Item> {
+        self.items.iter_mut().rev().find(|i| i.id == id)
+    }
+    pub fn is_worker(&self) -> bool {
+        self.parent.is_some()
+    }
+    pub fn busy(&self) -> bool {
+        matches!(self.status, Status::Running | Status::WaitingApproval)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct State {
+    pub projects: Vec<Project>,
+    pub threads: Vec<Thread>,
+    #[serde(default)]
+    pub pids: Vec<u32>,
+}
+
+impl State {
+    pub fn thread(&self, id: &str) -> Option<&Thread> {
+        self.threads.iter().find(|t| t.id == id)
+    }
+    pub fn thread_mut(&mut self, id: &str) -> Option<&mut Thread> {
+        self.threads.iter_mut().find(|t| t.id == id)
+    }
+    pub fn project(&self, id: &str) -> Option<&Project> {
+        self.projects.iter().find(|p| p.id == id)
+    }
+    pub fn children(&self, id: &str) -> impl Iterator<Item = &Thread> {
+        self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id))
+    }
+    pub fn descendants(&self, id: &str) -> Vec<String> {
+        let mut out = vec![];
+        let mut stack = vec![id.to_string()];
+        while let Some(cur) = stack.pop() {
+            for c in self.children(&cur) {
+                out.push(c.id.clone());
+                stack.push(c.id.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Only animals egui's bundled emoji font can draw (it stops at Unicode 6/7).
+pub const NAMES: &[&str] = &[
+    "🐙 octopus",
+    "🐢 turtle",
+    "🐝 bee",
+    "🐋 whale",
+    "🐧 penguin",
+    "🐌 snail",
+    "🐉 dragon",
+    "🐖 pig",
+    "🐇 rabbit",
+    "🐺 wolf",
+    "🐬 dolphin",
+    "🐸 frog",
+    "🐼 panda",
+    "🐨 koala",
+    "🐯 tiger",
+    "🐘 elephant",
+    "🐍 snake",
+    "🐞 ladybug",
+    "🐫 camel",
+    "🐒 monkey",
+    "🐈 cat",
+    "🐕 dog",
+    "🐊 crocodile",
+    "🐠 fish",
+    "🐜 ant",
+    "🐡 blowfish",
+    "🐆 leopard",
+    "🐑 sheep",
+    "🐻 bear",
+    "🐹 hamster",
+];
+
+/// First animal not yet used in this project; numbered once all are taken.
+pub fn pick_name(st: &State, project: &str) -> String {
+    let used: Vec<&str> = st.threads.iter().filter(|t| t.project == project).map(|t| t.name.as_str()).collect();
+    let round = used.len() / NAMES.len();
+    NAMES
+        .iter()
+        .map(|n| if round == 0 { n.to_string() } else { format!("{n} {}", round + 1) })
+        .find(|n| !used.contains(&n.as_str()))
+        .unwrap_or_else(|| format!("{} {}", NAMES[0], used.len() + 1))
+}
+
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… truncated {} bytes", &s[..end], s.len() - end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_unique_per_project() {
+        let mut st = State::default();
+        for i in 0..NAMES.len() + 2 {
+            let name = pick_name(&st, "p");
+            assert!(!st.threads.iter().any(|t| t.name == name), "duplicate {name} at {i}");
+            st.threads.push(Thread {
+                id: i.to_string(),
+                name,
+                project: "p".into(),
+                parent: None,
+                title: String::new(),
+                provider: Provider::Codex,
+                model: "default".into(),
+                effort: None,
+                mode: Mode::Ask,
+                status: Status::Idle,
+                session: None,
+                depth: 0,
+                final_text: None,
+                items: vec![],
+            });
+        }
+        assert_eq!(pick_name(&st, "other"), NAMES[0]);
+    }
+
+    #[test]
+    fn truncate_respects_char_boundary() {
+        let s = "ééé";
+        let t = truncate(s, 3);
+        assert!(t.starts_with('é'));
+        assert!(t.contains("truncated"));
+        assert_eq!(truncate("abc", 10), "abc");
+    }
+}

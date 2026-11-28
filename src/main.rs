@@ -1,0 +1,57 @@
+mod app;
+mod claude;
+mod codex;
+mod core;
+mod env;
+mod git;
+mod mac;
+mod mcp;
+mod safety;
+mod state;
+mod store;
+mod terminal;
+mod theme;
+
+use eframe::egui;
+
+fn main() -> eframe::Result {
+    let size = std::env::var("LEO_SIZE").ok().and_then(|s| {
+        let (w, h) = s.split_once('x')?;
+        Some([w.parse().ok()?, h.parse().ok()?])
+    });
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("leo")
+            .with_inner_size(size.unwrap_or([1200.0, 780.0]))
+            .with_min_inner_size([760.0, 480.0]),
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            surface: eframe::egui_wgpu::SurfaceConfig {
+                desired_maximum_frame_latency: Some(1),
+                ..eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY
+            },
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(eframe::egui_wgpu::WgpuSetupCreateNew {
+                instance_descriptor: eframe::wgpu::InstanceDescriptor {
+                    backends: eframe::wgpu::Backends::PRIMARY,
+                    ..eframe::wgpu::InstanceDescriptor::new_without_display_handle()
+                },
+                power_preference: eframe::wgpu::PowerPreference::LowPower,
+                ..eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    eframe::run_native(
+        "leo",
+        options,
+        Box::new(|cc| {
+            theme::install(&cc.egui_ctx);
+            let ctx = cc.egui_ctx.clone();
+            let core = core::Core::new(store::Store::open(store::Store::default_dir()), move || ctx.request_repaint());
+            if let Err(e) = mcp::start(&core) {
+                eprintln!("leo: {e}");
+            }
+            Ok(Box::new(app::App::new(core)))
+        }),
+    )
+}

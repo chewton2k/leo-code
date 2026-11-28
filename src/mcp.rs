@@ -1,0 +1,443 @@
+//! Loopback MCP endpoint exposing one Code Mode tool, `leo_run`: the agent writes a short
+//! JavaScript program against the `leo` API, it runs in an embedded QuickJS sandbox, and only
+//! the program's return value goes back into the agent's context.
+
+use crate::core::Core;
+use crate::state::*;
+use rquickjs::{Context, Function, Runtime};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+pub const MAX_DEPTH: u8 = 2;
+pub const MAX_LIVE_CHILDREN: usize = 4;
+const RETURN_CAP: usize = 4000;
+const FINAL_CAP: usize = 16_000;
+const RUN_LIMIT: Duration = Duration::from_secs(1500);
+
+pub struct Endpoint {
+    pub port: u16,
+    tokens: Mutex<HashMap<String, String>>,
+}
+
+impl Endpoint {
+    fn token_for(&self, thread: &str) -> String {
+        let mut map = self.tokens.lock().unwrap();
+        if let Some((tok, _)) = map.iter().find(|(_, t)| *t == thread) {
+            return tok.clone();
+        }
+        let tok = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        map.insert(tok.clone(), thread.to_string());
+        tok
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.port)
+    }
+
+    pub fn claude_config(&self, thread: &str) -> Value {
+        json!({"mcpServers": {"leo": {"type": "http", "url": self.url(), "headers": {"Authorization": format!("Bearer {}", self.token_for(thread))}}}})
+    }
+
+    pub fn codex_config(&self, thread: &str) -> Value {
+        json!({"url": self.url(), "http_headers": {"Authorization": format!("Bearer {}", self.token_for(thread))}, "default_tools_approval_mode": "approve", "tool_timeout_sec": 1800})
+    }
+
+    fn thread_for(&self, auth: Option<&str>) -> Option<String> {
+        let tok = auth?.strip_prefix("Bearer ")?;
+        self.tokens.lock().unwrap().get(tok).cloned()
+    }
+}
+
+pub fn start(core: &Arc<Core>) -> Result<(), String> {
+    let server = tiny_http::Server::http("127.0.0.1:0").map_err(|e| format!("Delegation is off: could not open a local port ({e})"))?;
+    let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("Delegation is off: no local port")?;
+    let _ = core.mcp.set(Endpoint { port, tokens: Mutex::new(HashMap::new()) });
+    let weak = Arc::downgrade(core);
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let weak = weak.clone();
+            std::thread::spawn(move || serve(weak, req));
+        }
+    });
+    Ok(())
+}
+
+fn serve(core: Weak<Core>, mut req: tiny_http::Request) {
+    use tiny_http::{Header, Response};
+    let auth = req.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.as_str().to_string());
+    let Some(core) = core.upgrade() else { return };
+    let thread = core.mcp.get().and_then(|e| e.thread_for(auth.as_deref()));
+    let Some(thread) = thread else {
+        let _ = req.respond(Response::empty(401));
+        return;
+    };
+    if *req.method() != tiny_http::Method::Post {
+        let _ = req.respond(Response::empty(405));
+        return;
+    }
+    let mut body = String::new();
+    if std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), 1 << 20), &mut body).is_err() {
+        let _ = req.respond(Response::empty(400));
+        return;
+    }
+    let Ok(msg) = serde_json::from_str::<Value>(&body) else {
+        let _ = req.respond(Response::empty(400));
+        return;
+    };
+    match handle(&core, &thread, &msg) {
+        None => {
+            let _ = req.respond(Response::empty(202));
+        }
+        Some(out) => {
+            let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+            let _ = req.respond(Response::from_string(out.to_string()).with_header(header));
+        }
+    }
+}
+
+/// JSON-RPC handling; `None` for notifications.
+pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
+    let id = msg.get("id")?.clone();
+    let result = match msg["method"].as_str().unwrap_or_default() {
+        "initialize" => Ok(json!({
+            "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "leo", "version": env!("CARGO_PKG_VERSION")},
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({"tools": [tool_definition()]})),
+        "tools/call" if msg["params"]["name"] == "leo_run" => {
+            let code = msg["params"]["arguments"]["code"].as_str().unwrap_or_default();
+            Ok(match run(core, thread, code) {
+                Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
+                Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
+            })
+        }
+        m => Err(json!({"code": -32601, "message": format!("unknown method {m}")})),
+    };
+    Some(match result {
+        Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+        Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e}),
+    })
+}
+
+const API: &str = r#"declare const leo: {
+  /** Start a worker agent on this project and return its id. It sees only `task`, not this conversation.
+   *  tier: "small" = search, mechanical edits, one file (default); "medium" = multi-file feature;
+   *  "large" = design or debugging with unknown cause. Leo picks the provider and model for the tier;
+   *  pass provider only to force one. */
+  delegate(o: { task: string; tier?: "small" | "medium" | "large"; provider?: "claude" | "codex" }): string;
+  /** Block until the worker finishes or `seconds` pass (default 600, max 1500). */
+  wait(id: string, seconds?: number): Result;
+  /** Block until every worker finishes or `seconds` pass. */
+  waitAll(ids: string[], seconds?: number): Result[];
+  status(id: string): Result;
+  /** Stop a worker and its own workers. */
+  cancel(id: string): void;
+};
+type Result = { id: string; name: string; status: "running" | "waiting_approval" | "done" | "failed" | "cancelled"; final: string | null };
+declare function print(...values: unknown[]): void;"#;
+
+fn tool_definition() -> Value {
+    json!({
+        "name": "leo_run",
+        "description": format!(
+            "Run a short synchronous JavaScript program that orchestrates worker agents. Use it to hand off \
+             self-contained subtasks to cheaper workers and to run several in parallel. Do the filtering, \
+             merging and summarizing inside the program: only its `return` value (capped at {RETURN_CAP} \
+             characters) and print() output come back to you. No filesystem or network access.\n\n{API}\n\n\
+             Example:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({{ task: `List every TODO in ${{f}} as file:line`, tier: \"small\" }}));\n\
+             const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${{r.id}}: ${{r.status}}`).join(\"\\n\");"
+        ),
+        "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "description": "JavaScript function body; use `return` for the result"}}, "required": ["code"]},
+    })
+}
+
+/// tier → (provider, model, effort). Codex leads small/medium: an extra Codex worker costs ~10 MB
+/// inside the shared app-server versus ~300 MB for a Claude process.
+pub fn route(tier: &str, provider: Option<Provider>) -> Result<(Provider, &'static str, Option<&'static str>), String> {
+    Ok(match (tier, provider) {
+        ("small", None | Some(Provider::Codex)) => (Provider::Codex, "default", Some("low")),
+        ("medium", None | Some(Provider::Codex)) => (Provider::Codex, "default", Some("medium")),
+        ("large", Some(Provider::Codex)) => (Provider::Codex, "default", Some("high")),
+        ("large", None | Some(Provider::Claude)) => (Provider::Claude, "opus", None),
+        ("small", Some(Provider::Claude)) => (Provider::Claude, "haiku", None),
+        ("medium", Some(Provider::Claude)) => (Provider::Claude, "sonnet", None),
+        (t, _) => return Err(format!("unknown tier {t:?}; use small, medium or large")),
+    })
+}
+
+pub fn delegate(core: &Arc<Core>, parent: &str, task: &str, tier: &str, provider: Option<Provider>) -> Result<String, String> {
+    if task.trim().is_empty() {
+        return Err("task is empty".into());
+    }
+    let (prov, model, effort) = route(tier, provider)?;
+    let (project, mode) = {
+        let st = core.lock();
+        let p = st.thread(parent).ok_or("parent thread is gone")?;
+        if p.depth + 1 > MAX_DEPTH {
+            return Err(format!("workers cannot delegate further (depth limit {MAX_DEPTH})"));
+        }
+        if st.children(parent).filter(|c| c.busy()).count() >= MAX_LIVE_CHILDREN {
+            return Err(format!("at most {MAX_LIVE_CHILDREN} workers can run at once; wait for one first"));
+        }
+        (p.project.clone(), p.mode)
+    };
+    let child = core.new_thread(&project, prov, model, mode, Some(parent));
+    core.edit(&child, |t| t.effort = effort.map(str::to_string));
+    core.edit(parent, |t| {
+        let mut i = Item::new(Kind::Child { thread: child.clone() }, task.lines().next().unwrap_or(task));
+        i.detail = format!("{} · {tier}", prov.name());
+        t.items.push(i);
+    });
+    core.send(&child, task);
+    Ok(child)
+}
+
+fn result_of(core: &Core, id: &str) -> Value {
+    let st = core.lock();
+    let Some(t) = st.thread(id) else { return json!({"id": id, "status": "failed", "final": "no such worker"}) };
+    let status = match t.status {
+        Status::Running => "running",
+        Status::WaitingApproval => "waiting_approval",
+        Status::Idle => "done",
+        Status::Failed => "failed",
+        Status::Cancelled => "cancelled",
+    };
+    let fin = t.final_text.clone().or_else(|| {
+        (t.status == Status::Failed).then(|| t.items.iter().rev().find(|i| i.kind == Kind::Notice).map(|i| i.text.clone())).flatten()
+    });
+    json!({"id": id, "name": t.name, "status": status, "final": fin.map(|f| truncate(&f, FINAL_CAP))})
+}
+
+fn owned_child(core: &Core, parent: &str, id: &str) -> Result<(), String> {
+    let st = core.lock();
+    if st.descendants(parent).iter().any(|d| d == id) { Ok(()) } else { Err(format!("{id} is not one of your workers")) }
+}
+
+fn wait_ids(core: &Core, parent: &str, ids: &[String], seconds: f64) -> Result<Vec<Value>, String> {
+    for id in ids {
+        owned_child(core, parent, id)?;
+    }
+    let secs = if seconds.is_finite() && seconds > 0.0 { seconds.min(RUN_LIMIT.as_secs_f64()) } else { 600.0 };
+    core.wait_until(Duration::from_secs_f64(secs), |st| ids.iter().all(|id| st.thread(id).is_none_or(|t| t.status != Status::Running)));
+    Ok(ids.iter().map(|id| result_of(core, id)).collect())
+}
+
+/// Execute agent-written JavaScript with the `leo` API bound to the calling thread.
+pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String> {
+    let rt = Runtime::new().map_err(|e| e.to_string())?;
+    rt.set_memory_limit(64 << 20);
+    let deadline = Instant::now() + RUN_LIMIT;
+    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
+    let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
+    let logs: Arc<Mutex<Vec<String>>> = Arc::default();
+    ctx.with(|ctx| {
+        let g = ctx.globals();
+        let host = |f: Box<dyn Fn(Value) -> Result<Value, String>>| {
+            Function::new(ctx.clone(), move |arg: String| -> rquickjs::Result<String> {
+                let v = serde_json::from_str(&arg).unwrap_or(Value::Null);
+                match f(v) {
+                    Ok(out) => Ok(json!({"ok": out}).to_string()),
+                    Err(e) => Ok(json!({"err": e}).to_string()),
+                }
+            })
+        };
+        let (c, t) = (core.clone(), thread.to_string());
+        g.set(
+            "__delegate",
+            host(Box::new(move |v| {
+                let provider = match v["provider"].as_str() {
+                    Some("claude") => Some(Provider::Claude),
+                    Some("codex") => Some(Provider::Codex),
+                    None => None,
+                    Some(p) => return Err(format!("unknown provider {p:?}")),
+                };
+                delegate(&c, &t, v["task"].as_str().unwrap_or_default(), v["tier"].as_str().unwrap_or("small"), provider).map(Value::from)
+            })),
+        )?;
+        let (c, t) = (core.clone(), thread.to_string());
+        g.set(
+            "__wait",
+            host(Box::new(move |v| {
+                let ids: Vec<String> = v["ids"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                wait_ids(&c, &t, &ids, v["seconds"].as_f64().unwrap_or(0.0)).map(Value::from)
+            })),
+        )?;
+        let (c, t) = (core.clone(), thread.to_string());
+        g.set(
+            "__status",
+            host(Box::new(move |v| {
+                let id = v.as_str().unwrap_or_default();
+                owned_child(&c, &t, id)?;
+                Ok(result_of(&c, id))
+            })),
+        )?;
+        let (c, t) = (core.clone(), thread.to_string());
+        g.set(
+            "__cancel",
+            host(Box::new(move |v| {
+                let id = v.as_str().unwrap_or_default();
+                owned_child(&c, &t, id)?;
+                c.cancel(id);
+                Ok(Value::Null)
+            })),
+        )?;
+        let l = logs.clone();
+        g.set("__print", Function::new(ctx.clone(), move |s: String| l.lock().unwrap().push(s)))?;
+        ctx.eval::<(), _>(PRELUDE)
+    })
+    .map_err(|e: rquickjs::Error| e.to_string())?;
+    let wrapped = format!("JSON.stringify((function(){{\n{code}\n}})()) ?? \"undefined\"");
+    let out = ctx.with(|ctx| match ctx.eval::<String, _>(wrapped) {
+        Ok(s) => Ok(s),
+        Err(rquickjs::Error::Exception) => {
+            let e = ctx.catch();
+            let msg = e
+                .as_exception()
+                .map(|x| format!("{}\n{}", x.message().unwrap_or_default(), x.stack().unwrap_or_default()))
+                .unwrap_or_else(|| format!("{e:?}"));
+            Err(format!("Error: {}", msg.trim()))
+        }
+        Err(e) => Err(format!("Error: {e}")),
+    });
+    let printed = logs.lock().unwrap().join("\n");
+    let text = match out {
+        Ok(v) => {
+            let v = serde_json::from_str::<Value>(&v).ok().and_then(|x| x.as_str().map(str::to_string)).unwrap_or(v);
+            if printed.is_empty() { v } else { format!("{printed}\n{v}") }
+        }
+        Err(e) => return Err(truncate(&if printed.is_empty() { e } else { format!("{printed}\n{e}") }, RETURN_CAP)),
+    };
+    Ok(truncate(&text, RETURN_CAP))
+}
+
+const PRELUDE: &str = r#"
+const __call = (f, a) => { const r = JSON.parse(f(JSON.stringify(a === undefined ? null : a))); if ('err' in r) throw new Error(r.err); return r.ok; };
+const leo = Object.freeze({
+  delegate: (o) => __call(__delegate, o),
+  wait: (id, seconds) => __call(__wait, { ids: [id], seconds })[0],
+  waitAll: (ids, seconds) => __call(__wait, { ids, seconds }),
+  status: (id) => __call(__status, id),
+  cancel: (id) => { __call(__cancel, id); },
+});
+const print = (...xs) => __print(xs.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' '));
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    fn core() -> Arc<Core> {
+        let dir = std::env::temp_dir().join(format!("leo-mcp-{}", uuid::Uuid::new_v4()));
+        Core::new(Store::open(dir), || {})
+    }
+
+    fn parent(core: &Arc<Core>, depth: u8) -> String {
+        let p = core.open_project("/tmp");
+        let t = core.new_thread(&p, Provider::Claude, "default", Mode::Ask, None);
+        core.edit(&t, |th| th.depth = depth);
+        t
+    }
+
+    #[test]
+    fn routing_table() {
+        assert_eq!(route("small", None).unwrap(), (Provider::Codex, "default", Some("low")));
+        assert_eq!(route("large", None).unwrap().0, Provider::Claude);
+        assert_eq!(route("medium", Some(Provider::Claude)).unwrap().1, "sonnet");
+        assert!(route("huge", None).is_err());
+    }
+
+    #[test]
+    fn protocol_basics() {
+        let c = core();
+        let t = parent(&c, 0);
+        let init = handle(&c, &t, &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}))
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+        assert!(handle(&c, &t, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+        let list = handle(&c, &t, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
+        assert_eq!(list["result"]["tools"][0]["name"], "leo_run");
+        let bad = handle(&c, &t, &json!({"jsonrpc": "2.0", "id": 3, "method": "nope"})).unwrap();
+        assert_eq!(bad["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn code_mode_returns_value_and_prints() {
+        let c = core();
+        let t = parent(&c, 0);
+        assert_eq!(run(&c, &t, "print('hi', {a:1}); return [1,2,3].map(x => x * 2).join(',')").unwrap(), "hi {\"a\":1}\n2,4,6");
+        assert_eq!(run(&c, &t, "return {ok: true}").unwrap(), "{\"ok\":true}");
+        let e = run(&c, &t, "throw new Error('boom')").unwrap_err();
+        assert!(e.contains("boom"), "{e}");
+        let big = run(&c, &t, "return 'x'.repeat(10000)").unwrap();
+        assert!(big.len() < RETURN_CAP + 64 && big.contains("truncated"));
+    }
+
+    #[test]
+    fn code_mode_has_no_ambient_io() {
+        let c = core();
+        let t = parent(&c, 0);
+        assert_eq!(
+            run(&c, &t, "return [typeof require, typeof fetch, typeof std, typeof os].join(',')").unwrap(),
+            "undefined,undefined,undefined,undefined"
+        );
+    }
+
+    #[test]
+    fn delegation_limits() {
+        let c = core();
+        let deep = parent(&c, MAX_DEPTH);
+        let e = run(&c, &deep, "return leo.delegate({task: 'x'})").unwrap_err();
+        assert!(e.contains("depth limit"), "{e}");
+        let t = parent(&c, 0);
+        assert!(run(&c, &t, "return leo.delegate({task: 'x', tier: 'huge'})").unwrap_err().contains("unknown tier"));
+        assert!(run(&c, &t, "return leo.status('someone-else')").unwrap_err().contains("not one of your workers"));
+        let project = c.lock().thread(&t).unwrap().project.clone();
+        for _ in 0..MAX_LIVE_CHILDREN {
+            let child = c.new_thread(&project, Provider::Codex, "default", Mode::Ask, Some(&t));
+            c.edit(&child, |x| x.status = Status::Running);
+        }
+        assert!(delegate(&c, &t, "x", "small", None).unwrap_err().contains("at most"));
+    }
+
+    #[test]
+    fn wait_times_out_and_reports_status() {
+        let c = core();
+        let t = parent(&c, 0);
+        let project = c.lock().thread(&t).unwrap().project.clone();
+        let child = c.new_thread(&project, Provider::Codex, "default", Mode::Ask, Some(&t));
+        c.edit(&child, |x| x.status = Status::Running);
+        let started = Instant::now();
+        let r = wait_ids(&c, &t, &[child.clone()], 0.2).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert_eq!(r[0]["status"], "running");
+        let c2 = c.clone();
+        let ch = child.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            c2.edit(&ch, |x| x.status = Status::Running);
+            c2.turn_done(&ch, Some("all done".into()));
+        });
+        let r = wait_ids(&c, &t, &[child], 5.0).unwrap();
+        assert_eq!(r[0]["status"], "done");
+        assert_eq!(r[0]["final"], "all done");
+    }
+
+    #[test]
+    fn http_rejects_unknown_token() {
+        let c = core();
+        start(&c).unwrap();
+        let port = c.mcp.get().unwrap().port;
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        write!(s, "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer nope\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+    }
+}

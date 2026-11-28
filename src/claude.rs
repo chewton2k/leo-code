@@ -1,0 +1,391 @@
+use crate::core::{Core, kill_group, spawn};
+use crate::state::*;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::process::ChildStdin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const IDLE_REAP: Duration = Duration::from_secs(600);
+
+pub struct Proc {
+    pid: u32,
+    stdin: Mutex<ChildStdin>,
+    last_used: Mutex<Instant>,
+    /// Text item currently being streamed, if any.
+    streaming: Mutex<Option<String>>,
+}
+
+impl Proc {
+    fn write(&self, v: &Value) -> Result<(), String> {
+        let mut w = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        writeln!(w, "{v}").and_then(|_| w.flush()).map_err(|e| format!("Claude stopped accepting input: {e}"))
+    }
+}
+
+pub fn args(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, rtk: bool) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompts",
+        "host",
+        "--permission-prompt-tool",
+        "stdio",
+    ]
+    .map(String::from)
+    .into();
+    if t.model != "default" {
+        a.extend(["--model".into(), t.model.clone()]);
+    }
+    if t.mode == Mode::Auto {
+        a.extend(["--permission-mode".into(), "acceptEdits".into()]);
+    }
+    if let Some(s) = &t.session {
+        a.extend(["--resume".into(), s.clone()]);
+    }
+    if let Some(m) = mcp {
+        a.extend(["--mcp-config".into(), m.claude_config(&t.id).to_string()]);
+    }
+    if t.is_worker() {
+        // Lean worker: none of the user's MCP servers or personal settings in its context.
+        a.extend(["--strict-mcp-config".into(), "--setting-sources".into(), "project".into()]);
+        if rtk {
+            let hook =
+                json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}]}});
+            a.extend(["--settings".into(), hook.to_string()]);
+        }
+    }
+    a
+}
+
+fn ensure(core: &Arc<Core>, id: &str) -> Result<Arc<Proc>, String> {
+    if let Some(p) = core.claude.lock().unwrap().get(id) {
+        return Ok(p.clone());
+    }
+    let (t, cwd) = {
+        let st = core.lock();
+        let t = st.thread(id).ok_or("thread is gone")?.clone();
+        let cwd = st.project(&t.project).map(|p| p.path.clone()).ok_or("project is gone")?;
+        (t, cwd)
+    };
+    let a = args(&t, core.mcp.get(), crate::env::which("rtk"));
+    let mut child = spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())])?;
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let proc = Arc::new(Proc {
+        pid: child.id(),
+        stdin: Mutex::new(child.stdin.take().ok_or("no stdin")?),
+        last_used: Mutex::new(Instant::now()),
+        streaming: Mutex::new(None),
+    });
+    proc.write(&json!({"type": "control_request", "request_id": uuid::Uuid::new_v4().to_string(), "request": {"subtype": "initialize"}}))?;
+    core.claude.lock().unwrap().insert(id.to_string(), proc.clone());
+    let (core2, id2, proc2) = (core.clone(), id.to_string(), proc.clone());
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                handle(&core2, &id2, &proc2, &v);
+            }
+        }
+        let _ = child.wait();
+        core2.remove_pid(proc2.pid);
+        let mine = {
+            let mut map = core2.claude.lock().unwrap();
+            let mine = map.get(&id2).is_some_and(|p| Arc::ptr_eq(p, &proc2));
+            if mine {
+                map.remove(&id2);
+            }
+            mine
+        };
+        let busy = core2.lock().thread(&id2).is_some_and(|t| t.busy());
+        if mine && busy {
+            core2.turn_failed(&id2, "Claude stopped during this turn. Send again to continue");
+        }
+    });
+    Ok(proc)
+}
+
+pub fn send(core: &Arc<Core>, id: &str, text: &str) -> Result<(), String> {
+    let p = ensure(core, id)?;
+    *p.last_used.lock().unwrap() = Instant::now();
+    p.write(&json!({"type": "user", "message": {"role": "user", "content": text}}))
+}
+
+pub fn interrupt(core: &Arc<Core>, id: &str) {
+    let p = core.claude.lock().unwrap().get(id).cloned();
+    if let Some(p) = p {
+        let _ = p.write(
+            &json!({"type": "control_request", "request_id": uuid::Uuid::new_v4().to_string(), "request": {"subtype": "interrupt"}}),
+        );
+    }
+}
+
+/// Approve with the original tool input echoed back, as Claude requires.
+pub fn answer(core: &Arc<Core>, id: &str, request: &str, allow: bool) {
+    let input = INPUTS.lock().unwrap().remove(request);
+    let p = core.claude.lock().unwrap().get(id).cloned();
+    if let Some(p) = p {
+        let _ = p.write(&permission_response(request, allow, input.as_ref()));
+    }
+}
+
+fn permission_response(request: &str, allow: bool, input: Option<&Value>) -> Value {
+    let response = if allow {
+        json!({"behavior": "allow", "updatedInput": input.cloned().unwrap_or(json!({}))})
+    } else {
+        json!({"behavior": "deny", "message": "The user denied this action."})
+    };
+    json!({"type": "control_response", "response": {"subtype": "success", "request_id": request, "response": response}})
+}
+
+/// Pending tool inputs, needed because Claude expects `updatedInput` echoed back on allow.
+static INPUTS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Value>>> = std::sync::LazyLock::new(Default::default);
+
+fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
+    for ev in events(v) {
+        match ev {
+            Ev::Session(s) => core.edit(id, |t| t.session = Some(s)),
+            Ev::TextDelta(d) => {
+                let mut cur = proc.streaming.lock().unwrap();
+                let item_id = cur.get_or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone();
+                core.edit(id, |t| match t.item_mut(&item_id) {
+                    Some(i) => i.text.push_str(&d),
+                    None => {
+                        let mut i = Item::new(Kind::Assistant, d);
+                        i.id = item_id;
+                        i.done = false;
+                        t.items.push(i);
+                    }
+                });
+            }
+            Ev::Text(full) => {
+                let streamed = proc.streaming.lock().unwrap().take();
+                core.edit(id, |t| match streamed.and_then(|s| t.item_mut(&s).map(|i| i.id.clone())) {
+                    Some(sid) => {
+                        let i = t.item_mut(&sid).unwrap();
+                        i.text = full;
+                        i.done = true;
+                    }
+                    None => t.items.push(Item::new(Kind::Assistant, full)),
+                });
+            }
+            Ev::ToolUse { id: tid, name, input } => core.edit(id, |t| {
+                let mut i = Item::new(Kind::Tool, tool_summary(&name, &input));
+                i.id = tid;
+                i.detail = serde_json::to_string_pretty(&input).unwrap_or_default();
+                i.done = false;
+                t.items.push(i);
+            }),
+            Ev::ToolResult { id: tid, output } => core.edit(id, |t| {
+                if let Some(i) = t.item_mut(&tid) {
+                    i.detail = truncate(&format!("{}\n\n{}", i.detail, output), 8192);
+                    i.done = true;
+                }
+            }),
+            Ev::Permission { request, name, input } => {
+                let (mode, cwd) = {
+                    let st = core.lock();
+                    let t = st.thread(id);
+                    (t.map(|t| t.mode), t.and_then(|t| st.project(&t.project)).map(|p| p.path.clone()).unwrap_or_default())
+                };
+                if mode == Some(Mode::Auto) && !crate::safety::needs_person(&name, &input, &cwd) {
+                    let _ = proc.write(&permission_response(&request, true, Some(&input)));
+                    continue;
+                }
+                INPUTS.lock().unwrap().insert(request.clone(), input.clone());
+                core.edit(id, |t| {
+                    let mut i = Item::new(Kind::Approval { request, answer: None }, approval_title(&name));
+                    i.detail = tool_summary(&name, &input);
+                    t.items.push(i);
+                    t.status = Status::WaitingApproval;
+                });
+            }
+            Ev::Result { text, error } => {
+                *proc.last_used.lock().unwrap() = Instant::now();
+                proc.streaming.lock().unwrap().take();
+                match error {
+                    Some(e) => core.turn_failed(id, &e),
+                    None => core.turn_done(id, text),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Ev {
+    Session(String),
+    TextDelta(String),
+    Text(String),
+    ToolUse { id: String, name: String, input: Value },
+    ToolResult { id: String, output: String },
+    Permission { request: String, name: String, input: Value },
+    Result { text: Option<String>, error: Option<String> },
+}
+
+/// Normalize one stream-json line into zero or more events.
+pub fn events(v: &Value) -> Vec<Ev> {
+    let s = |p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_string);
+    match v["type"].as_str() {
+        Some("system") if v["subtype"] == "init" => s("/session_id").map(Ev::Session).into_iter().collect(),
+        Some("stream_event") => {
+            let e = &v["event"];
+            if e["type"] == "content_block_delta" && e["delta"]["type"] == "text_delta" {
+                e["delta"]["text"].as_str().map(|t| Ev::TextDelta(t.into())).into_iter().collect()
+            } else {
+                vec![]
+            }
+        }
+        Some("assistant") => v["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| match b["type"].as_str()? {
+                "text" => Some(Ev::Text(b["text"].as_str()?.into())),
+                "tool_use" => {
+                    Some(Ev::ToolUse { id: b["id"].as_str()?.into(), name: b["name"].as_str()?.into(), input: b["input"].clone() })
+                }
+                _ => None,
+            })
+            .collect(),
+        Some("user") => v["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| {
+                if b["type"] != "tool_result" {
+                    return None;
+                }
+                let output = match &b["content"] {
+                    Value::String(s) => s.clone(),
+                    Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                    _ => String::new(),
+                };
+                Some(Ev::ToolResult { id: b["tool_use_id"].as_str()?.into(), output })
+            })
+            .collect(),
+        Some("control_request") if v["request"]["subtype"] == "can_use_tool" => vec![Ev::Permission {
+            request: s("/request_id").unwrap_or_default(),
+            name: s("/request/tool_name").unwrap_or_default(),
+            input: v["request"]["input"].clone(),
+        }],
+        Some("result") => {
+            let failed = v["is_error"].as_bool().unwrap_or(false) || v["subtype"].as_str().is_some_and(|s| s.starts_with("error"));
+            let text = s("/result");
+            vec![Ev::Result {
+                error: failed
+                    .then(|| text.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Claude ended the turn with an error".into())),
+                text: if failed { None } else { text },
+            }]
+        }
+        _ => vec![],
+    }
+}
+
+pub fn tool_summary(name: &str, input: &Value) -> String {
+    let field = ["command", "file_path", "path", "pattern", "url", "query", "description"].iter().find_map(|k| input[*k].as_str());
+    match field {
+        Some(f) => format!("{name} {}", f.lines().next().unwrap_or("")),
+        None => name.to_string(),
+    }
+}
+
+fn approval_title(name: &str) -> String {
+    match name {
+        "Bash" => "Run a command".into(),
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "Edit a file".into(),
+        "WebFetch" | "WebSearch" => "Use the web".into(),
+        n => format!("Use {n}"),
+    }
+}
+
+pub fn start_reaper(core: &Arc<Core>) {
+    let weak = Arc::downgrade(core);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+            let Some(core) = weak.upgrade() else { return };
+            let idle: Vec<(String, u32)> = {
+                let st = core.lock();
+                core.claude
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(id, p)| should_reap(p.last_used.lock().unwrap().elapsed(), st.thread(id).is_some_and(|t| t.busy())))
+                    .map(|(id, p)| (id.clone(), p.pid))
+                    .collect()
+            };
+            for (id, pid) in idle {
+                core.claude.lock().unwrap().remove(&id);
+                kill_group(pid);
+            }
+        }
+    });
+}
+
+pub fn should_reap(idle_for: Duration, busy: bool) -> bool {
+    !busy && idle_for >= IDLE_REAP
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Vec<Value> {
+        include_str!("../tests/fixtures/claude.jsonl").lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    }
+
+    #[test]
+    fn parses_captured_stream() {
+        let evs: Vec<Ev> = fixture().iter().flat_map(events).collect();
+        assert!(matches!(evs.first(), Some(Ev::Session(_))));
+        assert!(evs.iter().any(|e| matches!(e, Ev::TextDelta(_))));
+        assert!(evs.iter().any(|e| matches!(e, Ev::ToolUse { name, .. } if name == "Bash")));
+        assert!(evs.iter().any(|e| matches!(e, Ev::Permission { name, .. } if name == "Bash")));
+        assert!(evs.iter().any(|e| matches!(e, Ev::ToolResult { .. })));
+        assert!(matches!(evs.last(), Some(Ev::Result { error: None, text: Some(_) })));
+    }
+
+    #[test]
+    fn error_result_is_failure() {
+        let v = json!({"type": "result", "subtype": "error_during_execution", "is_error": true});
+        assert!(matches!(&events(&v)[..], [Ev::Result { error: Some(_), text: None }]));
+    }
+
+    #[test]
+    fn worker_args_are_lean() {
+        let mut t = Thread {
+            id: "t".into(),
+            name: String::new(),
+            project: "p".into(),
+            parent: Some("parent".into()),
+            title: String::new(),
+            provider: Provider::Claude,
+            model: "haiku".into(),
+            effort: None,
+            mode: Mode::Ask,
+            status: Status::Idle,
+            session: Some("s".into()),
+            depth: 1,
+            final_text: None,
+            items: vec![],
+        };
+        let a = args(&t, None, true);
+        assert!(a.windows(2).any(|w| w == ["--resume", "s"]));
+        assert!(a.contains(&"--strict-mcp-config".to_string()));
+        assert!(a.iter().any(|x| x.contains("rtk hook claude")));
+        t.parent = None;
+        assert!(!args(&t, None, true).contains(&"--strict-mcp-config".to_string()));
+    }
+
+    #[test]
+    fn reap_only_idle() {
+        assert!(should_reap(IDLE_REAP, false));
+        assert!(!should_reap(IDLE_REAP, true));
+        assert!(!should_reap(Duration::from_secs(5), false));
+    }
+}

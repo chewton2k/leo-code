@@ -1,0 +1,422 @@
+use crate::core::{Core, spawn};
+use crate::state::*;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::process::ChildStdin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+type Reply = mpsc::Sender<Result<Value, String>>;
+
+/// One shared `codex app-server` hosts every Codex thread.
+pub struct Server {
+    stdin: Mutex<ChildStdin>,
+    next: AtomicU64,
+    pending: Mutex<HashMap<u64, Reply>>,
+    /// codex thread id → leo thread id
+    threads: Mutex<HashMap<String, String>>,
+    /// leo thread id → current codex turn id
+    turns: Mutex<HashMap<String, String>>,
+    /// codex threads loaded in this server process (resumed or started)
+    loaded: Mutex<HashSet<String>>,
+}
+
+impl Server {
+    fn write(&self, v: &Value) -> Result<(), String> {
+        let mut w = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        writeln!(w, "{v}").and_then(|_| w.flush()).map_err(|e| format!("Codex stopped accepting input: {e}"))
+    }
+
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        self.write(&json!({"id": id, "method": method, "params": params}))?;
+        let r = rx.recv_timeout(timeout).map_err(|_| format!("Codex did not answer {method} in time"));
+        self.pending.lock().unwrap().remove(&id);
+        r?
+    }
+}
+
+fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
+    let mut slot = core.codex.lock().unwrap();
+    if let Some(s) = slot.as_ref() {
+        return Ok(s.clone());
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let mut child = spawn(core, "codex", &["app-server".into()], &home, &[])?;
+    let pid = child.id();
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let server = Arc::new(Server {
+        stdin: Mutex::new(child.stdin.take().ok_or("no stdin")?),
+        next: AtomicU64::new(1),
+        pending: Mutex::new(HashMap::new()),
+        threads: Mutex::new(HashMap::new()),
+        turns: Mutex::new(HashMap::new()),
+        loaded: Mutex::new(HashSet::new()),
+    });
+    let (core2, srv) = (core.clone(), server.clone());
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                dispatch(&core2, &srv, &v);
+            }
+        }
+        let _ = child.wait();
+        core2.remove_pid(pid);
+        {
+            let mut slot = core2.codex.lock().unwrap();
+            if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &srv)) {
+                *slot = None;
+            }
+        }
+        for (_, tx) in srv.pending.lock().unwrap().drain() {
+            let _ = tx.send(Err("Codex stopped".into()));
+        }
+        let ids: Vec<String> = srv.threads.lock().unwrap().values().cloned().collect();
+        for id in ids {
+            if core2.lock().thread(&id).is_some_and(|t| t.busy()) {
+                core2.turn_failed(&id, "Codex stopped during this turn. Send again to continue");
+            }
+        }
+    });
+    server.request(
+        "initialize",
+        json!({"clientInfo": {"name": "leo-code", "version": env!("CARGO_PKG_VERSION")}}),
+        Duration::from_secs(30),
+    )?;
+    server.write(&json!({"method": "initialized"}))?;
+    *slot = Some(server.clone());
+    Ok(server)
+}
+
+pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String]) -> Value {
+    let mut servers = serde_json::Map::new();
+    if t.is_worker() {
+        // Lean worker: keep the user's MCP servers out of its process tree and its prompt.
+        for name in user_servers {
+            servers.insert(name.clone(), json!({"enabled": false}));
+        }
+    }
+    if let Some(m) = mcp {
+        servers.insert("leo".into(), m.codex_config(&t.id));
+    }
+    json!({"mcp_servers": servers})
+}
+
+fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>) -> Value {
+    let mut p = json!({
+        "cwd": cwd,
+        // Codex asks about every non-trivial command; leo answers in Auto mode unless it is risky.
+        "approvalPolicy": "untrusted",
+        "sandbox": "workspace-write",
+        "config": thread_config(t, mcp, &user_mcp_servers()),
+    });
+    if t.model != "default" {
+        p["model"] = json!(t.model);
+    }
+    p
+}
+
+/// Names of `[mcp_servers.<name>]` tables in ~/.codex/config.toml.
+fn user_mcp_servers() -> Vec<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let text = std::fs::read_to_string(format!("{home}/.codex/config.toml")).unwrap_or_default();
+    parse_server_names(&text)
+}
+
+pub fn parse_server_names(toml: &str) -> Vec<String> {
+    let mut names: Vec<String> = toml
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("[mcp_servers.")?.split(['.', ']']).next().map(|n| n.trim_matches('"').to_string()))
+        .collect();
+    names.dedup();
+    names
+}
+
+pub fn send(core: &Arc<Core>, id: &str, text: &str) -> Result<(), String> {
+    let srv = ensure(core)?;
+    let (t, cwd) = {
+        let st = core.lock();
+        let t = st.thread(id).ok_or("thread is gone")?.clone();
+        let cwd = st.project(&t.project).map(|p| p.path.clone()).ok_or("project is gone")?;
+        (t, cwd)
+    };
+    let mut params = thread_params(&t, &cwd, core.mcp.get());
+    let codex_id = match &t.session {
+        Some(sid) if srv.loaded.lock().unwrap().contains(sid) => sid.clone(),
+        Some(sid) => {
+            params["threadId"] = json!(sid);
+            match srv.request("thread/resume", params.clone(), Duration::from_secs(60)) {
+                Ok(_) => sid.clone(),
+                Err(_) => {
+                    core.edit(id, |t| {
+                        t.items.push(Item::new(Kind::Notice, "Codex could not reopen the earlier conversation, so this turn starts fresh"))
+                    });
+                    params.as_object_mut().unwrap().remove("threadId");
+                    start(&srv, params)?
+                }
+            }
+        }
+        None => start(&srv, params)?,
+    };
+    srv.loaded.lock().unwrap().insert(codex_id.clone());
+    srv.threads.lock().unwrap().insert(codex_id.clone(), id.to_string());
+    core.edit(id, |t| t.session = Some(codex_id.clone()));
+    let mut turn = json!({"threadId": codex_id, "input": [{"type": "text", "text": text}]});
+    if let Some(e) = &t.effort {
+        turn["effort"] = json!(e);
+    }
+    let r = srv.request("turn/start", turn, Duration::from_secs(60))?;
+    if let Some(tid) = r["turn"]["id"].as_str() {
+        srv.turns.lock().unwrap().insert(id.to_string(), tid.to_string());
+    }
+    Ok(())
+}
+
+fn start(srv: &Server, params: Value) -> Result<String, String> {
+    let r = srv.request("thread/start", params, Duration::from_secs(60))?;
+    r["thread"]["id"].as_str().map(str::to_string).ok_or_else(|| "Codex did not return a thread id".into())
+}
+
+pub fn interrupt(core: &Arc<Core>, id: &str) {
+    let Some(srv) = core.codex.lock().unwrap().clone() else { return };
+    let session = core.lock().thread(id).and_then(|t| t.session.clone());
+    let turn = srv.turns.lock().unwrap().get(id).cloned();
+    if let (Some(s), Some(turn)) = (session, turn) {
+        std::thread::spawn(move || {
+            let _ = srv.request("turn/interrupt", json!({"threadId": s, "turnId": turn}), Duration::from_secs(10));
+        });
+    }
+}
+
+pub fn answer(core: &Arc<Core>, request: &str, allow: bool) {
+    let Some(srv) = core.codex.lock().unwrap().clone() else { return };
+    if let Ok(id) = serde_json::from_str::<Value>(request) {
+        let _ = srv.write(&json!({"id": id, "result": {"decision": if allow { "accept" } else { "decline" }}}));
+    }
+}
+
+fn dispatch(core: &Arc<Core>, srv: &Server, v: &Value) {
+    // Response to one of our requests.
+    if v.get("method").is_none() {
+        if let Some(id) = v["id"].as_u64()
+            && let Some(tx) = srv.pending.lock().unwrap().remove(&id)
+        {
+            let r = match v.get("error") {
+                Some(e) => Err(e["message"].as_str().unwrap_or("Codex returned an error").to_string()),
+                None => Ok(v["result"].clone()),
+            };
+            let _ = tx.send(r);
+        }
+        return;
+    }
+    let leo_id = v["params"]["threadId"].as_str().and_then(|c| srv.threads.lock().unwrap().get(c).cloned());
+    let is_request = v.get("id").is_some();
+    let Some(id) = leo_id else {
+        if is_request {
+            let _ = srv.write(&json!({"id": v["id"], "error": {"code": -32601, "message": "unsupported by leo"}}));
+        }
+        return;
+    };
+    for ev in events(v) {
+        apply(core, srv, &id, ev);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Ev {
+    Started { id: String, kind: Kind, text: String },
+    Delta { id: String, text: String },
+    Completed { id: String, text: Option<String>, detail: Option<String> },
+    TurnStarted(String),
+    TurnDone { status: String, error: Option<String>, final_text: Option<String> },
+    Approval { request: String, title: String, detail: String },
+    Unsupported { request: Value },
+    Error(String),
+}
+
+pub fn events(v: &Value) -> Vec<Ev> {
+    let p = &v["params"];
+    let item = &p["item"];
+    let id = item["id"].as_str().unwrap_or_default().to_string();
+    match v["method"].as_str().unwrap_or_default() {
+        "item/started" => match item["type"].as_str().unwrap_or_default() {
+            "agentMessage" => vec![Ev::Started { id, kind: Kind::Assistant, text: item["text"].as_str().unwrap_or_default().into() }],
+            "commandExecution" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("$ {}", command_of(item)) }],
+            "fileChange" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("Edit {}", changed_paths(item)) }],
+            "mcpToolCall" => vec![Ev::Started {
+                id,
+                kind: Kind::Tool,
+                text: format!("{}.{}", item["server"].as_str().unwrap_or("mcp"), item["tool"].as_str().unwrap_or("")),
+            }],
+            "webSearch" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("Search {}", item["query"].as_str().unwrap_or("")) }],
+            _ => vec![],
+        },
+        "item/agentMessage/delta" => {
+            vec![Ev::Delta { id: p["itemId"].as_str().unwrap_or_default().into(), text: p["delta"].as_str().unwrap_or_default().into() }]
+        }
+        "item/completed" => match item["type"].as_str().unwrap_or_default() {
+            "agentMessage" => vec![Ev::Completed { id, text: item["text"].as_str().map(str::to_string), detail: None }],
+            "commandExecution" => {
+                let out = item["aggregatedOutput"].as_str().unwrap_or("");
+                let code = item["exitCode"].as_i64().map(|c| format!("exit {c}")).unwrap_or_default();
+                vec![Ev::Completed { id, text: None, detail: Some(format!("{out}\n{code}").trim().to_string()) }]
+            }
+            "fileChange" | "mcpToolCall" | "webSearch" => {
+                let detail = item.get("result").or(item.get("error")).filter(|r| !r.is_null()).map(|r| r.to_string());
+                vec![Ev::Completed { id, text: None, detail }]
+            }
+            _ => vec![],
+        },
+        "turn/started" => vec![Ev::TurnStarted(p["turn"]["id"].as_str().unwrap_or_default().into())],
+        "turn/completed" => {
+            let turn = &p["turn"];
+            let final_text = turn["items"]
+                .as_array()
+                .and_then(|items| items.iter().rev().find(|i| i["type"] == "agentMessage"))
+                .and_then(|i| i["text"].as_str())
+                .map(str::to_string);
+            vec![Ev::TurnDone {
+                status: turn["status"].as_str().unwrap_or("completed").into(),
+                error: turn["error"]["message"].as_str().map(str::to_string),
+                final_text,
+            }]
+        }
+        "item/commandExecution/requestApproval" => {
+            vec![Ev::Approval { request: v["id"].to_string(), title: "Run a command".into(), detail: command_of(p) }]
+        }
+        "item/fileChange/requestApproval" => vec![Ev::Approval {
+            request: v["id"].to_string(),
+            title: "Edit files".into(),
+            detail: p["reason"].as_str().unwrap_or("").into(),
+        }],
+        "error" if p["willRetry"] != true => vec![Ev::Error(p["error"]["message"].as_str().unwrap_or("Codex reported an error").into())],
+        _ if v.get("id").is_some() => vec![Ev::Unsupported { request: v["id"].clone() }],
+        _ => vec![],
+    }
+}
+
+fn command_of(item: &Value) -> String {
+    item["commandActions"][0]["command"].as_str().or(item["command"].as_str()).unwrap_or("").to_string()
+}
+
+fn changed_paths(item: &Value) -> String {
+    item["changes"].as_array().map(|c| c.iter().filter_map(|x| x["path"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+}
+
+fn apply(core: &Arc<Core>, srv: &Server, id: &str, ev: Ev) {
+    match ev {
+        Ev::Started { id: item_id, kind, text } => core.edit(id, |t| {
+            if t.item_mut(&item_id).is_none() {
+                let mut i = Item::new(kind, text);
+                i.id = item_id;
+                i.done = false;
+                t.items.push(i);
+            }
+        }),
+        Ev::Delta { id: item_id, text } => core.edit(id, |t| match t.item_mut(&item_id) {
+            Some(i) => i.text.push_str(&text),
+            None => {
+                let mut i = Item::new(Kind::Assistant, text);
+                i.id = item_id;
+                i.done = false;
+                t.items.push(i);
+            }
+        }),
+        Ev::Completed { id: item_id, text, detail } => core.edit(id, |t| {
+            if let Some(i) = t.item_mut(&item_id) {
+                if let Some(x) = text {
+                    i.text = x;
+                }
+                if let Some(d) = detail {
+                    i.detail = truncate(&d, 8192);
+                }
+                i.done = true;
+            }
+        }),
+        Ev::TurnStarted(turn) => {
+            srv.turns.lock().unwrap().insert(id.to_string(), turn);
+        }
+        Ev::TurnDone { status, error, final_text } => {
+            srv.turns.lock().unwrap().remove(id);
+            match status.as_str() {
+                "failed" => core.turn_failed(id, &error.unwrap_or_else(|| "Codex could not finish this turn".into())),
+                "interrupted" => {
+                    core.edit(id, |t| t.items.push(Item::new(Kind::Notice, "Stopped")));
+                    core.turn_done(id, final_text);
+                }
+                _ => core.turn_done(id, final_text),
+            }
+        }
+        Ev::Approval { request, title, detail } => {
+            let risky = title != "Run a command" || crate::safety::risky_command(&detail);
+            if core.lock().thread(id).map(|t| t.mode) == Some(Mode::Auto) && !risky {
+                answer(core, &request, true);
+                return;
+            }
+            core.edit(id, |t| {
+                let mut i = Item::new(Kind::Approval { request, answer: None }, title);
+                i.detail = detail;
+                t.items.push(i);
+                t.status = Status::WaitingApproval;
+            });
+        }
+        Ev::Unsupported { request } => {
+            let _ = srv.write(&json!({"id": request, "error": {"code": -32601, "message": "unsupported by leo"}}));
+        }
+        Ev::Error(msg) => core.edit(id, |t| t.items.push(Item::new(Kind::Notice, msg))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_captured_stream() {
+        let evs: Vec<Ev> = include_str!("../tests/fixtures/codex.jsonl")
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .flat_map(|v| events(&v))
+            .collect();
+        assert!(evs.iter().any(|e| matches!(e, Ev::Started { kind: Kind::Tool, text, .. } if text == "$ echo leo-fixture > out.txt")));
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Ev::Approval { request, detail, .. } if request == "0" && detail == "echo leo-fixture > out.txt"))
+        );
+        assert!(evs.iter().any(|e| matches!(e, Ev::Started { kind: Kind::Tool, text, .. } if text == "leo.ping")));
+        assert!(evs.iter().any(|e| matches!(e, Ev::Delta { .. })));
+        assert!(matches!(evs.last(), Some(Ev::TurnDone { status, final_text: Some(f), .. }) if status == "completed" && f == "banana42"));
+    }
+
+    #[test]
+    fn server_names_from_toml() {
+        let toml = "model = \"x\"\n[mcp_servers.rea]\ncommand = \"npx\"\n[mcp_servers.rea.env]\nA=1\n[mcp_servers.\"context7\"]\nurl = \"u\"\n[profiles.a]\n";
+        assert_eq!(parse_server_names(toml), vec!["rea", "context7"]);
+    }
+
+    #[test]
+    fn worker_config_disables_user_servers() {
+        let t = Thread {
+            id: "t".into(),
+            name: String::new(),
+            project: "p".into(),
+            parent: Some("x".into()),
+            title: String::new(),
+            provider: Provider::Codex,
+            model: "default".into(),
+            effort: None,
+            mode: Mode::Ask,
+            status: Status::Idle,
+            session: None,
+            depth: 1,
+            final_text: None,
+            items: vec![],
+        };
+        let c = thread_config(&t, None, &["rea".into()]);
+        assert_eq!(c["mcp_servers"]["rea"]["enabled"], false);
+    }
+}

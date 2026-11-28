@@ -1,0 +1,39 @@
+# leo-code
+
+Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Claude Code and Codex agents. One process, one binary: the UI and the agent core share memory, so there is no daemon, socket or "lost connection" state. No standalone CLI.
+
+## Commands
+
+- Build: `cargo build` (debug), `cargo build --release` (measurements only)
+- Test: `cargo test -- --test-threads=2`
+- Run: `cargo run`; data dir override `LEO_DATA_DIR=/tmp/leo-dev cargo run`
+- Measure: `LEO_T0=<ns since epoch>` logs first-frame time; `LEO_SHOT=out.ppm` saves an in-process screenshot; `LEO_SIZE=1440x900` sets window size
+- One compiled check at a time; check free disk before a release build
+
+## Map
+
+| File | Owns |
+|---|---|
+| `src/main.rs` | window options, startup |
+| `src/state.rs` | `State`, `Thread`, `Item`, `Kind` — the UI/core contract |
+| `src/core.rs` | `Core`: state mutex + condvar, send/stop/cancel/answer, process spawn and sweep |
+| `src/claude.rs` | `claude -p` stream-json adapter, one process per active thread, idle reap, `--resume` |
+| `src/codex.rs` | one shared `codex app-server` (JSON-RPC stdio) for all Codex threads |
+| `src/mcp.rs` | loopback MCP endpoint with one Code Mode tool `leo_run` (QuickJS sandbox), tier routing, delegation limits |
+| `src/store.rs` | `state.json` + `threads/<id>.jsonl`, atomic writes |
+| `src/git.rs` | changes panel data, commit, PR via `gh` |
+| `src/terminal.rs` | egui_term drawer |
+| `src/app.rs` | all UI |
+| `src/theme.rs` | the only place colors, fonts and widget styles are defined |
+| `tests/fixtures/` | captured provider streams the parsers are tested against |
+
+## Rules
+
+- Smallest change that fully works; reuse what exists; no new dependency for a few lines.
+- Never block the UI thread on a provider: spawn a thread. Never call `core.update`/`edit`/`new_thread` while holding `core.lock()` (std mutex, not reentrant).
+- Provider failures become a per-thread `Notice` item and `Status::Failed`; there is no global error banner.
+- Persist with `store` only; never write state files directly.
+- UI colors and fonts come from `theme.rs` tokens; one amber accent for running agents and approvals only; muted text on raised surfaces uses `T2`.
+- Workers (threads with a parent) run lean: no user MCP servers; the RTK hook is kept when `rtk` is installed.
+- Tests use temp dirs they delete; no test spawns `claude` or `codex`.
+- Commit messages: imperative summary, no `Co-Authored-By` or AI attribution trailers.

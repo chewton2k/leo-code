@@ -1,0 +1,151 @@
+use std::process::Command;
+
+const DIFF_CAP: usize = 1 << 20;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileChange {
+    pub status: char,
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    pub lines: Vec<String>,
+}
+
+fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
+    let out =
+        Command::new("git").args(args).current_dir(cwd).env("PATH", crate::env::login_path()).output().map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Working-tree changes against HEAD, untracked files included as additions.
+pub fn changes(cwd: &str) -> Result<Vec<FileChange>, String> {
+    let status = git(cwd, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+    let mut files = parse_porcelain(&status);
+    let has_head = git(cwd, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
+    let diff = if has_head { git(cwd, &["diff", "HEAD", "--no-color", "--no-ext-diff"])? } else { String::new() };
+    let diff = if diff.len() > DIFF_CAP { diff[..diff.floor_char_boundary(DIFF_CAP)].to_string() } else { diff };
+    let parsed = parse_diff(&diff);
+    for f in &mut files {
+        if let Some(d) = parsed.iter().find(|d| d.path == f.path) {
+            f.added = d.added;
+            f.removed = d.removed;
+            f.lines = d.lines.clone();
+        } else if f.status == 'A' || f.status == '?' {
+            let text = std::fs::read_to_string(std::path::Path::new(cwd).join(&f.path)).unwrap_or_default();
+            f.lines = text.lines().take(400).map(|l| format!("+{l}")).collect();
+            f.added = text.lines().count();
+            f.status = 'A';
+        }
+    }
+    Ok(files)
+}
+
+pub fn parse_porcelain(s: &str) -> Vec<FileChange> {
+    s.lines()
+        .filter(|l| l.len() > 3)
+        .map(|l| {
+            let (code, path) = l.split_at(3);
+            let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"').to_string();
+            let status = match code.trim() {
+                "??" => '?',
+                c if c.contains('D') => 'D',
+                c if c.contains('A') => 'A',
+                c if c.contains('R') => 'R',
+                _ => 'M',
+            };
+            FileChange { status, path, added: 0, removed: 0, lines: vec![] }
+        })
+        .collect()
+}
+
+pub fn parse_diff(s: &str) -> Vec<FileChange> {
+    let mut out: Vec<FileChange> = vec![];
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
+            out.push(FileChange { status: 'M', path, added: 0, removed: 0, lines: vec![] });
+            continue;
+        }
+        let Some(f) = out.last_mut() else { continue };
+        if line.starts_with("+++")
+            || line.starts_with("---")
+            || line.starts_with("index ")
+            || line.starts_with("new file")
+            || line.starts_with("deleted file")
+        {
+            continue;
+        }
+        if line.starts_with('+') {
+            f.added += 1;
+        } else if line.starts_with('-') {
+            f.removed += 1;
+        }
+        if line.starts_with("@@") || line.starts_with('+') || line.starts_with('-') || line.starts_with(' ') {
+            f.lines.push(line.to_string());
+        }
+    }
+    out
+}
+
+pub fn commit(cwd: &str, message: &str, paths: &[String]) -> Result<String, String> {
+    if message.trim().is_empty() {
+        return Err("Write a commit message first".into());
+    }
+    let mut add = vec!["add", "-A", "--"];
+    add.extend(paths.iter().map(String::as_str));
+    git(cwd, &add)?;
+    git(cwd, &["commit", "-m", message])?;
+    git(cwd, &["log", "-1", "--format=%h %s"]).map(|s| s.trim().to_string())
+}
+
+pub fn create_pr(cwd: &str) -> Result<String, String> {
+    git(cwd, &["push", "-u", "origin", "HEAD"])?;
+    let out = Command::new("gh")
+        .args(["pr", "create", "--fill"])
+        .current_dir(cwd)
+        .env("PATH", crate::env::login_path())
+        .output()
+        .map_err(|e| format!("gh: {e}"))?;
+    let text = String::from_utf8_lossy(if out.status.success() { &out.stdout } else { &out.stderr }).trim().to_string();
+    if out.status.success() { Ok(text) } else { Err(text) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn porcelain_kinds() {
+        let f = parse_porcelain(" M src/a.rs\n?? new.txt\nA  added.rs\nR  old.rs -> new.rs\n D gone.rs\n");
+        let got: Vec<(char, &str)> = f.iter().map(|x| (x.status, x.path.as_str())).collect();
+        assert_eq!(got, vec![('M', "src/a.rs"), ('?', "new.txt"), ('A', "added.rs"), ('R', "new.rs"), ('D', "gone.rs")]);
+    }
+
+    #[test]
+    fn diff_counts() {
+        let d = "diff --git a/src/a.rs b/src/a.rs\nindex 1..2 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n+more\n same\n";
+        let f = parse_diff(d);
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].path.as_str(), f[0].added, f[0].removed), ("src/a.rs", 2, 1));
+        assert_eq!(f[0].lines.first().map(String::as_str), Some("@@ -1,2 +1,2 @@"));
+    }
+
+    #[test]
+    fn changes_include_untracked_in_real_repo() {
+        let dir = std::env::temp_dir().join(format!("leo-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let run = |a: &[&str]| assert!(Command::new("git").args(a).current_dir(d).output().unwrap().status.success(), "{a:?}");
+        run(&["init", "-q"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        let c = changes(d).unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].status, c[0].added), ('A', 2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
