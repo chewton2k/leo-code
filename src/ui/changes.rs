@@ -1,153 +1,269 @@
 use super::*;
 
+fn spawn_git<T: Send + 'static>(ctx: &egui::Context, run: impl FnOnce() -> Result<T, String> + Send + 'static) -> GitSlot<T> {
+    let slot = GitSlot::default();
+    let worker_slot = slot.clone();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let result = run();
+        *worker_slot.lock().unwrap() = Some(result);
+        ctx.request_repaint();
+    });
+    slot
+}
+
 impl App {
+    pub(super) fn update_git(&mut self, ctx: &egui::Context) {
+        let path = self.project_path();
+        if path != self.git_project {
+            self.git_project = path;
+            self.changes = None;
+            self.changes_at = None;
+        }
+        if let Some((path, result)) =
+            self.changes_job.as_ref().and_then(|(path, slot)| slot.lock().unwrap().take().map(|result| (path, result)))
+        {
+            if self.git_project.as_ref() == Some(path) && self.changes_at.is_some() {
+                self.changes = Some(result);
+            }
+            self.changes_job = None;
+        }
+        if let Some((path, message, result)) =
+            self.git_job.as_ref().and_then(|(path, msg, slot)| slot.lock().unwrap().take().map(|result| (path, msg, result)))
+        {
+            if self.git_project.as_ref() == Some(path) {
+                if result.is_ok() && message.as_ref() == Some(&self.commit_msg) {
+                    self.commit_msg.clear();
+                }
+                self.changes_at = None;
+            }
+            self.git_note = Some((path.clone(), result));
+            self.git_job = None;
+        }
+
+        if self.show_changes && !self.show_settings && self.git_project.is_some() && self.changes_job.is_none() && self.git_job.is_none() {
+            let interval = Duration::from_secs(2);
+            let delay = self.changes_at.map_or(Duration::ZERO, |at| interval.saturating_sub(at.elapsed()));
+            if delay.is_zero() {
+                self.refresh_changes(ctx);
+            } else {
+                ctx.request_repaint_after(delay);
+            }
+        }
+    }
+
+    fn refresh_changes(&mut self, ctx: &egui::Context) {
+        if self.changes_job.is_none()
+            && self.git_job.is_none()
+            && let Some(path) = self.git_project.clone()
+        {
+            self.changes_at = Some(Instant::now());
+            let cwd = path.clone();
+            self.changes_job = Some((path, spawn_git(ctx, move || crate::git::changes(&cwd))));
+        }
+    }
+
+    fn start_git_action(&mut self, ctx: &egui::Context, message: Option<String>, paths: Vec<String>) {
+        if self.git_job.is_none()
+            && let Some(path) = self.git_project.clone()
+        {
+            let cwd = path.clone();
+            let commit = message.clone();
+            // Discard a refresh that started before this Git action.
+            self.changes_at = None;
+            self.git_job = Some((
+                path,
+                message,
+                spawn_git(ctx, move || match commit {
+                    Some(message) => crate::git::commit(&cwd, &message, &paths),
+                    None => crate::git::create_pr(&cwd),
+                }),
+            ));
+        }
+    }
+
     pub(super) fn changes_panel(&mut self, ui: &mut Ui) {
+        let width = (ui.available_width() * 0.34).clamp(280.0, 380.0);
         egui::Panel::right("changes")
             .show_separator_line(false)
-            .exact_size(380.0)
+            .exact_size(width)
             .resizable(false)
             .frame(Frame::new().fill(p().ground))
-            .show(ui, |ui| {
-                Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
-                    ui.set_height(52.0);
-                    ui.horizontal_centered(|ui| {
-                        ui.label(RichText::new("Changes").font(medium(14.0)).color(p().text));
-                        if let Some(Ok(c)) = &self.changes {
-                            ui.label(tag(&format!(
-                                "{} files · +{} −{}",
-                                c.len(),
-                                c.iter().map(|f| f.added).sum::<usize>(),
-                                c.iter().map(|f| f.removed).sum::<usize>()
-                            )));
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(egui::Button::new("Refresh").frame(false)).clicked() {
-                                self.refresh_changes();
-                            }
-                        });
-                    });
-                });
-                let files = match &self.changes {
-                    Some(Ok(c)) => c.clone(),
-                    Some(Err(e)) => {
-                        Frame::new().inner_margin(16).show(ui, |ui| ui.label(RichText::new(e).color(p().muted)));
-                        return;
-                    }
-                    None => vec![],
-                };
-                let footer_h = 140.0;
-                egui::ScrollArea::vertical().max_height(ui.available_height() - footer_h).auto_shrink(false).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    if files.is_empty() {
-                        Frame::new().inner_margin(16).show(ui, |ui| ui.label(RichText::new("No changes").color(p().faint)));
-                    }
-                    for f in &files {
-                        let open = self.expanded.contains(&format!("diff:{}", f.path));
-                        let resp = row(ui, false, 8.0, |ui| {
-                            ui.label(RichText::new(f.status.to_string()).font(mono(11.0)).color(p().faint));
-                            ui.add(egui::Label::new(RichText::new(&f.path).color(p().muted)).truncate());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_space(8.0);
-                                ui.label(tag(&if f.removed > 0 {
-                                    format!("+{} −{}", f.added, f.removed)
-                                } else {
-                                    format!("+{}", f.added)
-                                }));
-                            });
-                        });
-                        if resp.clicked() {
-                            let k = format!("diff:{}", f.path);
-                            if !self.expanded.remove(&k) {
-                                self.expanded.insert(k);
-                            }
-                        }
-                        if open {
-                            Frame::new().fill(p().page).inner_margin(Margin::symmetric(0, 8)).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                for l in f.lines.iter().take(600) {
-                                    let (fg, bg) = match l.as_bytes().first() {
-                                        Some(b'+') => (p().text, p().good.gamma_multiply(0.16)),
-                                        Some(b'-') => (p().text, p().bad.gamma_multiply(0.16)),
-                                        Some(b'@') => (p().faint, Color32::TRANSPARENT),
-                                        _ => (p().muted, Color32::TRANSPARENT),
-                                    };
-                                    Frame::new().fill(bg).inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.add(egui::Label::new(RichText::new(l).font(mono(12.0)).color(fg)).truncate());
-                                    });
-                                }
-                            });
-                        }
-                    }
-                });
-                let r = ui.cursor();
-                ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
-                Frame::new().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.commit_msg)
-                            .hint_text(RichText::new("Commit message").color(p().muted))
-                            .desired_width(f32::INFINITY)
-                            .margin(Margin::symmetric(12, 8)),
-                    );
-                    let other = match self.thread.as_ref().and_then(|id| self.core.lock().thread(id).map(|t| t.provider)) {
-                        Some(Provider::Codex) => Provider::Claude,
-                        _ => Provider::Codex,
-                    };
-                    ui.horizontal(|ui| {
-                        let label = format!("Commit {} file{}", files.len(), if files.len() == 1 { "" } else { "s" });
-                        let commit = ui.add_enabled(!files.is_empty(), primary_button(&label));
-                        self.hot.insert("commit", commit.rect);
-                        if commit.clicked()
-                            && let Some(p) = self.project_path()
-                        {
-                            let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
-                            self.git_note = Some(crate::git::commit(&p, &self.commit_msg, &paths));
-                            if matches!(self.git_note, Some(Ok(_))) {
-                                self.commit_msg.clear();
-                            }
-                            self.refresh_changes();
-                        }
-                        if ui.add(egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().muted), "Create PR"))).clicked()
-                            && let Some(p) = self.project_path()
-                        {
-                            self.git_note = Some(crate::git::create_pr(&p));
-                        }
-                    });
-                    let label = format!("Review with {}", if other == Provider::Codex { "Codex" } else { "Claude" });
-                    let review = ui.add_enabled(
-                        !files.is_empty(),
-                        egui::Button::new((provider_logo(other, 14.0), label)).min_size(egui::vec2(ui.available_width(), 28.0)),
-                    );
-                    self.hot.insert("review", review.rect);
-                    if review.clicked()
-                        && let Some(project) = self.project.clone()
-                    {
-                        let model = match other {
-                            Provider::Claude => "claude-sonnet-5-5".to_string(),
-                            Provider::Codex => crate::codex::codex_model(&self.core, "mid"),
-                        };
-                        let id = self.core.new_thread(&project, other, &model, None);
-                        self.core.edit(&id, |t| t.effort = Some("medium".into()));
-                        self.core.send(&id, REVIEW_PROMPT);
-                        self.thread = Some(id);
-                    }
-                    if let Some(note) = &self.git_note {
-                        let (text, color) = match note {
-                            Ok(t) => (t.as_str(), p().muted),
-                            Err(e) => (e.as_str(), p().danger),
-                        };
-                        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
-                    }
-                });
+            .show(ui, |ui| self.changes_content(ui));
+    }
+
+    pub(super) fn changes_overlay(&mut self, ctx: &egui::Context, bottom: f32) {
+        let mut bounds = ctx.content_rect();
+        bounds.min.y += 52.0;
+        bounds.max.y = bottom;
+        let size = egui::vec2(340.0, bounds.height().max(0.0));
+        egui::Area::new(egui::Id::new("changes-overlay"))
+            .order(egui::Order::Foreground)
+            .constrain_to(bounds)
+            .anchor(egui::Align2::RIGHT_TOP, egui::Vec2::ZERO)
+            .default_size(size)
+            .show(ctx, |ui| {
+                ui.set_min_size(size);
+                ui.set_max_size(size);
+                Frame::new().fill(p().raised).shadow(lift()).show(ui, |ui| self.changes_content(ui));
             });
     }
 
+    fn changes_content(&mut self, ui: &mut Ui) {
+        let changes = self.changes.take();
+        let files = match &changes {
+            Some(Ok(files)) => files.as_slice(),
+            _ => &[],
+        };
+        Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
+            ui.set_height(52.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let refresh = egui::Button::new("Refresh").frame(false);
+                if ui.add_enabled(self.changes_job.is_none() && self.git_job.is_none(), refresh).clicked() {
+                    self.refresh_changes(ui.ctx());
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(RichText::new("Changes").font(medium(14.0)).color(p().text));
+                    if matches!(changes, Some(Ok(_))) {
+                        let counts = format!(
+                            "{} files · +{} −{}",
+                            files.len(),
+                            files.iter().map(|f| f.added).sum::<usize>(),
+                            files.iter().map(|f| f.removed).sum::<usize>()
+                        );
+                        ui.add(egui::Label::new(tag(&counts)).truncate());
+                    }
+                });
+            });
+        });
+        self.changes_footer(ui, files);
+
+        egui::ScrollArea::vertical().min_scrolled_height(0.0).auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if files.is_empty() {
+                let (text, color) = match &changes {
+                    Some(Err(e)) => (e.as_str(), p().muted),
+                    None if self.changes_job.is_some() => ("Checking for changes…", p().faint),
+                    _ => ("No changes", p().faint),
+                };
+                Frame::new().inner_margin(16).show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).color(color)).wrap()));
+            }
+            for f in files {
+                let key = format!("diff:{}", f.path);
+                let resp = row(ui, false, 8.0, |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if f.removed > 0 {
+                            ui.label(tag(&format!("−{}", f.removed)));
+                        }
+                        if f.added > 0 {
+                            ui.label(tag(&format!("+{}", f.added)));
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let color = match f.status {
+                                'A' => p().good,
+                                'D' => p().bad,
+                                _ => p().muted,
+                            };
+                            ui.label(RichText::new(f.status.to_string()).font(mono(12.0)).color(color));
+                            let mut path = egui::text::LayoutJob::default();
+                            let end = f.path.rfind('/').map_or(0, |i| i + 1);
+                            let (folder, filename) = f.path.split_at(end);
+                            let font = egui::FontSelection::Default;
+                            RichText::new(folder).color(p().faint).append_to(&mut path, ui.style(), font.clone(), Align::Center);
+                            RichText::new(filename).color(p().text).append_to(&mut path, ui.style(), font, Align::Center);
+                            ui.add(egui::Label::new(path).truncate().show_tooltip_when_elided(false)).on_hover_text(&f.path);
+                        });
+                    });
+                });
+                if resp.clicked() && !self.expanded.remove(&key) {
+                    self.expanded.insert(key.clone());
+                }
+                if self.expanded.contains(&key) {
+                    file_diff(ui, f);
+                }
+            }
+        });
+        self.changes = changes;
+    }
+
+    fn changes_footer(&mut self, ui: &mut Ui, files: &[FileChange]) {
+        let available = ui.available_rect_before_wrap();
+        let margin = Margin::symmetric(16, 12);
+        #[allow(deprecated)]
+        let footer = egui::Panel::bottom("changes-footer").show_separator_line(false).frame(Frame::new().inner_margin(margin)).show_inside(
+            ui,
+            |ui| {
+                ui.set_max_height((available.height() - margin.sum().y - ui.spacing().interact_size.y).max(0.0));
+                let r = ui.max_rect();
+                ui.painter().hline(available.x_range(), r.top() - f32::from(margin.top), Stroke::new(1.0, p().line));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.commit_msg)
+                        .hint_text(RichText::new("Commit message").color(p().muted))
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(12, 8)),
+                );
+                let other = match self.thread.as_ref().and_then(|id| self.core.lock().thread(id).map(|t| t.provider)) {
+                    Some(Provider::Codex) => Provider::Claude,
+                    _ => Provider::Codex,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    let idle = self.git_job.is_none() && self.git_project.is_some();
+                    let label = format!("Commit {} file{}", files.len(), if files.len() == 1 { "" } else { "s" });
+                    let commit = ui.add_enabled(idle && !files.is_empty(), primary_button(&label));
+                    self.hot.insert("commit", commit.rect);
+                    if commit.clicked() {
+                        let paths = files.iter().map(|f| f.path.clone()).collect();
+                        self.start_git_action(ui.ctx(), Some(self.commit_msg.clone()), paths);
+                    }
+                    let pr = egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().muted), "Create PR"));
+                    if ui.add_enabled(idle, pr).clicked() {
+                        self.start_git_action(ui.ctx(), None, vec![]);
+                    }
+                });
+                let label = format!("Review with {}", if other == Provider::Codex { "Codex" } else { "Claude" });
+                let review = ui.add_enabled(
+                    !files.is_empty(),
+                    egui::Button::new((provider_logo(other, 14.0), label)).min_size(egui::vec2(ui.available_width(), 28.0)),
+                );
+                self.hot.insert("review", review.rect);
+                if review.clicked()
+                    && let Some(project) = self.project.clone()
+                {
+                    let model = match other {
+                        Provider::Claude => "claude-sonnet-5-5".to_string(),
+                        Provider::Codex => crate::codex::codex_model(&self.core, "mid"),
+                    };
+                    let id = self.core.new_thread(&project, other, &model, None);
+                    self.core.edit(&id, |t| t.effort = Some("medium".into()));
+                    self.core.send(&id, REVIEW_PROMPT);
+                    self.thread = Some(id);
+                }
+                if let Some((path, note)) = &self.git_note
+                    && self.git_project.as_ref() == Some(path)
+                {
+                    let (text, color) = match note {
+                        Ok(t) => (t.as_str(), p().muted),
+                        Err(e) => (e.as_str(), p().danger),
+                    };
+                    egui::ScrollArea::vertical().max_height(88.0).min_scrolled_height(0.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
+                    });
+                }
+            },
+        );
+        if (footer.response.rect.bottom() - available.bottom()).abs() > 0.5 {
+            ui.ctx().request_discard("Changes footer height changed");
+        }
+    }
+
     pub(super) fn terminal_drawer(&mut self, ui: &mut Ui) {
-        let path = self.project_path().unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".into()));
+        let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
+        let path = self.project_path().unwrap_or_else(|| home.clone().unwrap_or_else(|| "/".into()));
+        let height = (ui.available_height() * 0.36).clamp(140.0, 300.0);
         egui::Panel::bottom("terminal")
             .show_separator_line(false)
-            .exact_size(220.0)
+            .exact_size(height)
             .resizable(false)
             .frame(Frame::new().fill(p().ground).stroke(Stroke::new(1.0, p().line)).inner_margin(Margin::symmetric(16, 8)))
             .show(ui, |ui| {
@@ -157,15 +273,72 @@ impl App {
                 if let (Some(cmd), Some(t)) = (self.terminal_cmd.take(), &mut self.terminal) {
                     t.run(&cmd);
                 }
+                let short_path = home
+                    .as_deref()
+                    .and_then(|home| path.strip_prefix(home))
+                    .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+                    .map_or_else(|| path.clone(), |rest| format!("~{rest}"));
                 ui.horizontal(|ui| {
-                    ui.label(ico(icon::TERMINAL_WINDOW).color(p().faint));
-                    ui.label(RichText::new(&path).size(12.0).color(p().faint));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⌃`"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        keycap(ui, "⌃`");
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(ico(icon::TERMINAL_WINDOW).color(p().faint));
+                            ui.add(
+                                egui::Label::new(RichText::new(short_path).size(12.0).color(p().faint))
+                                    .truncate()
+                                    .show_tooltip_when_elided(false),
+                            )
+                            .on_hover_text(&path);
+                        });
+                    });
                 });
                 if let Some(t) = &mut self.terminal {
                     t.show(ui);
                 }
             });
     }
+}
 
+fn file_diff(ui: &mut Ui, file: &FileChange) {
+    const LINE_LIMIT: usize = 600;
+    Frame::new().fill(p().page).inner_margin(Margin::symmetric(0, 8)).show(ui, |ui| {
+        egui::ScrollArea::horizontal().id_salt(&file.path).auto_shrink([false, true]).show(ui, |ui| {
+            for line in file.lines.iter().take(LINE_LIMIT) {
+                let (fg, bg) = match line.as_bytes().first() {
+                    Some(b'+') => (p().text, p().good.gamma_multiply(0.16)),
+                    Some(b'-') => (p().text, p().bad.gamma_multiply(0.16)),
+                    Some(b'@') => (p().faint, Color32::TRANSPARENT),
+                    _ => (p().muted, Color32::TRANSPARENT),
+                };
+                Frame::new().fill(bg).inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(line).font(mono(12.0)).color(fg)).extend());
+                });
+            }
+        });
+        let shown = file.lines.len().min(LINE_LIMIT);
+        let total = if file.status == 'A' { file.lines.len().max(file.added) } else { file.lines.len() };
+        let more = total - shown;
+        if more > 0 {
+            Frame::new().inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| ui.label(tag(&format!("{more} more lines"))));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_worker_publishes_before_repainting() {
+        let ctx = egui::Context::default();
+        let (signal, repaint) = std::sync::mpsc::channel();
+        ctx.set_request_repaint_callback(move |_| {
+            let _ = signal.send(());
+        });
+        let slot = spawn_git(&ctx, || Ok(std::thread::current().id()));
+        repaint.recv_timeout(Duration::from_secs(2)).unwrap();
+        let worker = slot.lock().unwrap().take().unwrap().unwrap();
+        assert_ne!(worker, std::thread::current().id());
+    }
 }

@@ -157,7 +157,9 @@ pub(super) fn switch(ui: &mut Ui, on: &mut bool) -> bool {
 /// A row of mutually exclusive choices; returns true when the value changed.
 pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let mut changed = false;
-    for (v, label) in options.iter().rev() {
+    let rtl = ui.layout().prefer_right_to_left();
+    for i in 0..options.len() {
+        let (v, label) = &options[if rtl { options.len() - 1 - i } else { i }];
         let on = *value == *v;
         let b = egui::Button::new(RichText::new(*label).color(if on { p().text } else { p().muted })).fill(if on {
             p().soft()
@@ -190,33 +192,48 @@ pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), righ
         let r = ui.cursor();
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
     }
-    ui.horizontal(|ui| {
-        ui.set_min_height(56.0);
-        lead(ui);
-        ui.with_layout(Layout::right_to_left(Align::Center), right);
-    });
+    let width = ui.available_width();
+    let controls_width = 232.0;
+    let controls_layout = Layout::right_to_left(Align::Center).with_main_wrap(true);
+    if width < 480.0 {
+        ui.add_space(10.0);
+        ui.horizontal(lead);
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(right);
+        ui.add_space(10.0);
+    } else {
+        ui.horizontal(|ui| {
+            ui.set_min_height(56.0);
+            let lead_width = width - controls_width;
+            ui.allocate_ui(egui::vec2(lead_width, 56.0), |ui| {
+                ui.set_width(lead_width);
+                lead(ui);
+            });
+            ui.with_layout(controls_layout, right);
+        });
+    }
 }
 
 pub(super) fn label_with_note(ui: &mut Ui, label: &str, note: &str) {
     ui.vertical(|ui| {
-        ui.add_space(10.0);
-        ui.label(RichText::new(label).color(p().text));
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap());
         if !note.is_empty() {
-            ui.label(RichText::new(note).size(12.0).color(p().faint));
+            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p().faint)).wrap());
         }
     });
 }
 
 /// Centered transcript column, max 760 wide with 20px gutters.
 pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
-    let w = (ui.available_width() - 40.0).min(760.0);
-    let pad = ((ui.available_width() - w) / 2.0).max(0.0);
-    ui.horizontal(|ui| {
-        ui.add_space(pad);
-        ui.vertical(|ui| {
-            ui.set_width(w);
-            f(ui)
-        });
+    let rect = ui.available_rect_before_wrap();
+    let w = (rect.width() - 40.0).clamp(0.0, 760.0);
+    let rect = rect.with_min_x(rect.center().x - w / 2.0).with_max_x(rect.center().x + w / 2.0);
+    let clip = ui.clip_rect();
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_width(w);
+        ui.set_clip_rect(rect.with_min_y(clip.top()).with_max_y(clip.bottom()).intersect(clip));
+        f(ui);
     });
 }
 

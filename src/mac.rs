@@ -35,6 +35,18 @@ mod imp {
         }
     }
 
+    /// Scripted runs: show the window on every Space, over full-screen apps, without activating leo,
+    /// because AppKit stops drawing a window nobody can see.
+    pub fn show_for_tests() {
+        use objc2_app_kit::NSWindowCollectionBehavior as B;
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let Some(win) = (unsafe { NSApplication::sharedApplication(mtm).windows().firstObject() }) else { return };
+        unsafe {
+            win.setCollectionBehavior(B::CanJoinAllSpaces | B::FullScreenAuxiliary);
+            win.orderFrontRegardless();
+        }
+    }
+
     /// CoreGraphics id of leo's window, for `screencapture -l` in tests.
     pub fn window_number() -> Option<isize> {
         let mtm = MainThreadMarker::new()?;
@@ -55,6 +67,7 @@ mod imp {
 mod imp {
     pub fn hide_app() {}
     pub fn place_traffic_lights(_: f64, _: f64) {}
+    pub fn show_for_tests() {}
     pub fn window_number() -> Option<isize> {
         None
     }

@@ -31,7 +31,13 @@ fn main() -> eframe::Result {
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
             .with_title_shown(false)
-            .with_fullscreen(std::env::var("LEO_FULLSCREEN").is_ok()),
+            .with_fullscreen(std::env::var("LEO_FULLSCREEN").is_ok())
+            // Scripted runs stay on top: macOS stops painting an occluded window, so shots would go stale.
+            .with_window_level(if std::env::var("LEO_SCRIPT").is_ok() {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            }),
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             surface: eframe::egui_wgpu::SurfaceConfig {
                 desired_maximum_frame_latency: Some(1),

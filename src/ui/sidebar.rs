@@ -96,6 +96,7 @@ impl App {
                                     } else {
                                         p().faint
                                     }))
+                                    .truncate()
                                     .sense(Sense::click()),
                                 )
                             })

@@ -60,9 +60,15 @@ impl App {
         let focused = self.focused.take();
         let thread = focused.as_ref().map(|(_, t)| t);
         self.header(ui, thread);
-        let composer_h = 112.0;
-        let avail = ui.available_height() - composer_h - ui.spacing().item_spacing.y;
-        egui::ScrollArea::vertical().max_height(avail).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+        let available = ui.available_rect_before_wrap();
+        let composer = egui::Panel::bottom("composer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {
+            ui.set_max_height(available.height());
+            column(ui, |ui| self.composer(ui, thread));
+        });
+        if (composer.response.rect.bottom() - available.bottom()).abs() > 0.5 {
+            ui.ctx().request_discard("composer height changed");
+        }
+        egui::ScrollArea::vertical().min_scrolled_height(0.0).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             column(ui, |ui| {
                 ui.add_space(24.0);
                 match thread {
@@ -77,7 +83,6 @@ impl App {
                 ui.add_space(16.0);
             });
         });
-        column(ui, |ui| self.composer(ui, thread));
         if self.focused.is_none() {
             self.focused = focused;
         }
@@ -89,9 +94,10 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
-                // Right side first so the title truncates instead of running under the buttons.
+                let compact_actions = ui.available_width() < 340.0;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", self.show_terminal).clicked() {
+                    let terminal = if compact_actions { "" } else { "Terminal" };
+                    if toggle_button(ui, icon::TERMINAL_WINDOW, terminal, self.show_terminal).on_hover_text("Terminal").clicked() {
                         self.show_terminal = !self.show_terminal;
                     }
                     let counts = match &self.changes {
@@ -100,32 +106,56 @@ impl App {
                         }
                         _ => String::new(),
                     };
-                    if toggle_button(ui, icon::GIT_DIFF, &format!("Changes{counts}"), self.show_changes).clicked() {
+                    let changes = format!("Changes{counts}");
+                    let changes_label = if compact_actions { "" } else { changes.as_str() };
+                    if toggle_button(ui, icon::GIT_DIFF, changes_label, self.show_changes).on_hover_text(changes).clicked() {
                         self.toggle_changes();
                     }
-                    ui.add_space(16.0);
-                    if let Some(t) = t {
-                        let u = &t.usage;
-                        if u.input + u.cached + u.output > 0 {
-                            ui.label(tag(&format!("{} tokens", compact(u.input + u.cached + u.output)))).on_hover_text(format!(
-                                "Billed for this thread: {} in, {} read from cache, {} out over {} turns",
-                                compact(u.input),
-                                compact(u.cached),
-                                compact(u.output),
-                                u.turns
-                            ));
-                        }
-                        let model = model_label(&self.core.lock(), &t.model);
-                        ui.label(tag(&format!("{model} · {}", effort_label(t.effort.as_deref().unwrap_or("default")))));
-                        ui.add(provider_logo(t.provider, 13.0)).on_hover_text(t.provider.name());
-                    }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        if let Some(t) = t {
-                            let emoji = t.name.split(' ').next().unwrap_or("");
-                            ui.label(RichText::new(emoji).size(14.0).color(p().muted)).on_hover_text(&t.name);
+                        let width = ui.available_width();
+                        let gap = ui.spacing().item_spacing.x;
+                        let tag_width = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), mono(12.0), p().faint).size().x;
+                        let model = t.map(|t| {
+                            let model = model_label(&self.core.lock(), &t.model);
+                            format!("{model} · {}", effort_label(t.effort.as_deref().unwrap_or("default")))
+                        });
+                        let tokens = t.and_then(|t| {
+                            let total = t.usage.input + t.usage.cached + t.usage.output;
+                            (total > 0).then(|| format!("· {} tokens", compact(total)))
+                        });
+                        let model_width = model.as_deref().map_or(0.0, |s| tag_width(s) + 13.0 + 2.0 * gap);
+                        let tokens_width = tokens.as_deref().map_or(0.0, |s| tag_width(s) + gap);
+                        let min_title_width = 140.0;
+                        let show_tokens = width - model_width - tokens_width >= min_title_width;
+                        let title_width =
+                            (width - model_width - if show_tokens { tokens_width } else { 0.0 }).max(min_title_width).min(width);
+                        ui.allocate_ui(egui::vec2(title_width, ui.spacing().interact_size.y), |ui| {
+                            ui.set_width(title_width);
+                            if let Some(t) = t
+                                && title_width >= 40.0
+                            {
+                                let emoji = t.name.split(' ').next().unwrap_or("");
+                                ui.label(RichText::new(emoji).size(14.0).color(p().muted)).on_hover_text(&t.name);
+                            }
+                            let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
+                            ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate());
+                        });
+                        if let (Some(t), Some(model)) = (t, model)
+                            && ui.available_width() >= 13.0 + gap
+                        {
+                            ui.add(provider_logo(t.provider, 13.0)).on_hover_text(t.provider.name());
+                            ui.add(egui::Label::new(tag(&model)).truncate());
+                            if let Some(tokens) = tokens.filter(|_| show_tokens) {
+                                let u = &t.usage;
+                                ui.add(egui::Label::new(tag(&tokens)).truncate()).on_hover_text(format!(
+                                    "Billed for this thread: {} in, {} read from cache, {} out over {} turns",
+                                    compact(u.input),
+                                    compact(u.cached),
+                                    compact(u.output),
+                                    u.turns
+                                ));
+                            }
                         }
-                        let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
-                        ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate());
                     });
                 });
             });
@@ -144,18 +174,20 @@ impl App {
         for item in &t.items {
             match &item.kind {
                 Kind::User => {
+                    let width = (ui.available_width() * 0.86 - 24.0).max(0.0);
+                    let galley = ui.painter().layout(item.text.clone(), writing(15.0), p().text, width);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                            ui.set_max_width(ui.available_width() * 0.8);
-                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                ui.add(egui::Label::new(RichText::new(&item.text).font(writing(15.0)).color(p().text)).wrap());
-                            });
+                        Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                            ui.set_width(galley.size().x.min(width));
+                            ui.add(egui::Label::new(galley));
                         });
                     });
                 }
                 Kind::Assistant => {
                     // Markdown rows must be text height, or list bullets sit above their line.
                     ui.scope(|ui| {
+                        let width = ui.available_width();
+                        ui.set_max_width(width);
                         ui.spacing_mut().interact_size.y = 20.0;
                         ui.spacing_mut().item_spacing.y = 8.0;
                         ui.visuals_mut().widgets.noninteractive.fg_stroke.color = p().text;
@@ -164,7 +196,13 @@ impl App {
                         // The agents speak in the serif, as Felix does in leo notes.
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(16.5));
                         ui.style_mut().text_styles.insert(egui::TextStyle::Heading, voice(20.0));
-                        egui_commonmark::CommonMarkViewer::new().show(ui, &mut self.md, &item.text);
+                        let markdown = egui::ScrollArea::horizontal().id_salt(&item.id).min_scrolled_width(0.0).show(ui, |ui| {
+                            ui.set_max_width((ui.available_width() - 32.0).max(0.0));
+                            // Place CommonMark's copy button in the gutter beside the code editor.
+                            ui.spacing_mut().button_padding.x = -0.5 * ui.spacing().icon_width - 16.0;
+                            egui_commonmark::CommonMarkViewer::new().show(ui, &mut self.md, &item.text);
+                        });
+                        debug_assert!(markdown.inner_rect.width() <= width + 1.0);
                     });
                 }
                 Kind::Tool => {
@@ -231,7 +269,8 @@ impl App {
                 }
             });
             if !item.detail.is_empty() {
-                Frame::new().fill(p().code_bg).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                let fill = if waiting { p().code_bg } else { p().page };
+                Frame::new().fill(fill).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(egui::Label::new(RichText::new(&item.detail).font(mono(12.0)).color(p().text)).wrap());
                 });
@@ -319,5 +358,4 @@ impl App {
             self.thread = Some(child.to_string());
         }
     }
-
 }

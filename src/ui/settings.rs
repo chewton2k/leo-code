@@ -23,8 +23,9 @@ pub(super) fn cli(program: &str, args: &[&str]) -> Option<(bool, String)> {
     Some((out.status.success(), text))
 }
 
-pub(super) fn check_providers(slot: &Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>) {
+pub(super) fn check_providers(slot: &Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>, ctx: &egui::Context) {
     let slot = slot.clone();
+    let ctx = ctx.clone();
     std::thread::spawn(move || {
         let version = |p: &str| cli(p, &["--version"]).map(|(_, v)| v.split_whitespace().next().unwrap_or("").to_string());
         let mut claude =
@@ -54,6 +55,7 @@ pub(super) fn check_providers(slot: &Arc<std::sync::Mutex<Option<[ProviderInfo; 
             };
         }
         *slot.lock().unwrap() = Some([claude, codex]);
+        ctx.request_repaint();
     });
 }
 
@@ -63,11 +65,6 @@ impl App {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
                 ui.label(RichText::new("Settings").font(medium(15.0)).color(p().text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new("Done")).clicked() {
-                        self.show_settings = false;
-                    }
-                });
             });
         });
         let r = ui.cursor();
@@ -77,13 +74,10 @@ impl App {
         {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 column(ui, |ui| {
-                    ui.add_space(28.0);
+                    ui.add_space(20.0);
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let (_, title, blurb) = TABS[self.settings_tab.min(TABS.len() - 1)];
-                    ui.label(RichText::new(title).font(medium(20.0)).color(p().text));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(blurb).color(p().muted));
-                    ui.add_space(-8.0);
+                    let (_, _, blurb) = TABS[self.settings_tab.min(TABS.len() - 1)];
+                    ui.add(egui::Label::new(RichText::new(blurb).color(p().muted)).wrap());
                     match self.settings_tab {
                         0 => {
                 section(ui, "New threads", |ui| {
@@ -92,10 +86,7 @@ impl App {
                         true,
                         |ui| label_with_note(ui, "Model and effort", "Each thread keeps its own; this is where new ones start"),
                         |ui| {
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add_space((ui.available_width() - 260.0).max(0.0));
-                                self.model_picker(ui);
-                            });
+                            ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| self.model_picker(ui));
                         },
                     );
                 });
@@ -120,7 +111,8 @@ impl App {
                                 }
                             }
                             if theme != saved.theme {
-                                self.core.save_settings(crate::state::Settings { theme, ..self.core.lock().settings.clone() });
+                                let current = self.core.lock().settings.clone();
+                                self.core.save_settings(crate::state::Settings { theme, ..current });
                             }
                         },
                     );
@@ -168,9 +160,9 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
-                    if ui.add(egui::Button::new(RichText::new("Check again").size(12.0).color(p().faint)).frame(false)).clicked() {
+                    if ui.add_enabled(info.is_some(), egui::Button::new("Check again")).clicked() {
                         *self.providers.lock().unwrap() = None;
-                        check_providers(&self.providers);
+                        check_providers(&self.providers, ui.ctx());
                     }
                 });
 
@@ -221,8 +213,8 @@ impl App {
                     .enumerate()
                     {
                         setting(ui, i == 0, |ui| label_with_note(ui, tier, use_for), |ui| {
-                            ui.label(RichText::new(model).color(p().muted));
                             ui.add(provider_logo(provider, 14.0));
+                            ui.add(egui::Label::new(RichText::new(model).color(p().muted)).truncate());
                         });
                     }
                 });
@@ -264,11 +256,22 @@ impl App {
                         blot(ui, 18.0, p().text);
                     });
                     let dir = crate::store::Store::default_dir();
-                    setting(ui, false, |ui| label_with_note(ui, "Data folder", &dir.display().to_string()), |ui| {
-                        if ui.button("Show in Finder").clicked() {
-                            let _ = std::process::Command::new("open").arg(&dir).spawn().map(|mut c| std::thread::spawn(move || c.wait()));
-                        }
-                    });
+                    setting(
+                        ui,
+                        false,
+                        |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.label(RichText::new("Data folder").color(p().text));
+                                ui.add(egui::Label::new(RichText::new(dir.to_string_lossy()).size(12.0).color(p().faint)).truncate());
+                            });
+                        },
+                        |ui| {
+                            if ui.button("Show in Finder").clicked() {
+                                let _ = std::process::Command::new("open").arg(&dir).spawn().map(|mut c| std::thread::spawn(move || c.wait()));
+                            }
+                        },
+                    );
                 });
                         }
                     }

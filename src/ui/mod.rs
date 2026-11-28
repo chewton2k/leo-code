@@ -5,7 +5,8 @@ use crate::theme::*;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as icon;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 mod changes;
 mod composer;
@@ -17,6 +18,7 @@ mod widgets;
 pub use widgets::*;
 use settings::*;
 
+type GitSlot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 pub struct App {
     core: Arc<Core>,
@@ -33,7 +35,10 @@ pub struct App {
     seen_waiting: std::collections::HashSet<String>,
     awake: Option<std::process::Child>,
     shown: Option<String>,
-    changes_at: std::time::Instant,
+    git_project: Option<String>,
+    changes_at: Option<Instant>,
+    changes_job: Option<(String, GitSlot<Vec<FileChange>>)>,
+    git_job: Option<(String, Option<String>, GitSlot<String>)>,
     providers: Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>,
     terminal_cmd: Option<String>,
     focus_composer: bool,
@@ -44,9 +49,10 @@ pub struct App {
     md: egui_commonmark::CommonMarkCache,
     /// The focused thread as of `rev`, re-cloned only when it changes.
     focused: Option<(u64, Thread)>,
+    shot_image: Option<Arc<egui::ColorImage>>,
     changes: Option<Result<Vec<FileChange>, String>>,
     commit_msg: String,
-    git_note: Option<Result<String, String>>,
+    git_note: Option<(String, Result<String, String>)>,
     terminal: Option<crate::terminal::Terminal>,
     quitting: bool,
     first_frame: bool,
@@ -80,7 +86,10 @@ impl App {
             seen_waiting: Default::default(),
             awake: None,
             shown: None,
-            changes_at: std::time::Instant::now(),
+            git_project: None,
+            changes_at: None,
+            changes_job: None,
+            git_job: None,
             providers: Default::default(),
             terminal_cmd: None,
             focus_composer: true,
@@ -90,6 +99,7 @@ impl App {
             expanded: HashSet::new(),
             md: Default::default(),
             focused: None,
+            shot_image: None,
             changes: None,
             commit_msg: String::new(),
             git_note: None,
@@ -118,7 +128,6 @@ impl App {
     fn select_project(&mut self, id: String) {
         if self.project.as_deref() != Some(&id) {
             self.terminal = None;
-            self.changes = None;
         }
         self.project = Some(id);
         self.thread = None;
@@ -153,7 +162,7 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{KeyboardShortcut as K, Modifiers as M};
-        let terminal_focused = self.terminal.as_ref().is_some_and(|t| t.focused);
+        let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
         let settings = ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::Comma)));
         if settings {
             self.toggle_settings();
@@ -166,7 +175,7 @@ impl App {
                 i.consume_shortcut(&K::new(M::COMMAND, Key::J)),
                 i.consume_shortcut(&K::new(M::CTRL, Key::Backtick)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::Enter)),
-                !terminal_focused && i.consume_key(M::NONE, Key::Escape),
+                (self.show_settings || !terminal_focused) && i.consume_key(M::NONE, Key::Escape),
             )
         });
         if n {
@@ -198,9 +207,6 @@ impl App {
 
     fn toggle_settings(&mut self) {
         self.show_settings = !self.show_settings;
-        if self.show_settings {
-            check_providers(&self.providers);
-        }
     }
 
     /// Select the next thread (sidebar order, wrapping) that is waiting for an approval.
@@ -232,14 +238,9 @@ impl App {
 
     fn toggle_changes(&mut self) {
         self.show_changes = !self.show_changes;
-        if self.show_changes {
-            self.refresh_changes();
+        if self.show_changes && self.changes_job.is_none() {
+            self.changes_at = None;
         }
-    }
-
-    fn refresh_changes(&mut self) {
-        self.changes = self.project_path().map(|p| crate::git::changes(&p));
-        self.changes_at = std::time::Instant::now();
     }
 }
 
@@ -295,6 +296,13 @@ impl crate::driver::Host for App {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Taken here, once per frame: a discarded pass would otherwise hide the event from `screenshot`.
+        if let Some(img) = raw.events.iter().find_map(|e| match e {
+            egui::Event::Screenshot { image, .. } => Some(image.clone()),
+            _ => None,
+        }) {
+            self.shot_image = Some(img);
+        }
         if let Some(mut d) = self.driver.take() {
             d.tick(self, ctx, raw);
             if self.quitting {
@@ -310,6 +318,9 @@ impl eframe::App for App {
         if std::env::var("LEO_SIZE").is_ok() && self.first_frame {
             if let Some(n) = crate::mac::window_number() {
                 eprintln!("leo: window id {n}");
+            }
+            if self.driver.is_some() {
+                crate::mac::show_for_tests();
             }
         }
         if self.driver.as_ref().is_some_and(|d| !d.done) {
@@ -337,19 +348,30 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let theme = self.core.lock().settings.theme.clone();
         crate::theme::follow_system(&ctx, &theme);
+        let was_settings = self.show_settings;
         self.shortcuts(&ctx);
         self.sidebar(ui);
-        if self.show_changes {
-            // Agents change files under us; re-read at most every 2 s while the panel is open.
-            if self.changes_at.elapsed() > std::time::Duration::from_secs(2) {
-                self.refresh_changes();
-            }
+        if self.show_settings && !was_settings {
+            self.providers = Default::default();
+            check_providers(&self.providers, &ctx);
+        }
+        self.update_git(&ctx);
+        let overlay = ctx.viewport_rect().width() < 900.0;
+        let was_changes = self.show_changes;
+        if self.show_changes && !self.show_settings && !overlay {
             self.changes_panel(ui);
         }
         if self.show_terminal {
             self.terminal_drawer(ui);
         }
+        let changes_bottom = ui.available_rect_before_wrap().bottom();
         egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| self.main(ui));
+        if self.show_changes && !self.show_settings && overlay {
+            self.changes_overlay(&ctx, changes_bottom);
+        }
+        if self.show_changes != was_changes {
+            ctx.request_repaint();
+        }
         if self.first_frame {
             self.first_frame = false;
             if let Some(t0) = std::env::var("LEO_T0").ok().and_then(|v| v.parse::<u128>().ok()) {
@@ -369,13 +391,7 @@ impl eframe::App for App {
 impl App {
     fn screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.shot.clone() else { return };
-        let got = ctx.input(|i| {
-            i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
-        if let Some(img) = got {
+        if let Some(img) = self.shot_image.take() {
             let [w, h] = img.size;
             let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
             for p in &img.pixels {

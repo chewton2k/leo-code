@@ -48,7 +48,11 @@ impl Terminal {
         if pressed && let Some(p) = pos {
             self.focused = rect.contains(p);
         }
-        let palette = ColorPalette { background: "#0f0f10".into(), foreground: "#ededed".into(), ..Default::default() };
+        let palette = ColorPalette {
+            background: if ui.ctx().theme() == egui::Theme::Light { "#f4f2ec" } else { "#141311" }.into(),
+            foreground: egui::ecolor::HexColor::Hex6(theme::p().text).to_string(),
+            ..Default::default()
+        };
         let view = TerminalView::new(ui, backend)
             .set_focus(self.focused)
             .set_size(size)

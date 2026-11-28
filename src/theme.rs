@@ -37,7 +37,7 @@ const DARK: Palette = Palette {
     code_bg: Color32::from_rgb(0x26, 0x25, 0x22),
     text: Color32::from_rgb(0xe9, 0xe7, 0xe2),
     muted: Color32::from_rgb(0xaa, 0xa6, 0x9e),
-    faint: Color32::from_rgb(0x8f, 0x8b, 0x83),
+    faint: Color32::from_rgb(0x9c, 0x98, 0x8f),
     line: Color32::from_rgb(0x34, 0x32, 0x2f),
     agent: Color32::from_rgb(0xb4, 0xcf, 0xe7),
     good: Color32::from_rgb(0x8d, 0xb8, 0x98),
@@ -56,7 +56,7 @@ const LIGHT: Palette = Palette {
     text: Color32::from_rgb(0x1c, 0x1c, 0x1a),
     muted: Color32::from_rgb(0x5c, 0x5b, 0x56),
     faint: Color32::from_rgb(0x69, 0x68, 0x63),
-    line: Color32::from_rgb(0xe9, 0xe7, 0xe2),
+    line: Color32::from_rgb(0xdc, 0xd9, 0xd1),
     agent: Color32::from_rgb(0x3f, 0x6d, 0x97),
     good: Color32::from_rgb(0x3a, 0x6f, 0x4c),
     bad: Color32::from_rgb(0xa1, 0x4a, 0x41),
@@ -133,7 +133,11 @@ pub fn install(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Name("icons".into()), vec!["phosphor".into()]);
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "inter".into());
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "jbmono".into());
-    let fallback: Vec<String> = fonts.families[&FontFamily::Proportional].iter().skip(1).cloned().collect();
+    if let Ok(data) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
+        fonts.font_data.insert("apple-symbols".into(), Arc::new(FontData::from_owned(data)));
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("apple-symbols".into());
+    }
+    let fallback = fonts.families[&FontFamily::Proportional].clone();
     for (family, first) in [("writing", "instrument"), ("medium", "instrument-medium"), ("voice", "newsreader")] {
         let mut list = vec![first.to_string()];
         list.extend(fallback.iter().cloned());
