@@ -192,6 +192,12 @@ pub struct Thread {
     /// Files this thread edited, project-relative where possible; Bash writes are not seen.
     #[serde(default)]
     pub touched_paths: Vec<String>,
+    /// Read-only worker: no edits, shell limited to readers.
+    #[serde(default)]
+    pub scout: bool,
+    /// Why this worker moved to the other provider, shown on its card.
+    #[serde(default)]
+    pub routed_note: Option<String>,
     /// Bumped on every mutable access, so the UI re-clones a transcript only when it changed.
     #[serde(skip)]
     pub rev: u64,
@@ -241,6 +247,8 @@ impl Thread {
             last_active: self.last_active,
             context_tokens: self.context_tokens,
             touched_paths: self.touched_paths.clone(),
+            scout: self.scout,
+            routed_note: self.routed_note.clone(),
             rev: self.rev,
             items: Vec::new(),
             loaded: self.loaded,
@@ -499,6 +507,8 @@ mod tests {
                 last_active: 0,
                 context_tokens: 0,
                 touched_paths: vec![],
+                scout: false,
+                routed_note: None,
                 rev: 0,
                 items: vec![],
                 loaded: true,
@@ -534,6 +544,8 @@ mod tests {
                 last_active: 0,
                 context_tokens: 0,
                 touched_paths: vec![],
+                scout: false,
+                routed_note: None,
                 rev: 0,
                 items: vec![],
                 loaded: true,

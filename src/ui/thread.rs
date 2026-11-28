@@ -573,7 +573,7 @@ impl App {
 
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
         let latest = self.core.child_line(child);
-        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len()));
+        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone()));
         let shared: Vec<(&str, &[String])> = self.overlaps.iter().filter_map(|o| o.other(child).map(|n| (short(n), o.paths.as_slice()))).collect();
         let overlap = shared.first().map(|(name, paths)| {
             let hover: Vec<String> = shared.iter().map(|(n, ps)| format!("{n}: {}", ps.join(", "))).collect();
@@ -611,7 +611,7 @@ impl App {
                         ui.label(tag(word));
                         dot(ui, *color);
                     }
-                    let (emoji, name) = c.as_ref().map_or(("", ""), |(_, _, name, _)| name.split_once(' ').unwrap_or(("", name)));
+                    let (emoji, name) = c.as_ref().map_or(("", ""), |(_, _, name, ..)| name.split_once(' ').unwrap_or(("", name)));
                     ui.add_space(8.0);
                     ui.label(tag(&format!("{name} · {}", item.detail)));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -632,6 +632,9 @@ impl App {
                 });
             } else if !latest.is_empty() {
                 ui.add(egui::Label::new(tag(&latest)).truncate());
+            }
+            if let Some(note) = c.as_ref().and_then(|c| c.4.as_ref()) {
+                ui.label(tag(note));
             }
             if edited > 0 {
                 ui.horizontal(|ui| {

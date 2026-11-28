@@ -2,6 +2,7 @@
 //! (the agent is told why), destructive or hard-to-undo ones wait for a person, everything else runs.
 //! Commands also run inside the provider's OS sandbox; this is the second layer.
 
+use crate::state::Thread;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -73,7 +74,7 @@ impl Verdict {
         }
     }
     /// The stricter of two verdicts.
-    fn max(self, other: Verdict) -> Verdict {
+    pub fn max(self, other: Verdict) -> Verdict {
         if other.rank() > self.rank() { other } else { self }
     }
 }
@@ -374,10 +375,83 @@ pub fn judge(tool: &str, input: &Value, project: &str) -> Verdict {
     }
 }
 
+/// One command segment of a scout worker: a bare reader name, no flag that executes or writes.
+fn reader(segment: &str) -> bool {
+    let words: Vec<&str> = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).map(|w| w.trim_matches(['\'', '"'])).collect();
+    let Some((name, args)) = words.split_first() else { return true };
+    match *name {
+        "ls" | "cat" | "head" | "tail" | "wc" | "grep" => true,
+        "rg" => !args.iter().any(|a| a.starts_with("--pre")),
+        "find" => !args.iter().any(|a| matches!(*a, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprint" | "-fprint0" | "-fprintf" | "-fls")),
+        "git" => {
+            matches!(args.first(), Some(&("status" | "log" | "diff" | "show"))) && !args.iter().any(|a| a.starts_with("--ou") || a.starts_with("--ext"))
+        }
+        _ => false,
+    }
+}
+
+/// An allowlist that fails closed: every segment is a reader and nothing redirects or substitutes.
+fn read_only(cmd: &str) -> bool {
+    !cmd.contains(['>', '<', '`']) && !cmd.contains("$(") && !cmd.contains("${") && shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n')).all(reader)
+}
+
+/// `judge` plus the rules of the thread's role: leads delegate only through leo, scouts only read.
+pub fn judge_for(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdict {
+    let role = match tool {
+        "Agent" | "Task" if !t.is_worker() => Verdict::Block("starts a subagent outside leo's workers; delegate with leo_run instead"),
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" if t.scout => Verdict::Block("edits files, and this worker is read-only"),
+        "Bash" if t.scout && !read_only(input["command"].as_str().unwrap_or("")) => {
+            Verdict::Block("is not a read-only command, and this worker is read-only")
+        }
+        _ => Verdict::Allow,
+    };
+    role.max(judge(tool, input, project))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn thread(parent: Option<&str>, scout: bool) -> Thread {
+        let mut t: Thread = serde_json::from_value(json!({
+            "id": "t", "project": "p", "parent": parent, "title": "", "provider": "claude", "model": "default", "status": "Idle"
+        }))
+        .unwrap();
+        t.scout = scout;
+        t
+    }
+
+    #[test]
+    fn leads_cannot_start_subagents() {
+        let (lead, worker) = (thread(None, false), thread(Some("x"), false));
+        for tool in ["Agent", "Task"] {
+            assert_eq!(kind(judge_for(&lead, tool, &json!({}), "/tmp")), "block", "{tool}");
+            assert_eq!(judge_for(&worker, tool, &json!({}), "/tmp"), Verdict::Allow, "{tool}");
+        }
+        assert_eq!(judge_for(&lead, "Read", &json!({}), "/tmp"), Verdict::Allow);
+    }
+
+    #[test]
+    fn scouts_only_read() {
+        let scout = thread(Some("x"), true);
+        let bash = |c: &str| kind(judge_for(&scout, "Bash", &json!({"command": c}), "/tmp"));
+        for ok in ["ls -la", "cat a.rs | head -5", "rg -n foo src && git status", "git log --oneline -5", "git diff HEAD~1", "find . -name '*.rs'", "grep -rn x ."] {
+            assert_eq!(bash(ok), "allow", "{ok}");
+        }
+        for bad in [
+            "sed -i s/a/b/ f", "tee out.txt", "cp a b", "python -c 'print(1)'", "npm i left-pad", "echo hi > f", "ls; rm x", "ls | xargs rm", "cat <(rm x)",
+            "ls $(touch x)", "ls `touch x`", "find . -exec rm {} +", "find . -delete", "git commit -m x", "git -C . status", "git diff --output=f", "git show --ext-diff",
+            "rg --pre sh x", "/tmp/ls", "FOO=1 ls", "bash -c ls",
+        ] {
+            assert_eq!(bash(bad), "block", "{bad}");
+        }
+        for tool in ["Write", "Edit", "MultiEdit", "NotebookEdit"] {
+            assert_eq!(kind(judge_for(&scout, tool, &json!({"file_path": "/tmp/a"}), "/tmp")), "block", "{tool}");
+        }
+        let plain = thread(Some("x"), false);
+        assert_eq!(judge_for(&plain, "Bash", &json!({"command": "sed -i s/a/b/ f"}), "/tmp"), Verdict::Allow);
+    }
 
     struct Project(PathBuf);
     impl Project {

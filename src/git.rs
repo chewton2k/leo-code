@@ -148,6 +148,19 @@ pub fn remove_worktree(repo: &str, path: &str) -> Result<(), String> {
     git(repo, &["worktree", "remove", "--force", path]).map(drop)
 }
 
+/// (uncommitted paths incl. untracked, commits not reachable from the repo's HEAD) in a worktree.
+pub fn worktree_counts(repo: &str, path: &str) -> Result<(usize, usize), String> {
+    let dirty = git(path, &["status", "--porcelain", "--untracked-files=all"])?.lines().count();
+    let base = git(repo, &["rev-parse", "HEAD"])?;
+    let ahead = git(path, &["rev-list", "--count", &format!("{}..HEAD", base.trim())])?;
+    Ok((dirty, ahead.trim().parse().map_err(|_| format!("unreadable commit count {ahead:?}"))?))
+}
+
+/// (dirty, ahead) of a worktree; callers treat an error as dirty so nothing unlanded is deleted.
+pub fn worktree_state(repo: &str, path: &str) -> Result<(bool, usize), String> {
+    worktree_counts(repo, path).map(|(dirty, ahead)| (dirty > 0, ahead))
+}
+
 pub fn create_pr(cwd: &str) -> Result<String, String> {
     git(cwd, &["push", "-u", "origin", "HEAD"])?;
     let out = Command::new("gh")
@@ -223,6 +236,26 @@ mod tests {
         remove_worktree(d, &path).unwrap();
         assert!(!std::path::Path::new(&path).exists());
         assert!(add_worktree(std::env::temp_dir().join(format!("leo-nope-{}", uuid::Uuid::new_v4())).to_str().unwrap(), "x").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worktree_state_counts_dirty_and_ahead_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("leo-ws-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let run = |cwd: &str, a: &[&str]| assert!(Command::new("git").args(a).current_dir(cwd).output().unwrap().status.success(), "{a:?}");
+        run(d, &["init", "-q"]);
+        run(d, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+        let (path, _) = add_worktree(d, "fox-1").unwrap();
+        assert_eq!(worktree_state(d, &path), Ok((false, 0)));
+        std::fs::write(std::path::Path::new(&path).join("w.txt"), "x").unwrap();
+        assert_eq!(worktree_counts(d, &path), Ok((1, 0)));
+        run(&path, &["add", "-A"]);
+        run(&path, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "work"]);
+        assert_eq!(worktree_state(d, &path), Ok((false, 1)));
+        assert!(worktree_state(d, "/nonexistent-leo-path").is_err());
+        remove_worktree(d, &path).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

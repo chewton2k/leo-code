@@ -181,8 +181,10 @@ const API: &str = r#"declare const leo: {
    *  verified summary of files touched, the error and what was tried.
    *  A key reuses a still-active worker under this lead. isolate: true runs the worker in its
    *  own git worktree and branch (see branch on its Result), for workers that edit files in
-   *  parallel; you merge their branches afterwards with git. {provider_hint} */
-  delegate(o: { task: string; tier?: "small" | "medium" | "large"; key?: string; isolate?: boolean{provider_option} }): string;
+   *  parallel; you merge their branches afterwards with git. scout: true makes a read-only
+   *  worker (no edits, shell limited to ls, cat, rg, grep, head, tail, wc, find, git status/log/diff/show).
+   *  {provider_hint} */
+  delegate(o: { task: string; tier?: "small" | "medium" | "large"; key?: string; isolate?: boolean; scout?: boolean{provider_option} }): string;
   /** Block until the worker finishes, needs a newly reported approval, or `seconds` pass.
    *  The default is 600 seconds, limited by the remaining tool deadline.
    *  With {format: "json"}, json holds the worker's final text parsed as JSON when it parses. */
@@ -196,7 +198,8 @@ const API: &str = r#"declare const leo: {
   /** Stop a worker and its own workers. */
   cancel(id: string): void;
 };
-type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[] };
+type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[] };
+// dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
 // touched lists files the worker edited (Bash writes are not seen). overlaps lists files another of your workers also edited; check it before merging and serialize or reconcile those.
 // Errors thrown by leo methods have a boolean retryable property.
 declare function print(...values: unknown[]): void;"#;
@@ -226,7 +229,7 @@ fn tool_definition(settings: &Settings) -> Value {
     })
 }
 
-fn route<'a>(tier: &str, provider: Option<Provider>, codex_model: &'a str) -> Result<(Provider, &'a str, &'static str), String> {
+pub(crate) fn route<'a>(tier: &str, provider: Option<Provider>, codex_model: &'a str) -> Result<(Provider, &'a str, &'static str), String> {
     Ok(match (tier, provider) {
         ("small", None | Some(Provider::Codex)) => (Provider::Codex, codex_model, if codex_model == "default" { "low" } else { "high" }),
         ("medium", Some(Provider::Codex)) => (Provider::Codex, codex_model, "medium"),
@@ -242,18 +245,29 @@ fn use_claude_fallback(routed: Provider, forced: Option<Provider>, used_percent:
     threshold > 0 && routed == Provider::Codex && forced.is_none() && used_percent.is_some_and(|used| used >= threshold as f64)
 }
 
-fn codex_tier_model(core: &Core, tier: &str) -> String {
-    let (class, names) = match tier {
-        "small" => ("small", &["luna", "terra"][..]),
-        "medium" => ("mid", &["sol"][..]),
-        "large" => ("top", &["astra"][..]),
+/// The Codex model for a tier: the server's live pick, else the first listed id naming the tier.
+pub(crate) fn tier_model(tier: &str, live: String, listed: &[(String, String)]) -> String {
+    let names = match tier {
+        "small" => &["luna", "terra"][..],
+        "medium" => &["sol"][..],
+        "large" => &["astra"][..],
         _ => unreachable!("tier validated by route"),
     };
-    let live = codex_model(core, class);
     if live != "default" {
         return live;
     }
-    core.lock().codex_models.iter().find(|(id, _)| names.iter().any(|name| id.contains(*name))).map(|(id, _)| id.clone()).unwrap_or(live)
+    listed.iter().find(|(id, _)| names.iter().any(|name| id.contains(*name))).map(|(id, _)| id.clone()).unwrap_or(live)
+}
+
+fn codex_tier_model(core: &Core, tier: &str) -> String {
+    let class = match tier {
+        "small" => "small",
+        "medium" => "mid",
+        "large" => "top",
+        _ => unreachable!("tier validated by route"),
+    };
+    let live = codex_model(core, class);
+    tier_model(tier, live, &core.lock().codex_models)
 }
 
 fn worker_route(core: &Core, tier: &str, provider: Option<Provider>) -> Result<(Provider, String, &'static str, Option<String>), String> {
@@ -299,6 +313,7 @@ fn delegate(
     provider: Option<Provider>,
     key: Option<&str>,
     isolate: bool,
+    scout: bool,
 ) -> Result<(String, Option<String>), HostError> {
     if task.trim().is_empty() {
         return Err("task is empty".to_string().into());
@@ -346,7 +361,7 @@ fn delegate(
         match crate::git::add_worktree(&repo, &format!("{slug}-{}", &child[..6])) {
             Ok((path, _)) => Some(path),
             Err(e) => {
-                core.delete(&child);
+                core.delete_anyway(&child);
                 return Err(format!("could not create a worktree for this worker: {e}").into());
             }
         }
@@ -357,6 +372,7 @@ fn delegate(
         t.effort = Some(effort.into());
         t.tier = Some(tier.into());
         t.cwd = worktree;
+        t.scout = scout;
     });
     core.log_event("delegate", parent, json!({"child": child, "provider": prov.name(), "tier": tier, "isolate": isolate}));
     core.edit(parent, |t| {
@@ -481,7 +497,7 @@ fn wait_ids(
     }
     // Leave room for newlines when the results are joined.
     let cap = ((RETURN_CAP + 1) / ids.len().max(1)).saturating_sub(1);
-    let results = |st: &State| ids.iter().map(|id| result_of(st, id, cap, json)).collect();
+    let results = |st: &State| -> Vec<Value> { ids.iter().map(|id| result_of(st, id, cap, json)).collect() };
     let mut ready = None;
     core.wait_until(wait_timeout(seconds, deadline.saturating_duration_since(Instant::now())), |st| {
         if ready.is_none() && (ids.iter().all(|id| st.thread(id).is_none_or(|t| !t.busy())) || new_approval(st, coordination, ids)) {
@@ -489,11 +505,29 @@ fn wait_ids(
         }
         ready.is_some()
     });
-    Ok(ready.unwrap_or_else(|| {
+    let mut out = ready.unwrap_or_else(|| {
         let st = core.lock();
         new_approval(&st, coordination, ids);
         results(&st)
-    }))
+    });
+    add_worktree_state(core, &mut out);
+    Ok(out)
+}
+
+/// `dirty` and `ahead` for finished isolated workers. Runs git, so never call it with the state lock held;
+/// a worktree git cannot read reports dirty.
+fn add_worktree_state(core: &Core, results: &mut [Value]) {
+    for r in results.iter_mut().filter(|r| r.get("branch").is_some() && matches!(r["status"].as_str(), Some("done" | "failed" | "cancelled"))) {
+        let at = {
+            let st = core.lock();
+            let t = r["id"].as_str().and_then(|id| st.thread(id));
+            t.and_then(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?)))
+        };
+        let Some((repo, path)) = at else { continue };
+        let (dirty, ahead) = crate::git::worktree_state(&repo, &path).unwrap_or((true, 0));
+        r["dirty"] = dirty.into();
+        r["ahead"] = ahead.into();
+    }
 }
 
 fn push_log(logs: &Mutex<Vec<String>>, text: &str) {
@@ -550,8 +584,9 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
                 };
                 let tier = v.get("tier").map_or(Some(DEFAULT_TIER), Value::as_str).ok_or_else(|| "tier must be a string".to_string())?;
                 let isolate = v["isolate"].as_bool().unwrap_or(false);
+                let scout = v["scout"].as_bool().unwrap_or(false);
                 let (id, redirect) =
-                    delegate(&c, &shared, &t, v["task"].as_str().unwrap_or_default(), tier, provider, v["key"].as_str(), isolate)?;
+                    delegate(&c, &shared, &t, v["task"].as_str().unwrap_or_default(), tier, provider, v["key"].as_str(), isolate, scout)?;
                 if let Some(text) = redirect {
                     push_log(&l, &text);
                 }
@@ -576,7 +611,10 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
                 let id = v.as_str().unwrap_or_default();
                 owned_child(&c, &t, id)?;
                 c.ensure_loaded(id);
-                Ok(result_of(&c.lock(), id, FINAL_CAP, false))
+                let mut out = [result_of(&c.lock(), id, FINAL_CAP, false)];
+                add_worktree_state(&c, &mut out);
+                let [out] = out;
+                Ok(out)
             })),
         )?;
         let (c, t) = (core.clone(), thread.to_string());

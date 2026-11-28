@@ -84,6 +84,17 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         }
         settings["idleCompaction"] = json!(prefs.compact_cold);
     }
+    // Leads delegate only through leo (the tool is `Agent`, once `Task`); scouts cannot edit.
+    let denied = if !t.is_worker() {
+        Some("Agent,Task")
+    } else if t.scout {
+        Some("Write,Edit,MultiEdit,NotebookEdit")
+    } else {
+        None
+    };
+    if let Some(tools) = denied {
+        a.extend(["--disallowedTools".into(), tools.into()]);
+    }
     a.extend(["--settings".into(), settings.to_string()]);
     a
 }
@@ -308,13 +319,13 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 });
             }
             Ev::Permission { request, name, input } => {
-                let cwd = {
+                let (cwd, who) = {
                     let st = core.lock();
                     let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { continue };
                     if t.status == Status::Stopping {
                         continue;
                     }
-                    thread_dir(&st, t)
+                    (thread_dir(&st, t), t.summary())
                 };
                 if name == "AskUserQuestion" {
                     let msg = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
@@ -322,7 +333,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     let _ = proc.write(&deny_response(&request, msg));
                     continue;
                 }
-                match crate::gate::judge(&name, &input, &cwd) {
+                match crate::gate::judge_for(&who, &name, &input, &cwd) {
                     crate::gate::Verdict::Allow => {
                         core.log_event("approval", id, json!({"how": "auto", "rule": name}));
                         let _ = proc.write(&permission_response(&request, true, Some(&input)));
@@ -734,6 +745,8 @@ mod tests {
             last_active: 0,
             context_tokens: 0,
             touched_paths: vec![],
+            scout: false,
+            routed_note: None,
             rev: 0,
             items: vec![],
             loaded: true,
@@ -753,6 +766,18 @@ mod tests {
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert!(settings.get("promptCacheTtl").is_none());
         assert!(settings.get("idleCompaction").is_none());
+    }
+
+    #[test]
+    fn leads_cannot_spawn_subagents_and_scouts_cannot_edit() {
+        let denied = |t: &Thread| args(t, &Settings::default(), None, false).windows(2).find(|w| w[0] == "--disallowedTools").map(|w| w[1].clone());
+        let mut lead = worker();
+        lead.parent = None;
+        assert_eq!(denied(&lead).as_deref(), Some("Agent,Task"));
+        assert_eq!(denied(&worker()), None);
+        let mut scout = worker();
+        scout.scout = true;
+        assert_eq!(denied(&scout).as_deref(), Some("Write,Edit,MultiEdit,NotebookEdit"));
     }
 
     #[test]

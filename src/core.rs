@@ -309,6 +309,8 @@ impl Core {
                 last_active: 0,
                 context_tokens: 0,
                 touched_paths: vec![],
+                scout: false,
+                routed_note: None,
                 rev: 0,
                 items: vec![],
                 loaded: true,
@@ -628,17 +630,58 @@ impl Core {
         });
     }
 
-    /// Stop and forget a project and all its threads. The folder on disk is never touched.
-    pub fn remove_project(self: &Arc<Self>, project: &str) {
-        let tops: Vec<String> = self.lock().threads.iter().filter(|t| t.project == project && t.parent.is_none()).map(|t| t.id.clone()).collect();
-        for id in tops {
-            self.delete(&id);
+    /// Stop and forget a project and all its threads, unless a worker's worktree holds unlanded work.
+    /// The folder on disk is never touched. Runs git: call it off the UI thread.
+    pub fn remove_project(self: &Arc<Self>, project: &str) -> Result<(), String> {
+        let tops = self.project_tops(project);
+        for id in &tops {
+            self.cancel(id);
+        }
+        self.unlanded(&tops)?;
+        self.remove_project_anyway(project);
+        Ok(())
+    }
+
+    pub fn remove_project_anyway(self: &Arc<Self>, project: &str) {
+        for id in self.project_tops(project) {
+            self.delete_anyway(&id);
         }
         self.update(|st| {
             st.threads.retain(|t| t.project != project);
             st.projects.retain(|p| p.id != project);
             self.store.save_meta(st);
         });
+    }
+
+    fn project_tops(&self, project: &str) -> Vec<String> {
+        self.lock().threads.iter().filter(|t| t.project == project && t.parent.is_none()).map(|t| t.id.clone()).collect()
+    }
+
+    /// Err naming every worktree of `tops` and their workers that has uncommitted changes or unmerged
+    /// commits; a worktree git cannot read counts as unlanded, so nothing is deleted on a guess.
+    fn unlanded(&self, tops: &[String]) -> Result<(), String> {
+        let worktrees: Vec<(String, String)> = {
+            let st = self.lock();
+            let ids: Vec<String> = tops.iter().flat_map(|t| st.descendants(t).into_iter().chain([t.clone()])).collect();
+            st.threads
+                .iter()
+                .filter(|t| ids.contains(&t.id))
+                .filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?)))
+                .filter(|(_, path)| std::path::Path::new(path).exists())
+                .collect()
+        };
+        let found: Vec<String> = worktrees
+            .iter()
+            .filter_map(|(repo, path)| {
+                let branch = format!("leo/{}", std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy());
+                match crate::git::worktree_counts(repo, path) {
+                    Ok((0, 0)) => None,
+                    Ok((dirty, ahead)) => Some(format!("{dirty} uncommitted changes / {ahead} unmerged commits in {branch}")),
+                    Err(e) => Some(format!("could not check {branch} for unsaved work: {e}")),
+                }
+            })
+            .collect();
+        if found.is_empty() { Ok(()) } else { Err(found.join("; ")) }
     }
 
     /// Archive or restore a thread together with its workers.
@@ -655,8 +698,17 @@ impl Core {
         });
     }
 
-    /// Stop and permanently remove a thread, its workers and their transcripts.
-    pub fn delete(self: &Arc<Self>, thread: &str) {
+    /// Stop and remove a thread, its workers and their transcripts, unless a worktree holds unlanded
+    /// work (nothing is removed then). Runs git: call it off the UI thread.
+    pub fn delete(self: &Arc<Self>, thread: &str) -> Result<(), String> {
+        self.cancel(thread);
+        self.unlanded(&[thread.to_string()])?;
+        self.delete_anyway(thread);
+        Ok(())
+    }
+
+    /// `delete` without the unlanded-work check.
+    pub fn delete_anyway(self: &Arc<Self>, thread: &str) {
         self.cancel(thread);
         let worktrees = self.update(|st| {
             let mut ids = st.descendants(thread);
@@ -833,11 +885,14 @@ impl Core {
 
     fn finish_turn(&self, thread: &str, turn: u64, end: TurnEnd) -> Option<TurnStart> {
         let focus = self.focus.lock().unwrap().clone();
+        // Read before the state lock: reap_idle takes the codex slot first, then the state.
+        let live = ["small", "mid", "top"].map(|class| crate::codex::codex_model(self, class));
         self.update(|st| {
             if !st.thread(thread).is_some_and(|t| t.active_turn(turn)) {
                 return None;
             }
-            let claude_on = st.settings.claude.enabled;
+            let (claude_on, codex_on) = (st.settings.claude.enabled, st.settings.codex.enabled);
+            let listed = if codex_on { st.codex_models.clone() } else { vec![] };
             let mut codex_spent = false;
             let t = st.thread_mut(thread).unwrap();
             let end = if t.status == Status::Stopping {
@@ -903,14 +958,39 @@ impl Core {
                 // A worker whose Codex plan ran out moves to Claude and starts its task over, so the
                 // lead's wait on the same id still gets an answer.
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why)
-                    if t.is_worker() && t.provider == Provider::Codex && claude_on && why.to_lowercase().contains("usage limit") =>
+                    if t.is_worker()
+                        && t.provider == Provider::Codex
+                        && claude_on
+                        && t.routed_note.is_none()
+                        && why.to_lowercase().contains("usage limit") =>
                 {
                     codex_spent = true;
                     let (model, effort) = claude_for_tier(t.tier.as_deref().unwrap_or("medium"));
                     let task = t.items.iter().find(|i| i.kind == Kind::User).map(|i| i.text.clone()).unwrap_or_default();
                     t.items.push(Item::new(Kind::Notice, "Codex hit its usage limit, so this task moved to Claude"));
+                    t.routed_note = Some("Codex hit its usage limit; moved to Claude".into());
                     t.provider = Provider::Claude;
                     t.model = model.into();
+                    t.effort = Some(effort.into());
+                    t.session = None;
+                    let start = begin_turn(t, task);
+                    self.log_turn_start(t, false);
+                    Some(start)
+                }
+                // The same move the other way, once per worker so two spent plans do not ping-pong.
+                TurnEnd::Failed(why) | TurnEnd::SendFailed(why)
+                    if t.is_worker()
+                        && t.provider == Provider::Claude
+                        && codex_on
+                        && t.routed_note.is_none()
+                        && why.to_lowercase().contains("usage limit") =>
+                {
+                    let (model, effort) = codex_for_tier(t.tier.as_deref().unwrap_or("medium"), &live, &listed);
+                    let task = t.items.iter().find(|i| i.kind == Kind::User).map(|i| i.text.clone()).unwrap_or_default();
+                    t.items.push(Item::new(Kind::Notice, "Claude hit its usage limit, so this task moved to Codex"));
+                    t.routed_note = Some("Claude hit its usage limit; moved to Codex".into());
+                    t.provider = Provider::Codex;
+                    t.model = model;
                     t.effort = Some(effort.into());
                     t.session = None;
                     let start = begin_turn(t, task);
@@ -1054,6 +1134,19 @@ fn claude_for_tier(tier: &str) -> (&'static str, &'static str) {
         "large" => ("claude-opus-5-5", "high"),
         _ => ("claude-sonnet-5-5", "medium"),
     }
+}
+
+/// Codex's model and effort for a delegation tier (the tier table and model picks of mcp.rs).
+/// `live` holds the server's small, mid and top picks; `listed` is the model list.
+fn codex_for_tier(tier: &str, live: &[String; 3], listed: &[(String, String)]) -> (String, &'static str) {
+    let (tier, pick) = match tier {
+        "small" => ("small", 0),
+        "large" => ("large", 2),
+        _ => ("medium", 1),
+    };
+    let model = crate::mcp::tier_model(tier, live[pick].clone(), listed);
+    let effort = crate::mcp::route(tier, Some(Provider::Codex), &model).map_or("medium", |r| r.2);
+    (model, effort)
 }
 
 fn start_turn(t: &mut Thread, text: String) -> TurnStart {
@@ -1348,7 +1441,7 @@ pub(crate) mod tests {
         core.rename_project(&project, " Acme ");
         core.set_project_archived(&project, true);
         assert!(core.lock().project(&project).is_some_and(|p| p.name == "Acme" && p.archived));
-        core.remove_project(&project);
+        core.remove_project(&project).unwrap();
         let st = core.lock();
         assert!(st.projects.is_empty() && st.threads.is_empty());
         assert!(std::path::Path::new("/tmp").exists());
@@ -1369,10 +1462,142 @@ pub(crate) mod tests {
         assert!(core.lock().thread(&worker).unwrap().archived);
         core.rename(&id, "  Renamed  ");
         assert_eq!(core.lock().thread(&id).unwrap().title, "Renamed");
-        core.delete(&id);
+        core.delete(&id).unwrap();
         core.store.flush();
         assert!(core.lock().threads.is_empty());
         assert!(!file.exists());
+    }
+
+    fn git_in(cwd: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(cwd).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+    }
+
+    /// A git project with a lead and one isolated worker; the repo lives inside the test dir.
+    fn isolated_worker(dir: &TestDir) -> (Arc<Core>, String, String, String) {
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let project = core.open_project(repo.to_str().unwrap());
+        let lead = core.new_thread(&project, Provider::Claude, "default", None);
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+        let (path, _) = crate::git::add_worktree(repo.to_str().unwrap(), "fox-1").unwrap();
+        core.edit(&worker, |t| t.cwd = Some(path.clone()));
+        (core, lead, worker, path)
+    }
+
+    fn gone(path: &str) -> bool {
+        (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            !std::path::Path::new(path).exists()
+        })
+    }
+
+    #[test]
+    fn dirty_or_ahead_worktree_survives_delete_until_forced() {
+        let dir = TestDir::new();
+        let (core, lead, worker, path) = isolated_worker(&dir);
+        std::fs::write(std::path::Path::new(&path).join("w.txt"), "x").unwrap();
+        let err = core.delete(&lead).unwrap_err();
+        assert_eq!(err, "1 uncommitted changes / 0 unmerged commits in leo/fox-1");
+        assert!(core.lock().thread(&worker).is_some() && std::path::Path::new(&path).exists());
+        git_in(std::path::Path::new(&path), &["add", "-A"]);
+        git_in(std::path::Path::new(&path), &["commit", "-q", "-m", "work"]);
+        assert_eq!(core.delete(&lead).unwrap_err(), "0 uncommitted changes / 1 unmerged commits in leo/fox-1");
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        assert!(core.remove_project(&project).is_err());
+        assert!(core.lock().project(&project).is_some());
+        core.delete_anyway(&lead);
+        assert!(core.lock().threads.is_empty());
+        assert!(gone(&path));
+    }
+
+    #[test]
+    fn clean_worktree_is_removed_with_its_thread_and_project() {
+        let dir = TestDir::new();
+        let (core, lead, _, path) = isolated_worker(&dir);
+        core.delete(&lead).unwrap();
+        assert!(core.lock().threads.is_empty() && gone(&path));
+        let dir = TestDir::new();
+        let (core, lead, _, path) = isolated_worker(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        core.remove_project(&project).unwrap();
+        assert!(core.lock().projects.is_empty() && gone(&path));
+    }
+
+    #[test]
+    fn a_worktree_git_cannot_read_counts_as_unlanded() {
+        let dir = TestDir::new();
+        let (core, lead, worker, _) = isolated_worker(&dir);
+        let plain = dir.0.join("not-a-worktree");
+        std::fs::create_dir_all(&plain).unwrap();
+        core.edit(&worker, |t| t.cwd = Some(plain.to_str().unwrap().into()));
+        let err = core.delete(&lead).unwrap_err();
+        assert!(err.starts_with("could not check leo/not-a-worktree"), "{err}");
+        assert!(core.lock().thread(&worker).is_some());
+    }
+
+    fn tiered_worker(core: &Arc<Core>, lead: &str, provider: Provider) -> String {
+        let project = core.lock().thread(lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, provider, "default", Some(lead));
+        core.edit(&worker, |t| {
+            t.tier = Some("small".into());
+            t.items.push(Item::new(Kind::User, "Write the tests"));
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        worker
+    }
+
+    #[test]
+    fn claude_worker_out_of_quota_moves_to_codex_once() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        core.update(|st| st.codex_models = vec![("luna-9".into(), "Luna".into())]);
+        let worker = tiered_worker(&core, &lead, Provider::Claude);
+        let start = core.finish_turn(&worker, 1, TurnEnd::Failed("Usage limit reached: Claude usage limit reached, resets 3pm".into()));
+        let (provider, turn, text) = start.expect("the task is sent again");
+        assert_eq!((provider, turn, text.as_str()), (Provider::Codex, 2, "Write the tests"));
+        {
+            let st = core.lock();
+            let t = st.thread(&worker).unwrap();
+            assert_eq!((t.provider, t.model.as_str(), t.effort.as_deref(), t.status), (Provider::Codex, "luna-9", Some("high"), Status::Running));
+            assert_eq!(t.routed_note.as_deref(), Some("Claude hit its usage limit; moved to Codex"));
+            assert!(t.items.iter().any(|i| i.text.contains("moved to Codex")));
+        }
+        core.edit(&worker, |t| t.turn = 2);
+        let again = core.finish_turn(&worker, 2, TurnEnd::Failed("You've hit your usage limit.".into()));
+        assert!(again.is_none(), "no ping-pong");
+        assert_eq!(core.lock().thread(&worker).unwrap().status, Status::Failed);
+    }
+
+    #[test]
+    fn quota_reroute_needs_the_other_provider_and_runs_once_either_way() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        core.update(|st| st.settings.codex.enabled = false);
+        let worker = tiered_worker(&core, &lead, Provider::Claude);
+        assert!(core.finish_turn(&worker, 1, TurnEnd::Failed("Usage limit reached: x".into())).is_none());
+        assert_eq!(core.lock().thread(&worker).unwrap().status, Status::Failed);
+        core.update(|st| st.settings.codex.enabled = true);
+        let worker = tiered_worker(&core, &lead, Provider::Codex);
+        assert!(core.finish_turn(&worker, 1, TurnEnd::Failed("You've hit your usage limit.".into())).is_some());
+        assert_eq!(core.lock().thread(&worker).unwrap().routed_note.as_deref(), Some("Codex hit its usage limit; moved to Claude"));
+        core.edit(&worker, |t| t.turn = 2);
+        assert!(core.finish_turn(&worker, 2, TurnEnd::Failed("Usage limit reached: x".into())).is_none());
+    }
+
+    #[test]
+    fn codex_tier_table_mirrors_the_delegation_routes() {
+        let live = ["live-small".to_string(), "default".to_string(), "default".to_string()];
+        let listed = vec![("x-sol".to_string(), "Sol".to_string()), ("x-astra".to_string(), "Astra".to_string())];
+        assert_eq!(codex_for_tier("small", &live, &listed), ("live-small".to_string(), "high"));
+        assert_eq!(codex_for_tier("medium", &live, &listed), ("x-sol".to_string(), "medium"));
+        assert_eq!(codex_for_tier("large", &live, &listed), ("x-astra".to_string(), "high"));
+        assert_eq!(codex_for_tier("odd", &live, &[]), ("default".to_string(), "medium"));
+        assert_eq!(codex_for_tier("small", &["default".into(), "default".into(), "default".into()], &[]), ("default".to_string(), "low"));
     }
 
     #[test]
@@ -1699,7 +1924,7 @@ pub(crate) mod tests {
         let id = core.new_thread(&project, Provider::Codex, "default", None);
         let (path, _) = crate::git::add_worktree(r, "t-1").unwrap();
         core.edit(&id, |t| t.cwd = Some(path.clone()));
-        core.delete(&id);
+        core.delete(&id).unwrap();
         let gone = (0..100).any(|_| {
             std::thread::sleep(Duration::from_millis(50));
             !std::path::Path::new(&path).exists()

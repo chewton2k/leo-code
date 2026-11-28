@@ -409,6 +409,8 @@ mod tests {
             last_active: 0,
             context_tokens: 0,
             touched_paths: vec![],
+            scout: false,
+            routed_note: None,
             cwd: None,
             rev: 0,
             items: vec![Item::new(Kind::User, "hi"), Item::new(Kind::Approval { request: "7".into(), answer: Some(true) }, "Run")],

@@ -25,6 +25,8 @@ struct ActiveTurn {
     interrupted_id: Option<String>,
     start_unconfirmed: bool,
     early: Vec<Value>,
+    /// fileChange item id -> the paths it edits, to judge its approval request by path.
+    files: HashMap<String, Vec<String>>,
 }
 
 /// One shared `codex app-server` hosts every Codex thread.
@@ -200,7 +202,12 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
     if let Some(g) = graph {
         servers.insert("codegraph".into(), g);
     }
-    json!({"mcp_servers": servers})
+    let mut config = json!({"mcp_servers": servers});
+    if !t.is_worker() {
+        // Leads delegate only through leo: no built-in spawn_agent side door.
+        config["features"] = json!({"multi_agent": false, "multi_agent_v2": false});
+    }
+    config
 }
 
 fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, graph: Option<Value>) -> Value {
@@ -209,7 +216,7 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, grap
         // Commands run in Codex's workspace-write OS sandbox without asking; Codex asks only to
         // leave the sandbox, and leo always shows that to the user.
         "approvalPolicy": "on-request",
-        "sandbox": "workspace-write",
+        "sandbox": if t.scout { "read-only" } else { "workspace-write" },
         "config": thread_config(t, mcp, &user_mcp_servers(), graph),
     });
     if t.model != "default" {
@@ -498,11 +505,33 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         return;
     };
     if bound {
+        note_files(srv, &id, number, v);
         for ev in events(v) {
             apply(core, srv, &id, number, ev);
         }
     } else if v["method"] == "turn/started" {
         interrupt_if_stopping(core, srv, &id, number);
+    }
+}
+
+/// Remember the paths a fileChange item edits, so its approval request can be judged by path.
+fn note_files(srv: &Server, id: &str, number: u64, v: &Value) {
+    let item = &v["params"]["item"];
+    if v["method"] == "item/started"
+        && item["type"] == "fileChange"
+        && let Some(turn) = srv.turns.lock().unwrap().values_mut().find(|t| t.leo_id == id && t.number == number)
+    {
+        turn.files.insert(item["id"].as_str().unwrap_or_default().into(), changed_path_list(item));
+    }
+}
+
+/// The gate's verdict on a file-change approval; paths leo never saw or a session-wide grant need a person.
+fn file_verdict(paths: Option<&[String]>, grant_root: bool, project: &str) -> crate::gate::Verdict {
+    match paths {
+        Some(p) if !p.is_empty() && !grant_root => {
+            p.iter().map(|path| crate::gate::judge("Edit", &json!({"file_path": path}), project)).fold(crate::gate::Verdict::Allow, crate::gate::Verdict::max)
+        }
+        _ => crate::gate::Verdict::Ask("edits files leo cannot see"),
     }
 }
 
@@ -641,7 +670,7 @@ pub enum Ev {
     Edited(Vec<String>),
     Usage { input: u64, cached: u64, output: u64, context: Option<u64> },
     TurnDone { status: String, error: Option<String>, final_text: Option<String> },
-    Approval { request: String, title: String, detail: String },
+    Approval { request: String, title: String, detail: String, item: String, root: bool },
     Unsupported { request: Value },
     Error(String),
     Retry(String),
@@ -720,12 +749,14 @@ pub fn events(v: &Value) -> Vec<Ev> {
             }]
         }
         "item/commandExecution/requestApproval" => {
-            vec![Ev::Approval { request: v["id"].to_string(), title: "Run a command".into(), detail: command_of(p) }]
+            vec![Ev::Approval { request: v["id"].to_string(), title: "Run a command".into(), detail: command_of(p), item: id, root: false }]
         }
         "item/fileChange/requestApproval" => vec![Ev::Approval {
             request: v["id"].to_string(),
             title: "Edit files".into(),
             detail: p["reason"].as_str().unwrap_or("").into(),
+            item: p["itemId"].as_str().unwrap_or_default().into(),
+            root: !p["grantRoot"].is_null(),
         }],
         "serverRequest/resolved" => vec![Ev::Resolved(p["requestId"].to_string())],
         "error" if p["willRetry"] == true => vec![Ev::Retry(p["error"]["message"].as_str().unwrap_or("Codex reported an error").into())],
@@ -807,13 +838,30 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             core.end_turn(id, number, end);
             return;
         }
-        Ev::Approval { request, title, detail } => {
+        Ev::Approval { request, title, detail, item, root } => {
             // Codex asks only to leave its sandbox; the gate still refuses the catastrophic ones outright.
-            let project = {
+            let (project, scout, stopping) = {
                 let st = core.lock();
-                st.thread(id).map(|t| thread_dir(&st, t)).unwrap_or_default()
+                let t = st.thread(id);
+                (t.map(|t| thread_dir(&st, t)).unwrap_or_default(), t.is_some_and(|t| t.scout), t.is_some_and(|t| t.status == Status::Stopping))
             };
-            let verdict = if title == "Run a command" { crate::gate::judge_command(&detail, &project) } else { crate::gate::Verdict::Allow };
+            if scout {
+                core.log_event("approval", id, json!({"how": "scout"}));
+                core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, "Declined: this worker is read-only")));
+                answer(srv, &request, false);
+                return;
+            }
+            let verdict = if title == "Run a command" {
+                crate::gate::judge_command(&detail, &project)
+            } else {
+                let files = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.files.get(&item).cloned());
+                file_verdict(files.as_deref(), root, &project)
+            };
+            if verdict == crate::gate::Verdict::Allow && title != "Run a command" {
+                core.log_event("approval", id, json!({"how": "auto", "rule": "file edit"}));
+                answer(srv, &request, !stopping);
+                return;
+            }
             if let crate::gate::Verdict::Block(why) = verdict {
                 core.log_event("approval", id, json!({"how": "block", "rule": why}));
                 core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, format!("Blocked a command that {why}"))));
@@ -1139,6 +1187,8 @@ mod tests {
             last_active: 0,
             context_tokens: 0,
             touched_paths: vec![],
+            scout: false,
+            routed_note: None,
             rev: 0,
             items: vec![],
             loaded: true,
@@ -1150,6 +1200,115 @@ mod tests {
         let graph = json!({"command": "codegraph", "args": ["serve", "--mcp"]});
         let c = thread_config(&t, None, &[], Some(graph.clone()));
         assert_eq!(c["mcp_servers"]["codegraph"], graph);
+    }
+
+    fn bound_turn(core: &Arc<Core>, srv: &Server, id: &str) {
+        core.edit(id, |t| {
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        srv.turns.lock().unwrap().insert(
+            "s".into(),
+            ActiveTurn { leo_id: id.into(), number: 1, request: 1, remote_id: Some("r".into()), ..ActiveTurn::default() },
+        );
+    }
+
+    fn edit_started(paths: &[&str]) -> Value {
+        let changes: Vec<Value> = paths.iter().map(|p| json!({"path": p, "kind": {"type": "update"}})).collect();
+        json!({"method": "item/started", "params": {"threadId": "s", "turnId": "r", "item": {"type": "fileChange", "id": "f1", "changes": changes}}})
+    }
+
+    fn edit_ask(item: &str, grant_root: Value) -> Value {
+        json!({"id": 7, "method": "item/fileChange/requestApproval", "params": {"threadId": "s", "turnId": "r", "itemId": item, "grantRoot": grant_root}})
+    }
+
+    /// What dispatching `messages` made leo write back to Codex.
+    fn replies(core: &Arc<Core>, srv: Arc<Server>, mut reader: PipeReader, messages: &[Value]) -> String {
+        for m in messages {
+            dispatch(core, &srv, m);
+        }
+        drop(srv);
+        let mut written = String::new();
+        reader.read_to_string(&mut written).unwrap();
+        written
+    }
+
+    #[test]
+    fn file_approvals_are_judged_by_path() {
+        let home = std::env::var("HOME").unwrap();
+        let (inside, rc, git) = ("/tmp/src/a.rs", format!("{home}/.zshrc"), "/tmp/.git/hooks/pre-commit");
+        let project = "/tmp";
+        let kind = |v| match v {
+            crate::gate::Verdict::Allow => "allow",
+            crate::gate::Verdict::Ask(_) => "ask",
+            crate::gate::Verdict::Block(_) => "block",
+        };
+        let paths = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(kind(file_verdict(Some(&paths(&[inside])), false, project)), "allow");
+        assert_eq!(kind(file_verdict(Some(&paths(&[inside, git])), false, project)), "ask");
+        assert_eq!(kind(file_verdict(Some(&paths(&[inside, &rc])), false, project)), "block");
+        assert_eq!(kind(file_verdict(None, false, project)), "ask");
+        assert_eq!(kind(file_verdict(Some(&[]), false, project)), "ask");
+        assert_eq!(kind(file_verdict(Some(&paths(&[inside])), true, project)), "ask");
+    }
+
+    #[test]
+    fn file_approval_requests_are_answered_from_the_started_item() {
+        let home = std::env::var("HOME").unwrap();
+        let run = |started: Option<Value>, ask: Value| {
+            let dir = TestDir::new();
+            let (core, id) = thread(&dir);
+            let (srv, reader) = fake_server();
+            bound_turn(&core, &srv, &id);
+            let sent: Vec<Value> = started.into_iter().chain([ask]).collect();
+            let written = replies(&core, srv, reader, &sent);
+            let status = core.lock().thread(&id).unwrap().status;
+            (written, status)
+        };
+        let (w, status) = run(Some(edit_started(&["/tmp/src/a.rs"])), edit_ask("f1", Value::Null));
+        assert_eq!((w.trim(), status), (r#"{"id":7,"result":{"decision":"accept"}}"#, Status::Running));
+        let (w, _) = run(Some(edit_started(&[&format!("{home}/.zshrc")])), edit_ask("f1", Value::Null));
+        assert_eq!(w.trim(), r#"{"id":7,"result":{"decision":"decline"}}"#);
+        for (started, ask) in [
+            (Some(edit_started(&["/tmp/.git/config"])), edit_ask("f1", Value::Null)),
+            (None, edit_ask("f1", Value::Null)),
+            (Some(edit_started(&["/tmp/src/a.rs"])), edit_ask("other", Value::Null)),
+            (Some(edit_started(&["/tmp/src/a.rs"])), edit_ask("f1", json!("/tmp"))),
+        ] {
+            let (w, status) = run(started, ask);
+            assert_eq!((w.as_str(), status), ("", Status::WaitingApproval));
+        }
+    }
+
+    #[test]
+    fn scout_approvals_are_declined_and_its_sandbox_is_read_only() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, reader) = fake_server();
+        bound_turn(&core, &srv, &id);
+        core.edit(&id, |t| t.scout = true);
+        let command = json!({"id": 8, "method": "item/commandExecution/requestApproval", "params": {"threadId": "s", "turnId": "r", "command": "ls"}});
+        let written = replies(&core, srv, reader, &[edit_started(&["/tmp/a"]), edit_ask("f1", Value::Null), command]);
+        assert_eq!(written.lines().count(), 2);
+        assert!(written.lines().all(|l| l.contains(r#""decision":"decline""#)), "{written}");
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.status == Status::Running && t.items.iter().any(|i| i.text.contains("read-only")));
+        assert_eq!(thread_params(t, "/tmp", None, None)["sandbox"], "read-only");
+        let mut plain = t.clone();
+        plain.scout = false;
+        assert_eq!(thread_params(&plain, "/tmp", None, None)["sandbox"], "workspace-write");
+    }
+
+    #[test]
+    fn only_leads_lose_the_builtin_spawn_tools() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let lead = core.lock().thread(&id).unwrap().clone();
+        let mut worker = lead.clone();
+        worker.parent = Some("x".into());
+        assert_eq!(thread_config(&lead, None, &[], None)["features"], json!({"multi_agent": false, "multi_agent_v2": false}));
+        assert!(thread_config(&worker, None, &[], None).get("features").is_none());
     }
 
     #[test]

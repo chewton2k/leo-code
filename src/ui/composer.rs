@@ -250,6 +250,11 @@ impl App {
                     let effort = if effort.is_empty() { fallback_effort } else { Some(effort.as_str()) };
                     self.core.switch_provider(&t.id, provider, model, effort);
                 }
+                if let Some(last) = t.items.iter().rev().find(|item| item.kind == Kind::User)
+                    && ui.button("Retry").clicked()
+                {
+                    self.core.send(&t.id, &last.text);
+                }
                 if ui.small_button("Copy").clicked() {
                     ui.ctx().copy_text(notice.text.clone());
                 }

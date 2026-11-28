@@ -8,6 +8,85 @@ const PROJECT_RENAME: &str = "sidebar-project-rename";
 const REMOVE: &str = "sidebar-remove-project";
 pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
 
+type Slot = Arc<Mutex<Option<Result<(), String>>>>;
+type Run = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone)]
+enum Phase {
+    Ask,
+    Working(Slot, bool),
+    Refused(String),
+}
+
+/// Confirm, run the git-backed check off the UI thread, and offer "Delete anyway" if it refuses.
+/// None while open, Some(true) once done, Some(false) when cancelled.
+fn guarded_modal(ctx: &egui::Context, id: egui::Id, text: &str, verb: &str, run: Run) -> Option<bool> {
+    let key = id.with("phase");
+    let mut phase = ctx.data(|data| data.get_temp::<Phase>(key)).unwrap_or(Phase::Ask);
+    let landed = match &phase {
+        Phase::Working(slot, anyway) => slot.lock().unwrap().take().map(|res| (res, *anyway)),
+        _ => None,
+    };
+    let mut outcome = None;
+    match landed {
+        Some((Err(reason), false)) => phase = Phase::Refused(reason),
+        Some(_) => outcome = Some(true),
+        None => {}
+    }
+    if outcome.is_none() {
+        let working = matches!(phase, Phase::Working(..));
+        let modal = egui::Modal::new(id).show(ctx, |ui| {
+            match &phase {
+                Phase::Ask => ui.label(text),
+                Phase::Working(_, anyway) => ui.label(if *anyway { "Deleting…" } else { "Checking…" }),
+                Phase::Refused(reason) => ui.label(format!("{reason}. Delete anyway? This removes the worktree and its uncommitted work.")),
+            };
+            if working {
+                return (false, false);
+            }
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel").clicked();
+                let label = if matches!(phase, Phase::Refused(_)) { "Delete anyway" } else { verb };
+                (cancel, ui.button(RichText::new(label).color(p().danger)).clicked())
+            })
+            .inner
+        });
+        let (cancel, go) = modal.inner;
+        if go {
+            let (slot, anyway) = (Slot::default(), matches!(phase, Phase::Refused(_)));
+            let (s, ctx) = (slot.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                *s.lock().unwrap() = Some(run(anyway));
+                ctx.request_repaint();
+            });
+            phase = Phase::Working(slot, anyway);
+        } else if cancel || (!working && modal.should_close()) {
+            outcome = Some(false);
+        }
+    }
+    ctx.data_mut(|data| match outcome {
+        Some(_) => {
+            data.remove::<Phase>(key);
+        }
+        None => {
+            data.insert_temp(key, phase);
+        }
+    });
+    outcome
+}
+
+impl App {
+    /// Drop a selection that a delete just removed.
+    fn forget(&mut self, project: Option<&str>) {
+        if self.thread.as_ref().is_some_and(|selected| self.core.lock().thread(selected).is_none()) {
+            self.thread = None;
+        }
+        if project.is_some() && self.project.as_deref() == project {
+            self.project = None;
+        }
+    }
+}
+
 fn matching_threads<'a>(threads: &'a [Thread], projects: &[Project], query: &str) -> HashSet<&'a str> {
     let query = query.to_lowercase();
     let named: HashSet<&str> = projects.iter().filter(|p| p.name.to_lowercase().contains(&query)).map(|p| p.id.as_str()).collect();
@@ -144,6 +223,10 @@ impl App {
                 });
                 if escape && self.sidebar_wants_escape(ui.ctx()) {
                     ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+                    ui.data_mut(|data| {
+                        data.remove::<Phase>(delete_id.with("phase"));
+                        data.remove::<Phase>(egui::Id::new(REMOVE).with("phase"));
+                    });
                     if ui.data_mut(|data| data.remove_temp::<String>(delete_id)).is_none()
                         && ui.data_mut(|data| data.remove_temp::<String>(egui::Id::new(REMOVE))).is_none()
                         && ui.data_mut(|data| data.remove_temp::<(String, String)>(rename_id)).is_none()
@@ -220,60 +303,41 @@ impl App {
                 ui.data_mut(|data| data.insert_temp(collapsed_id, collapsed));
                 if let Some(id) = ui.data(|data| data.get_temp::<String>(delete_id)) {
                     if let Some(t) = threads.iter().find(|t| t.id == id) {
-                        let modal = egui::Modal::new(delete_id).show(ui.ctx(), |ui| {
-                            ui.label(format!("Delete “{}”? This permanently clears its history and its workers.", t.title));
-                            ui.horizontal(|ui| {
-                                let cancel = ui.button("Cancel").clicked();
-                                let delete = ui.button(RichText::new("Delete").color(p().danger)).clicked();
-                                (cancel, delete)
-                            })
-                            .inner
-                        });
-                        let (cancel, delete) = modal.inner;
-                        if delete {
-                            self.core.delete(&id);
-                            if self.thread.as_ref().is_some_and(|selected| self.core.lock().thread(selected).is_none()) {
-                                self.thread = None;
-                            }
-                        }
-                        if cancel || delete || modal.should_close() {
+                        let (core, tid) = (self.core.clone(), id.clone());
+                        let run: Run = Arc::new(move |anyway| if anyway { core.delete_anyway(&tid); Ok(()) } else { core.delete(&tid) });
+                        let text = format!("Delete “{}”? This permanently clears its history and its workers.", t.title);
+                        if let Some(done) = guarded_modal(ui.ctx(), delete_id, &text, "Delete", run) {
                             ui.data_mut(|data| data.remove::<String>(delete_id));
+                            if done {
+                                self.forget(None);
+                            }
                         }
                     } else {
                         ui.data_mut(|data| data.remove::<String>(delete_id));
+                        ui.data_mut(|data| data.remove::<Phase>(delete_id.with("phase")));
+                        self.forget(None);
                     }
                 }
                 let remove_id = egui::Id::new(REMOVE);
                 if let Some(id) = ui.data(|data| data.get_temp::<String>(remove_id)) {
                     if let Some(proj) = projects.iter().find(|proj| proj.id == id) {
                         let count = threads.iter().filter(|t| t.project == id).count();
-                        let modal = egui::Modal::new(remove_id).show(ui.ctx(), |ui| {
-                            ui.label(format!(
-                                "Remove “{}” from leo? Its {count} threads and their history are deleted from leo. The folder on disk is not touched.",
-                                proj.name
-                            ));
-                            ui.horizontal(|ui| {
-                                let cancel = ui.button("Cancel").clicked();
-                                let remove = ui.button(RichText::new("Remove").color(p().danger)).clicked();
-                                (cancel, remove)
-                            })
-                            .inner
-                        });
-                        let (cancel, remove) = modal.inner;
-                        if remove {
-                            if self.thread.as_ref().is_some_and(|sel| threads.iter().any(|t| &t.id == sel && t.project == id)) {
-                                self.thread = None;
-                            }
-                            if self.project.as_deref() == Some(id.as_str()) {
-                                self.project = None;
-                            }
-                            self.core.remove_project(&id);
-                        }
-                        if cancel || remove || modal.should_close() {
+                        let (core, pid) = (self.core.clone(), id.clone());
+                        let run: Run = Arc::new(move |anyway| if anyway { core.remove_project_anyway(&pid); Ok(()) } else { core.remove_project(&pid) });
+                        let text = format!(
+                            "Remove “{}” from leo? Its {count} threads and their history are deleted from leo. The folder on disk is not touched.",
+                            proj.name
+                        );
+                        if let Some(done) = guarded_modal(ui.ctx(), remove_id, &text, "Remove", run) {
                             ui.data_mut(|data| data.remove::<String>(remove_id));
+                            if done {
+                                self.forget(Some(&id));
+                            }
                         }
                     } else {
                         ui.data_mut(|data| data.remove::<String>(remove_id));
+                        ui.data_mut(|data| data.remove::<Phase>(remove_id.with("phase")));
+                        self.forget(Some(&id));
                     }
                 }
                 if let Some(l) = limits {
