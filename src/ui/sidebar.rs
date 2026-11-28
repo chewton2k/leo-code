@@ -4,11 +4,15 @@ const FILTER: &str = "sidebar-filter";
 const RENAME: &str = "sidebar-rename";
 const DELETE: &str = "sidebar-delete";
 const COLLAPSED: &str = "sidebar-collapsed";
+const PROJECT_RENAME: &str = "sidebar-project-rename";
+const REMOVE: &str = "sidebar-remove-project";
+pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
 
-fn matching_threads<'a>(threads: &'a [Thread], query: &str) -> HashSet<&'a str> {
+fn matching_threads<'a>(threads: &'a [Thread], projects: &[Project], query: &str) -> HashSet<&'a str> {
     let query = query.to_lowercase();
+    let named: HashSet<&str> = projects.iter().filter(|p| p.name.to_lowercase().contains(&query)).map(|p| p.id.as_str()).collect();
     let mut visible = HashSet::new();
-    for t in threads.iter().filter(|t| query.is_empty() || t.title.to_lowercase().contains(&query)) {
+    for t in threads.iter().filter(|t| query.is_empty() || named.contains(t.project.as_str()) || t.title.to_lowercase().contains(&query)) {
         let mut ancestor = Some(t);
         while let Some(thread) = ancestor.filter(|thread| visible.insert(thread.id.as_str())) {
             ancestor = thread.parent.as_deref().and_then(|id| threads.iter().find(|parent| parent.id == id));
@@ -21,9 +25,21 @@ impl App {
     pub(super) fn sidebar_wants_escape(&self, ctx: &egui::Context) -> bool {
         ctx.data(|data| {
             data.get_temp::<String>(egui::Id::new(DELETE)).is_some()
+                || data.get_temp::<String>(egui::Id::new(REMOVE)).is_some()
                 || data.get_temp::<(String, String)>(egui::Id::new(RENAME)).is_some()
+                || data.get_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
                 || data.get_temp::<String>(egui::Id::new(FILTER)).is_some_and(|filter| !filter.is_empty())
-        })
+        }) || ctx.memory(|memory| memory.has_focus(egui::Id::new(FILTER_EDIT)))
+    }
+
+    pub(super) fn sidebar_toggle(&mut self, ui: &mut Ui) {
+        let (rect, r) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
+        let color = if r.hovered() { p().text } else { p().muted };
+        ui.put(rect, egui::Label::new(ico(icon::SIDEBAR_SIMPLE).color(color)).selectable(false));
+        self.hot.insert("sidebar-toggle", rect);
+        if r.on_hover_text(if self.sidebar_hidden { "Show sidebar ⌘B" } else { "Hide sidebar ⌘B" }).clicked() {
+            self.sidebar_hidden = !self.sidebar_hidden;
+        }
     }
 
     /// Viewing a thread marks its latest turn as seen; a new thread starts seen unless it is mid-turn.
@@ -65,6 +81,9 @@ impl App {
                 head_ui.spacing_mut().item_spacing.x = 6.0;
                 blot(&mut head_ui, 18.0, ink);
                 head_ui.label(RichText::new("leo").font(medium(15.0)).color(p().text));
+                if !self.show_settings {
+                    self.sidebar_toggle(&mut head_ui);
+                }
                 head_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(8.0);
                     keycap(ui, "⌘N");
@@ -126,15 +145,22 @@ impl App {
                 if escape && self.sidebar_wants_escape(ui.ctx()) {
                     ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
                     if ui.data_mut(|data| data.remove_temp::<String>(delete_id)).is_none()
+                        && ui.data_mut(|data| data.remove_temp::<String>(egui::Id::new(REMOVE))).is_none()
                         && ui.data_mut(|data| data.remove_temp::<(String, String)>(rename_id)).is_none()
+                        && ui.data_mut(|data| data.remove_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME))).is_none()
                     {
                         filter.clear();
+                        ui.memory_mut(|memory| memory.surrender_focus(egui::Id::new(FILTER_EDIT)));
                     }
                 }
+                let edit_id = egui::Id::new(FILTER_EDIT);
+                // Leave room on the right for the match count.
+                let margin = Margin { left: 8, right: if filter.is_empty() { 8 } else { 76 }, top: 4, bottom: 4 };
                 let edit = ui.add(egui::TextEdit::singleline(&mut filter)
-                        .hint_text("Filter threads")
+                        .id(edit_id)
+                        .hint_text("Filter threads and projects")
                         .background_color(p().tint)
-                        .margin(Margin::symmetric(8, 4))
+                        .margin(margin)
                         .desired_width(f32::INFINITY));
                 if edit.changed() {
                     ui.data_mut(|data| data.remove::<(String, String)>(rename_id));
@@ -144,66 +170,51 @@ impl App {
                     (st.projects.clone(), st.threads.iter().map(Thread::summary).collect())
                 };
                 let filtering = !filter.is_empty();
-                let visible = matching_threads(&threads, &filter);
+                let visible = matching_threads(&threads, &projects, &filter);
+                let query = filter.to_lowercase();
+                if filtering {
+                    let hit = !visible.is_empty() || projects.iter().any(|proj| proj.name.to_lowercase().contains(&query));
+                    let text = match visible.len() {
+                        _ if !hit => "No matches".to_string(),
+                        1 => "1 match".to_string(),
+                        n => format!("{n} matches"),
+                    };
+                    let font = egui::FontId { size: 12.0, ..egui::TextStyle::Body.resolve(ui.style()) };
+                    ui.painter().text(
+                        egui::pos2(edit.rect.right() - 8.0, edit.rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        text,
+                        font,
+                        p().faint,
+                    );
+                }
                 ui.data_mut(|data| data.insert_temp(filter_id, filter));
                 let collapsed_id = egui::Id::new(COLLAPSED);
                 let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
                 let limits = self.core.lock().codex_limits.clone();
                 let footer = if limits.is_some() { 28.0 } else { 0.0 } + 46.0;
                 egui::ScrollArea::vertical().max_height(ui.available_height() - footer).auto_shrink(false).show(ui, |ui| {
-                    for (i, proj) in projects.iter().enumerate() {
-                        if i > 0 {
-                            ui.add_space(8.0);
-                        }
-                        let selected_project = self.project.as_deref() == Some(&proj.id);
-                        let folded = !filtering && collapsed.contains(&proj.id);
-                        let (caret, label) = ui
-                            .horizontal(|ui| {
-                                ui.spacing_mut().interact_size.y = 16.0;
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.add_space(4.0);
-                                let caret = ui.add(
-                                    egui::Label::new(
-                                        ico(if folded { icon::CARET_RIGHT } else { icon::CARET_DOWN }).size(12.0).color(p().faint),
-                                    )
-                                    .sense(Sense::click()),
-                                );
-                                let label = ui.add(
-                                    egui::Label::new(RichText::new(&proj.name).size(12.0).color(if selected_project {
-                                        p().muted
-                                    } else {
-                                        p().faint
-                                    }))
-                                    .truncate()
-                                    .sense(Sense::click()),
-                                );
-                                (caret, label)
-                            })
-                            .inner;
-                        if caret.clicked() && !collapsed.remove(&proj.id) {
-                            collapsed.insert(proj.id.clone());
-                        }
-                        if label.clicked() {
-                            self.select_project(proj.id.clone());
-                        }
-                        if folded {
-                            continue;
-                        }
-                        let project_threads: Vec<_> = threads.iter().filter(|t| t.project == proj.id).collect();
-                        if project_threads.is_empty() {
-                            row(ui, false, 0.0, |ui| {
-                                ui.label(RichText::new("No threads yet").color(p().faint));
+                    let mut first = true;
+                    let shown = |proj: &&Project| {
+                        !filtering
+                            || proj.name.to_lowercase().contains(&query)
+                            || threads.iter().any(|t| t.project == proj.id && visible.contains(t.id.as_str()))
+                    };
+                    for proj in projects.iter().filter(|proj| !proj.archived).filter(shown) {
+                        self.project_section(ui, proj, &threads, &visible, filtering, &mut collapsed, &mut first);
+                    }
+                    let archived_projects: Vec<_> = projects.iter().filter(|proj| proj.archived).filter(shown).collect();
+                    if !archived_projects.is_empty() {
+                        ui.add_space(8.0);
+                        egui::CollapsingHeader::new(RichText::new(format!("Archived projects ({})", archived_projects.len())).color(p().faint))
+                            .id_salt(("archived-projects", filtering))
+                            .default_open(filtering)
+                            .show(ui, |ui| {
+                                let mut first = true;
+                                for proj in archived_projects {
+                                    ui.scope(|ui| self.project_section(ui, proj, &threads, &visible, filtering, &mut collapsed, &mut first));
+                                }
                             });
-                        }
-                        let (archived, active): (Vec<_>, Vec<_>) =
-                            project_threads.into_iter().filter(|t| visible.contains(t.id.as_str())).partition(|t| t.archived);
-                        self.thread_group(ui, &active);
-                        if !archived.is_empty() {
-                            egui::CollapsingHeader::new(RichText::new(format!("Archived ({})", archived.len())).color(p().faint))
-                                .id_salt((&proj.id, "archived", filtering))
-                                .default_open(filtering)
-                                .show(ui, |ui| self.thread_group(ui, &archived));
-                        }
                     }
                 });
                 ui.data_mut(|data| data.insert_temp(collapsed_id, collapsed));
@@ -230,6 +241,39 @@ impl App {
                         }
                     } else {
                         ui.data_mut(|data| data.remove::<String>(delete_id));
+                    }
+                }
+                let remove_id = egui::Id::new(REMOVE);
+                if let Some(id) = ui.data(|data| data.get_temp::<String>(remove_id)) {
+                    if let Some(proj) = projects.iter().find(|proj| proj.id == id) {
+                        let count = threads.iter().filter(|t| t.project == id).count();
+                        let modal = egui::Modal::new(remove_id).show(ui.ctx(), |ui| {
+                            ui.label(format!(
+                                "Remove “{}” from leo? Its {count} threads and their history are deleted from leo. The folder on disk is not touched.",
+                                proj.name
+                            ));
+                            ui.horizontal(|ui| {
+                                let cancel = ui.button("Cancel").clicked();
+                                let remove = ui.button(RichText::new("Remove").color(p().danger)).clicked();
+                                (cancel, remove)
+                            })
+                            .inner
+                        });
+                        let (cancel, remove) = modal.inner;
+                        if remove {
+                            if self.thread.as_ref().is_some_and(|sel| threads.iter().any(|t| &t.id == sel && t.project == id)) {
+                                self.thread = None;
+                            }
+                            if self.project.as_deref() == Some(id.as_str()) {
+                                self.project = None;
+                            }
+                            self.core.remove_project(&id);
+                        }
+                        if cancel || remove || modal.should_close() {
+                            ui.data_mut(|data| data.remove::<String>(remove_id));
+                        }
+                    } else {
+                        ui.data_mut(|data| data.remove::<String>(remove_id));
                     }
                 }
                 if let Some(l) = limits {
@@ -264,6 +308,137 @@ impl App {
                     self.toggle_settings();
                 }
             });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_section(
+        &mut self,
+        ui: &mut Ui,
+        proj: &Project,
+        threads: &[Thread],
+        visible: &HashSet<&str>,
+        filtering: bool,
+        collapsed: &mut HashSet<String>,
+        first: &mut bool,
+    ) {
+        let project_threads: Vec<_> = threads.iter().filter(|t| t.project == proj.id).collect();
+        if !std::mem::take(first) {
+            ui.add_space(8.0);
+        }
+        let selected_project = self.project.as_deref() == Some(&proj.id);
+        let folded = !filtering && collapsed.contains(&proj.id);
+        let project_rename_id = egui::Id::new(PROJECT_RENAME);
+        let project_edit_id = project_rename_id.with(&proj.id);
+        let mut draft = ui
+            .data(|data| data.get_temp::<(String, String)>(project_rename_id))
+            .filter(|(id, _)| id == &proj.id)
+            .map(|(_, name)| name);
+        let (caret, label) = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 16.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_space(4.0);
+                let caret = ui.add(
+                    egui::Label::new(
+                        ico(if folded { icon::CARET_RIGHT } else { icon::CARET_DOWN }).size(12.0).color(p().faint),
+                    )
+                    .sense(Sense::click()),
+                );
+                let label = if let Some(name) = &mut draft {
+                    ui.add(
+                        egui::TextEdit::singleline(name)
+                            .id(project_edit_id)
+                            .font(egui::TextStyle::Small)
+                            .desired_width(f32::INFINITY),
+                    )
+                } else {
+                    ui.add(
+                        egui::Label::new(RichText::new(&proj.name).size(12.0).color(if selected_project && !proj.archived {
+                            p().muted
+                        } else {
+                            p().faint
+                        }))
+                        .truncate()
+                        .sense(Sense::click()),
+                    )
+                };
+                (caret, label)
+            })
+            .inner;
+        if caret.clicked() && !collapsed.remove(&proj.id) {
+            collapsed.insert(proj.id.clone());
+        }
+        let mut rename = false;
+        if let Some(name) = draft {
+            if label.lost_focus() {
+                if ui.input(|input| input.key_pressed(Key::Enter)) {
+                    self.core.rename_project(&proj.id, &name);
+                }
+                ui.data_mut(|data| data.remove::<(String, String)>(project_rename_id));
+            } else if label.changed() {
+                ui.data_mut(|data| data.insert_temp(project_rename_id, (proj.id.clone(), name)));
+            }
+        } else {
+            if label.clicked() {
+                self.select_project(proj.id.clone());
+            }
+            rename = label.double_clicked();
+            label.context_menu(|ui| {
+                menu_rows(ui);
+                if ui.button("Rename").clicked() {
+                    rename = true;
+                    ui.close();
+                }
+                if ui.button(if proj.archived { "Unarchive project" } else { "Archive project" }).clicked() {
+                    self.core.set_project_archived(&proj.id, !proj.archived);
+                    if !proj.archived {
+                        let viewing = threads.iter().any(|t| Some(&t.id) == self.thread.as_ref() && t.project == proj.id);
+                        if viewing {
+                            self.thread = None;
+                        }
+                        if self.project.as_deref() == Some(proj.id.as_str()) {
+                            self.project = None;
+                        }
+                    }
+                    ui.close();
+                }
+                if ui.button("Remove from leo…").clicked() {
+                    ui.data_mut(|data| data.insert_temp(egui::Id::new(REMOVE), proj.id.clone()));
+                    ui.close();
+                }
+                if ui.button("Show in Finder").clicked() {
+                    let _ = std::process::Command::new("open")
+                        .arg(&proj.path)
+                        .spawn()
+                        .map(|mut c| std::thread::spawn(move || c.wait()));
+                    ui.close();
+                }
+            });
+        }
+        if rename {
+            ui.data_mut(|data| data.insert_temp(project_rename_id, (proj.id.clone(), proj.name.clone())));
+            ui.memory_mut(|memory| memory.request_focus(project_edit_id));
+        }
+        if folded {
+            return;
+        }
+        if proj.archived {
+            ui.multiply_opacity(0.6);
+        }
+        if project_threads.is_empty() {
+            row(ui, false, 0.0, |ui| {
+                ui.label(RichText::new("No threads yet").color(p().faint));
+            });
+        }
+        let (archived, active): (Vec<_>, Vec<_>) =
+            project_threads.into_iter().filter(|t| visible.contains(t.id.as_str())).partition(|t| t.archived);
+        self.thread_group(ui, &active);
+        if !archived.is_empty() {
+            egui::CollapsingHeader::new(RichText::new(format!("Archived ({})", archived.len())).color(p().faint))
+                .id_salt((&proj.id, "archived", filtering))
+                .default_open(filtering)
+                .show(ui, |ui| self.thread_group(ui, &archived));
+        }
     }
 
     fn thread_group(&mut self, ui: &mut Ui, threads: &[&Thread]) {
@@ -393,6 +568,8 @@ mod tests {
             thread("nested", Some("worker"), "Build API"),
             thread("sibling", Some("root"), "Research"),
         ];
-        assert_eq!(matching_threads(&threads, "bUiLd"), HashSet::from(["root", "worker", "nested"]));
+        assert_eq!(matching_threads(&threads, &[], "bUiLd"), HashSet::from(["root", "worker", "nested"]));
+        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false };
+        assert_eq!(matching_threads(&threads, &[project], "acm").len(), 4);
     }
 }

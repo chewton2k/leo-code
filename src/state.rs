@@ -117,6 +117,9 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub path: String,
+    /// Hidden from the main list with its threads; nothing on disk changes.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

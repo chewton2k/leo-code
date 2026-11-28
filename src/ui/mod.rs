@@ -32,6 +32,7 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘,", "Settings"),
     ("⌘K", "Command palette"),
     ("⌘B", "Toggle sidebar"),
+    ("⌘F", "Filter threads and projects"),
     ("Ctrl+Tab", "Next thread"),
     ("Ctrl+Shift+Tab", "Previous thread"),
     ("⌘/", "Toggle shortcuts"),
@@ -237,6 +238,10 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::B))) {
             self.sidebar_hidden = !self.sidebar_hidden;
+        }
+        if !self.show_settings && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::F))) {
+            self.sidebar_hidden = false;
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new(sidebar::FILTER_EDIT)));
         }
         if ctx.input_mut(|i| i.consume_key(M::CTRL | M::SHIFT, Key::Tab)) {
             self.cycle_thread(ui, true);

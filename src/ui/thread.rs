@@ -152,6 +152,9 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
+                if self.sidebar_hidden && !self.show_settings {
+                    self.sidebar_toggle(ui);
+                }
                 let compact_actions = ui.available_width() < 340.0;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let terminal = if compact_actions { "" } else { "Terminal" };

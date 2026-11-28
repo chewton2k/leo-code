@@ -272,7 +272,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string() });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false });
             self.store.save_meta(st);
             id
         })
@@ -519,6 +519,43 @@ impl Core {
             if let Some(t) = st.thread_mut(thread) {
                 t.title = title.to_string();
             }
+            self.store.save_meta(st);
+        });
+    }
+
+    /// A project's display name; its folder on disk is unchanged.
+    pub fn rename_project(&self, project: &str, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.name = name.to_string();
+            }
+            self.store.save_meta(st);
+        });
+    }
+
+    /// Archive or restore a project; its threads go with it.
+    pub fn set_project_archived(&self, project: &str, archived: bool) {
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.archived = archived;
+            }
+            self.store.save_meta(st);
+        });
+    }
+
+    /// Stop and forget a project and all its threads. The folder on disk is never touched.
+    pub fn remove_project(self: &Arc<Self>, project: &str) {
+        let tops: Vec<String> = self.lock().threads.iter().filter(|t| t.project == project && t.parent.is_none()).map(|t| t.id.clone()).collect();
+        for id in tops {
+            self.delete(&id);
+        }
+        self.update(|st| {
+            st.threads.retain(|t| t.project != project);
+            st.projects.retain(|p| p.id != project);
             self.store.save_meta(st);
         });
     }
@@ -1087,6 +1124,20 @@ pub(crate) mod tests {
         let t = st.thread(&worker).unwrap();
         assert_eq!((t.provider, t.model.as_str(), t.status), (Provider::Claude, "claude-haiku-5-5", Status::Running));
         assert_eq!(st.codex_limits.as_ref().map(|l| l.used_percent), Some(100.0));
+    }
+
+    #[test]
+    fn projects_rename_archive_and_remove_without_touching_disk() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        core.rename_project(&project, " Acme ");
+        core.set_project_archived(&project, true);
+        assert!(core.lock().project(&project).is_some_and(|p| p.name == "Acme" && p.archived));
+        core.remove_project(&project);
+        let st = core.lock();
+        assert!(st.projects.is_empty() && st.threads.is_empty());
+        assert!(std::path::Path::new("/tmp").exists());
     }
 
     #[test]

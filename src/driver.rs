@@ -111,7 +111,12 @@ fn key(s: &str) -> Option<(Key, Modifiers)> {
         "d" => Key::D,
         "o" => Key::O,
         "," => Key::Comma,
-        _ => return None,
+        "/" => Key::Slash,
+        "tab" => Key::Tab,
+        "up" => Key::ArrowUp,
+        "down" => Key::ArrowDown,
+        // Any other single letter, for shortcuts like cmd+f, cmd+k, cmd+b, ctrl+o.
+        other => Key::from_name(&other.to_uppercase())?,
     };
     Some((k, m))
 }

@@ -328,7 +328,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("leo-damaged-{}", uuid::Uuid::new_v4()));
         let store = Store::open(dir.clone());
         let mut st = State::default();
-        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into() });
+        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false });
         store.save_meta(&st);
         store.flush();
         store.save_meta(&st); // second write leaves a .bak of the first
@@ -387,7 +387,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("leo-store-{}", uuid::Uuid::new_v4()));
         let store = Store::open(dir.clone());
         let mut st = State::default();
-        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into() });
+        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false });
         st.threads.push(Thread {
             id: "t".into(),
             name: String::new(),
