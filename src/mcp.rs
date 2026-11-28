@@ -4,6 +4,7 @@
 
 use crate::codex::codex_model;
 use crate::core::Core;
+use crate::graph;
 use crate::state::*;
 use rquickjs::{Context, Function, Runtime};
 use serde_json::{Value, json};
@@ -18,11 +19,19 @@ const MIN_TASK: usize = 80;
 const TOUCHED_CAP: usize = 30;
 const RUN_LIMIT: Duration = Duration::from_secs(1500);
 const WAIT_RESERVE: Duration = Duration::from_secs(30);
+const PACK_CAP: usize = 6000;
+const GIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct Coordination {
     keys: Mutex<HashMap<(String, String), String>>,
     approvals: Mutex<HashMap<String, HashSet<String>>>,
+    /// Pack files of each running worker, for overlap prediction; dropped once the worker is final.
+    packs: Mutex<HashMap<String, Vec<String>>>,
+    /// Dispatch-time fields (pack_files, tier_source, predicted_overlap) merged into a worker's Result.
+    meta: Mutex<HashMap<String, Value>>,
+    /// `diff_stat` per (worker, turn), so a finished worker's git diff runs once.
+    digests: Mutex<HashMap<(String, u64), String>>,
 }
 
 pub struct Endpoint {
@@ -174,8 +183,13 @@ const API: &str = r#"declare const leo: {
   /** Start a worker on this project and return its id. Only leads can delegate.
    *  The worker sees only `task`. State the objective, scope, output and acceptance check.
    *  Use small only for checkable mechanical work (searches, renames, test runs).
-   *  Medium is the default for normal multi-file work. Use large for design, unknown-cause
+   *  Medium is for normal multi-file work. Use large for design, unknown-cause
    *  debugging, security-sensitive work, or work a smaller tier already failed.
+   *  Omit tier and leo picks one from the task text (tier_source: "suggested" on the Result).
+   *  Unless pack: false, leo appends hints (likely files, outlines, git diff --stat) to the worker's
+   *  first message and lists the files as pack_files on the Result; verify them before relying on them.
+   *  If the task names a file another running worker's pack also holds, the Result carries
+   *  predicted_overlap and suggestion: "isolate: true".
    *  The lead runs the acceptance check after the worker returns. On failure, retry once with
    *  a fresh worker one tier up (large is the ceiling). Replace the transcript with a short
    *  verified summary of files touched, the error and what was tried.
@@ -184,7 +198,7 @@ const API: &str = r#"declare const leo: {
    *  parallel; you merge their branches afterwards with git. scout: true makes a read-only
    *  worker (no edits, shell limited to ls, cat, rg, grep, head, tail, wc, find, git status/log/diff/show).
    *  {provider_hint} */
-  delegate(o: { task: string; tier?: "small" | "medium" | "large"; key?: string; isolate?: boolean; scout?: boolean{provider_option} }): string;
+  delegate(o: { task: string; tier?: "small" | "medium" | "large"; key?: string; isolate?: boolean; scout?: boolean; pack?: boolean{provider_option} }): string;
   /** Block until the worker finishes, needs a newly reported approval, or `seconds` pass.
    *  The default is 600 seconds, limited by the remaining tool deadline.
    *  With {format: "json"}, json holds the worker's final text parsed as JSON when it parses. */
@@ -197,10 +211,20 @@ const API: &str = r#"declare const leo: {
   send(id: string, text: string): void;
   /** Stop a worker and its own workers. */
   cancel(id: string): void;
+  /** Symbols defined in one project file (path relative to the project root, or this worker's worktree). */
+  outline(path: string): Symbol[];
+  /** Symbols whose name matches the query (exact, prefix, substring, then subsequence). limit defaults to 20. */
+  symbols(query: string, limit?: number): Symbol[];
+  /** Whole-word occurrences of a name outside its definition lines. limit defaults to 20. */
+  refs(name: string, limit?: number): { path: string; line: number; text: string }[];
+  /** A compact map of the project: folders with file counts, then top-level symbols of central files. budget is characters (default 4000). */
+  map(budget?: number): string;
 };
-type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[] };
+type Symbol = { name: string; kind: string; path: string; line: number; signature: string };
+type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; pack_files?: string[]; tier_source?: "explicit" | "suggested"; predicted_overlap?: { path: string; with: string }[]; suggestion?: string };
 // dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
 // touched lists files the worker edited (Bash writes are not seen). overlaps lists files another of your workers also edited; check it before merging and serialize or reconcile those.
+// diff_stat (finished workers that edited files): git diff --stat of the touched paths in the worker's directory.
 // Errors thrown by leo methods have a boolean retryable property.
 declare function print(...values: unknown[]): void;"#;
 
@@ -292,6 +316,110 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>) -> Result<(
     Ok((routed, model.into(), effort, redirect))
 }
 
+/// Output of `git args` in `dir` (empty on failure), killed after GIT_TIMEOUT. Output past 64 KB is dropped.
+fn git_out(dir: &str, args: &[&str]) -> String {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new("git").args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+    else {
+        return String::new();
+    };
+    let mut pipe = child.stdout.take().expect("stdout is piped");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut pipe).take(1 << 16).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let out = rx.recv_timeout(GIT_TIMEOUT).unwrap_or_default();
+    let _ = child.kill();
+    let _ = child.wait();
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `git diff --stat` of the given paths in `dir`. Takes owned data so callers run it with no lock held.
+fn diff_stat(dir: &str, paths: &[String]) -> String {
+    let mut args = vec!["diff", "--stat=100", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let out = git_out(dir, &args);
+    out[..out.floor_char_boundary(800)].trim_end().to_string()
+}
+
+type Found = Vec<(String, f32, Vec<graph::Symbol>)>;
+
+fn clip(s: &str, n: usize) -> &str {
+    &s[..s.floor_char_boundary(n)]
+}
+
+/// Hints for a worker's first message: likely files with top symbols, outlines of the top 3, uncommitted changes.
+fn context_pack(root: &str, found: &Found, stat: &str) -> String {
+    let mut out = String::new();
+    for (path, _, syms) in found {
+        let names: Vec<_> = syms.iter().take(3).map(|s| format!("{} {}", s.kind, s.name)).collect();
+        out.push_str(&format!("- {path}{}\n", if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) }));
+    }
+    for (path, _, _) in found.iter().take(3) {
+        let Ok(syms) = graph::outline(root, path) else { continue };
+        let lines: String = syms.iter().take(20).map(|s| format!("  {} {}\n", s.line, clip(&s.signature, 100))).collect();
+        out.push_str(&format!("\n{path}:\n{}", clip(&lines, 1200)));
+    }
+    if !stat.is_empty() {
+        out.push_str(&format!("\nUncommitted changes:\n{stat}\n"));
+    }
+    clip(&out, PACK_CAP).trim_end().to_string()
+}
+
+/// The worker's first message: the task, then the pack when there is one.
+/// The pack rides to the provider as a handoff, so the worker's transcript shows only its task.
+fn pack_note(pack: &str) -> Option<String> {
+    (!pack.is_empty()).then(|| format!("Hints from leo (verify before relying on them):\n{pack}"))
+}
+
+/// Files named literally in the task plus the top-ranked one, matched against running siblings' packs.
+/// Lower-ranked files are skipped so hub files do not fire on every dispatch.
+fn predict_overlap(task: &str, found: &Found, others: &[(String, Vec<String>)]) -> Vec<Value> {
+    let mut out = vec![];
+    for (n, (path, _, _)) in found.iter().enumerate() {
+        if n > 0 && !task.contains(path.as_str()) {
+            continue;
+        }
+        for (name, _) in others.iter().filter(|(_, pack)| pack.contains(path)) {
+            out.push(json!({"path": path, "with": name}));
+        }
+    }
+    out
+}
+
+fn words_of(task: &str) -> Vec<String> {
+    task.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// A token that looks like a file: has a slash, or a name with a short alphabetic extension.
+fn names_file(task: &str) -> bool {
+    task.split_whitespace().map(|t| t.trim_matches(|c: char| "`'\",;:()[]".contains(c)).trim_end_matches('.')).any(|t| {
+        t.contains('/') || t.rsplit_once('.').is_some_and(|(stem, ext)| {
+            stem.len() >= 2 && (1..=5).contains(&ext.len()) && ext.starts_with(|c: char| c.is_ascii_alphabetic()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+    })
+}
+
+/// An explicit tier wins; else local rules on the task text. Returns the tier and its source.
+fn pick_tier(explicit: Option<&str>, task: &str) -> (String, &'static str) {
+    if let Some(t) = explicit {
+        return (t.to_string(), "explicit");
+    }
+    let (lower, words) = (task.to_lowercase(), words_of(task));
+    let has = |ws: &[&str]| words.iter().any(|w| ws.contains(&w.as_str()));
+    let tier = if lower.contains("unknown cause") || has(&["debug", "debugging", "race", "security", "design"]) {
+        "large"
+    } else if names_file(task) && has(&["rename", "format", "formatting", "count", "typo", "typos"]) {
+        "small"
+    } else {
+        DEFAULT_TIER
+    };
+    (tier.to_string(), "suggested")
+}
+
 #[derive(Debug)]
 struct HostError {
     message: String,
@@ -309,33 +437,38 @@ fn delegate(
     coordination: &Coordination,
     parent: &str,
     task: &str,
-    tier: &str,
+    tier: Option<&str>,
     provider: Option<Provider>,
     key: Option<&str>,
     isolate: bool,
     scout: bool,
-) -> Result<(String, Option<String>), HostError> {
+    pack: bool,
+) -> Result<(String, Vec<String>), HostError> {
     if task.trim().is_empty() {
         return Err("task is empty".to_string().into());
     }
     if task.trim().chars().count() < MIN_TASK {
         return Err("Task too short to run unattended: say what to change, where, and how to check it.".to_string().into());
     }
+    let (tier, tier_source) = pick_tier(tier, task);
+    let tier = tier.as_str();
     route(tier, provider, "default")?;
     let key = key.map(|key| (parent.to_string(), key.to_string()));
     let mut keys = coordination.keys.lock().unwrap();
-    let (project, repo) = {
+    let (project, repo, siblings) = {
         let st = core.lock();
         let p = st.thread(parent).ok_or_else(|| "parent thread is gone".to_string())?;
         if p.is_worker() || p.depth >= MAX_DEPTH {
             return Err(format!("workers cannot delegate further (depth limit {MAX_DEPTH})").into());
         }
         keys.retain(|_, id| st.thread(id).is_some_and(Thread::busy));
+        coordination.packs.lock().unwrap().retain(|id, _| st.thread(id).is_some_and(Thread::busy));
+        coordination.meta.lock().unwrap().retain(|id, _| st.thread(id).is_some());
         if let Some(worker) = key.as_ref().and_then(|key| st.thread(keys.get(key)?)) {
             let notice = provider
                 .filter(|p| !st.settings.prefs(*p).enabled)
                 .map(|p| format!("{} is disabled. Reusing the existing worker on {}.", p.name(), worker.provider.name()));
-            return Ok((worker.id.clone(), notice));
+            return Ok((worker.id.clone(), notice.into_iter().collect()));
         }
         let max_workers = st.settings.max_workers.max(1);
         if st.children(parent).filter(|c| c.busy()).count() >= max_workers {
@@ -352,9 +485,21 @@ fn delegate(
                 retryable: true,
             });
         }
-        (p.project.clone(), st.project(&p.project).map(|p| p.path.clone()).unwrap_or_default())
+        // Isolated workers cannot collide with a shared-tree one, so only shared-tree siblings count.
+        let siblings: Vec<(String, String)> =
+            st.children(parent).filter(|c| c.busy() && c.cwd.is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
+        (p.project.clone(), st.project(&p.project).map(|p| p.path.clone()).unwrap_or_default(), siblings)
     };
     let (prov, model, effort, redirect) = worker_route(core, tier, provider)?;
+    // The index and git run on this request's thread with no state lock held, never on the UI thread.
+    let found = if pack && !repo.is_empty() { graph::relevant(&repo, task, 8) } else { vec![] };
+    let stat = if found.is_empty() || isolate { String::new() } else { diff_stat(&repo, &[]) };
+    let hints = if found.is_empty() { String::new() } else { context_pack(&repo, &found, &stat) };
+    let others: Vec<_> = {
+        let packs = coordination.packs.lock().unwrap();
+        siblings.into_iter().filter_map(|(id, name)| Some((name, packs.get(&id)?.clone()))).collect()
+    };
+    let overlap = if isolate { vec![] } else { predict_overlap(task, &found, &others) };
     let child = core.new_thread(&project, prov, &model, Some(parent));
     let worktree = if isolate {
         let slug: String = core.lock().thread(&child).map(|t| t.name.chars().filter(char::is_ascii_alphanumeric).collect()).unwrap_or_default();
@@ -380,11 +525,26 @@ fn delegate(
         i.detail = format!("{} · {tier}", prov.name());
         t.items.push(i);
     });
+    let mut meta = json!({"tier_source": tier_source});
+    let mut notices: Vec<String> = redirect.into_iter().collect();
+    if !found.is_empty() {
+        meta["pack_files"] = json!(found.iter().map(|f| &f.0).collect::<Vec<_>>());
+        coordination.packs.lock().unwrap().insert(child.clone(), found.iter().map(|f| f.0.clone()).collect());
+    }
+    if !overlap.is_empty() {
+        notices.push(format!("Predicted overlap with a running worker: {}. Consider isolate: true.", json!(overlap)));
+        meta["predicted_overlap"] = json!(overlap);
+        meta["suggestion"] = "isolate: true".into();
+    }
+    coordination.meta.lock().unwrap().insert(child.clone(), meta);
+    if let Some(note) = pack_note(&hints) {
+        core.edit(&child, |t| t.handoff = Some(note));
+    }
     core.send(&child, task);
     if let Some(key) = key {
         keys.insert(key, child.clone());
     }
-    Ok((child, redirect))
+    Ok((child, notices))
 }
 
 fn worker_excerpt(text: &str, cap: usize) -> String {
@@ -452,6 +612,14 @@ fn overlaps(st: &State, t: &Thread) -> Vec<Value> {
     out
 }
 
+fn symbol_json(s: &graph::Symbol) -> Value {
+    json!({"name": s.name, "kind": s.kind, "path": s.path, "line": s.line, "signature": s.signature})
+}
+
+fn graph_limit(v: &Value) -> usize {
+    v["limit"].as_u64().map_or(20, |n| n.min(100) as usize)
+}
+
 fn owned_child(core: &Core, parent: &str, id: &str) -> Result<(), String> {
     let st = core.lock();
     if st.descendants(parent).iter().any(|d| d == id) { Ok(()) } else { Err(format!("{id} is not one of your workers")) }
@@ -510,8 +678,34 @@ fn wait_ids(
         new_approval(&st, coordination, ids);
         results(&st)
     });
-    add_worktree_state(core, &mut out);
+    decorate(core, coordination, &mut out);
     Ok(out)
+}
+
+/// Fields that need git or dispatch-time data, added after the state lock is released.
+fn decorate(core: &Core, coordination: &Coordination, results: &mut [Value]) {
+    add_worktree_state(core, results);
+    for r in results.iter_mut() {
+        let Some(id) = r["id"].as_str().map(str::to_string) else { continue };
+        if let Some(Value::Object(extra)) = coordination.meta.lock().unwrap().get(&id) {
+            r.as_object_mut().expect("result is an object").extend(extra.clone());
+        }
+        if !matches!(r["status"].as_str(), Some("done" | "failed" | "cancelled")) {
+            continue;
+        }
+        let at = {
+            let st = core.lock();
+            st.thread(&id).map(|t| (thread_dir(&st, t), t.touched_paths.iter().take(TOUCHED_CAP).cloned().collect::<Vec<_>>(), t.turn))
+        };
+        let Some((dir, paths, turn)) = at.filter(|(dir, paths, _)| !dir.is_empty() && !paths.is_empty()) else { continue };
+        let cached = coordination.digests.lock().unwrap().get(&(id.clone(), turn)).cloned();
+        let stat = cached.unwrap_or_else(|| {
+            let stat = diff_stat(&dir, &paths);
+            coordination.digests.lock().unwrap().insert((id, turn), stat.clone());
+            stat
+        });
+        r["diff_stat"] = stat.into();
+    }
 }
 
 /// `dirty` and `ahead` for finished isolated workers. Runs git, so never call it with the state lock held;
@@ -582,17 +776,22 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
                     None => None,
                     Some(p) => return Err(format!("unknown provider {p:?}").into()),
                 };
-                let tier = v.get("tier").map_or(Some(DEFAULT_TIER), Value::as_str).ok_or_else(|| "tier must be a string".to_string())?;
+                let tier = match v.get("tier") {
+                    None => None,
+                    Some(t) => Some(t.as_str().ok_or_else(|| "tier must be a string".to_string())?),
+                };
                 let isolate = v["isolate"].as_bool().unwrap_or(false);
                 let scout = v["scout"].as_bool().unwrap_or(false);
-                let (id, redirect) =
-                    delegate(&c, &shared, &t, v["task"].as_str().unwrap_or_default(), tier, provider, v["key"].as_str(), isolate, scout)?;
-                if let Some(text) = redirect {
+                let pack = v["pack"].as_bool().unwrap_or(true);
+                let task = v["task"].as_str().unwrap_or_default();
+                let (id, notices) = delegate(&c, &shared, &t, task, tier, provider, v["key"].as_str(), isolate, scout, pack)?;
+                for text in notices {
                     push_log(&l, &text);
                 }
                 Ok(Value::from(id))
             })),
         )?;
+        let status_coordination = coordination.clone();
         let (c, t) = (core.clone(), thread.to_string());
         g.set(
             "__wait",
@@ -612,7 +811,7 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
                 owned_child(&c, &t, id)?;
                 c.ensure_loaded(id);
                 let mut out = [result_of(&c.lock(), id, FINAL_CAP, false)];
-                add_worktree_state(&c, &mut out);
+                decorate(&c, &status_coordination, &mut out);
                 let [out] = out;
                 Ok(out)
             })),
@@ -635,6 +834,30 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
                 owned_child(&c, &t, id)?;
                 c.cancel(id);
                 Ok(Value::Null)
+            })),
+        )?;
+        let root = {
+            let (c, t) = (core.clone(), thread.to_string());
+            move || -> Result<String, HostError> {
+                let st = c.lock();
+                let dir = st.thread(&t).map(|th| thread_dir(&st, th)).unwrap_or_default();
+                if dir.is_empty() { Err("this thread has no project directory".to_string().into()) } else { Ok(dir) }
+            }
+        };
+        let r = root.clone();
+        g.set("__outline", host(Box::new(move |v| Ok(json!(graph::outline(&r()?, v.as_str().unwrap_or_default())?.iter().map(symbol_json).collect::<Vec<_>>())))))?;
+        let r = root.clone();
+        g.set(
+            "__symbols",
+            host(Box::new(move |v| Ok(json!(graph::symbols(&r()?, v["query"].as_str().unwrap_or_default(), graph_limit(&v)).iter().map(symbol_json).collect::<Vec<_>>())))),
+        )?;
+        let r = root.clone();
+        g.set("__map", host(Box::new(move |v| Ok(json!(graph::repo_map(&r()?, v.as_u64().map_or(4000, |b| b.clamp(500, 12000) as usize)))))))?;
+        g.set(
+            "__refs",
+            host(Box::new(move |v| {
+                let hits = graph::refs(&root()?, v["name"].as_str().unwrap_or_default(), graph_limit(&v));
+                Ok(json!(hits.iter().map(|h| json!({"path": h.path, "line": h.line, "text": h.text})).collect::<Vec<_>>()))
             })),
         )?;
         let l = logs.clone();
@@ -676,6 +899,10 @@ const leo = Object.freeze({
   status: (id) => __call(__status, id),
   send: (id, text) => { __call(__send, { id, text }); },
   cancel: (id) => { __call(__cancel, id); },
+  outline: (path) => __call(__outline, path),
+  symbols: (query, limit) => __call(__symbols, { query, limit }),
+  refs: (name, limit) => __call(__refs, { name, limit }),
+  map: (budget) => __call(__map, budget ?? 4000),
 });
 const print = (...xs) => __print(xs.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' '));
 "#;
@@ -743,6 +970,139 @@ mod tests {
         let touched = r["touched"].as_array().unwrap();
         assert_eq!((touched.len(), touched[30].as_str()), (31, Some("+5 more")));
         assert!(tool_definition(&Settings::default())["description"].as_str().unwrap().contains("overlaps"));
+    }
+
+    /// A git repo with the given files committed, removed with the returned guard.
+    fn repo(files: &[(&str, &str)]) -> TestDir {
+        let dir = TestDir::new();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(&dir.0).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        std::fs::create_dir_all(&dir.0).unwrap();
+        for (path, text) in files {
+            let full = dir.0.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        dir
+    }
+
+    fn lead_in(c: &Arc<Core>, dir: &TestDir) -> String {
+        let project = c.open_project(dir.0.to_str().unwrap());
+        c.new_thread(&project, Provider::Claude, "default", None)
+    }
+
+    #[test]
+    fn leo_exposes_the_code_index() {
+        let (c, _dir) = core();
+        let repo = repo(&[("src/lib.rs", "pub fn build_index() {}\nfn caller() { build_index(); }\n")]);
+        let lead = lead_in(&c, &repo);
+        assert_eq!(run(&c, &lead, "return leo.outline('src/lib.rs').map(s => s.kind + ' ' + s.name + '@' + s.line).join()").unwrap(), "fn build_index@1,fn caller@2");
+        assert_eq!(run(&c, &lead, "return leo.symbols('build', 5)[0].path").unwrap(), "src/lib.rs");
+        assert_eq!(run(&c, &lead, "return leo.refs('build_index')[0].line").unwrap(), "2");
+        assert!(run(&c, &lead, "return leo.map(800)").unwrap().len() <= 820);
+        assert!(run(&c, &lead, "try { leo.outline('../x') } catch (e) { return e.message }").unwrap().contains("relative path"));
+        assert!(tool_definition(&Settings::default())["description"].as_str().unwrap().contains("outline(path: string)"));
+    }
+
+    #[test]
+    fn pack_is_built_from_the_index_and_capped() {
+        let big: String = (0..80).map(|i| format!("pub fn build_index_{i}() {{}}\n")).collect();
+        let files: Vec<(String, String)> = (0..12).map(|i| (format!("src/m{i}.rs"), big.clone())).collect();
+        let mut all: Vec<(&str, &str)> = files.iter().map(|f| (f.0.as_str(), f.1.as_str())).collect();
+        all.push(("src/lib.rs", "pub fn build_index() {}\n"));
+        let repo = repo(&all);
+        let root = repo.0.to_str().unwrap();
+        std::fs::write(repo.0.join("src/lib.rs"), "pub fn build_index() { 1; }\n").unwrap();
+        let found = graph::relevant(root, TASK, 8);
+        assert_eq!(found[0].0, "src/lib.rs", "the literal path ranks first");
+        let pack = context_pack(root, &found, &diff_stat(root, &[]));
+        assert!(pack.contains("- src/lib.rs (fn build_index)") && pack.contains("Uncommitted changes:") && pack.contains("src/lib.rs |"), "{pack}");
+        assert!(pack.len() <= PACK_CAP);
+        assert!(pack.matches("\n  ").count() <= 3 * 20, "each outline is trimmed");
+        assert!(context_pack(root, &found, "x".repeat(10_000).as_str()).len() <= PACK_CAP);
+    }
+
+    #[test]
+    fn first_message_carries_the_pack_for_both_providers() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let project = c.lock().thread(&lead).unwrap().project.clone();
+        for provider in [Provider::Claude, Provider::Codex] {
+            let worker = c.new_thread(&project, provider, "default", Some(&lead));
+            assert!(c.lock().thread(&worker).unwrap().is_worker());
+            let note = pack_note("- src/lib.rs (fn build_index)").unwrap();
+            c.edit(&worker, |t| t.handoff = Some(note.clone()));
+            assert_eq!(c.lock().thread(&worker).unwrap().handoff.as_deref(), Some(note.as_str()));
+            assert!(note.starts_with("Hints from leo") && note.ends_with("(fn build_index)"));
+        }
+        assert_eq!(pack_note(""), None);
+    }
+
+    #[test]
+    fn overlap_needs_a_literal_file_or_the_top_ranked_one() {
+        let found = |names: &[&str]| -> Found { names.iter().map(|n| (n.to_string(), 1.0, vec![])).collect() };
+        let others = vec![("fox".to_string(), vec!["src/a.rs".to_string(), "src/hub.rs".to_string()])];
+        let hit = predict_overlap("edit src/a.rs to log", &found(&["src/top.rs", "src/a.rs"]), &others);
+        assert_eq!(hit, vec![json!({"path": "src/a.rs", "with": "fox"})], "literal file");
+        assert_eq!(predict_overlap("rework logging", &found(&["src/a.rs", "src/b.rs"]), &others).len(), 1, "top-ranked file");
+        assert!(predict_overlap("rework logging", &found(&["src/top.rs", "src/hub.rs"]), &others).is_empty(), "hub-only match");
+        assert!(predict_overlap("edit src/a.rs", &found(&["src/a.rs"]), &[]).is_empty());
+    }
+
+    #[test]
+    fn digest_and_dispatch_fields_appear_only_for_finished_workers() {
+        let (c, dir) = core();
+        let repo = repo(&[("a.rs", "fn one() {}\n"), ("b.rs", "fn two() {}\n")]);
+        std::fs::write(repo.0.join("a.rs"), "fn one() { 1; }\n").unwrap();
+        let coordination = Arc::<Coordination>::default();
+        assert!(c.mcp.set(Endpoint { port: 0, tokens: Mutex::default(), coordination: coordination.clone(), dir: dir.0.join("mcp") }).is_ok());
+        let lead = lead_in(&c, &repo);
+        let w = worker_of(&c, &lead, &["a.rs"]);
+        c.edit(&w, |t| t.status = Status::Running);
+        coordination.meta.lock().unwrap().insert(w.clone(), json!({"pack_files": ["a.rs"], "tier_source": "suggested"}));
+        let status = |id: &str| -> Value { serde_json::from_str(&run(&c, &lead, &format!("return leo.status('{id}')")).unwrap()).unwrap() };
+        let running = status(&w);
+        assert!(running.get("diff_stat").is_none());
+        assert_eq!((&running["pack_files"], &running["tier_source"]), (&json!(["a.rs"]), &json!("suggested")));
+        c.turn_done(&w, Some("done".into()));
+        let done = status(&w);
+        assert!(done["diff_stat"].as_str().unwrap().contains("a.rs |"), "{done}");
+        std::fs::write(repo.0.join("a.rs"), "fn one() { 2; 3; }\n").unwrap();
+        assert_eq!(status(&w)["diff_stat"], done["diff_stat"], "cached per worker and turn");
+        assert_eq!(coordination.digests.lock().unwrap().len(), 1);
+        assert_eq!(diff_stat(repo.0.to_str().unwrap(), &["b.rs".to_string()]), "", "untouched path has no diff");
+        let idle = worker_of(&c, &lead, &[]);
+        c.turn_done(&idle, None);
+        assert!(status(&idle).get("diff_stat").is_none(), "no touched paths, no digest");
+    }
+
+    #[test]
+    fn tier_rules_and_explicit_tier() {
+        for (task, tier) in [
+            ("Rename foo to bar in src/a.rs and update its callers", "small"),
+            ("Count the TODO comments in src/a.rs", "small"),
+            ("Fix the typo in README.md", "small"),
+            ("Format src/a.rs with rustfmt", "small"),
+            ("Rename the helper everywhere it is used", "medium"),
+            ("Rename e.g. the helper everywhere", "medium"),
+            ("Add a retry loop to src/net.rs", "medium"),
+            ("Trace the call path from the UI to the store", "medium"),
+            ("Debug the flaky failure in src/a.rs", "large"),
+            ("Find the unknown cause of the crash on start", "large"),
+            ("Fix the race in the scheduler", "large"),
+            ("Security review of the login flow", "large"),
+            ("Design the new cache layer", "large"),
+            ("Debug then rename the helper in src/a.rs", "large"),
+        ] {
+            assert_eq!(pick_tier(None, task), (tier.to_string(), "suggested"), "{task}");
+        }
+        assert_eq!(pick_tier(Some("large"), "Rename foo in src/a.rs"), ("large".to_string(), "explicit"));
+        assert_eq!(pick_tier(Some("huge"), "x"), ("huge".to_string(), "explicit"), "validation stays in route");
     }
 
     #[test]

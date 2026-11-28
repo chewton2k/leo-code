@@ -522,6 +522,44 @@ fn failure_text(v: &Value, text: Option<&str>) -> String {
     }
 }
 
+/// When a usage-limit failure says the plan resets ("try again at 6:02 AM", "resets 3pm"): the next
+/// local occurrence of that clock time after `now`.
+pub(crate) fn reset_at(why: &str, now: i64) -> Option<i64> {
+    let low = why.to_lowercase();
+    ["try again at", "resets at", "reset at", "resets"].iter().find_map(|marker| {
+        low.match_indices(marker).find_map(|(i, _)| {
+            let (hour, min) = clock_of(&low[i + marker.len()..])?;
+            Some(crate::core::next_local(now, hour, min))
+        })
+    })
+}
+
+/// `6:02 am`, `3pm` or `15:30` at the start of `s`, as (hour, minute).
+fn clock_of(s: &str) -> Option<(i32, i32)> {
+    let s = s.trim_start();
+    let s = s.strip_prefix("at ").unwrap_or(s).trim_start();
+    let digits = |s: &str| s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let n = digits(s).min(2);
+    let hour: i32 = s[..n].parse().ok()?;
+    let (min, colon, rest) = match s[n..].strip_prefix(':') {
+        Some(r) => (r[..digits(r).min(2)].parse().ok()?, true, &r[digits(r).min(2)..]),
+        None => (0, false, &s[n..]),
+    };
+    let rest = rest.trim_start();
+    let pm = rest.starts_with("pm");
+    let hour = if pm || rest.starts_with("am") {
+        if !(1..=12).contains(&hour) {
+            return None;
+        }
+        hour % 12 + if pm { 12 } else { 0 }
+    } else if colon && hour < 24 {
+        hour
+    } else {
+        return None;
+    };
+    (min < 60).then_some((hour, min))
+}
+
 /// A failure worth one automatic retry: the API is overloaded or rate limited, not out of plan usage.
 pub(crate) fn transient(why: &str) -> bool {
     let low = why.to_lowercase();
@@ -574,6 +612,7 @@ pub fn start_reaper(core: &Arc<Core>) {
                     .collect()
             };
             core.collect_garbage(Duration::from_secs(300));
+            core.resume_due(crate::core::unix_now());
             core.check_stalls(crate::core::stall_limit());
             crate::codex::reap_idle(&core, limit);
             for (id, pid) in idle {
@@ -747,6 +786,9 @@ mod tests {
             touched_paths: vec![],
             scout: false,
             routed_note: None,
+            resume_at: None,
+            resume_text: None,
+            handoff: None,
             rev: 0,
             items: vec![],
             loaded: true,
@@ -869,5 +911,23 @@ mod tests {
         assert!(should_reap(IDLE_REAP, IDLE_REAP, false));
         assert!(!should_reap(IDLE_REAP, IDLE_REAP, true));
         assert!(!should_reap(Duration::from_secs(5), IDLE_REAP, false));
+    }
+
+    #[test]
+    fn reads_the_reset_clock_of_a_usage_limit() {
+        use crate::core::next_local;
+        let at = |h, m| next_local(1_800_000_000, h, m);
+        let (morning, noon) = (at(7, 0), at(12, 0));
+        let r = reset_at("Usage limit reached: Claude usage limit reached. Try again at 6:02 AM.", morning).unwrap();
+        assert!(r > morning && r - morning < 25 * 3600 && r - morning > 22 * 3600, "past time means tomorrow");
+        assert_eq!(crate::core::clock(r), "6:02");
+        let r = reset_at("You've hit your limit, resets 3pm", morning).unwrap();
+        assert_eq!(crate::core::clock(r), "15:00");
+        assert!(r - morning < 9 * 3600);
+        assert_eq!(reset_at("resets at 12am", noon), Some(next_local(noon, 0, 0)));
+        assert_eq!(reset_at("resets 15:30", morning), Some(next_local(morning, 15, 30)));
+        for none in ["Usage limit reached: x", "resets in 5 hours", "resets 13pm", "try again at 7", "resets Dec 1"] {
+            assert_eq!(reset_at(none, morning), None, "{none}");
+        }
     }
 }

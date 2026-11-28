@@ -11,6 +11,7 @@ mod git;
 mod mac;
 mod mcp;
 mod gate;
+mod graph;
 mod state;
 mod store;
 mod terminal;

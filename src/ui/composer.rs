@@ -255,6 +255,9 @@ impl App {
                 {
                     self.core.send(&t.id, &last.text);
                 }
+                if t.resume_at.is_some() && ui.button("Cancel resume").on_hover_text("Do not send again after the reset").clicked() {
+                    self.core.cancel_resume(&t.id);
+                }
                 if ui.small_button("Copy").clicked() {
                     ui.ctx().copy_text(notice.text.clone());
                 }

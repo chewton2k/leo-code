@@ -198,6 +198,14 @@ pub struct Thread {
     /// Why this worker moved to the other provider, shown on its card.
     #[serde(default)]
     pub routed_note: Option<String>,
+    /// Unix seconds at which a usage-limit failure is sent again (`resume_text`); cleared by any new turn.
+    #[serde(default)]
+    pub resume_at: Option<i64>,
+    #[serde(default)]
+    pub resume_text: Option<String>,
+    /// Local summary of the earlier conversation, prefixed to the next prompt after a provider or session change.
+    #[serde(default)]
+    pub handoff: Option<String>,
     /// Bumped on every mutable access, so the UI re-clones a transcript only when it changed.
     #[serde(skip)]
     pub rev: u64,
@@ -249,6 +257,9 @@ impl Thread {
             touched_paths: self.touched_paths.clone(),
             scout: self.scout,
             routed_note: self.routed_note.clone(),
+            resume_at: self.resume_at,
+            resume_text: self.resume_text.clone(),
+            handoff: self.handoff.clone(),
             rev: self.rev,
             items: Vec::new(),
             loaded: self.loaded,
@@ -509,6 +520,9 @@ mod tests {
                 touched_paths: vec![],
                 scout: false,
                 routed_note: None,
+                resume_at: None,
+                resume_text: None,
+                handoff: None,
                 rev: 0,
                 items: vec![],
                 loaded: true,
@@ -546,6 +560,9 @@ mod tests {
                 touched_paths: vec![],
                 scout: false,
                 routed_note: None,
+                resume_at: None,
+                resume_text: None,
+                handoff: None,
                 rev: 0,
                 items: vec![],
                 loaded: true,

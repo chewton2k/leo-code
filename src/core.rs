@@ -97,7 +97,11 @@ impl Core {
                 st.threads[i].name = pick_name(&st, &project);
             }
         }
+        let now = unix_now();
         for t in &mut st.threads {
+            if t.resume_at.is_some_and(|at| at < now - 86_400) {
+                (t.resume_at, t.resume_text) = (None, None);
+            }
             if t.busy() {
                 t.items = store.read_items(&t.id);
                 if let Some(last) = t.items.iter().rev().find(|i| i.kind == Kind::User)
@@ -311,6 +315,9 @@ impl Core {
                 touched_paths: vec![],
                 scout: false,
                 routed_note: None,
+                resume_at: None,
+                resume_text: None,
+                handoff: None,
                 rev: 0,
                 items: vec![],
                 loaded: true,
@@ -418,8 +425,8 @@ impl Core {
 
     /// Note files `thread` just edited and steer a notice to each running peer worker that already touched one.
     pub(crate) fn record_touched(self: &Arc<Self>, thread: &str, turn: u64, paths: &[String]) {
-        let (editor, notes) = self.update(|st| {
-            let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return (String::new(), vec![]) };
+        let (editor, notes, root) = self.update(|st| {
+            let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return (String::new(), vec![], String::new()) };
             let root = st.project(&t.project).map(|p| p.path.clone()).unwrap_or_default();
             let cwd = thread_dir(st, t);
             let t = st.thread_mut(thread).unwrap();
@@ -432,8 +439,9 @@ impl Core {
             }
             let editor = st.thread(thread).unwrap();
             let notes = peer_targets(st, &mut self.peer_notes.lock().unwrap(), editor, &new, Instant::now());
-            (editor.name.clone(), notes)
+            (editor.name.clone(), notes, root)
         });
+        crate::graph::touch(&root, paths);
         for (receiver, name, provider, receiver_turn, path) in notes {
             let (core, editor_id, editor) = (self.clone(), thread.to_string(), editor.clone());
             std::thread::spawn(move || {
@@ -466,6 +474,8 @@ impl Core {
                 return None;
             }
             let resend = (t.status == Status::Failed).then(|| t.items.iter().rev().find(|i| i.kind == Kind::User).map(|i| i.text.clone())).flatten();
+            t.handoff = Some(handoff(t));
+            (t.resume_at, t.resume_text) = (None, None);
             (t.provider, t.model, t.effort, t.session) = (provider, model.into(), effort.map(str::to_string), None);
             t.items.push(Item::new(Kind::Notice, format!("Continuing with {name}")));
             if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
@@ -474,6 +484,43 @@ impl Core {
             self.save_thread(t);
             self.store.save_meta(st);
             resend
+        })
+    }
+
+    pub fn cancel_resume(&self, thread: &str) {
+        self.update(|st| {
+            if let Some(t) = st.thread_mut(thread) {
+                (t.resume_at, t.resume_text) = (None, None);
+                self.store.save_meta(st);
+            }
+        });
+    }
+
+    /// Send again every failed thread whose usage-limit reset has passed; the sends happen after the lock is released.
+    pub(crate) fn resume_due(self: &Arc<Self>, now: i64) {
+        for (id, text) in self.take_due(now) {
+            self.send(&id, &text);
+        }
+    }
+
+    /// Each due value is taken under the lock, so it fires once; only a thread still Failed on an enabled provider resends.
+    fn take_due(&self, now: i64) -> Vec<(String, String)> {
+        self.update(|st| {
+            let on = [st.settings.claude.enabled, st.settings.codex.enabled];
+            let due: Vec<_> = st
+                .threads
+                .iter_mut()
+                .filter(|t| t.resume_at.is_some_and(|at| at <= now))
+                .filter_map(|t| {
+                    t.resume_at = None;
+                    let text = t.resume_text.take()?;
+                    (t.status == Status::Failed && on[(t.provider == Provider::Codex) as usize]).then(|| (t.id.clone(), text))
+                })
+                .collect();
+            if !due.is_empty() {
+                self.store.save_meta(st);
+            }
+            due
         })
     }
 
@@ -892,6 +939,7 @@ impl Core {
                 return None;
             }
             let (claude_on, codex_on) = (st.settings.claude.enabled, st.settings.codex.enabled);
+            let codex_reset = st.codex_limits.as_ref().and_then(|l| l.resets_at);
             let listed = if codex_on { st.codex_models.clone() } else { vec![] };
             let mut codex_spent = false;
             let t = st.thread_mut(thread).unwrap();
@@ -935,6 +983,7 @@ impl Core {
             }
             let start = match end {
                 TurnEnd::Completed(text) => {
+                    t.handoff = None;
                     t.status = Status::Idle;
                     t.final_text = text.map(|s| truncate(&s, FINAL_CAP));
                     if t.queue.is_empty() {
@@ -967,6 +1016,7 @@ impl Core {
                     codex_spent = true;
                     let (model, effort) = claude_for_tier(t.tier.as_deref().unwrap_or("medium"));
                     let task = t.items.iter().find(|i| i.kind == Kind::User).map(|i| i.text.clone()).unwrap_or_default();
+                    t.handoff = Some(handoff(t));
                     t.items.push(Item::new(Kind::Notice, "Codex hit its usage limit, so this task moved to Claude"));
                     t.routed_note = Some("Codex hit its usage limit; moved to Claude".into());
                     t.provider = Provider::Claude;
@@ -987,6 +1037,7 @@ impl Core {
                 {
                     let (model, effort) = codex_for_tier(t.tier.as_deref().unwrap_or("medium"), &live, &listed);
                     let task = t.items.iter().find(|i| i.kind == Kind::User).map(|i| i.text.clone()).unwrap_or_default();
+                    t.handoff = Some(handoff(t));
                     t.items.push(Item::new(Kind::Notice, "Claude hit its usage limit, so this task moved to Codex"));
                     t.routed_note = Some("Claude hit its usage limit; moved to Codex".into());
                     t.provider = Provider::Codex;
@@ -1000,6 +1051,22 @@ impl Core {
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why) => {
                     t.status = Status::Failed;
                     t.final_text = Some(truncate(&why, FINAL_CAP));
+                    let low = why.to_lowercase();
+                    let now = unix_now();
+                    let reset = if !(low.contains("usage limit") || low.contains("hit your limit")) {
+                        None
+                    } else if t.provider == Provider::Claude {
+                        claude::reset_at(&why, now)
+                    } else {
+                        codex_reset.filter(|at| *at > now)
+                    };
+                    // A minute past the reset, so the window has surely turned over.
+                    if let Some(at) = reset.map(|at| at + 60)
+                        && let Some(task) = t.items.iter().rev().find(|i| i.kind == Kind::User).map(|i| i.text.clone())
+                    {
+                        (t.resume_at, t.resume_text) = (Some(at), Some(task));
+                        t.items.push(Item::new(Kind::Notice, format!("Resumes at {}", clock(at))));
+                    }
                     t.items.push(Item::new(Kind::Notice, why));
                     None
                 }
@@ -1124,7 +1191,65 @@ fn begin_turn(t: &mut Thread, text: String) -> TurnStart {
         t.title = title_from(&text);
     }
     t.items.push(Item::new(Kind::User, text.clone()));
-    start_turn(t, text)
+    // The handoff goes to the provider only; the stored item keeps just the user's text.
+    // Kept until a turn completes, so a retry after a failed first turn still carries it.
+    let prompt = t.handoff.clone().map_or(text.clone(), |h| format!("{h}\n\n{text}"));
+    start_turn(t, prompt)
+}
+
+/// Longest handoff, in characters (about 3k tokens).
+const HANDOFF_CAP: usize = 12_000;
+
+/// What a new session needs from the old one, built locally: the user's requests, the agent's last
+/// replies, edited files and queued messages, within `HANDOFF_CAP`.
+fn handoff(t: &Thread) -> String {
+    let name = if t.provider == Provider::Claude { "Claude" } else { "Codex" };
+    let kind = |k: Kind| t.items.iter().filter(move |i| i.kind == k).map(|i| i.text.trim());
+    let list = |label: &str, rows: Vec<String>| if rows.is_empty() { String::new() } else { format!("{label}\n{}\n", rows.join("\n")) };
+    let clip = |s: &str, n: usize| -> String { s.chars().take(n).collect() };
+    let n = kind(Kind::User).count();
+    let requests = kind(Kind::User).skip(n.saturating_sub(10)).map(|s| format!("- {}", clip(s, 600))).collect();
+    let m = kind(Kind::Assistant).count();
+    let replies = kind(Kind::Assistant).skip(m.saturating_sub(3)).map(|s| format!("- {}", clip(s, 2000))).collect();
+    let files = t.touched_paths.iter().take(50).map(|p| format!("- {p}")).collect();
+    let queued = t.queue.iter().take(10).map(|q| format!("- {}", clip(q, 300))).collect();
+    let body = format!(
+        "{}{}{}{}",
+        list("Requests so far (oldest first):", requests),
+        list("The agent's last replies:", replies),
+        list("Files it edited:", files),
+        list("Messages still queued:", queued),
+    );
+    let text = format!("[Earlier in this thread, with {name}. Carried over by leo; the new request follows after the line.]\n{body}---");
+    text.chars().take(HANDOFF_CAP).collect()
+}
+
+/// Local `h:mm` of a unix time.
+pub(crate) fn clock(at: i64) -> String {
+    let tm = local_tm(at);
+    format!("{}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
+fn local_tm(at: i64) -> libc::tm {
+    // SAFETY: localtime_r only writes the zeroed struct it is given.
+    unsafe {
+        let mut tm = std::mem::zeroed();
+        libc::localtime_r(&at, &mut tm);
+        tm
+    }
+}
+
+/// The next unix second at which the local clock reads `hour:min`; a time not after `now` means tomorrow.
+pub(crate) fn next_local(now: i64, hour: i32, min: i32) -> i64 {
+    let mut tm = local_tm(now);
+    (tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst) = (hour, min, 0, -1);
+    // SAFETY: mktime only normalizes the struct it is given.
+    let at = unsafe { libc::mktime(&mut tm) } as i64;
+    if at > now {
+        return at;
+    }
+    (tm.tm_mday, tm.tm_isdst) = (tm.tm_mday + 1, -1);
+    unsafe { libc::mktime(&mut tm) as i64 }
 }
 
 /// Claude's model and effort for a delegation tier (mirrors the tier table in mcp.rs).
@@ -1152,6 +1277,7 @@ fn codex_for_tier(tier: &str, live: &[String; 3], listed: &[(String, String)]) -
 fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.status = Status::Running;
     t.final_text = None;
+    (t.resume_at, t.resume_text) = (None, None);
     t.turn += 1;
     t.touched = Some(Instant::now());
     (t.provider, t.turn, text)
@@ -1267,7 +1393,7 @@ fn finish_thread(t: &mut Thread) {
     }
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
@@ -1426,7 +1552,8 @@ pub(crate) mod tests {
         });
         let start = core.finish_turn(&worker, 1, TurnEnd::Failed("You've hit your usage limit. Try again at 6:02 AM.".into()));
         let (provider, turn, text) = start.expect("the task is sent again");
-        assert_eq!((provider, turn, text.as_str()), (Provider::Claude, 2, "Write the tests"));
+        assert_eq!((provider, turn), (Provider::Claude, 2));
+        assert!(text.contains("with Codex") && text.ends_with("\n\nWrite the tests"), "the worker carries its context over");
         let st = core.lock();
         let t = st.thread(&worker).unwrap();
         assert_eq!((t.provider, t.model.as_str(), t.status), (Provider::Claude, "claude-haiku-5-5", Status::Running));
@@ -1559,7 +1686,8 @@ pub(crate) mod tests {
         let worker = tiered_worker(&core, &lead, Provider::Claude);
         let start = core.finish_turn(&worker, 1, TurnEnd::Failed("Usage limit reached: Claude usage limit reached, resets 3pm".into()));
         let (provider, turn, text) = start.expect("the task is sent again");
-        assert_eq!((provider, turn, text.as_str()), (Provider::Codex, 2, "Write the tests"));
+        assert_eq!((provider, turn), (Provider::Codex, 2));
+        assert!(text.contains("with Claude") && text.ends_with("\n\nWrite the tests"), "the worker carries its context over");
         {
             let st = core.lock();
             let t = st.thread(&worker).unwrap();
@@ -2101,5 +2229,151 @@ pub(crate) mod tests {
         core.edit_turn(&id, 1, |t| t.items.push(Item::new(Kind::Tool, "x")));
         core.store.flush();
         assert_eq!(core.store.read_items(&id).len(), 51);
+    }
+
+    fn failed_lead(core: &Arc<Core>, id: &str, provider: Provider) -> u64 {
+        core.edit(id, |t| {
+            (t.provider, t.status) = (provider, Status::Idle);
+            begin_turn(t, "go".into());
+        });
+        let turn = core.lock().thread(id).unwrap().turn;
+        turn
+    }
+
+    #[test]
+    fn usage_limit_stores_a_resume_for_claude_and_codex() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let now = unix_now();
+        core.update(|st| st.codex_limits = Some(Limits { used_percent: 100.0, window_mins: Some(300), resets_at: Some(now + 3600) }));
+        let turn = failed_lead(&core, &id, Provider::Codex);
+        assert!(core.finish_turn(&id, turn, TurnEnd::Failed("You've hit your usage limit.".into())).is_none());
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.status, t.resume_at, t.resume_text.as_deref()), (Status::Failed, Some(now + 3660), Some("go")));
+            let n = t.items.len();
+            assert_eq!(t.items[n - 2].text, format!("Resumes at {}", clock(now + 3660)));
+            assert!(t.items[n - 1].text.contains("usage limit"));
+        }
+        // Past or missing reset: nothing to resume at.
+        core.update(|st| st.codex_limits = Some(Limits { used_percent: 100.0, window_mins: None, resets_at: Some(now - 5) }));
+        let turn = failed_lead(&core, &id, Provider::Codex);
+        core.finish_turn(&id, turn, TurnEnd::Failed("You've hit your usage limit.".into()));
+        assert_eq!(core.lock().thread(&id).unwrap().resume_at, None);
+
+        let turn = failed_lead(&core, &id, Provider::Claude);
+        core.finish_turn(&id, turn, TurnEnd::Failed("Usage limit reached: You've hit your limit, resets 3pm".into()));
+        let at = core.lock().thread(&id).unwrap().resume_at.unwrap();
+        assert!(at > now && at <= now + 86_400 + 3600 + 60 && clock(at - 60) == "15:00");
+        let turn = failed_lead(&core, &id, Provider::Claude);
+        core.finish_turn(&id, turn, TurnEnd::Failed("API Error: 500 broke".into()));
+        assert_eq!(core.lock().thread(&id).unwrap().resume_at, None);
+    }
+
+    #[test]
+    fn resume_fires_once_and_only_for_a_failed_enabled_thread() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let due = |core: &Core, status: Status| {
+            core.edit(&id, |t| {
+                (t.status, t.resume_at, t.resume_text) = (status, Some(100), Some("go".into()));
+            });
+        };
+        due(&core, Status::Failed);
+        assert!(core.take_due(99).is_empty());
+        assert_eq!(core.take_due(100), [(id.clone(), "go".to_string())]);
+        assert!(core.take_due(200).is_empty(), "fires once");
+        assert_eq!(core.lock().thread(&id).unwrap().resume_text, None);
+        due(&core, Status::Idle);
+        assert!(core.take_due(200).is_empty());
+        due(&core, Status::Failed);
+        core.update(|st| st.settings.codex.enabled = false);
+        assert!(core.take_due(200).is_empty());
+        assert_eq!(core.lock().thread(&id).unwrap().resume_at, None);
+        due(&core, Status::Failed);
+        core.update(|st| st.settings.codex.enabled = true);
+        core.cancel_resume(&id);
+        assert!(core.take_due(200).is_empty());
+    }
+
+    #[test]
+    fn a_new_turn_or_a_switch_clears_the_resume() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let armed = |t: &mut Thread| (t.status, t.resume_at, t.resume_text) = (Status::Failed, Some(100), Some("go".into()));
+        core.edit(&id, |t| {
+            armed(t);
+            begin_turn(t, "manual".into());
+            assert_eq!((t.resume_at, t.resume_text.as_deref()), (None, None));
+            t.status = Status::Failed;
+            armed(t);
+        });
+        core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-5", None);
+        let st = core.lock();
+        assert_eq!((st.thread(&id).unwrap().resume_at, st.thread(&id).unwrap().resume_text.clone()), (None, None));
+    }
+
+    #[test]
+    fn a_stale_resume_is_dropped_at_load() {
+        let dir = TestDir::new();
+        let (core, old) = thread(&dir);
+        let project = core.lock().projects[0].id.clone();
+        let fresh = core.new_thread(&project, Provider::Claude, "default", None);
+        let now = unix_now();
+        for (id, at) in [(&old, now - 90_000), (&fresh, now - 60)] {
+            core.edit(id, |t| (t.status, t.resume_at, t.resume_text) = (Status::Failed, Some(at), Some("go".into())));
+        }
+        drop(core);
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let st = core.lock();
+        assert_eq!((st.thread(&old).unwrap().resume_at, st.thread(&old).unwrap().resume_text.clone()), (None, None));
+        assert_eq!(st.thread(&fresh).unwrap().resume_at, Some(now - 60));
+    }
+
+    #[test]
+    fn handoff_is_capped() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            for i in 0..100 {
+                t.items.push(Item::new(Kind::User, format!("request {i} {}", "é".repeat(5000))));
+                t.items.push(Item::new(Kind::Assistant, "é".repeat(9000)));
+                t.touched_paths.push(format!("src/{i}.rs"));
+                t.queue.push("é".repeat(5000));
+            }
+            let h = handoff(t);
+            assert!(h.chars().count() <= HANDOFF_CAP && h.contains("request 99") && !h.contains("request 80"));
+        });
+    }
+
+    #[test]
+    fn handoff_rides_the_next_prompt_only_once_in_both_directions() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.items.extend([Item::new(Kind::User, "fix the parser"), Item::new(Kind::Assistant, "done, see lib.rs")]);
+            t.touched_paths.push("src/lib.rs".into());
+        });
+        for (provider, from) in [(Provider::Claude, "Codex"), (Provider::Codex, "Claude")] {
+            assert_eq!(core.apply_switch(&id, provider, "m", None), None);
+            let carried = core.lock().thread(&id).unwrap().handoff.clone().unwrap();
+            assert!(carried.contains(&format!("with {from}")) && carried.contains("fix the parser") && carried.contains("src/lib.rs"));
+            let (start, again) = core.update(|st| {
+                let t = st.thread_mut(&id).unwrap();
+                let start = begin_turn(t, "next".into());
+                assert_eq!(t.items.last().unwrap().text, "next", "the stored item has only the user's text");
+                assert!(t.handoff.is_some(), "kept until the turn completes");
+                t.handoff = None;
+                t.status = Status::Idle;
+                (start, begin_turn(t, "later".into()))
+            });
+            assert_eq!(start.2, format!("{carried}\n\nnext"));
+            assert_eq!((start.0, again.2.as_str()), (provider, "later"));
+            core.edit(&id, |t| t.status = Status::Idle);
+        }
+        // Earlier handoffs never feed a later one: the transcript holds only the user's own words.
+        let st = core.lock();
+        assert!(st.thread(&id).unwrap().items.iter().all(|i| !i.text.contains("Carried over by leo")));
     }
 }
