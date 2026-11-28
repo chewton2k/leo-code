@@ -79,6 +79,8 @@ pub struct Core {
     saved: Mutex<HashMap<String, (Instant, usize)>>,
     /// Thread -> (rev, last line) for threads whose transcript is not in memory.
     lines: Mutex<HashMap<String, (u64, String)>>,
+    /// Thread -> (turn, start time, usage at its start) for the run ledger. Locked innermost.
+    started: Mutex<HashMap<String, (u64, Instant, Usage)>>,
 }
 
 impl Core {
@@ -125,6 +127,7 @@ impl Core {
             retried: Mutex::new(HashMap::new()),
             saved: Mutex::new(HashMap::new()),
             lines: Mutex::new(HashMap::new()),
+            started: Mutex::new(HashMap::new()),
         });
         claude::start_reaper(&core);
         core
@@ -182,6 +185,18 @@ impl Core {
     fn log_turn_start(&self, t: &Thread, compact: bool) {
         let extra = json!({"turn": t.turn, "provider": t.provider.name(), "model": t.model, "worker": t.is_worker(), "compact": compact});
         self.log_event("turn_start", &t.id, extra);
+        self.started.lock().unwrap().insert(t.id.clone(), (t.turn, Instant::now(), t.usage.clone()));
+    }
+
+    /// Last `limit` worker `turn_end` events from today's and yesterday's logs, newest first.
+    pub fn recent_runs(&self, limit: usize) -> Vec<Value> {
+        self.store.flush();
+        let text = self.store.read_logs(2);
+        let runs = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
+        let mut runs: Vec<Value> = runs.filter(|e| e["event"] == "turn_end" && e["worker"] == true).collect();
+        runs.reverse();
+        runs.truncate(limit);
+        runs
     }
 
     /// Last non-empty line of a worker's latest assistant, tool or notice text; an unloaded transcript is read from its file tail once per rev.
@@ -346,6 +361,37 @@ impl Core {
         if let Some(start) = start {
             self.launch_turn(thread, start);
         }
+    }
+
+    /// Move an idle or failed thread to another provider; a failed thread's last message is sent again there.
+    pub fn switch_provider(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) {
+        self.ensure_loaded(thread);
+        if let Some(text) = self.apply_switch(thread, provider, model, effort) {
+            self.send(thread, &text);
+        }
+    }
+
+    /// The state change of `switch_provider`; returns the text to resend.
+    fn apply_switch(&self, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> Option<String> {
+        self.update(|st| {
+            let enabled = st.settings.prefs(provider).enabled;
+            let t = st.thread_mut(thread).filter(|t| !t.busy())?;
+            let name = if provider == Provider::Claude { "Claude" } else { "Codex" };
+            if !enabled {
+                t.items.push(Item::new(Kind::Notice, format!("{name} is turned off in Settings")));
+                self.save_thread(t);
+                return None;
+            }
+            let resend = (t.status == Status::Failed).then(|| t.items.iter().rev().find(|i| i.kind == Kind::User).map(|i| i.text.clone())).flatten();
+            (t.provider, t.model, t.effort, t.session) = (provider, model.into(), effort.map(str::to_string), None);
+            t.items.push(Item::new(Kind::Notice, format!("Continuing with {name}")));
+            if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
+                kill_group(proc.pid);
+            }
+            self.save_thread(t);
+            self.store.save_meta(st);
+            resend
+        })
     }
 
     pub fn unqueue(&self, thread: &str, index: usize) {
@@ -698,7 +744,15 @@ impl Core {
                 }
                 other => other,
             };
-            self.log_event("turn_end", thread, json!({"turn": turn, "end": end.kind(), "worker": t.is_worker()}));
+            let (ms, tin, tout) = match self.started.lock().unwrap().remove(thread).filter(|(n, ..)| *n == turn) {
+                Some((_, at, u)) => (at.elapsed().as_millis() as u64, t.usage.input.saturating_sub(u.input), t.usage.output.saturating_sub(u.output)),
+                None => (0, 0, 0),
+            };
+            let run = json!({
+                "turn": turn, "end": end.kind(), "worker": t.is_worker(), "provider": t.provider.name(), "model": t.model,
+                "effort": t.effort, "tier": t.tier, "tokens_in": tin, "tokens_out": tout, "duration_ms": ms,
+            });
+            self.log_event("turn_end", thread, run);
             self.saved.lock().unwrap().remove(thread);
             finish_thread(t);
             if t.provider == Provider::Claude && matches!(end, TurnEnd::Failed(_) | TurnEnd::SendFailed(_) | TurnEnd::StopTimedOut) {
@@ -1464,6 +1518,81 @@ pub(crate) mod tests {
         assert_eq!(names, ["turn_end", "turn_start"]);
         assert_eq!(events[0]["end"], "completed");
         assert!(events[0]["ts"].as_u64().unwrap() > 0);
+    }
+
+    fn run_turn(core: &Arc<Core>, id: &str, text: &str, tokens: (u64, u64)) {
+        core.edit(id, |t| {
+            begin_turn(t, text.into());
+            core.log_turn_start(t, false);
+        });
+        std::thread::sleep(Duration::from_millis(5));
+        core.edit(id, |t| (t.usage.input, t.usage.output) = (t.usage.input + tokens.0, t.usage.output + tokens.1));
+        let turn = core.lock().thread(id).unwrap().turn;
+        core.finish_turn(id, turn, TurnEnd::Completed(None));
+    }
+
+    #[test]
+    fn turn_end_carries_delta_tokens_and_duration() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.usage.input = 1000);
+        run_turn(&core, &id, "secret prompt", (30, 7));
+        core.store.flush();
+        let text = core.store.read_logs(1);
+        assert!(!text.contains("secret prompt"));
+        let end: Value = text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|e| e["event"] == "turn_end").unwrap();
+        assert_eq!((end["tokens_in"].as_u64(), end["tokens_out"].as_u64()), (Some(30), Some(7)));
+        assert!(end["duration_ms"].as_u64().unwrap() >= 5);
+        assert_eq!((end["provider"].as_str(), end["worker"].as_bool(), end["end"].as_str()), (Some("codex"), Some(false), Some("completed")));
+        assert!(end["tier"].is_null());
+    }
+
+    #[test]
+    fn recent_runs_are_worker_turn_ends_newest_first() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+        core.edit(&worker, |t| t.tier = Some("small".into()));
+        run_turn(&core, &lead, "lead", (1, 1));
+        run_turn(&core, &worker, "one", (10, 1));
+        run_turn(&core, &worker, "two", (20, 2));
+        let runs = core.recent_runs(10);
+        let tokens: Vec<_> = runs.iter().map(|r| r["tokens_in"].as_u64().unwrap()).collect();
+        assert_eq!(tokens, [20, 10]);
+        assert_eq!(runs[0]["tier"], "small");
+        assert_eq!(core.recent_runs(1).len(), 1);
+    }
+
+    #[test]
+    fn switching_a_failed_thread_clears_its_session_and_resends_the_last_message() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.items.extend([Item::new(Kind::User, "first"), Item::new(Kind::User, "fix it"), Item::new(Kind::Notice, "boom")]);
+            t.status = Status::Failed;
+            t.session = Some("old".into());
+        });
+        let resend = core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-5", Some("medium"));
+        assert_eq!(resend.as_deref(), Some("fix it"));
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!((t.provider, t.model.as_str(), t.effort.as_deref(), t.session.clone()), (Provider::Claude, "claude-sonnet-5-5", Some("medium"), None));
+        assert_eq!(t.items.last().unwrap().text, "Continuing with Claude");
+    }
+
+    #[test]
+    fn switching_a_busy_thread_is_refused() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.status = Status::Running;
+            t.session = Some("old".into());
+        });
+        assert_eq!(core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-5", None), None);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!((t.provider, t.session.as_deref(), t.items.len()), (Provider::Codex, Some("old"), 0));
     }
 
     #[test]

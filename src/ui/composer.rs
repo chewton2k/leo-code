@@ -221,7 +221,25 @@ impl App {
                     },
                 );
             });
+            let (claude, codex) = {
+                let st = self.core.lock();
+                (st.settings.claude.clone(), st.settings.codex.clone())
+            };
+            let lower = notice.text.to_lowercase();
+            let spent = lower.contains("usage limit") || lower.contains("hit your limit");
+            let other = match t.provider {
+                Provider::Claude if codex.enabled => Some((Provider::Codex, "Codex", codex.model, codex.effort, "default", None)),
+                Provider::Codex if claude.enabled => Some((Provider::Claude, "Claude", claude.model, claude.effort, "claude-sonnet-5-5", Some("medium"))),
+                _ => None,
+            };
             ui.horizontal(|ui| {
+                if let Some((provider, name, model, effort, fallback_model, fallback_effort)) = other.filter(|_| spent)
+                    && ui.add(primary_button(&format!("Continue with {name}"))).clicked()
+                {
+                    let model = if model.is_empty() { fallback_model } else { model.as_str() };
+                    let effort = if effort.is_empty() { fallback_effort } else { Some(effort.as_str()) };
+                    self.core.switch_provider(&t.id, provider, model, effort);
+                }
                 if ui.small_button("Copy").clicked() {
                     ui.ctx().copy_text(notice.text.clone());
                 }

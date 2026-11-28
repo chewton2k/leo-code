@@ -158,6 +158,12 @@ impl Store {
         let _ = self.tx.send(Job::Append(log_path(&self.dir, ms), log_line(ms, event, thread, extra)));
     }
 
+    /// The event log of the last `days` days (today included), oldest first.
+    pub fn read_logs(&self, days: u64) -> String {
+        let now = now_ms();
+        (0..days).rev().filter_map(|d| fs::read_to_string(log_path(&self.dir, now - d * 86_400_000)).ok()).collect()
+    }
+
     /// Wait until every queued write is on disk.
     pub fn flush(&self) {
         let (done, wait) = mpsc::channel();

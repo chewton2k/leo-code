@@ -386,6 +386,71 @@ impl App {
         }
     }
 
+    fn recent_runs(&self, ui: &mut Ui) {
+        #[derive(Clone, Default)]
+        struct Runs {
+            slot: Arc<Mutex<Option<Vec<serde_json::Value>>>>,
+            rows: Vec<serde_json::Value>,
+            at: Option<Instant>,
+        }
+        let id = egui::Id::new("recent-worker-runs");
+        let mut runs = ui.data(|d| d.get_temp::<Runs>(id)).unwrap_or_default();
+        if let Some(rows) = runs.slot.lock().unwrap().take() {
+            runs.rows = rows;
+        }
+        let left = runs.at.map_or(Duration::ZERO, |at| Duration::from_secs(10).saturating_sub(at.elapsed()));
+        if left.is_zero() {
+            runs.at = Some(Instant::now());
+            let (core, slot, ctx) = (self.core.clone(), runs.slot.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                *slot.lock().unwrap() = Some(core.recent_runs(12));
+                ctx.request_repaint();
+            });
+        } else {
+            ui.request_repaint_after(left);
+        }
+        let rows: Vec<_> = {
+            let st = self.core.lock();
+            runs.rows.iter().take(12).map(|r| (r, model_label(&st, r["model"].as_str().unwrap_or_default()))).collect()
+        };
+        let wide = ui.available_width() >= 460.0;
+        let tokens = |r: &serde_json::Value, key: &str, unit: &str| RichText::new(format!("{:>5} {unit}", compact(r[key].as_u64().unwrap_or(0)))).font(mono(12.0)).color(p().muted);
+        section(ui, "Recent worker runs", |ui| {
+            ui.add_space(8.0);
+            if rows.is_empty() {
+                ui.label(RichText::new("No worker runs yet today").color(p().faint));
+            }
+            egui::Grid::new("recent-worker-runs-grid").spacing([12.0, 8.0]).show(ui, |ui| {
+                for (r, model) in &rows {
+                    ui.label(RichText::new(r["tier"].as_str().filter(|t| !t.is_empty()).unwrap_or("—")).color(p().text));
+                    ui.horizontal(|ui| {
+                        ui.add(provider_logo(if r["provider"] == "codex" { Provider::Codex } else { Provider::Claude }, 14.0));
+                        if wide {
+                            ui.set_max_width(120.0);
+                            ui.add(egui::Label::new(RichText::new(model).color(p().muted)).truncate());
+                        }
+                    });
+                    ui.label(tokens(r, "tokens_in", "in"));
+                    ui.label(tokens(r, "tokens_out", "out"));
+                    let secs = r["duration_ms"].as_u64().unwrap_or(0) / 1000;
+                    let time = if secs < 60 { format!("{secs}s") } else { format!("{}m {:02}s", secs / 60, secs % 60) };
+                    ui.label(RichText::new(format!("{time:>7}")).font(mono(12.0)).color(p().muted));
+                    let end = r["end"].as_str().unwrap_or("done");
+                    let (word, bad) = match end {
+                        "completed" => ("done", false),
+                        "failed" | "send_failed" => ("failed", true),
+                        "stopped" | "stop_timed_out" => ("stopped", false),
+                        other => (other, false),
+                    };
+                    ui.label(RichText::new(word).color(if bad { p().bad } else { p().faint }));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+        });
+        ui.data_mut(|d| d.insert_temp(id, runs));
+    }
+
     fn diagnostics(&mut self, ui: &mut Ui, dir: &Path) {
         self.diag.poll(ui.ctx());
         let (total, loaded, running) = {
@@ -566,6 +631,7 @@ impl App {
                 });
                 ui.add_space(8.0);
                 ui.label(RichText::new("Agents choose the tier when they hand off work; leo picks the model. Small work moves to Claude when your Codex window is nearly used.").size(12.0).color(p().faint));
+                self.recent_runs(ui);
 
                         }
                         3 => {
