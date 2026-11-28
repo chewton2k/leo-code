@@ -6,18 +6,30 @@ leo is a native macOS app that runs Claude Code and Codex agents on your reposit
 
 ## Install and run
 
-The release build requires Apple Silicon and macOS 13 or later. Download
-`leo-aarch64-apple-darwin.app.tar.gz` from [Releases](https://github.com/chewton2k/leo-code/releases/latest).
+leo needs a Mac with Apple Silicon and macOS 13 or later.
+
+**Option 1: terminal (recommended).** Downloads the latest release, checks its checksum and app
+code signature, and puts `leo.app` in `/Applications` (or `~/Applications` if that is not writable).
+Run it again to reinstall.
+
+```sh
+curl -fsSL https://github.com/chewton2k/leo-code/releases/latest/download/install.sh | sh
+```
+
+A download made with curl carries no quarantine flag, so leo opens without the
+"unidentified developer" prompt.
+
+**Option 2: download.** Get `leo-aarch64-apple-darwin.app.tar.gz` from
+[Releases](https://github.com/chewton2k/leo-code/releases/latest), then:
 
 ```sh
 tar -xzf leo-aarch64-apple-darwin.app.tar.gz
 mv leo.app /Applications/
+xattr -dr com.apple.quarantine /Applications/leo.app
 ```
 
-The app is ad-hoc signed and distributed without notarization. On first launch,
-Control-click `leo.app` in Finder and choose **Open** if available. You can also
-remove quarantine from the downloaded copy with
-`xattr -dr com.apple.quarantine /Applications/leo.app` and then open it normally.
+leo is ad-hoc signed and not notarized, so a browser download needs that `xattr` line (or
+Control-click `leo.app` in Finder and choose **Open** once).
 
 leo checks GitHub on startup and every six hours. It installs verified updates
 automatically when it can write to the folder containing `leo.app` and prompts

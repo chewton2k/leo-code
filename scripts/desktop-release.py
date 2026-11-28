@@ -48,7 +48,9 @@ def prepare():
     DIST.mkdir(exist_ok=True)
     (DIST / "notes.md").write_text(
         f"## What changed\n\n{subjects}\n\n## Install\n\n"
-        "On Apple Silicon, extract the archive and move `leo.app` to `/Applications`.\n"
+        "On Apple Silicon, in a terminal:\n\n"
+        "```sh\ncurl -fsSL https://github.com/chewton2k/leo-code/releases/latest/download/install.sh | sh\n```\n\n"
+        "Or download the archive below, extract it and move `leo.app` to `/Applications`.\n"
     )
     print(version)
 
