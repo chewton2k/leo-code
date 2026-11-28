@@ -1,6 +1,5 @@
 mod ui;
 mod claude;
-mod codegraph;
 mod codex;
 mod core;
 mod driver;

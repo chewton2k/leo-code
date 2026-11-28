@@ -33,7 +33,6 @@ pub(super) struct Diag {
 }
 
 static MACOS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-static INDEXED: crate::skills::Slots<bool> = crate::skills::Slots::new();
 const CLI_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn run_text(program: &str, args: &[&str]) -> String {
@@ -648,51 +647,6 @@ impl App {
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Agents running at once", ""), |ui| {
                         choice(ui, &mut next.max_procs, &[(4, "4"), (10, "10"), (20, "20")]);
-                    });
-                });
-                let graph_installed = *self.codegraph_installed.get_or_insert_with(|| spawn_job(ui.ctx(), || {
-                    let installed = crate::codegraph::installed();
-                    if installed {
-                        let _ = crate::codegraph::status();
-                    }
-                    installed
-                })).lock().unwrap();
-                section(ui, "Code graph", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Index code with codegraph", "Indexes your project with codegraph so agents find code with fewer tool calls. Off by default: in tests it cut tool calls a lot but cost about the same."), |ui| {
-                        choice(ui, &mut next.code_graph, &[("off".to_string(), "Off"), ("leads".to_string(), "Leads"), ("all".to_string(), "All agents")]);
-                    });
-                    setting(ui, false, |ui| {
-                        match graph_installed {
-                            None => label_with_note(ui, "Checking for codegraph…", ""),
-                            Some(false) => label_with_note(ui, "codegraph not installed", &format!("Install it yourself: {}", crate::codegraph::INSTALL)),
-                            Some(true) => {
-                                let version = crate::codegraph::status();
-                                if version.is_none() {
-                                    ui.ctx().request_repaint_after(Duration::from_millis(300));
-                                }
-                                label_with_note(ui, "codegraph installed", version.as_deref().unwrap_or("Reading version"));
-                            }
-                        }
-                    }, |ui| {
-                        if graph_installed == Some(false) {
-                            if ui.button("Copy").clicked() {
-                                ui.ctx().copy_text(crate::codegraph::INSTALL.to_string());
-                            }
-                        } else if graph_installed == Some(true) && let Some(dir) = self.project_path() {
-                            let cwd = dir.clone();
-                            let ctx = ui.ctx().clone();
-                            let indexed = INDEXED.get(&dir, move || vec![crate::codegraph::indexed(&cwd)], move || ctx.request_repaint());
-                            match indexed.first() {
-                                Some(true) => { ui.label(RichText::new("Indexed").color(p().faint)); }
-                                Some(false) => {
-                                    ui.request_repaint_after(Duration::from_secs(2));
-                                    if ui.button("Index this project now").clicked() {
-                                        std::thread::spawn(move || crate::codegraph::ensure_index(&dir));
-                                    }
-                                }
-                                None => {}
-                            }
-                        }
                     });
                 });
                 if next != self.core.lock().settings {

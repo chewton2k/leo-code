@@ -74,14 +74,14 @@ impl Endpoint {
         format!("http://127.0.0.1:{}/mcp", self.port)
     }
 
-    /// Write this thread's Claude MCP config (leo for leads, plus the code graph server if given) to a 0600 file and return its path.
-    pub fn claude_config_file(&self, thread: &str, leo: bool, graph: Option<Value>) -> Result<std::path::PathBuf, String> {
+    /// Write this thread's Claude MCP config (leo) to a 0600 file and return its path.
+    pub fn claude_config_file(&self, thread: &str) -> Result<std::path::PathBuf, String> {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
         // A fresh token per spawn, so one read during an earlier spawn's short file lifetime is useless now.
         self.tokens.lock().unwrap().retain(|_, id| id != thread);
-        let leo = leo.then(|| json!({"type": "http", "url": self.url(), "headers": {"Authorization": format!("Bearer {}", self.token_for(thread))}}));
-        let cfg = claude_mcp_json(leo, graph);
+        let leo = json!({"type": "http", "url": self.url(), "headers": {"Authorization": format!("Bearer {}", self.token_for(thread))}});
+        let cfg = claude_mcp_json(leo);
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -110,11 +110,8 @@ impl Endpoint {
     }
 }
 
-fn claude_mcp_json(leo: Option<Value>, graph: Option<Value>) -> Value {
-    let mut servers = serde_json::Map::new();
-    servers.extend(leo.map(|v| ("leo".to_string(), v)));
-    servers.extend(graph.map(|v| ("codegraph".to_string(), v)));
-    json!({"mcpServers": servers})
+fn claude_mcp_json(leo: Value) -> Value {
+    json!({"mcpServers": {"leo": leo}})
 }
 
 pub fn start(core: &Arc<Core>, dir: std::path::PathBuf) -> Result<(), String> {
@@ -1257,28 +1254,21 @@ mod tests {
     }
 
     #[test]
-    fn claude_config_carries_leo_and_the_code_graph_independently() {
+    fn claude_config_holds_leo() {
         let leo = json!({"type": "http"});
-        let graph = json!({"command": "codegraph", "args": ["serve", "--mcp"]});
-        let both = claude_mcp_json(Some(leo.clone()), Some(graph.clone()));
-        assert_eq!(both["mcpServers"], json!({"leo": leo, "codegraph": graph}));
-        assert_eq!(claude_mcp_json(None, Some(graph.clone()))["mcpServers"], json!({"codegraph": graph}));
-        assert_eq!(claude_mcp_json(Some(leo.clone()), None)["mcpServers"], json!({"leo": leo}));
+        assert_eq!(claude_mcp_json(leo.clone())["mcpServers"], json!({"leo": leo}));
     }
 
     #[test]
-    fn worker_config_file_holds_only_the_code_graph() {
+    fn lead_config_file_gets_a_fresh_token_per_spawn() {
         let (c, _dir) = core();
         let dir = TestDir::new();
         start(&c, dir.0.clone()).unwrap();
-        let graph = json!({"command": "codegraph", "args": []});
-        let text = |leo| std::fs::read_to_string(c.mcp.get().unwrap().claude_config_file("w", leo, Some(graph.clone())).unwrap()).unwrap();
-        let worker: Value = serde_json::from_str(&text(false)).unwrap();
-        assert_eq!(worker["mcpServers"], json!({"codegraph": graph}));
-        let lead: Value = serde_json::from_str(&text(true)).unwrap();
+        let text = || std::fs::read_to_string(c.mcp.get().unwrap().claude_config_file("w").unwrap()).unwrap();
+        let lead: Value = serde_json::from_str(&text()).unwrap();
         let first = lead["mcpServers"]["leo"]["headers"]["Authorization"].as_str().unwrap().to_string();
         assert!(first.starts_with("Bearer "));
-        let again: Value = serde_json::from_str(&text(true)).unwrap();
+        let again: Value = serde_json::from_str(&text()).unwrap();
         let second = again["mcpServers"]["leo"]["headers"]["Authorization"].as_str().unwrap();
         let endpoint = c.mcp.get().unwrap();
         assert!(first != second && endpoint.thread_for(Some(&first)).is_none(), "a respawn must retire the earlier token");
@@ -1607,7 +1597,7 @@ mod tests {
         let (c, _dir) = core();
         let dir = TestDir::new();
         start(&c, dir.0.clone()).unwrap();
-        let path = c.mcp.get().unwrap().claude_config_file("t1", true, None).unwrap();
+        let path = c.mcp.get().unwrap().claude_config_file("t1").unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);

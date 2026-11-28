@@ -98,7 +98,6 @@ pub struct App {
     changes_job: Option<(String, Job<Result<Vec<FileChange>, String>>)>,
     git_job: Option<(String, Option<String>, Job<Result<String, String>>)>,
     providers: Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>,
-    codegraph_installed: Option<Job<bool>>,
     terminal_cmd: Option<String>,
     focus_composer: bool,
     escape_text_edit: Option<egui::Id>,
@@ -171,7 +170,6 @@ impl App {
             changes_job: None,
             git_job: None,
             providers: Default::default(),
-            codegraph_installed: None,
             terminal_cmd: None,
             focus_composer: true,
             escape_text_edit: None,
@@ -623,7 +621,6 @@ impl eframe::App for App {
         }
         if self.show_settings && !was_settings {
             self.providers = Default::default();
-            self.codegraph_installed = None;
             check_providers(&self.providers, &ctx);
         }
         if let Some(text) = self.diag.take_copy() {

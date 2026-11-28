@@ -208,7 +208,7 @@ pub fn codex_model(core: &Core, class: &str) -> String {
     slot.as_ref().and_then(|server| server.models.get()?.get(class)).map_or_else(|| "default".into(), String::clone)
 }
 
-pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String], graph: Option<Value>) -> Value {
+pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String]) -> Value {
     let mut servers = serde_json::Map::new();
     if t.is_worker() {
         // Lean worker: keep the user's MCP servers out of its process tree and its prompt.
@@ -221,9 +221,6 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
     {
         servers.insert("leo".into(), m.codex_config(&t.id));
     }
-    if let Some(g) = graph {
-        servers.insert("codegraph".into(), g);
-    }
     let mut config = json!({"mcp_servers": servers});
     if !t.is_worker() {
         // Leads delegate only through leo: no built-in spawn_agent side door.
@@ -232,13 +229,13 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
     config
 }
 
-fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, graph: Option<Value>, compact_at: Option<u64>, user_servers: &[String]) -> Value {
+fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, compact_at: Option<u64>, user_servers: &[String]) -> Value {
     let mut p = json!({
         "cwd": cwd,
         // Commands run in Codex's OS sandbox without asking; Codex asks only to leave the sandbox,
         // and leo always shows that to the user.
         "approvalPolicy": "on-request",
-        "config": thread_config(t, mcp, user_servers, graph),
+        "config": thread_config(t, mcp, user_servers),
     });
     // A permission profile instead of the plain sandbox mode, so it can also keep agent config
     // read-only (a Codex-written .claude/settings.json would run hooks outside any sandbox in a
@@ -270,15 +267,14 @@ fn user_mcp_servers(srv: &Server, cwd: &str) -> Result<Vec<String>, String> {
 
 /// Start the shared server if needed and open the thread's Codex session in it.
 fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, Thread, String)>, String> {
-    let (t, cwd, graph, compact_at) = {
+    let (t, cwd, compact_at) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(number)) else { return Ok(None) };
         let cwd = thread_dir(&st, t);
         if cwd.is_empty() {
             return Err("project is gone".into());
         }
-        let graph = crate::codegraph::mcp_server(&st.settings, t.is_worker());
-        (t.summary(), cwd, graph, st.settings.compact_at(t))
+        (t.summary(), cwd, st.settings.compact_at(t))
     };
     let srv = ensure(core)?;
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
@@ -286,7 +282,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     }
     let loaded = t.session.as_ref().is_some_and(|sid| srv.loaded.lock().unwrap().contains(sid));
     let user_servers = if t.is_worker() && !loaded { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
-    let mut params = thread_params(&t, &cwd, core.mcp.get(), graph, compact_at, &user_servers);
+    let mut params = thread_params(&t, &cwd, core.mcp.get(), compact_at, &user_servers);
     let codex_id = match &t.session {
         Some(sid) if loaded => sid.clone(),
         Some(sid) => {
@@ -1399,12 +1395,8 @@ mod tests {
             loaded: true,
             touched: None,
         };
-        let c = thread_config(&t, None, &["rea".into()], None);
+        let c = thread_config(&t, None, &["rea".into()]);
         assert_eq!(c["mcp_servers"]["rea"]["enabled"], false);
-        assert!(c["mcp_servers"].get("codegraph").is_none());
-        let graph = json!({"command": "codegraph", "args": ["serve", "--mcp"]});
-        let c = thread_config(&t, None, &[], Some(graph.clone()));
-        assert_eq!(c["mcp_servers"]["codegraph"], graph);
     }
 
     fn bound_turn(core: &Arc<Core>, srv: &Server, id: &str) {
@@ -1572,10 +1564,10 @@ mod tests {
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(t.status == Status::Running && t.items.iter().any(|i| i.text.contains("read-only")));
-        assert_eq!(thread_params(t, "/tmp", None, None, None, &[])["config"]["permissions"]["leo"]["extends"], ":read-only");
+        assert_eq!(thread_params(t, "/tmp", None, None, &[])["config"]["permissions"]["leo"]["extends"], ":read-only");
         let mut plain = t.clone();
         plain.scout = false;
-        let p = thread_params(&plain, "/tmp", None, None, None, &[]);
+        let p = thread_params(&plain, "/tmp", None, None, &[]);
         assert_eq!(p["config"]["default_permissions"], "leo");
         assert_eq!(p["config"]["permissions"]["leo"]["extends"], ":workspace");
         assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".claude"], "read");
@@ -1587,8 +1579,8 @@ mod tests {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let t = core.lock().thread(&id).unwrap().clone();
-        assert!(thread_params(&t, "/tmp", None, None, None, &[])["config"].get("model_auto_compact_token_limit").is_none());
-        assert_eq!(thread_params(&t, "/tmp", None, None, Some(136_000), &[])["config"]["model_auto_compact_token_limit"], 136_000);
+        assert!(thread_params(&t, "/tmp", None, None, &[])["config"].get("model_auto_compact_token_limit").is_none());
+        assert_eq!(thread_params(&t, "/tmp", None, Some(136_000), &[])["config"]["model_auto_compact_token_limit"], 136_000);
     }
 
     #[test]
@@ -1614,8 +1606,8 @@ mod tests {
         let lead = core.lock().thread(&id).unwrap().clone();
         let mut worker = lead.clone();
         worker.parent = Some("x".into());
-        assert_eq!(thread_config(&lead, None, &[], None)["features"], json!({"multi_agent": false, "multi_agent_v2": false}));
-        assert!(thread_config(&worker, None, &[], None).get("features").is_none());
+        assert_eq!(thread_config(&lead, None, &[])["features"], json!({"multi_agent": false, "multi_agent_v2": false}));
+        assert!(thread_config(&worker, None, &[]).get("features").is_none());
     }
 
     #[test]

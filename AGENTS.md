@@ -23,7 +23,6 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/mcp.rs` | loopback MCP endpoint with one Code Mode tool `leo_run` (QuickJS sandbox), tier routing, delegation limits |
 | `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow |
 | `src/graph.rs` | built-in repository index, symbol queries, relevance ranking, repo maps |
-| `src/codegraph.rs` | opt-in CodeGraph CLI detection, indexing and MCP config |
 | `src/env.rs` | login-shell PATH and executable resolution |
 | `src/driver.rs` | scripted UI input, checks, reports and screenshots for user tests |
 | `src/mac.rs` | macOS application hiding and window controls |

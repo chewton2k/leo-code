@@ -360,8 +360,6 @@ pub struct Settings {
     pub auto_compact_workers: bool,
     /// Most provider processes leo runs at once; further delegations wait.
     pub max_procs: usize,
-    /// Offer the code graph MCP server: "off", "leads" or "all" (leads and workers).
-    pub code_graph: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -402,7 +400,6 @@ impl Default for Settings {
             auto_compact_pct: 0,
             auto_compact_workers: true,
             max_procs: 10,
-            code_graph: "off".into(),
         }
     }
 }

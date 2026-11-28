@@ -126,10 +126,9 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         }
         (t.summary(), cwd, st.settings.clone())
     };
-    // Workers cannot delegate, so they get no leo tools; they still get the code graph when it is on.
-    let graph = crate::codegraph::mcp_server(&prefs, t.is_worker());
+    // Workers cannot delegate, so they get no leo tools.
     let cfg = match core.mcp.get() {
-        Some(m) if !t.is_worker() || graph.is_some() => Some(m.claude_config_file(id, !t.is_worker(), graph)?),
+        Some(m) if !t.is_worker() => Some(m.claude_config_file(id)?),
         _ => None,
     };
     let a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), crate::env::resolve("rtk", "").is_some());
