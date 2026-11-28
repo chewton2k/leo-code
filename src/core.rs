@@ -254,6 +254,7 @@ impl Core {
             kill_group(pid);
         }
         self.store.save_meta(&self.lock());
+        self.store.flush();
     }
 }
 

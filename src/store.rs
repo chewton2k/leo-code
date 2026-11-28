@@ -2,15 +2,43 @@ use crate::state::{Item, State};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::sync::mpsc;
 
+enum Job {
+    Write(PathBuf, Vec<u8>),
+    Flush(mpsc::Sender<()>),
+}
+
+/// Callers serialize under the state lock (fast); one writer thread does the fsync'd writes in
+/// order, so a slow disk never stalls the UI, which takes the same lock every frame.
 pub struct Store {
     dir: PathBuf,
+    tx: mpsc::Sender<Job>,
 }
 
 impl Store {
     pub fn open(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(dir.join("threads"));
-        Store { dir }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for job in rx {
+                match job {
+                    Job::Write(path, bytes) => atomic_write(&path, &bytes),
+                    Job::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        Store { dir, tx }
+    }
+
+    /// Wait until every queued write is on disk.
+    pub fn flush(&self) {
+        let (done, wait) = mpsc::channel();
+        if self.tx.send(Job::Flush(done)).is_ok() {
+            let _ = wait.recv();
+        }
     }
 
     /// Hold an exclusive lock on the data folder for the app's lifetime: a second leo would
@@ -48,7 +76,7 @@ impl Store {
 
     pub fn save_meta(&self, st: &State) {
         if let Ok(bytes) = serde_json::to_vec_pretty(st) {
-            atomic_write(&self.dir.join("state.json"), &bytes);
+            let _ = self.tx.send(Job::Write(self.dir.join("state.json"), bytes));
         }
     }
 
@@ -60,7 +88,7 @@ impl Store {
                 out.push(b'\n');
             }
         }
-        atomic_write(&self.thread_path(thread), &out);
+        let _ = self.tx.send(Job::Write(self.thread_path(thread), out));
     }
 
     fn thread_path(&self, id: &str) -> PathBuf {
@@ -111,6 +139,7 @@ mod tests {
         });
         store.save_meta(&st);
         store.save_items("t", &st.threads[0].items);
+        store.flush();
         let back = store.load();
         assert_eq!(back.threads[0].session.as_deref(), Some("s1"));
         assert_eq!(back.threads[0].items.len(), 2);
