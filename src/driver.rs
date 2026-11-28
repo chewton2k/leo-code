@@ -1,0 +1,340 @@
+//! Scripted user for end-to-end runs: `LEO_SCRIPT=steps.txt`. It feeds real egui input events
+//! (keys, text, pointer clicks) through `raw_input_hook`, so the same widgets and shortcuts a
+//! person uses are exercised, and writes a report with timings, checks and screenshots.
+//!
+//! Script lines (one step each, `#` comments):
+//!   open <dir> | key <cmd+n|cmd+enter|cmd+j|cmd+d|esc|ctrl+`> | type <text> | mode <auto|ask>
+//!   provider <claude|codex> <model> | click <allow|review|commit> | commit-message <text>
+//!   wait idle|approval|busy|children <n> <seconds> | sleep <seconds> | shot <name>
+//!   expect <shell command run in the project dir> | expect-threads <n> | note <text> | quit
+
+use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::time::Instant;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Open(String),
+    Key(Key, Modifiers),
+    Type(String),
+    Mode(bool),
+    Provider(String, String),
+    Click(String),
+    CommitMessage(String),
+    Wait(String, usize, f64),
+    AllowUntilIdle(f64),
+    Sleep(f64),
+    Shot(String),
+    Expect(String),
+    ExpectThreads(usize),
+    Note(String),
+    Quit,
+}
+
+pub fn parse(script: &str) -> Result<Vec<Step>, String> {
+    let mut out = vec![];
+    for (n, raw) in script.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let rest = rest.trim();
+        let bad = || format!("line {}: cannot read `{line}`", n + 1);
+        out.push(match cmd {
+            "open" => Step::Open(rest.into()),
+            "key" => {
+                let (k, m) = key(rest).ok_or_else(bad)?;
+                Step::Key(k, m)
+            }
+            "type" => Step::Type(rest.replace("\\n", "\n")),
+            "mode" => Step::Mode(rest == "ask"),
+            "provider" => {
+                let (p, m) = rest.split_once(' ').unwrap_or((rest, "default"));
+                Step::Provider(p.into(), m.trim().into())
+            }
+            "click" => Step::Click(rest.into()),
+            "commit-message" => Step::CommitMessage(rest.into()),
+            "wait" => {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                match parts.as_slice() {
+                    ["children", n, s] => Step::Wait("children".into(), n.parse().map_err(|_| bad())?, s.parse().map_err(|_| bad())?),
+                    [what, s] => Step::Wait((*what).into(), 0, s.parse().map_err(|_| bad())?),
+                    _ => return Err(bad()),
+                }
+            }
+            "sleep" => Step::Sleep(rest.parse().map_err(|_| bad())?),
+            "allow-until-idle" => Step::AllowUntilIdle(rest.parse().map_err(|_| bad())?),
+            "shot" => Step::Shot(rest.into()),
+            "expect" => Step::Expect(rest.into()),
+            "expect-threads" => Step::ExpectThreads(rest.parse().map_err(|_| bad())?),
+            "note" => Step::Note(rest.into()),
+            "quit" => Step::Quit,
+            _ => return Err(bad()),
+        });
+    }
+    Ok(out)
+}
+
+fn key(s: &str) -> Option<(Key, Modifiers)> {
+    let (mods, name) = match s.rsplit_once('+') {
+        Some((m, k)) => (m, k),
+        None => ("", s),
+    };
+    let mut m = Modifiers::NONE;
+    for part in mods.split('+').filter(|p| !p.is_empty()) {
+        match part {
+            "cmd" => m = m | Modifiers::COMMAND,
+            "ctrl" => m = m | Modifiers::CTRL,
+            "shift" => m = m | Modifiers::SHIFT,
+            _ => return None,
+        }
+    }
+    let k = match name {
+        "enter" => Key::Enter,
+        "esc" => Key::Escape,
+        "`" => Key::Backtick,
+        "n" => Key::N,
+        "j" => Key::J,
+        "d" => Key::D,
+        "o" => Key::O,
+        _ => return None,
+    };
+    Some((k, m))
+}
+
+/// What the driver needs from the app; implemented by `App`.
+pub trait Host {
+    fn open_dir(&mut self, dir: &str);
+    fn set_mode(&mut self, ask: bool);
+    fn set_provider(&mut self, provider: &str, model: &str) -> bool;
+    fn set_commit_message(&mut self, text: &str);
+    fn hot(&self) -> &HashMap<&'static str, Rect>;
+    /// (selected thread status as text, its live child count, total threads)
+    fn observe(&self) -> (String, usize, usize);
+    fn project_dir(&self) -> Option<String>;
+    fn screenshot(&mut self, path: String);
+    fn quit(&mut self);
+}
+
+pub struct Driver {
+    steps: Vec<Step>,
+    next: usize,
+    started: Instant,
+    step_started: Instant,
+    pending_release: Option<Pos2>,
+    report: String,
+    out_dir: String,
+    failures: usize,
+    allows: usize,
+    pub done: bool,
+}
+
+impl Driver {
+    pub fn from_env() -> Option<Driver> {
+        let path = std::env::var("LEO_SCRIPT").ok()?;
+        let out_dir = std::env::var("LEO_REPORT_DIR").unwrap_or_else(|_| ".".into());
+        let _ = std::fs::create_dir_all(&out_dir);
+        let steps = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| parse(&s)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("leo: script error: {e}");
+                std::process::exit(2);
+            }
+        };
+        Some(Driver {
+            steps,
+            next: 0,
+            started: Instant::now(),
+            step_started: Instant::now(),
+            pending_release: None,
+            report: String::from("| # | step | result | seconds |\n|---|---|---|---|\n"),
+            out_dir,
+            failures: 0,
+            allows: 0,
+            done: false,
+        })
+    }
+
+    fn log(&mut self, step: &Step, result: &str) {
+        let secs = self.step_started.elapsed().as_secs_f64();
+        let text = format!("{step:?}").replace('|', "\\|");
+        let text: String = text.chars().take(140).collect();
+        let _ = writeln!(self.report, "| {} | {} | {} | {:.1} |", self.next + 1, text, result.replace('|', "\\|"), secs);
+        eprintln!("leo-driver: step {} {result} ({secs:.1}s)", self.next + 1);
+        if result.starts_with("FAIL") {
+            self.failures += 1;
+        }
+        self.next += 1;
+        self.step_started = Instant::now();
+    }
+
+    fn finish(&mut self) {
+        let summary =
+            format!("\n{} steps, {} failed, {:.0} s total\n", self.steps.len(), self.failures, self.started.elapsed().as_secs_f64());
+        self.report.push_str(&summary);
+        let _ = std::fs::write(format!("{}/report.md", self.out_dir), &self.report);
+        eprintln!("leo-driver: done{summary}");
+        self.done = true;
+    }
+
+    /// Advance at most one step per frame, injecting input into `raw`.
+    pub fn tick(&mut self, host: &mut dyn Host, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.done {
+            return;
+        }
+        if let Some(pos) = self.pending_release.take() {
+            raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+            return;
+        }
+        let Some(step) = self.steps.get(self.next).cloned() else {
+            self.finish();
+            return;
+        };
+        let waited = self.step_started.elapsed().as_secs_f64();
+        match &step {
+            Step::Open(dir) => {
+                host.open_dir(dir);
+                self.log(&step, "ok");
+            }
+            Step::Key(k, m) => {
+                for pressed in [true, false] {
+                    raw.events.push(Event::Key { key: *k, physical_key: None, pressed, repeat: false, modifiers: *m });
+                }
+                raw.modifiers = *m;
+                self.log(&step, "ok");
+            }
+            Step::Type(t) => {
+                raw.events.push(Event::Text(t.clone()));
+                self.log(&step, "ok");
+            }
+            Step::Mode(ask) => {
+                host.set_mode(*ask);
+                self.log(&step, "ok");
+            }
+            Step::Provider(p, m) => {
+                let ok = host.set_provider(p, m);
+                self.log(&step, if ok { "ok" } else { "FAIL unknown provider" });
+            }
+            Step::CommitMessage(t) => {
+                host.set_commit_message(t);
+                self.log(&step, "ok");
+            }
+            Step::Click(name) => match host.hot().get(name.as_str()).copied() {
+                Some(rect) => {
+                    let pos = rect.center();
+                    raw.events.push(Event::PointerMoved(pos));
+                    raw.events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    });
+                    self.pending_release = Some(pos);
+                    self.log(&step, "ok");
+                }
+                None if waited < 10.0 => {}
+                None => self.log(&step, "FAIL button not on screen"),
+            },
+            Step::Wait(what, n, secs) => {
+                let (status, children, _) = host.observe();
+                let met = match what.as_str() {
+                    "idle" | "settled" => status == "idle" || status == "failed" || status == "cancelled",
+                    "approval" => status == "waiting",
+                    "busy" => status == "running" || status == "waiting",
+                    "children" => children >= *n,
+                    _ => true,
+                };
+                // Give a freshly sent turn a moment to start before "idle" can count.
+                if met && (what != "idle" || waited > 2.0) {
+                    let result = if what == "idle" && status != "idle" { format!("FAIL ended {status}") } else { format!("ok ({status})") };
+                    self.log(&step, &result);
+                } else if waited > *secs {
+                    self.log(&step, &format!("FAIL timed out ({status})"));
+                }
+            }
+            Step::AllowUntilIdle(secs) => {
+                let (status, ..) = host.observe();
+                let allow = host.hot().get("allow").copied();
+                if status == "waiting" && waited > 1.0 && allow.is_some() && self.pending_release.is_none() {
+                    let pos = allow.unwrap().center();
+                    raw.events.push(Event::PointerMoved(pos));
+                    raw.events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    });
+                    self.pending_release = Some(pos);
+                    self.allows += 1;
+                } else if waited > 3.0 && status == "idle" {
+                    let n = self.allows;
+                    self.log(&step, &format!("ok ({n} approvals clicked)"));
+                    self.allows = 0;
+                } else if waited > 3.0 && (status == "failed" || status == "cancelled") {
+                    self.log(&step, &format!("FAIL ended {status}"));
+                } else if waited > *secs {
+                    self.log(&step, &format!("FAIL timed out ({status})"));
+                }
+            }
+            Step::Sleep(secs) => {
+                if waited >= *secs {
+                    self.log(&step, "ok");
+                }
+            }
+            Step::Shot(name) => {
+                if waited < 0.6 {
+                    return; // let the last input settle into a frame first
+                }
+                host.screenshot(format!("{}/{name}.ppm", self.out_dir));
+                self.log(&step, &format!("ok ({name}.ppm)"));
+            }
+            Step::Expect(cmd) => {
+                let dir = host.project_dir().unwrap_or_else(|| ".".into());
+                let out = std::process::Command::new("/bin/zsh").args(["-lc", cmd]).current_dir(&dir).output();
+                let result = match out {
+                    Ok(o) if o.status.success() => "ok".to_string(),
+                    Ok(o) => {
+                        let err = String::from_utf8_lossy(&o.stderr);
+                        let first = err.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("").to_string();
+                        format!("FAIL exit {}: {first}", o.status.code().unwrap_or(-1))
+                    }
+                    Err(e) => format!("FAIL {e}"),
+                };
+                self.log(&step, &result);
+            }
+            Step::ExpectThreads(n) => {
+                let (_, _, total) = host.observe();
+                self.log(&step, &if total >= *n { format!("ok ({total})") } else { format!("FAIL {total} threads") });
+            }
+            Step::Note(_) => self.log(&step, "note"),
+            Step::Quit => {
+                self.log(&step, "ok");
+                self.finish();
+                host.quit();
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_script() {
+        let s = parse(
+            "# c\nopen /tmp/x\nkey cmd+enter\ntype hi\\nthere\nwait idle 60\nwait children 1 30\nclick allow\nexpect test -f a\nquit\n",
+        )
+        .unwrap();
+        assert_eq!(s[0], Step::Open("/tmp/x".into()));
+        assert_eq!(s[1], Step::Key(Key::Enter, Modifiers::COMMAND));
+        assert_eq!(s[2], Step::Type("hi\nthere".into()));
+        assert_eq!(s[4], Step::Wait("children".into(), 1, 30.0));
+        assert_eq!(s.last(), Some(&Step::Quit));
+        assert!(parse("key cmd+q").is_err());
+        assert!(parse("wait idle soon").is_err());
+    }
+}

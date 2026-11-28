@@ -94,6 +94,7 @@ impl Core {
                 provider,
                 model: model.to_string(),
                 effort: None,
+                tier: None,
                 mode,
                 status: Status::Idle,
                 session: None,

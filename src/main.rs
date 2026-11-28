@@ -2,6 +2,7 @@ mod app;
 mod claude;
 mod codex;
 mod core;
+mod driver;
 #[cfg(test)]
 mod e2e;
 mod env;

@@ -129,6 +129,7 @@ mod tests {
             provider: Provider::Codex,
             model: "default".into(),
             effort: None,
+            tier: None,
             mode: Mode::Ask,
             status: Status::Idle,
             session: Some("s1".into()),

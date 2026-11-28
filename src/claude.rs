@@ -413,6 +413,7 @@ mod tests {
             provider: Provider::Claude,
             model: "haiku".into(),
             effort: Some("medium".into()),
+            tier: None,
             mode: Mode::Ask,
             status: Status::Idle,
             session: Some("s".into()),

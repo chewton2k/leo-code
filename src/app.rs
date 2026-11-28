@@ -27,6 +27,10 @@ pub struct App {
     quitting: bool,
     first_frame: bool,
     shot: Option<String>,
+    shot_sent: bool,
+    driver: Option<crate::driver::Driver>,
+    /// Screen rects of buttons the scripted driver can click, refreshed every frame.
+    hot: std::collections::HashMap<&'static str, egui::Rect>,
 }
 
 impl App {
@@ -56,6 +60,9 @@ impl App {
             quitting: false,
             first_frame: true,
             shot: std::env::var("LEO_SHOT").ok(),
+            shot_sent: false,
+            driver: crate::driver::Driver::from_env(),
+            hot: Default::default(),
         }
     }
 
@@ -106,11 +113,12 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{KeyboardShortcut as K, Modifiers as M};
         let terminal_focused = self.terminal.as_ref().is_some_and(|t| t.focused);
-        let (n, o, d, tick, enter, esc) = ctx.input_mut(|i| {
+        let (n, o, d, j, tick, enter, esc) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&K::new(M::COMMAND, Key::N)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::O)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::D)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::J)),
                 i.consume_shortcut(&K::new(M::CTRL, Key::Backtick)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::Enter)),
                 !terminal_focused && i.consume_key(M::NONE, Key::Escape),
@@ -125,6 +133,9 @@ impl App {
         if d {
             self.toggle_changes();
         }
+        if j {
+            self.jump_waiting();
+        }
         if tick {
             self.show_terminal = !self.show_terminal;
         }
@@ -135,6 +146,33 @@ impl App {
             if self.core.lock().thread(t).is_some_and(|t| t.busy()) {
                 self.core.stop(t);
             }
+        }
+    }
+
+    /// Select the next thread (sidebar order, wrapping) that is waiting for an approval.
+    fn jump_waiting(&mut self) {
+        fn walk<'a>(st: &'a State, id: &str, out: &mut Vec<&'a Thread>) {
+            for c in st.threads.iter().filter(|c| c.parent.as_deref() == Some(id)) {
+                out.push(c);
+                walk(st, &c.id, out);
+            }
+        }
+        let hit = {
+            let st = self.core.lock();
+            let mut order = vec![];
+            for proj in &st.projects {
+                for t in st.threads.iter().rev().filter(|t| t.project == proj.id && t.parent.is_none()) {
+                    order.push(t);
+                    walk(&st, &t.id, &mut order);
+                }
+            }
+            let n = order.len();
+            let start = order.iter().position(|t| Some(&t.id) == self.thread.as_ref()).map_or(0, |i| i + 1);
+            (0..n).map(|k| order[(start + k) % n]).find(|t| t.status == Status::WaitingApproval).map(|t| (t.project.clone(), t.id.clone()))
+        };
+        if let Some((project, id)) = hit {
+            self.project = Some(project);
+            self.thread = Some(id);
         }
     }
 
@@ -150,8 +188,70 @@ impl App {
     }
 }
 
+impl crate::driver::Host for App {
+    fn open_dir(&mut self, dir: &str) {
+        let id = self.core.open_project(dir);
+        self.select_project(id);
+    }
+    fn set_mode(&mut self, ask: bool) {
+        self.mode = if ask { Mode::Ask } else { Mode::Auto };
+    }
+    fn set_provider(&mut self, provider: &str, model: &str) -> bool {
+        self.provider = match provider {
+            "claude" => Provider::Claude,
+            "codex" => Provider::Codex,
+            _ => return false,
+        };
+        self.model = model.to_string();
+        true
+    }
+    fn set_commit_message(&mut self, text: &str) {
+        self.commit_msg = text.to_string();
+    }
+    fn hot(&self) -> &std::collections::HashMap<&'static str, egui::Rect> {
+        &self.hot
+    }
+    fn observe(&self) -> (String, usize, usize) {
+        let st = self.core.lock();
+        let t = self.thread.as_ref().and_then(|id| st.thread(id));
+        let status = match t.map(|t| t.status) {
+            Some(Status::Running) => "running",
+            Some(Status::WaitingApproval) => "waiting",
+            Some(Status::Idle) => "idle",
+            Some(Status::Failed) => "failed",
+            Some(Status::Cancelled) => "cancelled",
+            None => "none",
+        };
+        let children = t.map(|t| st.descendants(&t.id).len()).unwrap_or(0);
+        (status.to_string(), children, st.threads.len())
+    }
+    fn project_dir(&self) -> Option<String> {
+        self.project_path()
+    }
+    fn screenshot(&mut self, path: String) {
+        self.shot = Some(path);
+        self.shot_sent = false;
+    }
+    fn quit(&mut self) {
+        self.quitting = true;
+    }
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(mut d) = self.driver.take() {
+            d.tick(self, ctx, raw);
+            if self.quitting {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            self.driver = Some(d);
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.driver.as_ref().is_some_and(|d| !d.done) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::mac::hide_app();
@@ -169,6 +269,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.hot.clear();
         let ctx = ui.ctx().clone();
         crate::theme::follow_system(&ctx);
         self.shortcuts(&ctx);
@@ -253,6 +354,34 @@ fn keycap(ui: &mut Ui, s: &str) {
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p().muted);
 }
 
+/// 12400 -> "12.4k", 310000 -> "310k", 1_500_000 -> "1.5M".
+fn compact(n: u64) -> String {
+    let (v, u) = if n < 1000 {
+        return n.to_string();
+    } else if n < 999_500 {
+        (n as f64 / 1e3, "k")
+    } else {
+        (n as f64 / 1e6, "M")
+    };
+    if v >= 100.0 { format!("{v:.0}{u}") } else { format!("{v:.1}{u}") }
+}
+
+/// Local clock time of a unix timestamp, e.g. "3:10 pm", with a weekday when it is over 18 hours away.
+fn clock(secs: i64) -> String {
+    let (t, mut tm) = (secs as libc::time_t, unsafe { std::mem::zeroed::<libc::tm>() });
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    let h = tm.tm_hour;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let day = if secs - now > 18 * 3600 {
+        format!("{} ", ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][tm.tm_wday.rem_euclid(7) as usize])
+    } else {
+        String::new()
+    };
+    format!("{day}{}:{:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, tm.tm_min, if h < 12 { "am" } else { "pm" })
+}
+
+const REVIEW_PROMPT: &str = "Review the uncommitted changes in this repository (run `git diff HEAD` and `git status`). List concrete bugs, risky changes and missing tests, most severe first, with file:line. Do not edit files.";
+
 fn tag(s: &str) -> RichText {
     RichText::new(s).font(mono(12.0)).color(p().faint)
 }
@@ -329,7 +458,9 @@ impl App {
                     let st = self.core.lock();
                     (st.projects.clone(), st.threads.iter().map(|t| Thread { items: vec![], ..t.clone() }).collect())
                 };
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let limits = self.core.lock().codex_limits.clone();
+                let footer = if limits.is_some() { 28.0 } else { 0.0 };
+                egui::ScrollArea::vertical().max_height(ui.available_height() - footer).auto_shrink(false).show(ui, |ui| {
                     for (i, proj) in projects.iter().enumerate() {
                         if i > 0 {
                             ui.add_space(8.0);
@@ -357,6 +488,25 @@ impl App {
                         }
                     }
                 });
+                if let Some(l) = limits {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(8.0);
+                        let faint = |s: String| RichText::new(s).size(12.0).color(p().faint);
+                        let win = match l.window_mins {
+                            Some(300) => "5h".to_string(),
+                            Some(10080) => "7d".to_string(),
+                            Some(n) => format!("{n}m"),
+                            None => "plan".to_string(),
+                        };
+                        ui.label(faint(format!("Codex {win} · ")));
+                        let pct = RichText::new(format!("{:.0}%", l.used_percent)).size(12.0);
+                        ui.label(pct.color(if l.used_percent >= 90.0 { p().bad } else { p().faint }));
+                        let reset = l.resets_at.map(|r| format!(" · resets {}", clock(r))).unwrap_or_default();
+                        ui.add(egui::Label::new(faint(format!(" used{reset}"))).truncate());
+                    });
+                }
             });
     }
 
@@ -440,6 +590,11 @@ impl App {
                     let emoji = t.name.split(' ').next().unwrap_or("");
                     ui.label(RichText::new(emoji).size(14.0).color(p().muted)).on_hover_text(&t.name);
                     ui.label(tag(&format!("{} · {} · {mode}", t.provider.name(), t.model)));
+                    let u = &t.usage;
+                    if u.input + u.cached + u.output > 0 {
+                        let s = format!("{} in · {} cached · {} out", compact(u.input), compact(u.cached), compact(u.output));
+                        ui.label(tag(&s)).on_hover_text("Tokens billed for this thread");
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", self.show_terminal).clicked() {
@@ -563,14 +718,22 @@ impl App {
             match answer {
                 None => {
                     ui.horizontal(|ui| {
-                        if ui.add(primary_button("Allow")).clicked() {
+                        let allow = ui.add(primary_button("Allow"));
+                        self.hot.entry("allow").or_insert(allow.rect);
+                        if allow.clicked() {
                             self.core.answer(&t.id, &item.id, true);
                         }
                         if ui.button("Deny").clicked() {
                             self.core.answer(&t.id, &item.id, false);
                         }
+                        let several = self.core.lock().threads.iter().filter(|t| t.status == Status::WaitingApproval).count() > 1;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new("Esc stops the turn").size(12.0).color(p().faint))
+                            if several {
+                                ui.label(RichText::new("next waiting").size(12.0).color(p().faint));
+                                keycap(ui, "⌘J");
+                            } else {
+                                ui.label(RichText::new("Esc stops the turn").size(12.0).color(p().faint));
+                            }
                         });
                     });
                 }
@@ -788,9 +951,15 @@ impl App {
                             .desired_width(f32::INFINITY)
                             .margin(Margin::symmetric(12, 8)),
                     );
-                    ui.horizontal(|ui| {
+                    let other = match self.thread.as_ref().and_then(|id| self.core.lock().thread(id).map(|t| t.provider)) {
+                        Some(Provider::Codex) => Provider::Claude,
+                        _ => Provider::Codex,
+                    };
+                    ui.horizontal_wrapped(|ui| {
                         let label = format!("Commit {} file{}", files.len(), if files.len() == 1 { "" } else { "s" });
-                        if ui.add_enabled(!files.is_empty(), primary_button(&label)).clicked()
+                        let commit = ui.add_enabled(!files.is_empty(), primary_button(&label));
+                        self.hot.insert("commit", commit.rect);
+                        if commit.clicked()
                             && let Some(p) = self.project_path()
                         {
                             let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
@@ -804,6 +973,16 @@ impl App {
                             && let Some(p) = self.project_path()
                         {
                             self.git_note = Some(crate::git::create_pr(&p));
+                        }
+                        let label = format!("Review with {}", if other == Provider::Codex { "Codex" } else { "Claude" });
+                        let review = ui.add(egui::Button::new(label));
+                        self.hot.insert("review", review.rect);
+                        if review.clicked()
+                            && let Some(project) = self.project.clone()
+                        {
+                            let id = self.core.new_thread(&project, other, "default", Mode::Ask, None);
+                            self.core.send(&id, REVIEW_PROMPT);
+                            self.thread = Some(id);
                         }
                     });
                     if let Some(note) = &self.git_note {
@@ -856,9 +1035,10 @@ impl App {
             let _ = std::fs::write(&path, ppm);
             eprintln!("leo: screenshot saved to {path}");
             self.shot = None;
-        } else if ctx.cumulative_frame_nr() == 30 {
+        } else if !self.shot_sent && ctx.cumulative_frame_nr() >= 30 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-        } else if ctx.cumulative_frame_nr() < 30 {
+            self.shot_sent = true;
+        } else {
             ctx.request_repaint();
         }
     }

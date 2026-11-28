@@ -2,6 +2,7 @@
 //! JavaScript program against the `leo` API, it runs in an embedded QuickJS sandbox, and only
 //! the program's return value goes back into the agent's context.
 
+use crate::codex::codex_model;
 use crate::core::Core;
 use crate::state::*;
 use rquickjs::{Context, Function, Runtime};
@@ -10,8 +11,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-pub const MAX_DEPTH: u8 = 2;
+pub const MAX_DEPTH: u8 = 1;
 pub const MAX_LIVE_CHILDREN: usize = 4;
+const DEFAULT_TIER: &str = "medium";
 const RETURN_CAP: usize = 4000;
 const FINAL_CAP: usize = 16_000;
 const RUN_LIMIT: Duration = Duration::from_secs(1500);
@@ -148,12 +150,15 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
 }
 
 const API: &str = r#"declare const leo: {
-  /** Start a worker on this project and return its id. The worker sees only `task`.
-   *  Include the objective, output format, sources, and boundaries. For large outputs,
-   *  ask the worker to write details to a file and return its path and a short summary.
-   *  tier: "small" = search, mechanical edits, one file (default); "medium" = multi-file feature;
-   *  "large" = design or debugging with unknown cause. Leo picks the provider and model for the tier;
-   *  pass provider only to force one. */
+  /** Start a worker on this project and return its id. Only leads can delegate.
+   *  The worker sees only `task`. State the objective, scope, output and acceptance check.
+   *  Use small only for checkable mechanical work (searches, renames, test runs).
+   *  Medium is the default for normal multi-file work. Use large for design, unknown-cause
+   *  debugging, security-sensitive work, or work a smaller tier already failed.
+   *  The lead runs the acceptance check after the worker returns. On failure, retry once with
+   *  a fresh worker one tier up (large is the ceiling). Replace the transcript with a short
+   *  verified summary of files touched, the error and what was tried. If Codex hit a usage
+   *  or rate limit, pass provider: "claude" on retry. */
   delegate(o: { task: string; tier?: "small" | "medium" | "large"; provider?: "claude" | "codex" }): string;
   /** Block until the worker finishes or `seconds` pass (default 600, max 1500). */
   wait(id: string, seconds?: number): Result;
@@ -174,45 +179,61 @@ fn tool_definition() -> Value {
              or single-step tasks. Favor read-heavy delegation over parallel writes. For long jobs, delegate \
              and return the ids, then wait in a later call. Filter and merge results in JavaScript. Returned \
              text and print() output share a {RETURN_CAP}-byte cap. JavaScript has no filesystem or network access.\n\n{API}\n\n\
-             Example:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({{ task: `List TODOs in ${{f}} as file:line. Read only that file.`, tier: \"small\" }}));\n\
+             Example:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({{ task: `List TODOs in ${{f}} as file:line. Read only that file. The lead will compare the list to rg -n TODO.`, tier: \"small\" }}));\n\
              const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${{r.id}}: ${{r.status}}`).join(\"\\n\");"
         ),
         "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "description": "JavaScript function body; use `return` for the result"}}, "required": ["code"]},
     })
 }
 
-/// tier → (provider, model, effort). Codex leads small/medium: an extra Codex worker costs ~10 MB
-/// inside the shared app-server versus ~300 MB for a Claude process.
-pub fn route(tier: &str, provider: Option<Provider>) -> Result<(Provider, &'static str, Option<&'static str>), String> {
+fn route<'a>(tier: &str, provider: Option<Provider>, codex_model: &'a str) -> Result<(Provider, &'a str, &'static str), String> {
     Ok(match (tier, provider) {
-        ("small", None | Some(Provider::Codex)) => (Provider::Codex, "default", Some("low")),
-        ("medium", None | Some(Provider::Codex)) => (Provider::Codex, "default", Some("medium")),
-        ("large", Some(Provider::Codex)) => (Provider::Codex, "default", Some("high")),
-        ("large", None | Some(Provider::Claude)) => (Provider::Claude, "opus", None),
-        ("small", Some(Provider::Claude)) => (Provider::Claude, "haiku", Some("medium")),
-        ("medium", Some(Provider::Claude)) => (Provider::Claude, "sonnet", Some("medium")),
+        ("small", None | Some(Provider::Codex)) => (Provider::Codex, codex_model, "high"),
+        ("medium", Some(Provider::Codex)) => (Provider::Codex, codex_model, "medium"),
+        ("large", Some(Provider::Codex)) => (Provider::Codex, codex_model, "high"),
+        ("large", None | Some(Provider::Claude)) => (Provider::Claude, "opus", "high"),
+        ("small", Some(Provider::Claude)) => (Provider::Claude, "haiku", "medium"),
+        ("medium", None | Some(Provider::Claude)) => (Provider::Claude, "sonnet", "medium"),
         (t, _) => return Err(format!("unknown tier {t:?}; use small, medium or large")),
     })
+}
+
+fn use_claude_fallback(routed: Provider, forced: Option<Provider>, used_percent: Option<f64>) -> bool {
+    routed == Provider::Codex && forced.is_none() && used_percent.is_some_and(|used| used >= 90.0)
 }
 
 pub fn delegate(core: &Arc<Core>, parent: &str, task: &str, tier: &str, provider: Option<Provider>) -> Result<String, String> {
     if task.trim().is_empty() {
         return Err("task is empty".into());
     }
-    let (prov, model, effort) = route(tier, provider)?;
-    let (project, mode) = {
+    let (project, mode, used_percent) = {
         let st = core.lock();
         let p = st.thread(parent).ok_or("parent thread is gone")?;
-        if p.depth + 1 > MAX_DEPTH {
+        if p.is_worker() || p.depth >= MAX_DEPTH {
             return Err(format!("workers cannot delegate further (depth limit {MAX_DEPTH})"));
         }
         if st.children(parent).filter(|c| c.busy()).count() >= MAX_LIVE_CHILDREN {
             return Err(format!("at most {MAX_LIVE_CHILDREN} workers can run at once; wait for one first"));
         }
-        (p.project.clone(), p.mode)
+        (p.project.clone(), p.mode, st.codex_limits.as_ref().map(|limits| limits.used_percent))
+    };
+    let resolved_model = match (tier, provider) {
+        ("small", None | Some(Provider::Codex)) => codex_model(core, "small"),
+        ("medium", Some(Provider::Codex)) => codex_model(core, "mid"),
+        ("large", Some(Provider::Codex)) => codex_model(core, "top"),
+        _ => "default".into(),
+    };
+    let (prov, model, effort) = route(tier, provider, &resolved_model)?;
+    let (prov, model, effort) = if use_claude_fallback(prov, provider, used_percent) {
+        route(tier, Some(Provider::Claude), &resolved_model)?
+    } else {
+        (prov, model, effort)
     };
     let child = core.new_thread(&project, prov, model, mode, Some(parent));
-    core.edit(&child, |t| t.effort = effort.map(str::to_string));
+    core.edit(&child, |t| {
+        t.effort = Some(effort.into());
+        t.tier = Some(tier.into());
+    });
     core.edit(parent, |t| {
         let mut i = Item::new(Kind::Child { thread: child.clone() }, task.lines().next().unwrap_or(task));
         i.detail = format!("{} · {tier}", prov.name());
@@ -293,7 +314,8 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
                     None => None,
                     Some(p) => return Err(format!("unknown provider {p:?}")),
                 };
-                delegate(&c, &t, v["task"].as_str().unwrap_or_default(), v["tier"].as_str().unwrap_or("small"), provider).map(Value::from)
+                delegate(&c, &t, v["task"].as_str().unwrap_or_default(), v["tier"].as_str().unwrap_or(DEFAULT_TIER), provider)
+                    .map(Value::from)
             })),
         )?;
         let (c, t) = (core.clone(), thread.to_string());
@@ -407,11 +429,32 @@ mod tests {
 
     #[test]
     fn routing_table() {
-        assert_eq!(route("small", None).unwrap(), (Provider::Codex, "default", Some("low")));
-        assert_eq!(route("large", None).unwrap().0, Provider::Claude);
-        assert_eq!(route("small", Some(Provider::Claude)).unwrap(), (Provider::Claude, "haiku", Some("medium")));
-        assert_eq!(route("medium", Some(Provider::Claude)).unwrap(), (Provider::Claude, "sonnet", Some("medium")));
-        assert!(route("huge", None).is_err());
+        use Provider::{Claude, Codex};
+        for (tier, provider, resolved, expected) in [
+            ("small", None, "cheap-id", (Codex, "cheap-id", "high")),
+            (DEFAULT_TIER, None, "mid-id", (Claude, "sonnet", "medium")),
+            ("large", None, "top-id", (Claude, "opus", "high")),
+            ("small", Some(Claude), "cheap-id", (Claude, "haiku", "medium")),
+            ("medium", Some(Claude), "mid-id", (Claude, "sonnet", "medium")),
+            ("large", Some(Claude), "top-id", (Claude, "opus", "high")),
+            ("small", Some(Codex), "cheap-id", (Codex, "cheap-id", "high")),
+            ("medium", Some(Codex), "mid-id", (Codex, "mid-id", "medium")),
+            ("large", Some(Codex), "top-id", (Codex, "top-id", "high")),
+            ("small", None, "default", (Codex, "default", "high")),
+        ] {
+            assert_eq!(route(tier, provider, resolved).unwrap(), expected);
+        }
+        assert!(route("huge", None, "default").is_err());
+    }
+
+    #[test]
+    fn codex_quota_fallback_respects_provider_override() {
+        use Provider::{Claude, Codex};
+        assert!(use_claude_fallback(Codex, None, Some(90.0)));
+        assert!(!use_claude_fallback(Codex, None, Some(89.9)));
+        assert!(!use_claude_fallback(Codex, None, None));
+        assert!(!use_claude_fallback(Codex, Some(Codex), Some(100.0)));
+        assert!(!use_claude_fallback(Claude, None, Some(100.0)));
     }
 
     #[test]
@@ -453,13 +496,14 @@ mod tests {
     #[test]
     fn delegation_limits() {
         let (c, _dir) = core();
-        let deep = parent(&c, MAX_DEPTH);
-        let e = run(&c, &deep, "return leo.delegate({task: 'x'})").unwrap_err();
-        assert!(e.contains("depth limit"), "{e}");
         let t = parent(&c, 0);
+        let project = c.lock().thread(&t).unwrap().project.clone();
+        let worker = c.new_thread(&project, Provider::Claude, "default", Mode::Ask, Some(&t));
+        assert_eq!(c.lock().thread(&worker).unwrap().depth, 1);
+        let e = run(&c, &worker, "return leo.delegate({task: 'x'})").unwrap_err();
+        assert!(e.contains("depth limit"), "{e}");
         assert!(run(&c, &t, "return leo.delegate({task: 'x', tier: 'huge'})").unwrap_err().contains("unknown tier"));
         assert!(run(&c, &t, "return leo.status('someone-else')").unwrap_err().contains("not one of your workers"));
-        let project = c.lock().thread(&t).unwrap().project.clone();
         for _ in 0..MAX_LIVE_CHILDREN {
             let child = c.new_thread(&project, Provider::Codex, "default", Mode::Ask, Some(&t));
             c.edit(&child, |x| x.status = Status::Running);

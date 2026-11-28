@@ -99,6 +99,9 @@ pub struct Thread {
     pub model: String,
     #[serde(default)]
     pub effort: Option<String>,
+    /// Delegation tier this worker was started at, if any.
+    #[serde(default)]
+    pub tier: Option<String>,
     pub mode: Mode,
     pub status: Status,
     /// Claude session id or Codex thread id, used to resume.
@@ -132,6 +135,17 @@ pub struct State {
     /// Agent process groups this app started: (pid, start time from `ps -o lstart=`).
     #[serde(default)]
     pub procs: Vec<(u32, String)>,
+    /// Latest Codex plan window, from `account/rateLimits/updated`. Not persisted.
+    #[serde(skip)]
+    pub codex_limits: Option<Limits>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Limits {
+    pub used_percent: f64,
+    pub window_mins: Option<i64>,
+    /// Unix seconds.
+    pub resets_at: Option<i64>,
 }
 
 impl State {
@@ -235,6 +249,7 @@ mod tests {
                 provider: Provider::Codex,
                 model: "default".into(),
                 effort: None,
+                tier: None,
                 mode: Mode::Ask,
                 status: Status::Idle,
                 session: None,

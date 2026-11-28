@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::ChildStdin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 type Reply = mpsc::Sender<Result<Value, String>>;
@@ -21,6 +21,7 @@ pub struct Server {
     turns: Mutex<HashMap<String, String>>,
     /// codex threads loaded in this server process (resumed or started)
     loaded: Mutex<HashSet<String>>,
+    models: OnceLock<HashMap<&'static str, String>>,
 }
 
 impl Server {
@@ -56,6 +57,7 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         threads: Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
         loaded: Mutex::new(HashSet::new()),
+        models: OnceLock::new(),
     });
     let (core2, srv) = (core.clone(), server.clone());
     std::thread::spawn(move || {
@@ -66,14 +68,14 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         }
         let _ = child.wait();
         core2.remove_pid(pid);
+        for (_, tx) in srv.pending.lock().unwrap().drain() {
+            let _ = tx.send(Err("Codex stopped".into()));
+        }
         {
             let mut slot = core2.codex.lock().unwrap();
             if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &srv)) {
                 *slot = None;
             }
-        }
-        for (_, tx) in srv.pending.lock().unwrap().drain() {
-            let _ = tx.send(Err("Codex stopped".into()));
         }
         let ids: Vec<String> = srv.threads.lock().unwrap().values().cloned().collect();
         for id in ids {
@@ -90,8 +92,26 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         crate::core::kill_group(pid);
         return Err(e);
     }
+    let models = server.request("model/list", json!({}), Duration::from_secs(10)).unwrap_or_default();
+    server.models.get_or_init(|| model_picks(&models));
     *slot = Some(server.clone());
     Ok(server)
+}
+
+fn model_picks(result: &Value) -> HashMap<&'static str, String> {
+    let ids = result["data"].as_array().into_iter().flatten().filter_map(|model| model["id"].as_str());
+    [("small", &["luna", "terra"][..]), ("mid", &["sol"][..]), ("top", &["astra"][..])]
+        .into_iter()
+        .filter_map(|(class, names)| {
+            let id = ids.clone().find(|id| names.iter().any(|name| id.contains(*name)))?;
+            Some((class, id.to_string()))
+        })
+        .collect()
+}
+
+pub fn codex_model(core: &Core, class: &str) -> String {
+    let slot = core.codex.lock().unwrap();
+    slot.as_ref().and_then(|server| server.models.get()?.get(class)).map_or_else(|| "default".into(), String::clone)
 }
 
 pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String]) -> Value {
@@ -216,6 +236,12 @@ fn dispatch(core: &Arc<Core>, srv: &Server, v: &Value) {
         }
         return;
     }
+    if v["method"] == "account/rateLimits/updated" {
+        if let Some(limits) = primary_limits(&v["params"]["rateLimits"]["primary"]) {
+            core.update(|st| st.codex_limits = Some(limits));
+        }
+        return;
+    }
     let leo_id = v["params"]["threadId"].as_str().and_then(|c| srv.threads.lock().unwrap().get(c).cloned());
     let is_request = v.get("id").is_some();
     let Some(id) = leo_id else {
@@ -227,6 +253,14 @@ fn dispatch(core: &Arc<Core>, srv: &Server, v: &Value) {
     for ev in events(v) {
         apply(core, srv, &id, ev);
     }
+}
+
+fn primary_limits(primary: &Value) -> Option<Limits> {
+    Some(Limits {
+        used_percent: primary["usedPercent"].as_f64()?,
+        window_mins: primary["windowDurationMins"].as_i64(),
+        resets_at: primary["resetsAt"].as_i64(),
+    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -392,6 +426,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_picks_use_first_matching_ids() {
+        let picks = model_picks(&json!({"data": [
+            {"id": "cheap-terra", "model": "different-slug"},
+            {"id": "cheap-luna"},
+            {"id": "mid-sol"},
+            {"id": "unrelated"}
+        ], "nextCursor": null}));
+        assert_eq!(picks.get("small").map(String::as_str), Some("cheap-terra"));
+        assert_eq!(picks.get("mid").map(String::as_str), Some("mid-sol"));
+        assert_eq!(picks.get("top"), None);
+        let picks = model_picks(&json!({"data": [{"id": "top-astra"}]}));
+        assert_eq!(picks.get("top").map(String::as_str), Some("top-astra"));
+    }
+
+    #[test]
+    fn primary_rate_limit_window() {
+        assert_eq!(
+            primary_limits(&json!({"usedPercent": 90, "windowDurationMins": 300, "resetsAt": 1_800_000_000})),
+            Some(Limits { used_percent: 90.0, window_mins: Some(300), resets_at: Some(1_800_000_000) })
+        );
+        assert_eq!(primary_limits(&json!({"usedPercent": 42})), Some(Limits { used_percent: 42.0, ..Limits::default() }));
+        assert_eq!(primary_limits(&Value::Null), None);
+    }
+
+    #[test]
     fn parses_captured_stream() {
         let evs: Vec<Ev> = include_str!("../tests/fixtures/codex.jsonl")
             .lines()
@@ -437,6 +496,7 @@ mod tests {
             provider: Provider::Codex,
             model: "default".into(),
             effort: None,
+            tier: None,
             mode: Mode::Ask,
             status: Status::Idle,
             session: None,
