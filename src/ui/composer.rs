@@ -3,6 +3,13 @@ use super::*;
 impl App {
     pub(super) fn composer(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         let busy = t.is_some_and(|t| t.busy());
+        if let Some(t) = t {
+            let rows_height = (ui.available_height() * 0.25).clamp(0.0, 108.0);
+            self.failure_banner(ui, t, rows_height);
+            if !t.queue.is_empty() {
+                self.queued_messages(ui, t, rows_height);
+            }
+        }
         Frame::new()
             .fill(p().raised)
             .shadow(lift())
@@ -11,7 +18,27 @@ impl App {
             .outer_margin(Margin { bottom: 16, ..Default::default() })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let edit_id = ui.make_persistent_id("composer-draft");
+                // Typing should land in the composer whenever nothing else holds focus.
+                if self.focus_composer || ui.memory(|m| m.focused().is_none()) {
+                    ui.memory_mut(|m| m.request_focus(edit_id));
+                    self.focus_composer = false;
+                }
+                let queue_on_enter = busy
+                    && ui.memory(|m| m.has_focus(edit_id))
+                    && ui.input_mut(|input| {
+                        let mut enter = false;
+                        input.events.retain(|event| {
+                            let plain_enter = matches!(event, egui::Event::Key {
+                                key: Key::Enter, pressed: true, modifiers, ..
+                            } if *modifiers == egui::Modifiers::NONE);
+                            enter |= plain_enter;
+                            !plain_enter
+                        });
+                        enter
+                    });
                 let edit = egui::TextEdit::multiline(&mut self.draft)
+                    .id(edit_id)
                     .hint_text(RichText::new("Describe the task").font(writing(15.0)).color(p().faint))
                     .font(writing(15.0))
                     .desired_rows(2)
@@ -19,20 +46,22 @@ impl App {
                     .desired_width(f32::INFINITY);
                 let footer_height = 32.0;
                 let edit_height = (ui.available_height() - footer_height - ui.spacing().item_spacing.y).clamp(0.0, 168.0);
-                let resp = egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit)).inner;
-                // Typing should land in the composer whenever nothing else holds focus.
-                if self.focus_composer || ui.memory(|m| m.focused().is_none()) {
-                    resp.request_focus();
-                    self.focus_composer = false;
+                egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit));
+                if queue_on_enter {
+                    self.send();
                 }
                 ui.horizontal(|ui| {
                     ui.set_min_height(footer_height);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if busy {
+                        if let Some(t) = t.filter(|t| t.busy()) {
+                            let stopping = t.status == Status::Stopping;
+                            let label = if stopping { "Stopping…" } else { "Stop" };
                             if ui
-                                .add(egui::Button::new((ico(icon::STOP).color(p().muted), "Stop")).min_size(egui::vec2(0.0, 28.0)))
+                                .add_enabled(
+                                    !stopping,
+                                    egui::Button::new((ico(icon::STOP).color(p().muted), label)).min_size(egui::vec2(0.0, 28.0)),
+                                )
                                 .clicked()
-                                && let Some(t) = t
                             {
                                 self.core.stop(&t.id);
                             }
@@ -63,6 +92,64 @@ impl App {
             });
     }
 
+    fn queued_messages(&self, ui: &mut Ui, t: &Thread, height: f32) {
+        egui::ScrollArea::vertical().id_salt(("queued", &t.id)).max_height(height).min_scrolled_height(0.0).show(ui, |ui| {
+            for (index, text) in t.queue.iter().enumerate() {
+                ui.push_id(index, |ui| {
+                    Frame::new().fill(p().tint).corner_radius(12).inner_margin(Margin::symmetric(7, 2)).show(ui, |ui| {
+                        ui.set_max_width(ui.available_width().min(300.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("Remove queued message").clicked()
+                                && self
+                                    .core
+                                    .lock()
+                                    .thread(&t.id)
+                                    .is_some_and(|current| current.turn == t.turn && current.queue.get(index) == Some(text))
+                            {
+                                self.core.unqueue(&t.id, index);
+                            }
+                            let line: String = text.chars().take_while(|c| !matches!(c, '\n' | '\r')).take(48).collect();
+                            let suffix = if line.len() < text.len() { "…" } else { "" };
+                            ui.add(egui::Label::new(RichText::new(format!("Queued: {line}{suffix}")).color(p().muted)).truncate());
+                        });
+                    });
+                });
+            }
+        });
+    }
+
+    fn failure_banner(&self, ui: &mut Ui, t: &Thread, height: f32) {
+        if t.status != Status::Failed {
+            return;
+        }
+        let dismiss = ui.make_persistent_id(("dismissed-failure", &t.id));
+        if ui.data(|d| d.get_temp::<u64>(dismiss)) == Some(t.turn) {
+            return;
+        }
+        let Some(notice) = t.items.iter().rev().find(|item| item.kind == Kind::Notice) else { return };
+        Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
+                egui::ScrollArea::vertical().id_salt(("failure-text", &t.id, t.turn)).max_height(height).min_scrolled_height(0.0).show(
+                    ui,
+                    |ui| {
+                        ui.add(egui::Label::new(RichText::new(&notice.text).color(p().text)).wrap());
+                    },
+                );
+            });
+            ui.horizontal(|ui| {
+                if ui.small_button("Copy").clicked() {
+                    ui.ctx().copy_text(notice.text.clone());
+                }
+                if ui.small_button("Dismiss").clicked() {
+                    ui.data_mut(|d| d.insert_temp(dismiss, t.turn));
+                    ui.ctx().request_repaint();
+                }
+            });
+        });
+    }
+
     /// Model and effort chips, like T3's composer: real versions, grouped by provider.
     pub(super) fn model_picker(&mut self, ui: &mut Ui) {
         let width = (ui.available_width() - 100.0).max(0.0);
@@ -71,9 +158,9 @@ impl App {
     }
 
     fn model_chip(&mut self, ui: &mut Ui) {
-        let (label, codex) = {
+        let (label, claude_enabled, codex_enabled, codex) = {
             let st = self.core.lock();
-            (model_label(&st, &self.model), st.codex_models.clone())
+            (model_label(&st, &self.model), st.settings.claude.enabled, st.settings.codex.enabled, st.codex_models.clone())
         };
         let button = egui::Button::new((
             provider_logo(self.provider, 14.0),
@@ -83,26 +170,36 @@ impl App {
         .truncate();
         let menu = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
             ui.set_min_width(200.0);
-            ui.label(RichText::new("Claude").size(12.0).color(p().faint));
-            for (id, name) in CLAUDE_MODELS {
-                if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Claude, 14.0), *name))).clicked() {
-                    self.provider = Provider::Claude;
-                    self.model = id.to_string();
+            if claude_enabled {
+                ui.label(RichText::new("Claude").size(12.0).color(p().faint));
+                for (id, name) in CLAUDE_MODELS {
+                    if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Claude, 14.0), *name))).clicked() {
+                        self.provider = Provider::Claude;
+                        self.model = id.to_string();
+                    }
                 }
             }
-            ui.separator();
-            ui.label(RichText::new("Codex").size(12.0).color(p().faint));
-            if codex.is_empty() {
-                ui.label(RichText::new("Loading models").color(p().faint));
+            if claude_enabled && codex_enabled {
+                ui.separator();
             }
-            for (id, name) in &codex {
-                if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Codex, 14.0), name.as_str()))).clicked() {
-                    self.provider = Provider::Codex;
-                    self.model = id.clone();
+            if codex_enabled {
+                ui.label(RichText::new("Codex").size(12.0).color(p().faint));
+                if codex.is_empty() {
+                    ui.label(RichText::new("Loading models").color(p().faint));
                 }
+                for (id, name) in &codex {
+                    if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Codex, 14.0), name.as_str()))).clicked()
+                    {
+                        self.provider = Provider::Codex;
+                        self.model = id.clone();
+                    }
+                }
+            }
+            if !claude_enabled && !codex_enabled {
+                ui.label(RichText::new("No providers enabled").color(p().muted));
             }
         });
-        if menu.0.clicked() && codex.is_empty() && !self.models_requested {
+        if menu.0.clicked() && codex_enabled && codex.is_empty() && !self.models_requested {
             self.models_requested = true;
             crate::codex::load_models(&self.core);
         }

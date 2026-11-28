@@ -1,0 +1,106 @@
+use super::*;
+
+const ENTRANCE: Duration = Duration::from_millis(200);
+
+pub(super) struct Toast {
+    text: String,
+    action: Option<(String, ToastAction)>,
+    born: Instant,
+}
+
+pub(super) enum ToastAction {
+    OpenThread(String),
+}
+
+impl Toast {
+    fn expires(&self) -> Instant {
+        self.born + Duration::from_millis(if self.action.is_some() { 10_000 } else { 3_500 })
+    }
+}
+
+impl App {
+    pub(super) fn toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast { text: text.into(), action: None, born: Instant::now() });
+    }
+
+    pub(super) fn toast_with_action(&mut self, text: impl Into<String>, label: impl Into<String>, action: ToastAction) {
+        self.toasts.push(Toast { text: text.into(), action: Some((label.into(), action)), born: Instant::now() });
+    }
+
+    pub(super) fn draw_toasts(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        self.toasts.retain(|toast| toast.expires() > now);
+        if self.toasts.is_empty() {
+            return;
+        }
+
+        let mut clicked = None;
+        egui::Area::new(egui::Id::new("toasts"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -96.0])
+            .default_size([ctx.content_rect().width().min(420.0), 0.0])
+            .layout(Layout::top_down(Align::Center))
+            .fade_in(false)
+            .show(ctx, |ui| {
+                for (index, toast) in self.toasts.iter().enumerate() {
+                    let progress = (now.duration_since(toast.born).as_secs_f32() / ENTRANCE.as_secs_f32()).min(1.0);
+                    if progress < 1.0 {
+                        ctx.request_repaint();
+                    }
+                    ctx.request_repaint_after(toast.expires() - now);
+
+                    let rise = (16.0 * progress).round() as i8;
+                    ui.scope(|ui| {
+                        ui.set_opacity(progress);
+                        Frame::new()
+                            .fill(p().raised)
+                            .corner_radius(14)
+                            .inner_margin(Margin::symmetric(16, 12))
+                            .outer_margin(Margin { top: rise, bottom: 16 - rise, ..Margin::ZERO })
+                            .shadow(lift())
+                            .show(ui, |ui| {
+                                let text = egui::Label::new(RichText::new(&toast.text).color(p().text)).truncate();
+                                if let Some((label, _)) = &toast.action {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.button(RichText::new(label).color(p().text)).clicked() {
+                                            clicked = Some(index);
+                                        }
+                                        ui.add(text);
+                                    });
+                                } else {
+                                    ui.add(text);
+                                }
+                            });
+                    });
+                }
+            });
+
+        if let Some(index) = clicked {
+            if let Some((_, ToastAction::OpenThread(id))) = self.toasts.remove(index).action {
+                let project = self.core.lock().thread(&id).map(|thread| thread.project.clone());
+                if let Some(project) = project {
+                    self.select_project(project);
+                    self.thread = Some(id);
+                    self.show_settings = false;
+                    self.show_shortcuts = false;
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_extends_toast_lifetime() {
+        let born = Instant::now();
+        let mut toast = Toast { text: String::new(), action: None, born };
+        assert_eq!(toast.expires() - born, Duration::from_millis(3500));
+
+        toast.action = Some(("Open".into(), ToastAction::OpenThread("thread".into())));
+        assert_eq!(toast.expires() - born, Duration::from_secs(10));
+    }
+}

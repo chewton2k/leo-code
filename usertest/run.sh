@@ -5,7 +5,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 out=${1:?report dir}
-bin=target/release/leo-code
+bin=${LEO_BIN:-target/release/leo-code}
 [[ -x $bin ]] || { echo "Build first: cargo build --release" >&2; exit 1; }
 mkdir -p "$out"
 work=$(mktemp -d)

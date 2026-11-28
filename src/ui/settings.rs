@@ -1,4 +1,5 @@
 use super::*;
+use std::path::{Path, PathBuf};
 
 pub(super) const SETTINGS_TABS: [(&str, &str, &str); 5] = [
     (icon::SLIDERS_HORIZONTAL, "General", "How new threads start and how leo looks"),
@@ -15,51 +16,323 @@ pub struct ProviderInfo {
     pub version: String,
     pub signed_in: bool,
     pub how: String,
+    path: String,
+    path_hint: String,
+    binary: Option<PathBuf>,
 }
 
-pub(super) fn cli(program: &str, args: &[&str]) -> Option<(bool, String)> {
+fn cli(program: &Path, args: &[&str]) -> Option<(bool, String)> {
     let out = std::process::Command::new(program).args(args).env("PATH", crate::env::login_path()).output().ok()?;
     let text = String::from_utf8_lossy(if out.stdout.is_empty() { &out.stderr } else { &out.stdout }).trim().to_string();
     Some((out.status.success(), text))
 }
 
 pub(super) fn check_providers(slot: &Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>, ctx: &egui::Context) {
+    check_provider_paths(slot, ctx, [String::new(), String::new()]);
+}
+
+const PROVIDERS: [(Provider, &str); 2] = [(Provider::Claude, "Claude Code"), (Provider::Codex, "Codex")];
+
+fn override_binary(path: &str) -> Option<PathBuf> {
+    // An invalid override must never pass validation through the provider's PATH fallback.
+    let binary = std::path::absolute(crate::env::resolve("", path)?).ok()?;
+    binary.to_str().filter(|path| !path.chars().any(char::is_control))?;
+    Some(binary)
+}
+
+fn check_provider_paths(slot: &Arc<Mutex<Option<[ProviderInfo; 2]>>>, ctx: &egui::Context, [claude, codex]: [String; 2]) {
     let slot = slot.clone();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let version = |p: &str| cli(p, &["--version"]).map(|(_, v)| v.split_whitespace().next().unwrap_or("").to_string());
-        let mut claude =
-            ProviderInfo { installed: version("claude").is_some(), version: version("claude").unwrap_or_default(), ..Default::default() };
-        if let Some((_, json)) = cli("claude", &["auth", "status"]) {
-            let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-            claude.signed_in = v["loggedIn"] == true;
-            claude.how = match v["authMethod"].as_str() {
-                Some("claude.ai") => "with your Claude plan".into(),
-                Some(m) => format!("with {m}"),
-                None => String::new(),
-            };
-        }
-        let mut codex = ProviderInfo {
-            installed: version("codex").is_some(),
-            version: cli("codex", &["--version"]).map(|(_, v)| v.split_whitespace().last().unwrap_or("").to_string()).unwrap_or_default(),
-            ..Default::default()
-        };
-        if let Some((ok, text)) = cli("codex", &["login", "status"]) {
-            codex.signed_in = ok && text.to_lowercase().contains("logged in");
-            codex.how = if text.contains("ChatGPT") {
-                "with ChatGPT".into()
-            } else if codex.signed_in {
-                "with an API key".into()
-            } else {
-                String::new()
-            };
-        }
-        *slot.lock().unwrap() = Some([claude, codex]);
+        let info = [provider_info(Provider::Claude, claude), provider_info(Provider::Codex, codex)];
+        *slot.lock().unwrap() = Some(info);
         ctx.request_repaint();
     });
 }
 
+fn provider_info(provider: Provider, path: String) -> ProviderInfo {
+    let found = crate::env::resolve(provider.name(), "");
+    let path_hint = found.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Use PATH".into());
+    let binary = if path.is_empty() { found.and_then(|p| std::path::absolute(p).ok()) } else { override_binary(&path) };
+    let mut info = ProviderInfo { path, path_hint, ..Default::default() };
+    let Some(binary) = binary else { return info };
+    let Some((true, version)) = cli(&binary, &["--version"]) else { return info };
+    info.installed = true;
+    match provider {
+        Provider::Claude => {
+            info.version = version.split_whitespace().next().unwrap_or("").into();
+            if let Some((_, json)) = cli(&binary, &["auth", "status"]) {
+                let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+                info.signed_in = v["loggedIn"] == true;
+                info.how = match v["authMethod"].as_str() {
+                    Some("claude.ai") => "with your Claude plan".into(),
+                    Some(m) => format!("with {m}"),
+                    None => String::new(),
+                };
+            }
+        }
+        Provider::Codex => {
+            info.version = version.split_whitespace().last().unwrap_or("").into();
+            if let Some((ok, status)) = cli(&binary, &["login", "status"]) {
+                info.signed_in = ok && status.to_lowercase().contains("logged in");
+                if info.signed_in {
+                    info.how = if status.contains("ChatGPT") { "with ChatGPT" } else { "with an API key" }.into();
+                }
+            }
+        }
+    }
+    info.binary = Some(binary);
+    info
+}
+
+#[derive(Clone)]
+enum PathCheck {
+    Editing,
+    Checking(Arc<Mutex<Option<bool>>>),
+    Invalid,
+}
+
+#[derive(Clone)]
+struct PathEdit {
+    draft: String,
+    last_drawn: u64,
+    check: PathCheck,
+}
+
+fn cli_path_id(provider: Provider) -> egui::Id {
+    egui::Id::new(("provider-cli-path", provider.name()))
+}
+
+fn finish_cli_path_edits(ctx: &egui::Context, core: &Core) {
+    let mut next: Option<Settings> = None;
+    for (provider, _) in PROVIDERS {
+        let id = cli_path_id(provider);
+        let Some(mut edit) = ctx.data(|d| d.get_temp::<PathEdit>(id)) else { continue };
+        let lost_focus = edit.last_drawn != ctx.cumulative_pass_nr() || !ctx.memory(|m| m.has_focus(id));
+        match &edit.check {
+            PathCheck::Editing if lost_focus => {
+                let result = Arc::new(Mutex::new(None));
+                edit.check = PathCheck::Checking(result.clone());
+                let path = edit.draft.clone();
+                ctx.request_repaint();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let binary = if path.is_empty() { crate::env::resolve(provider.name(), "") } else { override_binary(&path) };
+                    let ok = binary.is_some_and(|p| cli(&p, &["--version"]).is_some_and(|(ok, _)| ok));
+                    *result.lock().unwrap() = Some(ok);
+                    ctx.request_repaint();
+                });
+            }
+            PathCheck::Checking(result) => {
+                let Some(ok) = result.lock().unwrap().take() else { continue };
+                if ok {
+                    let next = next.get_or_insert_with(|| core.lock().settings.clone());
+                    let prefs = match provider {
+                        Provider::Claude => &mut next.claude,
+                        Provider::Codex => &mut next.codex,
+                    };
+                    prefs.path = edit.draft;
+                    ctx.data_mut(|d| d.remove::<PathEdit>(id));
+                    continue;
+                }
+                edit.check = PathCheck::Invalid;
+                ctx.request_repaint();
+            }
+            _ => continue,
+        }
+        ctx.data_mut(|d| d.insert_temp(id, edit));
+    }
+    if let Some(next) = next {
+        core.save_settings(next);
+        ctx.request_repaint();
+    }
+}
+
+fn cli_path_field(ui: &mut Ui, provider: Provider, saved: &str, hint: &str) {
+    ui.vertical(|ui| {
+        let width = ui.available_width().min(200.0);
+        ui.set_width(width);
+        let id = cli_path_id(provider);
+        let mut edit = ui.ctx().data(|d| d.get_temp::<PathEdit>(id)).unwrap_or_else(|| PathEdit {
+            draft: saved.to_string(),
+            last_drawn: 0,
+            check: PathCheck::Editing,
+        });
+        let response = ui.add(egui::TextEdit::singleline(&mut edit.draft).id(id).hint_text(hint.to_string()).desired_width(width));
+        if response.changed() || response.lost_focus() && matches!(edit.check, PathCheck::Invalid) {
+            edit.check = PathCheck::Editing;
+        }
+        if edit.draft == saved {
+            ui.ctx().data_mut(|d| d.remove::<PathEdit>(id));
+            return;
+        }
+        let note = match edit.check {
+            PathCheck::Editing => None,
+            PathCheck::Checking(_) => Some(("Checking…", p().muted)),
+            PathCheck::Invalid => Some(("Could not run the CLI with --version", p().bad)),
+        };
+        if let Some((note, color)) = note {
+            ui.add(egui::Label::new(RichText::new(note).color(color)).wrap());
+        }
+        edit.last_drawn = ui.ctx().cumulative_pass_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(id, edit));
+    });
+}
+
+fn provider_default(ui: &mut Ui, id: (&str, &str), value: &mut String, selected: String, options: impl IntoIterator<Item = (String, String)>) {
+    egui::ComboBox::from_id_salt(id).width(ui.available_width().min(180.0)).truncate().selected_text(selected).show_ui(ui, |ui| {
+        ui.selectable_value(value, String::new(), "CLI default");
+        for (id, label) in options {
+            ui.selectable_value(value, id, label);
+        }
+    });
+}
+
+fn auth_command(binary: &Path, args: &str) -> String {
+    format!("'{}' {args}", binary.to_string_lossy().replace('\'', "'\\''"))
+}
+
 impl App {
+    fn providers_page(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx();
+        let hook = egui::Id::new("provider-cli-path-hook");
+        if !ctx.data(|d| d.get_temp::<bool>(hook).unwrap_or(false)) {
+            ctx.data_mut(|d| d.insert_temp(hook, true));
+            let core = Arc::downgrade(&self.core);
+            ctx.on_end_pass(
+                "save provider CLI paths",
+                Arc::new(move |ui| {
+                    if let Some(core) = core.upgrade() {
+                        finish_cli_path_edits(ui.ctx(), &core);
+                    }
+                }),
+            );
+        }
+
+        let (saved, codex_models) = {
+            let st = self.core.lock();
+            (st.settings.clone(), st.codex_models.clone())
+        };
+        let mut next = saved.clone();
+        let info = self.providers.lock().unwrap().clone();
+        let needs_refresh = info.as_ref().is_some_and(|info| info[0].path != saved.claude.path || info[1].path != saved.codex.path);
+        for (i, (provider, name)) in PROVIDERS.into_iter().enumerate() {
+            let (prefs, other_enabled) = match provider {
+                Provider::Claude => (&mut next.claude, next.codex.enabled),
+                Provider::Codex => (&mut next.codex, next.claude.enabled),
+            };
+            let info = info.as_ref().map(|info| &info[i]);
+            let status = info.filter(|info| info.path == prefs.path);
+            let note = match status {
+                None => "Checking".into(),
+                Some(x) if !x.installed && !x.path.is_empty() => "Could not run the configured CLI".into(),
+                Some(x) if !x.installed => format!("Not installed. Install the {} CLI to use it", provider.name()),
+                Some(x) if x.signed_in => format!("Signed in {} · {}", x.how, x.version),
+                Some(x) => format!("Not signed in · {}", x.version),
+            };
+            let models = match provider {
+                Provider::Claude => CLAUDE_MODELS.iter().map(|&(id, name)| (id.to_string(), name.to_string())).collect(),
+                Provider::Codex => codex_models.clone(),
+            };
+            section(ui, name, |ui| {
+                setting(
+                    ui,
+                    true,
+                    |ui| {
+                        ui.add(provider_logo(provider, 22.0));
+                        ui.add(egui::Label::new(RichText::new(note).color(p().muted)).wrap());
+                    },
+                    |ui| {
+                        if let Some(status) = status
+                            && let Some(binary) = &status.binary
+                        {
+                            let (login, logout) = match provider {
+                                Provider::Claude => ("auth login", "auth logout"),
+                                Provider::Codex => ("login", "logout"),
+                            };
+                            let args = if status.signed_in {
+                                let button = ui.button("Sign out");
+                                egui::Popup::menu(&button)
+                                    .show(|ui| {
+                                        ui.label(format!("Sign out of {name}?"));
+                                        ui.button("Sign out").clicked()
+                                    })
+                                    .is_some_and(|response| response.inner)
+                                    .then_some(logout)
+                            } else {
+                                ui.add(primary_button("Sign in"))
+                                    .on_hover_text("Runs the provider's own sign-in in the terminal")
+                                    .clicked()
+                                    .then_some(login)
+                            };
+                            if let Some(args) = args {
+                                let binary = if status.path.is_empty() { Path::new(provider.name()) } else { binary };
+                                self.terminal_cmd = Some(auth_command(binary, args));
+                                self.show_terminal = true;
+                            }
+                        }
+                    },
+                );
+                setting(
+                    ui,
+                    false,
+                    |ui| label_with_note(ui, "Enabled", ""),
+                    |ui| {
+                        ui.add_enabled_ui(other_enabled || !prefs.enabled, |ui| switch(ui, &mut prefs.enabled))
+                            .response
+                            .on_disabled_hover_text("At least one provider must stay enabled");
+                    },
+                );
+                setting(
+                    ui,
+                    false,
+                    |ui| label_with_note(ui, "CLI path", ""),
+                    |ui| {
+                        cli_path_field(ui, provider, &prefs.path, info.map_or("Use PATH", |info| &info.path_hint));
+                    },
+                );
+                setting(
+                    ui,
+                    false,
+                    |ui| label_with_note(ui, "Default model", ""),
+                    |ui| {
+                        let selected = models.iter().find(|(id, _)| id == &prefs.model).map_or_else(
+                            || if prefs.model.is_empty() { "CLI default".into() } else { prefs.model.clone() },
+                            |(_, label)| label.clone(),
+                        );
+                        provider_default(ui, (provider.name(), "model"), &mut prefs.model, selected, models);
+                    },
+                );
+                setting(
+                    ui,
+                    false,
+                    |ui| label_with_note(ui, "Default effort", ""),
+                    |ui| {
+                        let selected = match prefs.effort.as_str() {
+                            "" => "CLI default".into(),
+                            effort if provider.efforts().contains(&effort) => effort_label(effort),
+                            effort => effort.to_string(),
+                        };
+                        let efforts = provider.efforts().iter().map(|&effort| (effort.to_string(), effort_label(effort)));
+                        provider_default(ui, (provider.name(), "effort"), &mut prefs.effort, selected, efforts);
+                    },
+                );
+            });
+        }
+        if next != saved {
+            self.core.save_settings(next);
+        }
+        let check_again = ui.add_enabled(info.is_some(), egui::Button::new("Check again")).clicked();
+        if needs_refresh || check_again {
+            *self.providers.lock().unwrap() = None;
+            check_provider_paths(&self.providers, ui.ctx(), [saved.claude.path, saved.codex.path]);
+        }
+        if saved.codex.enabled && codex_models.is_empty() && (!self.models_requested || check_again) {
+            self.models_requested = true;
+            crate::codex::load_models(&self.core);
+        }
+    }
+
     pub(super) fn settings_page(&mut self, ui: &mut Ui) {
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
@@ -69,7 +342,6 @@ impl App {
         });
         let r = ui.cursor();
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
-        let info = self.providers.lock().unwrap().clone();
         const TABS: [(&str, &str, &str); 5] = SETTINGS_TABS;
         {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -119,54 +391,7 @@ impl App {
                 });
 
                         }
-                        1 => {
-                section(ui, "Providers", |ui| {
-                    for (i, (provider, name, login, logout)) in [
-                        (Provider::Claude, "Claude Code", "claude auth login", "claude auth logout"),
-                        (Provider::Codex, "Codex", "codex login", "codex logout"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let p_info = info.as_ref().map(|a| a[i].clone());
-                        setting(
-                            ui,
-                            i == 0,
-                            |ui| {
-                                ui.add(provider_logo(provider, 22.0));
-                                ui.add_space(4.0);
-                                let note = match &p_info {
-                                    None => "Checking".to_string(),
-                                    Some(x) if !x.installed => format!("Not installed. Install the {} CLI to use it", provider.name()),
-                                    Some(x) if x.signed_in => format!("Signed in {} · {}", x.how, x.version),
-                                    Some(x) => format!("Not signed in · {}", x.version),
-                                };
-                                label_with_note(ui, name, &note);
-                            },
-                            |ui| {
-                                let signed_in = p_info.as_ref().is_some_and(|x| x.signed_in);
-                                let installed = p_info.as_ref().is_none_or(|x| x.installed);
-                                if installed {
-                                    let (label, cmd) = if signed_in { ("Sign out", logout) } else { ("Sign in", login) };
-                                    let b = if signed_in { egui::Button::new(label) } else { primary_button(label) };
-                                    if ui.add(b).on_hover_text("Runs the provider's own sign-in in the terminal").clicked() {
-                                        self.terminal_cmd = Some(cmd.to_string());
-                                        self.show_terminal = true;
-                                    }
-                                }
-                            },
-                        );
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.add_space(4.0);
-                    if ui.add_enabled(info.is_some(), egui::Button::new("Check again")).clicked() {
-                        *self.providers.lock().unwrap() = None;
-                        check_providers(&self.providers, ui.ctx());
-                    }
-                });
-
-                        }
+                        1 => self.providers_page(ui),
                         2 => {
                 let mut next = self.core.lock().settings.clone();
                 section(ui, "While agents work", |ui| {
@@ -180,12 +405,26 @@ impl App {
                         choice(ui, &mut next.idle_minutes, &[(5, "5 min"), (10, "10 min"), (30, "30 min")]);
                     });
                 });
+                section(ui, "Prompt cache", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Keep lead cache warm for 1 hour", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
+                        switch(ui, &mut next.lead_cache_1h);
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Compact long threads when the cache goes cold", "Summarizes the conversation before your next message so a cold cache doesn't re-bill the whole history."), |ui| {
+                        switch(ui, &mut next.compact_cold);
+                        ui.add_enabled_ui(next.compact_cold, |ui| {
+                            choice(ui, &mut next.compact_tokens, &[(50_000, "50k"), (100_000, "100k"), (200_000, "200k")]);
+                        });
+                    });
+                });
                 section(ui, "Delegation", |ui| {
                     setting(ui, true, |ui| label_with_note(ui, "Workers per thread", "How many agents one thread can run at once"), |ui| {
                         choice(ui, &mut next.max_workers, &[(2, "2"), (4, "4"), (8, "8")]);
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Move work to Claude", "When your Codex plan window is this full"), |ui| {
                         choice(ui, &mut next.codex_fallback, &[(80, "80%"), (90, "90%"), (0, "Never")]);
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Agents running at once", ""), |ui| {
+                        choice(ui, &mut next.max_procs, &[(4, "4"), (10, "10"), (20, "20")]);
                     });
                 });
                 if next != self.core.lock().settings {
@@ -224,19 +463,7 @@ impl App {
                         }
                         3 => {
                 section(ui, "Shortcuts", |ui| {
-                    for (i, (keys, what)) in [
-                        ("⌘N", "New thread"),
-                        ("⌘O", "Open project"),
-                        ("⌘↵", "Send"),
-                        ("esc", "Stop the running turn"),
-                        ("⌘J", "Next agent waiting for you"),
-                        ("⌘D", "Changes"),
-                        ("⌃`", "Terminal"),
-                        ("⌘,", "Settings"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
+                    for (i, &(keys, what)) in SHORTCUTS.iter().enumerate() {
                         if i > 0 {
                             let r = ui.cursor();
                             ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
@@ -278,5 +505,15 @@ impl App {
                 });
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_command_quotes_the_executable() {
+        assert_eq!(auth_command(Path::new("/custom path/cli'copy"), "auth logout"), "'/custom path/cli'\\''copy' auth logout");
     }
 }

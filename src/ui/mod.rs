@@ -13,10 +13,26 @@ mod composer;
 mod settings;
 mod sidebar;
 mod thread;
+mod toast;
 mod widgets;
 
-pub use widgets::*;
 use settings::*;
+use toast::{Toast, ToastAction};
+pub use widgets::*;
+
+pub(super) const SHORTCUTS: &[(&str, &str)] = &[
+    ("⌘N", "New thread"),
+    ("⌘O", "Open project"),
+    ("⌘↵", "Send"),
+    ("esc", "Close overlay or settings, or stop the running turn"),
+    ("⌘J", "Next agent waiting for you"),
+    ("⌘D", "Changes"),
+    ("⌃`", "Terminal"),
+    ("⌘,", "Settings"),
+    ("Ctrl+Tab", "Next thread"),
+    ("Ctrl+Shift+Tab", "Previous thread"),
+    ("⌘/", "Toggle shortcuts"),
+];
 
 type GitSlot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
@@ -31,7 +47,10 @@ pub struct App {
     effort: String,
     show_settings: bool,
     settings_tab: usize,
+    show_shortcuts: bool,
+    toasts: Vec<Toast>,
     seen_busy: std::collections::HashSet<String>,
+    seen_stopping: HashSet<String>,
     seen_waiting: std::collections::HashSet<String>,
     awake: Option<std::process::Child>,
     shown: Option<String>,
@@ -82,7 +101,10 @@ impl App {
             effort: settings.effort.clone(),
             show_settings: false,
             settings_tab: 0,
+            show_shortcuts: false,
+            toasts: Vec::new(),
             seen_busy: Default::default(),
+            seen_stopping: HashSet::new(),
             seen_waiting: Default::default(),
             awake: None,
             shown: None,
@@ -160,13 +182,38 @@ impl App {
         self.draft.clear();
     }
 
-    fn shortcuts(&mut self, ctx: &egui::Context) {
+    fn shortcuts(&mut self, ui: &Ui) {
         use egui::{KeyboardShortcut as K, Modifiers as M};
+        let ctx = ui.ctx();
+        if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::Slash))) {
+            self.show_shortcuts = !self.show_shortcuts;
+            return;
+        }
+        if self.show_shortcuts {
+            if ctx.input_mut(|i| {
+                let escape = i.consume_key(M::NONE, Key::Escape);
+                if escape {
+                    i.raw.events.retain(
+                        |event| !matches!(event, egui::Event::Key { key: Key::Escape, pressed: true, modifiers, .. } if !modifiers.any()),
+                    );
+                }
+                escape
+            }) {
+                self.show_shortcuts = false;
+            }
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(M::CTRL | M::SHIFT, Key::Tab)) {
+            self.cycle_thread(ui, true);
+        } else if ctx.input_mut(|i| i.consume_key(M::CTRL, Key::Tab)) {
+            self.cycle_thread(ui, false);
+        }
         let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
         let settings = ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::Comma)));
         if settings {
             self.toggle_settings();
         }
+        let sidebar_escape = !self.show_settings && self.sidebar_wants_escape(ctx);
         let (n, o, d, j, tick, enter, esc) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&K::new(M::COMMAND, Key::N)),
@@ -175,7 +222,7 @@ impl App {
                 i.consume_shortcut(&K::new(M::COMMAND, Key::J)),
                 i.consume_shortcut(&K::new(M::CTRL, Key::Backtick)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::Enter)),
-                (self.show_settings || !terminal_focused) && i.consume_key(M::NONE, Key::Escape),
+                !sidebar_escape && (self.show_settings || !terminal_focused) && i.consume_key(M::NONE, Key::Escape),
             )
         });
         if n {
@@ -203,6 +250,68 @@ impl App {
                 self.core.stop(t);
             }
         }
+    }
+
+    fn cycle_thread(&mut self, ui: &Ui, previous: bool) {
+        if self.show_settings {
+            return;
+        }
+        let Some(project) = &self.project else { return };
+        let query = ui.data(|d| d.get_temp::<String>(egui::Id::new("sidebar-filter"))).unwrap_or_default().to_lowercase();
+        let filtering = !query.is_empty();
+        // Match the sidebar panel, frame, and scroll content IDs to read its archive header.
+        let archive_id = ui
+            .id()
+            .with(egui::IdSalt::new(egui::Id::new("sidebar")))
+            .with(egui::IdSalt::new("child"))
+            .with(egui::IdSalt::new("child"))
+            .with(egui::IdSalt::new((project, "archived", filtering)));
+        let show_archived = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), archive_id, filtering).is_open();
+        let st = self.core.lock();
+        let mut visible = HashSet::new();
+        for t in st.threads.iter().filter(|t| &t.project == project && (query.is_empty() || t.title.to_lowercase().contains(&query))) {
+            let mut ancestor = Some(t);
+            while let Some(thread) = ancestor.filter(|thread| visible.insert(thread.id.as_str())) {
+                ancestor = thread.parent.as_deref().and_then(|id| st.thread(id));
+            }
+        }
+        let (mut threads, archived): (Vec<_>, Vec<_>) = st
+            .threads
+            .iter()
+            .rev()
+            .filter(|t| &t.project == project && t.parent.is_none() && visible.contains(t.id.as_str()))
+            .partition(|t| !t.archived);
+        if show_archived {
+            threads.extend(archived);
+        }
+        let len = threads.len();
+        if len == 0 {
+            return;
+        }
+        let current = threads.iter().position(|t| Some(&t.id) == self.thread.as_ref());
+        let next = if previous { current.map_or(len - 1, |i| (i + len - 1) % len) } else { current.map_or(0, |i| (i + 1) % len) };
+        self.thread = Some(threads[next].id.clone());
+    }
+
+    fn shortcuts_overlay(&self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::new("shortcuts-overlay"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                Frame::new().fill(p().raised).shadow(lift()).corner_radius(14).inner_margin(16).show(ui, |ui| {
+                    ui.label(RichText::new("Shortcuts").font(medium(16.0)).color(p().text));
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 90.0).max(0.0)).show(ui, |ui| {
+                        egui::Grid::new("shortcut-keys").spacing([16.0, 8.0]).show(ui, |ui| {
+                            for &(keys, description) in SHORTCUTS {
+                                keycap(ui, keys);
+                                ui.label(RichText::new(description).color(p().text));
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+            });
     }
 
     fn toggle_settings(&mut self) {
@@ -349,7 +458,7 @@ impl eframe::App for App {
         let theme = self.core.lock().settings.theme.clone();
         crate::theme::follow_system(&ctx, &theme);
         let was_settings = self.show_settings;
-        self.shortcuts(&ctx);
+        self.shortcuts(ui);
         self.sidebar(ui);
         if self.show_settings && !was_settings {
             self.providers = Default::default();
@@ -369,6 +478,10 @@ impl eframe::App for App {
         if self.show_changes && !self.show_settings && overlay {
             self.changes_overlay(&ctx, changes_bottom);
         }
+        if self.show_shortcuts {
+            self.shortcuts_overlay(&ctx);
+        }
+        self.draw_toasts(&ctx);
         if self.show_changes != was_changes {
             ctx.request_repaint();
         }
@@ -422,27 +535,41 @@ fn notify(title: &str, body: &str) {
 impl App {
     /// Notifications while leo is in the background, and keeping the Mac awake while agents work.
     fn watch_agents(&mut self, focused: bool) {
-        let (busy, waiting, names, settings) = {
+        let (busy, waiting, stopping, names, settings) = {
             let st = self.core.lock();
             let busy: std::collections::HashSet<String> = st.threads.iter().filter(|t| t.busy()).map(|t| t.id.clone()).collect();
             let waiting: std::collections::HashSet<String> =
                 st.threads.iter().filter(|t| t.status == Status::WaitingApproval).map(|t| t.id.clone()).collect();
-            let names: std::collections::HashMap<String, (String, String, bool)> = st
+            let stopping: HashSet<String> = st.threads.iter().filter(|t| t.status == Status::Stopping).map(|t| t.id.clone()).collect();
+            let names: std::collections::HashMap<_, _> = st
                 .threads
                 .iter()
                 .filter(|t| busy.contains(&t.id) || self.seen_busy.contains(&t.id))
-                .map(|t| (t.id.clone(), (t.name.clone(), t.title.clone(), t.status == Status::Failed)))
+                .map(|t| {
+                    let stopped = t.items.last().is_some_and(|item| matches!(item.kind, Kind::Notice) && item.text == "Stopped");
+                    (t.id.clone(), (t.name.clone(), t.title.clone(), t.status, stopped))
+                })
                 .collect();
-            (busy, waiting, names, st.settings.clone())
+            (busy, waiting, stopping, names, st.settings.clone())
         };
+        for (id, (_, title, status, stopped)) in &names {
+            if *status != Status::Idle || !self.seen_busy.contains(id) || busy.contains(id) {
+                continue;
+            }
+            if *stopped || self.seen_stopping.contains(id) {
+                self.toast(format!("Stopped “{title}”"));
+            } else if !focused || self.thread.as_ref() != Some(id) || self.show_settings {
+                self.toast_with_action(format!("“{title}” finished"), "Open", ToastAction::OpenThread(id.clone()));
+            }
+        }
         if settings.notify && !focused && !self.first_frame {
             for id in self.seen_busy.difference(&busy) {
-                if let Some((name, title, failed)) = names.get(id) {
-                    notify(title, &format!("{name} {}", if *failed { "stopped with an error" } else { "finished" }));
+                if let Some((name, title, status, _)) = names.get(id) {
+                    notify(title, &format!("{name} {}", if *status == Status::Failed { "stopped with an error" } else { "finished" }));
                 }
             }
             for id in waiting.difference(&self.seen_waiting) {
-                if let Some((name, title, _)) = names.get(id) {
+                if let Some((name, title, _, _)) = names.get(id) {
                     notify(title, &format!("{name} needs you"));
                 }
             }
@@ -456,6 +583,20 @@ impl App {
             let _ = c.wait();
         }
         self.seen_busy = busy;
+        self.seen_stopping = stopping;
         self.seen_waiting = waiting;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_chords_are_unique() {
+        let mut chords = HashSet::new();
+        for &(chord, _) in SHORTCUTS {
+            assert!(chords.insert(chord), "duplicate shortcut: {chord}");
+        }
     }
 }
