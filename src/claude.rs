@@ -488,6 +488,15 @@ fn failure_text(v: &Value, text: Option<&str>) -> String {
     }
 }
 
+/// A failure worth one automatic retry: the API is overloaded or rate limited, not out of plan usage.
+pub(crate) fn transient(why: &str) -> bool {
+    let low = why.to_lowercase();
+    let body = low.strip_prefix("usage limit reached: ").unwrap_or(&low);
+    let word = |w: &str| body.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w);
+    !["usage limit", "hit your limit", "resets"].iter().any(|k| body.contains(k))
+        && (["overloaded", "rate limit", "rate_limit"].iter().any(|k| body.contains(k)) || word("529") || word("429"))
+}
+
 pub fn tool_summary(name: &str, input: &Value) -> String {
     let field = ["command", "file_path", "path", "pattern", "url", "query", "description"].iter().find_map(|k| input[*k].as_str());
     match field {
@@ -628,6 +637,13 @@ mod tests {
         let v = json!({"type": "result", "is_error": true, "errors": ["x".repeat(500)]});
         assert!(failure(v).len() == 300);
         assert!(session_missing("Error: No conversation found with session ID: abc"));
+    }
+
+    #[test]
+    fn only_overload_and_rate_limit_are_transient() {
+        assert!(transient("API Error: 529 overloaded_error") && transient("Usage limit reached: API Error: 429 rate limit"));
+        assert!(!transient("Usage limit reached: Claude usage limit reached, resets 3pm"));
+        assert!(!transient("Claude is signed out. Sign in from Settings, then send again: 401") && !transient("boom 5290"));
     }
 
     #[test]

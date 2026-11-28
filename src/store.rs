@@ -1,10 +1,11 @@
-use crate::state::{Item, State};
+use crate::state::{Item, Kind, State};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LOG_DAYS: u64 = 7;
@@ -13,6 +14,8 @@ const TAIL: u64 = 64 * 1024;
 enum Job {
     Write(PathBuf, Vec<u8>),
     Append(PathBuf, Vec<u8>),
+    /// Cut the file to the given length, then append: keeps the finished prefix, replaces the in-flight tail.
+    Splice(PathBuf, u64, Vec<u8>),
     Remove(PathBuf),
     Flush(mpsc::Sender<()>),
 }
@@ -65,11 +68,35 @@ fn append(path: &Path, bytes: &[u8]) {
     }
 }
 
+/// What a transcript file holds of its finished leading items: how many, their bytes, and a hash that
+/// changes if any of them is edited, so an edited item forces a full rewrite.
+struct Disk {
+    count: usize,
+    bytes: u64,
+    hash: u64,
+}
+
+/// An item that can no longer change: done, and not an approval still waiting for an answer.
+fn settled(i: &Item) -> bool {
+    i.done && !matches!(i.kind, Kind::Approval { answer: None, .. })
+}
+
+fn feed(h: &mut DefaultHasher, i: &Item) {
+    (&i.id, &i.text, &i.detail, i.done, i.promoted_turn, std::mem::discriminant(&i.kind)).hash(h);
+    match &i.kind {
+        Kind::Approval { answer, .. } => answer.hash(h),
+        Kind::Child { thread } => thread.hash(h),
+        _ => {}
+    }
+}
+
 /// Callers serialize under the state lock (fast); one writer thread does the fsync'd writes in
 /// order, so a slow disk never stalls the UI, which takes the same lock every frame.
 pub struct Store {
     dir: PathBuf,
     tx: mpsc::Sender<Job>,
+    /// Thread -> its finished prefix on disk. Locked innermost.
+    disk: Mutex<HashMap<String, Disk>>,
 }
 
 impl Store {
@@ -104,6 +131,14 @@ impl Store {
                             }
                         }
                         Job::Append(path, bytes) => append(&path, &bytes),
+                        Job::Splice(path, keep, bytes) => {
+                            if let Ok(mut f) = fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path) {
+                                if f.metadata().is_ok_and(|m| m.len() > keep) {
+                                    let _ = f.set_len(keep);
+                                }
+                                let _ = f.seek(SeekFrom::End(0)).and_then(|_| f.write_all(&bytes));
+                            }
+                        }
                         Job::Remove(path) => {
                             let _ = fs::remove_file(&path);
                         }
@@ -114,7 +149,7 @@ impl Store {
                 }
             }
         });
-        Store { dir, tx }
+        Store { dir, tx, disk: Mutex::new(HashMap::new()) }
     }
 
     /// One event line in today's `logs/leo-YYYYMMDD.jsonl`. Never pass prompt text or tokens.
@@ -211,19 +246,49 @@ impl Store {
         }
     }
 
+    /// Rewrites the file only when a finished item changed; otherwise keeps the finished prefix and
+    /// replaces just the in-flight tail after it, so a long transcript is not rewritten every checkpoint.
     pub fn save_items(&self, thread: &str, items: &[Item]) {
+        let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        let done = items.iter().take_while(|i| settled(i)).count();
+        let mut h = DefaultHasher::new();
+        let keep = disk
+            .get(thread)
+            .filter(|d| {
+                d.count <= done && {
+                    items[..d.count].iter().for_each(|i| feed(&mut h, i));
+                    h.finish() == d.hash
+                }
+            })
+            .map(|d| (d.count, d.bytes));
+        if keep.is_none() {
+            h = DefaultHasher::new();
+        }
+        let (from, offset) = keep.unwrap_or_default();
+        let mut bytes = offset;
         let mut out = Vec::new();
-        for i in items {
-            if let Ok(line) = serde_json::to_string(i) {
-                out.extend_from_slice(line.as_bytes());
-                out.push(b'\n');
+        for (n, i) in items.iter().enumerate().skip(from) {
+            let Ok(line) = serde_json::to_string(i) else { continue };
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\n');
+            if n < done {
+                feed(&mut h, i);
+                bytes += line.len() as u64 + 1;
             }
         }
-        let _ = self.tx.send(Job::Write(self.thread_path(thread), out));
+        disk.insert(thread.to_string(), Disk { count: done, bytes, hash: h.finish() });
+        let path = self.thread_path(thread);
+        let _ = self.tx.send(if keep.is_some() { Job::Splice(path, offset, out) } else { Job::Write(path, out) });
+    }
+
+    /// The next save of this thread rewrites its file (its transcript was dropped from memory and reloaded).
+    pub fn forget(&self, thread: &str) {
+        self.disk.lock().unwrap_or_else(|e| e.into_inner()).remove(thread);
     }
 
     /// Queued behind any pending write of the same file, so the delete wins.
     pub fn remove_items(&self, thread: &str) {
+        self.forget(thread);
         let _ = self.tx.send(Job::Remove(self.thread_path(thread)));
     }
 
@@ -352,6 +417,68 @@ mod tests {
         let items = store.read_items("t");
         assert_eq!(items.len(), 2);
         assert_eq!(items[1].kind, Kind::Approval { request: "7".into(), answer: Some(true) });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn ino(store: &Store, id: &str) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(store.thread_path(id)).unwrap().ino()
+    }
+
+    #[test]
+    fn finished_items_are_appended_not_rewritten() {
+        let dir = std::env::temp_dir().join(format!("leo-append-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.clone());
+        let mut items: Vec<Item> = vec![Item::new(Kind::User, "go")];
+        store.save_items("t", &items);
+        store.flush();
+        let first = ino(&store, "t");
+        for n in 0..30 {
+            items.push(Item::new(Kind::Assistant, format!("reply {n}")));
+            let mut streaming = Item::new(Kind::Assistant, "partial");
+            streaming.done = false;
+            let mut view = items.clone();
+            view.push(streaming);
+            store.save_items("t", &view);
+            store.flush();
+            assert_eq!(store.read_items("t").len(), view.len(), "the in-flight tail survives a kill");
+        }
+        store.save_items("t", &items);
+        store.flush();
+        assert_eq!(ino(&store, "t"), first, "no rewrite happened");
+        let back = store.read_items("t");
+        assert_eq!(back.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>());
+        assert_eq!((back.len(), back[30].text.as_str()), (31, "reply 29"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_changed_finished_item_rewrites_the_file() {
+        let dir = std::env::temp_dir().join(format!("leo-rewrite-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.clone());
+        let mut items = vec![Item::new(Kind::User, "go"), Item::new(Kind::Approval { request: "1".into(), answer: None }, "Run")];
+        store.save_items("t", &items);
+        items[1].kind = Kind::Approval { request: "1".into(), answer: Some(true) };
+        items.push(Item::new(Kind::Assistant, "after"));
+        store.save_items("t", &items);
+        store.flush();
+        let first = ino(&store, "t");
+        assert_eq!(store.read_items("t")[1].kind, Kind::Approval { request: "1".into(), answer: Some(true) });
+        items.push(Item::new(Kind::Assistant, "more"));
+        store.save_items("t", &items);
+        store.flush();
+        assert_eq!(ino(&store, "t"), first, "answered before it was persisted, so it is appended after");
+        items[1].kind = Kind::Approval { request: "1".into(), answer: Some(false) };
+        items[0].text = "edited".into();
+        store.save_items("t", &items);
+        store.flush();
+        assert_ne!(ino(&store, "t"), first, "an edit to a persisted item rewrites");
+        let back = store.read_items("t");
+        assert_eq!((back.len(), back[0].text.as_str(), &back[1].kind), (4, "edited", &Kind::Approval { request: "1".into(), answer: Some(false) }));
+        store.forget("t");
+        store.save_items("t", &items);
+        store.flush();
+        assert_eq!(store.read_items("t").len(), 4);
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -265,7 +265,12 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         }
         None => start(&srv, params)?,
     };
-    if !core.edit_turn(id, number, |t| t.session = Some(codex_id.clone())) {
+    if !core.edit_turn(id, number, |t| {
+        if t.session.as_deref() != Some(codex_id.as_str()) {
+            t.usage.seen = [0; 3];
+        }
+        t.session = Some(codex_id.clone());
+    }) {
         return Ok(None);
     }
     core.checkpoint(id);
@@ -698,6 +703,12 @@ pub fn events(v: &Value) -> Vec<Ev> {
     }
 }
 
+/// A failure worth one automatic retry: the server is overloaded or returned a 5xx.
+pub(crate) fn transient(why: &str) -> bool {
+    let low = why.to_lowercase();
+    low.contains("overloaded") || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| ["500", "502", "503", "504", "529"].contains(&w))
+}
+
 /// Every action of a command, so nothing hides behind the first one in an approval card.
 fn command_of(item: &Value) -> String {
     let actions: Vec<&str> = item["commandActions"].as_array().into_iter().flatten().filter_map(|a| a["command"].as_str()).collect();
@@ -739,9 +750,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             }
         }),
         Ev::Usage { input, cached, output, context } => core.edit_turn(id, number, |t| {
-            t.usage.input = input;
-            t.usage.cached = cached;
-            t.usage.output = output;
+            t.usage.add_cumulative([input, cached, output]);
             if let Some(tokens) = context {
                 t.context_tokens = tokens;
             }

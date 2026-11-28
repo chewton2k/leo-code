@@ -73,6 +73,8 @@ pub struct Core {
     compacting: Mutex<HashMap<String, u64>>,
     /// Thread -> the turn already warned about silence.
     stalled: Mutex<HashMap<String, u64>>,
+    /// Thread -> the turn that already got its one automatic retry.
+    retried: Mutex<HashMap<String, u64>>,
     /// Thread -> (when its in-flight transcript was last saved, item count then). Locked innermost.
     saved: Mutex<HashMap<String, (Instant, usize)>>,
     /// Thread -> (rev, last line) for threads whose transcript is not in memory.
@@ -120,6 +122,7 @@ impl Core {
             focus: Mutex::new(None),
             compacting: Mutex::new(HashMap::new()),
             stalled: Mutex::new(HashMap::new()),
+            retried: Mutex::new(HashMap::new()),
             saved: Mutex::new(HashMap::new()),
             lines: Mutex::new(HashMap::new()),
         });
@@ -242,6 +245,7 @@ impl Core {
             if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !busy_parents.contains(&t.id) {
                 t.items = Vec::new();
                 t.loaded = false;
+                self.store.forget(&t.id);
             }
         }
     }
@@ -601,8 +605,65 @@ impl Core {
     }
 
     pub(crate) fn end_turn(self: &Arc<Self>, thread: &str, turn: u64, end: TurnEnd) {
+        if let TurnEnd::Failed(why) = &end
+            && let Some((text, delay)) = self.schedule_retry(thread, turn, why)
+        {
+            let (core, id) = (self.clone(), thread.to_string());
+            std::thread::spawn(move || {
+                if let Some(start) = core.await_retry(&id, turn, text, delay) {
+                    core.launch_turn(&id, start);
+                }
+            });
+            return;
+        }
         if let Some(start) = self.finish_turn(thread, turn, end) {
             self.launch_turn(thread, start);
+        }
+    }
+
+    /// An overloaded or rate-limited turn stays Running and is sent again once, after a backoff
+    /// (20 s for a lead, 10 s for a worker). Returns the text to resend and the wait.
+    fn schedule_retry(&self, thread: &str, turn: u64, why: &str) -> Option<(String, Duration)> {
+        self.update(|st| {
+            let t = st.thread_mut(thread).filter(|t| t.active_turn(turn) && t.status != Status::Stopping)?;
+            let transient = if t.provider == Provider::Claude { claude::transient(why) } else { codex::transient(why) };
+            let mut retried = self.retried.lock().unwrap();
+            if !transient || retried.get(thread) == Some(&turn) || self.compacting.lock().unwrap().get(thread) == Some(&turn) {
+                return None;
+            }
+            let text = t.items.iter().rev().find(|i| i.kind == Kind::User)?.text.clone();
+            retried.insert(thread.to_string(), turn);
+            if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
+                kill_group(proc.pid);
+            }
+            let delay = Duration::from_secs(if t.is_worker() { 10 } else { 20 });
+            let low = why.to_lowercase();
+            let what = if low.contains("overloaded") || low.contains("529") {
+                "overloaded"
+            } else if low.contains("rate") || low.contains("429") {
+                "rate limited"
+            } else {
+                "unavailable"
+            };
+            let name = if t.provider == Provider::Claude { "Claude" } else { "Codex" };
+            t.items.push(Item::new(Kind::Notice, format!("{name} is {what}; retrying in {} s", delay.as_secs())));
+            self.save_thread(t);
+            self.log_event("retry", thread, json!({"turn": turn, "delay_s": delay.as_secs()}));
+            Some((text, delay))
+        })
+    }
+
+    /// Sleep out the backoff; a Stop or cancel in the meantime wakes this at once and ends or drops the retry.
+    fn await_retry(self: &Arc<Self>, thread: &str, turn: u64, text: String, delay: Duration) -> Option<TurnStart> {
+        self.wait_until(delay, |st| !st.thread(thread).is_some_and(|t| t.active_turn(turn) && t.status == Status::Running));
+        let (provider, status) = self.lock().thread(thread).filter(|t| t.active_turn(turn)).map(|t| (t.provider, t.status))?;
+        match status {
+            Status::Running => Some((provider, turn, text)),
+            Status::Stopping => {
+                self.end_turn(thread, turn, TurnEnd::Stopped(None));
+                None
+            }
+            _ => None,
         }
     }
 
@@ -1158,6 +1219,41 @@ pub(crate) mod tests {
         });
         core.end_turn(&id, 1, TurnEnd::Failed("Usage limit reached".into()));
         assert_eq!(core.lock().thread(&id).unwrap().final_text.as_deref(), Some("Usage limit reached"));
+    }
+
+    #[test]
+    fn overloaded_turn_retries_once_and_stop_cancels_the_backoff() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Claude, "claude-haiku-5-5", Some(&lead));
+        core.edit(&lead, |t| t.provider = Provider::Claude);
+        for id in [&lead, &worker] {
+            core.edit(id, |t| {
+                begin_turn(t, "go".into());
+            });
+        }
+        let why = "API Error: 529 overloaded_error (success)";
+        assert_eq!(core.schedule_retry(&lead, 1, "Usage limit reached: You've hit your limit, resets 3pm"), None);
+        assert_eq!(core.schedule_retry(&lead, 1, why), Some(("go".into(), Duration::from_secs(20))));
+        assert_eq!(core.schedule_retry(&lead, 1, why), None, "only one retry per turn");
+        assert_eq!(core.schedule_retry(&worker, 1, why).map(|r| r.1), Some(Duration::from_secs(10)));
+        let st = core.lock();
+        let t = st.thread(&lead).unwrap();
+        assert_eq!(t.status, Status::Running);
+        assert_eq!(t.items.last().unwrap().text, "Claude is overloaded; retrying in 20 s");
+        drop(st);
+
+        let waiting = core.clone();
+        let id = lead.clone();
+        let sleeper = std::thread::spawn(move || waiting.await_retry(&id, 1, "go".into(), Duration::from_secs(60)));
+        core.stop_only(&lead);
+        assert_eq!(sleeper.join().unwrap(), None);
+        let st = core.lock();
+        let t = st.thread(&lead).unwrap();
+        assert_eq!((t.status, t.items.last().unwrap().text.as_str()), (Status::Idle, "Stopped"));
+        drop(st);
+        assert_eq!(core.await_retry(&worker, 1, "go".into(), Duration::ZERO), Some((Provider::Claude, 1, "go".into())));
     }
 
     #[test]

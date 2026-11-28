@@ -124,6 +124,22 @@ pub struct Usage {
     pub cached: u64,
     pub output: u64,
     pub turns: u64,
+    /// Codex's running totals (input, cached, output) as last reported for its current session.
+    #[serde(default)]
+    pub seen: [u64; 3],
+}
+
+impl Usage {
+    /// Fold in a cumulative Codex report: only the growth since the last one is added, so a replaced
+    /// session (totals start over) or a Claude stretch on the same thread is neither lost nor counted twice.
+    pub fn add_cumulative(&mut self, now: [u64; 3]) {
+        let grew = now.iter().zip(self.seen).all(|(n, s)| *n >= s);
+        let add = |n: u64, s: u64| if grew { n - s } else { n };
+        self.input = self.input.saturating_add(add(now[0], self.seen[0]));
+        self.cached = self.cached.saturating_add(add(now[1], self.seen[1]));
+        self.output = self.output.saturating_add(add(now[2], self.seen[2]));
+        self.seen = now;
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -498,7 +514,7 @@ mod tests {
                 session: None,
                 depth: 0,
                 final_text: None,
-                usage: Usage { input: n, cached: n * 2, output: n * 3, turns: 1 },
+                usage: Usage { input: n, cached: n * 2, output: n * 3, turns: 1, ..Default::default() },
                 turn: 0,
                 archived: false,
                 queue: vec![],
@@ -514,6 +530,19 @@ mod tests {
         assert_eq!((u.input, u.cached, u.output, u.turns), (111, 222, 333, 3));
         assert_eq!(st.usage_with_workers("w2").input, 100);
         assert_eq!(st.usage_with_workers("gone").input, 0);
+    }
+
+    #[test]
+    fn codex_totals_add_only_their_growth() {
+        let mut u = Usage { input: 5, ..Default::default() }; // earlier Claude usage on the same thread
+        u.add_cumulative([100, 20, 30]);
+        u.add_cumulative([150, 30, 40]);
+        assert_eq!((u.input, u.cached, u.output), (155, 30, 40));
+        u.seen = [0; 3]; // Codex started a new session
+        u.add_cumulative([10, 0, 5]);
+        assert_eq!((u.input, u.cached, u.output), (165, 30, 45));
+        u.add_cumulative([4, 0, 2]); // totals fell without a reset: count them as new
+        assert_eq!((u.input, u.output), (169, 47));
     }
 
     #[test]
