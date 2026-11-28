@@ -210,7 +210,7 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
     config
 }
 
-fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, graph: Option<Value>) -> Value {
+fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, graph: Option<Value>, compact_at: Option<u64>) -> Value {
     let mut p = json!({
         "cwd": cwd,
         // Commands run in Codex's workspace-write OS sandbox without asking; Codex asks only to
@@ -221,6 +221,9 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, grap
     });
     if t.model != "default" {
         p["model"] = json!(t.model);
+    }
+    if let Some(at) = compact_at {
+        p["config"]["model_auto_compact_token_limit"] = json!(at);
     }
     p
 }
@@ -243,7 +246,7 @@ pub fn parse_server_names(toml: &str) -> Vec<String> {
 
 /// Start the shared server if needed and open the thread's Codex session in it.
 fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, Thread, String)>, String> {
-    let (t, cwd, graph) = {
+    let (t, cwd, graph, compact_at) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(number)) else { return Ok(None) };
         let cwd = thread_dir(&st, t);
@@ -251,13 +254,13 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
             return Err("project is gone".into());
         }
         let graph = crate::codegraph::mcp_server(&st.settings, &cwd, t.is_worker());
-        (t.summary(), cwd, graph)
+        (t.summary(), cwd, graph, st.settings.compact_at(t))
     };
     let srv = ensure(core)?;
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
         return Ok(None);
     }
-    let mut params = thread_params(&t, &cwd, core.mcp.get(), graph);
+    let mut params = thread_params(&t, &cwd, core.mcp.get(), graph, compact_at);
     let codex_id = match &t.session {
         Some(sid) if srv.loaded.lock().unwrap().contains(sid) => sid.clone(),
         Some(sid) => {
@@ -780,7 +783,8 @@ fn command_of(item: &Value) -> String {
 }
 
 fn changed_path_list(item: &Value) -> Vec<String> {
-    item["changes"].as_array().map(|c| c.iter().filter_map(|x| x["path"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+    let paths = |x: &Value| [x["path"].as_str(), x["kind"]["move_path"].as_str()].into_iter().flatten().map(str::to_string).collect::<Vec<_>>();
+    item["changes"].as_array().map(|c| c.iter().flat_map(paths).collect()).unwrap_or_default()
 }
 
 fn changed_paths(item: &Value) -> String {
@@ -1298,10 +1302,35 @@ mod tests {
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(t.status == Status::Running && t.items.iter().any(|i| i.text.contains("read-only")));
-        assert_eq!(thread_params(t, "/tmp", None, None)["sandbox"], "read-only");
+        assert_eq!(thread_params(t, "/tmp", None, None, None)["sandbox"], "read-only");
         let mut plain = t.clone();
         plain.scout = false;
-        assert_eq!(thread_params(&plain, "/tmp", None, None)["sandbox"], "workspace-write");
+        assert_eq!(thread_params(&plain, "/tmp", None, None, None)["sandbox"], "workspace-write");
+    }
+
+    #[test]
+    fn auto_compact_limit_reaches_the_thread_config() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let t = core.lock().thread(&id).unwrap().clone();
+        assert!(thread_params(&t, "/tmp", None, None, None)["config"].get("model_auto_compact_token_limit").is_none());
+        assert_eq!(thread_params(&t, "/tmp", None, None, Some(136_000))["config"]["model_auto_compact_token_limit"], 136_000);
+    }
+
+    #[test]
+    fn a_rename_is_judged_by_its_destination_too() {
+        let home = std::env::var("HOME").unwrap();
+        let verdict = |dest: &str| {
+            let item = json!({"changes": [{"path": "/tmp/src/a.rs", "kind": {"type": "update", "move_path": dest}}]});
+            let paths = changed_path_list(&item);
+            assert_eq!(paths, ["/tmp/src/a.rs".to_string(), dest.to_string()]);
+            file_verdict(Some(&paths), false, "/tmp")
+        };
+        assert!(matches!(verdict(&format!("{home}/.zshrc")), crate::gate::Verdict::Block(_)));
+        assert!(matches!(verdict("/tmp/.git/hooks/x"), crate::gate::Verdict::Ask(_)));
+        assert_eq!(verdict("/tmp/src/b.rs"), crate::gate::Verdict::Allow);
+        let plain = json!({"changes": [{"path": "/tmp/a", "kind": {"type": "update", "move_path": null}}]});
+        assert_eq!(changed_path_list(&plain), ["/tmp/a".to_string()]);
     }
 
     #[test]

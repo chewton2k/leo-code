@@ -49,6 +49,11 @@ fn cache_ttl(t: &Thread, s: &Settings) -> i64 {
     }
 }
 
+/// The user's last request, not a steer sent mid-turn: what a retry or resume sends again.
+fn last_request(t: &Thread) -> Option<&Item> {
+    t.items.iter().rev().find(|i| i.kind == Kind::User && i.detail != "steer")
+}
+
 /// Whether the prompt cache went cold on a big idle thread, so compacting first is cheaper.
 pub(crate) fn should_compact(t: &Thread, s: &Settings, now: i64) -> bool {
     s.compact_cold
@@ -493,8 +498,8 @@ impl Core {
                 self.save_thread(t);
                 return None;
             }
-            let resend = (t.status == Status::Failed).then(|| t.items.iter().rev().find(|i| i.kind == Kind::User).map(|i| i.text.clone())).flatten();
-            t.handoff = Some(handoff(t));
+            let resend = (t.status == Status::Failed).then(|| last_request(t).map(|i| i.text.clone())).flatten();
+            t.handoff = Some(handoff(t, resend.as_deref()));
             (t.resume_at, t.resume_text) = (None, None);
             (t.provider, t.model, t.effort, t.session) = (provider, model.into(), effort.map(str::to_string), None);
             t.items.push(Item::new(Kind::Notice, format!("Continuing with {name}")));
@@ -534,7 +539,7 @@ impl Core {
                 .filter_map(|t| {
                     t.resume_at = None;
                     let text = t.resume_text.take()?;
-                    (t.status == Status::Failed && on[(t.provider == Provider::Codex) as usize]).then(|| (t.id.clone(), text))
+                    (!t.archived && t.status == Status::Failed && on[(t.provider == Provider::Codex) as usize]).then(|| (t.id.clone(), text))
                 })
                 .collect();
             if !due.is_empty() {
@@ -962,6 +967,7 @@ impl Core {
             let codex_reset = st.codex_limits.as_ref().and_then(|l| l.resets_at);
             let listed = if codex_on { st.codex_models.clone() } else { vec![] };
             let mut codex_spent = false;
+            let compact_at = st.thread(thread).and_then(|t| st.settings.compact_at(t));
             let t = st.thread_mut(thread).unwrap();
             let end = if t.status == Status::Stopping {
                 match end {
@@ -1005,8 +1011,20 @@ impl Core {
                 TurnEnd::Completed(text) => {
                     t.handoff = None;
                     t.status = Status::Idle;
-                    t.final_text = text.map(|s| truncate(&s, FINAL_CAP));
-                    if t.queue.is_empty() {
+                    // A worker's answer outlives the compaction turn that follows it.
+                    t.final_text = if compacted && text.is_none() { t.final_text.take() } else { text.map(|s| truncate(&s, FINAL_CAP)) };
+                    if !compacted && t.session.is_some() && compact_at.is_some_and(|at| t.context_tokens >= at) {
+                        let window = crate::state::context_window(t.provider, &t.model);
+                        let pct = t.context_tokens * 100 / window;
+                        t.items.push(Item::new(Kind::Notice, format!("Context at {pct}% of the window; compacting.")));
+                        let kept = t.final_text.take();
+                        let start = start_turn(t, "/compact".into());
+                        t.final_text = kept;
+                        self.log_event("compact", thread, json!({"auto_pct": pct, "tokens": t.context_tokens}));
+                        self.log_turn_start(t, true);
+                        self.compacting.lock().unwrap().insert(thread.to_string(), t.turn);
+                        Some(start)
+                    } else if t.queue.is_empty() {
                         // A worker nobody is watching frees its process; the next send resumes it.
                         if t.is_worker()
                             && t.provider == Provider::Claude
@@ -1036,7 +1054,7 @@ impl Core {
                     codex_spent = true;
                     let (model, effort) = claude_for_tier(t.tier.as_deref().unwrap_or("medium"));
                     let task = t.items.iter().find(|i| i.kind == Kind::User).map(|i| i.text.clone()).unwrap_or_default();
-                    t.handoff = Some(handoff(t));
+                    t.handoff = Some(handoff(t, Some(&task)));
                     t.items.push(Item::new(Kind::Notice, "Codex hit its usage limit, so this task moved to Claude"));
                     t.routed_note = Some("Codex hit its usage limit; moved to Claude".into());
                     t.provider = Provider::Claude;
@@ -1057,7 +1075,7 @@ impl Core {
                 {
                     let (model, effort) = codex_for_tier(t.tier.as_deref().unwrap_or("medium"), &live, &listed);
                     let task = t.items.iter().find(|i| i.kind == Kind::User).map(|i| i.text.clone()).unwrap_or_default();
-                    t.handoff = Some(handoff(t));
+                    t.handoff = Some(handoff(t, Some(&task)));
                     t.items.push(Item::new(Kind::Notice, "Claude hit its usage limit, so this task moved to Codex"));
                     t.routed_note = Some("Claude hit its usage limit; moved to Codex".into());
                     t.provider = Provider::Codex;
@@ -1082,7 +1100,9 @@ impl Core {
                     };
                     // A minute past the reset, so the window has surely turned over.
                     if let Some(at) = reset.map(|at| at + 60)
-                        && let Some(task) = t.items.iter().rev().find(|i| i.kind == Kind::User).map(|i| i.text.clone())
+                        && !t.is_worker()
+                        && !t.archived
+                        && let Some(task) = last_request(t).map(|i| i.text.clone())
                     {
                         (t.resume_at, t.resume_text) = (Some(at), Some(task));
                         t.items.push(Item::new(Kind::Notice, format!("Resumes at {}", clock(at))));
@@ -1222,13 +1242,14 @@ const HANDOFF_CAP: usize = 12_000;
 
 /// What a new session needs from the old one, built locally: the user's requests, the agent's last
 /// replies, edited files and queued messages, within `HANDOFF_CAP`.
-fn handoff(t: &Thread) -> String {
+fn handoff(t: &Thread, resend: Option<&str>) -> String {
     let name = if t.provider == Provider::Claude { "Claude" } else { "Codex" };
     let kind = |k: Kind| t.items.iter().filter(move |i| i.kind == k).map(|i| i.text.trim());
     let list = |label: &str, rows: Vec<String>| if rows.is_empty() { String::new() } else { format!("{label}\n{}\n", rows.join("\n")) };
     let clip = |s: &str, n: usize| -> String { s.chars().take(n).collect() };
-    let n = kind(Kind::User).count();
-    let requests = kind(Kind::User).skip(n.saturating_sub(10)).map(|s| format!("- {}", clip(s, 600))).collect();
+    let asked: Vec<_> = kind(Kind::User).filter(|s| Some(*s) != resend.map(str::trim)).collect();
+    // The request being sent again travels as the new prompt, so it is not listed twice.
+    let requests = asked.iter().skip(asked.len().saturating_sub(10)).map(|s| format!("- {}", clip(s, 600))).collect();
     let m = kind(Kind::Assistant).count();
     let replies = kind(Kind::Assistant).skip(m.saturating_sub(3)).map(|s| format!("- {}", clip(s, 2000))).collect();
     let files = t.touched_paths.iter().take(50).map(|p| format!("- {p}")).collect();
@@ -2375,6 +2396,138 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn context_windows_by_provider_and_model() {
+        let w = |p, m| context_window(p, m);
+        assert_eq!(w(Provider::Claude, "claude-opus-5-5"), 1_000_000);
+        assert_eq!(w(Provider::Claude, "claude-haiku-5-5"), 1_000_000);
+        assert_eq!(w(Provider::Claude, "claude-sonnet-4-5[1m]"), 1_000_000);
+        assert_eq!(w(Provider::Claude, "default"), 1_000_000);
+        assert_eq!(w(Provider::Claude, "claude-sonnet-4-5"), 200_000);
+        assert_eq!(w(Provider::Codex, "gpt-6.2-sol"), 272_000);
+    }
+
+    /// An idle Codex lead with a session whose last turn just ended, 50% auto-compact, and `tokens` of context.
+    fn near_full(core: &Arc<Core>, id: &str, tokens: u64) -> u64 {
+        core.update(|st| st.settings.auto_compact_pct = 50);
+        core.edit(id, |t| {
+            t.session = Some("s".into());
+            t.context_tokens = tokens;
+        });
+        failed_lead(core, id, Provider::Codex)
+    }
+
+    #[test]
+    fn auto_compact_starts_at_the_threshold_not_below_and_drains_the_queue_after() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let turn = near_full(&core, &id, 135_999);
+        assert_eq!(core.finish_turn(&id, turn, TurnEnd::Completed(None)), None, "below 50% of 272k");
+
+        let turn = near_full(&core, &id, 136_000);
+        core.edit(&id, |t| t.queue.push("next".into()));
+        let start = core.finish_turn(&id, turn, TurnEnd::Completed(None));
+        assert_eq!(start, Some((Provider::Codex, turn + 1, "/compact".into())));
+        assert_eq!(core.compacting.lock().unwrap().get(&id), Some(&(turn + 1)));
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.status, t.queue.clone()), (Status::Running, vec!["next".to_string()]));
+            assert!(t.items.iter().any(|i| i.text == "Context at 50% of the window; compacting."));
+        }
+        // The compaction turn does not trigger itself, even with the context still over; the queue then drains.
+        let after = core.finish_turn(&id, turn + 1, TurnEnd::Completed(None));
+        assert_eq!(after, Some((Provider::Codex, turn + 2, "next".into())));
+        assert!(core.compacting.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn auto_compact_is_off_by_default_and_can_skip_workers() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let turn = near_full(&core, &id, 270_000);
+        core.update(|st| st.settings.auto_compact_pct = 0);
+        assert_eq!(core.finish_turn(&id, turn, TurnEnd::Completed(None)), None, "off");
+
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&id));
+        core.update(|st| (st.settings.auto_compact_pct, st.settings.auto_compact_workers) = (50, false));
+        core.edit(&worker, |t| {
+            t.session = Some("w".into());
+            t.context_tokens = 270_000;
+            begin_turn(t, "task".into());
+        });
+        assert_eq!(core.finish_turn(&worker, 1, TurnEnd::Completed(Some("answer".into()))), None, "workers excluded");
+
+        core.update(|st| st.settings.auto_compact_workers = true);
+        core.edit(&worker, |t| {
+            begin_turn(t, "again".into());
+        });
+        let start = core.finish_turn(&worker, 2, TurnEnd::Completed(Some("answer".into())));
+        assert_eq!(start, Some((Provider::Codex, 3, "/compact".into())));
+        assert_eq!(core.lock().thread(&worker).unwrap().final_text.as_deref(), Some("answer"), "the answer waits through the compaction");
+        core.finish_turn(&worker, 3, TurnEnd::Completed(None));
+        assert_eq!(core.lock().thread(&worker).unwrap().final_text.as_deref(), Some("answer"));
+    }
+
+    #[test]
+    fn resume_skips_workers_and_archived_threads_and_resends_the_request_not_the_steer() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let now = unix_now();
+        core.update(|st| st.codex_limits = Some(Limits { used_percent: 100.0, window_mins: Some(300), resets_at: Some(now + 3600) }));
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&id));
+        for (who, archived) in [(&id, true), (&worker, false)] {
+            core.edit(who, |t| t.archived = archived);
+            let turn = failed_lead(&core, who, Provider::Codex);
+            core.finish_turn(who, turn, TurnEnd::Failed("You've hit your usage limit.".into()));
+            assert_eq!(core.lock().thread(who).unwrap().resume_at, None);
+        }
+        core.edit(&id, |t| {
+            t.archived = false;
+            let mut steer = Item::new(Kind::User, "use the cache");
+            steer.detail = "steer".into();
+            t.items.push(steer);
+        });
+        let turn = core.lock().thread(&id).unwrap().turn;
+        core.edit(&id, |t| (t.status, t.turn) = (Status::Running, turn));
+        core.finish_turn(&id, turn, TurnEnd::Failed("You've hit your usage limit.".into()));
+        assert_eq!(core.lock().thread(&id).unwrap().resume_text.as_deref(), Some("go"));
+
+        core.edit(&id, |t| t.archived = true);
+        assert!(core.take_due(now + 10_000).is_empty());
+        assert_eq!(core.lock().thread(&id).unwrap().resume_text, None, "taken either way, so it cannot fire after unarchiving");
+    }
+
+    #[test]
+    fn a_reroute_does_not_list_its_own_task_in_the_handoff() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&id));
+        core.edit(&worker, |t| {
+            begin_turn(t, "fix the parser".into());
+        });
+        let start = core.finish_turn(&worker, 1, TurnEnd::Failed("You've hit your usage limit.".into()));
+        let (provider, _, prompt) = start.expect("rerouted to Claude");
+        assert_eq!(provider, Provider::Claude);
+        assert_eq!(prompt.matches("fix the parser").count(), 1, "{prompt}");
+    }
+
+    #[test]
+    fn a_summary_carries_no_handoff_or_resume_text_and_caps_touched_paths() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.handoff = Some("h".into());
+            t.resume_text = Some("r".into());
+            t.touched_paths = (0..80).map(|i| format!("f{i}")).collect();
+        });
+        let s = core.lock().thread(&id).unwrap().summary();
+        assert_eq!((s.handoff, s.resume_text, s.touched_paths.len()), (None, None, 50));
+    }
+
+    #[test]
     fn handoff_is_capped() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -2385,7 +2538,7 @@ pub(crate) mod tests {
                 t.touched_paths.push(format!("src/{i}.rs"));
                 t.queue.push("é".repeat(5000));
             }
-            let h = handoff(t);
+            let h = handoff(t, None);
             assert!(h.chars().count() <= HANDOFF_CAP && h.contains("request 99") && !h.contains("request 80"));
         });
     }

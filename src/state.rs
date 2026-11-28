@@ -254,12 +254,12 @@ impl Thread {
             queue: self.queue.clone(),
             last_active: self.last_active,
             context_tokens: self.context_tokens,
-            touched_paths: self.touched_paths.clone(),
+            touched_paths: self.touched_paths.iter().take(50).cloned().collect(),
             scout: self.scout,
             routed_note: self.routed_note.clone(),
             resume_at: self.resume_at,
-            resume_text: self.resume_text.clone(),
-            handoff: self.handoff.clone(),
+            resume_text: None,
+            handoff: None,
             rev: self.rev,
             items: Vec::new(),
             loaded: self.loaded,
@@ -320,6 +320,10 @@ pub struct Settings {
     pub compact_cold: bool,
     /// Context size at which a cold thread is compacted first.
     pub compact_tokens: u64,
+    /// Share of the model's context window at which a thread compacts; 0 never does.
+    pub auto_compact_pct: u8,
+    /// Whether workers auto-compact too.
+    pub auto_compact_workers: bool,
     /// Most provider processes leo runs at once; further delegations wait.
     pub max_procs: usize,
     /// Offer the code graph MCP server: "off", "leads" or "all" (leads and workers).
@@ -360,13 +364,31 @@ impl Default for Settings {
             lead_cache_1h: true,
             compact_cold: true,
             compact_tokens: 100_000,
+            auto_compact_pct: 0,
+            auto_compact_workers: true,
             max_procs: 10,
             code_graph: "off".into(),
         }
     }
 }
 
+/// Context window in tokens. Claude 5.x models report 1M (`modelUsage.contextWindow`); older ones 200k.
+/// Codex `model/list` carries no window, so Codex uses its 272k default.
+pub fn context_window(provider: Provider, model: &str) -> u64 {
+    match provider {
+        Provider::Claude if model.contains("[1m]") || model == "default" || model.contains("-5-") => 1_000_000,
+        Provider::Claude => 200_000,
+        Provider::Codex => 272_000,
+    }
+}
+
 impl Settings {
+    /// Token count at which `t` should auto-compact; `None` when off, or for a worker with workers excluded.
+    pub fn compact_at(&self, t: &Thread) -> Option<u64> {
+        (self.auto_compact_pct > 0 && (self.auto_compact_workers || !t.is_worker()))
+            .then(|| context_window(t.provider, &t.model) * u64::from(self.auto_compact_pct) / 100)
+    }
+
     pub fn provider(&self) -> Provider {
         if self.model.starts_with("claude") { Provider::Claude } else { Provider::Codex }
     }

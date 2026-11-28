@@ -579,6 +579,9 @@ impl App {
                     setting(ui, false, |ui| label_with_note(ui, "Close idle agents after", "Frees their memory; the next message picks up where they left off"), |ui| {
                         choice(ui, &mut next.idle_minutes, &[(5, "5 min"), (10, "10 min"), (30, "30 min")]);
                     });
+                    setting(ui, false, |ui| label_with_note(ui, "Plan usage warning", "Warns once per window when your plan is this full"), |ui| {
+                        choice(ui, &mut next.usage_warn, &[(0, "Off"), (75, "75%"), (90, "90%")]);
+                    });
                 });
                 section(ui, "Prompt cache", |ui| {
                     setting(ui, true, |ui| label_with_note(ui, "Keep lead cache warm for 1 hour", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
@@ -589,6 +592,12 @@ impl App {
                         ui.add_enabled_ui(next.compact_cold, |ui| {
                             choice(ui, &mut next.compact_tokens, &[(50_000, "50k"), (100_000, "100k"), (200_000, "200k")]);
                         });
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Auto-compact at", "Compacts a thread once its context passes this share of the model's window. Claude can't compact below 100k tokens on its own; leo compacts between turns either way."), |ui| {
+                        choice(ui, &mut next.auto_compact_pct, &[(0, "Off"), (50, "50%"), (60, "60%"), (70, "70%"), (80, "80%"), (90, "90%")]);
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Include workers", "Workers auto-compact at the same share"), |ui| {
+                        ui.add_enabled_ui(next.auto_compact_pct > 0, |ui| switch(ui, &mut next.auto_compact_workers));
                     });
                 });
                 section(ui, "Delegation", |ui| {

@@ -25,6 +25,8 @@ struct ProcTurn {
     ready: bool,
     interrupt: Option<String>,
     inputs: HashMap<String, Value>,
+    /// Edit tool-use id -> file, noted once the tool result says the edit succeeded.
+    edits: HashMap<String, String>,
 }
 
 impl Proc {
@@ -83,6 +85,10 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
             settings["promptCacheTtl"] = json!("1h");
         }
         settings["idleCompaction"] = json!(prefs.compact_cold);
+    }
+    // Claude refuses a window under 100k; leo's own between-turn check covers lower shares.
+    if let Some(at) = prefs.compact_at(t) {
+        a.extend(["--autocompact".into(), at.max(100_000).to_string()]);
     }
     // Leads delegate only through leo (the tool is `Agent`, once `Task`); scouts cannot edit.
     let denied = if !t.is_worker() {
@@ -301,7 +307,9 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Thinking, text)));
             }
             Ev::ToolUse { id: tid, name, input } => {
-                let edited = edited_path(&name, &input);
+                if let Some(path) = edited_path(&name, &input) {
+                    proc.turn.lock().unwrap().edits.insert(tid.clone(), path);
+                }
                 core.edit_turn(id, turn, |t| {
                     let mut i = Item::new(Kind::Tool, tool_summary(&name, &input));
                     i.id = tid;
@@ -309,11 +317,12 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     i.done = false;
                     t.items.push(i);
                 });
-                if let Some(path) = edited {
+            }
+            Ev::ToolResult { id: tid, output, error } => {
+                let edited = proc.turn.lock().unwrap().edits.remove(&tid);
+                if let Some(path) = edited.filter(|_| !error) {
                     core.record_touched(id, turn, &[path]);
                 }
-            }
-            Ev::ToolResult { id: tid, output } => {
                 core.edit_turn(id, turn, |t| {
                     if let Some(i) = t.item_mut(&tid) {
                         i.detail = truncate(&format!("{}\n\n{}", i.detail, output), 8192);
@@ -405,7 +414,7 @@ pub enum Ev {
     Text(String),
     Thinking(String),
     ToolUse { id: String, name: String, input: Value },
-    ToolResult { id: String, output: String },
+    ToolResult { id: String, output: String, error: bool },
     Permission { request: String, name: String, input: Value },
     Usage { input: u64, cached: u64, output: u64 },
     ContextTokens(u64),
@@ -479,7 +488,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
                     Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
                     _ => String::new(),
                 };
-                Some(Ev::ToolResult { id: b["tool_use_id"].as_str()?.into(), output })
+                Some(Ev::ToolResult { id: b["tool_use_id"].as_str()?.into(), output, error: b["is_error"] == true })
             })
             .collect(),
         Some("control_request") if v["request"]["subtype"] == "can_use_tool" => vec![Ev::Permission {
@@ -888,8 +897,48 @@ mod tests {
             ("Read", json!({"file_path": "/tmp/read.rs"})),
         ] {
             handle(&core, &id, &proc, &tool(1, name, input));
+            let result = json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "ok"}]}});
+            handle(&core, &id, &proc, &result);
         }
         assert_eq!(core.lock().thread(&id).unwrap().touched_paths, ["src/a.rs", "src/b.rs", "n.ipynb"]);
+    }
+
+    #[test]
+    fn a_failed_or_unfinished_edit_is_not_recorded() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (proc, _reader) = live_proc(&core, &id, true);
+        let tool = |n: &str, path: &str| {
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": n, "name": "Edit", "input": {"file_path": path}}]}})
+        };
+        let result = |n: &str, error: bool| {
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": n, "is_error": error, "content": "x"}]}})
+        };
+        handle(&core, &id, &proc, &tool("denied", "src/denied.rs"));
+        handle(&core, &id, &proc, &result("denied", true));
+        handle(&core, &id, &proc, &tool("pending", "src/pending.rs"));
+        handle(&core, &id, &proc, &tool("done", "src/done.rs"));
+        handle(&core, &id, &proc, &result("done", false));
+        assert_eq!(core.lock().thread(&id).unwrap().touched_paths, ["src/done.rs"]);
+    }
+
+    #[test]
+    fn autocompact_floors_at_100k_and_skips_off_and_excluded_workers() {
+        let lead = Thread { parent: None, model: "claude-opus-5-5[1m]".into(), ..worker() };
+        let small = Thread { model: "claude-sonnet-4-1".into(), ..lead.clone() };
+        let flag = |t: &Thread, pct: u8, workers: bool| {
+            let prefs = Settings { auto_compact_pct: pct, auto_compact_workers: workers, ..Settings::default() };
+            let a = args(t, &prefs, None, false);
+            a.iter().position(|x| x == "--autocompact").map(|i| a[i + 1].clone())
+        };
+        assert_eq!(flag(&lead, 0, true), None);
+        assert_eq!(flag(&lead, 50, true).as_deref(), Some("500000"));
+        assert_eq!(flag(&small, 50, true).as_deref(), Some("100000"));
+        assert_eq!(flag(&small, 40, true).as_deref(), Some("100000"));
+        assert_eq!(flag(&small, 80, true).as_deref(), Some("160000"));
+        let w = Thread { parent: Some("lead".into()), ..small };
+        assert_eq!(flag(&w, 80, true).as_deref(), Some("160000"));
+        assert_eq!(flag(&w, 80, false), None);
     }
 
     #[test]
