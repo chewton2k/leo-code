@@ -14,7 +14,7 @@ wait busy 60
 shot 02-lead-working
 wait children 1 900
 shot 03-worker-running
-wait idle 1800
+allow-until-idle 1800
 shot 04-app-built
 expect test -f todo.py && test -f test_todo.py
 expect python3 -m unittest -q

@@ -256,7 +256,14 @@ fn segment(segment: &str, project: &str) -> Verdict {
             if forceful { rm_verdict(&targets, project) } else { Verdict::Allow }
         }
         "find" if args.windows(2).any(|pair| matches!(pair[0], "-exec" | "-execdir") && basename(pair[1]) == "rm") => {
-            Verdict::Ask("deletes files")
+            // `find . -name __pycache__ -exec rm -rf {} +` only ever reaches cache folders.
+            let names: Vec<_> = args.windows(2).filter(|p| matches!(p[0], "-name" | "-iname")).map(|p| p[1]).collect();
+            let local = args.first().is_some_and(|start| matches!(*start, "." | "./"));
+            if local && !names.is_empty() && names.iter().all(|n| cache_dir(n)) && !args.iter().any(|w| matches!(*w, "-o" | "-or")) {
+                Verdict::Allow
+            } else {
+                Verdict::Ask("deletes files")
+            }
         }
         "git" if args.first() == Some(&"push")
             && args[1..].iter().any(|w| {
@@ -436,6 +443,9 @@ mod tests {
             ("rm -rf node_modules ./.pytest_cache", "allow"),
             ("rm -rf -- __pycache__", "allow"),
             ("rm notes.txt", "allow"),
+            ("find . -name __pycache__ -not -path './.git/*' -exec rm -rf {} +", "allow"),
+            ("find . -name __pycache__ -o -name src -exec rm -rf {} +", "ask"),
+            ("find / -name node_modules -exec rm -rf {} +", "ask"),
             ("echo \"rm -rf is dangerous\"", "allow"),
             ("command -v rm", "allow"),
             ("find . -exec printf rm {} +", "allow"),
