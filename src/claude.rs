@@ -39,6 +39,10 @@ pub fn args(t: &Thread, mcp_config: Option<&std::path::Path>, rtk: bool) -> Vec<
         "host",
         "--permission-prompt-tool",
         "stdio",
+        // Explicit, so a user-level defaultMode (auto, bypass) can't pre-approve commands
+        // before leo's own check and sandbox rules see them.
+        "--permission-mode",
+        "default",
     ]
     .map(String::from)
     .into();
@@ -502,6 +506,7 @@ mod tests {
         };
         let a = args(&t, None, true);
         assert!(a.windows(2).any(|w| w == ["--resume", "s"]));
+        assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
         assert!(a.windows(2).any(|w| w == ["--effort", "medium"]));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         assert!(a.iter().any(|x| x.contains("rtk hook claude") && x.contains("\"sandbox\"")));
