@@ -115,6 +115,8 @@ fn key(s: &str) -> Option<(Key, Modifiers)> {
         "tab" => Key::Tab,
         "up" => Key::ArrowUp,
         "down" => Key::ArrowDown,
+        // Scripts quit through the `quit` step, never a real ⌘Q.
+        "q" => return None,
         // Any other single letter, for shortcuts like cmd+f, cmd+k, cmd+b, ctrl+o.
         other => Key::from_name(&other.to_uppercase())?,
     };
