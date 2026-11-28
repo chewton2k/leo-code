@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  workflow_call:
+    secrets:
+      LEO_UPDATE_KEY:
+        required: true
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: leo-release
+  cancel-in-progress: false
+
+env:
+  TARGET: aarch64-apple-darwin
+  ASSET: leo-aarch64-apple-darwin.app.tar.gz
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+      - id: plan
+        name: Plan the release
+        run: |
+          git fetch origin main --tags
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            echo 'main has moved on; the run for the newer push releases instead.'
+            exit 0
+          fi
+          version=$(python3 scripts/desktop-release.py prepare)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check the updater signing key
+        if: steps.plan.outputs.version != ''
+        env:
+          LEO_UPDATE_KEY: ${{ secrets.LEO_UPDATE_KEY }}
+        run: |
+          if [ -z "$LEO_UPDATE_KEY" ]; then
+            echo '::error::Add the PKCS8 Ed25519 private key as the LEO_UPDATE_KEY Actions secret.'
+            exit 1
+          fi
+          prefix=$(brew --prefix openssl@3)
+          openssl="$prefix/bin/openssl"
+          expected=$(sed -n 's/^const PUBLIC_KEY_HEX: &str = "\([0-9a-f]*\)";$/\1/p' src/update.rs)
+          actual=$(printf '%s\n' "$LEO_UPDATE_KEY" | "$openssl" pkey -pubout -outform DER | xxd -p -c 128)
+          if [ "${#expected}" -ne 64 ] || [ "$actual" != "302a300506032b6570032100$expected" ]; then
+            echo '::error::LEO_UPDATE_KEY does not match the public key in src/update.rs.'
+            exit 1
+          fi
+          echo "LEO_OPENSSL=$openssl" >> "$GITHUB_ENV"
+      - id: bump
+        name: Push the version bump
+        if: steps.plan.outputs.version != ''
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          if ! git diff --quiet -- Cargo.toml Cargo.lock; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add Cargo.toml Cargo.lock
+            git commit -m "release: v$VERSION"
+            if ! git push origin HEAD:main; then
+              git fetch origin main
+              if [ "$(git rev-parse HEAD^)" != "$(git rev-parse origin/main)" ]; then
+                echo 'main has moved on; the run for the newer push releases instead.'
+                exit 0
+              fi
+              echo '::error::The version bump could not be pushed to main. Check Actions and branch permissions.'
+              exit 1
+            fi
+          else
+            git fetch origin main
+            if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+              echo 'main has moved on; the run for the newer push releases instead.'
+              exit 0
+            fi
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        if: steps.bump.outputs.sha != ''
+        with:
+          toolchain: stable
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: steps.bump.outputs.sha != ''
+        with:
+          key: release-aarch64
+      - name: Build and package the macOS app
+        if: steps.bump.outputs.sha != ''
+        run: |
+          cargo build --release --locked --target "$TARGET"
+          scripts/bundle-macos.sh "target/$TARGET/release/leo-code"
+          codesign --force --deep --sign - target/leo.app
+          codesign --verify --deep --strict target/leo.app
+          tar -czf "dist/$ASSET" -C target leo.app
+      - name: Sign the archive and write the update manifest
+        if: steps.bump.outputs.sha != ''
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          LEO_UPDATE_KEY: ${{ secrets.LEO_UPDATE_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$LEO_UPDATE_KEY" > "$RUNNER_TEMP/leo-update-key.pem"
+          "$LEO_OPENSSL" pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/leo-update-key.pem" \
+            -in "dist/$ASSET" -out "$RUNNER_TEMP/leo-update.sig"
+          python3 scripts/desktop-release.py manifest "$VERSION" "$ASSET" "$RUNNER_TEMP/leo-update.sig"
+      - name: Remove the updater signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/leo-update-key.pem" "$RUNNER_TEMP/leo-update.sig"
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
+        if: steps.bump.outputs.sha != ''
+        with:
+          tag_name: v${{ steps.plan.outputs.version }}
+          target_commitish: ${{ steps.bump.outputs.sha }}
+          name: leo v${{ steps.plan.outputs.version }}
+          body_path: dist/notes.md
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/${{ env.ASSET }}
+            dist/latest.json

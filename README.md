@@ -6,7 +6,25 @@ leo is a native macOS app that runs Claude Code and Codex agents on your reposit
 
 ## Install and run
 
-macOS 13 or later only, for now.
+The release build requires Apple Silicon and macOS 13 or later. Download
+`leo-aarch64-apple-darwin.app.tar.gz` from [Releases](https://github.com/chewton2k/leo-code/releases/latest).
+
+```sh
+tar -xzf leo-aarch64-apple-darwin.app.tar.gz
+mv leo.app /Applications/
+```
+
+The app is ad-hoc signed and distributed without notarization. On first launch,
+Control-click `leo.app` in Finder and choose **Open** if available. You can also
+remove quarantine from the downloaded copy with
+`xattr -dr com.apple.quarantine /Applications/leo.app` and then open it normally.
+
+leo checks GitHub on startup and every six hours. It installs verified updates
+automatically when it can write to the folder containing `leo.app` and prompts
+you to restart. Use **Settings > About** to check now or change automatic installation.
+Set `LEO_NO_UPDATE=1` to disable checks for local development or scripted runs.
+
+To build from source, run these commands from the repository root.
 
 ```sh
 cargo build --release

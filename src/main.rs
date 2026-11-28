@@ -17,8 +17,11 @@ mod state;
 mod store;
 mod terminal;
 mod theme;
+mod update;
 
 use eframe::egui;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 fn main() -> eframe::Result {
     let size = std::env::var("LEO_SIZE").ok().and_then(|s| {
@@ -58,6 +61,7 @@ fn main() -> eframe::Result {
         },
         ..Default::default()
     };
+    let restart = Arc::new(Mutex::new(None::<PathBuf>));
     eframe::run_native(
         "leo",
         options,
@@ -71,7 +75,15 @@ fn main() -> eframe::Result {
             if let Err(e) = mcp::start(&core, dir.join("mcp")) {
                 eprintln!("leo: {e}");
             }
-            Ok(Box::new(ui::App::new(core, lock)))
+            Ok(Box::new(ui::App::new(core, lock, restart.clone())))
         }),
-    )
+    )?;
+    // The old instance must release the data directory lock before the new one starts.
+    if let Some(bundle) = restart.lock().unwrap().take() {
+        match std::process::Command::new("/usr/bin/open").arg("-n").arg(bundle).status() {
+            Ok(status) if status.success() => {}
+            result => eprintln!("leo: could not reopen the updated app: {result:?}"),
+        }
+    }
+    Ok(())
 }
