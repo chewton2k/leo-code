@@ -174,6 +174,9 @@ pub struct State {
     /// Latest Codex plan window, from `account/rateLimits/updated`. Not persisted.
     #[serde(skip)]
     pub codex_limits: Option<Limits>,
+    /// One-time message for the user, e.g. that saved state had to be recovered.
+    #[serde(skip)]
+    pub notice: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

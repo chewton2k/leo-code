@@ -665,6 +665,23 @@ impl App {
     }
 
     fn main(&mut self, ui: &mut Ui) {
+        let notice = self.core.lock().notice.clone();
+        if let Some(text) = notice {
+            Frame::new().fill(p().raised).shadow(lift()).corner_radius(10).inner_margin(Margin::symmetric(16, 10)).outer_margin(12).show(
+                ui,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(ico(icon::WARNING).color(p().muted));
+                        ui.add(egui::Label::new(RichText::new(&text).color(p().text)).wrap());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Dismiss").clicked() {
+                                self.core.update(|st| st.notice = None);
+                            }
+                        });
+                    });
+                },
+            );
+        }
         if self.show_settings {
             self.settings_page(ui);
             return;
