@@ -76,7 +76,9 @@ fn e2e_claude_delegates_to_codex() {
     assert_ok(&th, "kiwi");
     let st = e.core.lock();
     let child = st.children(&parent).next().expect("child thread");
-    assert_eq!(child.provider, Provider::Codex);
+    // With the Codex plan spent, leo moves the worker to Claude and says so in its transcript.
+    let rerouted = child.items.iter().any(|i| i.text.contains("moved to Claude"));
+    assert_eq!(child.provider, if rerouted { Provider::Claude } else { Provider::Codex });
     assert_eq!(child.items.first().map(|i| i.text.as_str()), Some("Reply with exactly the word kiwi and nothing else. Do not run any tools or edit any files for this task."), "child sees only the task");
 }
 
