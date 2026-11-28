@@ -223,6 +223,39 @@ fn cache_dir(path: &str) -> bool {
         )
 }
 
+/// Exactly `find . -name <cache> [-type d] [-prune] [-not -path <p>] -exec rm [-r|-f|-rf] {} +`,
+/// nothing else: any negation, alternative or second action could widen what gets deleted.
+fn find_clears_caches(args: &[&str]) -> bool {
+    let Some((start, rest)) = args.split_first() else { return false };
+    if !matches!(*start, "." | "./") {
+        return false;
+    }
+    let (mut i, mut named, mut exec) = (0, false, false);
+    while i < rest.len() {
+        match rest[i] {
+            "-name" | "-iname" if rest.get(i + 1).is_some_and(|n| cache_dir(n)) => {
+                named = true;
+                i += 2;
+            }
+            "-type" if rest.get(i + 1) == Some(&"d") => i += 2,
+            "-prune" => i += 1,
+            "-not" | "!" if rest.get(i + 1) == Some(&"-path") && rest.get(i + 2).is_some() => i += 3,
+            "-exec" if !exec => {
+                let tail = &rest[i + 1..];
+                let ok = matches!(tail, ["rm", flags @ .., "{}", "+" | ";" | "\\;"]
+                    if flags.iter().all(|f| matches!(*f, "-r" | "-f" | "-rf" | "-fr" | "-R" | "-Rf" | "-fR")));
+                if !ok {
+                    return false;
+                }
+                exec = true;
+                i = rest.len();
+            }
+            _ => return false,
+        }
+    }
+    named && exec
+}
+
 fn segment(segment: &str, project: &str) -> Verdict {
     let segment = segment.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut verdict = shell_split(&segment, char::is_whitespace).map(protected).fold(Verdict::Allow, Verdict::max);
@@ -256,14 +289,7 @@ fn segment(segment: &str, project: &str) -> Verdict {
             if forceful { rm_verdict(&targets, project) } else { Verdict::Allow }
         }
         "find" if args.windows(2).any(|pair| matches!(pair[0], "-exec" | "-execdir") && basename(pair[1]) == "rm") => {
-            // `find . -name __pycache__ -exec rm -rf {} +` only ever reaches cache folders.
-            let names: Vec<_> = args.windows(2).filter(|p| matches!(p[0], "-name" | "-iname")).map(|p| p[1]).collect();
-            let local = args.first().is_some_and(|start| matches!(*start, "." | "./"));
-            if local && !names.is_empty() && names.iter().all(|n| cache_dir(n)) && !args.iter().any(|w| matches!(*w, "-o" | "-or")) {
-                Verdict::Allow
-            } else {
-                Verdict::Ask("deletes files")
-            }
+            if find_clears_caches(&args) { Verdict::Allow } else { Verdict::Ask("deletes files") }
         }
         "git" if args.first() == Some(&"push")
             && args[1..].iter().any(|w| {
@@ -445,6 +471,12 @@ mod tests {
             ("rm notes.txt", "allow"),
             ("find . -name __pycache__ -not -path './.git/*' -exec rm -rf {} +", "allow"),
             ("find . -name __pycache__ -o -name src -exec rm -rf {} +", "ask"),
+            ("find . -not -name __pycache__ -exec rm -rf {} +", "ask"),
+            ("find . ! -name node_modules -exec rm -rf {} +", "ask"),
+            ("find . -name __pycache__ -exec rm -rf {} + -exec rm -rf src +", "ask"),
+            ("find . -name __pycache__ -exec rm -rf src {} +", "ask"),
+            ("find . -name __pycache__ , -name src -exec rm -rf {} +", "ask"),
+            ("find . -type d -name __pycache__ -prune -exec rm -rf {} +", "allow"),
             ("find / -name node_modules -exec rm -rf {} +", "ask"),
             ("echo \"rm -rf is dangerous\"", "allow"),
             ("command -v rm", "allow"),
