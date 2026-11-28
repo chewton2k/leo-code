@@ -4,7 +4,17 @@ use crate::{claude, codex};
 use std::collections::HashMap;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub(crate) enum TurnEnd {
+    Completed(Option<String>),
+    Failed(String),
+    SendFailed(String),
+    Stopped(Option<String>),
+    Cancelled,
+}
+
+type TurnStart = (Provider, u64, String);
 
 pub struct Core {
     pub state: Mutex<State>,
@@ -71,6 +81,18 @@ impl Core {
                 f(t)
             }
         });
+    }
+
+    pub(crate) fn edit_turn(&self, thread: &str, turn: u64, f: impl FnOnce(&mut Thread)) -> bool {
+        self.update(|st| {
+            if !st.thread(thread).is_some_and(|t| t.active_turn(turn)) {
+                return false;
+            }
+            let t = st.thread_mut(thread).unwrap();
+            t.touched = Some(Instant::now());
+            f(t);
+            true
+        })
     }
 
     fn save_thread(&self, t: &Thread) {
@@ -172,40 +194,77 @@ impl Core {
             return;
         }
         self.ensure_loaded(thread);
-        let mut provider = None;
-        self.edit(thread, |t| {
-            if t.busy() {
-                return;
-            }
-            if t.title == "New thread" {
-                t.title = title_from(&text);
-            }
-            t.items.push(Item::new(Kind::User, text.clone()));
-            t.status = Status::Running;
-            t.final_text = None;
-            provider = Some(t.provider);
+        let start = self.update(|st| {
+            let t = st.thread_mut(thread)?;
+            let start = if t.busy() {
+                t.queue.push(text);
+                None
+            } else {
+                let start = begin_turn(t, text);
+                self.save_thread(t);
+                Some(start)
+            };
+            self.store.save_meta(st);
+            start
         });
-        let Some(provider) = provider else { return };
-        self.checkpoint(thread);
+        if let Some(start) = start {
+            self.launch_turn(thread, start);
+        }
+    }
+
+    pub fn unqueue(&self, thread: &str, index: usize) {
+        self.update(|st| {
+            if let Some(t) = st.thread_mut(thread)
+                && index < t.queue.len()
+            {
+                t.queue.remove(index);
+                self.store.save_meta(st);
+            }
+        });
+    }
+
+    fn launch_turn(self: &Arc<Self>, thread: &str, (provider, turn, text): TurnStart) {
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
             let res = match provider {
-                Provider::Claude => claude::send(&core, &id, &text),
-                Provider::Codex => codex::send(&core, &id, &text),
+                Provider::Claude => claude::send(&core, &id, turn, &text),
+                Provider::Codex => codex::send(&core, &id, turn, &text),
             };
             if let Err(e) = res {
-                core.turn_failed(&id, &e);
+                core.end_turn(&id, turn, TurnEnd::SendFailed(e));
             }
         });
     }
 
     pub fn stop(self: &Arc<Self>, thread: &str) {
-        let provider = self.lock().thread(thread).map(|t| t.provider);
-        match provider {
-            Some(Provider::Claude) => claude::interrupt(self, thread),
-            Some(Provider::Codex) => codex::interrupt(self, thread),
-            None => {}
-        }
+        let stopping = self.update(|st| {
+            let t = st.thread_mut(thread)?;
+            if !matches!(t.status, Status::Running | Status::WaitingApproval) {
+                return None;
+            }
+            t.status = Status::Stopping;
+            let stopping = (t.provider, t.turn);
+            self.store.save_meta(st);
+            Some(stopping)
+        });
+        let Some((provider, turn)) = stopping else { return };
+        self.interrupt(thread, provider, turn);
+        let (core, id) = (self.clone(), thread.to_string());
+        std::thread::spawn(move || {
+            let confirmed = core
+                .wait_until(Duration::from_secs(10), |st| st.thread(&id).is_none_or(|t| t.turn != turn || t.status != Status::Stopping));
+            if !confirmed {
+                core.end_turn(&id, turn, TurnEnd::Stopped(None));
+            }
+        });
+    }
+
+    fn interrupt(self: &Arc<Self>, thread: &str, provider: Provider, turn: u64) {
+        let (core, id) = (self.clone(), thread.to_string());
+        std::thread::spawn(move || match provider {
+            Provider::Claude => claude::interrupt(&core, &id, turn),
+            Provider::Codex => codex::interrupt(&core, &id, turn),
+        });
     }
 
     /// Stop a thread and all its descendants, marking them cancelled.
@@ -213,32 +272,49 @@ impl Core {
         let mut ids = self.lock().descendants(thread);
         ids.push(thread.to_string());
         for id in ids {
-            let busy = self.lock().thread(&id).is_some_and(|t| t.busy());
-            if busy {
-                self.stop(&id);
-                self.edit(&id, |t| t.status = Status::Cancelled);
+            let active = self.lock().thread(&id).filter(|t| t.busy()).map(|t| (t.provider, t.turn));
+            if let Some((provider, turn)) = active {
+                self.end_turn(&id, turn, TurnEnd::Cancelled);
+                if provider == Provider::Codex {
+                    self.interrupt(&id, provider, turn);
+                }
             }
         }
     }
 
     pub fn answer(self: &Arc<Self>, thread: &str, item: &str, allow: bool) {
+        let (core, thread, item) = (self.clone(), thread.to_string(), item.to_string());
+        std::thread::spawn(move || core.answer_approval(&thread, &item, allow));
+    }
+
+    fn answer_approval(&self, thread: &str, item: &str, allow: bool) {
+        let provider = self.lock().thread(thread).map(|t| t.provider);
+        let server = if provider == Some(Provider::Codex) { self.codex.lock().unwrap().clone() } else { None };
         let mut target = None;
         self.edit(thread, |t| {
-            let provider = t.provider;
+            if t.status != Status::WaitingApproval {
+                return;
+            }
+            let (provider, turn) = (t.provider, t.turn);
             if let Some(i) = t.item_mut(item)
                 && let Kind::Approval { request, answer } = &mut i.kind
                 && answer.is_none()
             {
-                *answer = Some(allow);
-                target = Some((provider, request.clone()));
+                let valid = provider == Provider::Claude || server.as_ref().is_some_and(|s| i.approval_generation == Some(s.generation));
+                *answer = Some(valid && allow);
+                if valid {
+                    target = Some((provider, turn, request.clone()));
+                } else {
+                    t.items.push(Item::new(Kind::Notice, "Approval expired"));
+                }
             }
-            if !t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. })) && t.status == Status::WaitingApproval {
+            if !t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. })) {
                 t.status = Status::Running;
             }
         });
         match target {
-            Some((Provider::Claude, req)) => claude::answer(self, thread, &req, allow),
-            Some((Provider::Codex, req)) => codex::answer(self, &req, allow),
+            Some((Provider::Claude, turn, req)) => claude::answer(self, thread, turn, &req, allow),
+            Some((Provider::Codex, _, req)) => codex::answer(&server.unwrap(), &req, allow),
             None => {}
         }
     }
@@ -252,6 +328,70 @@ impl Core {
         self.store.save_meta(&st);
     }
 
+    pub(crate) fn end_turn(self: &Arc<Self>, thread: &str, turn: u64, end: TurnEnd) {
+        if let Some(start) = self.finish_turn(thread, turn, end) {
+            self.launch_turn(thread, start);
+        }
+    }
+
+    fn finish_turn(&self, thread: &str, turn: u64, end: TurnEnd) -> Option<TurnStart> {
+        self.update(|st| {
+            if !st.thread(thread).is_some_and(|t| t.active_turn(turn)) {
+                return None;
+            }
+            let t = st.thread_mut(thread).unwrap();
+            let end = if t.status == Status::Stopping {
+                match end {
+                    TurnEnd::Completed(text) => TurnEnd::Stopped(text),
+                    TurnEnd::Failed(_) => TurnEnd::Stopped(None),
+                    TurnEnd::SendFailed(_) => return None,
+                    other => other,
+                }
+            } else {
+                end
+            };
+            finish_items(t);
+            t.last_active = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            t.touched = Some(Instant::now());
+            if t.provider == Provider::Claude && !matches!(end, TurnEnd::Completed(_)) {
+                if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
+                    kill_group(proc.pid);
+                }
+            }
+            let start = match end {
+                TurnEnd::Completed(text) => {
+                    t.status = Status::Idle;
+                    t.final_text = text;
+                    if t.queue.is_empty() {
+                        None
+                    } else {
+                        let text = t.queue.remove(0);
+                        Some(begin_turn(t, text))
+                    }
+                }
+                TurnEnd::Failed(why) | TurnEnd::SendFailed(why) => {
+                    t.status = Status::Failed;
+                    t.items.push(Item::new(Kind::Notice, why));
+                    None
+                }
+                TurnEnd::Stopped(text) => {
+                    t.status = Status::Idle;
+                    t.final_text = text;
+                    t.items.push(Item::new(Kind::Notice, "Stopped"));
+                    None
+                }
+                TurnEnd::Cancelled => {
+                    t.status = Status::Cancelled;
+                    None
+                }
+            };
+            self.save_thread(t);
+            self.store.save_meta(st);
+            start
+        })
+    }
+
+    #[cfg(test)]
     pub fn turn_done(&self, thread: &str, final_text: Option<String>) {
         self.update(|st| {
             if let Some(t) = st.thread_mut(thread) {
@@ -260,20 +400,6 @@ impl Core {
                     t.status = Status::Idle;
                 }
                 t.final_text = final_text;
-                self.save_thread(t);
-            }
-            self.store.save_meta(st);
-        });
-    }
-
-    pub fn turn_failed(&self, thread: &str, why: &str) {
-        self.update(|st| {
-            if let Some(t) = st.thread_mut(thread) {
-                t.items.push(Item::new(Kind::Notice, why));
-                if t.status != Status::Cancelled {
-                    t.status = Status::Failed;
-                }
-                finish_items(t);
                 self.save_thread(t);
             }
             self.store.save_meta(st);
@@ -323,6 +449,18 @@ impl Core {
         self.store.save_meta(&self.lock());
         self.store.flush();
     }
+}
+
+fn begin_turn(t: &mut Thread, text: String) -> TurnStart {
+    if t.title == "New thread" {
+        t.title = title_from(&text);
+    }
+    t.items.push(Item::new(Kind::User, text.clone()));
+    t.status = Status::Running;
+    t.final_text = None;
+    t.turn += 1;
+    t.touched = Some(Instant::now());
+    (t.provider, t.turn, text)
 }
 
 impl Drop for Core {
@@ -446,6 +584,90 @@ fn sweep(procs: &[(u32, String)]) {
 mod tests {
     use super::*;
 
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("leo-core-{}", uuid::Uuid::new_v4())))
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn thread(dir: &TestDir) -> (Arc<Core>, String) {
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let project = core.open_project("/tmp");
+        let id = core.new_thread(&project, Provider::Codex, "default", None);
+        (core, id)
+    }
+
+    #[test]
+    fn stale_turn_completion_and_delta_are_ignored() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.turn = 2;
+            t.status = Status::Running;
+        });
+        assert!(!core.edit_turn(&id, 1, |t| t.items.push(Item::new(Kind::Assistant, "late delta"))));
+        core.end_turn(&id, 1, TurnEnd::Completed(Some("late result".into())));
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.status, Status::Running);
+        assert!(t.items.is_empty() && t.final_text.is_none());
+        assert_eq!(t.last_active, 0);
+    }
+
+    #[test]
+    fn queue_drains_in_order_and_survives_stop() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            begin_turn(t, "initial".into());
+        });
+        core.send(&id, "first");
+        core.send(&id, "remove me");
+        core.send(&id, "second");
+        core.unqueue(&id, 1);
+        core.unqueue(&id, 5);
+        assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), Some((Provider::Codex, 2, "first".into())));
+        assert_eq!(core.finish_turn(&id, 2, TurnEnd::Completed(None)), Some((Provider::Codex, 3, "second".into())));
+        core.edit(&id, |t| t.status = Status::Stopping);
+        core.send(&id, "kept");
+        core.end_turn(&id, 3, TurnEnd::SendFailed("start request timed out".into()));
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Stopping);
+        assert_eq!(core.finish_turn(&id, 3, TurnEnd::Completed(None)), None);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.status, Status::Idle);
+        assert_eq!(t.queue, ["kept"]);
+        assert_eq!(t.turn, 3);
+        assert!(t.last_active > 0);
+        assert_eq!(t.items.last().unwrap().text, "Stopped");
+    }
+
+    #[test]
+    fn pending_codex_approval_from_a_closed_server_expires() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let mut approval = Item::new(Kind::Approval { request: "0".into(), answer: None }, "Edit files");
+        approval.approval_generation = Some(1);
+        let item_id = approval.id.clone();
+        core.edit(&id, |t| {
+            t.status = Status::WaitingApproval;
+            t.items.push(approval);
+        });
+        core.answer_approval(&id, &item_id, true);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(matches!(t.items[0].kind, Kind::Approval { answer: Some(false), .. }));
+        assert_eq!(t.items[1].text, "Approval expired");
+    }
+
     #[test]
     fn stderr_tail_is_bounded_and_summarized() {
         let mut tail = String::new();
@@ -461,8 +683,8 @@ mod tests {
 
     #[test]
     fn garbage_collection_keeps_history() {
-        let dir = std::env::temp_dir().join(format!("leo-gc-{}", uuid::Uuid::new_v4()));
-        let core = Core::new(Store::open(dir.clone()), || {});
+        let dir = TestDir::new();
+        let core = Core::new(Store::open(dir.0.clone()), || {});
         let p = core.open_project("/tmp");
         let idle = core.new_thread(&p, Provider::Claude, "claude-haiku-5-5", None);
         let busy = core.new_thread(&p, Provider::Claude, "claude-haiku-5-5", None);
@@ -485,7 +707,5 @@ mod tests {
         core.store.flush();
         core.ensure_loaded(&idle);
         assert_eq!(core.lock().thread(&idle).unwrap().items.len(), 1);
-        drop(core);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -90,11 +90,13 @@ pub struct Item {
     pub detail: String,
     #[serde(default)]
     pub done: bool,
+    #[serde(skip)]
+    pub(crate) approval_generation: Option<u64>,
 }
 
 impl Item {
     pub fn new(kind: Kind, text: impl Into<String>) -> Self {
-        Item { id: uuid::Uuid::new_v4().to_string(), kind, text: text.into(), detail: String::new(), done: true }
+        Item { id: uuid::Uuid::new_v4().to_string(), kind, text: text.into(), detail: String::new(), done: true, approval_generation: None }
     }
 }
 
@@ -139,7 +141,7 @@ pub struct Thread {
     pub final_text: Option<String>,
     #[serde(default)]
     pub usage: Usage,
-    /// Bumped by every `send`; provider events from an older turn are dropped.
+    /// Bumped when a message starts a turn.
     #[serde(default)]
     pub turn: u64,
     #[serde(default)]
@@ -174,6 +176,9 @@ impl Thread {
     }
     pub fn busy(&self) -> bool {
         matches!(self.status, Status::Running | Status::WaitingApproval | Status::Stopping)
+    }
+    pub(crate) fn active_turn(&self, turn: u64) -> bool {
+        self.turn == turn && self.busy()
     }
     /// Everything but the transcript, for lists drawn every frame.
     pub fn summary(&self) -> Thread {
@@ -426,6 +431,12 @@ mod tests {
                 depth: 0,
                 final_text: None,
                 usage: Default::default(),
+                turn: 0,
+                archived: false,
+                queue: vec![],
+                last_active: 0,
+                context_tokens: 0,
+                rev: 0,
                 items: vec![],
                 loaded: true,
                 touched: None,

@@ -1,6 +1,7 @@
-use crate::core::{Core, kill_group, spawn, with_stderr};
+use crate::core::{Core, TurnEnd, kill_group, spawn, with_stderr};
 use crate::state::*;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::ChildStdin;
 use std::sync::{Arc, Mutex};
@@ -10,23 +11,33 @@ use std::time::{Duration, Instant};
 const IDLE_REAP: Duration = Duration::from_secs(600);
 
 pub struct Proc {
-    pid: u32,
+    pub(crate) pid: u32,
     stdin: Mutex<ChildStdin>,
     last_used: Mutex<Instant>,
     /// Text item currently being streamed, if any.
     streaming: Mutex<Option<String>>,
-    /// Set when the user stops the turn, so its error result reads as a stop.
-    stopping: std::sync::atomic::AtomicBool,
+    turn: Mutex<ProcTurn>,
+}
+
+#[derive(Default)]
+struct ProcTurn {
+    number: u64,
+    ready: bool,
+    interrupt: Option<String>,
+    inputs: HashMap<String, Value>,
 }
 
 impl Proc {
     fn write(&self, v: &Value) -> Result<(), String> {
-        let mut w = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
-        writeln!(w, "{v}").and_then(|_| w.flush()).map_err(|e| format!("Claude stopped accepting input: {e}"))
+        write_line(&mut self.stdin.lock().unwrap_or_else(|e| e.into_inner()), v)
     }
 }
 
-pub fn args(t: &Thread, mcp_config: Option<&std::path::Path>, rtk: bool) -> Vec<String> {
+fn write_line(w: &mut ChildStdin, v: &Value) -> Result<(), String> {
+    writeln!(w, "{v}").and_then(|_| w.flush()).map_err(|e| format!("Claude stopped accepting input: {e}"))
+}
+
+pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, rtk: bool) -> Vec<String> {
     let mut a: Vec<String> = [
         "-p",
         "--input-format",
@@ -58,38 +69,41 @@ pub fn args(t: &Thread, mcp_config: Option<&std::path::Path>, rtk: bool) -> Vec<
     // Bash runs in Claude's OS sandbox (writes confined to the project); every command still
     // reaches leo, which answers in Auto mode unless crate::safety flags it.
     let mut settings = json!({"sandbox": {"enabled": true, "autoAllowBashIfSandboxed": false}});
+    if let Some(effort) = &t.effort {
+        a.extend(["--effort".into(), effort.clone()]);
+    }
     if t.is_worker() {
-        if let Some(effort) = &t.effort {
-            a.extend(["--effort".into(), effort.clone()]);
-        }
         // Lean worker: none of the user's MCP servers or personal settings in its context.
         a.extend(["--strict-mcp-config".into(), "--setting-sources".into(), "project".into()]);
         if rtk {
             settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}]});
         }
     } else {
-        settings["promptCacheTtl"] = json!("1h");
-        settings["idleCompaction"] = json!(false);
+        if prefs.lead_cache_1h {
+            settings["promptCacheTtl"] = json!("1h");
+        }
+        settings["idleCompaction"] = json!(prefs.compact_cold);
     }
     a.extend(["--settings".into(), settings.to_string()]);
     a
 }
 
-fn ensure(core: &Arc<Core>, id: &str) -> Result<Arc<Proc>, String> {
-    if let Some(p) = core.claude.lock().unwrap().get(id) {
-        return Ok(p.clone());
-    }
-    let (t, cwd) = {
+fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, String> {
+    let (t, cwd, prefs) = {
         let st = core.lock();
-        let t = st.thread(id).ok_or("thread is gone")?.clone();
+        let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
+        if let Some(p) = core.claude.lock().unwrap().get(id) {
+            *p.turn.lock().unwrap() = ProcTurn { number: turn, ..ProcTurn::default() };
+            return Ok(Some(p.clone()));
+        }
         let cwd = st.project(&t.project).map(|p| p.path.clone()).ok_or("project is gone")?;
-        (t, cwd)
+        (t.summary(), cwd, st.settings.clone())
     };
     let cfg = match core.mcp.get() {
         Some(m) => Some(m.claude_config_file(id)?),
         None => None,
     };
-    let a = args(&t, cfg.as_deref(), crate::env::which("rtk"));
+    let a = args(&t, &prefs, cfg.as_deref(), crate::env::which("rtk"));
     let (mut child, stderr) = spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())])?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let proc = Arc::new(Proc {
@@ -97,9 +111,16 @@ fn ensure(core: &Arc<Core>, id: &str) -> Result<Arc<Proc>, String> {
         stdin: Mutex::new(child.stdin.take().ok_or("no stdin")?),
         last_used: Mutex::new(Instant::now()),
         streaming: Mutex::new(None),
-        stopping: Default::default(),
+        turn: Mutex::new(ProcTurn { number: turn, ..ProcTurn::default() }),
     });
-    core.claude.lock().unwrap().insert(id.to_string(), proc.clone());
+    let registered = {
+        let st = core.lock();
+        let active = st.thread(id).is_some_and(|t| t.active_turn(turn));
+        if active {
+            core.claude.lock().unwrap().insert(id.to_string(), proc.clone());
+        }
+        active
+    };
     let (core2, id2, proc2) = (core.clone(), id.to_string(), proc.clone());
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -109,59 +130,76 @@ fn ensure(core: &Arc<Core>, id: &str) -> Result<Arc<Proc>, String> {
         }
         let _ = child.wait();
         core2.remove_pid(proc2.pid);
-        let mine = {
+        let turn = {
             let mut map = core2.claude.lock().unwrap();
-            let mine = map.get(&id2).is_some_and(|p| Arc::ptr_eq(p, &proc2));
-            if mine {
+            map.get(&id2).is_some_and(|p| Arc::ptr_eq(p, &proc2)).then(|| {
                 map.remove(&id2);
-            }
-            mine
+                proc2.turn.lock().unwrap().number
+            })
         };
-        let gone = session_missing(&stderr.lock().unwrap_or_else(|e| e.into_inner()));
-        if mine && gone {
-            core2.edit(&id2, |t| t.session = None);
-        }
-        let busy = core2.lock().thread(&id2).is_some_and(|t| t.busy());
-        if mine && busy {
+        if let Some(turn) = turn {
+            let gone = session_missing(&stderr.lock().unwrap_or_else(|e| e.into_inner()));
             let base = if gone {
+                core2.edit_turn(&id2, turn, |t| t.session = None);
                 "Claude could not find the earlier conversation, so the next send starts fresh"
             } else {
                 "Claude stopped during this turn. Send again to continue"
             };
-            core2.turn_failed(&id2, &with_stderr(base, &stderr));
+            core2.end_turn(&id2, turn, TurnEnd::Failed(with_stderr(base, &stderr)));
         }
     });
-    let init = json!({"type": "control_request", "request_id": uuid::Uuid::new_v4().to_string(), "request": {"subtype": "initialize"}});
-    if let Err(e) = proc.write(&init) {
-        // The reader thread sees EOF, reaps the child and clears the map entry.
+    if !registered {
         kill_group(proc.pid);
-        return Err(e);
+        return Ok(None);
     }
-    Ok(proc)
+    let init = json!({"type": "control_request", "request_id": uuid::Uuid::new_v4().to_string(), "request": {"subtype": "initialize"}});
+    proc.write(&init)?;
+    Ok(Some(proc))
 }
 
-pub fn send(core: &Arc<Core>, id: &str, text: &str) -> Result<(), String> {
-    let p = ensure(core, id)?;
+pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str) -> Result<(), String> {
+    let Some(p) = ensure(core, id, turn)? else { return Ok(()) };
     *p.last_used.lock().unwrap() = Instant::now();
-    p.write(&json!({"type": "user", "message": {"role": "user", "content": text}}))
+    {
+        let mut w = p.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        if !core.lock().thread(id).is_some_and(|t| t.active_turn(turn)) {
+            return Ok(());
+        }
+        p.turn.lock().unwrap().ready = true;
+        write_line(&mut w, &json!({"type": "user", "message": {"role": "user", "content": text}}))?;
+    }
+    interrupt(core, id, turn);
+    Ok(())
 }
 
-pub fn interrupt(core: &Arc<Core>, id: &str) {
-    let p = core.claude.lock().unwrap().get(id).cloned();
-    if let Some(p) = p {
-        p.stopping.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = p.write(
-            &json!({"type": "control_request", "request_id": uuid::Uuid::new_v4().to_string(), "request": {"subtype": "interrupt"}}),
-        );
+pub fn interrupt(core: &Core, id: &str, turn: u64) {
+    if !core.lock().thread(id).is_some_and(|t| t.turn == turn && t.status == Status::Stopping) {
+        return;
     }
+    let Some(p) = core.claude.lock().unwrap().get(id).cloned() else { return };
+    let request = {
+        let mut active = p.turn.lock().unwrap();
+        if active.number != turn || !active.ready || active.interrupt.is_some() {
+            return;
+        }
+        active.interrupt.insert(uuid::Uuid::new_v4().to_string()).clone()
+    };
+    let _ = p.write(&json!({"type": "control_request", "request_id": request, "request": {"subtype": "interrupt"}}));
 }
 
 /// Approve with the original tool input echoed back, as Claude requires.
-pub fn answer(core: &Arc<Core>, id: &str, request: &str, allow: bool) {
-    let input = INPUTS.lock().unwrap().remove(request);
-    let p = core.claude.lock().unwrap().get(id).cloned();
-    if let Some(p) = p {
-        let _ = p.write(&permission_response(request, allow, input.as_ref()));
+pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool) {
+    let Some(p) = core.claude.lock().unwrap().get(id).cloned() else { return };
+    let mut w = p.stdin.lock().unwrap_or_else(|e| e.into_inner());
+    let input = {
+        let mut active = p.turn.lock().unwrap();
+        if active.number != turn {
+            return;
+        }
+        active.inputs.remove(request)
+    };
+    if let Some(input) = input {
+        let _ = write_line(&mut w, &permission_response(request, allow, Some(&input)));
     }
 }
 
@@ -181,20 +219,35 @@ fn control_response(request: &str, response: Value) -> Value {
     json!({"type": "control_response", "response": {"subtype": "success", "request_id": request, "response": response}})
 }
 
-/// Pending tool inputs, needed because Claude expects `updatedInput` echoed back on allow.
-static INPUTS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Value>>> = std::sync::LazyLock::new(Default::default);
-
 fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
+    let (turn, ready) = {
+        let active = proc.turn.lock().unwrap();
+        (active.number, active.ready)
+    };
+    if !ready && v["type"] != "system" {
+        return;
+    }
+    if !core.lock().thread(id).is_some_and(|t| t.active_turn(turn)) {
+        return;
+    }
+    if v["type"] == "control_response" && v["response"]["subtype"] == "success" {
+        let ack =
+            v["response"]["request_id"].as_str().is_some_and(|request| proc.turn.lock().unwrap().interrupt.as_deref() == Some(request));
+        if ack {
+            core.end_turn(id, turn, TurnEnd::Stopped(None));
+        }
+    }
     for ev in events(v) {
         match ev {
             Ev::Session(s) => {
-                core.edit(id, |t| t.session = Some(s));
-                core.checkpoint(id);
+                if core.edit_turn(id, turn, |t| t.session = Some(s)) {
+                    core.checkpoint(id);
+                }
             }
             Ev::TextDelta(d) => {
                 let mut cur = proc.streaming.lock().unwrap();
                 let item_id = cur.get_or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone();
-                core.edit(id, |t| match t.item_mut(&item_id) {
+                core.edit_turn(id, turn, |t| match t.item_mut(&item_id) {
                     Some(i) => i.text.push_str(&d),
                     None => {
                         let mut i = Item::new(Kind::Assistant, d);
@@ -206,7 +259,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             }
             Ev::Text(full) => {
                 let streamed = proc.streaming.lock().unwrap().take();
-                core.edit(id, |t| match streamed.and_then(|s| t.item_mut(&s).map(|i| i.id.clone())) {
+                core.edit_turn(id, turn, |t| match streamed.and_then(|s| t.item_mut(&s).map(|i| i.id.clone())) {
                     Some(sid) => {
                         let i = t.item_mut(&sid).unwrap();
                         i.text = full;
@@ -215,23 +268,31 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     None => t.items.push(Item::new(Kind::Assistant, full)),
                 });
             }
-            Ev::ToolUse { id: tid, name, input } => core.edit(id, |t| {
-                let mut i = Item::new(Kind::Tool, tool_summary(&name, &input));
-                i.id = tid;
-                i.detail = serde_json::to_string_pretty(&input).unwrap_or_default();
-                i.done = false;
-                t.items.push(i);
-            }),
-            Ev::ToolResult { id: tid, output } => core.edit(id, |t| {
-                if let Some(i) = t.item_mut(&tid) {
-                    i.detail = truncate(&format!("{}\n\n{}", i.detail, output), 8192);
-                    i.done = true;
-                }
-            }),
+            Ev::ToolUse { id: tid, name, input } => {
+                core.edit_turn(id, turn, |t| {
+                    let mut i = Item::new(Kind::Tool, tool_summary(&name, &input));
+                    i.id = tid;
+                    i.detail = serde_json::to_string_pretty(&input).unwrap_or_default();
+                    i.done = false;
+                    t.items.push(i);
+                });
+            }
+            Ev::ToolResult { id: tid, output } => {
+                core.edit_turn(id, turn, |t| {
+                    if let Some(i) = t.item_mut(&tid) {
+                        i.detail = truncate(&format!("{}\n\n{}", i.detail, output), 8192);
+                        i.done = true;
+                    }
+                });
+            }
             Ev::Permission { request, name, input } => {
                 let cwd = {
                     let st = core.lock();
-                    st.thread(id).and_then(|t| st.project(&t.project)).map(|p| p.path.clone()).unwrap_or_default()
+                    let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { continue };
+                    if t.status == Status::Stopping {
+                        continue;
+                    }
+                    st.project(&t.project).map(|p| p.path.clone()).unwrap_or_default()
                 };
                 if name == "AskUserQuestion" {
                     let msg = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
@@ -242,36 +303,40 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     let _ = proc.write(&permission_response(&request, true, Some(&input)));
                     continue;
                 }
-                INPUTS.lock().unwrap().insert(request.clone(), input.clone());
-                core.edit(id, |t| {
+                core.edit_turn(id, turn, |t| {
+                    if t.status == Status::Stopping {
+                        return;
+                    }
+                    proc.turn.lock().unwrap().inputs.insert(request.clone(), input.clone());
                     let mut i = Item::new(Kind::Approval { request, answer: None }, approval_title(&name));
                     i.detail = tool_summary(&name, &input);
                     t.items.push(i);
                     t.status = Status::WaitingApproval;
                 });
             }
-            Ev::Usage { input, cached, output } => core.edit(id, |t| {
-                t.usage.input = t.usage.input.saturating_add(input);
-                t.usage.cached = t.usage.cached.saturating_add(cached);
-                t.usage.output = t.usage.output.saturating_add(output);
-                t.usage.turns = t.usage.turns.saturating_add(1);
-            }),
+            Ev::ContextTokens(tokens) => {
+                core.edit_turn(id, turn, |t| t.context_tokens = tokens);
+            }
+            Ev::Usage { input, cached, output } => {
+                core.edit_turn(id, turn, |t| {
+                    t.usage.input = t.usage.input.saturating_add(input);
+                    t.usage.cached = t.usage.cached.saturating_add(cached);
+                    t.usage.output = t.usage.output.saturating_add(output);
+                    t.usage.turns = t.usage.turns.saturating_add(1);
+                });
+            }
             Ev::Result { text, error } => {
                 *proc.last_used.lock().unwrap() = Instant::now();
                 proc.streaming.lock().unwrap().take();
-                let stopped = proc.stopping.swap(false, std::sync::atomic::Ordering::Relaxed);
-                match error {
-                    Some(_) if stopped => {
-                        core.edit(id, |t| t.items.push(Item::new(Kind::Notice, "Stopped")));
-                        core.turn_done(id, text);
-                    }
+                let end = match error {
                     Some(e) if session_missing(&e) => {
-                        core.edit(id, |t| t.session = None);
-                        core.turn_failed(id, &format!("{e}. The earlier conversation is gone, so the next send starts fresh"));
+                        core.edit_turn(id, turn, |t| t.session = None);
+                        TurnEnd::Failed(format!("{e}. The earlier conversation is gone, so the next send starts fresh"))
                     }
-                    Some(e) => core.turn_failed(id, &e),
-                    None => core.turn_done(id, text),
-                }
+                    Some(e) => TurnEnd::Failed(e),
+                    None => TurnEnd::Completed(text),
+                };
+                core.end_turn(id, turn, end);
             }
         }
     }
@@ -286,6 +351,7 @@ pub enum Ev {
     ToolResult { id: String, output: String },
     Permission { request: String, name: String, input: Value },
     Usage { input: u64, cached: u64, output: u64 },
+    ContextTokens(u64),
     Result { text: Option<String>, error: Option<String> },
 }
 
@@ -302,18 +368,27 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 vec![]
             }
         }
-        Some("assistant") => v["message"]["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|b| match b["type"].as_str()? {
-                "text" => Some(Ev::Text(b["text"].as_str()?.into())),
-                "tool_use" => {
-                    Some(Ev::ToolUse { id: b["id"].as_str()?.into(), name: b["name"].as_str()?.into(), input: b["input"].clone() })
-                }
-                _ => None,
-            })
-            .collect(),
+        Some("assistant") => {
+            let message = &v["message"];
+            let usage = &message["usage"];
+            let context = usage["input_tokens"].as_u64().map(|input| {
+                Ev::ContextTokens(
+                    input
+                        .saturating_add(usage["cache_read_input_tokens"].as_u64().unwrap_or_default())
+                        .saturating_add(usage["cache_creation_input_tokens"].as_u64().unwrap_or_default()),
+                )
+            });
+            context
+                .into_iter()
+                .chain(message["content"].as_array().into_iter().flatten().filter_map(|b| match b["type"].as_str()? {
+                    "text" => Some(Ev::Text(b["text"].as_str()?.into())),
+                    "tool_use" => {
+                        Some(Ev::ToolUse { id: b["id"].as_str()?.into(), name: b["name"].as_str()?.into(), input: b["input"].clone() })
+                    }
+                    _ => None,
+                }))
+                .collect()
+        }
         Some("user") => v["message"]["content"]
             .as_array()
             .into_iter()
@@ -461,6 +536,13 @@ mod tests {
     }
 
     #[test]
+    fn parses_latest_assistant_prompt_size() {
+        let tokens =
+            fixture().iter().flat_map(events).filter_map(|ev| if let Ev::ContextTokens(tokens) = ev { Some(tokens) } else { None }).last();
+        assert_eq!(tokens, Some(54_984));
+    }
+
+    #[test]
     fn error_result_is_failure() {
         let v = json!({"type": "result", "subtype": "error_during_execution", "is_error": true});
         assert!(matches!(events(&v).last(), Some(Ev::Result { error: Some(_), text: None })));
@@ -483,9 +565,8 @@ mod tests {
         assert!(session_missing("Error: No conversation found with session ID: abc"));
     }
 
-    #[test]
-    fn worker_args_are_lean() {
-        let mut t = Thread {
+    fn worker() -> Thread {
+        Thread {
             id: "t".into(),
             name: String::new(),
             project: "p".into(),
@@ -500,11 +581,21 @@ mod tests {
             depth: 1,
             final_text: None,
             usage: Default::default(),
+            turn: 0,
+            archived: false,
+            queue: vec![],
+            last_active: 0,
+            context_tokens: 0,
+            rev: 0,
             items: vec![],
             loaded: true,
             touched: None,
-        };
-        let a = args(&t, None, true);
+        }
+    }
+
+    #[test]
+    fn worker_args_are_lean() {
+        let a = args(&worker(), &Settings::default(), None, true);
         assert!(a.windows(2).any(|w| w == ["--resume", "s"]));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
         assert!(a.windows(2).any(|w| w == ["--effort", "medium"]));
@@ -513,11 +604,24 @@ mod tests {
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert!(settings.get("promptCacheTtl").is_none());
         assert!(settings.get("idleCompaction").is_none());
+    }
+
+    #[test]
+    fn lead_args_follow_cache_and_compaction_settings_and_pass_effort() {
+        let mut t = worker();
         t.parent = None;
-        let a = args(&t, None, true);
+        let mut prefs = Settings { lead_cache_1h: true, compact_cold: true, ..Settings::default() };
+        let a = args(&t, &prefs, None, true);
         assert!(!a.contains(&"--strict-mcp-config".to_string()));
+        assert!(a.windows(2).any(|w| w == ["--effort", "medium"]));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert_eq!(settings["promptCacheTtl"], "1h");
+        assert_eq!(settings["idleCompaction"], true);
+        prefs.lead_cache_1h = false;
+        prefs.compact_cold = false;
+        let a = args(&t, &prefs, None, true);
+        let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
+        assert!(settings.get("promptCacheTtl").is_none());
         assert_eq!(settings["idleCompaction"], false);
     }
 
