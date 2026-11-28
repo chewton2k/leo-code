@@ -1,0 +1,235 @@
+use super::*;
+
+/// leo's ink-blot mark (from leo-cli's `leo-mark`), drawn in a square of `size`.
+pub fn blot(ui: &mut Ui, size: f32, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(size.max(16.0)), Sense::hover());
+    let p = |x: f32, y: f32| rect.center() + egui::vec2(x - 50.0, y - 50.0) * (size / 100.0);
+    const C: [[f32; 8]; 12] = [
+        [50.0, 17.4, 55.4, 17.3, 61.1, 21.3, 66.6, 24.2],
+        [66.6, 24.2, 72.1, 27.1, 80.7, 30.0, 82.9, 35.0],
+        [82.9, 35.0, 85.0, 40.0, 80.6, 47.9, 79.5, 54.2],
+        [79.5, 54.2, 78.4, 60.6, 79.7, 68.3, 76.4, 72.9],
+        [76.4, 72.9, 73.0, 77.4, 65.1, 80.8, 59.3, 81.7],
+        [59.3, 81.7, 53.5, 82.6, 47.6, 79.9, 41.7, 78.4],
+        [41.7, 78.4, 35.7, 76.9, 27.3, 76.7, 23.9, 72.6],
+        [23.9, 72.6, 20.4, 68.6, 21.7, 60.3, 20.9, 54.2],
+        [20.9, 54.2, 20.1, 48.1, 17.1, 40.8, 19.3, 36.0],
+        [19.3, 36.0, 21.5, 31.1, 28.8, 28.0, 33.9, 25.0],
+        [33.9, 25.0, 39.0, 21.9, 44.6, 17.6, 50.0, 17.4],
+        [50.0, 17.4, 50.0, 17.4, 50.0, 17.4, 50.0, 17.4],
+    ];
+    let mut pts = vec![];
+    for c in &C[..11] {
+        for k in 0..6 {
+            let t = k as f32 / 6.0;
+            let u = 1.0 - t;
+            let x = u * u * u * c[0] + 3.0 * u * u * t * c[2] + 3.0 * u * t * t * c[4] + t * t * t * c[6];
+            let y = u * u * u * c[1] + 3.0 * u * u * t * c[3] + 3.0 * u * t * t * c[5] + t * t * t * c[7];
+            pts.push(p(x, y));
+        }
+    }
+    let painter = ui.painter();
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+    painter.circle_filled(p(80.0, 84.0), 4.0 * size / 100.0, color);
+    painter.circle_filled(p(88.0, 74.0), 2.4 * size / 100.0, color);
+    resp
+}
+
+/// The top bar moves the window like a title bar; double-click zooms, as macOS does.
+pub(super) fn window_drag(ui: &Ui, resp: &egui::Response) {
+    if resp.drag_started() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if resp.double_clicked() {
+        let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+    }
+}
+
+/// One line icon per kind of tool call, from its summary line ("Bash cargo test", "$ ls", "leo.leo_run").
+pub(super) fn tool_icon(summary: &str) -> &'static str {
+    let first = summary.split_whitespace().next().unwrap_or("");
+    match first {
+        "$" | "Bash" => icon::TERMINAL,
+        "Read" | "NotebookRead" => icon::FILE_TEXT,
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => icon::PENCIL_SIMPLE,
+        "Grep" | "Glob" | "ToolSearch" | "Search" => icon::MAGNIFYING_GLASS,
+        "WebFetch" | "WebSearch" => icon::GLOBE,
+        f if f.contains("leo_run") || f.starts_with("leo.") => icon::GIT_FORK,
+        f if f.starts_with("mcp__") || f.contains('.') => icon::PLUG,
+        _ => icon::FILE_TEXT,
+    }
+}
+
+pub(super) fn dot(ui: &mut Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 4.0, color);
+}
+
+pub(super) fn status_color(t: &Thread) -> Color32 {
+    match t.status {
+        Status::Running | Status::WaitingApproval => p().agent,
+        Status::Failed => p().bad,
+        Status::Idle if t.is_worker() && t.final_text.is_some() => p().good,
+        _ => p().faint,
+    }
+}
+
+pub(super) fn keycap(ui: &mut Ui, s: &str) {
+    let galley = ui.painter().layout_no_wrap(s.to_string(), mono(12.0), p().muted);
+    let size = galley.size() + egui::vec2(8.0, 2.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size.x, 18.0), Sense::hover());
+    ui.painter().rect_stroke(rect, 4, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p().muted);
+}
+
+/// 12400 -> "12.4k", 310000 -> "310k", 1_500_000 -> "1.5M".
+pub(super) fn compact(n: u64) -> String {
+    let (v, u) = if n < 1000 {
+        return n.to_string();
+    } else if n < 999_500 {
+        (n as f64 / 1e3, "k")
+    } else {
+        (n as f64 / 1e6, "M")
+    };
+    if v >= 100.0 { format!("{v:.0}{u}") } else { format!("{v:.1}{u}") }
+}
+
+/// Local clock time of a unix timestamp, e.g. "3:10 pm", with a weekday when it is over 18 hours away.
+pub(super) fn clock(secs: i64) -> String {
+    let (t, mut tm) = (secs as libc::time_t, unsafe { std::mem::zeroed::<libc::tm>() });
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    let h = tm.tm_hour;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let day = if secs - now > 18 * 3600 {
+        format!("{} ", ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][tm.tm_wday.rem_euclid(7) as usize])
+    } else {
+        String::new()
+    };
+    format!("{day}{}:{:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, tm.tm_min, if h < 12 { "am" } else { "pm" })
+}
+
+pub(super) const REVIEW_PROMPT: &str = "Review the uncommitted changes in this repository (run `git diff HEAD` and `git status`). List concrete bugs, risky changes and missing tests, most severe first, with file:line. Do not edit files.";
+
+pub(super) fn tag(s: &str) -> RichText {
+    RichText::new(s).font(mono(12.0)).color(p().faint)
+}
+
+/// A full-width 32px row; returns the click response.
+pub(super) fn row(ui: &mut Ui, selected: bool, indent: f32, content: impl FnOnce(&mut Ui)) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), Sense::click());
+    let bg = if selected {
+        p().soft()
+    } else if resp.hovered() {
+        p().tint
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 8, bg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().agent), egui::StrokeKind::Inside);
+    }
+    let inner = rect.shrink2(egui::vec2(8.0, 0.0)).with_min_x(rect.min.x + 8.0 + indent);
+    let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+    row_ui.spacing_mut().item_spacing.x = 8.0;
+    content(&mut row_ui);
+    resp
+}
+
+/// An on/off switch: a small track and knob, ink when on.
+pub(super) fn switch(ui: &mut Ui, on: &mut bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 20.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+    }
+    let t = ui.ctx().animate_bool(resp.id, *on);
+    let track = if *on { p().text } else { p().tint };
+    ui.painter().rect_filled(rect, 10, track);
+    let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 7.0, if *on { p().page } else { p().muted });
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.expand(2.0), 12, Stroke::new(2.0, p().agent), egui::StrokeKind::Outside);
+    }
+    resp.clicked()
+}
+
+/// A row of mutually exclusive choices; returns true when the value changed.
+pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let mut changed = false;
+    for (v, label) in options.iter().rev() {
+        let on = *value == *v;
+        let b = egui::Button::new(RichText::new(*label).color(if on { p().text } else { p().muted })).fill(if on {
+            p().soft()
+        } else {
+            Color32::TRANSPARENT
+        });
+        if ui.add(b).clicked() && !on {
+            *value = v.clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// A titled group of settings: one lifted panel, rows split by hairlines.
+pub(super) fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
+    ui.add_space(24.0);
+    ui.label(RichText::new(title).size(13.0).color(p().faint));
+    ui.add_space(8.0);
+    Frame::new().fill(p().raised).shadow(lift()).corner_radius(14).inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        rows(ui);
+    });
+}
+
+/// One settings row: label (and an optional quiet line under it) left, controls right.
+pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    if !first {
+        let r = ui.cursor();
+        ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+    }
+    ui.horizontal(|ui| {
+        ui.set_min_height(56.0);
+        lead(ui);
+        ui.with_layout(Layout::right_to_left(Align::Center), right);
+    });
+}
+
+pub(super) fn label_with_note(ui: &mut Ui, label: &str, note: &str) {
+    ui.vertical(|ui| {
+        ui.add_space(10.0);
+        ui.label(RichText::new(label).color(p().text));
+        if !note.is_empty() {
+            ui.label(RichText::new(note).size(12.0).color(p().faint));
+        }
+    });
+}
+
+/// Centered transcript column, max 760 wide with 20px gutters.
+pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
+    let w = (ui.available_width() - 40.0).min(760.0);
+    let pad = ((ui.available_width() - w) / 2.0).max(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(pad);
+        ui.vertical(|ui| {
+            ui.set_width(w);
+            f(ui)
+        });
+    });
+}
+
+pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).color(p().page))
+        .fill(p().text)
+        .corner_radius(CornerRadius::same(6))
+        .min_size(egui::vec2(0.0, 28.0))
+}
+
+pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, on: bool) -> egui::Response {
+    let b = egui::Button::new((ico(glyph).color(p().muted), RichText::new(text).color(p().text)))
+        .fill(if on { p().soft() } else { Color32::TRANSPARENT })
+        .stroke(Stroke::NONE);
+    ui.add(b)
+}

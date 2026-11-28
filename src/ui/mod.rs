@@ -1,0 +1,441 @@
+use crate::core::Core;
+use crate::git::FileChange;
+use crate::state::*;
+use crate::theme::*;
+use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, Sense, Stroke, Ui};
+use egui_phosphor::regular as icon;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+mod changes;
+mod composer;
+mod settings;
+mod sidebar;
+mod thread;
+mod widgets;
+
+pub use widgets::*;
+use settings::*;
+
+
+pub struct App {
+    core: Arc<Core>,
+    _lock: std::fs::File,
+    project: Option<String>,
+    thread: Option<String>,
+    draft: String,
+    provider: Provider,
+    model: String,
+    effort: String,
+    show_settings: bool,
+    settings_tab: usize,
+    seen_busy: std::collections::HashSet<String>,
+    seen_waiting: std::collections::HashSet<String>,
+    awake: Option<std::process::Child>,
+    shown: Option<String>,
+    changes_at: std::time::Instant,
+    providers: Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>,
+    terminal_cmd: Option<String>,
+    focus_composer: bool,
+    models_requested: bool,
+    show_changes: bool,
+    show_terminal: bool,
+    expanded: HashSet<String>,
+    md: egui_commonmark::CommonMarkCache,
+    changes: Option<Result<Vec<FileChange>, String>>,
+    commit_msg: String,
+    git_note: Option<Result<String, String>>,
+    terminal: Option<crate::terminal::Terminal>,
+    quitting: bool,
+    first_frame: bool,
+    shot: Option<String>,
+    shot_sent: bool,
+    driver: Option<crate::driver::Driver>,
+    /// Screen rects of buttons the scripted driver can click, refreshed every frame.
+    hot: std::collections::HashMap<&'static str, egui::Rect>,
+}
+
+impl App {
+    pub fn new(core: Arc<Core>, lock: std::fs::File) -> Self {
+        let st = core.lock();
+        let settings = st.settings.clone();
+        let thread = st.threads.iter().rev().find(|t| t.parent.is_none()).map(|t| t.id.clone());
+        let project =
+            thread.as_ref().and_then(|t| st.thread(t)).map(|t| t.project.clone()).or_else(|| st.projects.first().map(|p| p.id.clone()));
+        drop(st);
+        App {
+            core,
+            _lock: lock,
+            project,
+            thread,
+            draft: String::new(),
+            provider: settings.provider(),
+            model: settings.model.clone(),
+            effort: settings.effort.clone(),
+            show_settings: false,
+            settings_tab: 0,
+            seen_busy: Default::default(),
+            seen_waiting: Default::default(),
+            awake: None,
+            shown: None,
+            changes_at: std::time::Instant::now(),
+            providers: Default::default(),
+            terminal_cmd: None,
+            focus_composer: true,
+            models_requested: false,
+            show_changes: false,
+            show_terminal: false,
+            expanded: HashSet::new(),
+            md: Default::default(),
+            changes: None,
+            commit_msg: String::new(),
+            git_note: None,
+            terminal: None,
+            quitting: false,
+            first_frame: true,
+            shot: std::env::var("LEO_SHOT").ok(),
+            shot_sent: false,
+            driver: crate::driver::Driver::from_env(),
+            hot: Default::default(),
+        }
+    }
+
+    fn project_path(&self) -> Option<String> {
+        let id = self.project.as_ref()?;
+        self.core.lock().project(id).map(|p| p.path.clone())
+    }
+
+    fn open_project(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new().set_title("Open project").pick_folder() {
+            let id = self.core.open_project(&dir.to_string_lossy());
+            self.select_project(id);
+        }
+    }
+
+    fn select_project(&mut self, id: String) {
+        if self.project.as_deref() != Some(&id) {
+            self.terminal = None;
+            self.changes = None;
+        }
+        self.project = Some(id);
+        self.thread = None;
+        self.focus_composer = true;
+    }
+
+    fn new_thread(&mut self) {
+        self.thread = None;
+        self.draft.clear();
+        self.focus_composer = true;
+    }
+
+    fn send(&mut self) {
+        let text = self.draft.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(project) = self.project.clone() else { return };
+        let id = match &self.thread {
+            Some(t) => t.clone(),
+            None => {
+                let t = self.core.new_thread(&project, self.provider, &self.model, None);
+                let effort = self.effort.clone();
+                self.core.edit(&t, |x| x.effort = Some(effort));
+                self.thread = Some(t.clone());
+                t
+            }
+        };
+        self.core.send(&id, &text);
+        self.draft.clear();
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{KeyboardShortcut as K, Modifiers as M};
+        let terminal_focused = self.terminal.as_ref().is_some_and(|t| t.focused);
+        let settings = ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::Comma)));
+        if settings {
+            self.toggle_settings();
+        }
+        let (n, o, d, j, tick, enter, esc) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&K::new(M::COMMAND, Key::N)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::O)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::D)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::J)),
+                i.consume_shortcut(&K::new(M::CTRL, Key::Backtick)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::Enter)),
+                !terminal_focused && i.consume_key(M::NONE, Key::Escape),
+            )
+        });
+        if n {
+            self.new_thread();
+        }
+        if o {
+            self.open_project();
+        }
+        if d {
+            self.toggle_changes();
+        }
+        if j {
+            self.jump_waiting();
+        }
+        if tick {
+            self.show_terminal = !self.show_terminal;
+        }
+        if enter {
+            self.send();
+        }
+        if esc && self.show_settings {
+            self.show_settings = false;
+        } else if esc && let Some(t) = &self.thread {
+            if self.core.lock().thread(t).is_some_and(|t| t.busy()) {
+                self.core.stop(t);
+            }
+        }
+    }
+
+    fn toggle_settings(&mut self) {
+        self.show_settings = !self.show_settings;
+        if self.show_settings {
+            check_providers(&self.providers);
+        }
+    }
+
+    /// Select the next thread (sidebar order, wrapping) that is waiting for an approval.
+    fn jump_waiting(&mut self) {
+        fn walk<'a>(st: &'a State, id: &str, out: &mut Vec<&'a Thread>) {
+            for c in st.threads.iter().filter(|c| c.parent.as_deref() == Some(id)) {
+                out.push(c);
+                walk(st, &c.id, out);
+            }
+        }
+        let hit = {
+            let st = self.core.lock();
+            let mut order = vec![];
+            for proj in &st.projects {
+                for t in st.threads.iter().rev().filter(|t| t.project == proj.id && t.parent.is_none()) {
+                    order.push(t);
+                    walk(&st, &t.id, &mut order);
+                }
+            }
+            let n = order.len();
+            let start = order.iter().position(|t| Some(&t.id) == self.thread.as_ref()).map_or(0, |i| i + 1);
+            (0..n).map(|k| order[(start + k) % n]).find(|t| t.status == Status::WaitingApproval).map(|t| (t.project.clone(), t.id.clone()))
+        };
+        if let Some((project, id)) = hit {
+            self.project = Some(project);
+            self.thread = Some(id);
+        }
+    }
+
+    fn toggle_changes(&mut self) {
+        self.show_changes = !self.show_changes;
+        if self.show_changes {
+            self.refresh_changes();
+        }
+    }
+
+    fn refresh_changes(&mut self) {
+        self.changes = self.project_path().map(|p| crate::git::changes(&p));
+        self.changes_at = std::time::Instant::now();
+    }
+}
+
+impl crate::driver::Host for App {
+    fn open_dir(&mut self, dir: &str) {
+        let id = self.core.open_project(dir);
+        self.select_project(id);
+    }
+    fn set_provider(&mut self, provider: &str, model: &str) -> bool {
+        self.provider = match provider {
+            "claude" => Provider::Claude,
+            "codex" => Provider::Codex,
+            _ => return false,
+        };
+        self.model = model.to_string();
+        true
+    }
+    fn set_commit_message(&mut self, text: &str) {
+        self.commit_msg = text.to_string();
+    }
+    fn hot(&self) -> &std::collections::HashMap<&'static str, egui::Rect> {
+        &self.hot
+    }
+    fn observe(&self) -> (String, usize, usize) {
+        let st = self.core.lock();
+        let t = self.thread.as_ref().and_then(|id| st.thread(id));
+        let status = match t.map(|t| t.status) {
+            Some(Status::Running) => "running",
+            Some(Status::WaitingApproval) => "waiting",
+            Some(Status::Idle) => "idle",
+            Some(Status::Failed) => "failed",
+            Some(Status::Cancelled) => "cancelled",
+            None => "none",
+        };
+        let children = t.map(|t| st.descendants(&t.id).len()).unwrap_or(0);
+        (status.to_string(), children, st.threads.len())
+    }
+    fn project_dir(&self) -> Option<String> {
+        self.project_path()
+    }
+    fn screenshot(&mut self, path: String) {
+        self.shot = Some(path);
+        self.shot_sent = false;
+    }
+    fn quit(&mut self) {
+        self.quitting = true;
+    }
+    fn shot_pending(&self) -> bool {
+        self.shot.is_some()
+    }
+}
+
+impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(mut d) = self.driver.take() {
+            d.tick(self, ctx, raw);
+            if self.quitting {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            self.driver = Some(d);
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // AppKit resets the buttons on resize and full screen; re-place them every frame (cheap).
+        crate::mac::place_traffic_lights(20.0, 30.0);
+        if std::env::var("LEO_SIZE").is_ok() && self.first_frame {
+            if let Some(n) = crate::mac::window_number() {
+                eprintln!("leo: window id {n}");
+            }
+        }
+        if self.driver.as_ref().is_some_and(|d| !d.done) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            crate::mac::hide_app();
+        }
+        let pending = self
+            .core
+            .lock()
+            .threads
+            .iter()
+            .flat_map(|t| &t.items)
+            .filter(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))
+            .count();
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        self.watch_agents(focused);
+        crate::mac::set_badge(if pending > 0 && !focused { Some(pending.to_string()) } else { None }.as_deref());
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.hot.clear();
+        let ctx = ui.ctx().clone();
+        let theme = self.core.lock().settings.theme.clone();
+        crate::theme::follow_system(&ctx, &theme);
+        self.shortcuts(&ctx);
+        self.sidebar(ui);
+        if self.show_changes {
+            // Agents change files under us; re-read at most every 2 s while the panel is open.
+            if self.changes_at.elapsed() > std::time::Duration::from_secs(2) {
+                self.refresh_changes();
+            }
+            self.changes_panel(ui);
+        }
+        if self.show_terminal {
+            self.terminal_drawer(ui);
+        }
+        egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| self.main(ui));
+        if self.first_frame {
+            self.first_frame = false;
+            if let Some(t0) = std::env::var("LEO_T0").ok().and_then(|v| v.parse::<u128>().ok()) {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+                eprintln!("leo: first frame {:.1} ms after launch", (now.saturating_sub(t0)) as f64 / 1e6);
+            }
+        }
+        self.screenshot(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.terminal = None;
+        self.core.shutdown();
+    }
+}
+
+impl App {
+    fn screenshot(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.shot.clone() else { return };
+        let got = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(img) = got {
+            let [w, h] = img.size;
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for p in &img.pixels {
+                ppm.extend_from_slice(&[p.r(), p.g(), p.b()]);
+            }
+            let _ = std::fs::write(&path, ppm);
+            eprintln!("leo: screenshot saved to {path}");
+            self.shot = None;
+        } else if !self.shot_sent && ctx.cumulative_frame_nr() >= 30 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            self.shot_sent = true;
+        } else {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn notify(title: &str, body: &str) {
+    let esc = |t: &str| t.replace('\\', "").replace('"', "'");
+    let script = format!("display notification \"{}\" with title \"leo\" subtitle \"{}\"", esc(body), esc(title));
+    if let Ok(mut child) = std::process::Command::new("osascript").args(["-e", &script]).spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+impl App {
+    /// Notifications while leo is in the background, and keeping the Mac awake while agents work.
+    fn watch_agents(&mut self, focused: bool) {
+        let (busy, waiting, names, settings) = {
+            let st = self.core.lock();
+            let busy: std::collections::HashSet<String> = st.threads.iter().filter(|t| t.busy()).map(|t| t.id.clone()).collect();
+            let waiting: std::collections::HashSet<String> =
+                st.threads.iter().filter(|t| t.status == Status::WaitingApproval).map(|t| t.id.clone()).collect();
+            let names: std::collections::HashMap<String, (String, String, bool)> = st
+                .threads
+                .iter()
+                .filter(|t| busy.contains(&t.id) || self.seen_busy.contains(&t.id))
+                .map(|t| (t.id.clone(), (t.name.clone(), t.title.clone(), t.status == Status::Failed)))
+                .collect();
+            (busy, waiting, names, st.settings.clone())
+        };
+        if settings.notify && !focused && !self.first_frame {
+            for id in self.seen_busy.difference(&busy) {
+                if let Some((name, title, failed)) = names.get(id) {
+                    notify(title, &format!("{name} {}", if *failed { "stopped with an error" } else { "finished" }));
+                }
+            }
+            for id in waiting.difference(&self.seen_waiting) {
+                if let Some((name, title, _)) = names.get(id) {
+                    notify(title, &format!("{name} needs you"));
+                }
+            }
+        }
+        let want_awake = settings.keep_awake && !busy.is_empty();
+        if want_awake && self.awake.is_none() {
+            // caffeinate exits by itself if leo dies (-w), so it can never outlive us.
+            self.awake = std::process::Command::new("caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn().ok();
+        } else if !want_awake && let Some(mut c) = self.awake.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.seen_busy = busy;
+        self.seen_waiting = waiting;
+    }
+}

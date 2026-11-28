@@ -1,0 +1,110 @@
+use super::*;
+
+impl App {
+    pub(super) fn composer(&mut self, ui: &mut Ui, t: Option<&Thread>) {
+        let busy = t.is_some_and(|t| t.busy());
+        let fresh = t.is_none_or(|t| t.items.is_empty());
+        Frame::new()
+            .fill(p().raised)
+            .shadow(lift())
+            .corner_radius(14)
+            .inner_margin(Margin::same(12))
+            .outer_margin(Margin { bottom: 16, ..Default::default() })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let edit = egui::TextEdit::multiline(&mut self.draft)
+                    .hint_text(RichText::new("Describe the task").font(writing(15.0)).color(p().faint))
+                    .font(writing(15.0))
+                    .desired_rows(2)
+                    .frame(egui::Frame::NONE)
+                    .desired_width(f32::INFINITY);
+                let resp = ui.add(edit);
+                // Typing should land in the composer whenever nothing else holds focus.
+                if self.focus_composer || ui.memory(|m| m.focused().is_none()) {
+                    resp.request_focus();
+                    self.focus_composer = false;
+                }
+                ui.horizontal(|ui| {
+                    ui.set_min_height(32.0);
+                    if fresh && t.is_none() {
+                        self.model_picker(ui);
+                    } else if let Some(t) = t {
+                        let st = self.core.lock();
+                        let label = format!("{} · {}", model_label(&st, &t.model), effort_label(t.effort.as_deref().unwrap_or("default")));
+                        drop(st);
+                        ui.add(provider_logo(t.provider, 14.0));
+                        ui.label(tag(&label)).on_hover_text("Model and effort stay fixed for a thread, so its prompt cache keeps working");
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if busy {
+                            if ui
+                                .add(egui::Button::new((ico(icon::STOP).color(p().muted), "Stop")).min_size(egui::vec2(0.0, 28.0)))
+                                .clicked()
+                                && let Some(t) = t
+                            {
+                                self.core.stop(&t.id);
+                            }
+                            keycap(ui, "esc");
+                        } else {
+                            if self.draft.trim().is_empty() {
+                                ui.add(egui::Button::new(RichText::new("Send").color(p().muted)).fill(p().tint).sense(Sense::hover()));
+                            } else if ui.add(primary_button("Send")).clicked() {
+                                self.send();
+                            }
+                            keycap(ui, "⌘↵");
+                        }
+                    });
+                });
+            });
+    }
+
+    /// Model and effort chips, like T3's composer: real versions, grouped by provider.
+    pub(super) fn model_picker(&mut self, ui: &mut Ui) {
+        let (label, codex) = {
+            let st = self.core.lock();
+            (model_label(&st, &self.model), st.codex_models.clone())
+        };
+        let chip = |text: String| (RichText::new(text).color(p().text), ico(icon::CARET_DOWN).color(p().muted));
+        let menu = egui::containers::menu::MenuButton::new((
+            provider_logo(self.provider, 14.0),
+            RichText::new(label).color(p().text),
+            ico(icon::CARET_DOWN).color(p().muted),
+        ))
+        .ui(ui, |ui| {
+            ui.set_min_width(200.0);
+            ui.label(RichText::new("Claude").size(12.0).color(p().faint));
+            for (id, name) in CLAUDE_MODELS {
+                if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Claude, 14.0), *name))).clicked() {
+                    self.provider = Provider::Claude;
+                    self.model = id.to_string();
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("Codex").size(12.0).color(p().faint));
+            if codex.is_empty() {
+                ui.label(RichText::new("Loading models").color(p().faint));
+            }
+            for (id, name) in &codex {
+                if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Codex, 14.0), name.as_str()))).clicked() {
+                    self.provider = Provider::Codex;
+                    self.model = id.clone();
+                }
+            }
+        });
+        if menu.0.clicked() && codex.is_empty() && !self.models_requested {
+            self.models_requested = true;
+            crate::codex::load_models(&self.core);
+        }
+        if !self.provider.efforts().contains(&self.effort.as_str()) {
+            self.effort = "high".into();
+        }
+        egui::containers::menu::MenuButton::new(chip(effort_label(&self.effort))).ui(ui, |ui| {
+            for e in self.provider.efforts() {
+                if ui.selectable_label(self.effort == *e, effort_label(e)).clicked() {
+                    self.effort = e.to_string();
+                }
+            }
+        });
+    }
+
+}

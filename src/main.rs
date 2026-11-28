@@ -1,4 +1,4 @@
-mod app;
+mod ui;
 mod claude;
 mod codex;
 mod core;
@@ -62,7 +62,7 @@ fn main() -> eframe::Result {
             if let Err(e) = mcp::start(&core, dir.join("mcp")) {
                 eprintln!("leo: {e}");
             }
-            Ok(Box::new(app::App::new(core, lock)))
+            Ok(Box::new(ui::App::new(core, lock)))
         }),
     )
 }

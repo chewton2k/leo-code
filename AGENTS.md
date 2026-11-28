@@ -23,7 +23,13 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/store.rs` | `state.json` + `threads/<id>.jsonl`, atomic writes |
 | `src/git.rs` | changes panel data, commit, PR via `gh` |
 | `src/terminal.rs` | egui_term drawer |
-| `src/app.rs` | all UI |
+| `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |
+| `src/ui/sidebar.rs` | project and thread list |
+| `src/ui/thread.rs` | header, transcript, approvals, child cards |
+| `src/ui/composer.rs` | composer, model and effort picker |
+| `src/ui/changes.rs` | Changes panel, terminal drawer |
+| `src/ui/settings.rs` | settings tabs, provider checks |
+| `src/ui/widgets.rs` | shared widgets: blot, row, keycap, switch, choice, column |
 | `src/theme.rs` | the only place colors, fonts and widget styles are defined |
 | `tests/fixtures/` | captured provider streams the parsers are tested against |
 
@@ -33,7 +39,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 - Never block the UI thread on a provider: spawn a thread. Never call `core.update`/`edit`/`new_thread` while holding `core.lock()` (std mutex, not reentrant).
 - Provider failures become a per-thread `Notice` item and `Status::Failed`; there is no global error banner.
 - Persist with `store` only; never write state files directly.
-- UI colors and fonts come from `theme.rs` tokens; one amber accent for running agents and approvals only; muted text on raised surfaces uses `T2`.
+- UI colors and fonts come from `theme.rs` tokens; one agent-blue accent (`p().agent`) for running agents and approvals only; muted text on raised surfaces uses `T2`.
 - Workers (threads with a parent) run lean: no user MCP servers; the RTK hook is kept when `rtk` is installed.
 - Tests use temp dirs they delete; no test spawns `claude` or `codex`.
 - Commit messages: imperative summary, no `Co-Authored-By` or AI attribution trailers.
