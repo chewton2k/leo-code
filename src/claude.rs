@@ -1,4 +1,4 @@
-use crate::core::{Core, kill_group, spawn};
+use crate::core::{Core, kill_group, spawn, with_stderr};
 use crate::state::*;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -86,7 +86,7 @@ fn ensure(core: &Arc<Core>, id: &str) -> Result<Arc<Proc>, String> {
         None => None,
     };
     let a = args(&t, cfg.as_deref(), crate::env::which("rtk"));
-    let mut child = spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())])?;
+    let (mut child, stderr) = spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())])?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let proc = Arc::new(Proc {
         pid: child.id(),
@@ -113,9 +113,18 @@ fn ensure(core: &Arc<Core>, id: &str) -> Result<Arc<Proc>, String> {
             }
             mine
         };
+        let gone = session_missing(&stderr.lock().unwrap_or_else(|e| e.into_inner()));
+        if mine && gone {
+            core2.edit(&id2, |t| t.session = None);
+        }
         let busy = core2.lock().thread(&id2).is_some_and(|t| t.busy());
         if mine && busy {
-            core2.turn_failed(&id2, "Claude stopped during this turn. Send again to continue");
+            let base = if gone {
+                "Claude could not find the earlier conversation, so the next send starts fresh"
+            } else {
+                "Claude stopped during this turn. Send again to continue"
+            };
+            core2.turn_failed(&id2, &with_stderr(base, &stderr));
         }
     });
     let init = json!({"type": "control_request", "request_id": uuid::Uuid::new_v4().to_string(), "request": {"subtype": "initialize"}});
@@ -153,11 +162,18 @@ pub fn answer(core: &Arc<Core>, id: &str, request: &str, allow: bool) {
 }
 
 fn permission_response(request: &str, allow: bool, input: Option<&Value>) -> Value {
-    let response = if allow {
-        json!({"behavior": "allow", "updatedInput": input.cloned().unwrap_or(json!({}))})
+    if allow {
+        control_response(request, json!({"behavior": "allow", "updatedInput": input.cloned().unwrap_or(json!({}))}))
     } else {
-        json!({"behavior": "deny", "message": "The user denied this action."})
-    };
+        deny_response(request, "The user denied this action.")
+    }
+}
+
+fn deny_response(request: &str, message: &str) -> Value {
+    control_response(request, json!({"behavior": "deny", "message": message}))
+}
+
+fn control_response(request: &str, response: Value) -> Value {
     json!({"type": "control_response", "response": {"subtype": "success", "request_id": request, "response": response}})
 }
 
@@ -213,6 +229,11 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     let st = core.lock();
                     st.thread(id).and_then(|t| st.project(&t.project)).map(|p| p.path.clone()).unwrap_or_default()
                 };
+                if name == "AskUserQuestion" {
+                    let msg = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
+                    let _ = proc.write(&deny_response(&request, msg));
+                    continue;
+                }
                 if !crate::safety::needs_person(&name, &input, &cwd) {
                     let _ = proc.write(&permission_response(&request, true, Some(&input)));
                     continue;
@@ -239,6 +260,10 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     Some(_) if stopped => {
                         core.edit(id, |t| t.items.push(Item::new(Kind::Notice, "Stopped")));
                         core.turn_done(id, text);
+                    }
+                    Some(e) if session_missing(&e) => {
+                        core.edit(id, |t| t.session = None);
+                        core.turn_failed(id, &format!("{e}. The earlier conversation is gone, so the next send starts fresh"));
                     }
                     Some(e) => core.turn_failed(id, &e),
                     None => core.turn_done(id, text),
@@ -309,6 +334,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
         Some("result") => {
             let failed = v["is_error"].as_bool().unwrap_or(false) || v["subtype"].as_str().is_some_and(|s| s.starts_with("error"));
             let text = s("/result");
+            let error = failed.then(|| failure_text(v, text.as_deref()));
             let tokens = |name: &str| v["usage"][name].as_u64().unwrap_or_default();
             vec![
                 Ev::Usage {
@@ -316,14 +342,36 @@ pub fn events(v: &Value) -> Vec<Ev> {
                     cached: tokens("cache_read_input_tokens"),
                     output: tokens("output_tokens"),
                 },
-                Ev::Result {
-                    error: failed
-                        .then(|| text.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Claude ended the turn with an error".into())),
-                    text: if failed { None } else { text },
-                },
+                Ev::Result { error, text: if failed { None } else { text } },
             ]
         }
         _ => vec![],
+    }
+}
+
+fn session_missing(s: &str) -> bool {
+    let s = s.to_lowercase();
+    s.contains("no conversation found") || s.contains("session not found")
+}
+
+/// Failure text for an error `result`: its text, `errors[]` and subtype, with a hint for limits and sign-in.
+fn failure_text(v: &Value, text: Option<&str>) -> String {
+    let errors: Vec<&str> = v["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let errors: String = errors.join("; ").chars().take(300).collect();
+    let mut body = [text.unwrap_or(""), errors.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(": ");
+    if body.is_empty() {
+        body = "Claude ended the turn with an error".into();
+    }
+    if let Some(sub) = v["subtype"].as_str().filter(|s| !s.is_empty()) {
+        body = format!("{body} ({sub})");
+    }
+    let low = body.to_lowercase();
+    if ["rate limit", "rate_limit", "usage limit", "429"].iter().any(|k| low.contains(k)) {
+        format!("Usage limit reached: {body}")
+    } else if ["authentication", "login", "401"].iter().any(|k| low.contains(k)) {
+        format!("Claude is signed out. Sign in from Settings, then send again: {body}")
+    } else {
+        body
     }
 }
 
@@ -412,6 +460,23 @@ mod tests {
     fn error_result_is_failure() {
         let v = json!({"type": "result", "subtype": "error_during_execution", "is_error": true});
         assert!(matches!(events(&v).last(), Some(Ev::Result { error: Some(_), text: None })));
+    }
+
+    #[test]
+    fn error_result_names_cause() {
+        let failure = |v: Value| match events(&v).pop() {
+            Some(Ev::Result { error: Some(e), .. }) => e,
+            other => panic!("{other:?}"),
+        };
+        let v = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["boom", "bang"]});
+        assert_eq!(failure(v), "boom; bang (error_during_execution)");
+        let v = json!({"type": "result", "subtype": "success", "is_error": true, "result": "API Error: 429 rate limit"});
+        assert!(failure(v).starts_with("Usage limit reached: API Error: 429"));
+        let v = json!({"type": "result", "is_error": true, "result": "Invalid authentication credentials. Please run /login"});
+        assert!(failure(v).starts_with("Claude is signed out. Sign in from Settings, then send again: "));
+        let v = json!({"type": "result", "is_error": true, "errors": ["x".repeat(500)]});
+        assert!(failure(v).len() == 300);
+        assert!(session_missing("Error: No conversation found with session ID: abc"));
     }
 
     #[test]

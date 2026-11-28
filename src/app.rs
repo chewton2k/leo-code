@@ -17,6 +17,9 @@ pub struct App {
     model: String,
     effort: String,
     show_settings: bool,
+    seen_busy: std::collections::HashSet<String>,
+    seen_waiting: std::collections::HashSet<String>,
+    awake: Option<std::process::Child>,
     shown: Option<String>,
     changes_at: std::time::Instant,
     providers: Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>,
@@ -58,6 +61,9 @@ impl App {
             model: settings.model.clone(),
             effort: settings.effort.clone(),
             show_settings: false,
+            seen_busy: Default::default(),
+            seen_waiting: Default::default(),
+            awake: None,
             shown: None,
             changes_at: std::time::Instant::now(),
             providers: Default::default(),
@@ -305,6 +311,7 @@ impl eframe::App for App {
             .filter(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))
             .count();
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        self.watch_agents(focused);
         crate::mac::set_badge(if pending > 0 && !focused { Some(pending.to_string()) } else { None }.as_deref());
     }
 
@@ -1264,6 +1271,92 @@ fn check_providers(slot: &Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>) {
     });
 }
 
+fn notify(title: &str, body: &str) {
+    let esc = |t: &str| t.replace('\\', "").replace('"', "'");
+    let script = format!("display notification \"{}\" with title \"leo\" subtitle \"{}\"", esc(body), esc(title));
+    if let Ok(mut child) = std::process::Command::new("osascript").args(["-e", &script]).spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+impl App {
+    /// Notifications while leo is in the background, and keeping the Mac awake while agents work.
+    fn watch_agents(&mut self, focused: bool) {
+        let (busy, waiting, names, settings) = {
+            let st = self.core.lock();
+            let busy: std::collections::HashSet<String> = st.threads.iter().filter(|t| t.busy()).map(|t| t.id.clone()).collect();
+            let waiting: std::collections::HashSet<String> =
+                st.threads.iter().filter(|t| t.status == Status::WaitingApproval).map(|t| t.id.clone()).collect();
+            let names: std::collections::HashMap<String, (String, String, bool)> = st
+                .threads
+                .iter()
+                .filter(|t| busy.contains(&t.id) || self.seen_busy.contains(&t.id))
+                .map(|t| (t.id.clone(), (t.name.clone(), t.title.clone(), t.status == Status::Failed)))
+                .collect();
+            (busy, waiting, names, st.settings.clone())
+        };
+        if settings.notify && !focused && !self.first_frame {
+            for id in self.seen_busy.difference(&busy) {
+                if let Some((name, title, failed)) = names.get(id) {
+                    notify(title, &format!("{name} {}", if *failed { "stopped with an error" } else { "finished" }));
+                }
+            }
+            for id in waiting.difference(&self.seen_waiting) {
+                if let Some((name, title, _)) = names.get(id) {
+                    notify(title, &format!("{name} needs you"));
+                }
+            }
+        }
+        let want_awake = settings.keep_awake && !busy.is_empty();
+        if want_awake && self.awake.is_none() {
+            // caffeinate exits by itself if leo dies (-w), so it can never outlive us.
+            self.awake = std::process::Command::new("caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn().ok();
+        } else if !want_awake && let Some(mut c) = self.awake.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.seen_busy = busy;
+        self.seen_waiting = waiting;
+    }
+}
+
+/// An on/off switch: a small track and knob, ink when on.
+fn switch(ui: &mut Ui, on: &mut bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 20.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+    }
+    let t = ui.ctx().animate_bool(resp.id, *on);
+    let track = if *on { p().text } else { p().tint };
+    ui.painter().rect_filled(rect, 10, track);
+    let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 7.0, if *on { p().page } else { p().muted });
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.expand(2.0), 12, Stroke::new(2.0, p().agent), egui::StrokeKind::Outside);
+    }
+    resp.clicked()
+}
+
+/// A row of mutually exclusive choices; returns true when the value changed.
+fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let mut changed = false;
+    for (v, label) in options.iter().rev() {
+        let on = *value == *v;
+        let b = egui::Button::new(RichText::new(*label).color(if on { p().text } else { p().muted })).fill(if on {
+            p().soft()
+        } else {
+            Color32::TRANSPARENT
+        });
+        if ui.add(b).clicked() && !on {
+            *value = v.clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// A titled group of settings: one lifted panel, rows split by hairlines.
 fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
     ui.add_space(24.0);
@@ -1370,13 +1463,40 @@ impl App {
                         true,
                         |ui| label_with_note(ui, "Model and effort", "Each thread keeps its own; this is where new ones start"),
                         |ui| {
-                            ui.horizontal(|ui| self.model_picker(ui));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add_space((ui.available_width() - 260.0).max(0.0));
+                                self.model_picker(ui);
+                            });
                         },
                     );
                 });
                 let saved = self.core.lock().settings.clone();
                 if saved.model != self.model || saved.effort != self.effort {
                     self.core.save_settings(crate::state::Settings { model: self.model.clone(), effort: self.effort.clone(), ..saved.clone() });
+                }
+
+                let mut next = self.core.lock().settings.clone();
+                section(ui, "Agents", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Notify me", "When an agent finishes or needs you while leo is in the background"), |ui| {
+                        switch(ui, &mut next.notify);
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Keep the Mac awake", "Only while an agent is working, so long runs aren't cut off by sleep"), |ui| {
+                        switch(ui, &mut next.keep_awake);
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Close idle agents after", "Frees their memory; the next message picks up where they left off"), |ui| {
+                        choice(ui, &mut next.idle_minutes, &[(5, "5 min"), (10, "10 min"), (30, "30 min")]);
+                    });
+                });
+                section(ui, "Delegation", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Workers per thread", "How many agents one thread can run at once"), |ui| {
+                        choice(ui, &mut next.max_workers, &[(2, "2"), (4, "4"), (8, "8")]);
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Move work to Claude", "When your Codex plan window is this full"), |ui| {
+                        choice(ui, &mut next.codex_fallback, &[(80, "80%"), (90, "90%"), (0, "Never")]);
+                    });
+                });
+                if next != self.core.lock().settings {
+                    self.core.save_settings(next);
                 }
 
                 section(ui, "Appearance", |ui| {
@@ -1401,7 +1521,7 @@ impl App {
                     );
                 });
 
-                section(ui, "Delegation", |ui| {
+                section(ui, "Tiers", |ui| {
                     let small = crate::codex::codex_model(&self.core, "small");
                     let st = self.core.lock();
                     let small = if small != "default" {
@@ -1430,11 +1550,42 @@ impl App {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Agents choose the tier when they hand off work; leo picks the model. Small work moves to Claude when your Codex window is nearly used.").size(12.0).color(p().faint));
 
+                section(ui, "Shortcuts", |ui| {
+                    for (i, (keys, what)) in [
+                        ("⌘N", "New thread"),
+                        ("⌘O", "Open project"),
+                        ("⌘↵", "Send"),
+                        ("esc", "Stop the running turn"),
+                        ("⌘J", "Next agent waiting for you"),
+                        ("⌘D", "Changes"),
+                        ("⌃`", "Terminal"),
+                        ("⌘,", "Settings"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if i > 0 {
+                            let r = ui.cursor();
+                            ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+                        }
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(40.0);
+                            ui.label(RichText::new(what).color(p().text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, keys));
+                        });
+                    }
+                });
+
                 section(ui, "About", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "leo", env!("CARGO_PKG_VERSION")), |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "leo", &format!("Version {}", env!("CARGO_PKG_VERSION"))), |ui| {
                         blot(ui, 18.0, p().text);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Data folder", &crate::store::Store::default_dir().display().to_string()), |_| {});
+                    let dir = crate::store::Store::default_dir();
+                    setting(ui, false, |ui| label_with_note(ui, "Data folder", &dir.display().to_string()), |ui| {
+                        if ui.button("Show in Finder").clicked() {
+                            let _ = std::process::Command::new("open").arg(&dir).spawn().map(|mut c| std::thread::spawn(move || c.wait()));
+                        }
+                    });
                 });
                 ui.add_space(32.0);
             });

@@ -1,4 +1,4 @@
-use crate::core::{Core, spawn};
+use crate::core::{Core, spawn, with_stderr};
 use crate::state::*;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -50,7 +50,7 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         return Ok(s.clone());
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-    let mut child = spawn(core, "codex", &["app-server".into()], &home, &[])?;
+    let (mut child, stderr) = spawn(core, "codex", &["app-server".into()], &home, &[])?;
     let pid = child.id();
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let server = Arc::new(Server {
@@ -85,7 +85,7 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         let ids: Vec<String> = srv.threads.lock().unwrap().values().cloned().collect();
         for id in ids {
             if core2.lock().thread(&id).is_some_and(|t| t.busy()) {
-                core2.turn_failed(&id, "Codex stopped during this turn. Send again to continue");
+                core2.turn_failed(&id, &with_stderr("Codex stopped during this turn. Send again to continue", &stderr));
             }
         }
     });
@@ -197,13 +197,14 @@ pub fn send(core: &Arc<Core>, id: &str, text: &str) -> Result<(), String> {
             params["threadId"] = json!(sid);
             match srv.request("thread/resume", params.clone(), Duration::from_secs(60)) {
                 Ok(_) => sid.clone(),
-                Err(_) => {
+                Err(e) if thread_missing(&e) => {
                     core.edit(id, |t| {
                         t.items.push(Item::new(Kind::Notice, "Codex could not reopen the earlier conversation, so this turn starts fresh"))
                     });
                     params.as_object_mut().unwrap().remove("threadId");
                     start(&srv, params)?
                 }
+                Err(e) => return Err(e),
             }
         }
         None => start(&srv, params)?,
@@ -220,6 +221,11 @@ pub fn send(core: &Arc<Core>, id: &str, text: &str) -> Result<(), String> {
         srv.turns.lock().unwrap().insert(id.to_string(), tid.to_string());
     }
     Ok(())
+}
+
+fn thread_missing(e: &str) -> bool {
+    let e = e.to_lowercase();
+    ["not found", "no such", "unknown thread"].iter().any(|k| e.contains(k))
 }
 
 fn start(srv: &Server, params: Value) -> Result<String, String> {
@@ -310,6 +316,8 @@ pub enum Ev {
     Approval { request: String, title: String, detail: String },
     Unsupported { request: Value },
     Error(String),
+    Retry(String),
+    Resolved(String),
 }
 
 pub fn events(v: &Value) -> Vec<Ev> {
@@ -376,7 +384,9 @@ pub fn events(v: &Value) -> Vec<Ev> {
             title: "Edit files".into(),
             detail: p["reason"].as_str().unwrap_or("").into(),
         }],
-        "error" if p["willRetry"] != true => vec![Ev::Error(p["error"]["message"].as_str().unwrap_or("Codex reported an error").into())],
+        "serverRequest/resolved" => vec![Ev::Resolved(p["requestId"].to_string())],
+        "error" if p["willRetry"] == true => vec![Ev::Retry(p["error"]["message"].as_str().unwrap_or("Codex reported an error").into())],
+        "error" => vec![Ev::Error(p["error"]["message"].as_str().unwrap_or("Codex reported an error").into())],
         _ if v.get("id").is_some() => vec![Ev::Unsupported { request: v["id"].clone() }],
         _ => vec![],
     }
@@ -454,6 +464,26 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, ev: Ev) {
             let _ = srv.write(&json!({"id": request, "error": {"code": -32601, "message": "unsupported by leo"}}));
         }
         Ev::Error(msg) => core.edit(id, |t| t.items.push(Item::new(Kind::Notice, msg))),
+        Ev::Retry(msg) => core.edit(id, |t| {
+            let text = format!("Codex is retrying: {msg}");
+            let turn_start = t.items.iter().rposition(|i| i.kind == Kind::User).map_or(0, |n| n + 1);
+            match t.items[turn_start..].iter_mut().find(|i| i.kind == Kind::Notice && i.text.starts_with("Codex is retrying: ")) {
+                Some(i) => i.text = text,
+                None => t.items.push(Item::new(Kind::Notice, text)),
+            }
+        }),
+        Ev::Resolved(req) => core.edit(id, |t| {
+            for i in &mut t.items {
+                if let Kind::Approval { request, answer: answer @ None } = &mut i.kind
+                    && *request == req
+                {
+                    *answer = Some(false);
+                }
+            }
+            if !t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. })) && t.status == Status::WaitingApproval {
+                t.status = Status::Running;
+            }
+        }),
     }
 }
 
@@ -501,6 +531,18 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, Ev::Started { kind: Kind::Tool, text, .. } if text == "leo.ping")));
         assert!(evs.iter().any(|e| matches!(e, Ev::Delta { .. })));
         assert!(matches!(evs.last(), Some(Ev::TurnDone { status, final_text: Some(f), .. }) if status == "completed" && f == "banana42"));
+    }
+
+    #[test]
+    fn retry_resolved_and_resume_errors() {
+        let retry = json!({"method": "error", "params": {"threadId": "c", "willRetry": true, "error": {"message": "stream dropped"}}});
+        assert_eq!(events(&retry), vec![Ev::Retry("stream dropped".into())]);
+        let fatal = json!({"method": "error", "params": {"threadId": "c", "willRetry": false, "error": {"message": "dead"}}});
+        assert_eq!(events(&fatal), vec![Ev::Error("dead".into())]);
+        let resolved = json!({"method": "serverRequest/resolved", "params": {"threadId": "c", "requestId": 7}});
+        assert_eq!(events(&resolved), vec![Ev::Resolved("7".into())]);
+        assert!(thread_missing("Thread not found: abc") && thread_missing("No such thread"));
+        assert!(!thread_missing("Codex did not answer thread/resume in time"));
     }
 
     #[test]

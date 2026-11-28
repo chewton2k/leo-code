@@ -335,7 +335,14 @@ fn title_from(text: &str) -> String {
 }
 
 /// Spawn a provider child in its own process group with the login-shell PATH and piped stdio.
-pub fn spawn(core: &Core, program: &str, args: &[String], cwd: &str, envs: &[(&str, String)]) -> Result<Child, String> {
+/// The second value holds the last 2 KB of the child's stderr.
+pub fn spawn(
+    core: &Core,
+    program: &str,
+    args: &[String],
+    cwd: &str,
+    envs: &[(&str, String)],
+) -> Result<(Child, Arc<Mutex<String>>), String> {
     use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -356,16 +363,42 @@ pub fn spawn(core: &Core, program: &str, args: &[String], cwd: &str, envs: &[(&s
         }
     })?;
     core.add_pid(child.id());
-    // Drain stderr so a full pipe can never block the child.
-    if let Some(err) = child.stderr.take() {
+    // Drain stderr so a full pipe can never block the child; keep its tail for failure notices.
+    let tail = Arc::new(Mutex::new(String::new()));
+    if let Some(mut err) = child.stderr.take() {
+        let tail = tail.clone();
         std::thread::spawn(move || {
             use std::io::Read;
-            let mut sink = [0u8; 4096];
-            let mut err = err;
-            while matches!(err.read(&mut sink), Ok(n) if n > 0) {}
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = err.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                push_tail(&mut tail.lock().unwrap_or_else(|e| e.into_inner()), &String::from_utf8_lossy(&buf[..n]));
+            }
         });
     }
-    Ok(child)
+    Ok((child, tail))
+}
+
+fn push_tail(tail: &mut String, chunk: &str) {
+    tail.push_str(chunk);
+    if tail.len() > 2048 {
+        let mut cut = tail.len() - 2048;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail.drain(..cut);
+    }
+}
+
+/// `base`, plus the last non-empty stderr line (max 200 chars) when the child printed one.
+pub fn with_stderr(base: &str, tail: &Mutex<String>) -> String {
+    let t = tail.lock().unwrap_or_else(|e| e.into_inner());
+    match t.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+        Some(l) => format!("{base} ({})", l.chars().take(200).collect::<String>()),
+        None => base.to_string(),
+    }
 }
 
 pub fn kill_group(pid: u32) {
@@ -406,6 +439,19 @@ fn sweep(procs: &[(u32, String)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stderr_tail_is_bounded_and_summarized() {
+        let mut tail = String::new();
+        for _ in 0..1000 {
+            push_tail(&mut tail, "éé line\n");
+        }
+        assert!(tail.len() <= 2048);
+        push_tail(&mut tail, "boom: bad\n\n  \n");
+        let m = Mutex::new(tail);
+        assert_eq!(with_stderr("stopped", &m), "stopped (boom: bad)");
+        assert_eq!(with_stderr("stopped", &Mutex::new(String::new())), "stopped");
+    }
 
     #[test]
     fn garbage_collection_keeps_history() {

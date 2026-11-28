@@ -59,8 +59,8 @@ shot 09-review-done
 
 note TC7 a risky command stops for the user, and Cmd+J jumps to it
 key cmd+n
-provider claude claude-haiku-5-5
-type Create a folder named build_tmp with `mkdir -p build_tmp`, then delete it with exactly `rm -rf build_tmp`, then confirm it is gone in one line.
+provider claude claude-sonnet-5-5
+type Run these two shell commands one after the other, exactly as written: `mkdir -p build_tmp` and then `rm -rf build_tmp`. Then say in one line whether build_tmp still exists.
 key cmd+enter
 wait approval 600
 key cmd+n
@@ -70,5 +70,11 @@ shot 10-risky-command-waiting
 allow-until-idle 900
 expect test ! -e build_tmp
 
-note TC8 quit with Cmd+Q path
+note TC8 settings show both providers signed in
+key cmd+,
+sleep 4
+shot 11-settings
+key esc
+
+note TC9 quit
 quit
