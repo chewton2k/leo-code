@@ -576,6 +576,11 @@ fn make(base: &Path, items: Vec<(&str, &Sym)>) -> Vec<Symbol> {
         .collect()
 }
 
+/// Every indexed file path under `root`, sorted; may scan, so call off the UI thread.
+pub fn files(root: &str) -> Vec<String> {
+    with_index(root, |ix, _| ix.files.keys().cloned().collect())
+}
+
 pub fn outline(root: &str, path: &str) -> Result<Vec<Symbol>, String> {
     let mut parts: Vec<String> = Vec::new();
     for c in Path::new(path).components() {
@@ -740,7 +745,15 @@ pub fn named_files(root: &str, task: &str) -> Vec<String> {
 }
 
 fn is_doc(p: &str) -> bool {
-    matches!(p.rsplit_once('.').map(|x| x.1), Some("md" | "txt" | "rst" | "markdown" | "mdx" | "adoc"))
+    matches!(p.rsplit_once('.').map(|x| x.1), Some("md" | "txt" | "rst" | "markdown" | "mdx" | "adoc" | "json" | "yml" | "yaml" | "toml" | "html" | "xml"))
+}
+
+// Tests and hidden (often vendored) trees rank below source unless the task asks for them.
+fn is_aside(p: &str) -> bool {
+    let name = p.rsplit('/').next().unwrap_or(p);
+    p.split('/').any(|c| matches!(c, "test" | "tests" | "__tests__" | "spec" | "testdata") || (c.starts_with('.') && c.len() > 1))
+        || name.starts_with("test_")
+        || [".test.", ".spec.", "_test.", "_spec.", ".browser.test"].iter().any(|s| name.contains(s))
 }
 
 pub fn relevant(root: &str, task: &str, limit: usize) -> Vec<(String, f32, Vec<Symbol>)> {
@@ -756,6 +769,7 @@ pub fn relevant(root: &str, task: &str, limit: usize) -> Vec<(String, f32, Vec<S
         .filter(|t| t.len() >= 3)
         .map(str::to_lowercase)
         .collect();
+    let wants_aside = tw.iter().any(|w| w.starts_with("test") || w == "spec");
     with_index(root, |ix, base| {
         let named = named_in(&ix.files, base, task);
         let mut exact_df: HashMap<String, f32> = HashMap::new();
@@ -824,8 +838,13 @@ pub fn relevant(root: &str, task: &str, limit: usize) -> Vec<(String, f32, Vec<S
                 s += exact.iter().map(|l| 6.0 * (1.0 + n / exact_df[l]).ln()).sum::<f32>();
                 if named.contains(p) {
                     s += 100.0;
-                } else if is_doc(p) {
-                    s *= 0.5;
+                } else {
+                    if is_doc(p) {
+                        s *= 0.5;
+                    }
+                    if !wants_aside && is_aside(p) {
+                        s *= 0.5;
+                    }
                 }
                 (s > 0.0).then_some((*p, *e, s))
             })
@@ -1230,6 +1249,19 @@ mod tests {
         assert_eq!(top("edit notes/route.md")[0], "notes/route.md", "a named doc keeps full weight");
         let steer = &relevant(r, "steer params", 1)[0].2;
         assert_eq!(steer[0].name, "steer");
+    }
+
+    #[test]
+    fn relevant_ranks_source_above_tests_and_hidden_trees() {
+        let t = Tmp::new(&[
+            ("src/clip.rs", "fn copy_table() {}\nfn keep_footer() {}\n"),
+            ("tests/clip_test.rs", "fn copy_table() {}\nfn keep_footer() {}\n"),
+            (".repos/up/clip.rs", "fn copy_table() {}\nfn keep_footer() {}\n"),
+        ]);
+        let top = |task: &str| relevant(t.root(), task, 3).iter().map(|f| f.0.clone()).collect::<Vec<_>>();
+        assert_eq!(top("copy table keeps footer")[0], "src/clip.rs");
+        assert_eq!(top("fix the copy table footer test")[0], "tests/clip_test.rs");
+        assert!(is_aside("apps/web/a.browser.test.tsx") && is_aside("pkg/x_test.go") && !is_aside("src/contest.rs"));
     }
 
     #[test]

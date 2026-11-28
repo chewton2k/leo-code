@@ -1,5 +1,7 @@
 ## Reading the numbers
 
+**Update, graph.rs 77fb3ae7df655263 (2026-11-28):** tests, hidden trees (`.repos/`, `.github/` ...) and json/yml/toml/html/xml now rank at half weight unless the task mentions tests or names the file. Against the first run below: recall@10 0.39 to 0.47, MRR@10 0.28 to 0.31, recall@1 0.17 to 0.19, hit@5 38% to 39%. Paired against grep, hit@5 is still behind (-9.5 points, -17.5 to -2.0) and recall@10 narrowed from -0.17 to -0.09 (-0.16 to -0.02); MRR@10 is now a tie (-0.02). relevant() beats grep on recall@1 (0.19 vs 0.15). Redis stays the biggest gap (hit@5 22% vs 65%): the index holds only symbol names, grep reads bodies. Next lever: a content-word signal for C-style repos, at a cost that stays far below grep's per-task scan. The notes below describe the first run.
+
 Notes written by hand for the run above (graph.rs sha 5a1df3370c4e62c1, `git show HEAD:src/graph.rs`; the working-tree copy did not compile while another agent was mid-edit, so run.sh gained a `GRAPH_RS=<file>` override). Re-run `run.sh --commits` and rewrite this section after changing graph.rs; the tables above are regenerated, this text is not.
 
 - **The old 100% was circular.** On name tasks, relevant() found the defining file every time. On real commit messages it puts a file the commit changed in the top 5 for 38% of tasks (Wilson 32-45%) and in the top 10 for 39% of the changed files (recall@10). That is the number to improve.
