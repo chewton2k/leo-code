@@ -375,12 +375,12 @@ fn pack_note(pack: &str) -> Option<String> {
     (!pack.is_empty()).then(|| format!("Hints from leo (verify before relying on them):\n{pack}"))
 }
 
-/// Files named literally in the task plus the top-ranked one, matched against running siblings' packs.
+/// Files the task names (matched on path boundaries) plus the top-ranked one, matched against running siblings' packs.
 /// Lower-ranked files are skipped so hub files do not fire on every dispatch.
-fn predict_overlap(task: &str, found: &Found, others: &[(String, Vec<String>)]) -> Vec<Value> {
+fn predict_overlap(named: &[String], found: &Found, others: &[(String, Vec<String>)]) -> Vec<Value> {
     let mut out = vec![];
     for (n, (path, _, _)) in found.iter().enumerate() {
-        if n > 0 && !task.contains(path.as_str()) {
+        if n > 0 && !named.contains(path) {
             continue;
         }
         for (name, _) in others.iter().filter(|(_, pack)| pack.contains(path)) {
@@ -499,7 +499,7 @@ fn delegate(
         let packs = coordination.packs.lock().unwrap();
         siblings.into_iter().filter_map(|(id, name)| Some((name, packs.get(&id)?.clone()))).collect()
     };
-    let overlap = if isolate { vec![] } else { predict_overlap(task, &found, &others) };
+    let overlap = if isolate || found.is_empty() { vec![] } else { predict_overlap(&graph::named_files(&repo, task), &found, &others) };
     let child = core.new_thread(&project, prov, &model, Some(parent));
     let worktree = if isolate {
         let slug: String = core.lock().thread(&child).map(|t| t.name.chars().filter(char::is_ascii_alphanumeric).collect()).unwrap_or_default();
@@ -1047,11 +1047,12 @@ mod tests {
     fn overlap_needs_a_literal_file_or_the_top_ranked_one() {
         let found = |names: &[&str]| -> Found { names.iter().map(|n| (n.to_string(), 1.0, vec![])).collect() };
         let others = vec![("fox".to_string(), vec!["src/a.rs".to_string(), "src/hub.rs".to_string()])];
-        let hit = predict_overlap("edit src/a.rs to log", &found(&["src/top.rs", "src/a.rs"]), &others);
+        let named = |t: &str| t.split_whitespace().filter(|w| w.contains('/')).map(String::from).collect::<Vec<_>>();
+        let hit = predict_overlap(&named("edit src/a.rs to log"), &found(&["src/top.rs", "src/a.rs"]), &others);
         assert_eq!(hit, vec![json!({"path": "src/a.rs", "with": "fox"})], "literal file");
-        assert_eq!(predict_overlap("rework logging", &found(&["src/a.rs", "src/b.rs"]), &others).len(), 1, "top-ranked file");
-        assert!(predict_overlap("rework logging", &found(&["src/top.rs", "src/hub.rs"]), &others).is_empty(), "hub-only match");
-        assert!(predict_overlap("edit src/a.rs", &found(&["src/a.rs"]), &[]).is_empty());
+        assert_eq!(predict_overlap(&[], &found(&["src/a.rs", "src/b.rs"]), &others).len(), 1, "top-ranked file");
+        assert!(predict_overlap(&[], &found(&["src/top.rs", "src/hub.rs"]), &others).is_empty(), "hub-only match");
+        assert!(predict_overlap(&named("edit src/a.rs"), &found(&["src/a.rs"]), &[]).is_empty());
     }
 
     #[test]
