@@ -65,6 +65,7 @@ impl App {
         // Taken for the frame so drawing can borrow `self` mutably; put back below.
         let focused = self.focused.take();
         let thread = focused.as_ref().map(|(_, t)| t);
+        self.overlaps = thread.map_or_else(Vec::new, |t| overlaps(&self.core.lock(), &t.id));
         self.header(ui, thread);
         let available = ui.available_rect_before_wrap();
         let composer = egui::Panel::bottom("composer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {
@@ -190,20 +191,28 @@ impl App {
                             .and_then(|t| self.core.workers_settled(&t.id))
                             .filter(|(done, total)| done < total)
                             .map(|(done, total)| format!("{done} of {total} workers done"));
+                        let overlap = (!self.overlaps.is_empty()).then(|| match self.overlaps.len() {
+                            1 => "1 overlap".to_string(),
+                            n => format!("{n} overlaps"),
+                        });
                         let context = t.filter(|t| t.context_tokens > 0).map(|t| format!("· {} context", compact(t.context_tokens)));
                         let model_width = model.as_deref().map_or(0.0, |s| tag_width(s) + 13.0 + 2.0 * gap);
                         let tokens_width = tokens.as_deref().map_or(0.0, |s| tag_width(s) + gap);
                         let context_width = context.as_deref().map_or(0.0, |s| tag_width(s) + gap);
                         let swarm_width = swarm.as_deref().map_or(0.0, |s| tag_width(s) + gap);
+                        let overlap_width = overlap.as_deref().map_or(0.0, |s| tag_width(s) + gap);
                         let min_title_width = 140.0;
                         let show_tokens = width - model_width - tokens_width >= min_title_width;
                         // The context chip goes first when space is short.
                         let show_context = show_tokens && width - model_width - tokens_width - context_width >= min_title_width;
                         // The swarm tag is the first to go when space is short.
-                        let show_swarm = show_context && width - model_width - tokens_width - context_width - swarm_width >= min_title_width;
+                        let show_overlap = show_context && width - model_width - tokens_width - context_width - overlap_width >= min_title_width;
+                        let show_swarm = show_overlap
+                            && width - model_width - tokens_width - context_width - overlap_width - swarm_width >= min_title_width;
                         let title_width = (width
                             - model_width
                             - if show_swarm { swarm_width } else { 0.0 }
+                            - if show_overlap { overlap_width } else { 0.0 }
                             - if show_tokens { tokens_width } else { 0.0 }
                             - if show_context { context_width } else { 0.0 })
                         .max(min_title_width)
@@ -226,6 +235,14 @@ impl App {
                             ui.add(egui::Label::new(tag(&model)).truncate());
                             if let Some(swarm) = swarm.filter(|_| show_swarm) {
                                 ui.add(egui::Label::new(tag(&swarm)).truncate());
+                            }
+                            if let Some(overlap) = overlap.filter(|_| show_overlap) {
+                                let pairs: Vec<String> = self
+                                    .overlaps
+                                    .iter()
+                                    .map(|o| format!("{} and {}: {}", short(&o.a.1), short(&o.b.1), o.paths.join(", ")))
+                                    .collect();
+                                ui.add(egui::Label::new(tag(&overlap).color(p().bad)).truncate()).on_hover_text(pairs.join("\n"));
                             }
                             if let Some(tokens) = tokens.filter(|_| show_tokens) {
                                 let u = &usage;
@@ -290,8 +307,17 @@ impl App {
                     let galley = ui.painter().layout(item.text.clone(), writing(15.0), arrive(ui, item, p().text, old), width);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                            ui.set_width(galley.size().x.min(width));
-                            ui.add(egui::Label::new(galley));
+                            let steered = item.detail == "steer";
+                            let label = RichText::new("sent mid-turn").font(mono(11.0)).color(p().faint);
+                            let label_width = if steered { ui.painter().layout_no_wrap("sent mid-turn".into(), mono(11.0), p().faint).size().x } else { 0.0 };
+                            ui.set_width(galley.size().x.max(label_width).min(width));
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.add(egui::Label::new(galley));
+                                if steered {
+                                    ui.add(egui::Label::new(label).truncate());
+                                }
+                            });
                         });
                     });
                 }
@@ -349,6 +375,13 @@ impl App {
                     });
                 }
                 Kind::Approval { answer, .. } => self.approval(ui, t, item, *answer),
+                Kind::Notice if item.text.starts_with("Note:") => {
+                    let ink = arrive(ui, item, p().muted, old);
+                    ui.horizontal_top(|ui| {
+                        ui.label(ico(icon::USERS).color(p().agent));
+                        ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
+                    });
+                }
                 Kind::Notice => {
                     let failed = t.status == Status::Failed;
                     let frame = if failed { Frame::new().inner_margin(Margin { left: 8, ..Default::default() }) } else { Frame::NONE };
@@ -540,7 +573,14 @@ impl App {
 
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
         let latest = self.core.child_line(child);
-        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone()));
+        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len()));
+        let shared: Vec<(&str, &[String])> = self.overlaps.iter().filter_map(|o| o.other(child).map(|n| (short(n), o.paths.as_slice()))).collect();
+        let overlap = shared.first().map(|(name, paths)| {
+            let hover: Vec<String> = shared.iter().map(|(n, ps)| format!("{n}: {}", ps.join(", "))).collect();
+            (format!("overlaps {name}: {}", paths[0]), hover.join("\n"))
+        });
+        let edited = c.as_ref().map_or(0, |c| c.3);
+        let mut overlap_rect = None;
         // A worker asking for approval is answered right here, without leaving the lead.
         let pending = if c.as_ref().is_some_and(|c| c.1 == Status::WaitingApproval) {
             self.core.ensure_loaded(child);
@@ -559,7 +599,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 // Status on the right first, so a long task line truncates instead of overlapping it.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some((color, status, _)) = &c {
+                    if let Some((color, status, ..)) = &c {
                         let word = match status {
                             Status::Running => "running",
                             Status::WaitingApproval => "needs you",
@@ -571,7 +611,7 @@ impl App {
                         ui.label(tag(word));
                         dot(ui, *color);
                     }
-                    let (emoji, name) = c.as_ref().map_or(("", ""), |(.., name)| name.split_once(' ').unwrap_or(("", name)));
+                    let (emoji, name) = c.as_ref().map_or(("", ""), |(_, _, name, _)| name.split_once(' ').unwrap_or(("", name)));
                     ui.add_space(8.0);
                     ui.label(tag(&format!("{name} · {}", item.detail)));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -593,12 +633,27 @@ impl App {
             } else if !latest.is_empty() {
                 ui.add(egui::Label::new(tag(&latest)).truncate());
             }
+            if edited > 0 {
+                ui.horizontal(|ui| {
+                    ui.label(tag(&format!("edited {edited} file{}", if edited == 1 { "" } else { "s" })));
+                    if let Some((text, _)) = &overlap {
+                        overlap_rect = Some(ui.add(egui::Label::new(tag(text).color(p().bad)).truncate()).rect);
+                    }
+                });
+            }
         });
         if let Some((allow, _)) = buttons {
             self.hot.entry("allow").or_insert(allow);
         }
         // The card is the top click target, so route clicks on its buttons by position.
         let card = resp.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        // The card is the top hover target, so the tag's tooltip is shown by position.
+        if let (Some(rect), Some((_, hover))) = (overlap_rect, &overlap)
+            && card.hovered()
+            && ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| rect.contains(at))
+        {
+            card.show_tooltip_text(hover.clone());
+        }
         if card.clicked() {
             let at = card.interact_pointer_pos();
             match (buttons, &pending, at) {
@@ -608,6 +663,42 @@ impl App {
             }
         }
     }
+}
+
+/// Two workers of one lead that edited the same files: (id, name) of each and the shared paths.
+pub(super) struct Overlap {
+    a: (String, String),
+    b: (String, String),
+    paths: Vec<String>,
+}
+
+impl Overlap {
+    /// The other worker's name, if `id` is one of the pair.
+    fn other(&self, id: &str) -> Option<&str> {
+        match (self.a.0 == id, self.b.0 == id) {
+            (true, _) => Some(&self.b.1),
+            (_, true) => Some(&self.a.1),
+            _ => None,
+        }
+    }
+}
+
+fn short(name: &str) -> &str {
+    name.split_once(' ').map_or(name, |(_, n)| n)
+}
+
+fn overlaps(st: &State, lead: &str) -> Vec<Overlap> {
+    let kids: Vec<&Thread> = st.children(lead).filter(|c| !c.touched_paths.is_empty()).collect();
+    let mut out = vec![];
+    for (i, a) in kids.iter().enumerate() {
+        for b in &kids[i + 1..] {
+            let paths: Vec<String> = a.touched_paths.iter().filter(|x| b.touched_paths.contains(x)).cloned().collect();
+            if !paths.is_empty() {
+                out.push(Overlap { a: (a.id.clone(), a.name.clone()), b: (b.id.clone(), b.name.clone()), paths });
+            }
+        }
+    }
+    out
 }
 
 /// Faint copy icon at the top right of a message, shown on hover and for 1.2 s as a check after a click.

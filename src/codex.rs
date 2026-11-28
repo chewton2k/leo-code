@@ -184,7 +184,7 @@ pub fn codex_model(core: &Core, class: &str) -> String {
     slot.as_ref().and_then(|server| server.models.get()?.get(class)).map_or_else(|| "default".into(), String::clone)
 }
 
-pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String]) -> Value {
+pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String], graph: Option<Value>) -> Value {
     let mut servers = serde_json::Map::new();
     if t.is_worker() {
         // Lean worker: keep the user's MCP servers out of its process tree and its prompt.
@@ -197,17 +197,20 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
     {
         servers.insert("leo".into(), m.codex_config(&t.id));
     }
+    if let Some(g) = graph {
+        servers.insert("codegraph".into(), g);
+    }
     json!({"mcp_servers": servers})
 }
 
-fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>) -> Value {
+fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, graph: Option<Value>) -> Value {
     let mut p = json!({
         "cwd": cwd,
         // Commands run in Codex's workspace-write OS sandbox without asking; Codex asks only to
         // leave the sandbox, and leo always shows that to the user.
         "approvalPolicy": "on-request",
         "sandbox": "workspace-write",
-        "config": thread_config(t, mcp, &user_mcp_servers()),
+        "config": thread_config(t, mcp, &user_mcp_servers(), graph),
     });
     if t.model != "default" {
         p["model"] = json!(t.model);
@@ -233,20 +236,21 @@ pub fn parse_server_names(toml: &str) -> Vec<String> {
 
 /// Start the shared server if needed and open the thread's Codex session in it.
 fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, Thread, String)>, String> {
-    let (t, cwd) = {
+    let (t, cwd, graph) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(number)) else { return Ok(None) };
         let cwd = thread_dir(&st, t);
         if cwd.is_empty() {
             return Err("project is gone".into());
         }
-        (t.summary(), cwd)
+        let graph = crate::codegraph::mcp_server(&st.settings, &cwd, t.is_worker());
+        (t.summary(), cwd, graph)
     };
     let srv = ensure(core)?;
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
         return Ok(None);
     }
-    let mut params = thread_params(&t, &cwd, core.mcp.get());
+    let mut params = thread_params(&t, &cwd, core.mcp.get(), graph);
     let codex_id = match &t.session {
         Some(sid) if srv.loaded.lock().unwrap().contains(sid) => sid.clone(),
         Some(sid) => {
@@ -368,6 +372,21 @@ fn thread_missing(e: &str) -> bool {
 fn start(srv: &Server, params: Value) -> Result<String, String> {
     let r = srv.request("thread/start", params, Duration::from_secs(60))?;
     r["thread"]["id"].as_str().map(str::to_string).ok_or_else(|| "Codex did not return a thread id".into())
+}
+
+fn steer_params(session: &str, remote_turn: &str, text: &str) -> Value {
+    json!({"threadId": session, "expectedTurnId": remote_turn, "input": [{"type": "text", "text": text}]})
+}
+
+/// Append `text` to the in-flight turn with `turn/steer`. Blocks for the reply: never call it from `dispatch`.
+pub fn steer(core: &Core, id: &str, number: u64, text: &str) -> Result<(), String> {
+    let srv = core.codex.lock().unwrap().clone().ok_or("Codex is not running")?;
+    let params = {
+        let turns = srv.turns.lock().unwrap();
+        let (session, turn) = turns.iter().find(|(_, t)| t.leo_id == id && t.number == number).ok_or("Codex is not running this turn")?;
+        steer_params(session, turn.remote_id.as_deref().ok_or("Codex has not started this turn yet")?, text)
+    };
+    srv.request("turn/steer", params, Duration::from_secs(10)).map(|_| ())
 }
 
 pub fn interrupt(core: &Core, id: &str, number: u64) {
@@ -618,6 +637,8 @@ pub enum Ev {
     Started { id: String, kind: Kind, text: String },
     Delta { id: String, text: String },
     Completed { id: String, text: Option<String>, detail: Option<String> },
+    /// Files a fileChange item edits.
+    Edited(Vec<String>),
     Usage { input: u64, cached: u64, output: u64, context: Option<u64> },
     TurnDone { status: String, error: Option<String>, final_text: Option<String> },
     Approval { request: String, title: String, detail: String },
@@ -635,7 +656,10 @@ pub fn events(v: &Value) -> Vec<Ev> {
         "item/started" => match item["type"].as_str().unwrap_or_default() {
             "agentMessage" => vec![Ev::Started { id, kind: Kind::Assistant, text: item["text"].as_str().unwrap_or_default().into() }],
             "commandExecution" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("$ {}", command_of(item)) }],
-            "fileChange" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("Edit {}", changed_paths(item)) }],
+            "fileChange" => vec![
+                Ev::Started { id, kind: Kind::Tool, text: format!("Edit {}", changed_paths(item)) },
+                Ev::Edited(changed_path_list(item)),
+            ],
             "mcpToolCall" => vec![Ev::Started {
                 id,
                 kind: Kind::Tool,
@@ -663,7 +687,8 @@ pub fn events(v: &Value) -> Vec<Ev> {
             }
             "fileChange" | "mcpToolCall" | "webSearch" => {
                 let detail = item.get("result").or(item.get("error")).filter(|r| !r.is_null()).map(|r| r.to_string());
-                vec![Ev::Completed { id, text: None, detail }]
+                let edited = (item["type"] == "fileChange").then(|| Ev::Edited(changed_path_list(item)));
+                std::iter::once(Ev::Completed { id, text: None, detail }).chain(edited).collect()
             }
             _ => vec![],
         },
@@ -722,8 +747,12 @@ fn command_of(item: &Value) -> String {
     if actions.is_empty() { item["command"].as_str().unwrap_or("").to_string() } else { actions.join("\n") }
 }
 
+fn changed_path_list(item: &Value) -> Vec<String> {
+    item["changes"].as_array().map(|c| c.iter().filter_map(|x| x["path"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
 fn changed_paths(item: &Value) -> String {
-    item["changes"].as_array().map(|c| c.iter().filter_map(|x| x["path"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+    changed_path_list(item).join(", ")
 }
 
 fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
@@ -756,6 +785,12 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 i.done = true;
             }
         }),
+        Ev::Edited(paths) => {
+            if !paths.is_empty() {
+                core.record_touched(id, number, &paths);
+            }
+            return;
+        }
         Ev::Usage { input, cached, output, context } => core.edit_turn(id, number, |t| {
             t.usage.add_cumulative([input, cached, output]);
             if let Some(tokens) = context {
@@ -1103,12 +1138,48 @@ mod tests {
             queue: vec![],
             last_active: 0,
             context_tokens: 0,
+            touched_paths: vec![],
             rev: 0,
             items: vec![],
             loaded: true,
             touched: None,
         };
-        let c = thread_config(&t, None, &["rea".into()]);
+        let c = thread_config(&t, None, &["rea".into()], None);
         assert_eq!(c["mcp_servers"]["rea"]["enabled"], false);
+        assert!(c["mcp_servers"].get("codegraph").is_none());
+        let graph = json!({"command": "codegraph", "args": ["serve", "--mcp"]});
+        let c = thread_config(&t, None, &[], Some(graph.clone()));
+        assert_eq!(c["mcp_servers"]["codegraph"], graph);
+    }
+
+    #[test]
+    fn file_changes_become_touched_paths() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        core.edit(&id, |t| {
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        let change = |method| {
+            json!({"method": method, "params": {"item": {"type": "fileChange", "id": "f1", "changes": [
+                {"path": "/tmp/src/a.rs", "kind": {"type": "update"}}, {"path": "src/b.rs", "kind": {"type": "add"}}]}}})
+        };
+        let started = events(&change("item/started"));
+        assert_eq!(started.last(), Some(&Ev::Edited(vec!["/tmp/src/a.rs".into(), "src/b.rs".into()])));
+        assert!(matches!(events(&change("item/completed")).last(), Some(Ev::Edited(p)) if p.len() == 2));
+        for ev in started.into_iter().chain(events(&change("item/completed"))) {
+            apply(&core, &srv, &id, 1, ev);
+        }
+        assert_eq!(core.lock().thread(&id).unwrap().touched_paths, ["src/a.rs", "src/b.rs"]);
+    }
+
+    #[test]
+    fn steer_params_match_the_app_server_schema() {
+        // TurnSteerParams: threadId, expectedTurnId and input are all required.
+        assert_eq!(
+            steer_params("thr", "turn-1", "use the cache"),
+            json!({"threadId": "thr", "expectedTurnId": "turn-1", "input": [{"type": "text", "text": "use the cache"}]})
+        );
     }
 }

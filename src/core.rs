@@ -34,6 +34,7 @@ const CODEX_CACHE_SECS: i64 = 600;
 const STALL: Duration = Duration::from_secs(600);
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(2);
 const CHECKPOINT_ITEMS: usize = 50;
+const PEER_NOTICE_EVERY: Duration = Duration::from_secs(120);
 
 /// How long a running thread may stay silent before it gets a notice (`LEO_STALL_SECS` overrides).
 pub(crate) fn stall_limit() -> Duration {
@@ -81,6 +82,8 @@ pub struct Core {
     lines: Mutex<HashMap<String, (u64, String)>>,
     /// Thread -> (turn, start time, usage at its start) for the run ledger. Locked innermost.
     started: Mutex<HashMap<String, (u64, Instant, Usage)>>,
+    /// (receiver, path) -> when a peer notice about it was last steered in. Locked innermost.
+    peer_notes: Mutex<HashMap<(String, String), Instant>>,
 }
 
 impl Core {
@@ -128,6 +131,7 @@ impl Core {
             saved: Mutex::new(HashMap::new()),
             lines: Mutex::new(HashMap::new()),
             started: Mutex::new(HashMap::new()),
+            peer_notes: Mutex::new(HashMap::new()),
         });
         claude::start_reaper(&core);
         core
@@ -304,6 +308,7 @@ impl Core {
                 queue: vec![],
                 last_active: 0,
                 context_tokens: 0,
+                touched_paths: vec![],
                 rev: 0,
                 items: vec![],
                 loaded: true,
@@ -360,6 +365,82 @@ impl Core {
         });
         if let Some(start) = start {
             self.launch_turn(thread, start);
+        }
+    }
+
+    /// Put `text` into a running turn without waiting for it to end; an idle thread just gets a normal send.
+    /// Provider delivery runs off the caller's thread; if it fails the text is queued like a busy send.
+    pub fn steer(self: &Arc<Self>, thread: &str, text: &str) -> Result<(), String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("message is empty".into());
+        }
+        self.ensure_loaded(thread);
+        let Some((provider, turn, item)) = self.begin_steer(thread, text)? else {
+            self.send(thread, text);
+            return Ok(());
+        };
+        let (core, id, text) = (self.clone(), thread.to_string(), text.to_string());
+        std::thread::spawn(move || core.deliver_steer(&id, provider, turn, &item, &text));
+        Ok(())
+    }
+
+    /// Record the steer in a running thread's transcript; `None` when the thread is not mid-turn.
+    fn begin_steer(&self, thread: &str, text: &str) -> Result<Option<(Provider, u64, String)>, String> {
+        self.update(|st| -> Result<_, String> {
+            let t = st.thread_mut(thread).ok_or("thread is gone")?;
+            if !matches!(t.status, Status::Running | Status::WaitingApproval) {
+                return Ok(None);
+            }
+            let mut i = Item::new(Kind::User, text);
+            i.detail = "steer".into();
+            let item = i.id.clone();
+            t.items.push(i);
+            Ok(Some((t.provider, t.turn, item)))
+        })
+    }
+
+    fn deliver(&self, provider: Provider, thread: &str, turn: u64, text: &str) -> Result<(), String> {
+        match provider {
+            Provider::Claude => claude::steer(self, thread, turn, text),
+            Provider::Codex => codex::steer(self, thread, turn, text),
+        }
+    }
+
+    fn deliver_steer(self: &Arc<Self>, thread: &str, provider: Provider, turn: u64, item: &str, text: &str) {
+        if self.deliver(provider, thread, turn, text).is_err() {
+            self.edit(thread, |t| t.items.retain(|i| i.id != item));
+            self.send(thread, text);
+        }
+    }
+
+    /// Note files `thread` just edited and steer a notice to each running peer worker that already touched one.
+    pub(crate) fn record_touched(self: &Arc<Self>, thread: &str, turn: u64, paths: &[String]) {
+        let (editor, notes) = self.update(|st| {
+            let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return (String::new(), vec![]) };
+            let root = st.project(&t.project).map(|p| p.path.clone()).unwrap_or_default();
+            let cwd = thread_dir(st, t);
+            let t = st.thread_mut(thread).unwrap();
+            let mut new = vec![];
+            for p in paths.iter().map(|p| rel_path(&cwd, &root, p)) {
+                if !t.touched_paths.contains(&p) {
+                    t.touched_paths.push(p.clone());
+                    new.push(p);
+                }
+            }
+            let editor = st.thread(thread).unwrap();
+            let notes = peer_targets(st, &mut self.peer_notes.lock().unwrap(), editor, &new, Instant::now());
+            (editor.name.clone(), notes)
+        });
+        for (receiver, name, provider, receiver_turn, path) in notes {
+            let (core, editor_id, editor) = (self.clone(), thread.to_string(), editor.clone());
+            std::thread::spawn(move || {
+                let text = format!("Note: {editor} (worker) just edited {path}. Re-read it before changing it; coordinate through your result, not by overwriting.");
+                if core.deliver(provider, &receiver, receiver_turn, &text).is_ok() {
+                    core.edit(&receiver, |t| t.items.push(Item::new(Kind::Notice, text)));
+                    core.edit(&editor_id, |t| t.items.push(Item::new(Kind::Notice, format!("Told {name} that you edited {path}"))));
+                }
+            });
         }
     }
 
@@ -923,6 +1004,41 @@ fn last_line(items: &[Item]) -> String {
     items.iter().rev().filter(shown).find_map(|i| i.text.lines().rev().map(str::trim).find(|l| !l.is_empty())).unwrap_or_default().to_string()
 }
 
+/// `path` relative to the thread's own directory, else to the project, else as given.
+fn rel_path(cwd: &str, root: &str, path: &str) -> String {
+    let abs = if path.starts_with('/') { path.to_string() } else { format!("{cwd}/{path}") };
+    [cwd, root]
+        .into_iter()
+        .filter(|base| !base.is_empty())
+        .find_map(|base| std::path::Path::new(&abs).strip_prefix(base).ok().filter(|r| !r.as_os_str().is_empty()))
+        .map_or(abs.clone(), |r| r.to_string_lossy().into_owned())
+}
+
+/// Running workers of the editor's lead that already touched one of `new` and were not told about it
+/// within 2 minutes: (id, name, provider, turn, path). Isolated workers and worktree paths never conflict.
+fn peer_targets(
+    st: &State,
+    sent: &mut HashMap<(String, String), Instant>,
+    editor: &Thread,
+    new: &[String],
+    now: Instant,
+) -> Vec<(String, String, Provider, u64, String)> {
+    let Some(lead) = editor.parent.as_deref().filter(|_| editor.cwd.is_none()) else { return vec![] };
+    sent.retain(|_, at| now.saturating_duration_since(*at) < PEER_NOTICE_EVERY);
+    let mut out = vec![];
+    for path in new.iter().filter(|p| !p.starts_with(".leo/worktrees")) {
+        for r in st.children(lead).filter(|r| r.id != editor.id && r.status == Status::Running && r.cwd.is_none() && r.touched_paths.contains(path)) {
+            let key = (r.id.clone(), path.clone());
+            if sent.contains_key(&key) {
+                continue;
+            }
+            sent.insert(key, now);
+            out.push((r.id.clone(), r.name.clone(), r.provider, r.turn, path.clone()));
+        }
+    }
+    out
+}
+
 fn begin_turn(t: &mut Thread, text: String) -> TurnStart {
     if t.title == "New thread" {
         t.title = title_from(&text);
@@ -1103,6 +1219,104 @@ pub(crate) mod tests {
         let project = core.open_project("/tmp");
         let id = core.new_thread(&project, Provider::Codex, "default", None);
         (core, id)
+    }
+
+    fn peer(id: &str, parent: Option<&str>, status: Status, paths: &[&str]) -> Thread {
+        let mut t: Thread = serde_json::from_value(json!({
+            "id": id, "name": id, "project": "p", "parent": parent, "title": "", "provider": "codex", "model": "default", "status": "Idle"
+        }))
+        .unwrap();
+        t.status = status;
+        t.touched_paths = paths.iter().map(|p| p.to_string()).collect();
+        t
+    }
+
+    #[test]
+    fn paths_are_relative_to_the_thread_dir_then_the_project() {
+        assert_eq!(rel_path("/p/.leo/worktrees/fox", "/p", "/p/.leo/worktrees/fox/src/a.rs"), "src/a.rs");
+        assert_eq!(rel_path("/p", "/p", "src/a.rs"), "src/a.rs");
+        assert_eq!(rel_path("/p/wt", "/p", "/p/src/a.rs"), "src/a.rs");
+        assert_eq!(rel_path("/p", "/p", "/etc/hosts"), "/etc/hosts");
+    }
+
+    #[test]
+    fn touched_paths_are_recorded_once_for_the_active_turn() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        core.record_touched(&id, 1, &["/tmp/src/a.rs".into(), "src/a.rs".into(), "/tmp/src/b.rs".into()]);
+        core.record_touched(&id, 9, &["/tmp/stale.rs".into()]);
+        assert_eq!(core.lock().thread(&id).unwrap().touched_paths, ["src/a.rs", "src/b.rs"]);
+    }
+
+    #[test]
+    fn peer_notices_go_to_running_non_isolated_peers_once_per_two_minutes() {
+        let mut st = State::default();
+        let mut isolated = peer("iso", Some("lead"), Status::Running, &["x"]);
+        isolated.cwd = Some("/p/.leo/worktrees/iso".into());
+        st.threads = vec![
+            peer("lead", None, Status::Running, &[]),
+            peer("editor", Some("lead"), Status::Running, &["x"]),
+            peer("busy", Some("lead"), Status::Running, &["x"]),
+            peer("done", Some("lead"), Status::Idle, &["x"]),
+            peer("other-file", Some("lead"), Status::Running, &["y"]),
+            peer("stranger", Some("elsewhere"), Status::Running, &["x"]),
+            isolated,
+        ];
+        let editor = st.thread("editor").unwrap();
+        let (mut sent, t0) = (HashMap::new(), Instant::now());
+        let targets = |sent: &mut HashMap<(String, String), Instant>, path: &str, at: Instant| {
+            peer_targets(&st, sent, editor, &[path.to_string()], at).into_iter().map(|n| n.0).collect::<Vec<_>>()
+        };
+        assert_eq!(targets(&mut sent, "x", t0), ["busy"]);
+        assert!(targets(&mut sent, "x", t0 + Duration::from_secs(119)).is_empty());
+        assert_eq!(targets(&mut sent, "x", t0 + Duration::from_secs(241)), ["busy"]);
+        assert!(targets(&mut sent, ".leo/worktrees/iso/x", t0).is_empty());
+        let mut isolated_editor = peer("iso-editor", Some("lead"), Status::Running, &[]);
+        isolated_editor.cwd = Some("/p/.leo/worktrees/e".into());
+        assert!(peer_targets(&st, &mut HashMap::new(), &isolated_editor, &["x".into()], t0).is_empty());
+    }
+
+    #[test]
+    fn steering_an_idle_thread_is_a_normal_send_and_bad_targets_are_refused() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.codex.enabled = false);
+        core.steer(&id, "  hello  ").unwrap();
+        {
+            let st = core.lock();
+            let items = &st.thread(&id).unwrap().items;
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].text, "Codex is turned off in Settings");
+        }
+        assert_eq!(core.steer("gone", "hi"), Err("thread is gone".into()));
+        assert!(core.steer(&id, "   ").is_err());
+    }
+
+    #[test]
+    fn steering_a_running_thread_marks_the_item_and_queues_it_when_delivery_fails() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.provider = Provider::Claude;
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        let (provider, turn, item) = core.begin_steer(&id, "use the cache").unwrap().unwrap();
+        assert_eq!((provider, turn), (Provider::Claude, 1));
+        {
+            let st = core.lock();
+            let i = st.thread(&id).unwrap().items.last().unwrap();
+            assert_eq!((i.kind.clone(), i.text.as_str(), i.detail.as_str()), (Kind::User, "use the cache", "steer"));
+        }
+        core.deliver_steer(&id, provider, turn, &item, "use the cache");
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.items.is_empty(), "the undelivered steer is not shown as sent");
+        assert_eq!(t.queue, ["use the cache"]);
     }
 
     #[test]

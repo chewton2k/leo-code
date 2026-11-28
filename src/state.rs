@@ -189,6 +189,9 @@ pub struct Thread {
     /// Prompt size of the latest model call (input + cache read + cache write).
     #[serde(default)]
     pub context_tokens: u64,
+    /// Files this thread edited, project-relative where possible; Bash writes are not seen.
+    #[serde(default)]
+    pub touched_paths: Vec<String>,
     /// Bumped on every mutable access, so the UI re-clones a transcript only when it changed.
     #[serde(skip)]
     pub rev: u64,
@@ -237,6 +240,7 @@ impl Thread {
             queue: self.queue.clone(),
             last_active: self.last_active,
             context_tokens: self.context_tokens,
+            touched_paths: self.touched_paths.clone(),
             rev: self.rev,
             items: Vec::new(),
             loaded: self.loaded,
@@ -297,6 +301,8 @@ pub struct Settings {
     pub compact_tokens: u64,
     /// Most provider processes leo runs at once; further delegations wait.
     pub max_procs: usize,
+    /// Offer the code graph MCP server: "off", "leads" or "all" (leads and workers).
+    pub code_graph: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -333,6 +339,7 @@ impl Default for Settings {
             compact_cold: true,
             compact_tokens: 100_000,
             max_procs: 10,
+            code_graph: "off".into(),
         }
     }
 }
@@ -491,6 +498,7 @@ mod tests {
                 queue: vec![],
                 last_active: 0,
                 context_tokens: 0,
+                touched_paths: vec![],
                 rev: 0,
                 items: vec![],
                 loaded: true,
@@ -525,6 +533,7 @@ mod tests {
                 queue: vec![],
                 last_active: 0,
                 context_tokens: 0,
+                touched_paths: vec![],
                 rev: 0,
                 items: vec![],
                 loaded: true,

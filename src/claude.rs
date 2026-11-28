@@ -63,9 +63,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if let Some(s) = &t.session {
         a.extend(["--resume".into(), s.clone()]);
     }
-    if let Some(path) = mcp_config
-        && !t.is_worker()
-    {
+    if let Some(path) = mcp_config {
         a.extend(["--mcp-config".into(), path.to_string_lossy().into_owned()]);
     }
     // Bash runs in Claude's OS sandbox (writes confined to the project); every command still
@@ -104,9 +102,10 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         }
         (t.summary(), cwd, st.settings.clone())
     };
-    // Workers cannot delegate, so they get no leo tools.
+    // Workers cannot delegate, so they get no leo tools; they still get the code graph when it is on.
+    let graph = crate::codegraph::mcp_server(&prefs, &cwd, t.is_worker());
     let cfg = match core.mcp.get() {
-        Some(m) if !t.is_worker() => Some(m.claude_config_file(id)?),
+        Some(m) if !t.is_worker() || graph.is_some() => Some(m.claude_config_file(id, !t.is_worker(), graph)?),
         _ => None,
     };
     let a = args(&t, &prefs, cfg.as_deref(), crate::env::which("rtk"));
@@ -178,6 +177,20 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str) -> Result<(), Str
     }
     interrupt(core, id, turn);
     Ok(())
+}
+
+/// Write a user message into the running turn; Claude reads it once its current tool calls finish.
+pub fn steer(core: &Core, id: &str, turn: u64, text: &str) -> Result<(), String> {
+    let p = core.claude.lock().unwrap().get(id).cloned().ok_or("Claude is not running this turn")?;
+    let mut w = p.stdin.lock().unwrap_or_else(|e| e.into_inner());
+    let live = {
+        let active = p.turn.lock().unwrap();
+        active.number == turn && active.ready && active.interrupt.is_none()
+    };
+    if !live || !core.lock().thread(id).is_some_and(|t| t.active_turn(turn) && t.status != Status::Stopping) {
+        return Err("Claude is not accepting input for this turn".into());
+    }
+    write_line(&mut w, &json!({"type": "user", "message": {"role": "user", "content": text}}))
 }
 
 pub fn interrupt(core: &Core, id: &str, turn: u64) {
@@ -274,6 +287,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Thinking, text)));
             }
             Ev::ToolUse { id: tid, name, input } => {
+                let edited = edited_path(&name, &input);
                 core.edit_turn(id, turn, |t| {
                     let mut i = Item::new(Kind::Tool, tool_summary(&name, &input));
                     i.id = tid;
@@ -281,6 +295,9 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     i.done = false;
                     t.items.push(i);
                 });
+                if let Some(path) = edited {
+                    core.record_touched(id, turn, &[path]);
+                }
             }
             Ev::ToolResult { id: tid, output } => {
                 core.edit_turn(id, turn, |t| {
@@ -503,6 +520,14 @@ pub(crate) fn transient(why: &str) -> bool {
         && (["overloaded", "rate limit", "rate_limit"].iter().any(|k| body.contains(k)) || word("529") || word("429"))
 }
 
+/// The file one of Claude's edit tools writes.
+fn edited_path(name: &str, input: &Value) -> Option<String> {
+    if !matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+        return None;
+    }
+    input["file_path"].as_str().or(input["notebook_path"].as_str()).map(str::to_string)
+}
+
 pub fn tool_summary(name: &str, input: &Value) -> String {
     let field = ["command", "file_path", "path", "pattern", "url", "query", "description"].iter().find_map(|k| input[*k].as_str());
     match field {
@@ -708,6 +733,7 @@ mod tests {
             queue: vec![],
             last_active: 0,
             context_tokens: 0,
+            touched_paths: vec![],
             rev: 0,
             items: vec![],
             loaded: true,
@@ -717,7 +743,7 @@ mod tests {
 
     #[test]
     fn worker_args_are_lean() {
-        let a = args(&worker(), &Settings::default(), Some(std::path::Path::new("/tmp/leo.json")), true);
+        let a = args(&worker(), &Settings::default(), None, true);
         assert!(!a.contains(&"--mcp-config".to_string()));
         assert!(a.windows(2).any(|w| w == ["--resume", "s"]));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
@@ -727,6 +753,71 @@ mod tests {
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert!(settings.get("promptCacheTtl").is_none());
         assert!(settings.get("idleCompaction").is_none());
+    }
+
+    #[test]
+    fn worker_with_a_config_still_ignores_user_servers() {
+        let a = args(&worker(), &Settings::default(), Some(std::path::Path::new("/tmp/graph.json")), false);
+        assert!(a.windows(2).any(|w| w == ["--mcp-config", "/tmp/graph.json"]));
+        assert!(a.contains(&"--strict-mcp-config".to_string()));
+    }
+
+    fn live_proc(core: &Core, id: &str, ready: bool) -> (Arc<Proc>, std::io::PipeReader) {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let proc = Arc::new(Proc {
+            pid: u32::MAX >> 1,
+            stdin: Mutex::new(ChildStdin::from(std::os::fd::OwnedFd::from(writer))),
+            last_used: Mutex::new(Instant::now()),
+            streaming: Mutex::new(None),
+            turn: Mutex::new(ProcTurn { number: 1, ready, ..ProcTurn::default() }),
+        });
+        core.claude.lock().unwrap().insert(id.into(), proc.clone());
+        core.edit(id, |t| {
+            t.provider = Provider::Claude;
+            t.status = Status::Running;
+            t.turn = 1;
+        });
+        (proc, reader)
+    }
+
+    #[test]
+    fn edit_tools_record_touched_paths() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (proc, _reader) = live_proc(&core, &id, true);
+        let tool = |n: u32, name: &str, input: Value| {
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": format!("tu{n}"), "name": name, "input": input}]}})
+        };
+        for (name, input) in [
+            ("Edit", json!({"file_path": "/tmp/src/a.rs", "old_string": "x", "new_string": "y"})),
+            ("Write", json!({"file_path": "/tmp/src/a.rs", "content": "z"})),
+            ("MultiEdit", json!({"file_path": "src/b.rs", "edits": []})),
+            ("NotebookEdit", json!({"notebook_path": "/tmp/n.ipynb"})),
+            ("Bash", json!({"command": "echo hi > c.txt"})),
+            ("Read", json!({"file_path": "/tmp/read.rs"})),
+        ] {
+            handle(&core, &id, &proc, &tool(1, name, input));
+        }
+        assert_eq!(core.lock().thread(&id).unwrap().touched_paths, ["src/a.rs", "src/b.rs", "n.ipynb"]);
+    }
+
+    #[test]
+    fn steer_writes_a_user_message_only_into_a_ready_turn() {
+        use std::io::Read;
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (proc, mut reader) = live_proc(&core, &id, true);
+        steer(&core, &id, 1, "also update the docs").unwrap();
+        assert!(steer(&core, &id, 2, "wrong turn").is_err());
+        proc.turn.lock().unwrap().ready = false;
+        assert!(steer(&core, &id, 1, "too early").is_err());
+        core.claude.lock().unwrap().remove(&id);
+        assert!(steer(&core, &id, 1, "no process").is_err());
+        drop(proc);
+        let mut written = String::new();
+        reader.read_to_string(&mut written).unwrap();
+        let line: Value = serde_json::from_str(written.trim()).unwrap();
+        assert_eq!(line, json!({"type": "user", "message": {"role": "user", "content": "also update the docs"}}));
     }
 
     #[test]

@@ -599,6 +599,34 @@ impl App {
                         choice(ui, &mut next.max_procs, &[(4, "4"), (10, "10"), (20, "20")]);
                     });
                 });
+                section(ui, "Code graph", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Index code with codegraph", "Indexes your project with codegraph so agents find code with fewer tool calls. Off by default: in tests it cut tool calls a lot but cost about the same."), |ui| {
+                        choice(ui, &mut next.code_graph, &[("off".to_string(), "Off"), ("leads".to_string(), "Leads"), ("all".to_string(), "All agents")]);
+                    });
+                    setting(ui, false, |ui| {
+                        if !crate::codegraph::installed() {
+                            label_with_note(ui, "codegraph not installed", &format!("Install it yourself: {}", crate::codegraph::INSTALL));
+                        } else {
+                            let version = crate::codegraph::status();
+                            if version.is_none() {
+                                ui.ctx().request_repaint_after(Duration::from_millis(300));
+                            }
+                            label_with_note(ui, "codegraph installed", version.as_deref().unwrap_or("Reading version"));
+                        }
+                    }, |ui| {
+                        if !crate::codegraph::installed() {
+                            if ui.button("Copy").clicked() {
+                                ui.ctx().copy_text(crate::codegraph::INSTALL.to_string());
+                            }
+                        } else if let Some(dir) = self.project_path() {
+                            if crate::codegraph::indexed(&dir) {
+                                ui.label(RichText::new("Indexed").color(p().faint));
+                            } else if ui.button("Index this project now").clicked() {
+                                crate::codegraph::ensure_index(&dir);
+                            }
+                        }
+                    });
+                });
                 if next != self.core.lock().settings {
                     self.core.save_settings(next);
                 }

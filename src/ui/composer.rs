@@ -68,6 +68,16 @@ impl App {
                             );
                             self.stop_prompt(ui, t, &stop);
                             keycap(ui, "esc");
+                            if self.draft.trim().is_empty() {
+                                ui.add(egui::Button::new(RichText::new("Queue").color(p().muted)).fill(p().tint).sense(Sense::hover()));
+                            } else {
+                                if ui.button("Send now").on_hover_text("Delivered after the agent's current step").clicked() {
+                                    self.steer();
+                                }
+                                if ui.add(primary_button("Queue")).clicked() {
+                                    self.send();
+                                }
+                            }
                         } else {
                             if self.draft.trim().is_empty() {
                                 ui.add(egui::Button::new(RichText::new("Send").color(p().muted)).fill(p().tint).sense(Sense::hover()));

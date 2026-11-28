@@ -24,7 +24,7 @@ pub use widgets::*;
 pub(super) const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘N", "New thread"),
     ("⌘O", "Open project"),
-    ("⌘↵", "Send"),
+    ("⌘↵", "Send, or send now while the agent works"),
     ("esc", "Close overlay or settings, or stop the running turn"),
     ("⌘J", "Next agent waiting for you"),
     ("⌘D", "Changes"),
@@ -82,6 +82,8 @@ pub struct App {
     md: egui_commonmark::CommonMarkCache,
     /// The focused thread as of `rev`, re-cloned only when it changes.
     focused: Option<(u64, Thread)>,
+    /// Workers of the focused lead that edited the same files, recomputed each frame.
+    overlaps: Vec<thread::Overlap>,
     shot_image: Option<Arc<egui::ColorImage>>,
     changes: Option<Result<Vec<FileChange>, String>>,
     commit_msg: String,
@@ -144,6 +146,7 @@ impl App {
             expanded: HashSet::new(),
             md: Default::default(),
             focused: None,
+            overlaps: Vec::new(),
             shot_image: None,
             changes: None,
             commit_msg: String::new(),
@@ -207,6 +210,16 @@ impl App {
         };
         self.core.send(&id, &text);
         self.draft.clear();
+    }
+
+    /// Deliver the draft into the running turn now; the draft stays if that fails.
+    fn steer(&mut self) {
+        let text = self.draft.trim().to_string();
+        let Some(id) = self.thread.clone().filter(|_| !text.is_empty()) else { return };
+        match self.core.steer(&id, &text) {
+            Ok(()) => self.draft.clear(),
+            Err(e) => self.toast(e),
+        }
     }
 
     fn shortcuts(&mut self, ui: &Ui) {
@@ -285,7 +298,12 @@ impl App {
             self.details = !self.details;
         }
         if enter {
-            self.send();
+            let busy = self.thread.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(|t| t.busy()));
+            if busy {
+                self.steer();
+            } else {
+                self.send();
+            }
         }
         if esc && self.show_settings {
             self.show_settings = false;

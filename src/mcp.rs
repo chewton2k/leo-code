@@ -15,6 +15,7 @@ pub const MAX_DEPTH: u8 = 1;
 const DEFAULT_TIER: &str = "medium";
 const RETURN_CAP: usize = 4000;
 const MIN_TASK: usize = 80;
+const TOUCHED_CAP: usize = 30;
 const RUN_LIMIT: Duration = Duration::from_secs(1500);
 const WAIT_RESERVE: Duration = Duration::from_secs(30);
 
@@ -51,11 +52,12 @@ impl Endpoint {
         format!("http://127.0.0.1:{}/mcp", self.port)
     }
 
-    /// Write this thread's Claude MCP config to a 0600 file and return its path.
-    pub fn claude_config_file(&self, thread: &str) -> Result<std::path::PathBuf, String> {
+    /// Write this thread's Claude MCP config (leo for leads, plus the code graph server if given) to a 0600 file and return its path.
+    pub fn claude_config_file(&self, thread: &str, leo: bool, graph: Option<Value>) -> Result<std::path::PathBuf, String> {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-        let cfg = json!({"mcpServers": {"leo": {"type": "http", "url": self.url(), "headers": {"Authorization": format!("Bearer {}", self.token_for(thread))}}}});
+        let leo = leo.then(|| json!({"type": "http", "url": self.url(), "headers": {"Authorization": format!("Bearer {}", self.token_for(thread))}}));
+        let cfg = claude_mcp_json(leo, graph);
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -82,6 +84,13 @@ impl Endpoint {
         let tok = auth?.strip_prefix("Bearer ")?;
         self.tokens.lock().unwrap().get(tok).cloned()
     }
+}
+
+fn claude_mcp_json(leo: Option<Value>, graph: Option<Value>) -> Value {
+    let mut servers = serde_json::Map::new();
+    servers.extend(leo.map(|v| ("leo".to_string(), v)));
+    servers.extend(graph.map(|v| ("codegraph".to_string(), v)));
+    json!({"mcpServers": servers})
 }
 
 pub fn start(core: &Arc<Core>, dir: std::path::PathBuf) -> Result<(), String> {
@@ -181,10 +190,14 @@ const API: &str = r#"declare const leo: {
   /** Same as wait, returning every worker's status on completion, approval, or timeout. */
   waitAll(ids: string[], seconds?: number, o?: { format?: "json" }): Result[];
   status(id: string): Result;
+  /** Steer a worker's running turn with extra instructions (it reads them after its current tool calls);
+   *  an idle worker gets them as a new message. Only your own workers. */
+  send(id: string, text: string): void;
   /** Stop a worker and its own workers. */
   cancel(id: string): void;
 };
-type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; json?: unknown };
+type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[] };
+// touched lists files the worker edited (Bash writes are not seen). overlaps lists files another of your workers also edited; check it before merging and serialize or reconcile those.
 // Errors thrown by leo methods have a boolean retryable property.
 declare function print(...values: unknown[]): void;"#;
 
@@ -201,7 +214,8 @@ fn tool_definition(settings: &Settings) -> Value {
         "description": format!(
             "Run a short JavaScript program to coordinate workers. Skip leo_run and delegation for trivial \
              or single-step tasks. Favor read-heavy delegation over parallel writes. For long jobs, delegate \
-             and return the ids, then wait in a later call. Filter and merge results in JavaScript. Returned \
+             and return the ids, then wait in a later call. Filter and merge results in JavaScript. Check each result's overlaps \
+             before merging workers that edited files. Returned \
              text and print() output share a {RETURN_CAP}-byte cap. JavaScript has no filesystem or network access.\n\n{api}\n\n\
              Example:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({{ task: `List TODOs in ${{f}} as file:line. Read only that file. The lead will compare the list to rg -n TODO.`, tier: \"small\" }}));\n\
              const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${{r.id}}: ${{r.status}}`).join(\"\\n\");"
@@ -394,12 +408,30 @@ fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
     });
     let fin = t.final_text.as_deref().or(failure.map(|i| i.text.as_str())).map(|text| worker_excerpt(text, cap));
     let mut out = json!({"id": id, "name": t.name, "status": status, "final": fin, "retryable": retryable});
+    let mut touched: Vec<String> = t.touched_paths.iter().take(TOUCHED_CAP).cloned().collect();
+    if t.touched_paths.len() > TOUCHED_CAP {
+        touched.push(format!("+{} more", t.touched_paths.len() - TOUCHED_CAP));
+    }
+    out["touched"] = json!(touched);
+    out["overlaps"] = json!(overlaps(st, t));
     // An isolated worker's worktree directory is named after its branch.
     if let Some(name) = t.cwd.as_deref().and_then(|c| std::path::Path::new(c).file_name()) {
         out["branch"] = format!("leo/{}", name.to_string_lossy()).into();
     }
     if let Some(v) = json.then(|| t.final_text.as_deref().and_then(parse_json)).flatten() {
         out["json"] = v;
+    }
+    out
+}
+
+/// Paths this worker edited that another worker of the same lead also edited.
+fn overlaps(st: &State, t: &Thread) -> Vec<Value> {
+    let Some(lead) = t.parent.as_deref() else { return vec![] };
+    let mut out = vec![];
+    for path in &t.touched_paths {
+        for other in st.children(lead).filter(|o| o.id != t.id && o.touched_paths.contains(path)) {
+            out.push(json!({"path": path, "with": other.name}));
+        }
     }
     out
 }
@@ -549,6 +581,16 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
         )?;
         let (c, t) = (core.clone(), thread.to_string());
         g.set(
+            "__send",
+            host(Box::new(move |v| {
+                let id = v["id"].as_str().unwrap_or_default();
+                owned_child(&c, &t, id)?;
+                c.steer(id, v["text"].as_str().unwrap_or_default())?;
+                Ok(Value::Null)
+            })),
+        )?;
+        let (c, t) = (core.clone(), thread.to_string());
+        g.set(
             "__cancel",
             host(Box::new(move |v| {
                 let id = v.as_str().unwrap_or_default();
@@ -594,6 +636,7 @@ const leo = Object.freeze({
   wait: (id, seconds, o) => __call(__wait, { ids: [id], ...__opts(seconds, o) })[0],
   waitAll: (ids, seconds, o) => __call(__wait, { ids, ...__opts(seconds, o) }),
   status: (id) => __call(__status, id),
+  send: (id, text) => { __call(__send, { id, text }); },
   cancel: (id) => { __call(__cancel, id); },
 });
 const print = (...xs) => __print(xs.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' '));
@@ -635,6 +678,70 @@ mod tests {
         let t = core.new_thread(&p, Provider::Claude, "default", None);
         core.edit(&t, |th| th.depth = depth);
         t
+    }
+
+    fn worker_of(c: &Arc<Core>, lead: &str, paths: &[&str]) -> String {
+        let project = c.lock().thread(lead).unwrap().project.clone();
+        let w = c.new_thread(&project, Provider::Codex, "default", Some(lead));
+        c.edit(&w, |t| t.touched_paths = paths.iter().map(|p| p.to_string()).collect());
+        w
+    }
+
+    #[test]
+    fn status_lists_touched_paths_and_overlaps_with_sibling_workers() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let (a, b, solo) = (worker_of(&c, &lead, &["src/a.rs", "src/b.rs"]), worker_of(&c, &lead, &["src/b.rs"]), worker_of(&c, &lead, &["z.rs"]));
+        let b_name = c.lock().thread(&b).unwrap().name.clone();
+        let r: Value = serde_json::from_str(&run(&c, &lead, &format!("return leo.status('{a}')")).unwrap()).unwrap();
+        assert_eq!(r["touched"], json!(["src/a.rs", "src/b.rs"]));
+        assert_eq!(r["overlaps"], json!([{"path": "src/b.rs", "with": b_name}]));
+        let all: Value = serde_json::from_str(&run(&c, &lead, &format!("return leo.waitAll(['{b}', '{solo}'])")).unwrap()).unwrap();
+        assert_eq!(all[0]["overlaps"].as_array().unwrap().len(), 1);
+        assert_eq!(all[1]["overlaps"], json!([]));
+        let many: Vec<String> = (0..35).map(|i| format!("f{i}.rs")).collect();
+        c.edit(&solo, |t| t.touched_paths = many.clone());
+        let r: Value = serde_json::from_str(&run(&c, &lead, &format!("return leo.status('{solo}')")).unwrap()).unwrap();
+        let touched = r["touched"].as_array().unwrap();
+        assert_eq!((touched.len(), touched[30].as_str()), (31, Some("+5 more")));
+        assert!(tool_definition(&Settings::default())["description"].as_str().unwrap().contains("overlaps"));
+    }
+
+    #[test]
+    fn send_reaches_only_your_own_workers() {
+        let (c, _dir) = core();
+        let (lead, other) = (parent(&c, 0), parent(&c, 0));
+        let (mine, theirs) = (worker_of(&c, &lead, &[]), worker_of(&c, &other, &[]));
+        c.update(|st| st.settings.codex.enabled = false);
+        let refused = format!("try {{ leo.send('{theirs}', 'hi') }} catch (e) {{ return e.message }}");
+        assert!(run(&c, &lead, &refused).unwrap().contains("not one of your workers"));
+        assert!(run(&c, &lead, "try { leo.send('gone', 'hi') } catch (e) { return e.message }").unwrap().contains("not one of your workers"));
+        assert_eq!(run(&c, &lead, &format!("leo.send('{mine}', 'also check b.rs')")).unwrap(), "undefined");
+        assert_eq!(c.lock().thread(&mine).unwrap().items[0].text, "Codex is turned off in Settings", "an idle worker takes a normal send");
+        assert!(c.lock().thread(&theirs).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn claude_config_carries_leo_and_the_code_graph_independently() {
+        let leo = json!({"type": "http"});
+        let graph = json!({"command": "codegraph", "args": ["serve", "--mcp"]});
+        let both = claude_mcp_json(Some(leo.clone()), Some(graph.clone()));
+        assert_eq!(both["mcpServers"], json!({"leo": leo, "codegraph": graph}));
+        assert_eq!(claude_mcp_json(None, Some(graph.clone()))["mcpServers"], json!({"codegraph": graph}));
+        assert_eq!(claude_mcp_json(Some(leo.clone()), None)["mcpServers"], json!({"leo": leo}));
+    }
+
+    #[test]
+    fn worker_config_file_holds_only_the_code_graph() {
+        let (c, _dir) = core();
+        let dir = TestDir::new();
+        start(&c, dir.0.clone()).unwrap();
+        let graph = json!({"command": "codegraph", "args": []});
+        let text = |leo| std::fs::read_to_string(c.mcp.get().unwrap().claude_config_file("w", leo, Some(graph.clone())).unwrap()).unwrap();
+        let worker: Value = serde_json::from_str(&text(false)).unwrap();
+        assert_eq!(worker["mcpServers"], json!({"codegraph": graph}));
+        let lead: Value = serde_json::from_str(&text(true)).unwrap();
+        assert!(lead["mcpServers"]["leo"]["headers"]["Authorization"].as_str().unwrap().starts_with("Bearer "));
     }
 
     #[test]
@@ -959,7 +1066,7 @@ mod tests {
         let (c, _dir) = core();
         let dir = TestDir::new();
         start(&c, dir.0.clone()).unwrap();
-        let path = c.mcp.get().unwrap().claude_config_file("t1").unwrap();
+        let path = c.mcp.get().unwrap().claude_config_file("t1", true, None).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);
