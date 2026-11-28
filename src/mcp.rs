@@ -33,6 +33,10 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    pub fn revoke(&self, thread: &str, workers: &[String]) {
+        self.tokens.lock().unwrap().retain(|_, id| id != thread && !workers.contains(id));
+    }
+
     fn token_for(&self, thread: &str) -> String {
         let mut map = self.tokens.lock().unwrap();
         if let Some((tok, _)) = map.iter().find(|(_, t)| *t == thread) {
@@ -298,6 +302,14 @@ fn delegate(
         if st.children(parent).filter(|c| c.busy()).count() >= max_workers {
             return Err(HostError {
                 message: format!("at most {max_workers} workers can run at once; wait for one first"),
+                retryable: true,
+            });
+        }
+        let busy = st.threads.iter().filter(|t| t.busy()).count();
+        let max_procs = st.settings.max_procs;
+        if busy >= max_procs {
+            return Err(HostError {
+                message: format!("leo is already running {busy} agents (limit {max_procs}); wait for one to finish"),
                 retryable: true,
             });
         }
@@ -716,6 +728,21 @@ mod tests {
     }
 
     #[test]
+    fn delegation_respects_app_wide_limit() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let other = parent(&c, 0);
+        c.update(|st| {
+            st.settings.max_procs = 2;
+            st.thread_mut(&lead).unwrap().status = Status::WaitingApproval;
+            st.thread_mut(&other).unwrap().status = Status::Stopping;
+        });
+        let result = run(&c, &lead, "try { leo.delegate({task: 'x'}) } catch (e) { return [e.message, e.retryable] }").unwrap();
+        let err: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(err, json!(["leo is already running 2 agents (limit 2); wait for one to finish", true]));
+    }
+
+    #[test]
     fn delegation_keys_reuse_only_live_workers_of_the_same_lead() {
         let (c, dir) = core();
         let lead = parent(&c, 0);
@@ -834,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn http_rejects_unknown_token() {
+    fn http_rejects_revoked_token() {
         let (c, _dir) = core();
         let dir = TestDir::new();
         start(&c, dir.0.clone()).unwrap();
@@ -842,11 +869,18 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);
-        let port = c.mcp.get().unwrap().port;
+        let endpoint = c.mcp.get().unwrap();
+        let token = endpoint.token_for("t1");
+        let worker_token = endpoint.token_for("worker");
+        let other_token = endpoint.token_for("other");
+        endpoint.revoke("t1", &["worker".into()]);
+        assert!(endpoint.thread_for(Some(&format!("Bearer {worker_token}"))).is_none());
+        assert_eq!(endpoint.thread_for(Some(&format!("Bearer {other_token}"))).as_deref(), Some("other"));
+        let port = endpoint.port;
         use std::io::{Read, Write};
         let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
-        write!(s, "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer nope\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        write!(s, "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         assert!(out.starts_with("HTTP/1.1 401"), "{out}");
