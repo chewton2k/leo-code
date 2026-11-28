@@ -477,6 +477,7 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
     }
     if v["method"] == "account/rateLimits/updated" {
         if let Some(limits) = primary_limits(&v["params"]["rateLimits"]["primary"]) {
+            core.usage_warn("Codex", "primary", limits.used_percent, limits.resets_at);
             core.update(|st| st.codex_limits = Some(limits));
         }
         return;

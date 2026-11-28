@@ -679,6 +679,12 @@ impl App {
                 }
             }
         }
+        for text in self.core.take_usage_warnings() {
+            if settings.notify && !focused {
+                notify("Plan usage", &text);
+            }
+            self.toast(text);
+        }
         let want_awake = settings.keep_awake && !busy.is_empty();
         if want_awake && self.awake.is_none() {
             // caffeinate exits by itself if leo dies (-w), so it can never outlive us.

@@ -310,6 +310,8 @@ pub struct Settings {
     pub max_workers: usize,
     /// Codex plan percentage at which small and medium work moves to Claude; 0 never moves it.
     pub codex_fallback: u8,
+    /// Plan percentage at which to warn once per window; 0 never warns.
+    pub usage_warn: u8,
     pub claude: ProviderPrefs,
     pub codex: ProviderPrefs,
     /// Lead Claude threads ask for the 1-hour prompt cache instead of 5 minutes.
@@ -352,6 +354,7 @@ impl Default for Settings {
             idle_minutes: 10,
             max_workers: 4,
             codex_fallback: 90,
+            usage_warn: 90,
             claude: ProviderPrefs::default(),
             codex: ProviderPrefs::default(),
             lead_cache_1h: true,

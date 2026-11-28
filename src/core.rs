@@ -2,7 +2,7 @@ use crate::state::*;
 use crate::store::Store;
 use crate::{claude, codex};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -84,6 +84,8 @@ pub struct Core {
     started: Mutex<HashMap<String, (u64, Instant, Usage)>>,
     /// (receiver, path) -> when a peer notice about it was last steered in. Locked innermost.
     peer_notes: Mutex<HashMap<(String, String), Instant>>,
+    /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
+    usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
 }
 
 impl Core {
@@ -136,9 +138,27 @@ impl Core {
             lines: Mutex::new(HashMap::new()),
             started: Mutex::new(HashMap::new()),
             peer_notes: Mutex::new(HashMap::new()),
+            usage_warned: Mutex::default(),
         });
         claude::start_reaper(&core);
         core
+    }
+
+    /// Queue one warning when a plan window first reaches `usage_warn` percent; `window` + `resets_at` name the window.
+    pub fn usage_warn(&self, who: &str, window: &str, percent: f64, resets_at: Option<i64>) {
+        let at = self.lock().settings.usage_warn;
+        let mut warned = self.usage_warned.lock().unwrap_or_else(|e| e.into_inner());
+        if at == 0 || percent < f64::from(at) || !warned.0.insert(format!("{who}:{window}:{}", resets_at.unwrap_or(0))) {
+            return;
+        }
+        let resets = resets_at.map(|t| format!(" — resets {}", reset_label(t))).unwrap_or_default();
+        warned.1.push(format!("{who} plan at {}%{resets}", percent.round()));
+        drop(warned);
+        (self.repaint)();
+    }
+
+    pub fn take_usage_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut self.usage_warned.lock().unwrap_or_else(|e| e.into_inner()).1)
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
@@ -1230,6 +1250,13 @@ pub(crate) fn clock(at: i64) -> String {
     format!("{}:{:02}", tm.tm_hour, tm.tm_min)
 }
 
+/// Local `6:02 AM` of a unix time, with the weekday when it is more than half a day away.
+fn reset_label(at: i64) -> String {
+    let tm = local_tm(at);
+    let day = if at - unix_now() > 43_200 { ["Sun ", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat "][tm.tm_wday as usize % 7] } else { "" };
+    format!("{day}{}:{:02} {}", (tm.tm_hour + 11) % 12 + 1, tm.tm_min, if tm.tm_hour < 12 { "AM" } else { "PM" })
+}
+
 fn local_tm(at: i64) -> libc::tm {
     // SAFETY: localtime_r only writes the zeroed struct it is given.
     unsafe {
@@ -2238,6 +2265,22 @@ pub(crate) mod tests {
         });
         let turn = core.lock().thread(id).unwrap().turn;
         turn
+    }
+
+    #[test]
+    fn usage_warning_fires_once_per_window() {
+        let dir = TestDir::new();
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let warn = |pct: f64, reset: i64| {
+            core.usage_warn("Codex", "primary", pct, Some(reset));
+            core.take_usage_warnings()
+        };
+        assert!(warn(80.0, 100).is_empty());
+        assert_eq!(warn(92.0, 100), ["Codex plan at 92% — resets ".to_string() + &reset_label(100)]);
+        assert!(warn(95.0, 100).is_empty());
+        assert_eq!(warn(91.0, 200).len(), 1);
+        core.update(|st| st.settings.usage_warn = 0);
+        assert!(warn(99.0, 300).is_empty());
     }
 
     #[test]

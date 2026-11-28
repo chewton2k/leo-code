@@ -253,6 +253,9 @@ fn control_response(request: &str, response: Value) -> Value {
 }
 
 fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
+    for (window, percent, resets_at) in rate_windows(v) {
+        core.usage_warn("Claude", &window, percent, resets_at);
+    }
     let (turn, ready) = {
         let active = proc.turn.lock().unwrap();
         (active.number, active.ready)
@@ -408,6 +411,16 @@ pub enum Ev {
     ContextTokens(u64),
     Compacted { pre: u64, post: u64 },
     Result { text: Option<String>, error: Option<String> },
+}
+
+/// (window, percent used, reset unix seconds) of a `rate_limit_event`; `utilization` is a 0..1 fraction.
+fn rate_windows(v: &Value) -> Vec<(String, f64, Option<i64>)> {
+    let info = &v["rate_limit_info"];
+    let one = |name: &str, w: &Value| Some((name.to_string(), w["utilization"].as_f64()? * 100.0, w["resetsAt"].as_i64()));
+    match info["unifiedWindows"].as_object() {
+        Some(ws) => ws.iter().filter_map(|(name, w)| one(name, w)).collect(),
+        None => one(info["rateLimitType"].as_str().unwrap_or_default(), info).into_iter().collect(),
+    }
 }
 
 /// Normalize one stream-json line into zero or more events.
@@ -682,6 +695,17 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, Ev::Permission { name, .. } if name == "Bash")));
         assert!(evs.iter().any(|e| matches!(e, Ev::ToolResult { .. })));
         assert!(matches!(evs.last(), Some(Ev::Result { error: None, text: Some(_) })));
+    }
+
+    #[test]
+    fn rate_limit_event_carries_utilization_per_window() {
+        let v: Value = serde_json::from_str(include_str!("../tests/fixtures/claude_rate_limit.jsonl")).unwrap();
+        let mut ws = rate_windows(&v);
+        ws.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(ws.len(), 2);
+        assert_eq!((ws[0].0.as_str(), ws[0].1.round(), ws[0].2), ("five_hour", 32.0, Some(1_795_884_600)));
+        assert_eq!((ws[1].0.as_str(), ws[1].1.round(), ws[1].2), ("seven_day", 77.0, Some(1_796_040_000)));
+        assert!(rate_windows(&json!({"type": "result"})).is_empty());
     }
 
     #[test]
