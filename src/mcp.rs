@@ -142,6 +142,7 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
             "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "leo", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": "Use leo_run to hand self-contained subtasks to worker agents in parallel; one script can delegate, wait and summarize.",
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": [tool_definition(&core.lock().settings)]})),
@@ -203,6 +204,8 @@ fn tool_definition(settings: &Settings) -> Value {
              const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${{r.id}}: ${{r.status}}`).join(\"\\n\");"
         ),
         "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "description": "JavaScript function body; use `return` for the result"}}, "required": ["code"]},
+        // Claude Code defers MCP tools behind tool search; delegation is leo's core move, so keep it loaded.
+        "_meta": {"anthropic/alwaysLoad": true},
     })
 }
 
