@@ -742,9 +742,41 @@ impl App {
                         }
                         _ => {
                 section(ui, "About", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "leo", &format!("Version {}", env!("CARGO_PKG_VERSION"))), |ui| {
-                        blot(ui, 18.0, p().text);
+                    let result = match self.updates.as_ref().map(|watch| &watch.state) {
+                        None => "Update checks are disabled".into(),
+                        Some(UpdateState::Checking) => "Checking for updates…".into(),
+                        Some(UpdateState::Checked(Err(_))) => "Update check failed".into(),
+                        Some(UpdateState::Checked(Ok(Outcome::Current))) => "Up to date".into(),
+                        Some(UpdateState::Checked(Ok(Outcome::Available(version)))) => format!("Update available · {version}"),
+                        Some(UpdateState::Checked(Ok(Outcome::Ready(version, _)))) => format!("Restart to update to leo {version}"),
+                    };
+                    let version = format!("Version {} · {result}", env!("CARGO_PKG_VERSION"));
+                    setting(ui, true, |ui| label_with_note(ui, "Updates", &version), |ui| {
+                        if let Some(watch) = &mut self.updates {
+                            if let UpdateState::Checked(Ok(Outcome::Ready(_, bundle))) = &watch.state {
+                                if ui.button("Restart").clicked() {
+                                    let bundle = bundle.clone();
+                                    self.restart_into(ui.ctx(), bundle);
+                                }
+                                return;
+                            }
+                            let checked = matches!(&watch.state, UpdateState::Checked(_));
+                            if ui.add_enabled(checked, egui::Button::new("Check now")).clicked() && watch.check.try_send(()).is_ok() {
+                                watch.state = UpdateState::Checking;
+                            }
+                            if matches!(&watch.state, UpdateState::Checked(Ok(Outcome::Available(_)))) {
+                                ui.hyperlink_to("View release", update::RELEASES);
+                            }
+                        }
                     });
+                    let mut prefs = self.core.lock().settings.clone();
+                    let saved = prefs.auto_update;
+                    setting(ui, false, |ui| label_with_note(ui, "Install updates automatically", ""), |ui| {
+                        ui.add_enabled_ui(update::enabled(), |ui| switch(ui, "Install updates automatically", &mut prefs.auto_update));
+                    });
+                    if prefs.auto_update != saved {
+                        self.core.save_settings(prefs);
+                    }
                     let dir = crate::store::Store::default_dir();
                     setting(
                         ui,

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")/.."
-binary=target/release/leo-code
+binary=${1:-target/release/leo-code}
 contents=target/leo.app/Contents
 
 if [[ ! -f "$binary" ]]; then

@@ -2,10 +2,12 @@ use crate::core::Core;
 use crate::git::FileChange;
 use crate::state::*;
 use crate::theme::*;
+use crate::update::{self, Outcome};
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as icon;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 mod changes;
@@ -40,6 +42,17 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
 ];
 
 type Job<T> = Arc<Mutex<Option<T>>>;
+
+enum UpdateState {
+    Checking,
+    Checked(std::io::Result<Outcome>),
+}
+
+struct UpdateWatch {
+    check: mpsc::SyncSender<()>,
+    results: mpsc::Receiver<UpdateState>,
+    state: UpdateState,
+}
 
 fn spawn_job<T: Send + 'static>(ctx: &egui::Context, run: impl FnOnce() -> T + Send + 'static) -> Job<T> {
     let slot = Job::default();
@@ -109,6 +122,8 @@ pub struct App {
     terminal_job: Option<(String, Job<crate::terminal::Terminal>)>,
     quitting: bool,
     first_frame: bool,
+    updates: Option<UpdateWatch>,
+    restart: Arc<Mutex<Option<PathBuf>>>,
     shot: Option<String>,
     /// Frame the last screenshot request went out; resent if no image comes back.
     shot_sent: Option<u64>,
@@ -121,7 +136,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(core: Arc<Core>, lock: std::fs::File) -> Self {
+    pub fn new(core: Arc<Core>, lock: std::fs::File, restart: Arc<Mutex<Option<PathBuf>>>) -> Self {
         let st = core.lock();
         let settings = st.settings.clone();
         let thread = st.threads.iter().rev().find(|t| t.parent.is_none()).map(|t| t.id.clone());
@@ -178,6 +193,8 @@ impl App {
             terminal_job: None,
             quitting: false,
             first_frame: true,
+            updates: None,
+            restart,
             shot: std::env::var("LEO_SHOT").ok(),
             shot_sent: None,
             ui_passes: 0,
@@ -535,6 +552,21 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.first_frame && ctx.cumulative_frame_nr() > 0 && self.updates.is_none() && update::enabled() {
+            self.start_updates(ctx);
+        }
+        if let Some(watch) = &mut self.updates
+            && let Some(state) = watch.results.try_iter().last()
+        {
+            let ready = match &state {
+                UpdateState::Checked(Ok(Outcome::Ready(version, bundle))) => Some((version.clone(), bundle.clone())),
+                _ => None,
+            };
+            watch.state = state;
+            if let Some((version, bundle)) = ready {
+                self.toast_with_action(format!("leo {version} is ready — restart to update"), "Restart", ToastAction::Restart(bundle));
+            }
+        }
         // AppKit resets the buttons on resize and full screen; re-place them every frame (cheap).
         crate::mac::place_traffic_lights(20.0, 30.0);
         if std::env::var("LEO_SIZE").is_ok() && self.first_frame {
@@ -621,6 +653,9 @@ impl eframe::App for App {
         }
         if self.first_frame {
             self.first_frame = false;
+            if update::enabled() {
+                ctx.request_repaint();
+            }
             if let Some(t0) = std::env::var("LEO_T0").ok().and_then(|v| v.parse::<u128>().ok()) {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
                 eprintln!("leo: first frame {:.1} ms after launch", (now.saturating_sub(t0)) as f64 / 1e6);
@@ -637,6 +672,38 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn start_updates(&mut self, ctx: &egui::Context) {
+        let (check, requests) = mpsc::sync_channel(1);
+        let (report, results) = mpsc::channel();
+        let core = self.core.clone();
+        let ctx = ctx.clone();
+        self.updates = Some(UpdateWatch { check, results, state: UpdateState::Checking });
+        std::thread::spawn(move || loop {
+            if report.send(UpdateState::Checking).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+            let result = update::check(|| core.lock().settings.auto_update);
+            if let Err(error) = &result {
+                core.log_event("update_failed", "", serde_json::json!({ "error": error.to_string() }));
+            }
+            let ready = matches!(&result, Ok(Outcome::Ready(..)));
+            if report.send(UpdateState::Checked(result)).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+            if ready || requests.recv_timeout(Duration::from_secs(6 * 3600)) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                break;
+            }
+        });
+    }
+
+    fn restart_into(&mut self, ctx: &egui::Context, bundle: PathBuf) {
+        *self.restart.lock().unwrap() = Some(bundle);
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.shot.clone() else { return };
         if let Some(write) = &self.shot_write {

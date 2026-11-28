@@ -335,6 +335,7 @@ pub struct Settings {
     pub notify: bool,
     /// Keep the Mac awake while any agent works.
     pub keep_awake: bool,
+    pub auto_update: bool,
     /// Close idle agent processes after this many minutes; their next message resumes them.
     pub idle_minutes: u64,
     /// Most workers one thread may run at once.
@@ -386,6 +387,7 @@ impl Default for Settings {
             theme: "system".into(),
             notify: true,
             keep_awake: true,
+            auto_update: true,
             idle_minutes: 10,
             max_workers: 4,
             codex_fallback: 90,

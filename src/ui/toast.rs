@@ -10,6 +10,7 @@ pub(super) struct Toast {
 
 pub(super) enum ToastAction {
     OpenThread(String),
+    Restart(PathBuf),
 }
 
 impl Toast {
@@ -73,14 +74,18 @@ impl App {
             });
 
         if let Some(index) = clicked {
-            if let Some((_, ToastAction::OpenThread(id))) = self.toasts.remove(index).action {
-                let project = self.core.lock().thread(&id).map(|thread| thread.project.clone());
-                if let Some(project) = project {
-                    self.select_project(project);
-                    self.thread = Some(id);
-                    self.show_settings = false;
-                    self.show_shortcuts = false;
+            match self.toasts.remove(index).action {
+                Some((_, ToastAction::OpenThread(id))) => {
+                    let project = self.core.lock().thread(&id).map(|thread| thread.project.clone());
+                    if let Some(project) = project {
+                        self.select_project(project);
+                        self.thread = Some(id);
+                        self.show_settings = false;
+                        self.show_shortcuts = false;
+                    }
                 }
+                Some((_, ToastAction::Restart(bundle))) => self.restart_into(ctx, bundle),
+                None => {}
             }
             ctx.request_repaint();
         }
