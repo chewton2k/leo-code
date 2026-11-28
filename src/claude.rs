@@ -375,9 +375,14 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 core.log_event("compact", id, json!({"pre": pre, "post": post}));
                 core.edit_turn(id, turn, |t| {
                     t.context_tokens = post;
+                    t.compact_floor = post;
                     t.items.push(Item::new(Kind::Notice, format!("Compacted {} → {} tokens", kilo(pre), kilo(post))));
                 });
             }
+            Ev::Window(window) if window > 0 => {
+                core.edit_turn(id, turn, |t| t.context_window = window);
+            }
+            Ev::Window(_) => {}
             Ev::ContextTokens(tokens) => {
                 core.edit_turn(id, turn, |t| t.context_tokens = tokens);
             }
@@ -418,6 +423,8 @@ pub enum Ev {
     Permission { request: String, name: String, input: Value },
     Usage { input: u64, cached: u64, output: u64 },
     ContextTokens(u64),
+    /// The model's context window from the result's `modelUsage`; 0 when absent.
+    Window(u64),
     Compacted { pre: u64, post: u64 },
     Result { text: Option<String>, error: Option<String> },
 }
@@ -501,7 +508,9 @@ pub fn events(v: &Value) -> Vec<Ev> {
             let text = s("/result");
             let error = failed.then(|| failure_text(v, text.as_deref()));
             let tokens = |name: &str| v["usage"][name].as_u64().unwrap_or_default();
+            let window = v["modelUsage"].as_object().and_then(|m| m.values().filter_map(|u| u["contextWindow"].as_u64()).max());
             vec![
+                Ev::Window(window.unwrap_or_default()),
                 Ev::Usage {
                     input: tokens("input_tokens").saturating_add(tokens("cache_creation_input_tokens")),
                     cached: tokens("cache_read_input_tokens"),
@@ -728,7 +737,9 @@ mod tests {
     #[test]
     fn parses_result_usage() {
         let result = fixture().into_iter().find(|v| v["type"] == "result").unwrap();
-        assert_eq!(events(&result)[0], Ev::Usage { input: 24_757, cached: 77_826, output: 294 });
+        let evs = events(&result);
+        assert_eq!(evs[0], Ev::Window(1_000_000), "the window comes from modelUsage");
+        assert_eq!(evs[1], Ev::Usage { input: 24_757, cached: 77_826, output: 294 });
     }
 
     #[test]
@@ -816,6 +827,8 @@ mod tests {
             queue: vec![],
             last_active: 0,
             context_tokens: 0,
+            context_window: 0,
+            compact_floor: 0,
             touched_paths: vec![],
             scout: false,
             routed_note: None,

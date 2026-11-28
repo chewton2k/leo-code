@@ -337,6 +337,8 @@ impl Core {
                 queue: vec![],
                 last_active: 0,
                 context_tokens: 0,
+                context_window: 0,
+                compact_floor: 0,
                 touched_paths: vec![],
                 scout: false,
                 routed_note: None,
@@ -2393,6 +2395,22 @@ pub(crate) mod tests {
         let st = core.lock();
         assert_eq!((st.thread(&old).unwrap().resume_at, st.thread(&old).unwrap().resume_text.clone()), (None, None));
         assert_eq!(st.thread(&fresh).unwrap().resume_at, Some(now - 60));
+    }
+
+    #[test]
+    fn auto_compact_uses_the_reported_window_and_waits_after_a_compaction() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let mut settings = core.lock().settings.clone();
+        settings.auto_compact_pct = 50;
+        let mut t = core.lock().thread(&id).unwrap().summary();
+        t.provider = Provider::Claude;
+        t.model = "claude-opus-5-5".into();
+        assert_eq!(settings.compact_at(&t), Some(500_000), "table window until the provider reports one");
+        t.context_window = 200_000;
+        assert_eq!(settings.compact_at(&t), Some(100_000), "the reported window wins");
+        t.compact_floor = 150_000;
+        assert_eq!(settings.compact_at(&t), Some(170_000), "a big base prompt waits for another tenth of the window");
     }
 
     #[test]

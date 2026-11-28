@@ -189,6 +189,12 @@ pub struct Thread {
     /// Prompt size of the latest model call (input + cache read + cache write).
     #[serde(default)]
     pub context_tokens: u64,
+    /// The model's context window as the provider last reported it; 0 until known.
+    #[serde(default)]
+    pub context_window: u64,
+    /// Context left right after the last compaction, so a large base prompt doesn't compact every turn.
+    #[serde(default)]
+    pub compact_floor: u64,
     /// Files this thread edited, project-relative where possible; Bash writes are not seen.
     #[serde(default)]
     pub touched_paths: Vec<String>,
@@ -254,6 +260,8 @@ impl Thread {
             queue: self.queue.clone(),
             last_active: self.last_active,
             context_tokens: self.context_tokens,
+            context_window: self.context_window,
+            compact_floor: self.compact_floor,
             touched_paths: self.touched_paths.iter().take(50).cloned().collect(),
             scout: self.scout,
             routed_note: self.routed_note.clone(),
@@ -385,8 +393,10 @@ pub fn context_window(provider: Provider, model: &str) -> u64 {
 impl Settings {
     /// Token count at which `t` should auto-compact; `None` when off, or for a worker with workers excluded.
     pub fn compact_at(&self, t: &Thread) -> Option<u64> {
+        let window = if t.context_window > 0 { t.context_window } else { context_window(t.provider, &t.model) };
+        // After a compaction, wait for another tenth of the window before compacting again.
         (self.auto_compact_pct > 0 && (self.auto_compact_workers || !t.is_worker()))
-            .then(|| context_window(t.provider, &t.model) * u64::from(self.auto_compact_pct) / 100)
+            .then(|| (window * u64::from(self.auto_compact_pct) / 100).max(t.compact_floor + window / 10))
     }
 
     pub fn provider(&self) -> Provider {
@@ -542,6 +552,8 @@ mod tests {
                 queue: vec![],
                 last_active: 0,
                 context_tokens: 0,
+                context_window: 0,
+                compact_floor: 0,
                 touched_paths: vec![],
                 scout: false,
                 routed_note: None,
@@ -582,6 +594,8 @@ mod tests {
                 queue: vec![],
                 last_active: 0,
                 context_tokens: 0,
+                context_window: 0,
+                compact_floor: 0,
                 touched_paths: vec![],
                 scout: false,
                 routed_note: None,

@@ -408,6 +408,8 @@ mod tests {
             queue: vec![],
             last_active: 0,
             context_tokens: 0,
+            context_window: 0,
+            compact_floor: 0,
             touched_paths: vec![],
             scout: false,
             routed_note: None,

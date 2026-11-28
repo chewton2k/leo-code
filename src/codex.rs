@@ -305,6 +305,7 @@ pub fn compact(core: &Arc<Core>, id: &str, number: u64) -> Result<(), String> {
     // Codex does not report the new size; the next turn's usage sets it.
     core.edit_turn(id, number, |t| {
         t.context_tokens = 0;
+        t.compact_floor = 0;
         t.items.push(Item::new(Kind::Notice, "Compacted the earlier conversation"));
     });
     core.end_turn(id, number, TurnEnd::Completed(None));
@@ -672,7 +673,7 @@ pub enum Ev {
     Completed { id: String, text: Option<String>, detail: Option<String> },
     /// Files a fileChange item edits.
     Edited(Vec<String>),
-    Usage { input: u64, cached: u64, output: u64, context: Option<u64> },
+    Usage { input: u64, cached: u64, output: u64, context: Option<u64>, window: Option<u64> },
     TurnDone { status: String, error: Option<String>, final_text: Option<String> },
     Approval { request: String, title: String, detail: String, item: String, root: bool },
     Unsupported { request: Value },
@@ -737,6 +738,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 cached,
                 output,
                 context: p["tokenUsage"]["last"]["totalTokens"].as_u64(),
+                window: p["tokenUsage"]["modelContextWindow"].as_u64().or(p["modelContextWindow"].as_u64()),
             }]
         }
         "turn/completed" => {
@@ -827,8 +829,11 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             }
             return;
         }
-        Ev::Usage { input, cached, output, context } => core.edit_turn(id, number, |t| {
+        Ev::Usage { input, cached, output, context, window } => core.edit_turn(id, number, |t| {
             t.usage.add_cumulative([input, cached, output]);
+            if let Some(w) = window.filter(|w| *w > 0) {
+                t.context_window = w;
+            }
             if let Some(tokens) = context {
                 t.context_tokens = tokens;
             }
@@ -1159,7 +1164,7 @@ mod tests {
                 "last": {"totalTokens": 33, "inputTokens": 30, "cachedInputTokens": 10, "outputTokens": 3},
             }},
         });
-        assert_eq!(events(&v), vec![Ev::Usage { input: 100, cached: 20, output: 30, context: Some(33) }]);
+        assert_eq!(events(&v), vec![Ev::Usage { input: 100, cached: 20, output: 30, context: Some(33), window: None }]);
     }
 
     #[test]
@@ -1191,6 +1196,8 @@ mod tests {
             queue: vec![],
             last_active: 0,
             context_tokens: 0,
+            context_window: 0,
+            compact_floor: 0,
             touched_paths: vec![],
             scout: false,
             routed_note: None,

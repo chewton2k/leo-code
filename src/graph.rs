@@ -1,9 +1,10 @@
 // Blocking file scans: never call from the UI thread.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -11,6 +12,7 @@ const MAX_BYTES: u64 = 1 << 20;
 const MAX_FILES: usize = 50_000;
 const MAX_ROOTS: usize = 6;
 const RELIST: Duration = Duration::from_secs(30);
+const GIT_WAIT: Duration = Duration::from_secs(5);
 const SCAN_BYTES: u64 = 256 << 20;
 const SKIP: [&str; 15] = [".git", "node_modules", "target", "dist", "build", ".leo", "vendor", ".venv", "venv", "__pycache__", ".next", "Pods", ".build", "out", "coverage"];
 const SKIP_EXT: &[&str] = &["png", "jpg", "jpeg", "gif", "ico", "svg", "pdf", "woff", "woff2", "ttf", "eot", "lock", "map", "csv", "jsonl", "zip", "gz", "tar", "wasm", "bin", "exe", "dylib", "so", "a", "o", "rlib", "class", "jar"];
@@ -21,7 +23,7 @@ const MODS: &[&str] = &[
 const KW: &[(&str, &str)] = &[
     ("fn", "fn"), ("fun", "fn"), ("function", "fn"), ("func", "fn"), ("def", "fn"), ("defp", "fn"), ("defn", "fn"), ("sub", "fn"), ("proc", "fn"),
     ("method", "method"), ("class", "class"), ("actor", "class"), ("struct", "struct"), ("interface", "interface"), ("type", "type"), ("typealias", "type"),
-    ("enum", "enum"), ("trait", "trait"), ("impl", "impl"), ("protocol", "protocol"), ("extension", "extension"), ("module", "module"), ("defmodule", "module"),
+    ("enum", "enum"), ("union", "union"), ("trait", "trait"), ("impl", "impl"), ("protocol", "protocol"), ("extension", "extension"), ("module", "module"), ("defmodule", "module"),
     ("mod", "mod"), ("namespace", "namespace"), ("record", "record"), ("object", "object"), ("macro", "macro"), ("macro_rules", "macro"),
     ("defmacro", "macro"), ("let", "const"), ("const", "const"),
 ];
@@ -29,7 +31,7 @@ const KW: &[(&str, &str)] = &[
 const CTRL: &[&str] = &[
     "if", "else", "elif", "for", "while", "switch", "case", "match", "try", "catch", "finally", "return", "var", "use", "import", "from", "with", "do", "loop", "unless", "until", "when", "guard", "select", "defer", "throw", "yield",
     "await", "default", "end", "Some", "Ok", "Err", "None", "Self", "new", "describe", "it", "test", "useEffect", "func", "Args", "Returns", "Example", "Raises", "Yields", "using", "foreach", "lock", "synchronized", "super", "this",
-    "typeof", "sizeof",
+    "typeof", "sizeof", "typedef",
 ];
 const STOP: &[&str] = &[
     "the", "and", "for", "with", "that", "this", "from", "into", "are", "was", "were", "have", "has", "had", "you", "your", "not", "but", "can", "will", "would", "should", "could", "what", "when", "where", "which", "how", "why", "who",
@@ -56,6 +58,7 @@ pub struct Hit {
 // The path is the map key and the signature is re-read from the file on return, so a symbol stays small.
 struct Sym {
     name: Box<str>,
+    doc: Option<Box<str>>,
     kind: &'static str,
     line: u32,
     top: bool,
@@ -113,7 +116,7 @@ fn qident(s: &str) -> &str {
 }
 
 fn indent_of(line: &str) -> usize {
-    line.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum()
+    line.bytes().take_while(|b| matches!(b, b' ' | b'\t')).map(|b| if b == b'\t' { 4 } else { 1 }).sum()
 }
 
 fn skip_generic(s: &str) -> &str {
@@ -143,18 +146,18 @@ fn tail_ok(s: &str) -> bool {
 }
 
 fn keyword(mut t: &str, indent: usize) -> Option<(&'static str, &str)> {
-    loop {
+    let w = loop {
+        let w = ident(t);
         if t.starts_with("pub(") {
             t = t[t.find(')')? + 1..].trim_start();
         } else if t.starts_with('@') {
             t = t[t.find(char::is_whitespace)?..].trim_start();
-        } else if let Some(m) = MODS.iter().find(|m| t.strip_prefix(**m).is_some_and(|r| r.starts_with(' '))) {
-            t = t[m.len()..].trim_start();
+        } else if t[w.len()..].starts_with(' ') && MODS.contains(&w) {
+            t = t[w.len()..].trim_start();
         } else {
-            break;
+            break w;
         }
-    }
-    let w = ident(t);
+    };
     let mut kind = KW.iter().find(|k| k.0 == w)?.1;
     let rest = &t[w.len()..];
     if !rest.starts_with([' ', '<', '!', '*']) {
@@ -180,7 +183,7 @@ fn keyword(mut t: &str, indent: usize) -> Option<(&'static str, &str)> {
     if name.is_empty() {
         return None;
     }
-    if KW.iter().any(|k| k.0 == name) || MODS.contains(&name) {
+    if r[name.len()..].starts_with(' ') && (KW.iter().any(|k| k.0 == name) || MODS.contains(&name)) {
         return keyword(r, indent);
     }
     if matches!(kind, "module" | "class" | "namespace") {
@@ -215,15 +218,15 @@ fn mode(ext: &str) -> u8 {
 
 fn block<'a>(t: &'a str, indent: usize, after: &[&str], mode: u8) -> Option<(&'static str, &'a str)> {
     let first = ident(t);
-    let nl = after.iter().find(|l| !l.trim().is_empty());
-    let (next, nind) = (nl.map_or("", |l| l.trim()), nl.map_or(0, |l| indent_of(l)));
     let strict = mode < 3;
-    if mode == 0 || indent > if strict { 8 } else { 4 } || first.is_empty() || CTRL.contains(&first) || t.contains("=>") || has_word(t, "function") || next.starts_with('.') || t.matches('(').count() != t.matches(')').count() {
+    if mode == 0 || indent > if strict { 8 } else { 4 } || first.is_empty() || CTRL.contains(&first) {
         return None;
     }
+    let nl = after.iter().find(|l| !l.trim().is_empty());
+    let (next, nind) = (nl.map_or("", |l| l.trim()), nl.map_or(0, |l| indent_of(l)));
     let proto = mode == 2 && indent == 0 && t.ends_with(");");
     let open = t.ends_with('{') || next.starts_with('{') || proto || (!strict && (t.ends_with(':') || (nind > indent && !t.ends_with([',', '(', '[', '\\', '.', '+', '&', '|']))));
-    if !open {
+    if !open || t.contains("=>") || has_word(t, "function") || next.starts_with('.') || t.matches('(').count() != t.matches(')').count() {
         return None;
     }
     if let Some(i) = t.find('(') {
@@ -265,12 +268,88 @@ fn key<'a>(ext: &str, t: &'a str) -> Option<&'a str> {
     }
 }
 
+fn clip(s: &str) -> Option<Box<str>> {
+    let s = s.trim_matches(|c: char| c.is_whitespace() || "/*!#-".contains(c));
+    (!s.is_empty()).then(|| s.chars().take(120).collect::<String>().into())
+}
+
+// First line of the doc comment directly above line `i` (attributes and decorators skipped) or, in Python, of the docstring below it.
+fn doc_of(lines: &[&str], i: usize, py: bool) -> Option<Box<str>> {
+    if py && let Some(t) = lines.get(i + 1).map(|l| l.trim().trim_start_matches(['r', 'u', 'R'])) && let Some(q) = ["\"\"\"", "'''"].into_iter().find(|q| t.starts_with(q)) {
+        let first = t[3..].split(q).next().unwrap_or("");
+        let next = lines.get(i + 2).map_or("", |l| l.split(q).next().unwrap_or(""));
+        if let Some(d) = clip(if first.trim().is_empty() { next } else { first }) {
+            return Some(d);
+        }
+    }
+    let (mut j, mut best, mut blk) = (i, None, false);
+    while j > 0 {
+        let t = lines[j - 1].trim();
+        j -= 1;
+        if !blk && (t.starts_with("#[") || t.starts_with('@')) {
+            continue;
+        }
+        blk |= t.ends_with("*/") && !t.starts_with("//");
+        if !(blk || t.starts_with("//") || t.starts_with("--") || t == "#" || t.starts_with("# ")) {
+            break;
+        }
+        best = clip(t).or(best);
+        blk &= !t.starts_with("/*");
+    }
+    best
+}
+
+// C `typedef`: a one-line or function-pointer alias is named by its last identifier; an anonymous struct, union or enum body by the line that closes it. A named tag is left to `keyword`.
+fn typedef<'a>(t: &'a str, ind: usize, after: &[&'a str]) -> Option<&'a str> {
+    let r = t.strip_prefix("typedef ")?.trim_start();
+    let at = |s: &'a str| ident(s.trim_start_matches(['*', ' ']));
+    let n = if let (Some(i), false) = (r.find("(*"), r.contains('{')) {
+        at(&r[i + 2..])
+    } else if let Some(i) = r.rfind('}') {
+        at(&r[i + 1..])
+    } else if r.contains('{') || !r.ends_with(';') {
+        if r.split('{').next()?.split_whitespace().count() != 1 {
+            return None;
+        }
+        let l = after.iter().take(2000).find(|l| indent_of(l) == ind && l.trim_start().starts_with('}'))?;
+        at(&l.trim_start()[1..])
+    } else {
+        let head = r.split('(').next()?.trim_end_matches([';', ' ']);
+        head.rsplit(|c| !is_id(c)).next()?
+    };
+    (!n.is_empty()).then_some(n)
+}
+
+// Module-level constants: Python UPPER_CASE and a typed Go `const`; `go_member` is a line inside a Go `const (` or `var (` block.
+fn konst<'a>(ext: &str, t: &'a str, ind: usize) -> Option<&'a str> {
+    if ind > 0 {
+        return None;
+    }
+    let (n, rest) = match ext {
+        "go" => {
+            let r = t.strip_prefix("const ")?.trim_start();
+            (ident(r), r[ident(r).len()..].trim_start())
+        }
+        "py" => (ident(t), t[ident(t).len()..].trim_start()),
+        _ => return None,
+    };
+    let upper = n.len() > 1 && n.starts_with(char::is_uppercase) && n.chars().all(|c| c.is_uppercase() || c.is_ascii_digit() || c == '_');
+    let assign = (rest.starts_with(':') && rest.contains('=')) || (rest.starts_with('=') && !rest.starts_with("=="));
+    ((ext == "go" && !n.is_empty() && (assign || rest.starts_with(is_id))) || (upper && assign)).then_some(n)
+}
+
+fn go_member(t: &str) -> Option<&str> {
+    let n = ident(t);
+    let rest = t[n.len()..].trim_start();
+    (n != "_" && n.starts_with(|c: char| c.is_alphabetic() || c == '_') && (rest.is_empty() || rest.starts_with(|c| is_id(c) || "=,[*/".contains(c)))).then_some(n)
+}
+
 fn extract(ext: &str, text: &str) -> Vec<Sym> {
     let lines: Vec<&str> = text.lines().collect();
     let doc = matches!(ext, "md" | "markdown" | "mdx" | "adoc" | "asciidoc" | "rst");
     let data = matches!(ext, "json" | "yaml" | "yml" | "toml");
     let (m, docstrings) = (mode(ext), matches!(ext, "py" | "ex" | "exs"));
-    let (mut found, mut block_c, mut fence, mut quoted) = (Vec::new(), false, false, false);
+    let (mut found, mut block_c, mut fence, mut quoted, mut gb) = (Vec::new(), false, false, false, None::<usize>);
     for (i, line) in lines.iter().enumerate() {
         let (t, ind, after) = (line.trim(), indent_of(line), &lines[i + 1..]);
         if t.is_empty() || t.len() > 300 {
@@ -292,7 +371,19 @@ fn extract(ext: &str, text: &str) -> Vec<Sym> {
         } else if block_c || t.starts_with("/*") {
             block_c = !t.contains("*/");
         } else if !["//", "#", "--", ";", "*", "<!--", "\"", "'", "`"].iter().any(|p| t.starts_with(p)) {
-            if let Some((k, n)) = keyword(t.trim_start_matches('('), ind).or_else(|| block(t, ind, after, m)) {
+            let mut member = None;
+            if let Some(g) = gb {
+                if ind == 0 {
+                    gb = None;
+                } else if g == 0 || g == ind {
+                    member = go_member(t).inspect(|_| gb = Some(ind));
+                }
+            } else if ext == "go" && ind == 0 && t.strip_suffix('(').is_some_and(|h| matches!(h.trim_end(), "const" | "var")) {
+                gb = Some(0);
+            }
+            let td = (m == 2).then(|| typedef(t, ind, after)).flatten().map(|n| ("type", n));
+            let found_here = member.map(|n| ("const", n)).or(td).or_else(|| keyword(t.trim_start_matches('('), ind)).or_else(|| block(t, ind, after, m)).or_else(|| konst(ext, t, ind).map(|n| ("const", n)));
+            if let Some((k, n)) = found_here {
                 found.push((i, ind, k, n));
             }
         }
@@ -302,7 +393,8 @@ fn extract(ext: &str, text: &str) -> Vec<Sym> {
         found.retain(|f| f.1 == m);
         found.truncate(50);
     }
-    found.into_iter().map(|(i, ind, kind, name)| Sym { name: name.into(), kind, line: i as u32 + 1, top: ind == 0 }).collect()
+    let code = !doc && !data;
+    found.into_iter().map(|(i, ind, kind, name)| Sym { name: name.into(), doc: code.then(|| doc_of(&lines, i, ext == "py")).flatten(), kind, line: i as u32 + 1, top: ind == 0 }).collect()
 }
 
 fn admit(p: &str) -> bool {
@@ -327,10 +419,36 @@ fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
+// Stdout of `cmd`, or None if it fails or outlives `wait` (then it is killed and its reader thread left to end on its own).
+fn capped(mut cmd: Command, wait: Duration) -> Option<Vec<u8>> {
+    let mut c = cmd.stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
+    let mut out = c.stdout.take()?;
+    let rd = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out.read_to_end(&mut b);
+        b
+    });
+    let end = Instant::now() + wait;
+    loop {
+        match c.try_wait() {
+            Ok(Some(s)) if s.success() => return rd.join().ok(),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(2)),
+            Ok(None) => {
+                let _ = c.kill();
+                let _ = c.wait();
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn list(base: &Path) -> (Vec<String>, bool) {
-    let mut v: Vec<String> = match Command::new("git").arg("-C").arg(base).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).output() {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).split('\0').filter(|s| !s.is_empty()).map(String::from).collect(),
-        _ => {
+    let mut git = Command::new("git");
+    git.arg("--no-optional-locks").arg("-C").arg(base).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+    let mut v: Vec<String> = match capped(git, GIT_WAIT) {
+        Some(o) => String::from_utf8_lossy(&o).split('\0').filter(|s| !s.is_empty()).map(String::from).collect(),
+        None => {
             let mut v = Vec::new();
             walk(base, base, &mut v);
             v.sort();
@@ -398,9 +516,20 @@ impl Index {
         if full {
             self.files.retain(|p, _| live.contains(p.as_str()));
         }
-        let chunk = stale.len().div_ceil(4).max(1);
+        // Workers pull one file at a time so a few big files cannot leave the other threads idle.
+        let next = AtomicUsize::new(0);
         let fresh: Vec<(String, Entry)> = std::thread::scope(|s| {
-            let hs: Vec<_> = stale.chunks(chunk).map(|c| s.spawn(move || c.iter().map(|(p, k)| (p.clone(), load(base, p, *k))).collect::<Vec<_>>())).collect();
+            let hs: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut v = Vec::new();
+                        while let Some((p, k)) = stale.get(next.fetch_add(1, Relaxed)) {
+                            v.push((p.clone(), load(base, p, *k)));
+                        }
+                        v
+                    })
+                })
+                .collect();
             hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
         self.files.extend(fresh);
@@ -646,14 +775,21 @@ pub fn relevant(root: &str, task: &str, limit: usize) -> Vec<(String, f32, Vec<S
         };
         let (tot, nf) = ix.files.values().filter(|e| !e.syms.is_empty()).fold((0, 0), |a, e| (a.0 + e.syms.len(), a.1 + 1));
         let avg = (tot as f32 / nf.max(1) as f32).max(1.0);
-        let rows: Vec<(&String, &Entry, HashSet<String>, HashMap<String, u32>)> = ix
+        let rows: Vec<(&String, &Entry, HashSet<String>, HashMap<String, (u32, u32)>)> = ix
             .files
             .iter()
             .map(|(p, e)| {
-                let mut sc = HashMap::new();
-                for s in e.syms.iter().filter(|s| hit(&s.name)) {
-                    for w in words(&s.name).into_iter().filter(|w| tw.contains(w)) {
-                        *sc.entry(w).or_default() += 1;
+                let mut sc: HashMap<String, (u32, u32)> = HashMap::new();
+                for s in &e.syms {
+                    if hit(&s.name) {
+                        for w in words(&s.name).into_iter().filter(|w| tw.contains(w)) {
+                            sc.entry(w).or_default().0 += 1;
+                        }
+                    }
+                    if let Some(d) = s.doc.as_deref().filter(|d| hit(d)) {
+                        for w in words(d).into_iter().filter(|w| tw.contains(w)) {
+                            sc.entry(w).or_default().1 += 1;
+                        }
                     }
                 }
                 let pw = if hit(p) { words(p).into_iter().filter(|w| tw.contains(w)).collect() } else { HashSet::new() };
@@ -675,7 +811,8 @@ pub fn relevant(root: &str, task: &str, limit: usize) -> Vec<(String, f32, Vec<S
                 let mut s: f32 = tw
                     .iter()
                     .map(|w| {
-                        let tf = if pw.contains(w) { 2.0 } else { 0.0 } + sc.get(w).map_or(0.0, |&c| c.min(3) as f32);
+                        // Doc-comment words weigh between the path (2) and symbol names (1 each).
+                        let tf = if pw.contains(w) { 2.0 } else { 0.0 } + sc.get(w).map_or(0.0, |&(n, d)| n.min(3) as f32 + 1.5 * d.min(2) as f32);
                         let d = df.get(w.as_str()).copied().unwrap_or(1.0);
                         (1.0 + (n - d + 0.5) / (d + 0.5)).ln() * tf * 2.2 / (tf + 1.2 * norm)
                     })
@@ -702,11 +839,12 @@ pub fn relevant(root: &str, task: &str, limit: usize) -> Vec<(String, f32, Vec<S
                 let mut m: Vec<(bool, f32, usize, &Sym)> = e
                     .syms
                     .iter()
-                    .filter(|y| hit(&y.name))
+                    .filter(|y| hit(&y.name) || y.doc.as_deref().is_some_and(|d| hit(d)))
                     .filter_map(|y| {
                         let w = words(&y.name);
                         let k = w.iter().filter(|x| tw.contains(x)).count();
-                        (k > 0).then(|| (w.iter().any(|x| x == "test"), k as f32 / w.len() as f32, w.len(), y))
+                        let dk = y.doc.as_deref().filter(|d| hit(d)).map_or(0, |d| words(d).iter().filter(|x| tw.contains(x)).count().min(2));
+                        (k + dk > 0).then(|| (w.iter().any(|x| x == "test"), (k as f32 + 0.5 * dk as f32) / w.len().max(1) as f32, w.len(), y))
                     })
                     .collect();
                 m.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)).then(a.3.line.cmp(&b.3.line)));
@@ -788,7 +926,6 @@ pub fn repo_map(root: &str, budget_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     struct Tmp(std::path::PathBuf);
     impl Tmp {
@@ -886,6 +1023,58 @@ mod tests {
         assert_eq!(outl(&t, "a.cs"), ["namespace X.Y@1", "class A@3", "fn Go@5"]);
         assert_eq!(outl(&t, "b.md"), ["heading Title@1"]);
         assert_eq!(symbols(t.root(), "UsersController", 3)[0].name, "Admin::UsersController");
+    }
+
+    #[test]
+    fn c_typedefs_unions_and_function_pointers() {
+        let t = Tmp::new(&[("t.h", "typedef struct {\n    int a;\n} Header;\ntypedef union {\n  int i;\n} U;\ntypedef enum { A, B } Kind;\nunion Raw {\n};\ntypedef int parson_bool_t;\ntypedef struct json_object_t JSON_Object;\ntypedef void (*JSON_Free_Function)(void *);\ntypedef int (*JSON_Num)(double);\ntypedef struct Named {\n} Named;\n")]);
+        let want = ["type Header@1", "type U@4", "type Kind@7", "union Raw@8", "type parson_bool_t@10", "type JSON_Object@11", "type JSON_Free_Function@12", "type JSON_Num@13", "struct Named@14"];
+        assert_eq!(outl(&t, "t.h"), want);
+    }
+
+    #[test]
+    fn module_level_constants_and_keyword_named_methods() {
+        let t = Tmp::new(&[
+            ("a.py", "FG = 1\nCF: int = 2\nlower = 3\nTOKEN == 1\n    INNER = 1\nMAX_RETRIES = 3\n"),
+            ("a.go", "package p\nconst Single = 1\nconst Typed int = 2\nconst (\n\tA = iota\n\tB\n\tC Kind = 5\n)\nvar (\n\tErrX = errors.New(\"x\")\n\tcfg = Config{\n\t\tName: \"a\",\n\t}\n)\nfunc F() {\n}\n"),
+            ("a.rs", "impl Store {\n    pub fn open(p: &str) {}\n    fn default() {}\n    pub const fn k() {}\n}\n"),
+        ]);
+        assert_eq!(outl(&t, "a.py"), ["const FG@1", "const CF@2", "const MAX_RETRIES@6"]);
+        assert_eq!(outl(&t, "a.go"), ["const Single@2", "const Typed@3", "const A@5", "const B@6", "const C@7", "const ErrX@10", "const cfg@11", "fn F@15"]);
+        assert_eq!(outl(&t, "a.rs"), ["impl Store@1", "fn open@2", "fn default@3", "fn k@4"]);
+    }
+
+    #[test]
+    fn doc_comment_first_lines_are_captured() {
+        let d = |ext: &str, text: &str| extract(ext, text).iter().map(|s| s.doc.as_deref().unwrap_or("-").to_string()).collect::<Vec<_>>();
+        assert_eq!(d("rs", "/// First line.\n/// second\n#[derive(Debug)]\nstruct A;\n\nfn b() {}\n"), ["First line.", "-"]);
+        assert_eq!(d("js", "/**\n * Opens the thing.\n */\nfunction a() {}\n"), ["Opens the thing."]);
+        assert_eq!(d("go", "// Run does X.\nfunc Run() {}\n"), ["Run does X."]);
+        assert_eq!(d("py", "def f():\n    \"\"\"Docstring first.\n\n    more\n    \"\"\"\n# Above note\ndef g(): pass\n\ndef h(): pass\n"), ["Docstring first.", "Above note", "-"]);
+        assert_eq!(d("md", "# Title\n"), ["-"]);
+        assert_eq!(extract("rs", &format!("/// {}\nfn a() {{}}\n", "x".repeat(300)))[0].doc.as_ref().unwrap().len(), 120);
+    }
+
+    #[test]
+    fn relevant_uses_doc_comment_words() {
+        let mut files = vec![("src/zeta.rs".to_string(), "/// Retries failed uploads with exponential backoff.\nfn go() {}\n".to_string()), ("src/net.rs".to_string(), "fn upload_file() {}\n".to_string())];
+        files.extend((0..8).map(|i| (format!("src/m{i}.rs"), format!("fn item_{i}() {{}}\n"))));
+        let t = Tmp::new(&files.iter().map(|f| (f.0.as_str(), f.1.as_str())).collect::<Vec<_>>());
+        let got = relevant(t.root(), "exponential backoff for retries", 3);
+        assert!(got.iter().take(3).any(|f| f.0 == "src/zeta.rs"), "{got:?}");
+        assert_eq!(got[0].2[0].name, "go", "the symbol whose doc matched is listed");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_hung_command_is_killed_after_the_wait() {
+        let t = Instant::now();
+        let mut hang = Command::new("sleep");
+        hang.arg("30");
+        assert!(capped(hang, Duration::from_millis(100)).is_none() && t.elapsed() < Duration::from_secs(5));
+        let mut ok = Command::new("echo");
+        ok.arg("hi");
+        assert_eq!(capped(ok, GIT_WAIT).as_deref(), Some(&b"hi\n"[..]));
     }
 
     #[test]
