@@ -160,6 +160,8 @@ pub struct State {
     /// Agent process groups this app started: (pid, start time from `ps -o lstart=`).
     #[serde(default)]
     pub procs: Vec<(u32, String)>,
+    #[serde(default)]
+    pub settings: Settings,
     /// Codex models as (id, display name), from the app-server's `model/list`; kept so the
     /// picker can show them without starting Codex.
     #[serde(default)]
@@ -167,6 +169,28 @@ pub struct State {
     /// Latest Codex plan window, from `account/rateLimits/updated`. Not persisted.
     #[serde(skip)]
     pub codex_limits: Option<Limits>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// Model and effort a new thread starts with.
+    pub model: String,
+    pub effort: String,
+    /// "system", "light" or "dark".
+    pub theme: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { model: "claude-opus-5-5".into(), effort: "high".into(), theme: "system".into() }
+    }
+}
+
+impl Settings {
+    pub fn provider(&self) -> Provider {
+        if self.model.starts_with("claude") { Provider::Claude } else { Provider::Codex }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

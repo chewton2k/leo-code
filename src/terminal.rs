@@ -26,6 +26,13 @@ impl Terminal {
         Terminal { cwd: cwd.to_string(), focused: true, backend, events, error }
     }
 
+    /// Type a command into the shell, as if the user had.
+    pub fn run(&mut self, command: &str) {
+        if let Some(b) = &mut self.backend {
+            b.process_command(egui_term::BackendCommand::Write(format!("{command}\n").into_bytes()));
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui) {
         if let Ok((_, PtyEvent::Exit)) = self.events.try_recv() {
             self.backend = None;

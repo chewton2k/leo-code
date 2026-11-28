@@ -220,6 +220,13 @@ impl Core {
         });
     }
 
+    pub fn save_settings(&self, settings: Settings) {
+        self.update(|st| {
+            st.settings = settings;
+            self.store.save_meta(st);
+        });
+    }
+
     pub fn add_pid(&self, pid: u32) {
         let started = start_time(pid);
         self.update(|st| {

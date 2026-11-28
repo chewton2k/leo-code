@@ -14,6 +14,7 @@ libc = "0.2"
 rquickjs = "0.15"
 egui_commonmark = { version = "0.24", default-features = false }
 egui-phosphor = "0.13"
+egui_extras = { version = "0.35", default-features = false, features = ["svg"] }
 egui_term = { git = "https://github.com/Harzu/egui_term", rev = "31bbc7ab85" }
 
 [target.'cfg(target_os = "macos")'.dependencies]

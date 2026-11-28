@@ -16,6 +16,9 @@ pub struct App {
     provider: Provider,
     model: String,
     effort: String,
+    show_settings: bool,
+    providers: Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>,
+    terminal_cmd: Option<String>,
     focus_composer: bool,
     models_requested: bool,
     show_changes: bool,
@@ -38,6 +41,7 @@ pub struct App {
 impl App {
     pub fn new(core: Arc<Core>, lock: std::fs::File) -> Self {
         let st = core.lock();
+        let settings = st.settings.clone();
         let thread = st.threads.iter().rev().find(|t| t.parent.is_none()).map(|t| t.id.clone());
         let project =
             thread.as_ref().and_then(|t| st.thread(t)).map(|t| t.project.clone()).or_else(|| st.projects.first().map(|p| p.id.clone()));
@@ -48,9 +52,12 @@ impl App {
             project,
             thread,
             draft: String::new(),
-            provider: Provider::Claude,
-            model: "claude-opus-5-5".into(),
-            effort: "high".into(),
+            provider: settings.provider(),
+            model: settings.model.clone(),
+            effort: settings.effort.clone(),
+            show_settings: false,
+            providers: Default::default(),
+            terminal_cmd: None,
             focus_composer: true,
             models_requested: false,
             show_changes: false,
@@ -121,6 +128,10 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{KeyboardShortcut as K, Modifiers as M};
         let terminal_focused = self.terminal.as_ref().is_some_and(|t| t.focused);
+        let settings = ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::Comma)));
+        if settings {
+            self.toggle_settings();
+        }
         let (n, o, d, j, tick, enter, esc) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&K::new(M::COMMAND, Key::N)),
@@ -150,10 +161,19 @@ impl App {
         if enter {
             self.send();
         }
-        if esc && let Some(t) = &self.thread {
+        if esc && self.show_settings {
+            self.show_settings = false;
+        } else if esc && let Some(t) = &self.thread {
             if self.core.lock().thread(t).is_some_and(|t| t.busy()) {
                 self.core.stop(t);
             }
+        }
+    }
+
+    fn toggle_settings(&mut self) {
+        self.show_settings = !self.show_settings;
+        if self.show_settings {
+            check_providers(&self.providers);
         }
     }
 
@@ -286,7 +306,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.hot.clear();
         let ctx = ui.ctx().clone();
-        crate::theme::follow_system(&ctx);
+        let theme = self.core.lock().settings.theme.clone();
+        crate::theme::follow_system(&ctx, &theme);
         self.shortcuts(&ctx);
         self.sidebar(ui);
         if self.show_changes {
@@ -488,7 +509,7 @@ impl App {
                     (st.projects.clone(), st.threads.iter().map(|t| Thread { items: vec![], ..t.clone() }).collect())
                 };
                 let limits = self.core.lock().codex_limits.clone();
-                let footer = if limits.is_some() { 28.0 } else { 0.0 };
+                let footer = if limits.is_some() { 28.0 } else { 0.0 } + 40.0;
                 egui::ScrollArea::vertical().max_height(ui.available_height() - footer).auto_shrink(false).show(ui, |ui| {
                     for (i, proj) in projects.iter().enumerate() {
                         if i > 0 {
@@ -536,6 +557,16 @@ impl App {
                         ui.add(egui::Label::new(faint(format!(" used{reset}"))).truncate());
                     });
                 }
+                ui.add_space(4.0);
+                if row(ui, self.show_settings, 0.0, |ui| {
+                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::GEAR_SIX).color(p().faint)));
+                    ui.label(RichText::new("Settings").color(p().muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⌘,"));
+                })
+                .clicked()
+                {
+                    self.toggle_settings();
+                }
             });
     }
 
@@ -551,7 +582,12 @@ impl App {
             let emoji = t.name.split(' ').next().unwrap_or("");
             ui.label(RichText::new(emoji).color(if selected { p().text } else { p().muted })).on_hover_text(&t.name);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(t.provider.name()).font(mono(11.0)).color(if selected { p().muted } else { p().faint }));
+                ui.add(provider_logo(t.provider, 13.0).tint(if t.provider == Provider::Codex {
+                    if selected { p().muted } else { p().faint }
+                } else {
+                    Color32::WHITE
+                }))
+                .on_hover_text(t.provider.name());
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add(egui::Label::new(RichText::new(&t.title).color(if selected { p().text } else { p().muted })).truncate());
                 });
@@ -571,6 +607,10 @@ impl App {
     }
 
     fn main(&mut self, ui: &mut Ui) {
+        if self.show_settings {
+            self.settings_page(ui);
+            return;
+        }
         let Some(_) = &self.project else {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
@@ -618,7 +658,8 @@ impl App {
                     let emoji = t.name.split(' ').next().unwrap_or("");
                     ui.label(RichText::new(emoji).size(14.0).color(p().muted)).on_hover_text(&t.name);
                     let model = model_label(&self.core.lock(), &t.model);
-                    ui.label(tag(&format!("{} · {model} · {}", t.provider.name(), effort_label(t.effort.as_deref().unwrap_or("default")))));
+                    ui.add(provider_logo(t.provider, 13.0)).on_hover_text(t.provider.name());
+                    ui.label(tag(&format!("{model} · {}", effort_label(t.effort.as_deref().unwrap_or("default")))));
                     let u = &t.usage;
                     if u.input + u.cached + u.output > 0 {
                         let s = format!("{} in · {} cached · {} out", compact(u.input), compact(u.cached), compact(u.output));
@@ -859,6 +900,7 @@ impl App {
                         let st = self.core.lock();
                         let label = format!("{} · {}", model_label(&st, &t.model), effort_label(t.effort.as_deref().unwrap_or("default")));
                         drop(st);
+                        ui.add(provider_logo(t.provider, 14.0));
                         ui.label(tag(&label)).on_hover_text("Model and effort stay fixed for a thread, so its prompt cache keeps working");
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -891,11 +933,16 @@ impl App {
             (model_label(&st, &self.model), st.codex_models.clone())
         };
         let chip = |text: String| (RichText::new(text).color(p().text), ico(icon::CARET_DOWN).color(p().muted));
-        let menu = egui::containers::menu::MenuButton::new(chip(label)).ui(ui, |ui| {
+        let menu = egui::containers::menu::MenuButton::new((
+            provider_logo(self.provider, 14.0),
+            RichText::new(label).color(p().text),
+            ico(icon::CARET_DOWN).color(p().muted),
+        ))
+        .ui(ui, |ui| {
             ui.set_min_width(200.0);
             ui.label(RichText::new("Claude").size(12.0).color(p().faint));
             for (id, name) in CLAUDE_MODELS {
-                if ui.selectable_label(self.model == *id, *name).clicked() {
+                if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Claude, 14.0), *name))).clicked() {
                     self.provider = Provider::Claude;
                     self.model = id.to_string();
                 }
@@ -906,7 +953,7 @@ impl App {
                 ui.label(RichText::new("Loading models").color(p().faint));
             }
             for (id, name) in &codex {
-                if ui.selectable_label(self.model == *id, name).clicked() {
+                if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Codex, 14.0), name.as_str()))).clicked() {
                     self.provider = Provider::Codex;
                     self.model = id.clone();
                 }
@@ -1063,7 +1110,7 @@ impl App {
     }
 
     fn terminal_drawer(&mut self, ui: &mut Ui) {
-        let Some(path) = self.project_path() else { return };
+        let path = self.project_path().unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".into()));
         egui::Panel::bottom("terminal")
             .show_separator_line(false)
             .exact_size(220.0)
@@ -1072,6 +1119,9 @@ impl App {
             .show(ui, |ui| {
                 if self.terminal.as_ref().is_none_or(|t| t.cwd != path) {
                     self.terminal = Some(crate::terminal::Terminal::new(ui.ctx(), &path));
+                }
+                if let (Some(cmd), Some(t)) = (self.terminal_cmd.take(), &mut self.terminal) {
+                    t.run(&cmd);
                 }
                 ui.horizontal(|ui| {
                     ui.label(ico(icon::TERMINAL_WINDOW).color(p().faint));
@@ -1107,6 +1157,233 @@ impl App {
         } else {
             ctx.request_repaint();
         }
+    }
+}
+
+/// What each provider CLI reports about itself, read off the UI thread.
+#[derive(Clone, Default)]
+pub struct ProviderInfo {
+    pub installed: bool,
+    pub version: String,
+    pub signed_in: bool,
+    pub how: String,
+}
+
+fn cli(program: &str, args: &[&str]) -> Option<(bool, String)> {
+    let out = std::process::Command::new(program).args(args).env("PATH", crate::env::login_path()).output().ok()?;
+    let text = String::from_utf8_lossy(if out.stdout.is_empty() { &out.stderr } else { &out.stdout }).trim().to_string();
+    Some((out.status.success(), text))
+}
+
+fn check_providers(slot: &Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>) {
+    let slot = slot.clone();
+    std::thread::spawn(move || {
+        let version = |p: &str| cli(p, &["--version"]).map(|(_, v)| v.split_whitespace().next().unwrap_or("").to_string());
+        let mut claude =
+            ProviderInfo { installed: version("claude").is_some(), version: version("claude").unwrap_or_default(), ..Default::default() };
+        if let Some((_, json)) = cli("claude", &["auth", "status"]) {
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+            claude.signed_in = v["loggedIn"] == true;
+            claude.how = match v["authMethod"].as_str() {
+                Some("claude.ai") => "with your Claude plan".into(),
+                Some(m) => format!("with {m}"),
+                None => String::new(),
+            };
+        }
+        let mut codex = ProviderInfo {
+            installed: version("codex").is_some(),
+            version: cli("codex", &["--version"]).map(|(_, v)| v.split_whitespace().last().unwrap_or("").to_string()).unwrap_or_default(),
+            ..Default::default()
+        };
+        if let Some((ok, text)) = cli("codex", &["login", "status"]) {
+            codex.signed_in = ok && text.to_lowercase().contains("logged in");
+            codex.how = if text.contains("ChatGPT") {
+                "with ChatGPT".into()
+            } else if codex.signed_in {
+                "with an API key".into()
+            } else {
+                String::new()
+            };
+        }
+        *slot.lock().unwrap() = Some([claude, codex]);
+    });
+}
+
+/// A titled group of settings: one lifted panel, rows split by hairlines.
+fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
+    ui.add_space(24.0);
+    ui.label(RichText::new(title).size(13.0).color(p().faint));
+    ui.add_space(8.0);
+    Frame::new().fill(p().raised).shadow(lift()).corner_radius(14).inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        rows(ui);
+    });
+}
+
+/// One settings row: label (and an optional quiet line under it) left, controls right.
+fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    if !first {
+        let r = ui.cursor();
+        ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+    }
+    ui.horizontal(|ui| {
+        ui.set_min_height(56.0);
+        lead(ui);
+        ui.with_layout(Layout::right_to_left(Align::Center), right);
+    });
+}
+
+fn label_with_note(ui: &mut Ui, label: &str, note: &str) {
+    ui.vertical(|ui| {
+        ui.add_space(10.0);
+        ui.label(RichText::new(label).color(p().text));
+        if !note.is_empty() {
+            ui.label(RichText::new(note).size(12.0).color(p().faint));
+        }
+    });
+}
+
+impl App {
+    fn settings_page(&mut self, ui: &mut Ui) {
+        Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
+            ui.set_height(52.0);
+            ui.horizontal_centered(|ui| {
+                ui.label(RichText::new("Settings").font(medium(15.0)).color(p().text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new("Done")).clicked() {
+                        self.show_settings = false;
+                    }
+                });
+            });
+        });
+        let r = ui.cursor();
+        ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+        let info = self.providers.lock().unwrap().clone();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            column(ui, |ui| {
+                ui.set_max_width(640.0);
+                section(ui, "Providers", |ui| {
+                    for (i, (provider, name, login, logout)) in [
+                        (Provider::Claude, "Claude Code", "claude auth login", "claude auth logout"),
+                        (Provider::Codex, "Codex", "codex login", "codex logout"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let p_info = info.as_ref().map(|a| a[i].clone());
+                        setting(
+                            ui,
+                            i == 0,
+                            |ui| {
+                                ui.add(provider_logo(provider, 22.0));
+                                ui.add_space(4.0);
+                                let note = match &p_info {
+                                    None => "Checking".to_string(),
+                                    Some(x) if !x.installed => format!("Not installed. Install the {} CLI to use it", provider.name()),
+                                    Some(x) if x.signed_in => format!("Signed in {} · {}", x.how, x.version),
+                                    Some(x) => format!("Not signed in · {}", x.version),
+                                };
+                                label_with_note(ui, name, &note);
+                            },
+                            |ui| {
+                                let signed_in = p_info.as_ref().is_some_and(|x| x.signed_in);
+                                let installed = p_info.as_ref().is_none_or(|x| x.installed);
+                                if installed {
+                                    let (label, cmd) = if signed_in { ("Sign out", logout) } else { ("Sign in", login) };
+                                    let b = if signed_in { egui::Button::new(label) } else { primary_button(label) };
+                                    if ui.add(b).on_hover_text("Runs the provider's own sign-in in the terminal").clicked() {
+                                        self.terminal_cmd = Some(cmd.to_string());
+                                        self.show_terminal = true;
+                                    }
+                                }
+                            },
+                        );
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    if ui.add(egui::Button::new(RichText::new("Check again").size(12.0).color(p().faint)).frame(false)).clicked() {
+                        *self.providers.lock().unwrap() = None;
+                        check_providers(&self.providers);
+                    }
+                });
+
+                section(ui, "New threads", |ui| {
+                    setting(
+                        ui,
+                        true,
+                        |ui| label_with_note(ui, "Model and effort", "Each thread keeps its own; this is where new ones start"),
+                        |ui| {
+                            ui.horizontal(|ui| self.model_picker(ui));
+                        },
+                    );
+                });
+                let saved = self.core.lock().settings.clone();
+                if saved.model != self.model || saved.effort != self.effort {
+                    self.core.save_settings(crate::state::Settings { model: self.model.clone(), effort: self.effort.clone(), ..saved.clone() });
+                }
+
+                section(ui, "Appearance", |ui| {
+                    setting(
+                        ui,
+                        true,
+                        |ui| label_with_note(ui, "Theme", "Warm paper, dark or light, like leo notes"),
+                        |ui| {
+                            let mut theme = saved.theme.clone();
+                            for (value, label) in [("dark", "Dark"), ("light", "Light"), ("system", "System")] {
+                                let on = theme == value;
+                                let b = egui::Button::new(RichText::new(label).color(if on { p().text } else { p().muted }))
+                                    .fill(if on { p().soft() } else { Color32::TRANSPARENT });
+                                if ui.add(b).clicked() {
+                                    theme = value.to_string();
+                                }
+                            }
+                            if theme != saved.theme {
+                                self.core.save_settings(crate::state::Settings { theme, ..self.core.lock().settings.clone() });
+                            }
+                        },
+                    );
+                });
+
+                section(ui, "Delegation", |ui| {
+                    let small = crate::codex::codex_model(&self.core, "small");
+                    let st = self.core.lock();
+                    let small = if small != "default" {
+                        model_label(&st, &small)
+                    } else {
+                        st.codex_models
+                            .iter()
+                            .find(|(id, _)| id.contains("luna") || id.contains("terra"))
+                            .map_or_else(|| "A cheap Codex model".to_string(), |(_, name)| name.clone())
+                    };
+                    drop(st);
+                    for (i, (tier, provider, model, use_for)) in [
+                        ("Small", Provider::Codex, format!("{small} · High"), "Search, renames, running tests"),
+                        ("Medium", Provider::Claude, "Sonnet 5.5 · Medium".to_string(), "Normal multi-file work, the default"),
+                        ("Large", Provider::Claude, "Opus 5.5 · High".to_string(), "Design, hard bugs, anything that failed"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        setting(ui, i == 0, |ui| label_with_note(ui, tier, use_for), |ui| {
+                            ui.label(RichText::new(model).color(p().muted));
+                            ui.add(provider_logo(provider, 14.0));
+                        });
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new("Agents choose the tier when they hand off work; leo picks the model. Small work moves to Claude when your Codex window is nearly used.").size(12.0).color(p().faint));
+
+                section(ui, "About", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "leo", env!("CARGO_PKG_VERSION")), |ui| {
+                        blot(ui, 18.0, p().text);
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Data folder", &crate::store::Store::default_dir().display().to_string()), |_| {});
+                });
+                ui.add_space(32.0);
+            });
+        });
     }
 }
 

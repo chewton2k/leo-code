@@ -97,6 +97,7 @@ fn key(s: &str) -> Option<(Key, Modifiers)> {
         "j" => Key::J,
         "d" => Key::D,
         "o" => Key::O,
+        "," => Key::Comma,
         _ => return None,
     };
     Some((k, m))

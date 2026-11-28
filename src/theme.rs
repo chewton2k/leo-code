@@ -104,6 +104,15 @@ pub fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("medium".into()))
 }
 
+/// A provider's own mark, only where it identifies that provider (leo notes' rule).
+pub fn provider_logo(provider: crate::state::Provider, size: f32) -> egui::Image<'static> {
+    let img = match provider {
+        crate::state::Provider::Claude => egui::Image::new(egui::include_image!("../assets/claude.svg")),
+        crate::state::Provider::Codex => egui::Image::new(egui::include_image!("../assets/openai.svg")).tint(p().text),
+    };
+    img.fit_to_exact_size(egui::vec2(size, size))
+}
+
 pub fn ico(glyph: &str) -> egui::RichText {
     egui::RichText::new(glyph).font(FontId::new(15.0, FontFamily::Name("icons".into())))
 }
@@ -131,14 +140,16 @@ pub fn install(ctx: &egui::Context) {
         fonts.families.insert(FontFamily::Name(family.into()), list);
     }
     ctx.set_fonts(fonts);
+    egui_extras::install_image_loaders(ctx);
     apply(ctx, ctx.system_theme() == Some(egui::Theme::Light));
 }
 
 /// Switch palettes when the system appearance changes; cheap to call every frame.
-pub fn follow_system(ctx: &egui::Context) {
-    let light = match std::env::var("LEO_THEME").as_deref() {
-        Ok("light") => true,
-        Ok("dark") => false,
+pub fn follow_system(ctx: &egui::Context, choice: &str) {
+    let env = std::env::var("LEO_THEME").ok();
+    let light = match env.as_deref().unwrap_or(choice) {
+        "light" => true,
+        "dark" => false,
         _ => ctx.system_theme() == Some(egui::Theme::Light),
     };
     if light != IS_LIGHT.load(Ordering::Relaxed) {
