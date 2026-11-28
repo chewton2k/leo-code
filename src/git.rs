@@ -23,6 +23,34 @@ fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// `git` with a deadline; a hung git is killed and reported as an error (callers fail closed).
+fn git_timed(cwd: &str, args: &[&str], limit: std::time::Duration) -> Result<String, String> {
+    let child = Command::new("git")
+        .arg("--no-optional-locks")
+        .args(args)
+        .current_dir(cwd)
+        .env("PATH", crate::env::login_path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git: {e}"))?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(Ok(out)) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Ok(Err(e)) => Err(format!("git: {e}")),
+        Err(_) => {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+            Err(format!("git {} took longer than {} s", args.first().unwrap_or(&""), limit.as_secs()))
+        }
+    }
+}
+
 /// Working-tree changes against HEAD, untracked files included as additions.
 pub fn changes(cwd: &str) -> Result<Vec<FileChange>, String> {
     let status = git(cwd, &["status", "--porcelain=v1", "--untracked-files=all"])?;
@@ -150,9 +178,10 @@ pub fn remove_worktree(repo: &str, path: &str) -> Result<(), String> {
 
 /// (uncommitted paths incl. untracked, commits not reachable from the repo's HEAD) in a worktree.
 pub fn worktree_counts(repo: &str, path: &str) -> Result<(usize, usize), String> {
-    let dirty = git(path, &["status", "--porcelain", "--untracked-files=all"])?.lines().count();
-    let base = git(repo, &["rev-parse", "HEAD"])?;
-    let ahead = git(path, &["rev-list", "--count", &format!("{}..HEAD", base.trim())])?;
+    let limit = std::time::Duration::from_secs(10);
+    let dirty = git_timed(path, &["status", "--porcelain", "--untracked-files=all"], limit)?.lines().count();
+    let base = git_timed(repo, &["rev-parse", "HEAD"], limit)?;
+    let ahead = git_timed(path, &["rev-list", "--count", &format!("{}..HEAD", base.trim())], limit)?;
     Ok((dirty, ahead.trim().parse().map_err(|_| format!("unreadable commit count {ahead:?}"))?))
 }
 

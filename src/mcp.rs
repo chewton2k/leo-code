@@ -320,7 +320,8 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>) -> Result<(
 fn git_out(dir: &str, args: &[&str]) -> String {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let Ok(mut child) = Command::new("git").args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+    // No optional locks: a read-only digest must not take index.lock while a worker runs git itself.
+    let Ok(mut child) = Command::new("git").arg("--no-optional-locks").args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
     else {
         return String::new();
     };
@@ -341,7 +342,13 @@ fn git_out(dir: &str, args: &[&str]) -> String {
 fn diff_stat(dir: &str, paths: &[String]) -> String {
     let mut args = vec!["diff", "--stat=100", "--"];
     args.extend(paths.iter().map(String::as_str));
-    let out = git_out(dir, &args);
+    let mut out = git_out(dir, &args);
+    // `git diff` skips files nobody has added yet, which is most of what a worker writes.
+    let mut new = vec!["ls-files", "--others", "--exclude-standard", "--"];
+    new.extend(paths.iter().map(String::as_str));
+    for f in git_out(dir, &new).lines().filter(|l| !l.is_empty()) {
+        out.push_str(&format!(" {f} (new)\n"));
+    }
     out[..out.floor_char_boundary(800)].trim_end().to_string()
 }
 
@@ -454,6 +461,14 @@ fn delegate(
     let tier = tier.as_str();
     route(tier, provider, "default")?;
     let key = key.map(|key| (parent.to_string(), key.to_string()));
+    // The index build and git run before the delegation lock, so slow work never serializes other leads.
+    let repo = {
+        let st = core.lock();
+        st.thread(parent).and_then(|p| st.project(&p.project)).map(|p| p.path.clone()).unwrap_or_default()
+    };
+    let found = if pack && !repo.is_empty() { graph::relevant(&repo, task, 8) } else { vec![] };
+    let stat = if found.is_empty() || isolate { String::new() } else { diff_stat(&repo, &[]) };
+    let hints = if found.is_empty() { String::new() } else { context_pack(&repo, &found, &stat) };
     let mut keys = coordination.keys.lock().unwrap();
     let (project, repo, siblings) = {
         let st = core.lock();
@@ -464,7 +479,8 @@ fn delegate(
         keys.retain(|_, id| st.thread(id).is_some_and(Thread::busy));
         coordination.packs.lock().unwrap().retain(|id, _| st.thread(id).is_some_and(Thread::busy));
         coordination.meta.lock().unwrap().retain(|id, _| st.thread(id).is_some());
-        if let Some(worker) = key.as_ref().and_then(|key| st.thread(keys.get(key)?)) {
+        // A read-only request never reuses a worker that can write, nor the reverse.
+        if let Some(worker) = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).filter(|w| w.scout == scout) {
             let notice = provider
                 .filter(|p| !st.settings.prefs(*p).enabled)
                 .map(|p| format!("{} is disabled. Reusing the existing worker on {}.", p.name(), worker.provider.name()));
@@ -491,10 +507,6 @@ fn delegate(
         (p.project.clone(), st.project(&p.project).map(|p| p.path.clone()).unwrap_or_default(), siblings)
     };
     let (prov, model, effort, redirect) = worker_route(core, tier, provider)?;
-    // The index and git run on this request's thread with no state lock held, never on the UI thread.
-    let found = if pack && !repo.is_empty() { graph::relevant(&repo, task, 8) } else { vec![] };
-    let stat = if found.is_empty() || isolate { String::new() } else { diff_stat(&repo, &[]) };
-    let hints = if found.is_empty() { String::new() } else { context_pack(&repo, &found, &stat) };
     let others: Vec<_> = {
         let packs = coordination.packs.lock().unwrap();
         siblings.into_iter().filter_map(|(id, name)| Some((name, packs.get(&id)?.clone()))).collect()

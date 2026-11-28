@@ -377,7 +377,12 @@ pub fn judge(tool: &str, input: &Value, project: &str) -> Verdict {
 
 /// One command segment of a scout worker: a bare reader name, no flag that executes or writes.
 fn reader(segment: &str) -> bool {
-    let words: Vec<&str> = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).map(|w| w.trim_matches(['\'', '"'])).collect();
+    // The shell drops quotes and backslashes anywhere in a word, so `-"exec"` is `-exec`: strip them all before matching.
+    let words: Vec<String> = shell_split(segment, char::is_whitespace)
+        .filter(|w| !w.is_empty())
+        .map(|w| w.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect())
+        .collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let Some((name, args)) = words.split_first() else { return true };
     match *name {
         "ls" | "cat" | "head" | "tail" | "wc" | "grep" => true,
@@ -443,6 +448,7 @@ mod tests {
             "sed -i s/a/b/ f", "tee out.txt", "cp a b", "python -c 'print(1)'", "npm i left-pad", "echo hi > f", "ls; rm x", "ls | xargs rm", "cat <(rm x)",
             "ls $(touch x)", "ls `touch x`", "find . -exec rm {} +", "find . -delete", "git commit -m x", "git -C . status", "git diff --output=f", "git show --ext-diff",
             "rg --pre sh x", "/tmp/ls", "FOO=1 ls", "bash -c ls",
+            "find . -\"exec\" touch x {} +", "find . -\\exec touch x {} +", "rg --p\"re\"=sh x", "git diff --o\"utput=f\"", "find . -'delete'",
         ] {
             assert_eq!(bash(bad), "block", "{bad}");
         }
