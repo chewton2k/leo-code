@@ -956,7 +956,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     let base = Path::new(&project).join(cwd.unwrap_or(""));
                     // Codex asks only to leave its sandbox, so git here would run the repo's hooks unsandboxed.
                     let judge = |cmd: &str| {
-                        judge_command_in(cmd, &project, Some(base.as_path())).max(crate::gate::unsandboxed_git(cmd, &base.to_string_lossy()))
+                        judge_command_in(cmd, &project, Some(base.as_path())).max(crate::gate::sandbox_escape(cmd, &base.to_string_lossy()))
                     };
                     let verdict = if detail.trim().is_empty() && actions.iter().all(|a| a.trim().is_empty()) {
                         Verdict::Ask("runs an unspecified command")
@@ -1478,8 +1478,12 @@ mod tests {
         assert_eq!((written.as_str(), status, card, blocked), (accept, Status::Running, None, false));
 
         assert_eq!(run(git_commit, None, git_commit).0, accept);
+        assert_eq!(run("rm -rf target", Some(cwd), "rm -rf target").1, Status::WaitingApproval);
+        assert_eq!(run("", Some(cwd), "ls").1, Status::WaitingApproval);
+        core.update(|st| st.settings.autonomous = true);
         assert_eq!(run("rm -rf target", Some(cwd), "rm -rf target").0, accept);
         assert_eq!(run("", Some(cwd), "ls").0, accept);
+        core.update(|st| st.settings.autonomous = false);
         assert_eq!(run("", Some(cwd), "").1, Status::WaitingApproval);
 
         let sub = repo.join("sub");

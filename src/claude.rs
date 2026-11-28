@@ -1062,7 +1062,7 @@ mod tests {
         let request = |id, name, input: Value| {
             json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool", "tool_name": name, "input": input}})
         };
-        let ls = json!({"command": "ls", "dangerouslyDisableSandbox": true});
+        let ls = json!({"command": "ls"});
         handle(&core, &id, &proc, &request("blocked", "Bash", json!({"command": "rm -rf /"})));
         handle(&core, &id, &proc, &request("allowed", "Bash", ls.clone()));
         handle(&core, &id, &proc, &request("question", "AskUserQuestion", json!({})));

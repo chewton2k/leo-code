@@ -316,15 +316,13 @@ fn find_deletion(args: &[&str], project: &str, cwd: Option<&Path>) -> Verdict {
     // From the project root, only a name or path filter that nothing widens keeps it from deleting everything.
     let narrowed = args.iter().any(|w| matches!(*w, "-name" | "-iname" | "-path" | "-ipath"))
         && !args.iter().any(|w| matches!(*w, "-o" | "-or" | "!" | "-not" | ","));
-    if (whole || !explicit) && !narrowed {
-        return ask;
-    }
+    let floor = if (whole || !explicit) && !narrowed { ask } else { Verdict::Allow };
     // Without a start path find searches ".". Unrecognized leading options can supply other paths.
     if !explicit && (!local(".") || !matches!(words.peek(), Some(&("-delete" | "-exec" | "-execdir" | "-name" | "-iname" |
         "-type" | "-path" | "-maxdepth" | "-mindepth" | "!" | "(")))) {
         return ask;
     }
-    let mut verdict = Verdict::Allow;
+    let mut verdict = floor;
     while let Some(word) = words.next() {
         match word {
             "-follow" | "-files0-from" | "-L" | "-H" | "-ok" | "-okdir" => return verdict.max(ask),
@@ -574,10 +572,11 @@ pub fn autonomous(verdict: Verdict) -> Verdict {
     }
 }
 
-/// Git outside the sandbox runs the repository's hooks there too, so it waits for a person unless no hook is installed.
-pub fn unsandboxed_git(cmd: &str, cwd: &str) -> Verdict {
+/// Leaving the sandbox waits for a person unless agents run on their own. Git with no hook
+/// installed is the exception: nothing of the repository's own would run unsandboxed.
+pub fn sandbox_escape(cmd: &str, cwd: &str) -> Verdict {
     let git = cmd.split(|c: char| c.is_whitespace() || ";&|()`'\"".contains(c)).any(|w| w == "git" || w.ends_with("/git"));
-    if git && !crate::git::can_auto_stage_or_commit(cwd) { Verdict::Ask("runs git hooks outside the sandbox") } else { Verdict::Allow }
+    if git && crate::git::can_auto_stage_or_commit(cwd) { Verdict::Allow } else { Verdict::Ask("runs outside the sandbox") }
 }
 
 /// Only the instruction folder itself is exempt. Other protected components still count.
@@ -595,8 +594,8 @@ pub fn judge(tool: &str, input: &Value, project: &str) -> Verdict {
     match tool {
         "Bash" => {
             let cmd = input["command"].as_str().unwrap_or("");
-            let hooks = if input["dangerouslyDisableSandbox"] == true { unsandboxed_git(cmd, project) } else { Verdict::Allow };
-            judge_command(cmd, project).max(hooks)
+            let escape = if input["dangerouslyDisableSandbox"] == true { sandbox_escape(cmd, project) } else { Verdict::Allow };
+            judge_command(cmd, project).max(escape)
         }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => match input["file_path"].as_str().or(input["notebook_path"].as_str()) {
             Some(p) => edit_verdict(p, project),
@@ -971,7 +970,8 @@ mod tests {
         assert_eq!(judge("Read", &json!({"file_path": format!("{p}/.env")}), p), Verdict::Allow);
         assert_eq!(judge("Read", &json!({"file_path": format!("{p}/.git/config")}), p), Verdict::Allow);
         assert_eq!(kind(judge("Bash", &json!({"command": "rm -rf /"}), p)), "block");
-        assert_eq!(kind(judge("Bash", &json!({"command": "ls", "dangerouslyDisableSandbox": true}), p)), "allow");
+        let unsandboxed = judge("Bash", &json!({"command": "ls", "dangerouslyDisableSandbox": true}), p);
+        assert_eq!((kind(unsandboxed), kind(autonomous(unsandboxed))), ("ask", "allow"));
         std::os::unix::fs::symlink(".git", project.0.join("git-link")).unwrap();
         std::fs::create_dir(project.0.join(".git")).unwrap();
         assert_eq!(kind(judge_command("rm -rf git-link/refs", p)), "ask");
