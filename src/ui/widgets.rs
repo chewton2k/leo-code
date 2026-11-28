@@ -227,13 +227,30 @@ pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), righ
         ui.horizontal(|ui| {
             ui.set_min_height(56.0);
             let lead_width = width - controls_width;
-            ui.allocate_ui(egui::vec2(lead_width, 56.0), |ui| {
-                ui.set_width(lead_width);
-                lead(ui);
+            centred(ui, lead_width, Layout::top_down(Align::Min), |ui| {
+                ui.horizontal(lead);
             });
-            ui.with_layout(controls_layout, right);
+            let rest = ui.available_width();
+            centred(ui, rest, Layout::top_down(Align::Max), |ui| {
+                ui.with_layout(controls_layout, right);
+            });
         });
     }
+}
+
+/// Lay `f` out in a `width` x 56 slot, centred vertically using last frame's measured height.
+fn centred(ui: &mut Ui, width: f32, layout: Layout, f: impl FnOnce(&mut Ui)) {
+    let id = ui.id().with(("centred", ui.next_auto_id()));
+    let known: Option<f32> = ui.data(|d| d.get_temp(id));
+    ui.allocate_ui_with_layout(egui::vec2(width, 56.0), layout, |ui| {
+        ui.set_width(width);
+        ui.add_space(((56.0 - known.unwrap_or(56.0)) / 2.0).max(0.0));
+        let h = ui.scope(f).response.rect.height();
+        if known.is_none_or(|k| (k - h).abs() > 0.5) {
+            ui.data_mut(|d| d.insert_temp(id, h));
+            ui.ctx().request_discard("setting row height");
+        }
+    });
 }
 
 pub(super) fn label_with_note(ui: &mut Ui, label: &str, note: &str) {

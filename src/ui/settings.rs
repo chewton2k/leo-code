@@ -149,7 +149,7 @@ fn finish_cli_path_edits(ctx: &egui::Context, core: &Core) {
 }
 
 fn cli_path_field(ui: &mut Ui, provider: Provider, saved: &str, hint: &str) {
-    ui.vertical(|ui| {
+    ui.with_layout(Layout::top_down(Align::Max), |ui| {
         let width = ui.available_width().min(200.0);
         ui.set_width(width);
         let id = cli_path_id(provider);

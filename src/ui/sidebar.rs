@@ -131,7 +131,11 @@ impl App {
                         filter.clear();
                     }
                 }
-                let edit = ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Filter").desired_width(f32::INFINITY));
+                let edit = ui.add(egui::TextEdit::singleline(&mut filter)
+                        .hint_text("Filter threads")
+                        .background_color(p().tint)
+                        .margin(Margin::symmetric(8, 4))
+                        .desired_width(f32::INFINITY));
                 if edit.changed() {
                     ui.data_mut(|data| data.remove::<(String, String)>(rename_id));
                 }
