@@ -102,6 +102,23 @@ pub struct Item {
 }
 
 impl Item {
+    pub(crate) fn role(&self) -> &'static str {
+        match self.kind {
+            Kind::User => "user",
+            Kind::Assistant => "assistant",
+            Kind::Tool => "tool",
+            Kind::Approval { .. } => "approval",
+            Kind::Thinking => "thinking",
+            Kind::Notice => "notice",
+            Kind::Child { .. } => "child",
+        }
+    }
+
+    pub(crate) fn context_text(&self) -> impl Iterator<Item = char> + '_ {
+        let detail = (self.kind == Kind::Tool && !self.detail.is_empty()).then_some(self.detail.as_str());
+        self.text.chars().chain(detail.into_iter().flat_map(|s| std::iter::once('\n').chain(s.chars())))
+    }
+
     pub fn new(kind: Kind, text: impl Into<String>) -> Self {
         Item {
             id: uuid::Uuid::new_v4().to_string(),
@@ -152,6 +169,25 @@ impl Usage {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Collapse {
+    pub from: usize,
+    pub to: usize,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentContext {
+    /// First transcript index after a provider reset. Agent rebuilds retain the same logical view.
+    pub start: usize,
+    pub collapses: Vec<Collapse>,
+    #[serde(skip)]
+    pub rebuilding: usize,
+    #[serde(skip)]
+    pub warned: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
     /// Short animal name with emoji, e.g. "🦊 fox", unique among the project's threads.
@@ -199,6 +235,8 @@ pub struct Thread {
     /// The model's context window as the provider last reported it; 0 until known.
     #[serde(default)]
     pub context_window: u64,
+    #[serde(default)]
+    pub context: AgentContext,
     /// Context left right after the last compaction, so a large base prompt doesn't compact every turn.
     #[serde(default)]
     pub compact_floor: u64,
@@ -234,6 +272,18 @@ pub struct Thread {
 impl Thread {
     pub(crate) fn effective_context_window(&self) -> u64 {
         if self.context_window > 0 { self.context_window } else { context_window(self.provider, &self.model) }
+    }
+
+    pub(crate) fn context_percent(&self) -> u64 {
+        (u128::from(self.context_tokens) * 100 / u128::from(self.effective_context_window())).min(u128::from(u64::MAX)) as u64
+    }
+
+    pub(crate) fn reset_context(&mut self) {
+        self.context.start = self.items.len();
+        self.context.collapses.clear();
+        self.context.rebuilding = 0;
+        self.context_tokens = 0;
+        self.compact_floor = 0;
     }
 
     /// Queue a message with its images, keeping `queue_images` aligned with `queue`.
@@ -284,6 +334,7 @@ impl Thread {
             last_active: self.last_active,
             context_tokens: self.context_tokens,
             context_window: self.context_window,
+            context: Default::default(),
             compact_floor: self.compact_floor,
             touched_paths: self.touched_paths.iter().take(50).cloned().collect(),
             scout: self.scout,
@@ -352,6 +403,7 @@ pub struct Settings {
     pub lead_cache_1h: bool,
     /// Compact a long thread whose prompt cache went cold before sending to it.
     pub compact_cold: bool,
+    pub agent_context: bool,
     /// Context size at which a cold thread is compacted first.
     pub compact_tokens: u64,
     /// Share of the model's context window at which a thread compacts; 0 never does.
@@ -396,6 +448,7 @@ impl Default for Settings {
             codex: ProviderPrefs::default(),
             lead_cache_1h: true,
             compact_cold: true,
+            agent_context: true,
             compact_tokens: 100_000,
             auto_compact_pct: 0,
             auto_compact_workers: true,
@@ -581,6 +634,7 @@ mod tests {
                 last_active: 0,
                 context_tokens: 0,
                 context_window: 0,
+                context: Default::default(),
                 compact_floor: 0,
                 touched_paths: vec![],
                 scout: false,
@@ -624,6 +678,7 @@ mod tests {
                 last_active: 0,
                 context_tokens: 0,
                 context_window: 0,
+                context: Default::default(),
                 compact_floor: 0,
                 touched_paths: vec![],
                 scout: false,

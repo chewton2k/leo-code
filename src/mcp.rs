@@ -8,7 +8,9 @@ use crate::graph;
 use crate::state::*;
 use rquickjs::{Context, Function, Runtime};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -160,6 +162,8 @@ fn serve(core: Weak<Core>, thread: String, mut req: tiny_http::Request) {
         Some(out) => {
             let header = Header::from_bytes("Content-Type", "application/json").unwrap();
             let _ = req.respond(Response::from_string(out.to_string()).with_header(header));
+            // A collapse restarts the turn only once its tool call has returned.
+            core.stop_for_rebuild(&thread);
         }
     }
 }
@@ -192,6 +196,13 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
 }
 
 const API: &str = r#"declare const leo: {
+  /** Consider collapsing only once usage reaches 85%; originals stay retrievable with leo.context.get(tag). */
+  context: {
+    usage(): { tokens: number; window: number; percent: number };
+    events(from?: number | string, to?: number | string): { tag: string; kind: string; chars: number; preview: string }[]; // inclusive, up to 200 events
+    collapse(from: number | string, to: number | string, summary: string): string; // returns "from..to"; after this call returns, leo restarts the turn with your summary
+    get(tag: string): string; // original event or inclusive range, up to 20,000 characters
+  };
   /** Start a worker on this project and return its id. Only leads can delegate.
    *  The worker sees only `task`. State the objective, scope, output and acceptance check.
    *  Use small only for checkable mechanical work (searches, renames, test runs).
@@ -252,11 +263,11 @@ fn tool_definition(settings: &Settings) -> Value {
     json!({
         "name": "leo_run",
         "description": format!(
-            "Run a short JavaScript program to coordinate workers. Skip leo_run and delegation for trivial \
+            "Run a short JavaScript program to manage your context or coordinate workers. Skip delegation for trivial \
              or single-step tasks. Favor read-heavy delegation over parallel writes. For long jobs, delegate \
              and return the ids, then wait in a later call. Filter and merge results in JavaScript. Check each result's overlaps \
              before merging workers that edited files. Returned \
-             text and print() output share a {RETURN_CAP}-byte cap. JavaScript has no filesystem or network access.\n\n{api}\n\n\
+             text and print() output share a {RETURN_CAP}-byte cap, extended for context reads. JavaScript has no filesystem or network access.\n\n{api}\n\n\
              Example:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({{ task: `List TODOs in ${{f}} as file:line. Read only that file. The lead will compare the list to rg -n TODO.`, tier: \"small\" }}));\n\
              const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${{r.id}}: ${{r.status}}`).join(\"\\n\");"
         ),
@@ -788,6 +799,84 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
     run_with(core, thread, code, RUN_LIMIT, Core::launch_turn)
 }
 
+fn event_index(v: &Value) -> Result<usize, String> {
+    v.as_u64().and_then(|n| usize::try_from(n).ok())
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        .ok_or_else(|| "expected a non-negative event index".into())
+}
+
+fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Result<Value, String> {
+    let op = v["op"].as_str().unwrap_or_default();
+    if matches!(op, "events" | "get") {
+        core.ensure_loaded(thread);
+    }
+    let mut st = core.lock();
+    if op != "usage" && !st.settings.agent_context {
+        return Err("disabled in settings".into());
+    }
+    let t = st.thread(thread).ok_or("thread is gone")?;
+    match op {
+        "usage" => Ok(json!({"tokens": t.context_tokens, "window": t.effective_context_window(), "percent": t.context_percent()})),
+        "events" => {
+            let from = v.get("from").map(event_index).transpose()?.unwrap_or(t.context.start).max(t.context.start);
+            let to = v.get("to").map(event_index).transpose()?.unwrap_or(usize::MAX);
+            let rows: Vec<_> = t.items.iter().enumerate().skip(from).take(200).take_while(|(i, _)| *i <= to)
+                .map(|(i, item)| json!({"tag": i.to_string(), "kind": item.role(), "chars": item.context_text().count(),
+                    "preview": item.context_text().take(120).collect::<String>()})).collect();
+            Ok(json!(rows))
+        }
+        "get" => {
+            let tag = match &v["tag"] {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => return Err("expected an event tag like \"7\" or \"3..9\"".into()),
+            };
+            let tag = tag.as_str();
+            let (from, to) = tag.split_once("..").unwrap_or((tag, tag));
+            let (from, to): (usize, usize) = (from.parse().map_err(|_| "invalid tag")?, to.parse().map_err(|_| "invalid tag")?);
+            let items = t.items.get(from..=to).filter(|rows| !rows.is_empty()).ok_or("invalid event range")?;
+            let mut text = String::new();
+            let mut left = 20_000;
+            for (index, item) in items.iter().enumerate() {
+                if left == 0 { break; }
+                if index > 0 {
+                    text.push('\n');
+                    left -= 1;
+                }
+                for ch in item.context_text().take(left) {
+                    text.push(ch);
+                    left -= 1;
+                }
+            }
+            Ok(json!(text))
+        }
+        "collapse" => {
+            let (from, to) = (event_index(&v["from"])?, event_index(&v["to"])?);
+            if from > to || from < t.context.start || to >= t.items.len() {
+                return Err("range must be ordered and inside the current context".into());
+            }
+            if t.context.collapses.iter().any(|c| c.from <= to && from <= c.to) {
+                return Err("range overlaps an existing collapse".into());
+            }
+            let summary = v["summary"].as_str().unwrap_or_default();
+            if summary.trim().is_empty() || summary.chars().take(4001).count() > 4000 {
+                return Err("summary must contain 1 to 4000 characters".into());
+            }
+            if Some(t.turn) != turn || t.status != Status::Running {
+                return Err("turn is no longer running".into());
+            }
+            let t = st.thread_mut(thread).unwrap();
+            let at = t.context.collapses.partition_point(|c| c.from < from);
+            t.context.collapses.insert(at, Collapse { from, to, summary: summary.trim().into() });
+            t.context.rebuilding += to - from + 1;
+            drop(st);
+            core.checkpoint(thread);
+            Ok(json!(format!("{from}..{to}")))
+        }
+        _ => Err("unknown context operation".into()),
+    }
+}
+
 fn run_with(
     core: &Arc<Core>,
     thread: &str,
@@ -802,6 +891,9 @@ fn run_with(
     let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
     let logs: Arc<Mutex<Vec<String>>> = Arc::default();
     let coordination = core.mcp.get().map_or_else(Arc::default, |e| e.coordination.clone());
+    let return_cap = Rc::new(Cell::new(RETURN_CAP));
+    let collapsed = Rc::new(Cell::new(false));
+    let turn = core.lock().thread(thread).map(|t| t.turn);
     ctx.with(|ctx| {
         let g = ctx.globals();
         let host = |f: Box<dyn Fn(Value) -> Result<Value, HostError>>| {
@@ -813,6 +905,17 @@ fn run_with(
                 }
             })
         };
+        let (c, t) = (core.clone(), thread.to_string());
+        let (cap, done) = (return_cap.clone(), collapsed.clone());
+        g.set("__context", host(Box::new(move |v| {
+            let value = context_call(&c, &t, turn, &v)?;
+            match v["op"].as_str() {
+                Some("events" | "get") => cap.set(cap.get().max(value.to_string().len())),
+                Some("collapse") => done.set(true),
+                _ => {}
+            }
+            Ok(value)
+        })))?;
         let (c, t) = (core.clone(), thread.to_string());
         let shared = coordination.clone();
         let l = logs.clone();
@@ -936,20 +1039,31 @@ fn run_with(
         Err(e) => Err(format!("Error: {e}")),
     });
     let printed = logs.lock().unwrap().join("\n");
+    let note = if collapsed.get() {
+        "\n\nleo now stops this turn and continues it in a fresh session that holds your summaries; leo.context.get(tag) returns the originals."
+    } else {
+        ""
+    };
     let text = match out {
         Ok(v) => {
             let v = serde_json::from_str::<Value>(&v).ok().and_then(|x| x.as_str().map(str::to_string)).unwrap_or(v);
             if printed.is_empty() { v } else { format!("{printed}\n{v}") }
         }
-        Err(e) => return Err(cap_return(if printed.is_empty() { e } else { format!("{printed}\n{e}") })),
+        Err(e) => return Err(cap_return(if printed.is_empty() { e } else { format!("{printed}\n{e}") }) + note),
     };
-    Ok(cap_return(text))
+    Ok((if text.len() <= return_cap.get() { text } else { cap_return(text) }) + note)
 }
 
 const PRELUDE: &str = r#"
 const __call = (f, a) => { const r = JSON.parse(f(JSON.stringify(a === undefined ? null : a))); if ('err' in r) throw Object.assign(new Error(r.err), { retryable: r.retryable }); return r.ok; };
 const __opts = (s, o) => (s !== null && typeof s === 'object' ? { seconds: s.seconds, format: s.format } : { seconds: s, format: o && o.format });
 const leo = Object.freeze({
+  context: Object.freeze({
+    usage: () => __call(__context, { op: 'usage' }),
+    events: (from, to) => __call(__context, { op: 'events', from, to }),
+    collapse: (from, to, summary) => __call(__context, { op: 'collapse', from, to, summary }),
+    get: (tag) => __call(__context, { op: 'get', tag }),
+  }),
   delegate: (o) => __call(__delegate, o),
   wait: (id, seconds, o) => __call(__wait, { ids: [id], ...__opts(seconds, o) })[0],
   waitAll: (ids, seconds, o) => __call(__wait, { ids, ...__opts(seconds, o) }),
@@ -995,6 +1109,74 @@ mod tests {
         let w = c.new_thread(&project, Provider::Codex, "default", Some(lead));
         c.edit(&w, |t| t.touched_paths = paths.iter().map(|p| p.to_string()).collect());
         w
+    }
+
+    #[test]
+    fn context_tags_are_local_bounded_and_retrievable_after_reset() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let worker = worker_of(&c, &lead, &[]);
+        c.edit(&worker, |t| {
+            t.scout = true;
+            t.items.push(Item::new(Kind::User, "archived request"));
+            t.reset_context();
+            let mut tool = Item::new(Kind::Tool, "read");
+            tool.detail = "é".repeat(20_001);
+            t.items.push(tool);
+            for _ in 0..205 {
+                t.items.push(Item::new(Kind::Assistant, "reply"));
+            }
+            t.context_tokens = 85;
+            t.context_window = 100;
+        });
+        let events: Value = serde_json::from_str(&run(&c, &worker, "return leo.context.events()").unwrap()).unwrap();
+        assert_eq!(events.as_array().unwrap().len(), 200);
+        assert_eq!(events[0]["tag"], "1");
+        assert_eq!(events[0]["kind"], "tool");
+        assert_eq!(events[0]["chars"], 20_006);
+        assert_eq!(events[0]["preview"].as_str().unwrap().chars().count(), 120);
+        assert_eq!(run(&c, &worker, "return leo.context.events('3', 4).map(e => e.tag).join()").unwrap(), "3,4");
+        assert_eq!(run(&c, &worker, "return leo.context.get('0')").unwrap(), "archived request");
+        assert_eq!(run(&c, &worker, "return leo.context.get('1')").unwrap().chars().count(), 20_000);
+        assert_eq!(run(&c, &worker, "return leo.context.get('2..3')").unwrap(), "reply\nreply");
+        assert!(run(&c, &lead, "return leo.context.get('0')").is_err());
+        for tag in ["3..2", "0..999", "x", "1..2..3"] {
+            assert!(run(&c, &worker, &format!("return leo.context.get('{tag}')")).is_err());
+        }
+        c.update(|st| st.settings.agent_context = false);
+        let usage: Value = serde_json::from_str(&run(&c, &worker, "return leo.context.usage()").unwrap()).unwrap();
+        assert_eq!(usage, json!({"tokens": 85, "window": 100, "percent": 85}));
+        for call in ["events()", "get('0')", "collapse(0, 1, 'short')"] {
+            assert!(run(&c, &worker, &format!("return leo.context.{call}")).unwrap_err().contains("disabled in settings"));
+        }
+    }
+
+    #[test]
+    fn collapse_validates_ranges_and_defers_the_stop_until_the_rpc_reply() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        c.edit(&lead, |t| {
+            t.status = Status::Running;
+            t.turn = 7;
+            t.context.start = 1;
+            t.items = ["task", "first", "second", "last"].map(|s| Item::new(Kind::User, s)).into();
+        });
+        for args in ["2, 1, 'x'", "0, 1, 'x'", "1, 4, 'x'", "-1, 2, 'x'", "1.5, 2, 'x'", "1, 2, '  '", "1, 2, 'é'.repeat(4001)"] {
+            assert!(run(&c, &lead, &format!("return leo.context.collapse({args})")).is_err(), "{args}");
+        }
+        let msg = json!({"id": 8, "method": "tools/call", "params": {"name": "leo_run", "arguments": {
+            "code": "return leo.context.collapse('1', '2', 'summary')"
+        }}});
+        let result = handle(&c, &lead, &msg).unwrap();
+        let text = result["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("1..2\n") && text.contains("fresh session"), "{text}");
+        assert!(run(&c, &lead, "return leo.context.collapse(2, 3, 'again')").unwrap_err().contains("overlap"));
+        assert_eq!(run(&c, &lead, "return leo.context.get('1..2')").unwrap(), "first\nsecond");
+        let st = c.lock();
+        let t = st.thread(&lead).unwrap();
+        assert_eq!(t.status, Status::Running);
+        assert_eq!(t.context.rebuilding, 2);
+        assert_eq!(t.context.collapses[0].summary, "summary");
     }
 
     #[test]

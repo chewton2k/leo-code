@@ -348,6 +348,7 @@ impl Core {
                 last_active: 0,
                 context_tokens: 0,
                 context_window: 0,
+                context: Default::default(),
                 compact_floor: 0,
                 touched_paths: vec![],
                 scout: false,
@@ -470,8 +471,38 @@ impl Core {
 
     fn deliver_steer(self: &Arc<Self>, thread: &str, provider: Provider, turn: u64, item: &str, text: &str) {
         if self.deliver(provider, thread, turn, text).is_err() {
-            self.edit(thread, |t| t.items.retain(|i| i.id != item));
+            self.edit(thread, |t| {
+                // Transcript indices are archive tags, including indices exposed while delivery was pending.
+                if let Some(i) = t.item_mut(item) {
+                    i.kind = Kind::Notice;
+                    i.text = format!("Steer queued for delivery: {}", i.text);
+                }
+            });
             self.send(thread, text);
+        }
+    }
+
+    fn take_context_warning(&self, thread: &str, turn: u64) -> Option<(Provider, u64)> {
+        let mut st = self.lock();
+        if !st.settings.agent_context {
+            return None;
+        }
+        let t = st.thread_mut_if(thread, |t| t.turn == turn && t.status == Status::Running
+            && !t.context.warned && t.context.rebuilding == 0 && t.context_percent() >= 85)?;
+        t.context.warned = true;
+        Some((t.provider, t.context_percent()))
+    }
+
+    pub(crate) fn warn_context(self: &Arc<Self>, thread: &str, turn: u64) {
+        if let Some((provider, percent)) = self.take_context_warning(thread, turn) {
+            let (core, id) = (self.clone(), thread.to_string());
+            std::thread::spawn(move || {
+                let text = format!("Context at {percent}% of the window. If earlier events are no longer needed verbatim, collapse them with leo.context.collapse(from, to, summary); leo.context.events() lists them.");
+                // A pressure warning expires with this turn. Never queue it as a new user request.
+                if core.deliver(provider, &id, turn, &text).is_ok() {
+                    core.edit_turn(&id, turn, |t| t.items.push(Item::new(Kind::Notice, text)));
+                }
+            });
         }
     }
 
@@ -538,6 +569,8 @@ impl Core {
             }
             let resend = (t.status == Status::Failed).then(|| last_request(&t.items).map(|i| (i.text.clone(), i.attachments.clone()))).flatten();
             t.handoff = Some(handoff(t, resend.as_ref().map(|(text, _)| text.as_str())));
+            t.reset_context();
+            t.context_window = 0;
             (t.resume_at, t.resume_text) = (None, None);
             (t.provider, t.model, t.effort, t.session) = (provider, model.into(), effort.map(str::to_string), None);
             t.items.push(Item::new(Kind::Notice, format!("Continuing with {name}")));
@@ -630,12 +663,19 @@ impl Core {
 
     /// Ask a thread and its busy workers to stop; each is confirmed by its provider or timed out.
     pub fn stop(self: &Arc<Self>, thread: &str) {
-        self.stop_threads(thread, true);
+        self.stop_threads(thread, true, false);
     }
 
     /// Like `stop`, but leaves the thread's workers running.
     pub fn stop_only(self: &Arc<Self>, thread: &str) {
-        self.stop_threads(thread, false);
+        self.stop_threads(thread, false, false);
+    }
+
+    /// Stop a turn whose agent collapsed part of its context; `finish_turn` then starts it over in a fresh session.
+    pub(crate) fn stop_for_rebuild(self: &Arc<Self>, thread: &str) {
+        if self.lock().thread(thread).is_some_and(|t| t.context.rebuilding > 0) {
+            self.stop_threads(thread, false, true);
+        }
     }
 
     /// `(done, total)` over a lead's direct workers, where done means not busy; `None` without workers.
@@ -645,14 +685,22 @@ impl Core {
         (total > 0).then(|| (st.children(lead).filter(|c| !c.busy()).count(), total))
     }
 
-    fn stop_threads(self: &Arc<Self>, thread: &str, cascade: bool) {
+    fn stop_threads(self: &Arc<Self>, thread: &str, cascade: bool, rebuild: bool) {
         let stopping = self.update(|st| {
             let mut ids = if cascade { st.descendants(thread) } else { vec![] };
             ids.push(thread.to_string());
             let stopping: Vec<_> = ids
                 .into_iter()
                 .filter_map(|id| {
-                    let t = st.thread_mut_if(&id, |t| matches!(t.status, Status::Running | Status::WaitingApproval))?;
+                    let t = st.thread_mut_if(&id, Thread::busy)?;
+                    if rebuild && t.context.rebuilding == 0 {
+                        return None;
+                    } else if !rebuild {
+                        t.context.rebuilding = 0;
+                    }
+                    if t.status == Status::Stopping {
+                        return None;
+                    }
                     t.status = Status::Stopping;
                     Some((id, t.provider, t.turn))
                 })
@@ -985,7 +1033,7 @@ impl Core {
     /// (20 s for a lead, 10 s for a worker). Returns the request to resend and the wait.
     fn schedule_retry(&self, thread: &str, turn: u64, why: &str) -> Option<(String, Vec<String>, Duration)> {
         self.update(|st| {
-            let t = st.thread(thread).filter(|t| t.active_turn(turn) && t.status != Status::Stopping)?;
+            let t = st.thread(thread).filter(|t| t.active_turn(turn) && t.status != Status::Stopping && t.context.rebuilding == 0)?;
             let transient = if t.provider == Provider::Claude { claude::transient(why) } else { codex::transient(why) };
             let mut retried = self.retried.lock().unwrap();
             if !transient || retried.get(thread) == Some(&turn) || self.compacting.lock().unwrap().get(thread) == Some(&turn) {
@@ -1043,6 +1091,11 @@ impl Core {
             let mut codex_spent = false;
             let compact_at = st.thread(thread).and_then(|t| st.settings.compact_at(t));
             let t = st.thread_mut(thread).unwrap();
+            // A provider may report completion while the MCP response is still being written.
+            // Its stop acknowledgement or the existing stop timeout finishes the rebuild after the reply.
+            if t.context.rebuilding > 0 && t.status != Status::Stopping {
+                return None;
+            }
             let end = if t.status == Status::Stopping {
                 match end {
                     TurnEnd::Completed(text) => TurnEnd::Stopped(text),
@@ -1081,7 +1134,22 @@ impl Core {
                     kill_group(proc.pid);
                 }
             }
+            let rebuilding = std::mem::take(&mut t.context.rebuilding);
             let start = match end {
+                TurnEnd::Stopped(_) | TurnEnd::StopTimedOut if rebuilding > 0 && t.status == Status::Stopping => {
+                    if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
+                        kill_group(proc.pid);
+                    }
+                    t.handoff = Some(rebuilt_context(t));
+                    t.session = None;
+                    t.context_tokens = 0;
+                    t.compact_floor = 0;
+                    t.items.push(Item::new(Kind::Notice, format!("Context rebuilt by the agent: {rebuilding} events collapsed")));
+                    let prompt = turn_prompt(t, "Continue the task from where you left off.");
+                    let start = start_turn(t, prompt);
+                    self.log_turn_start(t, false);
+                    Some(start)
+                }
                 TurnEnd::Completed(text) => {
                     t.handoff = None;
                     t.status = Status::Idle;
@@ -1129,6 +1197,8 @@ impl Core {
                     let (model, effort) = claude_for_tier(t.tier.as_deref().unwrap_or(crate::mcp::DEFAULT_TIER));
                     let (task, images) = last_request(&t.items).map(|i| (i.text.clone(), i.attachments.clone())).unwrap_or_default();
                     t.handoff = Some(handoff(t, Some(&task)));
+                    t.reset_context();
+                    t.context_window = 0;
                     t.items.push(Item::new(Kind::Notice, "Codex hit its usage limit, so this task moved to Claude"));
                     t.routed_note = Some("Codex hit its usage limit; moved to Claude".into());
                     t.provider = Provider::Claude;
@@ -1150,6 +1220,8 @@ impl Core {
                     let (model, effort) = codex_for_tier(t.tier.as_deref().unwrap_or(crate::mcp::DEFAULT_TIER), &live, &listed);
                     let (task, images) = last_request(&t.items).map(|i| (i.text.clone(), i.attachments.clone())).unwrap_or_default();
                     t.handoff = Some(handoff(t, Some(&task)));
+                    t.reset_context();
+                    t.context_window = 0;
                     t.items.push(Item::new(Kind::Notice, "Claude hit its usage limit, so this task moved to Codex"));
                     t.routed_note = Some("Claude hit its usage limit; moved to Codex".into());
                     t.provider = Provider::Codex;
@@ -1335,6 +1407,52 @@ fn turn_prompt(t: &Thread, text: &str) -> String {
     t.handoff.as_deref().map_or_else(|| text.to_string(), |h| format!("{h}\n\n{text}"))
 }
 
+fn rebuilt_context(t: &Thread) -> String {
+    let cap = (t.effective_context_window().saturating_mul(8) / 5) as usize;
+    let first = t.items.iter().position(|i| i.kind == Kind::User && i.detail != STEER_DETAIL);
+    let mut rows = Vec::new();
+    let row = |i: &Item| {
+        let limit = if matches!(i.kind, Kind::User | Kind::Assistant) { 2000 } else { 400 };
+        format!("[{}] {}\n", i.role(), i.context_text().take(limit).collect::<String>())
+    };
+    if let Some(index) = first {
+        rows.push((true, row(&t.items[index])));
+    }
+    let mut index = t.context.start;
+    let mut collapses = t.context.collapses.iter().peekable();
+    while let Some(item) = t.items.get(index) {
+        if let Some(c) = collapses.next_if(|c| c.from == index) {
+            rows.push((true, format!("[collapsed {}..{}] {}\n", c.from, c.to, c.summary)));
+            index = c.to.saturating_add(1);
+        } else {
+            if Some(index) != first && item.kind != Kind::Thinking {
+                rows.push((false, row(item)));
+            }
+            index += 1;
+        }
+    }
+    let note = "[Older events omitted to fit the context window.]\n";
+    let total: usize = rows.iter().map(|(_, line)| line.chars().count()).sum();
+    let mut excess = total.saturating_sub(cap);
+    let omitted = excess > 0;
+    if omitted {
+        excess += note.len();
+    }
+    let mut view = String::new();
+    for (pinned, line) in rows {
+        if excess > 0 && !pinned {
+            excess = excess.saturating_sub(line.chars().count());
+        } else {
+            view.push_str(&line);
+        }
+    }
+    if omitted {
+        view = view.chars().take(cap.saturating_sub(note.len())).collect();
+        view.extend(note.chars().take(cap));
+    }
+    view
+}
+
 /// Longest handoff, in characters (about 3k tokens).
 const HANDOFF_CAP: usize = 12_000;
 
@@ -1423,6 +1541,8 @@ fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.final_text = None;
     (t.resume_at, t.resume_text) = (None, None);
     t.turn += 1;
+    t.context.warned = false;
+    t.context.rebuilding = 0;
     t.touched = Some(Instant::now());
     (t.provider, t.turn, text, vec![])
 }
@@ -1770,7 +1890,7 @@ pub(crate) mod tests {
         core.deliver_steer(&id, provider, turn, &item, "use the cache");
         let st = core.lock();
         let t = st.thread(&id).unwrap();
-        assert!(t.items.is_empty(), "the undelivered steer is not shown as sent");
+        assert_eq!(t.items[0].kind, Kind::Notice, "a failed steer keeps its transcript index");
         assert_eq!(t.queue, ["use the cache"]);
     }
 
@@ -2098,6 +2218,67 @@ pub(crate) mod tests {
         let t = st.thread(&id).unwrap();
         assert!(matches!(t.items[0].kind, Kind::Approval { answer: Some(false), .. }));
         assert_eq!(t.items[1].text, "Approval expired");
+    }
+
+    #[test]
+    fn pressure_warns_once_per_running_turn_at_85_percent() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            start_turn(t, "first".into());
+            t.context_window = 1000;
+            t.context_tokens = 849;
+        });
+        assert_eq!(core.take_context_warning(&id, 1), None);
+        core.edit(&id, |t| t.context_tokens = 850);
+        assert_eq!(core.take_context_warning(&id, 1), Some((Provider::Codex, 85)));
+        assert_eq!(core.take_context_warning(&id, 1), None);
+        core.edit(&id, |t| { start_turn(t, "next".into()); });
+        core.update(|st| st.settings.agent_context = false);
+        assert_eq!(core.take_context_warning(&id, 2), None);
+        core.update(|st| st.settings.agent_context = true);
+        core.edit(&id, |t| t.context.rebuilding = 1);
+        assert_eq!(core.take_context_warning(&id, 2), None);
+        core.edit(&id, |t| t.context.rebuilding = 0);
+        assert_eq!(core.take_context_warning(&id, 1), None);
+        assert_eq!(core.take_context_warning(&id, 2), Some((Provider::Codex, 85)));
+    }
+
+    #[test]
+    fn rebuild_starts_a_fresh_turn_with_summaries_and_preserves_archives_and_queue() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        for provider in [Provider::Claude, Provider::Codex] {
+            core.edit(&id, |t| {
+                t.provider = provider;
+                t.status = Status::Running;
+                t.session = Some("old".into());
+                t.context_window = 100;
+                t.context_tokens = 95;
+                t.items = vec![Item::new(Kind::User, "task"), Item::new(Kind::Assistant, "old".repeat(500)),
+                    Item::new(Kind::Tool, "original"), Item::new(Kind::Assistant, "recent")];
+                t.context.collapses = vec![Collapse { from: 2, to: 2, summary: "answer".into() }];
+                t.context.rebuilding = 1;
+                t.queue = vec!["follow-up".into()];
+            });
+            let turn = core.lock().thread(&id).unwrap().turn;
+            core.stop_for_rebuild(&id);
+            let (p, next, prompt, _) = core.finish_turn(&id, turn, TurnEnd::Stopped(None)).unwrap();
+            assert_eq!((p, next), (provider, turn + 1));
+            assert!(prompt.starts_with("[user] task\n") && prompt.contains("[collapsed 2..2] answer"));
+            assert!(prompt.contains("[assistant] recent") && prompt.contains("omitted"));
+            assert!(!prompt.contains("original") && !prompt.contains("oldold"));
+            assert!(prompt.ends_with("Continue the task from where you left off."));
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert!(t.handoff.as_ref().unwrap().chars().count() <= 160);
+            assert_eq!((t.session.as_ref(), t.context_tokens), (None, 0));
+            assert_eq!(t.queue, ["follow-up"]);
+            assert_eq!(t.items[2].text, "original");
+            assert_eq!(t.items.len(), 5);
+            assert_eq!(t.items[4].kind, Kind::Notice);
+            assert_eq!(t.items[4].text, "Context rebuilt by the agent: 1 events collapsed");
+        }
     }
 
     #[test]

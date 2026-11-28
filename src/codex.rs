@@ -216,9 +216,7 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
             servers.insert(name.clone(), json!({"enabled": false}));
         }
     }
-    if let Some(m) = mcp
-        && !t.is_worker()
-    {
+    if let Some(m) = mcp {
         servers.insert("leo".into(), m.codex_config(&t.id));
     }
     let mut config = json!({"mcp_servers": servers});
@@ -291,6 +289,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
                 Ok(_) => sid.clone(),
                 Err(e) if thread_missing(&e) => {
                     core.edit_turn(id, number, |t| {
+                        t.reset_context();
                         t.items.push(Item::new(Kind::Notice, "Codex could not reopen the earlier conversation, so this turn starts fresh"))
                     });
                     params.as_object_mut().unwrap().remove("threadId");
@@ -326,8 +325,7 @@ pub fn compact(core: &Arc<Core>, id: &str, number: u64) -> Result<(), String> {
     done?;
     // Codex does not report the new size; the next turn's usage sets it.
     core.edit_turn(id, number, |t| {
-        t.context_tokens = 0;
-        t.compact_floor = 0;
+        t.reset_context();
         t.items.push(Item::new(Kind::Notice, "Compacted the earlier conversation"));
     });
     core.end_turn(id, number, TurnEnd::Completed(None));
@@ -746,6 +744,7 @@ pub enum Ev {
     Completed { id: String, text: Option<String>, detail: Option<String> },
     /// Files a fileChange item edits.
     Edited(Vec<String>),
+    Compacted,
     Usage { input: u64, cached: u64, output: u64, context: Option<u64>, window: Option<u64> },
     TurnDone { status: String, error: Option<String>, final_text: Option<String> },
     Approval { request: String, kind: ApprovalKind, detail: String },
@@ -779,6 +778,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
             vec![Ev::Delta { id: p["itemId"].as_str().unwrap_or_default().into(), text: p["delta"].as_str().unwrap_or_default().into() }]
         }
         "item/completed" => match item["type"].as_str().unwrap_or_default() {
+            "contextCompaction" => vec![Ev::Compacted],
             "agentMessage" => vec![Ev::Completed { id, text: item["text"].as_str().map(str::to_string), detail: None }],
             "commandExecution" => {
                 let out = item["aggregatedOutput"].as_str().unwrap_or("");
@@ -899,21 +899,26 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 i.done = true;
             }
         }),
+        Ev::Compacted => core.edit_turn(id, number, Thread::reset_context),
         Ev::Edited(paths) => {
             if !paths.is_empty() {
                 core.record_touched(id, number, &paths);
             }
             return;
         }
-        Ev::Usage { input, cached, output, context, window } => core.edit_turn(id, number, |t| {
-            t.usage.add_cumulative([input, cached, output]);
-            if let Some(w) = window.filter(|w| *w > 0) {
-                t.context_window = w;
-            }
-            if let Some(tokens) = context {
-                t.context_tokens = tokens;
-            }
-        }),
+        Ev::Usage { input, cached, output, context, window } => {
+            core.edit_turn(id, number, |t| {
+                t.usage.add_cumulative([input, cached, output]);
+                if let Some(w) = window.filter(|w| *w > 0) {
+                    t.context_window = w;
+                }
+                if let Some(tokens) = context {
+                    t.context_tokens = tokens;
+                }
+            });
+            core.warn_context(id, number);
+            return;
+        }
         Ev::TurnDone { status, error, final_text } => {
             core.edit_turn(id, number, |t| t.usage.turns = t.usage.turns.saturating_add(1));
             let end = match status.as_str() {
@@ -1383,6 +1388,7 @@ mod tests {
             last_active: 0,
             context_tokens: 0,
             context_window: 0,
+            context: Default::default(),
             compact_floor: 0,
             touched_paths: vec![],
             scout: false,

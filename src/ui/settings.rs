@@ -631,6 +631,9 @@ impl App {
                             choice(ui, &mut next.compact_tokens, &[(50_000, "50k"), (100_000, "100k"), (200_000, "200k")]);
                         });
                     });
+                    setting(ui, false, |ui| label_with_note(ui, "Let agents manage their context", "Agents can summarize earlier events and retrieve the originals by tag."), |ui| {
+                        switch(ui, "Let agents manage their context", &mut next.agent_context);
+                    });
                     setting(ui, false, |ui| label_with_note(ui, "Auto-compact at", "Compacts a thread once its context passes this share of the model's window. Claude can't compact below 100k tokens on its own; leo compacts between turns either way."), |ui| {
                         choice(ui, &mut next.auto_compact_pct, &[(0, "Off"), (50, "50%"), (60, "60%"), (70, "70%"), (80, "80%"), (90, "90%")]);
                     });

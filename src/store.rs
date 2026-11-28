@@ -527,6 +527,19 @@ mod tests {
     }
 
     #[test]
+    fn old_state_loads_with_agent_context_enabled_and_no_collapses() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        fs::write(store.dir.join("state.json"), br#"{"projects":[],"settings":{"compact_cold":false},"threads":[{
+            "id":"old","project":"p","title":"old","provider":"codex","model":"default","status":"Idle"
+        }]}"#).unwrap();
+        let st = store.load();
+        assert!(st.notice.is_none() && st.settings.agent_context && !st.settings.compact_cold);
+        assert_eq!(st.threads[0].context.start, 0);
+        assert!(st.threads[0].context.collapses.is_empty());
+    }
+
+    #[test]
     fn round_trip() {
         let dir = TestDir::new();
         let store = open(&dir);
@@ -554,6 +567,7 @@ mod tests {
             last_active: 0,
             context_tokens: 0,
             context_window: 0,
+            context: Default::default(),
             compact_floor: 0,
             touched_paths: vec![],
             scout: false,

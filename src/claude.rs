@@ -126,9 +126,9 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         }
         (t.summary(), cwd, st.settings.clone())
     };
-    // Workers cannot delegate, so they get no leo tools.
+    // Every thread gets leo's tools: workers for leo.context, leads also to delegate.
     let cfg = match core.mcp.get() {
-        Some(m) if !t.is_worker() => Some(m.claude_config_file(id)?),
+        Some(m) => Some(m.claude_config_file(id)?),
         _ => None,
     };
     let a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), crate::env::resolve("rtk", "").is_some());
@@ -174,7 +174,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         if let Some(turn) = turn {
             let gone = session_missing(&stderr.lock().unwrap_or_else(|e| e.into_inner()));
             let base = if gone {
-                core2.edit_turn(&id2, turn, |t| t.session = None);
+                core2.edit_turn(&id2, turn, |t| { t.reset_context(); t.session = None; });
                 "Claude could not find the earlier conversation, so the next send starts fresh"
             } else {
                 "Claude stopped during this turn. Send again to continue"
@@ -467,6 +467,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             Ev::Compacted { pre, post } => {
                 core.log_event("compact", id, json!({"pre": pre, "post": post}));
                 core.edit_turn(id, turn, |t| {
+                    t.reset_context();
                     t.context_tokens = post;
                     t.compact_floor = post;
                     t.items.push(Item::new(Kind::Notice, format!("Compacted {} → {} tokens", kilo(pre), kilo(post))));
@@ -478,6 +479,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             Ev::Window(_) => {}
             Ev::ContextTokens(tokens) => {
                 core.edit_turn(id, turn, |t| t.context_tokens = tokens);
+                core.warn_context(id, turn);
             }
             Ev::Usage { input, cached, output } => {
                 core.edit_turn(id, turn, |t| {
@@ -493,7 +495,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 proc.turn.lock().unwrap().ready = false;
                 let end = match error {
                     Some(e) if session_missing(&e) => {
-                        core.edit_turn(id, turn, |t| t.session = None);
+                        core.edit_turn(id, turn, |t| { t.reset_context(); t.session = None; });
                         TurnEnd::Failed(format!("{e}. The earlier conversation is gone, so the next send starts fresh"))
                     }
                     Some(e) => TurnEnd::Failed(e),
@@ -952,6 +954,7 @@ mod tests {
             last_active: 0,
             context_tokens: 0,
             context_window: 0,
+            context: Default::default(),
             compact_floor: 0,
             touched_paths: vec![],
             scout: false,
