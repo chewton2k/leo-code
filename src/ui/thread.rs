@@ -80,13 +80,8 @@ impl App {
                 column(ui, |ui| {
                     ui.add_space(24.0);
                     match thread {
-                        Some(t) => self.transcript(ui, t),
-                        None => {
-                            ui.add_space(80.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("New thread. Pick a model below and describe the task").color(p().faint))
-                            });
-                        }
+                        Some(t) if !t.items.is_empty() || t.busy() => self.transcript(ui, t),
+                        _ => self.empty_state(ui),
                     }
                     ui.add_space(16.0);
                 });
@@ -111,6 +106,30 @@ impl App {
         if self.focused.is_none() {
             self.focused = focused;
         }
+    }
+
+    fn empty_state(&self, ui: &mut Ui) {
+        let path = self.project.as_ref().and_then(|id| self.core.lock().project(id).map(|pr| pr.path.clone())).unwrap_or_default();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let shown = match path.strip_prefix(&home) {
+            Some(rest) if !home.is_empty() => format!("~{rest}"),
+            _ => path.clone(),
+        };
+        ui.add_space((ui.available_height() * 0.25).max(24.0));
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("What should we build?").font(voice(20.0)).color(p().text));
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(shown).color(p().faint)).truncate());
+            ui.add_space(12.0);
+            let word = egui::FontId::new(12.0, egui::TextStyle::Body.resolve(ui.style()).family);
+            let width = |text: &str, font: egui::FontId| ui.painter().layout_no_wrap(text.into(), font, p().faint).size().x;
+            let total = width("⌘↵", mono(12.0)) + 8.0 + ui.spacing().item_spacing.x + width("to send", word);
+            ui.horizontal(|ui| {
+                ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
+                keycap(ui, "⌘↵");
+                ui.label(RichText::new("to send").size(12.0).color(p().faint));
+            });
+        });
     }
 
     pub(super) fn header(&mut self, ui: &mut Ui, t: Option<&Thread>) {
@@ -144,16 +163,23 @@ impl App {
                             let model = model_label(&self.core.lock(), &t.model);
                             format!("{model} · {}", effort_label(t.effort.as_deref().unwrap_or("default")))
                         });
-                        let tokens = t.and_then(|t| {
-                            let total = t.usage.input + t.usage.cached + t.usage.output;
-                            (total > 0).then(|| format!("· {} tokens", compact(total)))
-                        });
+                        let usage = t.map(|t| self.core.lock().usage_with_workers(&t.id)).unwrap_or_default();
+                        let total = usage.input + usage.cached + usage.output;
+                        let tokens = (total > 0).then(|| format!("· {} tokens", compact(total)));
+                        let context = t.filter(|t| t.context_tokens > 0).map(|t| format!("· {} context", compact(t.context_tokens)));
                         let model_width = model.as_deref().map_or(0.0, |s| tag_width(s) + 13.0 + 2.0 * gap);
                         let tokens_width = tokens.as_deref().map_or(0.0, |s| tag_width(s) + gap);
+                        let context_width = context.as_deref().map_or(0.0, |s| tag_width(s) + gap);
                         let min_title_width = 140.0;
                         let show_tokens = width - model_width - tokens_width >= min_title_width;
-                        let title_width =
-                            (width - model_width - if show_tokens { tokens_width } else { 0.0 }).max(min_title_width).min(width);
+                        // The context chip goes first when space is short.
+                        let show_context = show_tokens && width - model_width - tokens_width - context_width >= min_title_width;
+                        let title_width = (width
+                            - model_width
+                            - if show_tokens { tokens_width } else { 0.0 }
+                            - if show_context { context_width } else { 0.0 })
+                        .max(min_title_width)
+                        .min(width);
                         ui.allocate_ui(egui::vec2(title_width, ui.spacing().interact_size.y), |ui| {
                             ui.set_width(title_width);
                             if let Some(t) = t
@@ -171,14 +197,17 @@ impl App {
                             ui.add(provider_logo(t.provider, 13.0)).on_hover_text(t.provider.name());
                             ui.add(egui::Label::new(tag(&model)).truncate());
                             if let Some(tokens) = tokens.filter(|_| show_tokens) {
-                                let u = &t.usage;
+                                let u = &usage;
                                 ui.add(egui::Label::new(tag(&tokens)).truncate()).on_hover_text(format!(
-                                    "Billed for this thread: {} in, {} read from cache, {} out over {} turns",
+                                    "Billed for this thread incl. workers: {} in, {} read from cache, {} out over {} turns",
                                     compact(u.input),
                                     compact(u.cached),
                                     compact(u.output),
                                     u.turns
                                 ));
+                            }
+                            if let Some(context) = context.filter(|_| show_context) {
+                                ui.add(egui::Label::new(tag(&context)).truncate()).on_hover_text("Prompt size of the latest model call");
                             }
                         }
                     });
@@ -211,17 +240,17 @@ impl App {
                 }
                 Kind::Assistant => {
                     // Markdown rows must be text height, or list bullets sit above their line.
-                    ui.scope(|ui| {
-                        let width = ui.available_width();
+                    let width = ui.available_width();
+                    let message = ui.scope(|ui| {
                         ui.set_max_width(width);
                         ui.spacing_mut().interact_size.y = 20.0;
-                        ui.spacing_mut().item_spacing.y = 8.0;
+                        ui.spacing_mut().item_spacing.y = 10.0;
                         ui.visuals_mut().widgets.noninteractive.fg_stroke.color = p().text;
                         ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, p().line);
                         ui.visuals_mut().code_bg_color = p().code_bg;
                         // The agents speak in the serif, as Felix does in leo notes.
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(16.5));
-                        ui.style_mut().text_styles.insert(egui::TextStyle::Heading, voice(20.0));
+                        ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(20.0));
                         let markdown = egui::ScrollArea::horizontal().id_salt(&item.id).min_scrolled_width(0.0).show(ui, |ui| {
                             ui.set_max_width((ui.available_width() - 32.0).max(0.0));
                             // Place CommonMark's copy button in the gutter beside the code editor.
@@ -230,6 +259,11 @@ impl App {
                         });
                         debug_assert!(markdown.inner_rect.width() <= width + 1.0);
                     });
+                    copy_button(
+                        ui,
+                        item,
+                        egui::Rect::from_min_size(message.response.rect.min, egui::vec2(width, message.response.rect.height())),
+                    );
                 }
                 Kind::Tool => {
                     if run.len() >= 3 {
@@ -391,17 +425,18 @@ impl App {
     }
 
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
-        self.core.ensure_loaded(child);
-        let c = self.core.lock().thread(child).map(|c| {
-            let latest = c
-                .items
-                .iter()
-                .rev()
-                .find(|i| matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Notice))
-                .map(|i| i.text.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("").to_string())
-                .unwrap_or_default();
-            (status_color(&c), c.status, latest, c.name.clone())
-        });
+        let latest = self.core.child_line(child);
+        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone()));
+        // A worker asking for approval is answered right here, without leaving the lead.
+        let pending = if c.as_ref().is_some_and(|c| c.1 == Status::WaitingApproval) {
+            self.core.ensure_loaded(child);
+            self.core.lock().thread(child).and_then(|w| {
+                w.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| (i.id.clone(), i.text.clone()))
+            })
+        } else {
+            None
+        };
+        let mut buttons = None;
         let resp = Frame::new().fill(p().raised).shadow(lift()).corner_radius(14).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -410,7 +445,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 // Status on the right first, so a long task line truncates instead of overlapping it.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some((color, status, ..)) = &c {
+                    if let Some((color, status, _)) = &c {
                         let word = match status {
                             Status::Running => "running",
                             Status::WaitingApproval => "needs you",
@@ -434,15 +469,60 @@ impl App {
                     });
                 });
             });
-            if let Some((_, _, latest, _)) = &c
-                && !latest.is_empty()
-            {
-                ui.add(egui::Label::new(tag(latest)).truncate());
+            if let Some((_, text)) = &pending {
+                ui.add(egui::Label::new(RichText::new(text).color(p().text)).truncate());
+                ui.horizontal(|ui| {
+                    let allow = ui.add(primary_button("Allow"));
+                    let deny = ui.button("Deny");
+                    buttons = Some((allow.rect, deny.rect));
+                });
+            } else if !latest.is_empty() {
+                ui.add(egui::Label::new(tag(&latest)).truncate());
             }
         });
-        if resp.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            self.thread = Some(child.to_string());
+        if let Some((allow, _)) = buttons {
+            self.hot.entry("allow").or_insert(allow);
         }
+        // The card is the top click target, so route clicks on its buttons by position.
+        let card = resp.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if card.clicked() {
+            let at = card.interact_pointer_pos();
+            match (buttons, &pending, at) {
+                (Some((allow, _)), Some((id, _)), Some(at)) if allow.contains(at) => self.core.answer(child, id, true),
+                (Some((_, deny)), Some((id, _)), Some(at)) if deny.contains(at) => self.core.answer(child, id, false),
+                _ => self.thread = Some(child.to_string()),
+            }
+        }
+    }
+}
+
+/// Faint copy icon at the top right of a message, shown on hover and for 1.2 s as a check after a click.
+fn copy_button(ui: &mut Ui, item: &Item, area: egui::Rect) {
+    let id = ui.make_persistent_id(("copied", &item.id));
+    let now = ui.input(|i| i.time);
+    let copied = ui.data(|d| d.get_temp::<f64>(id)).filter(|at| now - at < 1.2);
+    if copied.is_none() && !ui.rect_contains_pointer(area) {
+        return;
+    }
+    let rect = egui::Rect::from_min_size(area.right_top() - egui::vec2(24.0, 0.0), egui::Vec2::splat(24.0));
+    let resp = ui.interact(rect, id.with("button"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (glyph, color) = match copied {
+        Some(_) => (icon::CHECK, p().good),
+        None => (icon::COPY, if resp.hovered() { p().muted } else { p().faint }),
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::new(15.0, egui::FontFamily::Name("icons".into())),
+        color,
+    );
+    if resp.clicked() {
+        ui.ctx().copy_text(item.text.clone());
+        ui.data_mut(|d| d.insert_temp(id, now));
+    }
+    if let Some(at) = copied {
+        ui.ctx().request_repaint_after(Duration::from_secs_f64((1.2 - (now - at)).max(0.0)));
     }
 }
 

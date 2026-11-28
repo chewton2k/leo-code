@@ -1,6 +1,7 @@
 use crate::state::*;
 use crate::store::Store;
 use crate::{claude, codex};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -14,11 +15,25 @@ pub(crate) enum TurnEnd {
     StopTimedOut,
 }
 
+impl TurnEnd {
+    fn kind(&self) -> &'static str {
+        match self {
+            TurnEnd::Completed(_) => "completed",
+            TurnEnd::Failed(_) => "failed",
+            TurnEnd::SendFailed(_) => "send_failed",
+            TurnEnd::Stopped(_) => "stopped",
+            TurnEnd::StopTimedOut => "stop_timed_out",
+        }
+    }
+}
+
 type TurnStart = (Provider, u64, String);
 
 /// Codex's prompt cache lifetime is not documented; 10 minutes is an assumption.
 const CODEX_CACHE_SECS: i64 = 600;
 const STALL: Duration = Duration::from_secs(600);
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(2);
+const CHECKPOINT_ITEMS: usize = 50;
 
 /// How long a running thread may stay silent before it gets a notice (`LEO_STALL_SECS` overrides).
 pub(crate) fn stall_limit() -> Duration {
@@ -58,6 +73,10 @@ pub struct Core {
     compacting: Mutex<HashMap<String, u64>>,
     /// Thread -> the turn already warned about silence.
     stalled: Mutex<HashMap<String, u64>>,
+    /// Thread -> (when its in-flight transcript was last saved, item count then). Locked innermost.
+    saved: Mutex<HashMap<String, (Instant, usize)>>,
+    /// Thread -> (rev, last line) for threads whose transcript is not in memory.
+    lines: Mutex<HashMap<String, (u64, String)>>,
 }
 
 impl Core {
@@ -101,6 +120,8 @@ impl Core {
             focus: Mutex::new(None),
             compacting: Mutex::new(HashMap::new()),
             stalled: Mutex::new(HashMap::new()),
+            saved: Mutex::new(HashMap::new()),
+            lines: Mutex::new(HashMap::new()),
         });
         claude::start_reaper(&core);
         core
@@ -135,8 +156,49 @@ impl Core {
             let t = st.thread_mut(thread).unwrap();
             t.touched = Some(Instant::now());
             f(t);
+            self.autosave(t);
             true
         })
+    }
+
+    /// Save an in-flight transcript every 2 s or 50 new items, so a crash mid-turn keeps it.
+    fn autosave(&self, t: &Thread) {
+        let mut saved = self.saved.lock().unwrap();
+        let (at, n) = saved.entry(t.id.clone()).or_insert((Instant::now(), t.items.len()));
+        if at.elapsed() >= CHECKPOINT_EVERY || t.items.len() >= *n + CHECKPOINT_ITEMS {
+            self.save_thread(t);
+            (*at, *n) = (Instant::now(), t.items.len());
+        }
+    }
+
+    /// One line in the event log: `thread` may be empty; never pass prompt text or tokens.
+    pub fn log_event(&self, event: &str, thread: &str, extra: Value) {
+        self.store.log(event, thread, extra);
+    }
+
+    fn log_turn_start(&self, t: &Thread, compact: bool) {
+        let extra = json!({"turn": t.turn, "provider": t.provider.name(), "model": t.model, "worker": t.is_worker(), "compact": compact});
+        self.log_event("turn_start", &t.id, extra);
+    }
+
+    /// Last non-empty line of a worker's latest assistant, tool or notice text; an unloaded transcript is read from its file tail once per rev.
+    pub fn child_line(&self, thread: &str) -> String {
+        let rev = {
+            let st = self.lock();
+            let Some(t) = st.thread(thread) else { return String::new() };
+            if t.loaded {
+                return last_line(&t.items);
+            }
+            t.rev
+        };
+        if let Some((r, line)) = self.lines.lock().unwrap().get(thread)
+            && *r == rev
+        {
+            return line.clone();
+        }
+        let line = last_line(&self.store.read_tail(thread));
+        self.lines.lock().unwrap().insert(thread.to_string(), (rev, line.clone()));
+        line
     }
 
     fn save_thread(&self, t: &Thread) {
@@ -262,11 +324,14 @@ impl Core {
                 ));
                 t.queue.insert(0, text);
                 let start = start_turn(t, "/compact".into());
+                self.log_event("compact", thread, json!({"idle_min": mins, "tokens": t.context_tokens}));
+                self.log_turn_start(t, true);
                 self.compacting.lock().unwrap().insert(thread.to_string(), t.turn);
                 self.save_thread(t);
                 Some(start)
             } else {
                 let start = begin_turn(t, text);
+                self.log_turn_start(t, false);
                 self.save_thread(t);
                 Some(start)
             };
@@ -348,6 +413,7 @@ impl Core {
                     stalled.insert(t.id.clone(), t.turn);
                     t.items.push(Item::new(Kind::Notice, format!("No output for {} minutes", limit.as_secs().div_ceil(60))));
                     t.rev += 1;
+                    self.log_event("watchdog", &t.id, json!({"turn": t.turn, "silent_s": silence.as_secs(), "action": "notice"}));
                 }
                 if t.is_worker() && silence >= limit * 3 {
                     workers.push(t.id.clone());
@@ -356,6 +422,7 @@ impl Core {
             workers
         });
         for id in workers {
+            self.log_event("watchdog", &id, json!({"action": "stop"}));
             self.stop(&id);
         }
     }
@@ -459,6 +526,7 @@ impl Core {
         let provider = self.lock().thread(thread).map(|t| t.provider);
         let server = if provider == Some(Provider::Codex) { self.codex.lock().unwrap().clone() } else { None };
         let mut target = None;
+        let mut logged = None;
         self.edit(thread, |t| {
             if t.status != Status::WaitingApproval {
                 return;
@@ -470,6 +538,7 @@ impl Core {
             {
                 let valid = provider == Provider::Claude || server.as_ref().is_some_and(|s| i.approval_generation == Some(s.generation));
                 *answer = Some(valid && allow);
+                logged = Some((if !valid { "expired" } else if allow { "user" } else { "deny" }, i.text.clone()));
                 if valid {
                     target = Some((provider, turn, request.clone()));
                 } else {
@@ -480,6 +549,9 @@ impl Core {
                 t.status = Status::Running;
             }
         });
+        if let Some((how, rule)) = logged {
+            self.log_event("approval", thread, json!({"how": how, "rule": rule}));
+        }
         match target {
             Some((Provider::Claude, turn, req)) => claude::answer(self, thread, turn, &req, allow),
             Some((Provider::Codex, _, req)) => codex::answer(&server.unwrap(), &req, allow),
@@ -531,6 +603,8 @@ impl Core {
                 }
                 other => other,
             };
+            self.log_event("turn_end", thread, json!({"turn": turn, "end": end.kind(), "worker": t.is_worker()}));
+            self.saved.lock().unwrap().remove(thread);
             finish_thread(t);
             if t.provider == Provider::Claude && matches!(end, TurnEnd::Failed(_) | TurnEnd::SendFailed(_) | TurnEnd::StopTimedOut) {
                 if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
@@ -540,7 +614,7 @@ impl Core {
             let start = match end {
                 TurnEnd::Completed(text) => {
                     t.status = Status::Idle;
-                    t.final_text = text;
+                    t.final_text = text.map(|s| truncate(&s, FINAL_CAP));
                     if t.queue.is_empty() {
                         // A worker nobody is watching frees its process; the next send resumes it.
                         if t.is_worker()
@@ -555,18 +629,19 @@ impl Core {
                         let text = t.queue.remove(0);
                         let start = begin_turn(t, text);
                         t.items.last_mut().unwrap().promoted_turn = Some(t.turn);
+                        self.log_turn_start(t, false);
                         Some(start)
                     }
                 }
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why) => {
                     t.status = Status::Failed;
-                    t.final_text = Some(why.clone());
+                    t.final_text = Some(truncate(&why, FINAL_CAP));
                     t.items.push(Item::new(Kind::Notice, why));
                     None
                 }
                 TurnEnd::Stopped(_) | TurnEnd::StopTimedOut => {
                     t.status = Status::Idle;
-                    t.final_text = if let TurnEnd::Stopped(text) = end { text } else { None };
+                    t.final_text = if let TurnEnd::Stopped(text) = end { text.map(|s| truncate(&s, FINAL_CAP)) } else { None };
                     t.items.push(Item::new(Kind::Notice, "Stopped"));
                     None
                 }
@@ -635,6 +710,11 @@ impl Core {
         self.store.save_meta(&self.lock());
         self.store.flush();
     }
+}
+
+fn last_line(items: &[Item]) -> String {
+    let shown = |i: &&Item| matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Notice);
+    items.iter().rev().filter(shown).find_map(|i| i.text.lines().rev().map(str::trim).find(|l| !l.is_empty())).unwrap_or_default().to_string()
 }
 
 fn begin_turn(t: &mut Thread, text: String) -> TurnStart {
@@ -1100,5 +1180,59 @@ pub(crate) mod tests {
         core.store.flush();
         core.ensure_loaded(&idle);
         assert_eq!(core.lock().thread(&idle).unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn child_line_reads_loaded_items_and_the_file_tail() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.items.extend([Item::new(Kind::Assistant, "first\nsecond\n\n"), Item::new(Kind::User, "ignored")]));
+        assert_eq!(core.child_line(&id), "second");
+        core.edit(&id, |t| t.items.push(Item::new(Kind::Tool, "$ ls")));
+        assert_eq!(core.child_line(&id), "$ ls");
+        core.turn_done(&id, None);
+        core.store.flush();
+        core.collect_garbage(Duration::ZERO);
+        assert!(!core.lock().thread(&id).unwrap().loaded);
+        assert_eq!(core.child_line(&id), "$ ls");
+        assert!(core.lock().thread(&id).unwrap().items.is_empty(), "no transcript was loaded");
+        std::fs::write(dir.0.join("threads").join(format!("{id}.jsonl")), "").unwrap();
+        assert_eq!(core.child_line(&id), "$ ls", "cached until the thread changes");
+    }
+
+    #[test]
+    fn event_log_gets_turn_start_and_end_lines() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            begin_turn(t, "first".into());
+            t.queue.push("second".into());
+        });
+        assert!(core.finish_turn(&id, 1, TurnEnd::Completed(None)).is_some());
+        core.store.flush();
+        let text: String = std::fs::read_dir(dir.0.join("logs")).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+        let events: Vec<Value> = text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).filter(|e| e["thread"] == id.as_str()).collect();
+        let names: Vec<_> = events.iter().map(|e| e["event"].as_str().unwrap()).collect();
+        assert_eq!(names, ["turn_end", "turn_start"]);
+        assert_eq!(events[0]["end"], "completed");
+        assert!(events[0]["ts"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn in_flight_transcript_is_checkpointed_every_fifty_items() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            begin_turn(t, "go".into());
+        });
+        core.edit_turn(&id, 1, |_| {});
+        for _ in 0..49 {
+            core.edit_turn(&id, 1, |t| t.items.push(Item::new(Kind::Tool, "x")));
+        }
+        core.store.flush();
+        assert!(core.store.read_items(&id).is_empty());
+        core.edit_turn(&id, 1, |t| t.items.push(Item::new(Kind::Tool, "x")));
+        core.store.flush();
+        assert_eq!(core.store.read_items(&id).len(), 51);
     }
 }

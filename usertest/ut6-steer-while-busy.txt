@@ -1,0 +1,29 @@
+# UT6 a follow-up sent mid-run is queued and delivered after the turn.
+note UT6 queue a message while the first turn runs
+open PROJECT
+key cmd+n
+provider claude claude-haiku-5-5
+type Write the numbers 1 to 60 in words into count.txt, appending ten lines per shell command, then reply done.
+key cmd+enter
+wait busy 60
+type After that, also create after.txt containing the word steered, then reply done.
+# Enter while busy queues the draft (composer.rs); Cmd+Enter would not.
+key enter
+sleep 1
+shot 25-queued
+wait idle 900
+# The queued turn starts right after the first one, so let it begin and wait again.
+sleep 5
+wait idle 900
+expect-status idle
+shot 26-delivered
+expect test -f count.txt && test -f after.txt && grep -q steered after.txt
+note UT6 multiline draft then Esc stops the turn
+type-multiline Count slowly from 1 to 300,\none number per line.
+key cmd+enter
+wait busy 60
+sleep 4
+key esc
+wait settled 90
+shot 27-stopped
+quit

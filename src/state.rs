@@ -332,7 +332,21 @@ pub struct Limits {
     pub resets_at: Option<i64>,
 }
 
+/// Longest `final_text` kept in memory and in `state.json`.
+pub const FINAL_CAP: usize = 16_000;
+
 impl State {
+    /// A thread's usage plus every worker below it.
+    pub fn usage_with_workers(&self, thread: &str) -> Usage {
+        let mut sum = Usage::default();
+        for t in std::iter::once(thread.to_string()).chain(self.descendants(thread)).filter_map(|id| self.thread(&id)) {
+            sum.input = sum.input.saturating_add(t.usage.input);
+            sum.cached = sum.cached.saturating_add(t.usage.cached);
+            sum.output = sum.output.saturating_add(t.usage.output);
+            sum.turns = sum.turns.saturating_add(t.usage.turns);
+        }
+        sum
+    }
     pub fn thread(&self, id: &str) -> Option<&Thread> {
         self.threads.iter().find(|t| t.id == id)
     }
@@ -453,6 +467,42 @@ mod tests {
             });
         }
         assert_eq!(pick_name(&st, "other"), NAMES[0]);
+    }
+
+    #[test]
+    fn usage_with_workers_sums_descendants() {
+        let mut st = State::default();
+        for (id, parent, n) in [("lead", None, 1), ("w1", Some("lead"), 10), ("w2", Some("w1"), 100), ("other", None, 1000)] {
+            st.threads.push(Thread {
+                id: id.into(),
+                name: String::new(),
+                project: "p".into(),
+                parent: parent.map(str::to_string),
+                title: String::new(),
+                provider: Provider::Codex,
+                model: "default".into(),
+                effort: None,
+                tier: None,
+                status: Status::Idle,
+                session: None,
+                depth: 0,
+                final_text: None,
+                usage: Usage { input: n, cached: n * 2, output: n * 3, turns: 1 },
+                turn: 0,
+                archived: false,
+                queue: vec![],
+                last_active: 0,
+                context_tokens: 0,
+                rev: 0,
+                items: vec![],
+                loaded: true,
+                touched: None,
+            });
+        }
+        let u = st.usage_with_workers("lead");
+        assert_eq!((u.input, u.cached, u.output, u.turns), (111, 222, 333, 3));
+        assert_eq!(st.usage_with_workers("w2").input, 100);
+        assert_eq!(st.usage_with_workers("gone").input, 0);
     }
 
     #[test]

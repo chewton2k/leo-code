@@ -1,0 +1,11 @@
+# UT3 quit mid-swarm: no stray processes, no auto-resume. run-all.sh then relaunches with ut3-quit-mid-swarm.relaunch.
+note UT3 start a long worker
+open PROJECT
+key cmd+n
+provider claude claude-haiku-5-5
+type Delegate a worker at tier small to run `sleep 613` in a shell, then wait for it.
+key cmd+enter
+wait busy 60
+wait children 1 300
+shot 22-before-quit
+quit

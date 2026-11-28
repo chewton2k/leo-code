@@ -9,6 +9,8 @@ pub struct FileChange {
     pub added: usize,
     pub removed: usize,
     pub lines: Vec<String>,
+    /// Parallel to `lines`: (old, new) line numbers, 0 when the line has no such side.
+    pub nums: Vec<(usize, usize)>,
 }
 
 fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
@@ -34,9 +36,11 @@ pub fn changes(cwd: &str) -> Result<Vec<FileChange>, String> {
             f.added = d.added;
             f.removed = d.removed;
             f.lines = d.lines.clone();
+            f.nums = d.nums.clone();
         } else if f.status == 'A' || f.status == '?' {
             let text = std::fs::read_to_string(std::path::Path::new(cwd).join(&f.path)).unwrap_or_default();
             f.lines = text.lines().take(400).map(|l| format!("+{l}")).collect();
+            f.nums = (1..=f.lines.len()).map(|n| (0, n)).collect();
             f.added = text.lines().count();
             f.status = 'A';
         }
@@ -57,35 +61,55 @@ pub fn parse_porcelain(s: &str) -> Vec<FileChange> {
                 c if c.contains('R') => 'R',
                 _ => 'M',
             };
-            FileChange { status, path, added: 0, removed: 0, lines: vec![] }
+            FileChange { status, path, added: 0, removed: 0, lines: vec![], nums: vec![] }
         })
         .collect()
 }
 
 pub fn parse_diff(s: &str) -> Vec<FileChange> {
     let mut out: Vec<FileChange> = vec![];
+    let (mut old, mut new, mut in_hunk) = (0, 0, false);
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             let path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
-            out.push(FileChange { status: 'M', path, added: 0, removed: 0, lines: vec![] });
+            out.push(FileChange { status: 'M', path, added: 0, removed: 0, lines: vec![], nums: vec![] });
+            in_hunk = false;
             continue;
         }
         let Some(f) = out.last_mut() else { continue };
-        if line.starts_with("+++")
-            || line.starts_with("---")
-            || line.starts_with("index ")
-            || line.starts_with("new file")
-            || line.starts_with("deleted file")
+        // Inside a hunk "--- x" is a removed line, so only skip file headers before the first hunk.
+        if !in_hunk
+            && (line.starts_with("+++")
+                || line.starts_with("---")
+                || line.starts_with("index ")
+                || line.starts_with("new file")
+                || line.starts_with("deleted file"))
         {
             continue;
         }
-        if line.starts_with('+') {
+        if line.starts_with("@@") {
+            let n = |sign: char| -> Option<usize> {
+                let at = line.find(sign)? + 1;
+                line[at..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+            };
+            (old, new, in_hunk) = (n('-').unwrap_or(0), n('+').unwrap_or(0), true);
+            f.lines.push(line.to_string());
+            f.nums.push((0, 0));
+        } else if line.starts_with('+') {
             f.added += 1;
+            f.lines.push(line.to_string());
+            f.nums.push((0, new));
+            new += 1;
         } else if line.starts_with('-') {
             f.removed += 1;
-        }
-        if line.starts_with("@@") || line.starts_with('+') || line.starts_with('-') || line.starts_with(' ') {
             f.lines.push(line.to_string());
+            f.nums.push((old, 0));
+            old += 1;
+        } else if line.starts_with(' ') {
+            f.lines.push(line.to_string());
+            f.nums.push((old, new));
+            old += 1;
+            new += 1;
         }
     }
     out
@@ -132,6 +156,15 @@ mod tests {
         assert_eq!(f.len(), 1);
         assert_eq!((f[0].path.as_str(), f[0].added, f[0].removed), ("src/a.rs", 2, 1));
         assert_eq!(f[0].lines.first().map(String::as_str), Some("@@ -1,2 +1,2 @@"));
+    }
+
+    #[test]
+    fn diff_line_numbers() {
+        let d = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -10,3 +20,4 @@\n ctx\n-old\n--x\n+new\n+more\n tail\n";
+        let f = parse_diff(d);
+        assert_eq!(f[0].lines.len(), f[0].nums.len());
+        assert_eq!(f[0].nums, vec![(0, 0), (10, 20), (11, 0), (12, 0), (0, 21), (0, 22), (13, 23)]);
+        assert_eq!((f[0].added, f[0].removed), (2, 2));
     }
 
     #[test]

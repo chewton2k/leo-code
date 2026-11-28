@@ -115,6 +115,10 @@ impl App {
             Some(Ok(files)) => files.as_slice(),
             _ => &[],
         };
+        let store = notes_id(&self.git_project);
+        if matches!(changes, Some(Ok(_))) {
+            ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<DiffNote>>(store).retain(|c| c.still_in(files)));
+        }
         Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -180,7 +184,7 @@ impl App {
                     self.expanded.insert(key.clone());
                 }
                 if self.expanded.contains(&key) {
-                    file_diff(ui, f);
+                    file_diff(ui, f, store);
                 }
             }
         });
@@ -203,10 +207,28 @@ impl App {
                         .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(12, 8)),
                 );
+                let store = notes_id(&self.git_project);
+                let notes = ui.data(|d| d.get_temp::<Vec<DiffNote>>(store)).unwrap_or_default();
                 let other = match self.thread.as_ref().and_then(|id| self.core.lock().thread(id).map(|t| t.provider)) {
                     Some(Provider::Codex) => Provider::Claude,
                     _ => Provider::Codex,
                 };
+                if !notes.is_empty() {
+                    let label = format!("Send {} comment{}", notes.len(), if notes.len() == 1 { "" } else { "s" });
+                    let send = ui.add(primary_button(&label).min_size(egui::vec2(ui.available_width(), 28.0)));
+                    self.hot.insert("send-comments", send.rect);
+                    if send.clicked() {
+                        let list: Vec<String> =
+                            notes.iter().map(|c| format!("- {}:{} `{}`: {}", c.path, c.line, c.text, c.note)).collect();
+                        let text = format!(
+                            "Review comments on the current diff:\n\n{}\n\nAddress each one, then summarize what you changed.",
+                            list.join("\n")
+                        );
+                        if self.send_to_focused_or_new(&text, other, true) {
+                            ui.data_mut(|d| d.remove::<Vec<DiffNote>>(store));
+                        }
+                    }
+                }
                 ui.horizontal_wrapped(|ui| {
                     let idle = self.git_job.is_none() && self.git_project.is_some();
                     let label = format!("Commit {} file{}", files.len(), if files.len() == 1 { "" } else { "s" });
@@ -227,17 +249,8 @@ impl App {
                     egui::Button::new((provider_logo(other, 14.0), label)).min_size(egui::vec2(ui.available_width(), 28.0)),
                 );
                 self.hot.insert("review", review.rect);
-                if review.clicked()
-                    && let Some(project) = self.project.clone()
-                {
-                    let model = match other {
-                        Provider::Claude => "claude-sonnet-5-5".to_string(),
-                        Provider::Codex => crate::codex::codex_model(&self.core, "mid"),
-                    };
-                    let id = self.core.new_thread(&project, other, &model, None);
-                    self.core.edit(&id, |t| t.effort = Some("medium".into()));
-                    self.core.send(&id, REVIEW_PROMPT);
-                    self.thread = Some(id);
+                if review.clicked() {
+                    self.send_to_focused_or_new(REVIEW_PROMPT, other, false);
                 }
                 if let Some((path, note)) = &self.git_note
                     && self.git_project.as_ref() == Some(path)
@@ -255,6 +268,24 @@ impl App {
         if (footer.response.rect.bottom() - available.bottom()).abs() > 0.5 {
             ui.ctx().request_discard("Changes footer height changed");
         }
+    }
+
+    /// Sends to the focused thread when `reuse`, otherwise (or with no focus) starts a new one on `provider`.
+    fn send_to_focused_or_new(&mut self, text: &str, provider: Provider, reuse: bool) -> bool {
+        if reuse && let Some(id) = self.thread.clone() {
+            self.core.send(&id, text);
+            return true;
+        }
+        let Some(project) = self.project.clone() else { return false };
+        let model = match provider {
+            Provider::Claude => "claude-sonnet-5-5".to_string(),
+            Provider::Codex => crate::codex::codex_model(&self.core, "mid"),
+        };
+        let id = self.core.new_thread(&project, provider, &model, None);
+        self.core.edit(&id, |t| t.effort = Some("medium".into()));
+        self.core.send(&id, text);
+        self.thread = Some(id);
+        true
     }
 
     pub(super) fn terminal_drawer(&mut self, ui: &mut Ui) {
@@ -299,21 +330,121 @@ impl App {
     }
 }
 
-fn file_diff(ui: &mut Ui, file: &FileChange) {
+/// A review comment on one diff line; `line` is the new-side number, or the old-side one when `new_side` is false.
+#[derive(Clone)]
+struct DiffNote {
+    path: String,
+    line: usize,
+    new_side: bool,
+    text: String,
+    note: String,
+}
+
+impl DiffNote {
+    fn still_in(&self, files: &[FileChange]) -> bool {
+        files.iter().filter(|f| f.path == self.path).any(|f| {
+            f.lines.iter().zip(&f.nums).any(|(l, &(old, new))| {
+                self.line == if self.new_side { new } else { old } && l.get(1..).is_some_and(|t| t.trim() == self.text)
+            })
+        })
+    }
+}
+
+#[derive(Clone)]
+struct DiffDraft {
+    path: String,
+    idx: usize,
+    note: String,
+    fresh: bool,
+}
+
+fn notes_id(project: &Option<String>) -> egui::Id {
+    egui::Id::new(("diff-notes", project))
+}
+
+fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
     const LINE_LIMIT: usize = 600;
+    let draft_id = store.with("draft");
+    let mut notes = ui.data(|d| d.get_temp::<Vec<DiffNote>>(store)).unwrap_or_default();
+    let mut draft = ui.data(|d| d.get_temp::<DiffDraft>(draft_id));
+    let width = ui.available_width();
     Frame::new().fill(p().page).inner_margin(Margin::symmetric(0, 8)).show(ui, |ui| {
         egui::ScrollArea::horizontal().id_salt(&file.path).auto_shrink([false, true]).show(ui, |ui| {
-            for line in file.lines.iter().take(LINE_LIMIT) {
+            for (idx, line) in file.lines.iter().enumerate().take(LINE_LIMIT) {
                 let (fg, bg) = match line.as_bytes().first() {
                     Some(b'+') => (p().text, p().good.gamma_multiply(0.16)),
                     Some(b'-') => (p().text, p().bad.gamma_multiply(0.16)),
                     Some(b'@') => (p().faint, Color32::TRANSPARENT),
                     _ => (p().muted, Color32::TRANSPARENT),
                 };
-                Frame::new().fill(bg).inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(line).font(mono(12.0)).color(fg)).extend());
-                });
+                let rect = Frame::new()
+                    .fill(bg)
+                    .inner_margin(Margin::symmetric(16, 0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(line).font(mono(12.0)).color(fg)).extend());
+                    })
+                    .response
+                    .rect;
+                let (old, new) = file.nums.get(idx).copied().unwrap_or((0, 0));
+                let (number, new_side) = if new > 0 { (new, true) } else { (old, false) };
+                let text = line.get(1..).unwrap_or("").trim();
+                if number > 0 && ui.rect_contains_pointer(rect) {
+                    let plus = egui::Rect::from_min_size(rect.left_top(), egui::vec2(16.0, rect.height()));
+                    let hit = ui.interact(plus, ui.id().with(("add-note", idx)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let color = if hit.hovered() { p().text } else { p().muted };
+                    ui.painter().text(plus.center(), egui::Align2::CENTER_CENTER, "+", mono(13.0), color);
+                    if hit.clicked() {
+                        draft = Some(DiffDraft { path: file.path.clone(), idx, note: String::new(), fresh: true });
+                    }
+                }
+                let mut remove = None;
+                for (i, c) in notes.iter().enumerate() {
+                    if c.path != file.path || c.line != number || c.new_side != new_side || c.text != text {
+                        continue;
+                    }
+                    Frame::new().fill(p().raised).inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
+                        ui.set_width(width - 32.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false)).on_hover_text("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new(&c.note).size(12.0).color(p().text)).wrap());
+                            });
+                        });
+                    });
+                }
+                if let Some(i) = remove {
+                    notes.remove(i);
+                }
+                if let Some(d) = draft.as_mut().filter(|d| d.idx == idx && d.path == file.path) {
+                    let mut done = None;
+                    Frame::new().fill(p().raised).inner_margin(Margin::symmetric(16, 6)).show(ui, |ui| {
+                        ui.set_width(width - 32.0);
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut d.note)
+                                .hint_text(RichText::new("Comment · Enter adds, Esc cancels").color(p().muted))
+                                .desired_width(f32::INFINITY)
+                                .margin(Margin::symmetric(8, 4)),
+                        );
+                        if std::mem::take(&mut d.fresh) {
+                            edit.request_focus();
+                        }
+                        if ui.input(|i| i.key_pressed(Key::Escape)) && (edit.has_focus() || edit.lost_focus()) {
+                            done = Some(false);
+                        } else if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            done = Some(true);
+                        }
+                    });
+                    if let Some(add) = done {
+                        let note = d.note.trim().to_string();
+                        if add && !note.is_empty() {
+                            notes.push(DiffNote { path: file.path.clone(), line: number, new_side, text: text.to_string(), note });
+                        }
+                        draft = None;
+                    }
+                }
             }
         });
         let shown = file.lines.len().min(LINE_LIMIT);
@@ -321,6 +452,17 @@ fn file_diff(ui: &mut Ui, file: &FileChange) {
         let more = total - shown;
         if more > 0 {
             Frame::new().inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| ui.label(tag(&format!("{more} more lines"))));
+        }
+    });
+    ui.data_mut(|d| {
+        d.insert_temp(store, notes);
+        match draft {
+            Some(draft) => {
+                d.insert_temp(draft_id, draft);
+            }
+            None => {
+                d.remove::<DiffDraft>(draft_id);
+            }
         }
     });
 }

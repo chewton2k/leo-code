@@ -85,6 +85,7 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     let (mut child, stderr) = spawn(core, "codex", &["app-server".into()], &home, &[])?;
     let pid = child.id();
+    core.log_event("proc_spawn", "", json!({"program": "codex", "pid": pid}));
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let server = Arc::new(Server {
         stdin: Mutex::new(child.stdin.take().ok_or("no stdin")?),
@@ -106,7 +107,8 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
                 dispatch(&core2, &srv, &v);
             }
         }
-        let _ = child.wait();
+        let code = child.wait().ok().and_then(|s| s.code());
+        core2.log_event("proc_exit", "", json!({"program": "codex", "pid": pid, "code": code}));
         srv.closed.store(true, Ordering::Relaxed);
         server_exited(&core2, &srv, &stderr);
         core2.remove_pid(pid);

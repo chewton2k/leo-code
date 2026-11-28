@@ -1,0 +1,16 @@
+# UT2 a failing worker is reported as failed, not success.
+note UT2 delegate an impossible task
+open PROJECT
+key cmd+n
+provider claude claude-sonnet-5-5
+type Delegate to one worker, tier small: "make test_x.py pass" where test_x.py does not exist and must not be created. Report exactly what the worker said.
+key cmd+enter
+wait busy 60
+wait idle 900
+expect-children 1
+expect-status idle
+shot 21-failed-worker
+expect test ! -f test_x.py
+# gap: whether the worker card shows failed is only visible in the screenshot; Host does not expose child status.
+note UT2 check 21-failed-worker.png for a failed tag on the worker card
+quit

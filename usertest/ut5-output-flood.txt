@@ -1,0 +1,13 @@
+# UT5 output flood keeps the shell light. The 400 MB limit is a placeholder; set it from scripts/measure.sh.
+note UT5 a command prints three million lines
+open PROJECT
+key cmd+n
+provider codex gpt-6.2-sol
+type Run `yes line | head -n 3000000 | wc -l` once and tell me the number it printed.
+key cmd+enter
+wait busy 60
+wait idle 600
+shot 24-output-flood
+# $PPID of the expect shell is the leo process, so another running leo is not measured by mistake.
+expect ps -o rss= -p $PPID | awk '{exit !($1<400000)}'
+quit

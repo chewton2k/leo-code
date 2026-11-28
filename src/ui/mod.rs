@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 mod changes;
 mod composer;
+mod palette;
 mod settings;
 mod sidebar;
 mod thread;
@@ -29,6 +30,8 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘D", "Changes"),
     ("⌃`", "Terminal"),
     ("⌘,", "Settings"),
+    ("⌘K", "Command palette"),
+    ("⌘B", "Toggle sidebar"),
     ("Ctrl+Tab", "Next thread"),
     ("Ctrl+Shift+Tab", "Previous thread"),
     ("⌘/", "Toggle shortcuts"),
@@ -48,6 +51,11 @@ pub struct App {
     show_settings: bool,
     settings_tab: usize,
     show_shortcuts: bool,
+    /// Command palette: (query, selected row) while open.
+    palette: Option<(String, usize)>,
+    sidebar_hidden: bool,
+    /// Turn last viewed per thread; a finished turn beyond it is unread.
+    seen_turn: std::collections::HashMap<String, u64>,
     toasts: Vec<Toast>,
     seen_busy: std::collections::HashSet<String>,
     seen_stopping: HashSet<String>,
@@ -102,6 +110,9 @@ impl App {
             show_settings: false,
             settings_tab: 0,
             show_shortcuts: false,
+            palette: None,
+            sidebar_hidden: false,
+            seen_turn: Default::default(),
             toasts: Vec::new(),
             seen_busy: Default::default(),
             seen_stopping: HashSet::new(),
@@ -189,7 +200,12 @@ impl App {
             self.show_shortcuts = !self.show_shortcuts;
             return;
         }
-        if self.show_shortcuts {
+        if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::K))) {
+            self.show_shortcuts = false;
+            self.palette = if self.palette.is_some() { None } else { Some(Default::default()) };
+            return;
+        }
+        if self.show_shortcuts || self.palette.is_some() {
             if ctx.input_mut(|i| {
                 let escape = i.consume_key(M::NONE, Key::Escape);
                 if escape {
@@ -200,8 +216,12 @@ impl App {
                 escape
             }) {
                 self.show_shortcuts = false;
+                self.palette = None;
             }
             return;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::B))) {
+            self.sidebar_hidden = !self.sidebar_hidden;
         }
         if ctx.input_mut(|i| i.consume_key(M::CTRL | M::SHIFT, Key::Tab)) {
             self.cycle_thread(ui, true);
@@ -213,7 +233,7 @@ impl App {
         if settings {
             self.toggle_settings();
         }
-        let sidebar_escape = !self.show_settings && self.sidebar_wants_escape(ctx);
+        let sidebar_escape = !self.show_settings && !self.sidebar_hidden && self.sidebar_wants_escape(ctx);
         let (n, o, d, j, tick, enter, esc) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&K::new(M::COMMAND, Key::N)),
@@ -459,6 +479,8 @@ impl eframe::App for App {
         crate::theme::follow_system(&ctx, &theme);
         let was_settings = self.show_settings;
         self.shortcuts(ui);
+        self.palette_ui(&ctx);
+        self.track_seen();
         self.sidebar(ui);
         if self.show_settings && !was_settings {
             self.providers = Default::default();

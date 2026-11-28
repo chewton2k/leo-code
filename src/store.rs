@@ -1,13 +1,68 @@
 use crate::state::{Item, State};
+use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const LOG_DAYS: u64 = 7;
+const TAIL: u64 = 64 * 1024;
 
 enum Job {
     Write(PathBuf, Vec<u8>),
+    Append(PathBuf, Vec<u8>),
     Remove(PathBuf),
     Flush(mpsc::Sender<()>),
+}
+
+/// Keep only the last queued write of each file; a flush ends the batch so it still covers every write before it.
+fn coalesce(batch: Vec<Job>) -> Vec<Job> {
+    let mut last = HashMap::new();
+    for (i, job) in batch.iter().enumerate() {
+        if let Job::Write(path, _) = job {
+            last.insert(path.clone(), i);
+        }
+    }
+    batch.into_iter().enumerate().filter(|(i, job)| !matches!(job, Job::Write(path, _) if last[path] != *i)).map(|(_, job)| job).collect()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// UTC date as YYYYMMDD (days-to-civil, no date dependency).
+fn ymd(secs: u64) -> String {
+    let z = (secs / 86400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}{m:02}{d:02}", yoe + era * 400 + i64::from(m <= 2))
+}
+
+fn log_path(dir: &Path, ms: u64) -> PathBuf {
+    dir.join("logs").join(format!("leo-{}.jsonl", ymd(ms / 1000)))
+}
+
+fn log_line(ms: u64, event: &str, thread: &str, extra: Value) -> Vec<u8> {
+    let mut line = json!({"ts": ms, "event": event, "thread": thread});
+    if let (Some(o), Value::Object(extra)) = (line.as_object_mut(), extra) {
+        o.extend(extra);
+    }
+    let mut bytes = line.to_string().into_bytes();
+    bytes.push(b'\n');
+    bytes
+}
+
+fn append(path: &Path, bytes: &[u8]) {
+    if let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).open(path) {
+        let _ = f.write_all(bytes);
+    }
 }
 
 /// Callers serialize under the state lock (fast); one writer thread does the fsync'd writes in
@@ -20,21 +75,52 @@ pub struct Store {
 impl Store {
     pub fn open(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(dir.join("threads"));
+        let _ = fs::create_dir_all(dir.join("logs"));
+        let old = Duration::from_secs(LOG_DAYS * 86400);
+        for e in fs::read_dir(dir.join("logs")).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let aged = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > old);
+            if aged && name.starts_with("leo-") && name.ends_with(".jsonl") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
         let (tx, rx) = mpsc::channel();
+        let root = dir.clone();
         std::thread::spawn(move || {
-            for job in rx {
-                match job {
-                    Job::Write(path, bytes) => atomic_write(&path, &bytes),
-                    Job::Remove(path) => {
-                        let _ = fs::remove_file(&path);
-                    }
-                    Job::Flush(done) => {
-                        let _ = done.send(());
+            while let Ok(first) = rx.recv() {
+                let mut batch = vec![first];
+                while !matches!(batch.last(), Some(Job::Flush(_))) {
+                    let Ok(job) = rx.try_recv() else { break };
+                    batch.push(job);
+                }
+                for job in coalesce(batch) {
+                    match job {
+                        Job::Write(path, bytes) => {
+                            if let Err(e) = atomic_write(&path, &bytes) {
+                                eprintln!("leo: could not save {}: {e}", path.display());
+                                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                                let ms = now_ms();
+                                append(&log_path(&root, ms), &log_line(ms, "store_error", "", json!({"file": name, "error": e})));
+                            }
+                        }
+                        Job::Append(path, bytes) => append(&path, &bytes),
+                        Job::Remove(path) => {
+                            let _ = fs::remove_file(&path);
+                        }
+                        Job::Flush(done) => {
+                            let _ = done.send(());
+                        }
                     }
                 }
             }
         });
         Store { dir, tx }
+    }
+
+    /// One event line in today's `logs/leo-YYYYMMDD.jsonl`. Never pass prompt text or tokens.
+    pub fn log(&self, event: &str, thread: &str, extra: Value) {
+        let ms = now_ms();
+        let _ = self.tx.send(Job::Append(log_path(&self.dir, ms), log_line(ms, event, thread, extra)));
     }
 
     /// Wait until every queued write is on disk.
@@ -77,6 +163,7 @@ impl Store {
             return st;
         }
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        self.log("store_error", "", json!({"file": "state.json", "error": "damaged"}));
         let kept = self.dir.join(format!("state.damaged-{stamp}.json"));
         let _ = fs::rename(&path, &kept);
         let backup = fs::read(self.dir.join("state.json.bak")).ok().and_then(|b| serde_json::from_slice::<State>(&b).ok());
@@ -104,8 +191,22 @@ impl Store {
         items
     }
 
+    /// Items from the last ~64 KB of a transcript, so one line can be shown without reading the file.
+    pub fn read_tail(&self, thread: &str) -> Vec<Item> {
+        let Ok(mut f) = fs::File::open(self.thread_path(thread)) else { return vec![] };
+        let len = f.metadata().map_or(0, |m| m.len());
+        let cut = len > TAIL;
+        let mut buf = Vec::new();
+        if (cut && f.seek(SeekFrom::Start(len - TAIL)).is_err()) || f.read_to_end(&mut buf).is_err() {
+            return vec![];
+        }
+        // A cut starts mid-line: drop that first fragment.
+        let body = if cut { buf.iter().position(|b| *b == b'\n').map_or(&[][..], |n| &buf[n + 1..]) } else { &buf[..] };
+        body.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect()
+    }
+
     pub fn save_meta(&self, st: &State) {
-        if let Ok(bytes) = serde_json::to_vec_pretty(st) {
+        if let Ok(bytes) = serde_json::to_vec(st) {
             let _ = self.tx.send(Job::Write(self.dir.join("state.json"), bytes));
         }
     }
@@ -131,21 +232,19 @@ impl Store {
     }
 }
 
-fn atomic_write(path: &PathBuf, bytes: &[u8]) {
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
-    let ok = fs::File::create(&tmp).and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all()));
-    match ok {
-        Ok(()) => {
-            // Keep the previous good state.json, so a damaged file can be recovered.
-            if path.file_name().is_some_and(|n| n == "state.json") && path.exists() {
-                let _ = fs::copy(path, path.with_extension("json.bak"));
-            }
-            if let Err(e) = fs::rename(&tmp, path) {
-                eprintln!("leo: could not save {}: {e}", path.display());
-            }
-        }
-        Err(e) => eprintln!("leo: could not save {}: {e}", path.display()),
+    fs::File::create(&tmp).and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all())).map_err(|e| e.to_string())?;
+    // Keep the previous good state.json, so a damaged file can be recovered.
+    if path.file_name().is_some_and(|n| n == "state.json") && path.exists() {
+        let _ = fs::copy(path, path.with_extension("json.bak"));
     }
+    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    // The rename is only durable once the directory entry is synced too.
+    if let Some(dir) = path.parent().and_then(|d| fs::File::open(d).ok()) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -168,6 +267,37 @@ mod tests {
         assert_eq!(back.projects.len(), 1, "restored from backup");
         assert!(back.notice.as_deref().unwrap_or("").contains("damaged"));
         assert!(fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("state.damaged-")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queued_writes_to_one_file_keep_only_the_last() {
+        let (a, b) = (PathBuf::from("a"), PathBuf::from("b"));
+        let batch = vec![Job::Write(a.clone(), b"1".to_vec()), Job::Write(b.clone(), b"x".to_vec()), Job::Write(a.clone(), b"2".to_vec())];
+        let kept: Vec<_> = coalesce(batch).into_iter().filter_map(|j| if let Job::Write(p, v) = j { Some((p, v)) } else { None }).collect();
+        assert_eq!(kept, [(b, b"x".to_vec()), (a, b"2".to_vec())]);
+
+        let dir = std::env::temp_dir().join(format!("leo-coalesce-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.clone());
+        for i in 0..20 {
+            store.save_items("t", &[Item::new(Kind::User, format!("v{i}"))]);
+        }
+        store.flush();
+        assert_eq!(store.read_items("t")[0].text, "v19");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tail_skips_the_cut_line_and_dates_are_utc() {
+        let dir = std::env::temp_dir().join(format!("leo-tail-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.clone());
+        let items: Vec<Item> = (0..2000).map(|i| Item::new(Kind::Assistant, format!("line {i} {}", "x".repeat(100)))).collect();
+        store.save_items("t", &items);
+        store.flush();
+        let tail = store.read_tail("t");
+        assert!(!tail.is_empty() && tail.len() < items.len());
+        assert!(tail.last().unwrap().text.starts_with("line 1999 "));
+        assert_eq!((ymd(0), ymd(1_700_000_000)), ("19700101".to_string(), "20231114".to_string()));
         fs::remove_dir_all(dir).unwrap();
     }
 

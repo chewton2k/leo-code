@@ -133,6 +133,16 @@ fn protected_word(word: &str) -> bool {
     })
 }
 
+/// Build and tool caches inside the project that agents routinely clear; removing them loses nothing.
+fn cache_dir(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    !path.starts_with('/') && !path.starts_with('~') && !path.split('/').any(|p| p == ".." || p.contains(['*', '?', '$']))
+        && matches!(
+            basename(path),
+            "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | "node_modules" | ".next" | ".turbo" | ".parcel-cache" | "coverage" | ".coverage"
+        )
+}
+
 fn risky_segment(segment: &str) -> bool {
     let segment = segment.split_whitespace().collect::<Vec<_>>().join(" ");
     if shell_split(&segment, char::is_whitespace).any(protected_word)
@@ -151,10 +161,14 @@ fn risky_segment(segment: &str) -> bool {
             .and_then(|i| args.get(i + 1))
             .is_some_and(|script| risky_command(script)),
         "eval" => risky_command(&args.join(" ")),
-        "rm" => args.iter().take_while(|&&w| w != "--").any(|w| {
-            matches!(*w, "--recursive" | "--force")
-                || w.strip_prefix('-').is_some_and(|flags| !flags.starts_with('-') && flags.contains(['r', 'R', 'f']))
-        }),
+        "rm" => {
+            let forceful = args.iter().take_while(|&&w| w != "--").any(|w| {
+                matches!(*w, "--recursive" | "--force")
+                    || w.strip_prefix('-').is_some_and(|flags| !flags.starts_with('-') && flags.contains(['r', 'R', 'f']))
+            });
+            let targets: Vec<_> = args.iter().filter(|w| !w.starts_with('-')).collect();
+            forceful && !(!targets.is_empty() && targets.iter().all(|w| cache_dir(w)))
+        }
         "find" if args.windows(2).any(|pair| matches!(pair[0], "-exec" | "-execdir") && basename(pair[1]) == "rm") => true,
         "git" if args.first() == Some(&"push") => args[1..].iter().any(|w| {
             matches!(*w, "-f" | "--force" | "--force-with-lease" | "--force-if-includes" | "--delete")
@@ -233,6 +247,10 @@ mod tests {
             "sh -c 'rm -rf src'",
             "bash -lc \"git push --force\"",
             "eval 'rm -rf build'",
+            "rm -rf __pycache__ src",
+            "rm -rf ../__pycache__",
+            "rm -rf /tmp/x/node_modules",
+            "rm -rf *",
         ] {
             assert!(risky_command(c), "{c}");
         }
@@ -247,6 +265,9 @@ mod tests {
             "git push -u origin feature",
             "./perform -r 3",
             "bash -c 'cargo build'",
+            "rm -rf __pycache__ && git status --short",
+            "rm -rf node_modules .pytest_cache/",
+            "rm -r src/__pycache__",
         ] {
             assert!(!risky_command(c), "{c}");
         }

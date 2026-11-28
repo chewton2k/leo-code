@@ -3,6 +3,7 @@ use super::*;
 const FILTER: &str = "sidebar-filter";
 const RENAME: &str = "sidebar-rename";
 const DELETE: &str = "sidebar-delete";
+const COLLAPSED: &str = "sidebar-collapsed";
 
 fn matching_threads<'a>(threads: &'a [Thread], query: &str) -> HashSet<&'a str> {
     let query = query.to_lowercase();
@@ -25,7 +26,26 @@ impl App {
         })
     }
 
+    /// Viewing a thread marks its latest turn as seen; a new thread starts seen unless it is mid-turn.
+    pub(super) fn track_seen(&mut self) {
+        let st = self.core.lock();
+        for t in &st.threads {
+            let viewing = !self.show_settings && self.thread.as_deref() == Some(t.id.as_str());
+            match self.seen_turn.get_mut(&t.id) {
+                Some(seen) if viewing => *seen = t.turn,
+                Some(_) => {}
+                None => {
+                    self.seen_turn.insert(t.id.clone(), if t.busy() { t.turn.saturating_sub(1) } else { t.turn });
+                }
+            }
+        }
+    }
+
     pub(super) fn sidebar(&mut self, ui: &mut Ui) {
+        // Settings borrow the sidebar for their tabs, so they show it even when hidden.
+        if self.sidebar_hidden && !self.show_settings {
+            return;
+        }
         egui::Panel::left("sidebar")
             .show_separator_line(false)
             .exact_size(248.0)
@@ -35,13 +55,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 // The leo mark is the one living mark: it breathes (opacity only) while any agent works.
                 let working = self.core.lock().threads.iter().any(|t| t.busy());
-                let ink = if working {
-                    let t = ui.input(|i| i.time) as f32;
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-                    p().text.gamma_multiply(0.55 + 0.45 * (0.5 + 0.5 * (t * std::f32::consts::TAU / 2.4).sin()))
-                } else {
-                    p().text
-                };
+                let ink = if working { p().text.gamma_multiply(breathe(ui.ctx())) } else { p().text };
                 // The head shares the 52px top bar with the traffic lights, which leave in full screen.
                 let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 let (head, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), Sense::click_and_drag());
@@ -128,6 +142,8 @@ impl App {
                 let filtering = !filter.is_empty();
                 let visible = matching_threads(&threads, &filter);
                 ui.data_mut(|data| data.insert_temp(filter_id, filter));
+                let collapsed_id = egui::Id::new(COLLAPSED);
+                let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
                 let limits = self.core.lock().codex_limits.clone();
                 let footer = if limits.is_some() { 28.0 } else { 0.0 } + 46.0;
                 egui::ScrollArea::vertical().max_height(ui.available_height() - footer).auto_shrink(false).show(ui, |ui| {
@@ -136,11 +152,19 @@ impl App {
                             ui.add_space(8.0);
                         }
                         let selected_project = self.project.as_deref() == Some(&proj.id);
-                        let label = ui
+                        let folded = !filtering && collapsed.contains(&proj.id);
+                        let (caret, label) = ui
                             .horizontal(|ui| {
                                 ui.spacing_mut().interact_size.y = 16.0;
-                                ui.add_space(8.0);
-                                ui.add(
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.add_space(4.0);
+                                let caret = ui.add(
+                                    egui::Label::new(
+                                        ico(if folded { icon::CARET_RIGHT } else { icon::CARET_DOWN }).size(12.0).color(p().faint),
+                                    )
+                                    .sense(Sense::click()),
+                                );
+                                let label = ui.add(
                                     egui::Label::new(RichText::new(&proj.name).size(12.0).color(if selected_project {
                                         p().muted
                                     } else {
@@ -148,11 +172,18 @@ impl App {
                                     }))
                                     .truncate()
                                     .sense(Sense::click()),
-                                )
+                                );
+                                (caret, label)
                             })
                             .inner;
+                        if caret.clicked() && !collapsed.remove(&proj.id) {
+                            collapsed.insert(proj.id.clone());
+                        }
                         if label.clicked() {
                             self.select_project(proj.id.clone());
+                        }
+                        if folded {
+                            continue;
                         }
                         let project_threads: Vec<_> = threads.iter().filter(|t| t.project == proj.id).collect();
                         if project_threads.is_empty() {
@@ -171,6 +202,7 @@ impl App {
                         }
                     }
                 });
+                ui.data_mut(|data| data.insert_temp(collapsed_id, collapsed));
                 if let Some(id) = ui.data(|data| data.get_temp::<String>(delete_id)) {
                     if let Some(t) = threads.iter().find(|t| t.id == id) {
                         let modal = egui::Modal::new(delete_id).show(ui.ctx(), |ui| {
@@ -237,16 +269,27 @@ impl App {
     }
 
     fn thread_row(&mut self, ui: &mut Ui, t: &Thread, all: &[&Thread], level: usize) {
-        let selected = self.thread.as_deref() == Some(&t.id);
+        let selected = self.thread.as_deref() == Some(t.id.as_str());
         let indent = level as f32 * 16.0;
         let rename_id = egui::Id::new(RENAME);
         let edit_id = rename_id.with(&t.id);
         let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &t.id).map(|(_, title)| title);
         let mut title_rect = None;
         let mut edit = None;
+        let unread = !t.busy()
+            && t.status != Status::Cancelled
+            && !selected
+            && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or(t.turn);
+        let word = match t.status {
+            _ if t.archived => None,
+            Status::Running => Some(("Working", p().agent)),
+            Status::WaitingApproval => Some(("Needs you", p().agent)),
+            Status::Failed => Some(("Failed", p().bad)),
+            _ => None,
+        };
         let color = if t.archived {
             p().faint
-        } else if selected {
+        } else if selected || unread {
             p().text
         } else {
             p().muted
@@ -257,8 +300,11 @@ impl App {
             } else {
                 dot(ui, if t.archived { p().faint } else { status_color(t) });
             }
+            if let Some((word, color)) = word {
+                ui.label(RichText::new(word).size(12.0).color(color));
+            }
             let emoji = t.name.split(' ').next().unwrap_or("");
-            ui.label(RichText::new(emoji).color(color)).on_hover_text(&t.name);
+            ui.label(RichText::new(emoji).size(16.0).color(if t.archived { p().faint } else { p().muted })).on_hover_text(&t.name);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add(provider_logo(t.provider, 13.0).tint(if t.archived {
                     p().faint
@@ -272,7 +318,9 @@ impl App {
                     if let Some(title) = &mut draft {
                         edit = Some(ui.add(egui::TextEdit::singleline(title).id(edit_id).desired_width(f32::INFINITY).text_color(color)));
                     } else {
-                        title_rect = Some(ui.add(egui::Label::new(RichText::new(&t.title).color(color)).truncate()).rect);
+                        let title = RichText::new(&t.title).color(color);
+                        let title = if unread { title.font(medium(egui::TextStyle::Body.resolve(ui.style()).size)) } else { title };
+                        title_rect = Some(ui.add(egui::Label::new(title).truncate()).rect);
                     }
                 });
             });
@@ -298,6 +346,7 @@ impl App {
         let mut rename =
             resp.double_clicked() && resp.interact_pointer_pos().is_some_and(|pos| title_rect.is_some_and(|rect| rect.contains(pos)));
         resp.context_menu(|ui| {
+            menu_rows(ui);
             if ui.button("Rename").clicked() {
                 rename = true;
                 ui.close();

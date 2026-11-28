@@ -108,6 +108,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
     };
     let a = args(&t, &prefs, cfg.as_deref(), crate::env::which("rtk"));
     let (mut child, stderr) = spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())])?;
+    core.log_event("proc_spawn", id, json!({"program": "claude", "pid": child.id()}));
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let proc = Arc::new(Proc {
         pid: child.id(),
@@ -131,7 +132,8 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
                 handle(&core2, &id2, &proc2, &v);
             }
         }
-        let _ = child.wait();
+        let code = child.wait().ok().and_then(|s| s.code());
+        core2.log_event("proc_exit", &id2, json!({"program": "claude", "pid": proc2.pid, "code": code}));
         core2.remove_pid(proc2.pid);
         let turn = {
             let mut map = core2.claude.lock().unwrap();
@@ -293,10 +295,12 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 };
                 if name == "AskUserQuestion" {
                     let msg = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
+                    core.log_event("approval", id, json!({"how": "deny", "rule": name}));
                     let _ = proc.write(&deny_response(&request, msg));
                     continue;
                 }
                 if !crate::safety::needs_person(&name, &input, &cwd) {
+                    core.log_event("approval", id, json!({"how": "auto", "rule": name}));
                     let _ = proc.write(&permission_response(&request, true, Some(&input)));
                     continue;
                 }
@@ -312,6 +316,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 });
             }
             Ev::Compacted { pre, post } => {
+                core.log_event("compact", id, json!({"pre": pre, "post": post}));
                 core.edit_turn(id, turn, |t| {
                     t.context_tokens = post;
                     t.items.push(Item::new(Kind::Notice, format!("Compacted {} → {} tokens", kilo(pre), kilo(post))));

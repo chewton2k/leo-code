@@ -5,8 +5,9 @@
 //! Script lines (one step each, `#` comments):
 //!   open <dir> | key <cmd+n|cmd+enter|cmd+j|cmd+d|esc|ctrl+`> | type <text>
 //!   provider <claude|codex> <model> | click <allow|review|commit> | commit-message <text>
-//!   wait idle|approval|busy|children <n> <seconds> | sleep <seconds> | shot <name>
-//!   expect <shell command run in the project dir> | expect-threads <n> | note <text> | quit
+//!   wait idle|settled|approval|busy|stopping <seconds> | wait children <n> <seconds> | sleep <seconds> | shot <name>
+//!   type-multiline <text with \n as Enter> | expect-status <idle|running|waiting|stopping|failed|cancelled>
+//!   expect <shell command run in the project dir> | expect-threads <n> | expect-children <n> | note <text> | quit
 
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ pub enum Step {
     Open(String),
     Key(Key, Modifiers),
     Type(String),
+    TypeMultiline(String),
     Provider(String, String),
     Click(String),
     CommitMessage(String),
@@ -27,6 +29,8 @@ pub enum Step {
     Shot(String),
     Expect(String),
     ExpectThreads(usize),
+    ExpectChildren(usize),
+    ExpectStatus(String),
     Note(String),
     Quit,
 }
@@ -48,6 +52,7 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
                 Step::Key(k, m)
             }
             "type" => Step::Type(rest.replace("\\n", "\n")),
+            "type-multiline" => Step::TypeMultiline(rest.replace("\\n", "\n")),
             "provider" => {
                 let (p, m) = rest.split_once(' ').unwrap_or((rest, "default"));
                 Step::Provider(p.into(), m.trim().into())
@@ -67,6 +72,11 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
             "shot" => Step::Shot(rest.into()),
             "expect" => Step::Expect(rest.into()),
             "expect-threads" => Step::ExpectThreads(rest.parse().map_err(|_| bad())?),
+            "expect-children" => Step::ExpectChildren(rest.parse().map_err(|_| bad())?),
+            "expect-status" => match rest {
+                "idle" | "running" | "waiting" | "stopping" | "failed" | "cancelled" => Step::ExpectStatus(rest.into()),
+                _ => return Err(bad()),
+            },
             "note" => Step::Note(rest.into()),
             "quit" => Step::Quit,
             _ => return Err(bad()),
@@ -210,6 +220,26 @@ impl Driver {
                 raw.events.push(Event::Text(t.clone()));
                 self.log(&step, "ok");
             }
+            Step::TypeMultiline(t) => {
+                // egui's text edit drops newlines in Text events, so Enter goes in as a key.
+                for (i, line) in t.split('\n').enumerate() {
+                    if i > 0 {
+                        for pressed in [true, false] {
+                            raw.events.push(Event::Key {
+                                key: Key::Enter,
+                                physical_key: None,
+                                pressed,
+                                repeat: false,
+                                modifiers: Modifiers::NONE,
+                            });
+                        }
+                    }
+                    if !line.is_empty() {
+                        raw.events.push(Event::Text(line.into()));
+                    }
+                }
+                self.log(&step, "ok");
+            }
             Step::Provider(p, m) => {
                 let ok = host.set_provider(p, m);
                 self.log(&step, if ok { "ok" } else { "FAIL unknown provider" });
@@ -240,6 +270,7 @@ impl Driver {
                     "idle" | "settled" => status == "idle" || status == "failed" || status == "cancelled",
                     "approval" => status == "waiting",
                     "busy" => status == "running" || status == "waiting",
+                    "stopping" => status == "stopping",
                     "children" => children >= *n,
                     _ => true,
                 };
@@ -313,6 +344,14 @@ impl Driver {
                 let (_, _, total) = host.observe();
                 self.log(&step, &if total >= *n { format!("ok ({total})") } else { format!("FAIL {total} threads") });
             }
+            Step::ExpectChildren(n) => {
+                let (_, children, _) = host.observe();
+                self.log(&step, &if children >= *n { format!("ok ({children})") } else { format!("FAIL {children} children") });
+            }
+            Step::ExpectStatus(want) => {
+                let (status, ..) = host.observe();
+                self.log(&step, &if status == *want { format!("ok ({status})") } else { format!("FAIL status {status}, want {want}") });
+            }
             Step::Note(_) => self.log(&step, "note"),
             Step::Quit => {
                 self.log(&step, "ok");
@@ -341,5 +380,19 @@ mod tests {
         assert_eq!(s.last(), Some(&Step::Quit));
         assert!(parse("key cmd+q").is_err());
         assert!(parse("wait idle soon").is_err());
+    }
+
+    #[test]
+    fn parses_status_and_multiline_steps() {
+        let s = parse("wait stopping 20\nexpect-status failed\nexpect-children 3\ntype-multiline a").unwrap();
+        assert_eq!(s[0], Step::Wait("stopping".into(), 0, 20.0));
+        assert_eq!(s[1], Step::ExpectStatus("failed".into()));
+        assert_eq!(s[2], Step::ExpectChildren(3));
+        assert_eq!(s[3], Step::TypeMultiline("a".into()));
+        let m = parse("type-multiline one\\ntwo\\n\\nthree").unwrap();
+        assert_eq!(m[0], Step::TypeMultiline("one\ntwo\n\nthree".into()));
+        assert!(parse("expect-status busy").is_err());
+        assert!(parse("expect-status").is_err());
+        assert!(parse("expect-children many").is_err());
     }
 }

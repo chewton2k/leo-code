@@ -37,6 +37,9 @@ impl App {
                         });
                         enter
                     });
+                if let Some(t) = t.filter(|_| ui.memory(|m| m.has_focus(edit_id))) {
+                    self.prompt_history(ui, t, edit_id);
+                }
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
                     .hint_text(RichText::new("Describe the task").font(writing(15.0)).color(p().faint))
@@ -56,15 +59,11 @@ impl App {
                         if let Some(t) = t.filter(|t| t.busy()) {
                             let stopping = t.status == Status::Stopping;
                             let label = if stopping { "Stopping…" } else { "Stop" };
-                            if ui
-                                .add_enabled(
-                                    !stopping,
-                                    egui::Button::new((ico(icon::STOP).color(p().muted), label)).min_size(egui::vec2(0.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                self.core.stop(&t.id);
-                            }
+                            let stop = ui.add_enabled(
+                                !stopping,
+                                egui::Button::new((ico(icon::STOP).color(p().muted), label)).min_size(egui::vec2(0.0, 28.0)),
+                            );
+                            self.stop_prompt(ui, t, &stop);
                             keycap(ui, "esc");
                         } else {
                             if self.draft.trim().is_empty() {
@@ -90,6 +89,61 @@ impl App {
                     });
                 });
             });
+    }
+
+    /// Stop on a lead with busy workers asks first; `Core::stop` always cascades, so there is no lead-only choice.
+    fn stop_prompt(&self, _ui: &mut Ui, t: &Thread, stop: &egui::Response) {
+        let workers = |core: &Core| {
+            let st = core.lock();
+            st.descendants(&t.id).iter().filter(|id| st.thread(id).is_some_and(|w| w.busy())).count()
+        };
+        let open = stop.clicked().then(|| workers(&self.core) > 0);
+        if open == Some(false) {
+            self.core.stop(&t.id);
+        }
+        let popup = egui::Popup::from_response(stop)
+            .open_memory(open.filter(|open| *open).map(egui::SetOpenCommand::Bool))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let id = popup.get_id();
+        popup.show(|ui| {
+            ui.label(format!("Stop {} workers too?", workers(&self.core)));
+            ui.horizontal(|ui| {
+                let all = ui.add(primary_button("Stop all"));
+                all.request_focus();
+                if all.clicked() {
+                    self.core.stop(&t.id);
+                    egui::Popup::close_id(ui.ctx(), id);
+                }
+                if ui.button("Cancel").clicked() {
+                    egui::Popup::close_id(ui.ctx(), id);
+                }
+            });
+        });
+    }
+
+    /// Up in an empty composer recalls earlier prompts of this thread, Down goes forward.
+    fn prompt_history(&mut self, ui: &mut Ui, t: &Thread, edit_id: egui::Id) {
+        let at = ui.make_persistent_id(("prompt-history", &t.id));
+        let prompt = |back: usize| t.items.iter().rev().filter(|i| i.kind == Kind::User).nth(back - 1).map(|i| i.text.clone());
+        let stored = ui.data(|d| d.get_temp::<usize>(at)).unwrap_or(0);
+        let back = if stored > 0 && prompt(stored).is_some_and(|text| text == self.draft) { stored } else { 0 };
+        let press = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let next = if (back > 0 || self.draft.is_empty()) && press(Key::ArrowUp) {
+            back + 1
+        } else if back > 0 && press(Key::ArrowDown) {
+            back - 1
+        } else {
+            return;
+        };
+        let text = if next == 0 { Some(String::new()) } else { prompt(next) };
+        let Some(text) = text else { return };
+        let end = egui::text::CCursor::new(text.chars().count());
+        self.draft = text;
+        ui.data_mut(|d| d.insert_temp(at, next));
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+            state.store(ui.ctx(), edit_id);
+        }
     }
 
     fn queued_messages(&self, ui: &mut Ui, t: &Thread, height: f32) {
@@ -169,6 +223,7 @@ impl App {
         ))
         .truncate();
         let menu = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+            menu_rows(ui);
             ui.set_min_width(200.0);
             if claude_enabled {
                 ui.label(RichText::new("Claude").size(12.0).color(p().faint));
@@ -212,6 +267,7 @@ impl App {
         let button = egui::Button::new((RichText::new(effort_label(&self.effort)).color(p().text), ico(icon::CARET_DOWN).color(p().muted)))
             .truncate();
         egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+            menu_rows(ui);
             for e in self.provider.efforts() {
                 if ui.selectable_label(self.effort == *e, effort_label(e)).clicked() {
                     self.effort = e.to_string();

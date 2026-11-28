@@ -14,6 +14,8 @@ pub struct Palette {
     pub raised: Color32,
     /// Hover and selected-row fill, user messages.
     pub tint: Color32,
+    /// Hover wash for rows and menu items.
+    pub wash: Color32,
     pub code_bg: Color32,
     /// Ink: body text and the accent.
     pub text: Color32,
@@ -34,6 +36,7 @@ const DARK: Palette = Palette {
     page: Color32::from_rgb(0x1d, 0x1c, 0x1a),
     raised: Color32::from_rgb(0x2b, 0x2a, 0x27),
     tint: Color32::from_rgb(0x25, 0x24, 0x21),
+    wash: Color32::from_rgba_unmultiplied_const(233, 231, 226, 15),
     code_bg: Color32::from_rgb(0x26, 0x25, 0x22),
     text: Color32::from_rgb(0xe9, 0xe7, 0xe2),
     muted: Color32::from_rgb(0xaa, 0xa6, 0x9e),
@@ -52,6 +55,7 @@ const LIGHT: Palette = Palette {
     page: Color32::from_rgb(0xfa, 0xf9, 0xf6),
     raised: Color32::from_rgb(0xff, 0xff, 0xff),
     tint: Color32::from_rgb(0xec, 0xe9, 0xe2),
+    wash: Color32::from_rgba_unmultiplied_const(28, 28, 26, 13),
     code_bg: Color32::from_rgb(0xf1, 0xef, 0xea),
     text: Color32::from_rgb(0x1c, 0x1c, 0x1a),
     muted: Color32::from_rgb(0x5c, 0x5b, 0x56),
@@ -81,9 +85,24 @@ impl Palette {
     }
 }
 
-/// Soft warm lift for cards and the composer: tone and shadow instead of outlines.
+/// Rest shadow for cards and the composer: tone and shadow instead of outlines.
 pub fn lift() -> Shadow {
-    Shadow { offset: [0, 6], blur: 20, spread: 0, color: p().shadow }
+    Shadow { offset: [0, 2], blur: 8, spread: 0, color: p().shadow }
+}
+
+/// Pop shadow for menus, popovers and toasts.
+pub fn pop() -> Shadow {
+    Shadow { offset: [0, 12], blur: 32, spread: 0, color: p().shadow }
+}
+
+/// Menu rows: min height 34, padding 10, radius 8. egui resets menu padding, so call this inside the menu.
+pub fn menu_rows(ui: &mut egui::Ui) {
+    let s = ui.style_mut();
+    s.spacing.button_padding = egui::vec2(10.0, 6.0);
+    s.spacing.interact_size.y = 34.0;
+    for w in [&mut s.visuals.widgets.inactive, &mut s.visuals.widgets.hovered, &mut s.visuals.widgets.active, &mut s.visuals.widgets.open] {
+        w.corner_radius = CornerRadius::same(8);
+    }
 }
 
 pub fn mono(size: f32) -> FontId {
@@ -177,6 +196,7 @@ fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.item_spacing = egui::vec2(8.0, 8.0);
         s.spacing.button_padding = egui::vec2(10.0, 4.0);
         s.spacing.interact_size.y = 28.0;
+        s.animation_time = 0.15;
         let v = &mut s.visuals;
         *v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
         v.panel_fill = c.page;
@@ -188,9 +208,9 @@ fn apply(ctx: &egui::Context, light: bool) {
         v.selection.bg_fill = c.soft();
         v.selection.stroke = Stroke::new(1.0, c.text);
         v.window_stroke = Stroke::NONE;
-        v.window_shadow = lift();
-        v.popup_shadow = lift();
-        v.window_corner_radius = CornerRadius::same(10);
+        v.window_shadow = pop();
+        v.popup_shadow = pop();
+        v.window_corner_radius = CornerRadius::same(14);
         v.menu_corner_radius = CornerRadius::same(10);
         for w in
             [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open]
@@ -206,12 +226,11 @@ fn apply(ctx: &egui::Context, light: bool) {
         v.widgets.inactive.bg_fill = c.tint;
         v.widgets.inactive.weak_bg_fill = c.tint;
         v.widgets.hovered.bg_fill = c.raised;
-        v.widgets.hovered.weak_bg_fill = c.raised;
+        v.widgets.hovered.weak_bg_fill = c.wash;
         v.widgets.active.bg_fill = c.soft();
         v.widgets.active.weak_bg_fill = c.soft();
         v.widgets.open.weak_bg_fill = c.raised;
-        // Focus ring, as in leo notes: the agent blue, 2px.
-        v.widgets.active.bg_stroke = Stroke::new(2.0, c.agent);
+        // egui styles pressed and focused widgets alike, so there is no ring here; custom widgets draw their own focus ring.
         v.text_cursor.stroke = Stroke::new(2.0, c.text);
     });
 }

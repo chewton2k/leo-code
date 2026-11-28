@@ -1,7 +1,16 @@
 use super::*;
 
+/// Opacity of a breathing mark: 0.45 to 1 and back, 1.6 s each way. Asks for repaints, so call it only while something is busy.
+pub fn breathe(ctx: &egui::Context) -> f32 {
+    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    let ph = (ctx.input(|i| i.time) as f32 % 3.2) / 1.6;
+    0.45 + 0.55 * egui::emath::easing::sin_in_out(if ph < 1.0 { ph } else { 2.0 - ph })
+}
+
 /// leo's ink-blot mark (from leo-cli's `leo-mark`), drawn in a square of `size`.
+/// It breathes in agent blue, the busy colour; any other colour stays still so idle screens never repaint.
 pub fn blot(ui: &mut Ui, size: f32, color: Color32) -> egui::Response {
+    let color = if color == p().agent { color.gamma_multiply(breathe(ui.ctx())) } else { color };
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(size.max(16.0)), Sense::hover());
     let p = |x: f32, y: f32| rect.center() + egui::vec2(x - 50.0, y - 50.0) * (size / 100.0);
     const C: [[f32; 8]; 12] = [
@@ -76,10 +85,9 @@ pub(super) fn status_color(t: &Thread) -> Color32 {
 }
 
 pub(super) fn keycap(ui: &mut Ui, s: &str) {
-    let galley = ui.painter().layout_no_wrap(s.to_string(), mono(12.0), p().muted);
-    let size = galley.size() + egui::vec2(8.0, 2.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size.x, 18.0), Sense::hover());
-    ui.painter().rect_stroke(rect, 4, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+    let galley = ui.painter().layout_no_wrap(s.to_string(), medium(12.0), p().muted);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(galley.size().x + 12.0, 20.0), Sense::hover());
+    ui.painter().rect_stroke(rect, 6, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p().muted);
 }
 
@@ -122,7 +130,7 @@ pub(super) fn row(ui: &mut Ui, selected: bool, indent: f32, content: impl FnOnce
     let bg = if selected {
         p().soft()
     } else if resp.hovered() {
-        p().tint
+        p().wash
     } else {
         Color32::TRANSPARENT
     };
@@ -139,36 +147,50 @@ pub(super) fn row(ui: &mut Ui, selected: bool, indent: f32, content: impl FnOnce
 
 /// An on/off switch: a small track and knob, ink when on.
 pub(super) fn switch(ui: &mut Ui, on: &mut bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 20.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 22.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
     }
-    let t = ui.ctx().animate_bool(resp.id, *on);
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.24);
     let track = if *on { p().text } else { p().tint };
-    ui.painter().rect_filled(rect, 10, track);
-    let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 7.0, if *on { p().page } else { p().muted });
+    ui.painter().rect_filled(rect, 11, track);
+    let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, if *on { p().page } else { p().muted });
     if resp.has_focus() {
-        ui.painter().rect_stroke(rect.expand(2.0), 12, Stroke::new(2.0, p().agent), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(rect.expand(2.0), 13, Stroke::new(2.0, p().agent), egui::StrokeKind::Outside);
     }
     resp.clicked()
 }
 
-/// A row of mutually exclusive choices; returns true when the value changed.
+/// A segmented control: a `tint` track with a `raised` pill that slides to the chosen option; true when the value changed.
 pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let galleys: Vec<_> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted)).collect();
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 24.0).collect();
+    let (track, resp) = ui.allocate_exact_size(egui::vec2(widths.iter().sum::<f32>() + 6.0, 32.0), Sense::hover());
+    ui.painter().rect_filled(track, 10, p().tint);
     let mut changed = false;
-    let rtl = ui.layout().prefer_right_to_left();
-    for i in 0..options.len() {
-        let (v, label) = &options[if rtl { options.len() - 1 - i } else { i }];
-        let on = *value == *v;
-        let b = egui::Button::new(RichText::new(*label).color(if on { p().text } else { p().muted })).fill(if on {
-            p().soft()
-        } else {
-            Color32::TRANSPARENT
-        });
-        if ui.add(b).clicked() && !on {
-            *value = v.clone();
+    let mut x = track.left() + 3.0;
+    let mut segs = vec![];
+    let mut hits = vec![];
+    for (i, w) in widths.iter().enumerate() {
+        segs.push(egui::Rect::from_min_size(egui::pos2(x, track.top() + 3.0), egui::vec2(*w, 26.0)));
+        x += w;
+        hits.push(ui.interact(segs[i], resp.id.with(i), Sense::click()));
+        if hits[i].clicked() && *value != options[i].0 {
+            *value = options[i].0.clone();
             changed = true;
+        }
+    }
+    if let Some(sel) = options.iter().position(|(v, _)| *v == *value) {
+        let px = ui.ctx().animate_value_with_time(resp.id, segs[sel].left(), 0.24);
+        let pw = ui.ctx().animate_value_with_time(resp.id.with("w"), widths[sel], 0.24);
+        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, 26.0)), 8, p().raised);
+    }
+    for (i, (v, label)) in options.iter().enumerate() {
+        let color = if *v == *value || hits[i].hovered() { p().text } else { p().muted };
+        ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
+        if hits[i].has_focus() {
+            ui.painter().rect_stroke(segs[i], 8, Stroke::new(2.0, p().agent), egui::StrokeKind::Inside);
         }
     }
     changed

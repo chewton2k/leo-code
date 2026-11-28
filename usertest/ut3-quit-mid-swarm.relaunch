@@ -1,0 +1,9 @@
+# Relaunch on the same data folder after UT3: the worker's shell is gone and nothing resumes by itself.
+note UT3 relaunch
+sleep 3
+expect ! pgrep -f '^sleep 613'
+expect-threads 2
+shot 22-after-relaunch
+# gap: observe() reports only the focused thread, so "no thread still running" is checked by eye in the screenshot.
+note UT3 check 22-after-relaunch.png shows no running thread
+quit
