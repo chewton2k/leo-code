@@ -966,7 +966,7 @@ mod tests {
 
     #[test]
     fn leads_cannot_spawn_subagents_and_scouts_cannot_edit() {
-        let denied = |t: &Thread| args(t, &Settings::default(), None, false).windows(2).find(|w| w[0] == "--disallowedTools").map(|w| w[1].clone());
+        let denied = |t: &Thread| args(t, &Settings::default(), None, None, false).windows(2).find(|w| w[0] == "--disallowedTools").map(|w| w[1].clone());
         let mut lead = worker();
         lead.parent = None;
         assert_eq!(denied(&lead).as_deref(), Some("Agent,Task"));
@@ -1100,7 +1100,7 @@ mod tests {
         let small = Thread { model: "claude-sonnet-4-1".into(), ..lead.clone() };
         let flag = |t: &Thread, pct: u8, workers: bool| {
             let prefs = Settings { auto_compact_pct: pct, auto_compact_workers: workers, ..Settings::default() };
-            let a = args(t, &prefs, None, false);
+            let a = args(t, &prefs, None, None, false);
             a.iter().position(|x| x == "--autocompact").map(|i| a[i + 1].clone())
         };
         assert_eq!(flag(&lead, 0, true), None);
