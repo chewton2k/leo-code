@@ -65,7 +65,7 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
                 match parts.as_slice() {
                     ["children", n, s] => Step::Wait("children".into(), n.parse().map_err(|_| bad())?, s.parse().map_err(|_| bad())?),
-                    [what, s] => Step::Wait((*what).into(), 0, s.parse().map_err(|_| bad())?),
+                    [what @ ("idle" | "settled" | "approval" | "busy" | "stopping"), s] => Step::Wait((*what).into(), 0, s.parse().map_err(|_| bad())?),
                     _ => return Err(bad()),
                 }
             }
@@ -408,6 +408,7 @@ mod tests {
         let m = parse("type-multiline one\\ntwo\\n\\nthree").unwrap();
         assert_eq!(m[0], Step::TypeMultiline("one\ntwo\n\nthree".into()));
         assert!(parse("expect-status busy").is_err());
+        assert!(parse("wait idel 60").is_err(), "a misspelt wait word must not pass immediately");
         assert!(parse("expect-status").is_err());
         assert!(parse("expect-children many").is_err());
         assert_eq!(parse("select Create a.py").unwrap(), vec![Step::Select("Create a.py".into())]);

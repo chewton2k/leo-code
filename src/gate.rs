@@ -180,18 +180,17 @@ fn protected(word: &str) -> Verdict {
         let (mut git, mut config) = (false, false);
         let mut hit = false;
         for part in path.split('/').filter(|p| !matches!(*p, "" | ".")) {
-            if (git && ["hooks", "config"].iter().any(|n| glob_matches(part.as_bytes(), n.as_bytes())))
-                || (config && part == "gh")
-                || (part != ".git" && PROTECTED.contains(&part))
-                || matches!(
-                    part,
-                    ".envrc" | ".zshenv" | ".zlogin" | ".zlogout" | ".bash_login" | ".bash_logout" | ".kshrc" | ".cshrc" | ".tcshrc"
-                )
+            // A wildcard can name a protected file too: `~/.ss?` is `~/.ssh`, `.gi?/hook?` is `.git/hooks`.
+            let is = |name: &str| if part.contains(['*', '?', '[']) { glob_matches(part.as_bytes(), name.as_bytes()) } else { part == name };
+            if (git && (is("hooks") || is("config")))
+                || (config && is("gh"))
+                || PROTECTED.iter().any(|x| *x != ".git" && is(x))
+                || [".envrc", ".zshenv", ".zlogin", ".zlogout", ".bash_login", ".bash_logout", ".kshrc", ".cshrc", ".tcshrc"].iter().any(|x| is(x))
             {
                 hit = true;
             }
-            git = part == ".git";
-            config = part == ".config";
+            git = is(".git");
+            config = is(".config");
         }
         let rc = path.strip_prefix("~/.").is_some_and(|name| name.ends_with("rc") && !name.contains('/'));
         if (hit && home) || rc {
@@ -207,6 +206,8 @@ fn protected(word: &str) -> Verdict {
 fn glob_matches(pat: &[u8], name: &[u8]) -> bool {
     match pat.split_first() {
         None => name.is_empty(),
+        // Like the shell, a wildcard never matches a leading dot: `*` is not `.git`.
+        Some((b'*' | b'?' | b'[', _)) if name.first() == Some(&b'.') && pat.first() != Some(&b'.') => false,
         Some((b'*', rest)) => (0..=name.len()).any(|i| glob_matches(rest, &name[i..])),
         Some((b'?', rest)) => !name.is_empty() && glob_matches(rest, &name[1..]),
         Some((b'[', rest)) => {
@@ -394,6 +395,10 @@ pub fn judge_command(cmd: &str, project: &str) -> Verdict {
     // Subshells, `$(...)` and backticks hold commands of their own, so they split segments too.
     let mut verdict =
         shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')' | '`')).map(|s| segment(s, project)).fold(Verdict::Allow, Verdict::max);
+    // Inside double quotes the shell still runs `$(...)` and backticks, which the split above keeps whole.
+    for inner in substitutions(cmd) {
+        verdict = verdict.max(judge_command(inner, project));
+    }
     if shell_pipe(cmd) {
         verdict = verdict.max(Verdict::Block("runs a script downloaded from the internet"));
     }
@@ -401,6 +406,25 @@ pub fn judge_command(cmd: &str, project: &str) -> Verdict {
         verdict = verdict.max(Verdict::Block("is a fork bomb"));
     }
     verdict
+}
+
+/// Bodies of `$(...)` (balanced) and of backtick pairs, wherever they appear.
+fn substitutions(cmd: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = cmd.split('`').skip(1).step_by(2).collect();
+    for (start, _) in cmd.match_indices("$(") {
+        let body = &cmd[start + 2..];
+        let mut depth = 1;
+        let end = body.char_indices().find_map(|(i, c)| {
+            depth += match c {
+                '(' => 1,
+                ')' => -1,
+                _ => 0,
+            };
+            (depth == 0).then_some(i)
+        });
+        out.push(&body[..end.unwrap_or(body.len())]);
+    }
+    out
 }
 
 /// Resolve symlinks and `..` for an existing path, or for the nearest existing ancestor of a new one.
@@ -470,8 +494,16 @@ pub fn judge(tool: &str, input: &Value, project: &str) -> Verdict {
             None => Verdict::Ask("edits an unnamed file"),
         },
         // Reading a secret puts it in the model's context, one web request from leaving the Mac.
+        // Only home secrets and shell startup files: threads read their own skills and config under ~/.claude.
         "Read" | "Grep" | "Glob" | "LS" | "NotebookRead" => {
-            [&input["file_path"], &input["path"], &input["notebook_path"]].iter().filter_map(|v| v.as_str()).map(protected).fold(Verdict::Allow, Verdict::max)
+            // Only instruction folders are exempt, never credentials beside them (~/.codex/auth.json), and no `..` hop out.
+            let config = |p: &str| {
+                let p = clean(p).to_lowercase();
+                !p.split('/').any(|c| c == "..")
+                    && ["/.claude/skills/", "/.claude/commands/", "/.claude/agents/", "/.claude/plugins/", "/.codex/skills/", "/.agents/skills/"].iter().any(|d| p.contains(d))
+            };
+            let paths = [&input["file_path"], &input["path"], &input["notebook_path"]];
+            paths.iter().filter_map(|v| v.as_str()).filter(|p| !config(p)).map(protected).filter(|v| matches!(v, Verdict::Block(_))).fold(Verdict::Allow, Verdict::max)
         }
         _ => Verdict::Allow,
     }
@@ -682,6 +714,11 @@ mod tests {
             ("cp x .git/[h]ooks/pre-commit", "ask"),
             ("cat .git/c*", "ask"),
             ("cat .git/HEAD .git/refs/heads/main", "allow"),
+            ("echo \"$(rm -rf src)\"", "ask"),
+            ("echo \"`sudo ls`\"", "block"),
+            ("cat ~/.ss?/id_ed25519", "block"),
+            ("cp x .gi?/hooks/pre-commit", "ask"),
+            ("ls *", "allow"),
             ("find . -name __pycache__ -o -name src -exec rm -rf {} +", "ask"),
             ("find . -not -name __pycache__ -exec rm -rf {} +", "ask"),
             ("find . ! -name node_modules -exec rm -rf {} +", "ask"),
@@ -708,7 +745,7 @@ mod tests {
 
     #[test]
     fn glob_matches_shell_patterns() {
-        for (pat, name, want) in [("hooks", "hooks", true), ("hook?", "hooks", true), ("?ooks", "hooks", true), ("[h]ooks", "hooks", true), ("[a-i]ooks", "hooks", true), ("[!h]ooks", "hooks", false), ("*", "config", true), ("c*g", "config", true), ("hooks", "config", false), ("h*s", "heads", true), ("refs", "hooks", false)] {
+        for (pat, name, want) in [("hooks", "hooks", true), ("hook?", "hooks", true), ("?ooks", "hooks", true), ("[h]ooks", "hooks", true), ("[a-i]ooks", "hooks", true), ("[!h]ooks", "hooks", false), ("*", "config", true), ("*", ".git", false), (".*", ".git", true), (".ss?", ".ssh", true), ("c*g", "config", true), ("hooks", "config", false), ("h*s", "heads", true), ("refs", "hooks", false)] {
             assert_eq!(glob_matches(pat.as_bytes(), name.as_bytes()), want, "{pat} {name}");
         }
     }
@@ -733,6 +770,11 @@ mod tests {
         assert_eq!(judge("Read", &json!({"file_path": "/etc/hosts"}), p), Verdict::Allow);
         assert_eq!(kind(judge("Read", &json!({"file_path": "~/.ssh/id_ed25519"}), p)), "block");
         assert_eq!(kind(judge("Grep", &json!({"pattern": "x", "path": "~/.aws"}), p)), "block");
+        assert_eq!(judge("Read", &json!({"file_path": "~/.claude/skills/x/SKILL.md"}), p), Verdict::Allow);
+        assert_eq!(kind(judge("Read", &json!({"file_path": "~/.claude/skills/../../.ssh/id_ed25519"}), p)), "block");
+        assert_eq!(kind(judge("Read", &json!({"file_path": "~/.codex/auth.json"}), p)), "block");
+        assert_eq!(judge("Read", &json!({"file_path": format!("{p}/.env")}), p), Verdict::Allow);
+        assert_eq!(judge("Read", &json!({"file_path": format!("{p}/.git/config")}), p), Verdict::Allow);
         assert_eq!(kind(judge("Bash", &json!({"command": "rm -rf /"}), p)), "block");
         assert_eq!(kind(judge("Bash", &json!({"command": "ls", "dangerouslyDisableSandbox": true}), p)), "ask");
         std::os::unix::fs::symlink("/tmp", project.0.join("link")).unwrap();
