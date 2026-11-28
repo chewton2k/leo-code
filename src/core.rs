@@ -16,6 +16,34 @@ pub(crate) enum TurnEnd {
 
 type TurnStart = (Provider, u64, String);
 
+/// Codex's prompt cache lifetime is not documented; 10 minutes is an assumption.
+const CODEX_CACHE_SECS: i64 = 600;
+const STALL: Duration = Duration::from_secs(600);
+
+/// How long a running thread may stay silent before it gets a notice (`LEO_STALL_SECS` overrides).
+pub(crate) fn stall_limit() -> Duration {
+    std::env::var("LEO_STALL_SECS").ok().and_then(|s| s.parse().ok()).map_or(STALL, Duration::from_secs)
+}
+
+fn cache_ttl(t: &Thread, s: &Settings) -> i64 {
+    match t.provider {
+        Provider::Claude if s.lead_cache_1h && !t.is_worker() => 3600,
+        Provider::Claude => 300,
+        Provider::Codex => CODEX_CACHE_SECS,
+    }
+}
+
+/// Whether the prompt cache went cold on a big idle thread, so compacting first is cheaper.
+pub(crate) fn should_compact(t: &Thread, s: &Settings, now: i64) -> bool {
+    s.compact_cold
+        && !t.is_worker()
+        && !t.busy()
+        && t.session.is_some()
+        && t.last_active > 0
+        && now - t.last_active > cache_ttl(t, s)
+        && t.context_tokens >= s.compact_tokens
+}
+
 pub struct Core {
     pub state: Mutex<State>,
     pub changed: Condvar,
@@ -26,6 +54,10 @@ pub struct Core {
     pub(crate) codex_starting: Mutex<()>,
     pub mcp: OnceLock<crate::mcp::Endpoint>,
     focus: Mutex<Option<String>>,
+    /// Thread -> the turn that is a cold-cache compaction. Locked innermost, after `state`.
+    compacting: Mutex<HashMap<String, u64>>,
+    /// Thread -> the turn already warned about silence.
+    stalled: Mutex<HashMap<String, u64>>,
 }
 
 impl Core {
@@ -67,6 +99,8 @@ impl Core {
             codex_starting: Mutex::new(()),
             mcp: OnceLock::new(),
             focus: Mutex::new(None),
+            compacting: Mutex::new(HashMap::new()),
+            stalled: Mutex::new(HashMap::new()),
         });
         claude::start_reaper(&core);
         core
@@ -204,11 +238,33 @@ impl Core {
             return;
         }
         self.ensure_loaded(thread);
+        let now = unix_now();
         let start = self.update(|st| {
+            let t = st.thread(thread)?;
+            let (provider, compact) = (t.provider, should_compact(t, &st.settings, now));
+            let enabled = st.settings.prefs(provider).enabled;
             let t = st.thread_mut(thread)?;
+            if !enabled {
+                let name = if provider == Provider::Claude { "Claude" } else { "Codex" };
+                t.items.push(Item::new(Kind::Notice, format!("{name} is turned off in Settings")));
+                self.save_thread(t);
+                return None;
+            }
             let start = if t.busy() {
                 t.queue.push(text);
                 None
+            } else if compact {
+                let mins = (now - t.last_active) / 60;
+                let tokens = t.context_tokens / 1000;
+                t.items.push(Item::new(
+                    Kind::Notice,
+                    format!("The cache went cold after {mins} min. Compacting about {tokens}k tokens before sending."),
+                ));
+                t.queue.insert(0, text);
+                let start = start_turn(t, "/compact".into());
+                self.compacting.lock().unwrap().insert(thread.to_string(), t.turn);
+                self.save_thread(t);
+                Some(start)
             } else {
                 let start = begin_turn(t, text);
                 self.save_thread(t);
@@ -236,8 +292,10 @@ impl Core {
     fn launch_turn(self: &Arc<Self>, thread: &str, (provider, turn, text): TurnStart) {
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
+            let compact = core.compacting.lock().unwrap().get(&id) == Some(&turn);
             let res = match provider {
                 Provider::Claude => claude::send(&core, &id, turn, &text),
+                Provider::Codex if compact => codex::compact(&core, &id, turn),
                 Provider::Codex => codex::send(&core, &id, turn, &text),
             };
             if let Err(e) = res {
@@ -246,27 +304,60 @@ impl Core {
         });
     }
 
+    /// Ask a thread and its busy workers to stop; each is confirmed by its provider or timed out.
     pub fn stop(self: &Arc<Self>, thread: &str) {
         let stopping = self.update(|st| {
-            let t = st.thread_mut(thread)?;
-            if !matches!(t.status, Status::Running | Status::WaitingApproval) {
-                return None;
+            let mut ids = st.descendants(thread);
+            ids.push(thread.to_string());
+            let stopping: Vec<_> = ids
+                .into_iter()
+                .filter_map(|id| {
+                    let t = st.thread_mut(&id).filter(|t| matches!(t.status, Status::Running | Status::WaitingApproval))?;
+                    t.status = Status::Stopping;
+                    Some((id, t.provider, t.turn))
+                })
+                .collect();
+            if !stopping.is_empty() {
+                self.store.save_meta(st);
             }
-            t.status = Status::Stopping;
-            let stopping = (t.provider, t.turn);
-            self.store.save_meta(st);
-            Some(stopping)
+            stopping
         });
-        let Some((provider, turn)) = stopping else { return };
-        self.interrupt(thread, provider, turn);
-        let (core, id) = (self.clone(), thread.to_string());
-        std::thread::spawn(move || {
-            let confirmed = core
-                .wait_until(Duration::from_secs(10), |st| st.thread(&id).is_none_or(|t| t.turn != turn || t.status != Status::Stopping));
-            if !confirmed {
-                core.expire_stop(&id, provider, turn);
+        for (id, provider, turn) in stopping {
+            self.interrupt(&id, provider, turn);
+            let core = self.clone();
+            std::thread::spawn(move || {
+                let confirmed = core
+                    .wait_until(Duration::from_secs(10), |st| st.thread(&id).is_none_or(|t| t.turn != turn || t.status != Status::Stopping));
+                if !confirmed {
+                    core.expire_stop(&id, provider, turn);
+                }
+            });
+        }
+    }
+
+    /// Warn once per turn about a running thread with no output for `limit`. A worker is stopped only
+    /// after three times that, since a long build or test run is silent but healthy.
+    pub(crate) fn check_stalls(self: &Arc<Self>, limit: Duration) {
+        let workers: Vec<String> = self.update(|st| {
+            let mut stalled = self.stalled.lock().unwrap();
+            let mut workers = vec![];
+            for t in &mut st.threads {
+                let silence = t.touched.map(|at| at.elapsed()).filter(|_| t.status == Status::Running);
+                let Some(silence) = silence.filter(|s| *s >= limit) else { continue };
+                if stalled.get(&t.id) != Some(&t.turn) {
+                    stalled.insert(t.id.clone(), t.turn);
+                    t.items.push(Item::new(Kind::Notice, format!("No output for {} minutes", limit.as_secs().div_ceil(60))));
+                    t.rev += 1;
+                }
+                if t.is_worker() && silence >= limit * 3 {
+                    workers.push(t.id.clone());
+                }
             }
+            workers
         });
+        for id in workers {
+            self.stop(&id);
+        }
     }
 
     pub(crate) fn expire_stop(self: &Arc<Self>, thread: &str, provider: Provider, turn: u64) {
@@ -412,6 +503,7 @@ impl Core {
     }
 
     fn finish_turn(&self, thread: &str, turn: u64, end: TurnEnd) -> Option<TurnStart> {
+        let focus = self.focus.lock().unwrap().clone();
         self.update(|st| {
             if !st.thread(thread).is_some_and(|t| t.active_turn(turn)) {
                 return None;
@@ -427,6 +519,18 @@ impl Core {
             } else {
                 end
             };
+            let compacted = {
+                let mut compacting = self.compacting.lock().unwrap();
+                compacting.get(thread) == Some(&turn) && compacting.remove(thread).is_some()
+            };
+            // A failed compaction must not swallow the user's message waiting in the queue.
+            let end = match end {
+                TurnEnd::Failed(why) | TurnEnd::SendFailed(why) if compacted => {
+                    t.items.push(Item::new(Kind::Notice, format!("Compaction failed: {why}")));
+                    TurnEnd::Completed(None)
+                }
+                other => other,
+            };
             finish_thread(t);
             if t.provider == Provider::Claude && matches!(end, TurnEnd::Failed(_) | TurnEnd::SendFailed(_) | TurnEnd::StopTimedOut) {
                 if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
@@ -438,6 +542,14 @@ impl Core {
                     t.status = Status::Idle;
                     t.final_text = text;
                     if t.queue.is_empty() {
+                        // A worker nobody is watching frees its process; the next send resumes it.
+                        if t.is_worker()
+                            && t.provider == Provider::Claude
+                            && focus.as_deref() != Some(thread)
+                            && let Some(proc) = self.claude.lock().unwrap().remove(thread)
+                        {
+                            kill_group(proc.pid);
+                        }
                         None
                     } else {
                         let text = t.queue.remove(0);
@@ -448,6 +560,7 @@ impl Core {
                 }
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why) => {
                     t.status = Status::Failed;
+                    t.final_text = Some(why.clone());
                     t.items.push(Item::new(Kind::Notice, why));
                     None
                 }
@@ -529,6 +642,10 @@ fn begin_turn(t: &mut Thread, text: String) -> TurnStart {
         t.title = title_from(&text);
     }
     t.items.push(Item::new(Kind::User, text.clone()));
+    start_turn(t, text)
+}
+
+fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.status = Status::Running;
     t.final_text = None;
     t.turn += 1;
@@ -561,7 +678,16 @@ pub fn spawn(
     envs: &[(&str, String)],
 ) -> Result<(Child, Arc<Mutex<String>>), String> {
     use std::os::unix::process::CommandExt;
-    let mut cmd = Command::new(program);
+    let over = {
+        let st = core.lock();
+        match program {
+            "claude" => st.settings.claude.path.clone(),
+            "codex" => st.settings.codex.path.clone(),
+            _ => String::new(),
+        }
+    };
+    let exe = crate::env::resolve(program, &over).map_or_else(|| program.into(), |p| p.into_os_string());
+    let mut cmd = Command::new(exe);
     cmd.args(args)
         .current_dir(cwd)
         .env("PATH", crate::env::login_path())
@@ -627,7 +753,7 @@ pub fn kill_group(pid: u32) {
 /// Mark every item finished and expire approvals nobody answered, so a stale card can never
 /// send its request id to a later turn or a restarted provider.
 fn finish_thread(t: &mut Thread) {
-    t.last_active = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    t.last_active = unix_now();
     t.touched = Some(Instant::now());
     for i in &mut t.items {
         i.done = true;
@@ -635,6 +761,10 @@ fn finish_thread(t: &mut Thread) {
             *answer = Some(false);
         }
     }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 fn start_time(pid: u32) -> String {
@@ -806,6 +936,129 @@ pub(crate) mod tests {
         let t = st.thread(&id).unwrap();
         assert!(matches!(t.items[0].kind, Kind::Approval { answer: Some(false), .. }));
         assert_eq!(t.items[1].text, "Approval expired");
+    }
+
+    #[test]
+    fn compacts_only_big_threads_whose_cache_went_cold() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let mut s = Settings::default();
+        let mut t = core.lock().thread(&id).unwrap().summary();
+        (t.provider, t.session, t.last_active, t.context_tokens) = (Provider::Claude, Some("s".into()), 1000, 150_000);
+        assert!(!should_compact(&t, &s, 1000 + 3600), "warm under the 1 h lead cache");
+        assert!(should_compact(&t, &s, 1000 + 3601));
+        s.lead_cache_1h = false;
+        assert!(should_compact(&t, &s, 1000 + 301) && !should_compact(&t, &s, 1000 + 300));
+        t.provider = Provider::Codex;
+        assert!(!should_compact(&t, &s, 1000 + CODEX_CACHE_SECS) && should_compact(&t, &s, 1000 + CODEX_CACHE_SECS + 1));
+        let cold = 1000 + 7200;
+        t.context_tokens = 99_999;
+        assert!(!should_compact(&t, &s, cold), "small thread");
+        t.context_tokens = 100_000;
+        s.compact_cold = false;
+        assert!(!should_compact(&t, &s, cold));
+        s.compact_cold = true;
+        t.parent = Some("lead".into());
+        assert!(!should_compact(&t, &s, cold), "worker");
+        t.parent = None;
+        t.status = Status::Running;
+        assert!(!should_compact(&t, &s, cold), "busy");
+        t.status = Status::Idle;
+        t.last_active = 0;
+        assert!(!should_compact(&t, &s, cold), "never ran");
+    }
+
+    #[test]
+    fn failed_compaction_still_sends_the_queued_message() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            start_turn(t, "/compact".into());
+            t.queue.push("hello".into());
+        });
+        core.compacting.lock().unwrap().insert(id.clone(), 1);
+        assert_eq!(core.finish_turn(&id, 1, TurnEnd::SendFailed("no server".into())), Some((Provider::Codex, 2, "hello".into())));
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.status, Status::Running);
+        assert!(t.items.iter().any(|i| i.text == "Compaction failed: no server"));
+        assert_eq!(t.items.last().unwrap().text, "hello");
+    }
+
+    #[test]
+    fn failure_text_becomes_final_text() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            begin_turn(t, "go".into());
+        });
+        core.end_turn(&id, 1, TurnEnd::Failed("Usage limit reached".into()));
+        assert_eq!(core.lock().thread(&id).unwrap().final_text.as_deref(), Some("Usage limit reached"));
+    }
+
+    #[test]
+    fn disabled_provider_gets_a_notice_and_no_turn() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.codex.enabled = false);
+        core.send(&id, "hi");
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!((t.status, t.turn), (Status::Idle, 0));
+        assert!(t.queue.is_empty() && t.items.len() == 1);
+        assert_eq!(t.items[0].text, "Codex is turned off in Settings");
+    }
+
+    #[test]
+    fn silent_running_threads_get_one_notice_and_workers_are_stopped() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+        for id in [&lead, &worker] {
+            core.edit(id, |t| {
+                t.turn = 1;
+                t.status = Status::Running;
+            });
+        }
+        core.check_stalls(Duration::from_secs(3600));
+        assert!(core.lock().thread(&lead).unwrap().items.is_empty());
+        core.check_stalls(Duration::ZERO);
+        core.check_stalls(Duration::ZERO);
+        {
+            let st = core.lock();
+            for id in [&lead, &worker] {
+                assert_eq!(st.thread(id).unwrap().items.iter().filter(|i| i.text == "No output for 0 minutes").count(), 1);
+            }
+            assert_eq!(st.thread(&lead).unwrap().status, Status::Running);
+            assert_eq!(st.thread(&worker).unwrap().status, Status::Stopping);
+        }
+        core.edit(&worker, |t| t.status = Status::Idle);
+    }
+
+    #[test]
+    fn stopping_a_lead_stops_its_busy_workers() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let busy = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+        let idle = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+        for id in [&lead, &busy] {
+            core.edit(id, |t| {
+                t.turn = 1;
+                t.status = Status::Running;
+            });
+        }
+        core.stop(&lead);
+        {
+            let st = core.lock();
+            assert_eq!(st.thread(&lead).unwrap().status, Status::Stopping);
+            assert_eq!(st.thread(&busy).unwrap().status, Status::Stopping);
+            assert_eq!(st.thread(&idle).unwrap().status, Status::Idle);
+        }
+        for id in [&lead, &busy] {
+            core.edit(id, |t| t.status = Status::Idle);
+        }
     }
 
     #[test]

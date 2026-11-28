@@ -12,6 +12,7 @@ type Reply = mpsc::Sender<Result<Value, String>>;
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
+const COMPACT_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 struct ActiveTurn {
@@ -39,6 +40,8 @@ pub struct Server {
     models: OnceLock<HashMap<&'static str, String>>,
     pid: u32,
     last_used: Mutex<std::time::Instant>,
+    /// Codex thread id -> waiter for the end of a `thread/compact/start`.
+    compacting: Mutex<HashMap<String, mpsc::Sender<Result<(), String>>>>,
 }
 
 impl Server {
@@ -94,6 +97,7 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         models: OnceLock::new(),
         pid,
         last_used: Mutex::new(std::time::Instant::now()),
+        compacting: Mutex::new(HashMap::new()),
     });
     let (core2, srv) = (core.clone(), server.clone());
     std::thread::spawn(move || {
@@ -186,7 +190,9 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
             servers.insert(name.clone(), json!({"enabled": false}));
         }
     }
-    if let Some(m) = mcp {
+    if let Some(m) = mcp
+        && !t.is_worker()
+    {
         servers.insert("leo".into(), m.codex_config(&t.id));
     }
     json!({"mcp_servers": servers})
@@ -223,16 +229,17 @@ pub fn parse_server_names(toml: &str) -> Vec<String> {
     names
 }
 
-pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str) -> Result<(), String> {
+/// Start the shared server if needed and open the thread's Codex session in it.
+fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, Thread, String)>, String> {
     let (t, cwd) = {
         let st = core.lock();
-        let Some(t) = st.thread(id).filter(|t| t.active_turn(number)) else { return Ok(()) };
+        let Some(t) = st.thread(id).filter(|t| t.active_turn(number)) else { return Ok(None) };
         let cwd = st.project(&t.project).map(|p| p.path.clone()).ok_or("project is gone")?;
         (t.summary(), cwd)
     };
     let srv = ensure(core)?;
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
-        return Ok(());
+        return Ok(None);
     }
     let mut params = thread_params(&t, &cwd, core.mcp.get());
     let codex_id = match &t.session {
@@ -254,10 +261,34 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str) -> Result<(), S
         None => start(&srv, params)?,
     };
     if !core.edit_turn(id, number, |t| t.session = Some(codex_id.clone())) {
-        return Ok(());
+        return Ok(None);
     }
     core.checkpoint(id);
     srv.loaded.lock().unwrap().insert(codex_id.clone());
+    Ok(Some((srv, t, codex_id)))
+}
+
+/// Compact the thread's context and end the turn once Codex reports it done.
+pub fn compact(core: &Arc<Core>, id: &str, number: u64) -> Result<(), String> {
+    let Some((srv, _, codex_id)) = open(core, id, number)? else { return Ok(()) };
+    let (tx, rx) = mpsc::channel();
+    srv.compacting.lock().unwrap().insert(codex_id.clone(), tx);
+    let done = srv
+        .request("thread/compact/start", json!({"threadId": codex_id}), Duration::from_secs(60))
+        .and_then(|_| rx.recv_timeout(COMPACT_TIMEOUT).map_err(|_| "Codex did not finish compacting in time".to_string())?);
+    srv.compacting.lock().unwrap().remove(&codex_id);
+    done?;
+    // Codex does not report the new size; the next turn's usage sets it.
+    core.edit_turn(id, number, |t| {
+        t.context_tokens = 0;
+        t.items.push(Item::new(Kind::Notice, "Compacted the earlier conversation"));
+    });
+    core.end_turn(id, number, TurnEnd::Completed(None));
+    Ok(())
+}
+
+pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str) -> Result<(), String> {
+    let Some((srv, t, codex_id)) = open(core, id, number)? else { return Ok(()) };
     let mut turn = json!({"threadId": codex_id, "input": [{"type": "text", "text": text}]});
     if let Some(e) = &t.effort {
         turn["effort"] = json!(e);
@@ -414,6 +445,11 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         }
         return;
     }
+    if let Some(done) = compaction_done(v)
+        && let Some(tx) = srv.compacting.lock().unwrap().remove(v["params"]["threadId"].as_str().unwrap_or_default())
+    {
+        let _ = tx.send(done);
+    }
     let (route, recovered) = {
         let mut turns = srv.turns.lock().unwrap();
         let route = route_turn(&mut turns, v);
@@ -438,6 +474,19 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         }
     } else if v["method"] == "turn/started" {
         interrupt_if_stopping(core, srv, &id, number);
+    }
+}
+
+/// Whether a notification ends a compaction: the compaction item completing, or its turn ending.
+fn compaction_done(v: &Value) -> Option<Result<(), String>> {
+    let p = &v["params"];
+    match v["method"].as_str()? {
+        "item/completed" if p["item"]["type"] == "contextCompaction" => Some(Ok(())),
+        "turn/completed" if p["turn"]["status"] == "failed" => {
+            Some(Err(p["turn"]["error"]["message"].as_str().unwrap_or("Codex could not compact").into()))
+        }
+        "turn/completed" => Some(Ok(())),
+        _ => None,
     }
 }
 
@@ -769,6 +818,7 @@ mod tests {
             models: OnceLock::new(),
             pid: 0,
             last_used: Mutex::new(std::time::Instant::now()),
+            compacting: Mutex::new(HashMap::new()),
         });
         (srv, reader)
     }

@@ -63,7 +63,9 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if let Some(s) = &t.session {
         a.extend(["--resume".into(), s.clone()]);
     }
-    if let Some(path) = mcp_config {
+    if let Some(path) = mcp_config
+        && !t.is_worker()
+    {
         a.extend(["--mcp-config".into(), path.to_string_lossy().into_owned()]);
     }
     // Bash runs in Claude's OS sandbox (writes confined to the project); every command still
@@ -99,9 +101,10 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         let cwd = st.project(&t.project).map(|p| p.path.clone()).ok_or("project is gone")?;
         (t.summary(), cwd, st.settings.clone())
     };
+    // Workers cannot delegate, so they get no leo tools.
     let cfg = match core.mcp.get() {
-        Some(m) => Some(m.claude_config_file(id)?),
-        None => None,
+        Some(m) if !t.is_worker() => Some(m.claude_config_file(id)?),
+        _ => None,
     };
     let a = args(&t, &prefs, cfg.as_deref(), crate::env::which("rtk"));
     let (mut child, stderr) = spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())])?;
@@ -308,6 +311,12 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     t.status = Status::WaitingApproval;
                 });
             }
+            Ev::Compacted { pre, post } => {
+                core.edit_turn(id, turn, |t| {
+                    t.context_tokens = post;
+                    t.items.push(Item::new(Kind::Notice, format!("Compacted {} → {} tokens", kilo(pre), kilo(post))));
+                });
+            }
             Ev::ContextTokens(tokens) => {
                 core.edit_turn(id, turn, |t| t.context_tokens = tokens);
             }
@@ -347,6 +356,7 @@ pub enum Ev {
     Permission { request: String, name: String, input: Value },
     Usage { input: u64, cached: u64, output: u64 },
     ContextTokens(u64),
+    Compacted { pre: u64, post: u64 },
     Result { text: Option<String>, error: Option<String> },
 }
 
@@ -355,6 +365,13 @@ pub fn events(v: &Value) -> Vec<Ev> {
     let s = |p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_string);
     match v["type"].as_str() {
         Some("system") if v["subtype"] == "init" => s("/session_id").map(Ev::Session).into_iter().collect(),
+        Some("system") if v["subtype"] == "compact_boundary" => {
+            let meta = &v["compact_metadata"];
+            match (meta["pre_tokens"].as_u64(), meta["post_tokens"].as_u64()) {
+                (Some(pre), Some(post)) => vec![Ev::Compacted { pre, post }],
+                _ => vec![],
+            }
+        }
         Some("stream_event") => {
             let e = &v["event"];
             if e["type"] == "content_block_delta" && e["delta"]["type"] == "text_delta" {
@@ -423,6 +440,10 @@ pub fn events(v: &Value) -> Vec<Ev> {
     }
 }
 
+fn kilo(n: u64) -> String {
+    format!("{}k", (n + 500) / 1000)
+}
+
 fn session_missing(s: &str) -> bool {
     let s = s.to_lowercase();
     s.contains("no conversation found") || s.contains("session not found")
@@ -484,6 +505,7 @@ pub fn start_reaper(core: &Arc<Core>) {
                     .collect()
             };
             core.collect_garbage(Duration::from_secs(300));
+            core.check_stalls(crate::core::stall_limit());
             crate::codex::reap_idle(&core, limit);
             for (id, pid) in idle {
                 // Re-check under both locks: a send may have reused this process since the snapshot.
@@ -590,6 +612,32 @@ mod tests {
         assert!(session_missing("Error: No conversation found with session ID: abc"));
     }
 
+    #[test]
+    fn compact_boundary_updates_context_tokens() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let proc = Proc {
+            pid: u32::MAX >> 1,
+            stdin: Mutex::new(ChildStdin::from(std::os::fd::OwnedFd::from(writer))),
+            last_used: Mutex::new(Instant::now()),
+            streaming: Mutex::new(None),
+            turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
+        };
+        core.edit(&id, |t| {
+            t.provider = Provider::Claude;
+            t.status = Status::Running;
+            t.turn = 1;
+            t.context_tokens = 33_755;
+        });
+        let boundary = json!({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "manual", "pre_tokens": 33755, "post_tokens": 4695}});
+        handle(&core, &id, &proc, &boundary);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.context_tokens, 4695);
+        assert_eq!(t.items.last().unwrap().text, "Compacted 34k → 5k tokens");
+    }
+
     fn worker() -> Thread {
         Thread {
             id: "t".into(),
@@ -620,7 +668,8 @@ mod tests {
 
     #[test]
     fn worker_args_are_lean() {
-        let a = args(&worker(), &Settings::default(), None, true);
+        let a = args(&worker(), &Settings::default(), Some(std::path::Path::new("/tmp/leo.json")), true);
+        assert!(!a.contains(&"--mcp-config".to_string()));
         assert!(a.windows(2).any(|w| w == ["--resume", "s"]));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
         assert!(a.windows(2).any(|w| w == ["--effort", "medium"]));
