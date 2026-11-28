@@ -191,9 +191,9 @@ fn route<'a>(tier: &str, provider: Option<Provider>, codex_model: &'a str) -> Re
         ("small", None | Some(Provider::Codex)) => (Provider::Codex, codex_model, "high"),
         ("medium", Some(Provider::Codex)) => (Provider::Codex, codex_model, "medium"),
         ("large", Some(Provider::Codex)) => (Provider::Codex, codex_model, "high"),
-        ("large", None | Some(Provider::Claude)) => (Provider::Claude, "opus", "high"),
-        ("small", Some(Provider::Claude)) => (Provider::Claude, "haiku", "medium"),
-        ("medium", None | Some(Provider::Claude)) => (Provider::Claude, "sonnet", "medium"),
+        ("large", None | Some(Provider::Claude)) => (Provider::Claude, "claude-opus-5-5", "high"),
+        ("small", Some(Provider::Claude)) => (Provider::Claude, "claude-haiku-5-5", "medium"),
+        ("medium", None | Some(Provider::Claude)) => (Provider::Claude, "claude-sonnet-5-5", "medium"),
         (t, _) => return Err(format!("unknown tier {t:?}; use small, medium or large")),
     })
 }
@@ -206,7 +206,7 @@ pub fn delegate(core: &Arc<Core>, parent: &str, task: &str, tier: &str, provider
     if task.trim().is_empty() {
         return Err("task is empty".into());
     }
-    let (project, mode, used_percent) = {
+    let (project, used_percent) = {
         let st = core.lock();
         let p = st.thread(parent).ok_or("parent thread is gone")?;
         if p.is_worker() || p.depth >= MAX_DEPTH {
@@ -215,7 +215,7 @@ pub fn delegate(core: &Arc<Core>, parent: &str, task: &str, tier: &str, provider
         if st.children(parent).filter(|c| c.busy()).count() >= MAX_LIVE_CHILDREN {
             return Err(format!("at most {MAX_LIVE_CHILDREN} workers can run at once; wait for one first"));
         }
-        (p.project.clone(), p.mode, st.codex_limits.as_ref().map(|limits| limits.used_percent))
+        (p.project.clone(), st.codex_limits.as_ref().map(|limits| limits.used_percent))
     };
     let resolved_model = match (tier, provider) {
         ("small", None | Some(Provider::Codex)) => codex_model(core, "small"),
@@ -229,7 +229,7 @@ pub fn delegate(core: &Arc<Core>, parent: &str, task: &str, tier: &str, provider
     } else {
         (prov, model, effort)
     };
-    let child = core.new_thread(&project, prov, model, mode, Some(parent));
+    let child = core.new_thread(&project, prov, model, Some(parent));
     core.edit(&child, |t| {
         t.effort = Some(effort.into());
         t.tier = Some(tier.into());
@@ -422,7 +422,7 @@ mod tests {
 
     fn parent(core: &Arc<Core>, depth: u8) -> String {
         let p = core.open_project("/tmp");
-        let t = core.new_thread(&p, Provider::Claude, "default", Mode::Ask, None);
+        let t = core.new_thread(&p, Provider::Claude, "default", None);
         core.edit(&t, |th| th.depth = depth);
         t
     }
@@ -432,11 +432,11 @@ mod tests {
         use Provider::{Claude, Codex};
         for (tier, provider, resolved, expected) in [
             ("small", None, "cheap-id", (Codex, "cheap-id", "high")),
-            (DEFAULT_TIER, None, "mid-id", (Claude, "sonnet", "medium")),
-            ("large", None, "top-id", (Claude, "opus", "high")),
-            ("small", Some(Claude), "cheap-id", (Claude, "haiku", "medium")),
-            ("medium", Some(Claude), "mid-id", (Claude, "sonnet", "medium")),
-            ("large", Some(Claude), "top-id", (Claude, "opus", "high")),
+            (DEFAULT_TIER, None, "mid-id", (Claude, "claude-sonnet-5-5", "medium")),
+            ("large", None, "top-id", (Claude, "claude-opus-5-5", "high")),
+            ("small", Some(Claude), "cheap-id", (Claude, "claude-haiku-5-5", "medium")),
+            ("medium", Some(Claude), "mid-id", (Claude, "claude-sonnet-5-5", "medium")),
+            ("large", Some(Claude), "top-id", (Claude, "claude-opus-5-5", "high")),
             ("small", Some(Codex), "cheap-id", (Codex, "cheap-id", "high")),
             ("medium", Some(Codex), "mid-id", (Codex, "mid-id", "medium")),
             ("large", Some(Codex), "top-id", (Codex, "top-id", "high")),
@@ -498,14 +498,14 @@ mod tests {
         let (c, _dir) = core();
         let t = parent(&c, 0);
         let project = c.lock().thread(&t).unwrap().project.clone();
-        let worker = c.new_thread(&project, Provider::Claude, "default", Mode::Ask, Some(&t));
+        let worker = c.new_thread(&project, Provider::Claude, "default", Some(&t));
         assert_eq!(c.lock().thread(&worker).unwrap().depth, 1);
         let e = run(&c, &worker, "return leo.delegate({task: 'x'})").unwrap_err();
         assert!(e.contains("depth limit"), "{e}");
         assert!(run(&c, &t, "return leo.delegate({task: 'x', tier: 'huge'})").unwrap_err().contains("unknown tier"));
         assert!(run(&c, &t, "return leo.status('someone-else')").unwrap_err().contains("not one of your workers"));
         for _ in 0..MAX_LIVE_CHILDREN {
-            let child = c.new_thread(&project, Provider::Codex, "default", Mode::Ask, Some(&t));
+            let child = c.new_thread(&project, Provider::Codex, "default", Some(&t));
             c.edit(&child, |x| x.status = Status::Running);
         }
         assert!(delegate(&c, &t, "x", "small", None).unwrap_err().contains("at most"));
@@ -516,7 +516,7 @@ mod tests {
         let (c, _dir) = core();
         let t = parent(&c, 0);
         let project = c.lock().thread(&t).unwrap().project.clone();
-        let child = c.new_thread(&project, Provider::Codex, "default", Mode::Ask, Some(&t));
+        let child = c.new_thread(&project, Provider::Codex, "default", Some(&t));
         c.edit(&child, |x| x.status = Status::Running);
         let started = Instant::now();
         let r = wait_ids(&c, &t, &[child.clone()], 0.2).unwrap();
@@ -539,8 +539,8 @@ mod tests {
         let (c, _dir) = core();
         let t = parent(&c, 0);
         let project = c.lock().thread(&t).unwrap().project.clone();
-        let first = c.new_thread(&project, Provider::Codex, "default", Mode::Ask, Some(&t));
-        let second = c.new_thread(&project, Provider::Codex, "default", Mode::Ask, Some(&t));
+        let first = c.new_thread(&project, Provider::Codex, "default", Some(&t));
+        let second = c.new_thread(&project, Provider::Codex, "default", Some(&t));
         c.turn_done(&first, Some(format!("first worker: {}", "é".repeat(3000))));
         c.turn_done(&second, Some(format!("second worker: {}", "b".repeat(3000))));
         let ids = json!([first, second]);

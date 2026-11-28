@@ -3,7 +3,7 @@
 //! person uses are exercised, and writes a report with timings, checks and screenshots.
 //!
 //! Script lines (one step each, `#` comments):
-//!   open <dir> | key <cmd+n|cmd+enter|cmd+j|cmd+d|esc|ctrl+`> | type <text> | mode <auto|ask>
+//!   open <dir> | key <cmd+n|cmd+enter|cmd+j|cmd+d|esc|ctrl+`> | type <text>
 //!   provider <claude|codex> <model> | click <allow|review|commit> | commit-message <text>
 //!   wait idle|approval|busy|children <n> <seconds> | sleep <seconds> | shot <name>
 //!   expect <shell command run in the project dir> | expect-threads <n> | note <text> | quit
@@ -18,7 +18,6 @@ pub enum Step {
     Open(String),
     Key(Key, Modifiers),
     Type(String),
-    Mode(bool),
     Provider(String, String),
     Click(String),
     CommitMessage(String),
@@ -49,7 +48,6 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
                 Step::Key(k, m)
             }
             "type" => Step::Type(rest.replace("\\n", "\n")),
-            "mode" => Step::Mode(rest == "ask"),
             "provider" => {
                 let (p, m) = rest.split_once(' ').unwrap_or((rest, "default"));
                 Step::Provider(p.into(), m.trim().into())
@@ -107,7 +105,6 @@ fn key(s: &str) -> Option<(Key, Modifiers)> {
 /// What the driver needs from the app; implemented by `App`.
 pub trait Host {
     fn open_dir(&mut self, dir: &str);
-    fn set_mode(&mut self, ask: bool);
     fn set_provider(&mut self, provider: &str, model: &str) -> bool;
     fn set_commit_message(&mut self, text: &str);
     fn hot(&self) -> &HashMap<&'static str, Rect>;
@@ -116,6 +113,7 @@ pub trait Host {
     fn project_dir(&self) -> Option<String>;
     fn screenshot(&mut self, path: String);
     fn quit(&mut self);
+    fn shot_pending(&self) -> bool;
 }
 
 pub struct Driver {
@@ -128,6 +126,7 @@ pub struct Driver {
     out_dir: String,
     failures: usize,
     allows: usize,
+    shot_requested: bool,
     pub done: bool,
 }
 
@@ -153,6 +152,7 @@ impl Driver {
             out_dir,
             failures: 0,
             allows: 0,
+            shot_requested: false,
             done: false,
         })
     }
@@ -207,10 +207,6 @@ impl Driver {
             }
             Step::Type(t) => {
                 raw.events.push(Event::Text(t.clone()));
-                self.log(&step, "ok");
-            }
-            Step::Mode(ask) => {
-                host.set_mode(*ask);
                 self.log(&step, "ok");
             }
             Step::Provider(p, m) => {
@@ -287,8 +283,16 @@ impl Driver {
                 if waited < 0.6 {
                     return; // let the last input settle into a frame first
                 }
-                host.screenshot(format!("{}/{name}.ppm", self.out_dir));
-                self.log(&step, &format!("ok ({name}.ppm)"));
+                if !self.shot_requested {
+                    host.screenshot(format!("{}/{name}.ppm", self.out_dir));
+                    self.shot_requested = true;
+                } else if !host.shot_pending() {
+                    self.shot_requested = false;
+                    self.log(&step, &format!("ok ({name}.ppm)"));
+                } else if waited > 15.0 {
+                    self.shot_requested = false;
+                    self.log(&step, "FAIL screenshot never arrived");
+                }
             }
             Step::Expect(cmd) => {
                 let dir = host.project_dir().unwrap_or_else(|| ".".into());

@@ -80,7 +80,7 @@ impl Core {
         })
     }
 
-    pub fn new_thread(&self, project: &str, provider: Provider, model: &str, mode: Mode, parent: Option<&str>) -> String {
+    pub fn new_thread(&self, project: &str, provider: Provider, model: &str, parent: Option<&str>) -> String {
         self.update(|st| {
             let depth = parent.and_then(|p| st.thread(p)).map(|p| p.depth + 1).unwrap_or(0);
             let id = uuid::Uuid::new_v4().to_string();
@@ -95,7 +95,6 @@ impl Core {
                 model: model.to_string(),
                 effort: None,
                 tier: None,
-                mode,
                 status: Status::Idle,
                 session: None,
                 depth,

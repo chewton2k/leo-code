@@ -26,7 +26,12 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("leo")
             .with_inner_size(size.unwrap_or([1200.0, 780.0]))
-            .with_min_inner_size([760.0, 480.0]),
+            .with_min_inner_size([760.0, 480.0])
+            // Content runs under a transparent title bar, as in leo notes.
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
+            .with_fullscreen(std::env::var("LEO_FULLSCREEN").is_ok()),
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             surface: eframe::egui_wgpu::SurfaceConfig {
                 desired_maximum_frame_latency: Some(1),

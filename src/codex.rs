@@ -94,6 +94,16 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
     }
     let models = server.request("model/list", json!({}), Duration::from_secs(10)).unwrap_or_default();
     server.models.get_or_init(|| model_picks(&models));
+    let listed: Vec<(String, String)> = models["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["hidden"] != true)
+        .filter_map(|m| Some((m["id"].as_str()?.to_string(), m["displayName"].as_str().or(m["id"].as_str())?.to_string())))
+        .collect();
+    if !listed.is_empty() {
+        core.update(|st| st.codex_models = listed);
+    }
     *slot = Some(server.clone());
     Ok(server)
 }
@@ -107,6 +117,14 @@ fn model_picks(result: &Value) -> HashMap<&'static str, String> {
             Some((class, id.to_string()))
         })
         .collect()
+}
+
+/// Start Codex in the background so its model list fills the picker.
+pub fn load_models(core: &Arc<Core>) {
+    let core = core.clone();
+    std::thread::spawn(move || {
+        let _ = ensure(&core);
+    });
 }
 
 pub fn codex_model(core: &Core, class: &str) -> String {
@@ -131,9 +149,9 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
 fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>) -> Value {
     let mut p = json!({
         "cwd": cwd,
-        // Auto: commands run in Codex's workspace-write OS sandbox without asking; Codex asks only to
-        // leave the sandbox, and leo always shows that to the user. Ask: Codex asks before most commands.
-        "approvalPolicy": if t.mode == Mode::Auto { "on-request" } else { "untrusted" },
+        // Commands run in Codex's workspace-write OS sandbox without asking; Codex asks only to
+        // leave the sandbox, and leo always shows that to the user.
+        "approvalPolicy": "on-request",
         "sandbox": "workspace-write",
         "config": thread_config(t, mcp, &user_mcp_servers()),
     });
@@ -497,7 +515,6 @@ mod tests {
             model: "default".into(),
             effort: None,
             tier: None,
-            mode: Mode::Ask,
             status: Status::Idle,
             session: None,
             depth: 1,

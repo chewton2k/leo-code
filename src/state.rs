@@ -14,18 +14,44 @@ impl Provider {
             Provider::Codex => "codex",
         }
     }
-    pub fn models(self) -> &'static [&'static str] {
+    /// Effort levels each CLI accepts (`claude --effort`, Codex `reasoningEffort`).
+    pub fn efforts(self) -> &'static [&'static str] {
         match self {
-            Provider::Claude => &["default", "opus", "sonnet", "haiku"],
-            Provider::Codex => &["default"],
+            Provider::Claude => &["low", "medium", "high", "xhigh", "max"],
+            Provider::Codex => &["low", "medium", "high", "xhigh", "max", "ultra"],
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Mode {
-    Ask,
-    Auto,
+/// Claude Code models by id, with the name people know them by.
+pub const CLAUDE_MODELS: &[(&str, &str)] = &[
+    ("claude-opus-5-5", "Opus 5.5"),
+    ("claude-sonnet-5-5", "Sonnet 5.5"),
+    ("claude-haiku-5-5", "Haiku 5.5"),
+    ("claude-fable-5-2", "Fable 5.2"),
+];
+
+/// Display name for a model id: Claude from the table, Codex from its app-server's model list.
+pub fn model_label(st: &State, id: &str) -> String {
+    let alias = match id {
+        "opus" => "claude-opus-5-5",
+        "sonnet" => "claude-sonnet-5-5",
+        "haiku" => "claude-haiku-5-5",
+        other => other,
+    };
+    CLAUDE_MODELS
+        .iter()
+        .find(|(m, _)| *m == alias)
+        .map(|(_, label)| label.to_string())
+        .or_else(|| st.codex_models.iter().find(|(m, _)| m == id).map(|(_, label)| label.clone()))
+        .unwrap_or_else(|| if id == "default" { "Default".into() } else { id.to_string() })
+}
+
+pub fn effort_label(effort: &str) -> String {
+    match effort {
+        "xhigh" => "XHigh".into(),
+        e => e[..1].to_uppercase() + &e[1..],
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,7 +128,6 @@ pub struct Thread {
     /// Delegation tier this worker was started at, if any.
     #[serde(default)]
     pub tier: Option<String>,
-    pub mode: Mode,
     pub status: Status,
     /// Claude session id or Codex thread id, used to resume.
     pub session: Option<String>,
@@ -135,6 +160,10 @@ pub struct State {
     /// Agent process groups this app started: (pid, start time from `ps -o lstart=`).
     #[serde(default)]
     pub procs: Vec<(u32, String)>,
+    /// Codex models as (id, display name), from the app-server's `model/list`; kept so the
+    /// picker can show them without starting Codex.
+    #[serde(default)]
+    pub codex_models: Vec<(String, String)>,
     /// Latest Codex plan window, from `account/rateLimits/updated`. Not persisted.
     #[serde(skip)]
     pub codex_limits: Option<Limits>,
@@ -250,7 +279,6 @@ mod tests {
                 model: "default".into(),
                 effort: None,
                 tier: None,
-                mode: Mode::Ask,
                 status: Status::Idle,
                 session: None,
                 depth: 0,

@@ -15,7 +15,9 @@ pub struct App {
     draft: String,
     provider: Provider,
     model: String,
-    mode: Mode,
+    effort: String,
+    focus_composer: bool,
+    models_requested: bool,
     show_changes: bool,
     show_terminal: bool,
     expanded: HashSet<String>,
@@ -47,8 +49,10 @@ impl App {
             thread,
             draft: String::new(),
             provider: Provider::Claude,
-            model: "default".into(),
-            mode: Mode::Auto,
+            model: "claude-opus-5-5".into(),
+            effort: "high".into(),
+            focus_composer: true,
+            models_requested: false,
             show_changes: false,
             show_terminal: false,
             expanded: HashSet::new(),
@@ -85,11 +89,13 @@ impl App {
         }
         self.project = Some(id);
         self.thread = None;
+        self.focus_composer = true;
     }
 
     fn new_thread(&mut self) {
         self.thread = None;
         self.draft.clear();
+        self.focus_composer = true;
     }
 
     fn send(&mut self) {
@@ -101,7 +107,9 @@ impl App {
         let id = match &self.thread {
             Some(t) => t.clone(),
             None => {
-                let t = self.core.new_thread(&project, self.provider, &self.model, self.mode, None);
+                let t = self.core.new_thread(&project, self.provider, &self.model, None);
+                let effort = self.effort.clone();
+                self.core.edit(&t, |x| x.effort = Some(effort));
                 self.thread = Some(t.clone());
                 t
             }
@@ -193,9 +201,6 @@ impl crate::driver::Host for App {
         let id = self.core.open_project(dir);
         self.select_project(id);
     }
-    fn set_mode(&mut self, ask: bool) {
-        self.mode = if ask { Mode::Ask } else { Mode::Auto };
-    }
     fn set_provider(&mut self, provider: &str, model: &str) -> bool {
         self.provider = match provider {
             "claude" => Provider::Claude,
@@ -235,6 +240,9 @@ impl crate::driver::Host for App {
     fn quit(&mut self) {
         self.quitting = true;
     }
+    fn shot_pending(&self) -> bool {
+        self.shot.is_some()
+    }
 }
 
 impl eframe::App for App {
@@ -249,6 +257,13 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // AppKit resets the buttons on resize and full screen; re-place them every frame (cheap).
+        crate::mac::place_traffic_lights(20.0, 30.0);
+        if std::env::var("LEO_SIZE").is_ok() && self.first_frame {
+            if let Some(n) = crate::mac::window_number() {
+                eprintln!("leo: window id {n}");
+            }
+        }
         if self.driver.as_ref().is_some_and(|d| !d.done) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -330,6 +345,17 @@ pub fn blot(ui: &mut Ui, size: f32, color: Color32) -> egui::Response {
     painter.circle_filled(p(80.0, 84.0), 4.0 * size / 100.0, color);
     painter.circle_filled(p(88.0, 74.0), 2.4 * size / 100.0, color);
     resp
+}
+
+/// The top bar moves the window like a title bar; double-click zooms, as macOS does.
+fn window_drag(ui: &Ui, resp: &egui::Response) {
+    if resp.drag_started() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if resp.double_clicked() {
+        let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+    }
 }
 
 fn dot(ui: &mut Ui, color: Color32) {
@@ -414,7 +440,7 @@ impl App {
             .show_separator_line(false)
             .exact_size(248.0)
             .resizable(false)
-            .frame(Frame::new().fill(p().ground).inner_margin(Margin::symmetric(8, 12)))
+            .frame(Frame::new().fill(p().ground).inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 12 }))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 // The leo mark is the one living mark: it breathes (opacity only) while any agent works.
@@ -426,17 +452,20 @@ impl App {
                 } else {
                     p().text
                 };
-                ui.horizontal(|ui| {
+                // The head shares the 52px top bar with the traffic lights, which leave in full screen.
+                let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                let (head, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), Sense::click_and_drag());
+                window_drag(ui, &resp);
+                let mut head_ui = ui.new_child(egui::UiBuilder::new().max_rect(head).layout(Layout::left_to_right(Align::Center)));
+                head_ui.add_space(if full || !cfg!(target_os = "macos") { 8.0 } else { 76.0 });
+                head_ui.spacing_mut().item_spacing.x = 6.0;
+                blot(&mut head_ui, 18.0, ink);
+                head_ui.label(RichText::new("leo").font(medium(15.0)).color(p().text));
+                head_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(8.0);
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    blot(ui, 18.0, ink);
-                    ui.label(RichText::new("leo").font(medium(15.0)).color(p().text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(8.0);
-                        keycap(ui, "⌘N");
-                    });
+                    keycap(ui, "⌘N");
                 });
-                ui.add_space(10.0);
+                ui.add_space(4.0);
                 if row(ui, false, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
                     ui.label(RichText::new("New thread").color(p().muted));
@@ -567,7 +596,7 @@ impl App {
                     None => {
                         ui.add_space(80.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("New thread. Pick a provider below and describe the task").color(p().faint))
+                            ui.label(RichText::new("New thread. Pick a model below and describe the task").color(p().faint))
                         });
                     }
                 }
@@ -586,10 +615,10 @@ impl App {
                 let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
                 ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate());
                 if let Some(t) = t {
-                    let mode = if t.mode == Mode::Ask { "Ask" } else { "Auto" };
                     let emoji = t.name.split(' ').next().unwrap_or("");
                     ui.label(RichText::new(emoji).size(14.0).color(p().muted)).on_hover_text(&t.name);
-                    ui.label(tag(&format!("{} · {} · {mode}", t.provider.name(), t.model)));
+                    let model = model_label(&self.core.lock(), &t.model);
+                    ui.label(tag(&format!("{} · {model} · {}", t.provider.name(), effort_label(t.effort.as_deref().unwrap_or("default")))));
                     let u = &t.usage;
                     if u.input + u.cached + u.output > 0 {
                         let s = format!("{} in · {} cached · {} out", compact(u.input), compact(u.cached), compact(u.output));
@@ -613,6 +642,9 @@ impl App {
             });
         });
         let r = ui.cursor();
+        let bar = egui::Rect::from_min_max(egui::pos2(r.min.x, r.min.y - 52.0), egui::pos2(r.max.x, r.min.y));
+        let resp = ui.interact(bar, ui.id().with("top-bar"), Sense::click_and_drag());
+        window_drag(ui, &resp);
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
         ui.add_space(8.0);
         ui.spacing_mut().item_spacing.y = item_spacing;
@@ -814,30 +846,20 @@ impl App {
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY);
                 let resp = ui.add(edit);
-                if self.first_frame {
+                // Typing should land in the composer whenever nothing else holds focus.
+                if self.focus_composer || ui.memory(|m| m.focused().is_none()) {
                     resp.request_focus();
+                    self.focus_composer = false;
                 }
                 ui.horizontal(|ui| {
                     ui.set_min_height(32.0);
                     if fresh && t.is_none() {
-                        let label = format!("{} · {}  ▾", self.provider.name(), self.model);
-                        egui::containers::menu::MenuButton::new(RichText::new(label).color(p().text)).ui(ui, |ui| {
-                            for p in [Provider::Claude, Provider::Codex] {
-                                for m in p.models() {
-                                    if ui.button(format!("{} · {m}", p.name())).clicked() {
-                                        self.provider = p;
-                                        self.model = m.to_string();
-                                    }
-                                }
-                            }
-                        });
-                        segmented(ui, &mut self.mode);
+                        self.model_picker(ui);
                     } else if let Some(t) = t {
-                        ui.label(tag(&format!("{} · {}", t.provider.name(), t.model)));
-                        let mut mode = t.mode;
-                        if segmented(ui, &mut mode) {
-                            self.core.edit(&t.id, |x| x.mode = mode);
-                        }
+                        let st = self.core.lock();
+                        let label = format!("{} · {}", model_label(&st, &t.model), effort_label(t.effort.as_deref().unwrap_or("default")));
+                        drop(st);
+                        ui.label(tag(&label)).on_hover_text("Model and effort stay fixed for a thread, so its prompt cache keeps working");
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if busy {
@@ -860,6 +882,50 @@ impl App {
                     });
                 });
             });
+    }
+
+    /// Model and effort chips, like T3's composer: real versions, grouped by provider.
+    fn model_picker(&mut self, ui: &mut Ui) {
+        let (label, codex) = {
+            let st = self.core.lock();
+            (model_label(&st, &self.model), st.codex_models.clone())
+        };
+        let chip = |text: String| (RichText::new(text).color(p().text), ico(icon::CARET_DOWN).color(p().muted));
+        let menu = egui::containers::menu::MenuButton::new(chip(label)).ui(ui, |ui| {
+            ui.set_min_width(200.0);
+            ui.label(RichText::new("Claude").size(12.0).color(p().faint));
+            for (id, name) in CLAUDE_MODELS {
+                if ui.selectable_label(self.model == *id, *name).clicked() {
+                    self.provider = Provider::Claude;
+                    self.model = id.to_string();
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("Codex").size(12.0).color(p().faint));
+            if codex.is_empty() {
+                ui.label(RichText::new("Loading models").color(p().faint));
+            }
+            for (id, name) in &codex {
+                if ui.selectable_label(self.model == *id, name).clicked() {
+                    self.provider = Provider::Codex;
+                    self.model = id.clone();
+                }
+            }
+        });
+        if menu.0.clicked() && codex.is_empty() && !self.models_requested {
+            self.models_requested = true;
+            crate::codex::load_models(&self.core);
+        }
+        if !self.provider.efforts().contains(&self.effort.as_str()) {
+            self.effort = "high".into();
+        }
+        egui::containers::menu::MenuButton::new(chip(effort_label(&self.effort))).ui(ui, |ui| {
+            for e in self.provider.efforts() {
+                if ui.selectable_label(self.effort == *e, effort_label(e)).clicked() {
+                    self.effort = e.to_string();
+                }
+            }
+        });
     }
 
     fn changes_panel(&mut self, ui: &mut Ui) {
@@ -980,7 +1046,7 @@ impl App {
                         if review.clicked()
                             && let Some(project) = self.project.clone()
                         {
-                            let id = self.core.new_thread(&project, other, "default", Mode::Ask, None);
+                            let id = self.core.new_thread(&project, other, "default", None);
                             self.core.send(&id, REVIEW_PROMPT);
                             self.thread = Some(id);
                         }
@@ -1069,35 +1135,4 @@ fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, on: bool) -> egui::Respon
         .fill(if on { p().soft() } else { Color32::TRANSPARENT })
         .stroke(Stroke::NONE);
     ui.add(b)
-}
-
-/// Ask/Auto switch; returns true when changed.
-fn segmented(ui: &mut Ui, mode: &mut Mode) -> bool {
-    let mut changed = false;
-    Frame::new().fill(p().ground).corner_radius(8).inner_margin(2).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.spacing_mut().interact_size.y = 24.0;
-        for (m, label) in [(Mode::Auto, "Auto"), (Mode::Ask, "Ask")] {
-            let on = *mode == m;
-            let b = egui::Button::new(RichText::new(label).color(if on { p().text } else { p().muted }))
-                .min_size(egui::vec2(0.0, 24.0))
-                .fill(if on { p().raised } else { Color32::TRANSPARENT })
-                .stroke(Stroke::NONE)
-                .corner_radius(6);
-            if ui
-                .add(b)
-                .on_hover_text(if m == Mode::Ask {
-                    "Ask before every command and edit"
-                } else {
-                    "Work without asking; ask only before risky commands or edits outside the project"
-                })
-                .clicked()
-                && !on
-            {
-                *mode = m;
-                changed = true;
-            }
-        }
-    });
-    changed
 }

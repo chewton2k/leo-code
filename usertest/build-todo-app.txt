@@ -7,8 +7,7 @@ shot 01-empty-project
 
 note TC2 a Claude lead builds the app and hands the tests to a Codex worker
 key cmd+n
-provider claude sonnet
-mode auto
+provider claude claude-sonnet-5-5
 type Build a tiny command-line todo app in Python: todo.py with `add <text>`, `list` and `done <n>` commands, storing items in todo.json next to the script, standard library only. Then call the leo_run tool to delegate writing test_todo.py (unittest, standard library only, covering add, list and done) to a worker at tier small, wait for it, and run `python3 -m unittest -q` yourself. Reply with the test result in one line.
 key cmd+enter
 wait busy 60
@@ -30,23 +29,20 @@ click commit
 sleep 2
 expect git log -1 --format=%s | grep -q "Add todo CLI"
 
-note TC4 a Codex lead in Ask mode asks before commands; the user approves
+note TC4 a Codex lead extends the app on its own, no questions asked
 key cmd+n
-provider codex default
-mode ask
+provider codex gpt-6.2-sol
 type Add a `clear` command to todo.py that removes every item, add a unittest for it in test_todo.py, then run `python3 -m unittest -q` and report the result in one line.
 key cmd+enter
-wait approval 900
-shot 06-approval-card
-allow-until-idle 1500
-shot 07-codex-done
+wait busy 60
+wait idle 1500
+shot 06-codex-done
 expect grep -q clear todo.py
 expect python3 -m unittest -q
 
 note TC5 Esc stops a running turn and the thread stays usable
 key cmd+n
-provider claude haiku
-mode auto
+provider claude claude-haiku-5-5
 type Write the numbers from 1 to 400 in words, one per line, as slowly and carefully as you can.
 key cmd+enter
 wait busy 60
@@ -61,18 +57,18 @@ wait busy 60
 wait idle 1200
 shot 09-review-done
 
-note TC7 Cmd+J jumps to the agent waiting for you
+note TC7 a risky command stops for the user, and Cmd+J jumps to it
 key cmd+n
-provider codex default
-mode ask
-type Run `ls -la` and tell me how many files are in this folder.
+provider claude claude-haiku-5-5
+type Create a folder named build_tmp with `mkdir -p build_tmp`, then delete it with exactly `rm -rf build_tmp`, then confirm it is gone in one line.
 key cmd+enter
 wait approval 600
 key cmd+n
 key cmd+j
 wait approval 5
-shot 10-jumped-to-waiting
+shot 10-risky-command-waiting
 allow-until-idle 900
+expect test ! -e build_tmp
 
 note TC8 quit with Cmd+Q path
 quit

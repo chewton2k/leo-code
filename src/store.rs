@@ -130,7 +130,6 @@ mod tests {
             model: "default".into(),
             effort: None,
             tier: None,
-            mode: Mode::Ask,
             status: Status::Idle,
             session: Some("s1".into()),
             depth: 0,

@@ -204,12 +204,11 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 }
             }),
             Ev::Permission { request, name, input } => {
-                let (mode, cwd) = {
+                let cwd = {
                     let st = core.lock();
-                    let t = st.thread(id);
-                    (t.map(|t| t.mode), t.and_then(|t| st.project(&t.project)).map(|p| p.path.clone()).unwrap_or_default())
+                    st.thread(id).and_then(|t| st.project(&t.project)).map(|p| p.path.clone()).unwrap_or_default()
                 };
-                if mode == Some(Mode::Auto) && !crate::safety::needs_person(&name, &input, &cwd) {
+                if !crate::safety::needs_person(&name, &input, &cwd) {
                     let _ = proc.write(&permission_response(&request, true, Some(&input)));
                     continue;
                 }
@@ -414,7 +413,6 @@ mod tests {
             model: "haiku".into(),
             effort: Some("medium".into()),
             tier: None,
-            mode: Mode::Ask,
             status: Status::Idle,
             session: Some("s".into()),
             depth: 1,

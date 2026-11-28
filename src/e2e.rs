@@ -34,7 +34,7 @@ fn env() -> Env {
 }
 
 fn run(e: &Env, provider: Provider, model: &str, prompt: &str) -> (String, Thread) {
-    let t = e.core.new_thread(&e.project, provider, model, Mode::Auto, None);
+    let t = e.core.new_thread(&e.project, provider, model, None);
     e.core.send(&t, prompt);
     let done = e.core.wait_until(Duration::from_secs(400), |st| st.thread(&t).is_some_and(|x| !x.busy()));
     let th = e.core.lock().thread(&t).unwrap().clone();
@@ -52,7 +52,7 @@ fn assert_ok(th: &Thread, word: &str) {
 #[ignore]
 fn e2e_claude_streams() {
     let e = env();
-    let (_, th) = run(&e, Provider::Claude, "haiku", "Reply with exactly the word: pong");
+    let (_, th) = run(&e, Provider::Claude, "claude-haiku-5-5", "Reply with exactly the word: pong");
     assert_ok(&th, "pong");
     assert!(th.session.is_some());
 }
@@ -72,7 +72,7 @@ const id = leo.delegate({task: 'Reply with exactly the word: kiwi', tier: 'small
 #[ignore]
 fn e2e_claude_delegates_to_codex() {
     let e = env();
-    let (parent, th) = run(&e, Provider::Claude, "haiku", &DELEGATE.replace("PROVIDER", ""));
+    let (parent, th) = run(&e, Provider::Claude, "claude-haiku-5-5", &DELEGATE.replace("PROVIDER", ""));
     assert_ok(&th, "kiwi");
     let st = e.core.lock();
     let child = st.children(&parent).next().expect("child thread");
@@ -88,14 +88,14 @@ fn e2e_codex_delegates_to_claude() {
     assert_ok(&th, "kiwi");
     let st = e.core.lock();
     let child = st.children(&parent).next().expect("child thread");
-    assert_eq!((child.provider, child.model.as_str()), (Provider::Claude, "haiku"));
+    assert_eq!((child.provider, child.model.as_str()), (Provider::Claude, "claude-haiku-5-5"));
 }
 
 #[test]
 #[ignore]
 fn e2e_codex_crash_is_per_thread_and_recovers() {
     let e = env();
-    let t = e.core.new_thread(&e.project, Provider::Codex, "default", Mode::Auto, None);
+    let t = e.core.new_thread(&e.project, Provider::Codex, "default", None);
     e.core.send(&t, "Count slowly from 1 to 40, one number per line.");
     assert!(
         e.core.wait_until(Duration::from_secs(120), |st| st.thread(&t).is_some_and(|x| x.items.iter().any(|i| i.kind == Kind::Assistant)))
