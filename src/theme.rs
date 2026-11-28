@@ -174,6 +174,8 @@ pub fn install(ctx: &egui::Context) {
         list.extend(fallback.iter().cloned());
         fonts.families.insert(FontFamily::Name(family.into()), list);
     }
+    // The interface font, after the named families are built so their fallbacks stay as they were.
+    fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "instrument".into());
     ctx.set_fonts(fonts);
     egui_extras::install_image_loaders(ctx);
     apply(ctx, ctx.system_theme() == Some(egui::Theme::Light));
@@ -211,6 +213,7 @@ fn apply(ctx: &egui::Context, light: bool) {
         s.animation_time = 0.15;
         let v = &mut s.visuals;
         *v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+        v.interact_cursor = Some(egui::CursorIcon::PointingHand);
         v.panel_fill = c.page;
         v.window_fill = c.raised;
         v.extreme_bg_color = c.ground;
