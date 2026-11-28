@@ -11,7 +11,7 @@ pub(crate) enum TurnEnd {
     Failed(String),
     SendFailed(String),
     Stopped(Option<String>),
-    Cancelled,
+    StopTimedOut,
 }
 
 type TurnStart = (Provider, u64, String);
@@ -23,6 +23,7 @@ pub struct Core {
     store: Store,
     pub(crate) claude: Mutex<HashMap<String, Arc<claude::Proc>>>,
     pub(crate) codex: Mutex<Option<Arc<codex::Server>>>,
+    pub(crate) codex_starting: Mutex<()>,
     pub mcp: OnceLock<crate::mcp::Endpoint>,
     focus: Mutex<Option<String>>,
 }
@@ -41,6 +42,14 @@ impl Core {
         for t in &mut st.threads {
             if t.busy() {
                 t.items = store.read_items(&t.id);
+                if let Some(last) = t.items.iter().rev().find(|i| i.kind == Kind::User)
+                    && let Some(promoted) = last.promoted_turn
+                    && Some(promoted) == t.turn.checked_add(1)
+                    && t.queue.first() == Some(&last.text)
+                {
+                    t.queue.remove(0);
+                    t.turn = promoted;
+                }
                 t.loaded = true;
                 t.status = Status::Failed;
                 t.items.push(Item::new(Kind::Notice, "leo closed during this turn. Send again to continue"));
@@ -55,6 +64,7 @@ impl Core {
             store,
             claude: Mutex::new(HashMap::new()),
             codex: Mutex::new(None),
+            codex_starting: Mutex::new(()),
             mcp: OnceLock::new(),
             focus: Mutex::new(None),
         });
@@ -254,30 +264,97 @@ impl Core {
             let confirmed = core
                 .wait_until(Duration::from_secs(10), |st| st.thread(&id).is_none_or(|t| t.turn != turn || t.status != Status::Stopping));
             if !confirmed {
-                core.end_turn(&id, turn, TurnEnd::Stopped(None));
+                core.expire_stop(&id, provider, turn);
             }
         });
     }
 
+    pub(crate) fn expire_stop(self: &Arc<Self>, thread: &str, provider: Provider, turn: u64) {
+        if provider != Provider::Codex || !codex::retire_stalled_turn(self, thread, turn) {
+            self.end_turn(thread, turn, TurnEnd::StopTimedOut);
+        }
+    }
+
     fn interrupt(self: &Arc<Self>, thread: &str, provider: Provider, turn: u64) {
-        let (core, id) = (self.clone(), thread.to_string());
-        std::thread::spawn(move || match provider {
-            Provider::Claude => claude::interrupt(&core, &id, turn),
-            Provider::Codex => codex::interrupt(&core, &id, turn),
+        match provider {
+            Provider::Claude => {
+                let (core, id) = (self.clone(), thread.to_string());
+                std::thread::spawn(move || claude::interrupt(&core, &id, turn));
+            }
+            Provider::Codex => codex::interrupt(self, thread, turn),
+        }
+    }
+
+    pub fn rename(&self, thread: &str, title: &str) {
+        let title = title.trim();
+        if title.is_empty() {
+            return;
+        }
+        self.update(|st| {
+            if let Some(t) = st.thread_mut(thread) {
+                t.title = title.to_string();
+            }
+            self.store.save_meta(st);
+        });
+    }
+
+    /// Archive or restore a thread together with its workers.
+    pub fn set_archived(&self, thread: &str, archived: bool) {
+        self.update(|st| {
+            let mut ids = st.descendants(thread);
+            ids.push(thread.to_string());
+            for id in ids {
+                if let Some(t) = st.thread_mut(&id) {
+                    t.archived = archived;
+                }
+            }
+            self.store.save_meta(st);
+        });
+    }
+
+    /// Stop and permanently remove a thread, its workers and their transcripts.
+    pub fn delete(self: &Arc<Self>, thread: &str) {
+        self.cancel(thread);
+        self.update(|st| {
+            let mut ids = st.descendants(thread);
+            ids.push(thread.to_string());
+            if let Some(endpoint) = self.mcp.get() {
+                endpoint.revoke(thread, &ids);
+            }
+            st.threads.retain(|t| !ids.contains(&t.id));
+            for id in &ids {
+                self.store.remove_items(id);
+            }
+            self.store.save_meta(st);
         });
     }
 
     /// Stop a thread and all its descendants, marking them cancelled.
     pub fn cancel(self: &Arc<Self>, thread: &str) {
-        let mut ids = self.lock().descendants(thread);
-        ids.push(thread.to_string());
-        for id in ids {
-            let active = self.lock().thread(&id).filter(|t| t.busy()).map(|t| (t.provider, t.turn));
-            if let Some((provider, turn)) = active {
-                self.end_turn(&id, turn, TurnEnd::Cancelled);
-                if provider == Provider::Codex {
-                    self.interrupt(&id, provider, turn);
-                }
+        let cancelled = self.update(|st| {
+            let mut ids = st.descendants(thread);
+            ids.push(thread.to_string());
+            let cancelled: Vec<_> = ids
+                .into_iter()
+                .filter_map(|id| {
+                    let t = st.thread_mut(&id).filter(|t| t.busy())?;
+                    finish_thread(t);
+                    t.status = Status::Cancelled;
+                    let proc = if t.provider == Provider::Claude { self.claude.lock().unwrap().remove(&id) } else { None };
+                    self.save_thread(t);
+                    Some((id, t.provider, t.turn, proc))
+                })
+                .collect();
+            if !cancelled.is_empty() {
+                self.store.save_meta(st);
+            }
+            cancelled
+        });
+        for (id, provider, turn, proc) in cancelled {
+            if let Some(proc) = proc {
+                kill_group(proc.pid);
+            } else if provider == Provider::Codex {
+                self.interrupt(&id, provider, turn);
             }
         }
     }
@@ -350,10 +427,8 @@ impl Core {
             } else {
                 end
             };
-            finish_items(t);
-            t.last_active = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            t.touched = Some(Instant::now());
-            if t.provider == Provider::Claude && !matches!(end, TurnEnd::Completed(_)) {
+            finish_thread(t);
+            if t.provider == Provider::Claude && matches!(end, TurnEnd::Failed(_) | TurnEnd::SendFailed(_) | TurnEnd::StopTimedOut) {
                 if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
                     kill_group(proc.pid);
                 }
@@ -366,7 +441,9 @@ impl Core {
                         None
                     } else {
                         let text = t.queue.remove(0);
-                        Some(begin_turn(t, text))
+                        let start = begin_turn(t, text);
+                        t.items.last_mut().unwrap().promoted_turn = Some(t.turn);
+                        Some(start)
                     }
                 }
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why) => {
@@ -374,14 +451,10 @@ impl Core {
                     t.items.push(Item::new(Kind::Notice, why));
                     None
                 }
-                TurnEnd::Stopped(text) => {
+                TurnEnd::Stopped(_) | TurnEnd::StopTimedOut => {
                     t.status = Status::Idle;
-                    t.final_text = text;
+                    t.final_text = if let TurnEnd::Stopped(text) = end { text } else { None };
                     t.items.push(Item::new(Kind::Notice, "Stopped"));
-                    None
-                }
-                TurnEnd::Cancelled => {
-                    t.status = Status::Cancelled;
                     None
                 }
             };
@@ -395,7 +468,7 @@ impl Core {
     pub fn turn_done(&self, thread: &str, final_text: Option<String>) {
         self.update(|st| {
             if let Some(t) = st.thread_mut(thread) {
-                finish_items(t);
+                finish_thread(t);
                 if t.status != Status::Cancelled {
                     t.status = Status::Idle;
                 }
@@ -553,7 +626,9 @@ pub fn kill_group(pid: u32) {
 
 /// Mark every item finished and expire approvals nobody answered, so a stale card can never
 /// send its request id to a later turn or a restarted provider.
-fn finish_items(t: &mut Thread) {
+fn finish_thread(t: &mut Thread) {
+    t.last_active = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    t.touched = Some(Instant::now());
     for i in &mut t.items {
         i.done = true;
         if let Kind::Approval { answer: answer @ None, .. } = &mut i.kind {
@@ -581,13 +656,13 @@ fn sweep(procs: &[(u32, String)]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    struct TestDir(std::path::PathBuf);
+    pub(crate) struct TestDir(std::path::PathBuf);
 
     impl TestDir {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self(std::env::temp_dir().join(format!("leo-core-{}", uuid::Uuid::new_v4())))
         }
     }
@@ -598,11 +673,32 @@ mod tests {
         }
     }
 
-    fn thread(dir: &TestDir) -> (Arc<Core>, String) {
+    pub(crate) fn thread(dir: &TestDir) -> (Arc<Core>, String) {
         let core = Core::new(Store::open(dir.0.clone()), || {});
         let project = core.open_project("/tmp");
         let id = core.new_thread(&project, Provider::Codex, "default", None);
         (core, id)
+    }
+
+    #[test]
+    fn delete_removes_thread_workers_and_transcripts() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&id));
+        core.edit(&worker, |t| t.items.push(Item::new(Kind::User, "hi")));
+        core.save_thread(core.lock().thread(&worker).unwrap());
+        core.store.flush();
+        let file = dir.0.join("threads").join(format!("{worker}.jsonl"));
+        assert!(file.exists());
+        core.set_archived(&id, true);
+        assert!(core.lock().thread(&worker).unwrap().archived);
+        core.rename(&id, "  Renamed  ");
+        assert_eq!(core.lock().thread(&id).unwrap().title, "Renamed");
+        core.delete(&id);
+        core.store.flush();
+        assert!(core.lock().threads.is_empty());
+        assert!(!file.exists());
     }
 
     #[test]
@@ -648,6 +744,50 @@ mod tests {
         assert_eq!(t.turn, 3);
         assert!(t.last_active > 0);
         assert_eq!(t.items.last().unwrap().text, "Stopped");
+    }
+
+    #[test]
+    fn cancel_targets_the_turn_promoted_during_handoff() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            begin_turn(t, "first".into());
+            t.queue.extend(["second".into(), "third".into()]);
+        });
+        assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), Some((Provider::Codex, 2, "second".into())));
+        core.cancel(&id);
+        core.end_turn(&id, 1, TurnEnd::Completed(None));
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.status, Status::Cancelled);
+        assert_eq!(t.turn, 2);
+        assert_eq!(t.queue, ["third"]);
+    }
+
+    #[test]
+    fn restart_recovers_promotion_saved_only_to_the_transcript() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            begin_turn(t, "first".into());
+            t.queue.extend(["repeat".into(), "repeat".into()]);
+        });
+        core.checkpoint(&id);
+        core.store.flush();
+        let old_meta = core.store.load();
+        assert!(core.finish_turn(&id, 1, TurnEnd::Completed(None)).is_some());
+        drop(core);
+
+        let store = Store::open(dir.0.clone());
+        store.save_meta(&old_meta);
+        store.flush();
+        let core = Core::new(store, || {});
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.status, Status::Failed);
+        assert_eq!(t.turn, 2);
+        assert_eq!(t.queue, ["repeat"]);
+        assert_eq!(t.items.iter().filter(|i| i.kind == Kind::User && i.text == "repeat").count(), 1);
     }
 
     #[test]

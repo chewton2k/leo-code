@@ -173,10 +173,11 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str) -> Result<(), Str
 }
 
 pub fn interrupt(core: &Core, id: &str, turn: u64) {
+    let Some(p) = core.claude.lock().unwrap().get(id).cloned() else { return };
+    let mut w = p.stdin.lock().unwrap_or_else(|e| e.into_inner());
     if !core.lock().thread(id).is_some_and(|t| t.turn == turn && t.status == Status::Stopping) {
         return;
     }
-    let Some(p) = core.claude.lock().unwrap().get(id).cloned() else { return };
     let request = {
         let mut active = p.turn.lock().unwrap();
         if active.number != turn || !active.ready || active.interrupt.is_some() {
@@ -184,7 +185,7 @@ pub fn interrupt(core: &Core, id: &str, turn: u64) {
         }
         active.interrupt.insert(uuid::Uuid::new_v4().to_string()).clone()
     };
-    let _ = p.write(&json!({"type": "control_request", "request_id": request, "request": {"subtype": "interrupt"}}));
+    let _ = write_line(&mut w, &json!({"type": "control_request", "request_id": request, "request": {"subtype": "interrupt"}}));
 }
 
 /// Approve with the original tool input echoed back, as Claude requires.
@@ -229,13 +230,6 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
     }
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(turn)) {
         return;
-    }
-    if v["type"] == "control_response" && v["response"]["subtype"] == "success" {
-        let ack =
-            v["response"]["request_id"].as_str().is_some_and(|request| proc.turn.lock().unwrap().interrupt.as_deref() == Some(request));
-        if ack {
-            core.end_turn(id, turn, TurnEnd::Stopped(None));
-        }
     }
     for ev in events(v) {
         match ev {
@@ -328,6 +322,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             Ev::Result { text, error } => {
                 *proc.last_used.lock().unwrap() = Instant::now();
                 proc.streaming.lock().unwrap().take();
+                proc.turn.lock().unwrap().ready = false;
                 let end = match error {
                     Some(e) if session_missing(&e) => {
                         core.edit_turn(id, turn, |t| t.session = None);
@@ -513,9 +508,39 @@ pub fn should_reap(idle_for: Duration, limit: Duration, busy: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::tests::{TestDir, thread};
 
     fn fixture() -> Vec<Value> {
         include_str!("../tests/fixtures/claude.jsonl").lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    }
+
+    #[test]
+    fn interrupt_ack_waits_for_result_and_keeps_the_process() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let proc = Arc::new(Proc {
+            pid: u32::MAX >> 1,
+            stdin: Mutex::new(ChildStdin::from(std::os::fd::OwnedFd::from(writer))),
+            last_used: Mutex::new(Instant::now()),
+            streaming: Mutex::new(None),
+            turn: Mutex::new(ProcTurn { number: 1, ready: true, interrupt: Some("stop".into()), ..ProcTurn::default() }),
+        });
+        core.claude.lock().unwrap().insert(id.clone(), proc.clone());
+        core.edit(&id, |t| {
+            t.provider = Provider::Claude;
+            t.status = Status::Stopping;
+            t.turn = 1;
+        });
+        handle(&core, &id, &proc, &control_response("stop", json!({})));
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Stopping);
+        handle(&core, &id, &proc, &json!({"type": "result", "subtype": "error_during_execution", "is_error": true}));
+        assert!(Arc::ptr_eq(&core.claude.lock().unwrap()[&id], &proc));
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.usage.turns, 1);
+        assert_eq!(t.status, Status::Idle);
+        assert_eq!(t.items.last().unwrap().text, "Stopped");
     }
 
     #[test]

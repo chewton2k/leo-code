@@ -6,6 +6,7 @@ use std::sync::mpsc;
 
 enum Job {
     Write(PathBuf, Vec<u8>),
+    Remove(PathBuf),
     Flush(mpsc::Sender<()>),
 }
 
@@ -24,6 +25,9 @@ impl Store {
             for job in rx {
                 match job {
                     Job::Write(path, bytes) => atomic_write(&path, &bytes),
+                    Job::Remove(path) => {
+                        let _ = fs::remove_file(&path);
+                    }
                     Job::Flush(done) => {
                         let _ = done.send(());
                     }
@@ -115,6 +119,11 @@ impl Store {
             }
         }
         let _ = self.tx.send(Job::Write(self.thread_path(thread), out));
+    }
+
+    /// Queued behind any pending write of the same file, so the delete wins.
+    pub fn remove_items(&self, thread: &str) {
+        let _ = self.tx.send(Job::Remove(self.thread_path(thread)));
     }
 
     fn thread_path(&self, id: &str) -> PathBuf {

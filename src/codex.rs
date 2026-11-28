@@ -4,21 +4,25 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::ChildStdin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 type Reply = mpsc::Sender<Result<Value, String>>;
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Default)]
 struct ActiveTurn {
     leo_id: String,
     number: u64,
     request: u64,
     remote_id: Option<String>,
     announced_id: Option<String>,
+    interrupt_requested: bool,
     interrupted_id: Option<String>,
+    start_unconfirmed: bool,
     early: Vec<Value>,
 }
 
@@ -29,6 +33,7 @@ pub struct Server {
     next: AtomicU64,
     pending: Mutex<HashMap<u64, Reply>>,
     turns: Mutex<HashMap<String, ActiveTurn>>,
+    closed: AtomicBool,
     /// codex threads loaded in this server process (resumed or started)
     loaded: Mutex<HashSet<String>>,
     models: OnceLock<HashMap<&'static str, String>>,
@@ -38,16 +43,11 @@ pub struct Server {
 
 impl Server {
     fn write(&self, v: &Value) -> Result<(), String> {
-        let mut w = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
-        writeln!(w, "{v}").and_then(|_| w.flush()).map_err(|e| format!("Codex stopped accepting input: {e}"))
+        write_line(&mut self.stdin.lock().unwrap_or_else(|e| e.into_inner()), v)
     }
 
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.call(id, method, params, timeout)
-    }
-
-    fn call(&self, id: u64, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         *self.last_used.lock().unwrap() = std::time::Instant::now();
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -57,12 +57,27 @@ impl Server {
         self.pending.lock().unwrap().remove(&id);
         r?
     }
+
+    fn retire_turn(&self, is_target: impl Fn(&ActiveTurn) -> bool) -> bool {
+        let turns = self.turns.lock().unwrap();
+        if !turns.values().any(is_target) {
+            return false;
+        }
+        if !self.closed.swap(true, Ordering::Relaxed) && self.pid != 0 {
+            unsafe { libc::kill(-(self.pid as i32), libc::SIGKILL) };
+        }
+        true
+    }
+}
+
+fn write_line(w: &mut ChildStdin, v: &Value) -> Result<(), String> {
+    writeln!(w, "{v}").and_then(|_| w.flush()).map_err(|e| format!("Codex stopped accepting input: {e}"))
 }
 
 fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
-    let mut slot = core.codex.lock().unwrap();
-    if let Some(s) = slot.as_ref() {
-        return Ok(s.clone());
+    let _starting = core.codex_starting.lock().unwrap();
+    if let Some(s) = core.codex.lock().unwrap().clone() {
+        return Ok(s);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     let (mut child, stderr) = spawn(core, "codex", &["app-server".into()], &home, &[])?;
@@ -74,6 +89,7 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         next: AtomicU64::new(1),
         pending: Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
+        closed: AtomicBool::new(false),
         loaded: Mutex::new(HashSet::new()),
         models: OnceLock::new(),
         pid,
@@ -87,21 +103,9 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
             }
         }
         let _ = child.wait();
+        srv.closed.store(true, Ordering::Relaxed);
+        server_exited(&core2, &srv, &stderr);
         core2.remove_pid(pid);
-        for (_, tx) in srv.pending.lock().unwrap().drain() {
-            let _ = tx.send(Err("Codex stopped".into()));
-        }
-        {
-            let mut slot = core2.codex.lock().unwrap();
-            if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &srv)) {
-                *slot = None;
-            }
-        }
-        let turns = std::mem::take(&mut *srv.turns.lock().unwrap());
-        for (_, turn) in turns {
-            let why = with_stderr("Codex stopped during this turn. Send again to continue", &stderr);
-            core2.end_turn(&turn.leo_id, turn.number, TurnEnd::Failed(why));
-        }
     });
     let init = server
         .request("initialize", json!({"clientInfo": {"name": "leo-code", "version": env!("CARGO_PKG_VERSION")}}), Duration::from_secs(30))
@@ -123,8 +127,31 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
     if !listed.is_empty() {
         core.update(|st| st.codex_models = listed);
     }
+    let mut slot = core.codex.lock().unwrap();
+    if server.closed.load(Ordering::Relaxed) {
+        return Err("Codex stopped while starting up. Send again to continue".into());
+    }
     *slot = Some(server.clone());
     Ok(server)
+}
+
+fn server_exited(core: &Arc<Core>, srv: &Arc<Server>, stderr: &Mutex<String>) {
+    let turns = {
+        let mut slot = core.codex.lock().unwrap();
+        let mut turns = srv.turns.lock().unwrap();
+        srv.closed.store(true, Ordering::Relaxed);
+        if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, srv)) {
+            *slot = None;
+        }
+        std::mem::take(&mut *turns)
+    };
+    for (_, tx) in srv.pending.lock().unwrap().drain() {
+        let _ = tx.send(Err("Codex stopped".into()));
+    }
+    for (_, turn) in turns {
+        let why = with_stderr("Codex stopped during this turn. Send again to continue", stderr);
+        core.end_turn(&turn.leo_id, turn.number, TurnEnd::Failed(why));
+    }
 }
 
 fn model_picks(result: &Value) -> HashMap<&'static str, String> {
@@ -235,33 +262,60 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str) -> Result<(), S
     if let Some(e) = &t.effort {
         turn["effort"] = json!(e);
     }
+    submit_turn(core, &srv, id, number, &codex_id, turn)
+}
+
+fn submit_turn(core: &Arc<Core>, srv: &Arc<Server>, id: &str, number: u64, session: &str, params: Value) -> Result<(), String> {
+    *srv.last_used.lock().unwrap() = std::time::Instant::now();
     let request = srv.next.fetch_add(1, Ordering::Relaxed);
-    {
-        let st = core.lock();
-        if !st.thread(id).is_some_and(|t| t.active_turn(number)) {
-            return Ok(());
+    let (rx, written) = {
+        let mut w = srv.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = mpsc::channel();
+        let message = json!({"id": request, "method": "turn/start", "params": params});
+        {
+            let st = core.lock();
+            if !st.thread(id).is_some_and(|t| t.active_turn(number) && t.status != Status::Stopping) {
+                return Ok(());
+            }
+            let mut turns = srv.turns.lock().unwrap();
+            if srv.closed.load(Ordering::Relaxed) {
+                return Err("Codex stopped during this turn. Send again to continue".into());
+            }
+            let std::collections::hash_map::Entry::Vacant(entry) = turns.entry(session.into()) else {
+                return Err("Codex is still finishing the previous turn. Send again when it stops.".into());
+            };
+            // A stop after registration must account for the write even if it is still in progress.
+            entry.insert(ActiveTurn { leo_id: id.into(), number, request, ..ActiveTurn::default() });
+            srv.pending.lock().unwrap().insert(request, tx);
         }
-        let mut turns = srv.turns.lock().unwrap();
-        let std::collections::hash_map::Entry::Vacant(entry) = turns.entry(codex_id) else {
-            return Err("Codex is still finishing the previous turn. Send again when it stops.".into());
-        };
-        entry.insert(ActiveTurn {
-            leo_id: id.into(),
-            number,
-            request,
-            remote_id: None,
-            announced_id: None,
-            interrupted_id: None,
-            early: vec![],
-        });
+        let written = write_line(&mut w, &message);
+        (rx, written)
+    };
+    let reply = written.ok().and_then(|_| rx.recv_timeout(Duration::from_secs(60)).ok());
+    srv.pending.lock().unwrap().remove(&request);
+    match reply {
+        Some(Ok(r)) if r["turn"]["id"].as_str().is_some() => {}
+        Some(Err(_)) => {}
+        _ => recover_start(core, srv, session, request, INTERRUPT_TIMEOUT),
     }
-    match srv.call(request, "turn/start", turn, Duration::from_secs(60)) {
-        Ok(r) if r["turn"]["id"].as_str().is_some() => Ok(()),
-        Ok(_) => Err("Codex did not return a turn id".into()),
-        Err(e) => {
-            interrupt_turn(&srv, id, number);
-            Err(e)
-        }
+    Ok(())
+}
+
+fn recover_start(core: &Arc<Core>, srv: &Arc<Server>, session: &str, request: u64, timeout: Duration) {
+    let (id, number, recovered) = {
+        let mut turns = srv.turns.lock().unwrap();
+        let Some(turn) = turns.get_mut(session).filter(|t| t.request == request) else { return };
+        turn.start_unconfirmed = true;
+        turn.interrupt_requested = true;
+        (turn.leo_id.clone(), turn.number, take_announced_completion(&mut turns, session))
+    };
+    if let Some(turn) = recovered {
+        apply_announced_completion(core, srv, turn);
+        return;
+    }
+    interrupt_turn(srv, &id, number, false);
+    if !core.wait_until(timeout, |_| !srv.turns.lock().unwrap().get(session).is_some_and(|t| t.request == request)) {
+        srv.retire_turn(|t| t.request == request);
     }
 }
 
@@ -277,13 +331,21 @@ fn start(srv: &Server, params: Value) -> Result<String, String> {
 
 pub fn interrupt(core: &Core, id: &str, number: u64) {
     let Some(srv) = core.codex.lock().unwrap().clone() else { return };
-    interrupt_turn(&srv, id, number);
+    interrupt_turn(&srv, id, number, true);
 }
 
-fn interrupt_turn(srv: &Arc<Server>, id: &str, number: u64) {
+pub fn retire_stalled_turn(core: &Core, id: &str, number: u64) -> bool {
+    core.codex.lock().unwrap().as_ref().is_some_and(|srv| srv.retire_turn(|t| t.leo_id == id && t.number == number))
+}
+
+fn interrupt_turn(srv: &Arc<Server>, id: &str, number: u64, requested: bool) {
     let params = {
         let mut turns = srv.turns.lock().unwrap();
         let Some((session, turn)) = turns.iter_mut().find(|(_, t)| t.leo_id == id && t.number == number) else { return };
+        turn.interrupt_requested |= requested;
+        if !turn.interrupt_requested {
+            return;
+        }
         let Some(remote) = turn.remote_id.as_ref().or(turn.announced_id.as_ref()) else { return };
         if turn.interrupted_id.as_ref() == Some(remote) {
             return;
@@ -293,7 +355,8 @@ fn interrupt_turn(srv: &Arc<Server>, id: &str, number: u64) {
     };
     let srv = srv.clone();
     std::thread::spawn(move || {
-        let _ = srv.request("turn/interrupt", params, Duration::from_secs(10));
+        let id = srv.next.fetch_add(1, Ordering::Relaxed);
+        let _ = srv.write(&json!({"id": id, "method": "turn/interrupt", "params": params}));
     });
 }
 
@@ -307,10 +370,17 @@ pub fn answer(srv: &Server, request: &str, allow: bool) {
 /// it and resumes each thread from its saved id.
 pub fn reap_idle(core: &Arc<Core>, idle: Duration) {
     let mut slot = core.codex.lock().unwrap();
-    let busy = core.lock().threads.iter().any(|t| t.provider == Provider::Codex && t.busy());
-    if !busy && slot.as_ref().is_some_and(|s| s.last_used.lock().unwrap().elapsed() >= idle) {
-        if let Some(s) = slot.take() {
+    let state = core.lock();
+    let busy = state.threads.iter().any(|t| t.provider == Provider::Codex && t.busy());
+    if !busy
+        && let Some(s) = slot.as_ref()
+        && s.last_used.lock().unwrap().elapsed() >= idle
+    {
+        let turns = s.turns.lock().unwrap();
+        if !s.closed.swap(true, Ordering::Relaxed) {
             crate::core::kill_group(s.pid);
+            drop(turns);
+            *slot = None;
         }
     }
 }
@@ -324,7 +394,14 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
                 Some(e) => Err(e["message"].as_str().unwrap_or("Codex returned an error").to_string()),
                 None => Ok(v["result"].clone()),
             };
-            bind_turn(core, srv, id, r.as_ref().ok().and_then(|v| v["turn"]["id"].as_str()));
+            match &r {
+                Ok(v) => {
+                    if let Some(remote) = v["turn"]["id"].as_str() {
+                        bind_turn(core, srv, id, Ok(remote));
+                    }
+                }
+                Err(e) => bind_turn(core, srv, id, Err(e)),
+            }
             if let Some(tx) = srv.pending.lock().unwrap().remove(&id) {
                 let _ = tx.send(r);
             }
@@ -337,7 +414,20 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         }
         return;
     }
-    let route = route_turn(&mut srv.turns.lock().unwrap(), v);
+    let (route, recovered) = {
+        let mut turns = srv.turns.lock().unwrap();
+        let route = route_turn(&mut turns, v);
+        let recovered = if v["method"] == "turn/completed" || v["method"] == "turn/started" {
+            v["params"]["threadId"].as_str().and_then(|session| take_announced_completion(&mut turns, session))
+        } else {
+            None
+        };
+        (route, recovered)
+    };
+    if let Some(turn) = recovered {
+        apply_announced_completion(core, srv, turn);
+        return;
+    }
     let Some((id, number, bound)) = route else {
         reject_request(srv, v);
         return;
@@ -355,7 +445,7 @@ fn route_turn(turns: &mut HashMap<String, ActiveTurn>, v: &Value) -> Option<(Str
     let params = &v["params"];
     let session = params["threadId"].as_str()?;
     let turn = turns.get_mut(session)?;
-    let remote = params["turnId"].as_str().or_else(|| params["turn"]["id"].as_str());
+    let remote = remote_turn_id(v);
     let method = v["method"].as_str()?;
     let resolved = method == "serverRequest/resolved";
     if turn.remote_id.is_none() {
@@ -363,8 +453,14 @@ fn route_turn(turns: &mut HashMap<String, ActiveTurn>, v: &Value) -> Option<(Str
             turn.announced_id = remote.map(str::to_string);
         } else {
             // shortcut: cap early streaming events at 512, increase if real streams reach this limit.
+            if !(remote.is_some() || resolved) {
+                return None;
+            }
+            if method == "turn/completed" && remote == turn.announced_id.as_deref() && turn.early.len() == 513 {
+                turn.early.pop();
+            }
             let limit = if method == "turn/completed" { 513 } else { 512 };
-            if !(remote.is_some() || resolved) || turn.early.len() >= limit {
+            if turn.early.len() >= limit {
                 return None;
             }
             turn.early.push(v.clone());
@@ -381,18 +477,52 @@ fn route_turn(turns: &mut HashMap<String, ActiveTurn>, v: &Value) -> Option<(Str
     Some(route)
 }
 
-fn bind_turn(core: &Arc<Core>, srv: &Arc<Server>, request: u64, remote: Option<&str>) {
+fn remote_turn_id(v: &Value) -> Option<&str> {
+    let params = &v["params"];
+    params["turnId"].as_str().or_else(|| params["turn"]["id"].as_str())
+}
+
+fn take_announced_completion(turns: &mut HashMap<String, ActiveTurn>, session: &str) -> Option<ActiveTurn> {
+    let turn = turns.get(session)?;
+    let remote = turn.announced_id.as_deref()?;
+    if turn.start_unconfirmed
+        && turn.remote_id.is_none()
+        && turn.early.iter().any(|v| v["method"] == "turn/completed" && remote_turn_id(v) == Some(remote))
+    {
+        return turns.remove(session);
+    }
+    None
+}
+
+fn apply_announced_completion(core: &Arc<Core>, srv: &Server, turn: ActiveTurn) {
+    for v in turn.early {
+        if remote_turn_id(&v) == turn.announced_id.as_deref() || v["method"] == "serverRequest/resolved" {
+            let terminal = v["method"] == "turn/completed";
+            for ev in events(&v) {
+                apply(core, srv, &turn.leo_id, turn.number, ev);
+            }
+            if terminal {
+                break;
+            }
+        } else {
+            reject_request(srv, &v);
+        }
+    }
+}
+
+fn bind_turn(core: &Arc<Core>, srv: &Arc<Server>, request: u64, remote: Result<&str, &str>) {
     let (id, number, early) = {
         let mut turns = srv.turns.lock().unwrap();
         let Some((session, turn)) = turns.iter_mut().find(|(_, t)| t.request == request) else { return };
         let early = std::mem::take(&mut turn.early);
-        if let Some(remote) = remote {
+        if let Ok(remote) = remote {
             turn.remote_id = Some(remote.to_string());
             (turn.leo_id.clone(), turn.number, early)
         } else {
             let session = session.clone();
-            turns.remove(&session);
+            let turn = turns.remove(&session).unwrap();
             drop(turns);
+            core.end_turn(&turn.leo_id, turn.number, TurnEnd::Failed(remote.unwrap_err().into()));
             for v in early {
                 reject_request(srv, &v);
             }
@@ -407,9 +537,7 @@ fn bind_turn(core: &Arc<Core>, srv: &Arc<Server>, request: u64, remote: Option<&
 
 fn interrupt_if_stopping(core: &Core, srv: &Arc<Server>, id: &str, number: u64) {
     let keep_running = core.lock().thread(id).is_some_and(|t| t.active_turn(number) && t.status != Status::Stopping);
-    if !keep_running {
-        interrupt_turn(srv, id, number);
-    }
+    interrupt_turn(srv, id, number, !keep_running);
 }
 
 fn reject_request(srv: &Server, v: &Value) {
@@ -625,6 +753,139 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::tests::{TestDir, thread};
+    use std::io::{PipeReader, Read};
+
+    fn fake_server() -> (Arc<Server>, PipeReader) {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let srv = Arc::new(Server {
+            stdin: Mutex::new(ChildStdin::from(std::os::fd::OwnedFd::from(writer))),
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            next: AtomicU64::new(10),
+            pending: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+            loaded: Mutex::new(HashSet::new()),
+            models: OnceLock::new(),
+            pid: 0,
+            last_used: Mutex::new(std::time::Instant::now()),
+        });
+        (srv, reader)
+    }
+
+    fn active(srv: &Server, session: &str, id: &str, number: u64, request: u64) {
+        srv.turns.lock().unwrap().insert(session.into(), ActiveTurn { leo_id: id.into(), number, request, ..ActiveTurn::default() });
+    }
+
+    #[test]
+    fn turn_start_rechecks_local_turn_before_writing() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, mut reader) = fake_server();
+        core.edit(&id, |t| {
+            t.turn = 2;
+            t.status = Status::Stopping;
+        });
+        submit_turn(&core, &srv, &id, 2, "session", json!({})).unwrap();
+        core.edit(&id, |t| t.status = Status::Running);
+        submit_turn(&core, &srv, &id, 1, "session", json!({})).unwrap();
+        assert!(srv.turns.lock().unwrap().is_empty());
+        drop(srv);
+        let mut written = String::new();
+        reader.read_to_string(&mut written).unwrap();
+        assert!(written.is_empty());
+    }
+
+    #[test]
+    fn stop_deadline_retires_only_the_generation_hosting_the_turn() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let sibling = core.new_thread(&project, Provider::Codex, "default", None);
+        let (srv, _reader) = fake_server();
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        core.edit(&id, |t| {
+            t.turn = 2;
+            t.status = Status::Stopping;
+        });
+        core.edit(&sibling, |t| {
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        active(&srv, "target", &id, 2, 1);
+        active(&srv, "sibling", &sibling, 1, 2);
+
+        core.expire_stop(&id, Provider::Codex, 1);
+        assert!(!srv.closed.load(Ordering::Relaxed));
+        core.expire_stop(&id, Provider::Codex, 2);
+        assert!(srv.closed.load(Ordering::Relaxed));
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Stopping);
+        server_exited(&core, &srv, &Mutex::new(String::new()));
+        assert!(core.codex.lock().unwrap().is_none());
+        let st = core.lock();
+        assert_eq!(st.thread(&id).unwrap().status, Status::Idle);
+        assert_eq!(st.thread(&sibling).unwrap().status, Status::Failed);
+    }
+
+    #[test]
+    fn late_start_reply_writes_interrupt_recorded_without_remote_id() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, mut reader) = fake_server();
+        core.edit(&id, |t| {
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        active(&srv, "session", &id, 1, 3);
+        interrupt_turn(&srv, &id, 1, true);
+        assert!(srv.turns.lock().unwrap()["session"].interrupt_requested);
+        dispatch(&core, &srv, &json!({"id": 3, "result": {"turn": {"id": "late"}}}));
+        assert_eq!(srv.turns.lock().unwrap()["session"].interrupted_id.as_deref(), Some("late"));
+        drop(srv);
+        let mut written = String::new();
+        reader.read_to_string(&mut written).unwrap();
+        let request: Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(request["method"], "turn/interrupt");
+        assert_eq!(request["params"], json!({"threadId": "session", "turnId": "late"}));
+    }
+
+    #[test]
+    fn missing_start_reply_recovers_buffered_announced_completion() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        core.edit(&id, |t| {
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        active(&srv, "session", &id, 1, 3);
+        let notify = |method, remote| json!({"method": method, "params": {"threadId": "session", "turn": {"id": remote}}});
+        dispatch(&core, &srv, &notify("turn/started", "current"));
+        dispatch(&core, &srv, &notify("turn/completed", "old"));
+        dispatch(&core, &srv, &notify("turn/completed", "current"));
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Running);
+        recover_start(&core, &srv, "session", 3, Duration::ZERO);
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Idle);
+        assert!(srv.turns.lock().unwrap().is_empty());
+        assert!(!srv.closed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn uncorrelated_start_retires_its_server_after_the_recovery_deadline() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        core.edit(&id, |t| {
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        active(&srv, "session", &id, 1, 3);
+        dispatch(&core, &srv, &json!({"method": "turn/completed", "params": {"threadId": "session", "turn": {"id": "old"}}}));
+        recover_start(&core, &srv, "session", 3, Duration::ZERO);
+        assert!(srv.closed.load(Ordering::Relaxed));
+        server_exited(&core, &srv, &Mutex::new(String::new()));
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Failed);
+    }
 
     #[test]
     fn model_picks_use_first_matching_ids() {
@@ -675,18 +936,8 @@ mod tests {
         let delta = fixture.iter().find(|v| v["method"] == "item/agentMessage/delta").unwrap();
         let done = fixture.iter().find(|v| v["method"] == "turn/completed").unwrap();
         let session = delta["params"]["threadId"].as_str().unwrap();
-        let mut turns = HashMap::from([(
-            session.to_string(),
-            ActiveTurn {
-                leo_id: "leo".into(),
-                number: 2,
-                request: 4,
-                remote_id: None,
-                announced_id: None,
-                interrupted_id: None,
-                early: vec![],
-            },
-        )]);
+        let mut turns =
+            HashMap::from([(session.to_string(), ActiveTurn { leo_id: "leo".into(), number: 2, request: 4, ..ActiveTurn::default() })]);
         assert_eq!(route_turn(&mut turns, delta), Some(("leo".into(), 2, false)));
         assert_eq!(route_turn(&mut turns, done), Some(("leo".into(), 2, false)));
         let turn = turns.get_mut(session).unwrap();

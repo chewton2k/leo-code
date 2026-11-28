@@ -92,11 +92,21 @@ pub struct Item {
     pub done: bool,
     #[serde(skip)]
     pub(crate) approval_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) promoted_turn: Option<u64>,
 }
 
 impl Item {
     pub fn new(kind: Kind, text: impl Into<String>) -> Self {
-        Item { id: uuid::Uuid::new_v4().to_string(), kind, text: text.into(), detail: String::new(), done: true, approval_generation: None }
+        Item {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind,
+            text: text.into(),
+            detail: String::new(),
+            done: true,
+            approval_generation: None,
+            promoted_turn: None,
+        }
     }
 }
 
