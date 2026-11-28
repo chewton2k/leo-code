@@ -232,5 +232,7 @@ fn apply(ctx: &egui::Context, light: bool) {
         v.widgets.open.weak_bg_fill = c.raised;
         // egui styles pressed and focused widgets alike, so there is no ring here; custom widgets draw their own focus ring.
         v.text_cursor.stroke = Stroke::new(2.0, c.text);
+        // A blinking caret repaints every 0.5 s, which keeps macOS from reclaiming ~157 MB of GPU memory it frees once the GPU idles.
+        v.text_cursor.blink = false;
     });
 }
