@@ -39,8 +39,12 @@ fn run(e: &Env, provider: Provider, model: &str, prompt: &str) -> (String, Threa
     let t = e.core.new_thread(&e.project, provider, model, None);
     e.core.send(&t, prompt);
     let done = e.core.wait_until(Duration::from_secs(400), |st| st.thread(&t).is_some_and(|x| !x.busy()));
-    let th = e.core.lock().thread(&t).unwrap().clone();
-    assert!(done, "turn did not finish: {:?}", th.items.iter().map(|i| &i.text).collect::<Vec<_>>());
+    let (th, kids) = {
+        let st = e.core.lock();
+        let kids: Vec<_> = st.children(&t).map(|c| (c.status, c.provider, c.items.iter().rev().take(4).map(|i| format!("{:?}: {}", i.kind, i.text)).collect::<Vec<_>>())).collect();
+        (st.thread(&t).unwrap().clone(), kids)
+    };
+    assert!(done, "turn did not finish: {:?}\nworkers: {kids:#?}", th.items.iter().map(|i| &i.text).collect::<Vec<_>>());
     (t, th)
 }
 
@@ -104,11 +108,13 @@ fn e2e_codex_delegates_to_claude() {
 fn e2e_codex_crash_is_per_thread_and_recovers() {
     let e = env();
     let t = e.core.new_thread(&e.project, Provider::Codex, "default", None);
-    e.core.send(&t, "Count slowly from 1 to 40, one number per line.");
+    // Long enough that the kill lands mid-turn; a finished turn would never turn Failed.
+    e.core.send(&t, "Count from 1 to 2000, one number per line, with no gaps.");
     assert!(
         e.core.wait_until(Duration::from_secs(120), |st| st.thread(&t).is_some_and(|x| x.items.iter().any(|i| i.kind == Kind::Assistant)))
     );
     let pid = e.core.lock().procs.first().map(|p| p.0).expect("codex pid");
+    assert!(e.core.lock().thread(&t).is_some_and(|x| x.busy()), "the turn ended before the kill");
     unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
     assert!(e.core.wait_until(Duration::from_secs(30), |st| st.thread(&t).is_some_and(|x| x.status == Status::Failed)));
     e.core.send(&t, "Reply with exactly the word: back");

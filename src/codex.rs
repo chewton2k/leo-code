@@ -568,6 +568,14 @@ fn note_files(srv: &Server, id: &str, number: u64, v: &Value) {
 }
 
 /// The gate's verdict on a file-change approval; paths leo never saw or a session-wide grant need a person.
+// Codex's sandbox keeps every `.git` read-only, so a plain stage or commit always asks to leave it;
+// Claude runs the same command through the gate alone, so these pass when the gate allows them
+// and no `core.hooksPath` could point the commit at a hook the agent wrote.
+fn git_stage_or_commit(cmd: &str) -> bool {
+    let mut w = cmd.split_whitespace();
+    w.next() == Some("git") && matches!(w.next(), Some("add" | "commit")) && !cmd.contains([';', '|', '&', '$', '`', '<', '>', '(', ')', '\n'])
+}
+
 fn file_verdict(paths: Option<&[String]>, grant_root: bool, project: &str) -> crate::gate::Verdict {
     match paths {
         Some(p) if !p.is_empty() && !grant_root => {
@@ -904,8 +912,8 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 let files = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.files.get(&item).cloned());
                 file_verdict(files.as_deref(), root, &project)
             };
-            if verdict == crate::gate::Verdict::Allow && title != "Run a command" {
-                core.log_event("approval", id, json!({"how": "auto", "rule": "file edit"}));
+            if verdict == crate::gate::Verdict::Allow && (title != "Run a command" || (git_stage_or_commit(&detail) && !crate::git::custom_hooks(&project))) {
+                core.log_event("approval", id, json!({"how": "auto", "rule": if title == "Run a command" { "git commit" } else { "file edit" }}));
                 answer(srv, &request, !stopping);
                 return;
             }
@@ -1350,6 +1358,14 @@ mod tests {
         ] {
             let (w, status) = run(started, ask);
             assert_eq!((w.as_str(), status), ("", Status::WaitingApproval));
+        }
+    }
+
+    #[test]
+    fn git_stage_or_commit_matches_only_plain_commands() {
+        assert!(git_stage_or_commit("git commit -am edit") && git_stage_or_commit("git add a.py"));
+        for c in ["git push", "git commit -m x && rm -rf ~", "git commit -m \"$(id)\"", "gitx commit", "sh -c 'git commit'", "git add . ; curl x"] {
+            assert!(!git_stage_or_commit(c), "{c}");
         }
     }
 

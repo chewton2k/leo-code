@@ -24,6 +24,11 @@ fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
 }
 
 /// `git` with a deadline; a hung git is killed and reported as an error (callers fail closed).
+/// False only when the repo cleanly has no `core.hooksPath`; hooks there may live in files an agent can write.
+pub fn custom_hooks(cwd: &str) -> bool {
+    !matches!(git_timed(cwd, &["config", "--get", "core.hooksPath"], std::time::Duration::from_secs(5)), Err(e) if e.is_empty())
+}
+
 fn git_timed(cwd: &str, args: &[&str], limit: std::time::Duration) -> Result<String, String> {
     let child = Command::new("git")
         .arg("--no-optional-locks")
@@ -205,6 +210,19 @@ pub fn create_pr(cwd: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_hooks_only_when_hooks_path_is_set() {
+        let d = std::env::temp_dir().join(format!("leo-hooks-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let dir = d.to_str().unwrap();
+        let _ = git(dir, &["init", "-q"]);
+        let unset = custom_hooks(dir);
+        let _ = git(dir, &["config", "core.hooksPath", ".husky"]);
+        let set = custom_hooks(dir);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!((unset, set), (false, true));
+    }
 
     #[test]
     fn porcelain_kinds() {
