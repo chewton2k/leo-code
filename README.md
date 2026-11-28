@@ -1,15 +1,15 @@
 <img src="assets/icon-mark.svg" width="64" height="64" alt="">
 
-# leo
+# Leo Code
 
-leo is a native macOS app that runs Claude Code and Codex agents on your repositories and lets them hand work to each other. The window and the agent core are one process, so there is no daemon and no "lost connection" state. leo wraps the official `claude` and `codex` CLIs, using the accounts you are already signed into.
+Leo Code is a native macOS app that runs Claude Code and Codex agents on your repositories and lets them hand work to each other. The window and the agent core are one process, so there is no daemon and no "lost connection" state. Leo Code wraps the official `claude` and `codex` CLIs, using the accounts you are already signed into.
 
 ## Install and run
 
 leo needs a Mac with Apple Silicon and macOS 13 or later.
 
 **Option 1: terminal (recommended).** Downloads the latest release, checks its checksum and app
-code signature, and puts `leo.app` in `/Applications` (or `~/Applications` if that is not writable).
+code signature, and puts `Leo Code.app` in `/Applications` (or `~/Applications` if that is not writable).
 Run it again to reinstall.
 
 ```sh
@@ -24,15 +24,15 @@ A download made with curl carries no quarantine flag, so leo opens without the
 
 ```sh
 tar -xzf leo-aarch64-apple-darwin.app.tar.gz
-mv leo.app /Applications/
-xattr -dr com.apple.quarantine /Applications/leo.app
+mv "Leo Code.app" /Applications/
+xattr -dr com.apple.quarantine "/Applications/Leo Code.app"
 ```
 
 leo is ad-hoc signed and not notarized, so a browser download needs that `xattr` line (or
-Control-click `leo.app` in Finder and choose **Open** once).
+Control-click `Leo Code.app` in Finder and choose **Open** once).
 
 leo checks GitHub on startup and every six hours. It installs verified updates
-automatically when it can write to the folder containing `leo.app` and prompts
+automatically when it can write to the folder containing `Leo Code.app` and prompts
 you to restart. Use **Settings > About** to check now or change automatic installation.
 Set `LEO_NO_UPDATE=1` to disable checks for local development or scripted runs.
 
@@ -40,7 +40,7 @@ To build from source, run these commands from the repository root.
 
 ```sh
 cargo build --release
-scripts/bundle-macos.sh && open target/leo.app   # optional: build a .app bundle
+scripts/bundle-macos.sh && open "target/Leo Code.app"   # optional: build a .app bundle
 ```
 
 Or run directly with `cargo run`. leo needs `claude` and/or `codex` on your PATH, or a path set in Settings > Providers. `gh` (pull requests) and `rtk` (see Token saving) are optional.

@@ -96,15 +96,15 @@ jobs:
         run: |
           cargo build --release --locked --target "$TARGET"
           scripts/bundle-macos.sh "target/$TARGET/release/leo-code"
-          codesign --force --deep --sign - target/leo.app
-          codesign --verify --deep --strict target/leo.app
-          tar -czf "dist/$ASSET" -C target leo.app
+          codesign --force --deep --sign - "target/Leo Code.app"
+          codesign --verify --deep --strict "target/Leo Code.app"
+          tar -czf "dist/$ASSET" -C target "Leo Code.app"
           cp scripts/install.sh dist/install.sh
       - name: Try the installer in a throwaway folder
         if: steps.bump.outputs.sha != ''
         run: |
           LEO_APPLICATIONS_DIR="$RUNNER_TEMP/Applications" LEO_INSTALL_ARCHIVE="dist/$ASSET" sh dist/install.sh
-          codesign --verify --deep --strict "$RUNNER_TEMP/Applications/leo.app"
+          codesign --verify --deep --strict "$RUNNER_TEMP/Applications/Leo Code.app"
       - name: Sign the archive and write the update manifest
         if: steps.bump.outputs.sha != ''
         env:

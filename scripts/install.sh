@@ -1,17 +1,17 @@
 #!/bin/sh
-# Installs or updates leo.app from the latest GitHub release.
+# Installs or updates Leo Code.app from the latest GitHub release.
 # curl -fsSL https://github.com/chewton2k/leo-code/releases/latest/download/install.sh | sh
 # A curl download carries no quarantine flag, so macOS opens the app without the unidentified-developer prompt.
 set -eu
 REPO=chewton2k/leo-code
 APPLICATIONS=${LEO_APPLICATIONS_DIR:-/Applications}
-fail() { printf 'leo could not be installed: %s\n' "$*" >&2; exit 1; }
-[ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || fail 'leo needs a Mac with Apple Silicon. Nothing was changed.'
+fail() { printf 'Leo Code could not be installed: %s\n' "$*" >&2; exit 1; }
+[ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || fail 'Leo Code needs a Mac with Apple Silicon. Nothing was changed.'
 case "$APPLICATIONS" in /*) ;; *) fail 'LEO_APPLICATIONS_DIR must be an absolute folder.' ;; esac
 if [ -z "${LEO_APPLICATIONS_DIR:-}" ] && ! [ -w /Applications ]; then APPLICATIONS="$HOME/Applications"; fi
-app="$APPLICATIONS/leo.app"
+app="$APPLICATIONS/Leo Code.app"
 running() { ps -axo comm= 2>/dev/null | grep -Fxq "$app/Contents/MacOS/leo-code"; }
-running && fail 'Quit leo first, then run the installer again.'
+running && fail 'Quit Leo Code first, then run the installer again.'
 
 work=$(mktemp -d)
 staged=''
@@ -37,17 +37,17 @@ else
     field() { plutil -extract "$1" raw -o - "$work/latest.json" 2>/dev/null; }
     version=$(field version) && url=$(field url) && sha256=$(field sha256) || fail 'The release manifest could not be read.'
     case "$url" in "https://github.com/$REPO/releases/download/v$version/"*) ;; *) fail 'The release points somewhere unexpected.' ;; esac
-    printf 'Downloading leo %s...\n' "$version"
+    printf 'Downloading Leo Code %s...\n' "$version"
     fetch "$url" "$archive" || fail 'The download failed. Check your connection and try again.'
     [ "$(shasum -a 256 "$archive" | awk '{print $1}')" = "$sha256" ] || fail 'The download is damaged. Try again.'
 fi
-# Only plain files and folders under leo.app/, nothing that climbs out of it.
+# Only plain files and folders under Leo Code.app/, nothing that climbs out of it.
 tar -tvzf "$archive" | awk '$1 !~ /^[-d]/ {exit 1}' || fail 'The archive contains links or special files.'
-tar -tzf "$archive" | awk '$0 !~ /^leo[.]app(\/|$)/ || $0 ~ /(^|\/)[.][.](\/|$)/ {bad=1} END {exit bad || NR == 0}' || fail 'The archive contains unexpected paths.'
+tar -tzf "$archive" | awk '$0 !~ /^Leo Code[.]app(\/|$)/ || $0 ~ /(^|\/)[.][.](\/|$)/ {bad=1} END {exit bad || NR == 0}' || fail 'The archive contains unexpected paths.'
 mkdir "$work/unpacked"
 tar -xzf "$archive" -C "$work/unpacked" || fail 'The app could not be unpacked.'
-new="$work/unpacked/leo.app"
-[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$new/Contents/Info.plist" 2>/dev/null)" = dev.leo.code ] || fail 'This archive is not the leo app.'
+new="$work/unpacked/Leo Code.app"
+[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$new/Contents/Info.plist" 2>/dev/null)" = dev.leo.code ] || fail 'This archive is not the Leo Code app.'
 codesign --verify --deep --strict "$new" || fail 'The app signature is damaged. Try again.'
 
 mkdir -p "$APPLICATIONS" || fail "$APPLICATIONS is not writable."
@@ -56,11 +56,11 @@ if [ -e "$app" ]; then
     [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)" = dev.leo.code ] ||
         fail "$app belongs to another application. Move it aside first."
 fi
-running && fail 'Quit leo first, then run the installer again.'
+running && fail 'Quit Leo Code first, then run the installer again.'
 staged=$(mktemp -d "$APPLICATIONS/.leo-install.XXXXXX") || fail "$APPLICATIONS is not writable."
-ditto "$new" "$staged/leo.app" || fail 'The app could not be copied. Check free disk space.'
-xattr -dr com.apple.quarantine "$staged/leo.app" 2>/dev/null || true
+ditto "$new" "$staged/app" || fail 'The app could not be copied. Check free disk space.'
+xattr -dr com.apple.quarantine "$staged/app" 2>/dev/null || true
 if [ -e "$app" ]; then parked="$staged/previous.app"; mv "$app" "$parked" || fail 'The previous app could not be moved aside.'; fi
-mv "$staged/leo.app" "$app" || fail "The app could not be put in $APPLICATIONS."
+mv "$staged/app" "$app" || fail "The app could not be put in $APPLICATIONS."
 ok=1
-printf 'leo is installed in %s. Open it from Applications or run: open "%s"\nIt updates itself from now on.\n' "$app" "$app"
+printf 'Leo Code is installed in %s. Open it from Applications or run: open "%s"\nIt updates itself from now on.\n' "$app" "$app"

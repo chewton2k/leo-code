@@ -564,7 +564,7 @@ impl eframe::App for App {
             };
             watch.state = state;
             if let Some((version, bundle)) = ready {
-                self.toast_with_action(format!("leo {version} is ready — restart to update"), "Restart", ToastAction::Restart(bundle));
+                self.toast_with_action(format!("Leo Code {version} is ready — restart to update"), "Restart", ToastAction::Restart(bundle));
             }
         }
         // AppKit resets the buttons on resize and full screen; re-place them every frame (cheap).

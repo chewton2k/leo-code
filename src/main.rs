@@ -30,7 +30,7 @@ fn main() -> eframe::Result {
     });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("leo")
+            .with_title("Leo Code")
             .with_inner_size(size.unwrap_or([1200.0, 780.0]))
             .with_min_inner_size([760.0, 480.0])
             // Content runs under a transparent title bar, as in leo notes.
@@ -63,7 +63,7 @@ fn main() -> eframe::Result {
     };
     let restart = Arc::new(Mutex::new(None::<PathBuf>));
     eframe::run_native(
-        "leo",
+        "Leo Code",
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
