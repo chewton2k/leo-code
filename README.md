@@ -2,72 +2,126 @@
 
 # leo
 
-leo runs Claude Code and Codex agents on your repositories in one native window. Agents can hand work to each other across providers.
+leo is a native macOS app that runs Claude Code and Codex agents on your repositories and lets them hand work to each other. The window and the agent core are one process, so there is no daemon and no "lost connection" state. leo wraps the official `claude` and `codex` CLIs, using the accounts you are already signed into.
 
-## Requirements
+## Install and run
 
-- macOS 13 or later
-- Rust stable
-- `claude` and `codex` CLIs installed and signed in
-- Optional `gh` for pull requests and `rtk` for leaner worker output
-
-## Run
+macOS 13 or later only, for now.
 
 ```sh
-cargo run
+cargo build --release
+scripts/bundle-macos.sh && open target/leo.app   # optional: build a .app bundle
 ```
 
-leo stores its data in `~/Library/Application Support/leo-code`. Set `LEO_DATA_DIR` to use another directory.
+Or run directly with `cargo run`. leo needs `claude` and/or `codex` on your PATH, or a path set in Settings > Providers. `gh` (pull requests) and `rtk` (see Token saving) are optional.
 
-## Build an app
+## How orchestration works
 
-```sh
-cargo build --release && scripts/bundle-macos.sh && open target/leo.app
-```
+A lead thread delegates through one tool, `leo_run`. The lead writes a short JavaScript program against a small `leo` API (`delegate`, `wait`, `waitAll`, `status`, `cancel`). It runs in an embedded QuickJS sandbox with no filesystem or network access, and only the program's result goes back into the lead's context. Only top-level threads can delegate.
 
-## How it works
+The lead picks a tier by difficulty, and leo picks the model:
 
-The window and the agent core run in one process, so there is no daemon to reconnect to. Claude runs one process per active thread and is stopped after 10 idle minutes; the next message resumes it. Every Codex thread shares one `codex app-server`.
-
-Agents hand work to each other through one tool, `leo_run`: the agent writes a short JavaScript program against a small `leo` API (delegate, wait, cancel), it runs in an embedded QuickJS sandbox, and only the program's result comes back. Workers see only their task and start without your personal MCP servers.
-
-| Tier | Runs on | Use it for |
+| Tier | Default route | Use it for |
 | --- | --- | --- |
-| small | a cheap Codex model, high effort | checkable mechanical work: search, renames, running tests |
-| medium (default) | Claude Sonnet, medium effort | normal multi-file work |
-| large | Claude Opus, high effort | design, debugging an unknown cause, security-sensitive work, anything a smaller tier failed |
+| small | Codex, cheap model, high effort | checkable mechanical work: searches, renames, test runs |
+| medium (default) | Claude Sonnet 5.5, medium effort | normal multi-file work |
+| large | Claude Opus 5.5, high effort | design, unknown-cause debugging, security-sensitive work, anything a smaller tier failed |
 
-Codex model names come from the app-server's own model list. When the Codex plan window is 90% used, small and medium work goes to Claude instead. Only top-level threads can delegate.
+A lead can pass `provider: "claude"` or `"codex"` to override. Forcing Claude gives small = Haiku 5.5 (medium effort); forcing Codex gives the tier's Codex model. The tool's instructions tell the lead to retry a failed worker once with a fresh worker one tier up; leo itself only reroutes on a spent Codex plan.
 
-Every agent works on its own inside its provider's sandbox; leo asks you only before risky commands (such as `rm -rf` or a force push) or edits outside the project. Pick the model and effort per thread; they stay fixed so its prompt cache keeps working. Each thread's header shows the tokens it was billed, and the sidebar shows the Codex plan window.
+- **Fallback to Claude.** When your Codex plan window reaches the Settings threshold (90% by default), small work routes to Claude instead. If a Codex worker hits its usage limit mid-task, leo moves that task to Claude.
+- **Worktrees.** `isolate: true` runs a worker in its own git worktree and branch, for workers that edit files in parallel. The result carries the branch name and you merge with git.
+- **Lean workers.** Workers see only their task. They start without your MCP servers or personal Claude settings, and keep the RTK hook when `rtk` is installed.
+- **Limits.** Settings caps workers per thread (2, 4 or 8) and agent processes app-wide (4, 10 or 20). Claude runs one process per active thread and closes it after 5, 10 or 30 idle minutes; the next message resumes it. All Codex threads share one `codex app-server`.
 
-## Keyboard
+## Safety gate
+
+Agents run inside the provider's own OS sandbox, which is the first layer. Every shell command and file edit then passes leo's gate (`src/gate.rs`), judged per shell segment, including nested `sh -c` and `eval`:
+
+| Verdict | What happens | Examples |
+| --- | --- | --- |
+| Block | Never runs; the agent is told why and keeps going | `sudo`, `curl ... \| sh`, `dd if=`, `diskutil`, `shutdown`, `launchctl`, `gh repo delete`, `rm -rf ~` or outside the project, reading `~/.ssh`, editing `~/.zshrc` |
+| Ask | Waits for you to approve | `git push --force`, `git reset --hard`, `git rebase`, `git clean -f`, `rm -rf` inside the project, `find -delete`, `DROP TABLE`, `npm publish`, edits outside the project or to `.git/hooks`, `.env`, `.claude`, `.codex` |
+| Allow | Runs | everything else, such as `cargo test`, `git status`, `git push -u origin feature`, `rm -rf node_modules` and other well-known cache folders by bare name |
+
+The gate is a lexical scan, not a shell parser. Treat it as a backstop, not a guarantee.
+
+## Token saving
+
+- **Code Mode.** Delegation happens in one script, so worker output is filtered in JavaScript before it reaches the lead.
+- **1-hour lead cache.** Lead Claude threads ask for the 1-hour prompt cache instead of 5 minutes. Workers keep the default. Model and effort stay fixed per thread so the cache keeps working.
+- **Compact on a cold cache.** Past a size threshold (50k, 100k or 200k tokens), a cold lead thread is compacted before your next message so the whole history is not re-billed. While the Claude process is alive, Claude's `idleCompaction` does this. After the process was closed and the cache went cold, leo sends `/compact` to Claude or `thread/compact/start` to Codex first, then your message. Both are on by default and can be turned off in Settings > Agents.
+- **RTK.** If `rtk` is installed, workers run its Claude `PreToolUse` hook to condense command output.
+- **MCP-server wrapper: not built.** `bench/results.md` measured Claude Code with and without tool search on a fake MCP server, on Haiku. Tool results are about 3% of input on a chain of small calls and 13% to 50% on a large-result task, so a wrapper could not reach the 25% cost cut it needs on chained work, and the absolute saving on the large-result case was under one cent per task. The benchmark could not test the wrapped arm itself. The verdict was "not yet": revisit only if real traffic shows leads pulling results above about 10,000 tokens, ideally re-measured with a Sonnet or Opus lead. The cheaper change from that work, keeping `leo_run` loaded instead of deferred behind tool search, is in.
+
+## Keyboard shortcuts
 
 | Shortcut | Action |
 | --- | --- |
 | Cmd+N | New thread |
 | Cmd+O | Open project |
 | Cmd+Enter | Send |
-| Esc | Stop |
-| ``Ctrl+` `` | Terminal |
-| Cmd+D | Changes |
+| Esc | Close overlay or settings, or stop the running turn |
 | Cmd+J | Next agent waiting for you |
+| Cmd+D | Changes |
+| Ctrl+` | Terminal |
+| Cmd+, | Settings |
+| Cmd+K | Command palette |
+| Cmd+B | Toggle sidebar |
+| Ctrl+Tab | Next thread |
+| Ctrl+Shift+Tab | Previous thread |
+| Cmd+/ | Toggle shortcuts |
 
 Closing the window hides leo and lets agents keep working. Cmd+Q stops them.
+
+## Settings
+
+- **General**: model and effort for new threads, theme, notifications, and keeping the Mac awake while agents work.
+- **Providers**: enable or disable Claude and Codex, set a CLI path, default model and effort, check install and sign-in state.
+- **Agents**: idle close time, the 1-hour cache and cold-cache compaction, workers per thread, the Codex fallback threshold, the process cap, and the tier table.
+- **Shortcuts**: the table above.
+- **About**: version, where leo keeps your threads, and Copy diagnostics.
 
 ## Testing
 
 ```sh
-cargo test -- --test-threads=2                       # unit tests
-cargo test e2e -- --ignored --test-threads=1         # real Claude and Codex, a few cheap tokens
-cargo build --release && usertest/run.sh <out-dir>   # scripted user builds an app through the UI
+cargo test -- --test-threads=2                 # unit tests; no test spawns claude or codex
+cargo test e2e -- --ignored --test-threads=1   # real Claude and Codex; spends a few cheap tokens
+cargo build --release
+usertest/run.sh <out-dir>                      # a scripted user builds a todo app through the UI, then relaunches
+usertest/run-all.sh <out-dir>                  # the ut*.txt scenarios: swarm, failed worker, quit mid-swarm, same file, output flood, steering
+LEO_BIN=/path/to/leo-code usertest/run.sh <out-dir>   # test another binary
+bench/run.sh                                   # MCP result-share benchmark; writes bench/results.csv
 ```
 
-`usertest/run.sh` launches the release build with `LEO_SCRIPT`, which feeds real keyboard and pointer events into the window. The script opens a fresh repository and has a Claude lead build a small todo CLI, with a Codex worker writing its tests. It commits the result from the Changes panel, lets a Codex lead extend the app on its own, stops a turn with Esc, asks the other provider for a review, and jumps with Cmd+J to an agent paused on a risky command. Then it quits and relaunches to check that history survived and that no agent process is left behind.
+The user tests launch the release build with `LEO_SCRIPT`, which feeds real keyboard and pointer events into the window, and each scenario gets a fresh repository and data folder. They use real providers and write a per-step report with screenshots. They fail if an agent process outlives a quit. `bench/run.sh` also calls the real `claude` CLI.
 
 ## Measurements
 
-Pending: filled in by the release measurement run.
+Pending a release build. After `cargo build --release`:
+
+```sh
+scripts/measure.sh    # first-frame time, RSS and footprint over 5 launches; no agent turns
+```
+
+`LEO_T0=<ns since epoch>` logs first-frame time, `LEO_SHOT=out.ppm` saves a screenshot and `LEO_SIZE=1440x900` sets the window size. No numbers are published until that run.
+
+## Data and privacy
+
+leo keeps its data in `~/Library/Application Support/leo-code`, or in `LEO_DATA_DIR` if set:
+
+- `state.json`: projects, thread metadata and settings.
+- `threads/<id>.jsonl`: one transcript per thread.
+- `logs/leo-YYYYMMDD.jsonl`: event log.
+
+leo sends nothing anywhere itself. Your prompts and code travel only through the `claude` and `codex` CLIs, under your own accounts. Logs and Settings > About > Copy diagnostics hold versions, counts and recent log lines, never prompts or tokens.
+
+## Known gaps in v1
+
+- Codex compaction (`thread/compact/start`) is implemented but not verified against a live cold-cache Codex session.
+- Linux and Windows are not supported. leo is macOS-only until a later release.
+- The MCP-server wrapper is deferred, per the benchmark above.
+- The safety gate is lexical and can be fooled by unusual shell syntax. The provider sandboxes are the stronger boundary.
 
 ## License
 
