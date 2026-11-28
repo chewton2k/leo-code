@@ -81,17 +81,26 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if let Some(effort) = &t.effort {
         a.extend(["--effort".into(), effort.clone()]);
     }
+    if prefs.terse_replies {
+        a.extend(["--append-system-prompt".into(), TERSE_REPLIES.into()]);
+    }
     if t.is_worker() {
         // Lean worker: none of the user's MCP servers or personal settings in its context.
         a.extend(["--strict-mcp-config".into(), "--setting-sources".into(), "project".into()]);
-        if rtk && !t.scout {
-            settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}]});
+        // The user's rtk when installed, else leo's own output compaction.
+        let hook = if rtk { Some("rtk hook claude".to_string()) } else { crate::compact::hook_command() };
+        if !t.scout && let Some(command) = hook {
+            settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]});
         }
     } else {
         if prefs.lead_cache_1h {
             settings["promptCacheTtl"] = json!("1h");
         }
         settings["idleCompaction"] = json!(prefs.compact_cold);
+        // Leads keep the user's own settings, rtk hook included; without rtk they get leo's.
+        if !rtk && let Some(command) = crate::compact::hook_command() {
+            settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]});
+        }
     }
     // Claude refuses a window under 100k; leo's own between-turn check covers lower shares.
     if let Some(at) = prefs.compact_at(t) {
@@ -456,7 +465,8 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     proc.turn.lock().unwrap().inputs.insert(request.clone(), input.clone());
                     let mut i = Item::new(Kind::Approval { request, answer: None }, approval_title(&name));
                     i.detail = if name == "Bash" {
-                        let command = truncate(input["command"].as_str().unwrap_or_default(), 8192);
+                        let raw = input["command"].as_str().unwrap_or_default();
+                        let command = truncate(&crate::compact::unwrap(raw).unwrap_or_else(|| raw.to_string()), 8192);
                         let sandbox = if input["dangerouslyDisableSandbox"] == true { "\n(outside the sandbox)" } else { "" };
                         format!("Needs approval because it {why}\n{command}{sandbox}")
                     } else {
@@ -980,9 +990,22 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--effort", "medium"]));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         assert!(a.iter().any(|x| x.contains("rtk hook claude") && x.contains("\"sandbox\"")));
+        let built_in = args(&worker(), &Settings::default(), None, None, false);
+        let hooks: Value = serde_json::from_str(built_in.last().unwrap()).unwrap();
+        let command = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+        assert_eq!(Some(command), crate::compact::hook_command().as_deref());
+        assert!(command.starts_with("'/") && command.ends_with("' --leo-hook claude"));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert!(settings.get("promptCacheTtl").is_none());
         assert!(settings.get("idleCompaction").is_none());
+    }
+
+    #[test]
+    fn short_replies_reach_the_system_prompt_only_when_on() {
+        let on = args(&worker(), &Settings::default(), None, None, false);
+        assert!(on.windows(2).any(|w| w == ["--append-system-prompt", TERSE_REPLIES]));
+        let off = args(&worker(), &Settings { terse_replies: false, ..Settings::default() }, None, None, false);
+        assert!(!off.contains(&"--append-system-prompt".to_string()));
     }
 
     #[test]

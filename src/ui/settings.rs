@@ -603,6 +603,16 @@ impl App {
                     );
                 });
 
+                section(ui, "Replies", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Short replies", "Agents answer in tight bullets, no filler"), |ui| {
+                        let mut terse_replies = saved.terse_replies;
+                        if switch(ui, "Short replies", &mut terse_replies) {
+                            let current = self.core.lock().settings.clone();
+                            self.core.save_settings(crate::state::Settings { terse_replies, ..current });
+                        }
+                    });
+                });
+
                         }
                         1 => self.providers_page(ui),
                         2 => {

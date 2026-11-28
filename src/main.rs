@@ -1,6 +1,7 @@
 mod ui;
 mod claude;
 mod codex;
+mod compact;
 mod core;
 mod driver;
 #[cfg(test)]
@@ -23,6 +24,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 fn main() -> eframe::Result {
+    // Internal modes run by the Claude Bash hook; they never open a window.
+    if let Some(code) = compact::cli(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     let size = std::env::var("LEO_SIZE").ok().and_then(|s| {
         let (w, h) = s.split_once('x')?;
         Some([w.parse().ok()?, h.parse().ok()?])

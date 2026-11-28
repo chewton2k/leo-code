@@ -376,6 +376,9 @@ pub struct State {
     pub notice: Option<String>,
 }
 
+/// Appended to both providers' instructions while short replies are on.
+pub const TERSE_REPLIES: &str = "Reply tersely: drop filler, pleasantries and hedging; fragments and short bullets are fine; keep every technical detail, code, paths and exact errors; say only what matters for the person's next decision.";
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -389,6 +392,8 @@ pub struct Settings {
     /// Keep the Mac awake while any agent works.
     pub keep_awake: bool,
     pub auto_update: bool,
+    /// Ask agents of both providers for short replies.
+    pub terse_replies: bool,
     /// Close idle agent processes after this many minutes; their next message resumes them.
     pub idle_minutes: u64,
     /// Most workers one thread may run at once.
@@ -442,6 +447,7 @@ impl Default for Settings {
             notify: true,
             keep_awake: true,
             auto_update: true,
+            terse_replies: true,
             idle_minutes: 10,
             max_workers: 4,
             codex_fallback: 90,

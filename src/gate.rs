@@ -133,7 +133,7 @@ fn executable<'a>(words: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>
         if matches!(name, "!" | "{" | "}" | "if" | "then" | "else" | "elif" | "do" | "while" | "until") {
             continue;
         }
-        if !matches!(name, "env" | "command" | "builtin" | "nohup" | "time" | "xargs" | "timeout" | "nice" | "exec" | "stdbuf" | "caffeinate" | "rtk") {
+        if !matches!(name, "env" | "command" | "builtin" | "nohup" | "time" | "xargs" | "timeout" | "nice" | "exec" | "stdbuf" | "caffeinate" | "rtk" | "leo-code") {
             return name;
         }
         while let Some(option) = words.next_if(|w| w.starts_with('-')) {
@@ -455,6 +455,10 @@ pub fn judge_command(cmd: &str, project: &str) -> Verdict {
 }
 
 pub(crate) fn judge_command_in(cmd: &str, project: &str, mut cwd: Option<&Path>) -> Verdict {
+    // leo's compaction wrapper is judged as the command inside it.
+    if let Some(inner) = crate::compact::unwrap(cmd) {
+        return judge_command_in(&inner, project, cwd);
+    }
     let readers = read_only(cmd);
     // Keep backticks on their operands so a deletion using substitution stays unresolved.
     let mut verdict = shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')'))
@@ -917,6 +921,21 @@ mod tests {
         ] {
             assert!(matches!(judge_command(cmd, "/tmp"), Verdict::Block(_)), "{cmd}");
         }
+    }
+
+    #[test]
+    fn the_compaction_wrapper_is_judged_as_the_command_inside() {
+        let wrap = |c: &str| {
+            let hook = crate::compact::hook_command().unwrap();
+            let exe = hook.strip_suffix(" --leo-hook claude").unwrap();
+            format!("{exe} --leo-compact -- sh -c '{}'", c.replace('\'', "'\\''"))
+        };
+        for command in ["ls", "echo 'a; sudo b'", "rm -rf /", "git push --force"] {
+            assert_eq!(judge_command(&wrap(command), "/p"), judge_command(command, "/p"), "{command}");
+            assert_eq!(judge_command(&wrap(&wrap(command)), "/p"), judge_command(command, "/p"), "{command}");
+        }
+        // Typed by hand inside a longer line, the wrapper hides nothing either.
+        assert_eq!(kind(judge_command("ls; /x/leo-code --leo-compact -- sh -c 'rm -rf /'", "/p")), "block");
     }
 
     #[test]

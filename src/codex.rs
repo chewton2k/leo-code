@@ -253,6 +253,12 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, comp
     p
 }
 
+fn set_reply_style(params: &mut Value, terse: bool) {
+    if terse {
+        params["developerInstructions"] = json!(TERSE_REPLIES);
+    }
+}
+
 fn user_mcp_servers(srv: &Server, cwd: &str) -> Result<Vec<String>, String> {
     let config = srv.request("config/read", json!({"cwd": cwd}), Duration::from_secs(10))?;
     let config = config["config"].as_object().ok_or("Codex did not return its effective config")?;
@@ -281,6 +287,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     let loaded = t.session.as_ref().is_some_and(|sid| srv.loaded.lock().unwrap().contains(sid));
     let user_servers = if t.is_worker() && !loaded { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
     let mut params = thread_params(&t, &cwd, core.mcp.get(), compact_at, &user_servers);
+    set_reply_style(&mut params, core.lock().settings.terse_replies);
     let codex_id = match &t.session {
         Some(sid) if loaded => sid.clone(),
         Some(sid) => {
@@ -1584,6 +1591,15 @@ mod tests {
         assert_eq!(p["config"]["permissions"]["leo"]["extends"], ":workspace");
         assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".claude"], "read");
         assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".git"], "read");
+    }
+
+    #[test]
+    fn short_replies_reach_developer_instructions_only_when_on() {
+        let mut p = json!({});
+        set_reply_style(&mut p, false);
+        assert!(p.get("developerInstructions").is_none());
+        set_reply_style(&mut p, true);
+        assert_eq!(p["developerInstructions"], TERSE_REPLIES);
     }
 
     #[test]
