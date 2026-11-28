@@ -612,6 +612,8 @@ impl Core {
             if !st.thread(thread).is_some_and(|t| t.active_turn(turn)) {
                 return None;
             }
+            let claude_on = st.settings.claude.enabled;
+            let mut codex_spent = false;
             let t = st.thread_mut(thread).unwrap();
             let end = if t.status == Status::Stopping {
                 match end {
@@ -665,6 +667,23 @@ impl Core {
                         Some(start)
                     }
                 }
+                // A worker whose Codex plan ran out moves to Claude and starts its task over, so the
+                // lead's wait on the same id still gets an answer.
+                TurnEnd::Failed(why) | TurnEnd::SendFailed(why)
+                    if t.is_worker() && t.provider == Provider::Codex && claude_on && why.to_lowercase().contains("usage limit") =>
+                {
+                    codex_spent = true;
+                    let (model, effort) = claude_for_tier(t.tier.as_deref().unwrap_or("medium"));
+                    let task = t.items.iter().find(|i| i.kind == Kind::User).map(|i| i.text.clone()).unwrap_or_default();
+                    t.items.push(Item::new(Kind::Notice, "Codex hit its usage limit, so this task moved to Claude"));
+                    t.provider = Provider::Claude;
+                    t.model = model.into();
+                    t.effort = Some(effort.into());
+                    t.session = None;
+                    let start = begin_turn(t, task);
+                    self.log_turn_start(t, false);
+                    Some(start)
+                }
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why) => {
                     t.status = Status::Failed;
                     t.final_text = Some(truncate(&why, FINAL_CAP));
@@ -679,6 +698,9 @@ impl Core {
                 }
             };
             self.save_thread(t);
+            if codex_spent {
+                st.codex_limits = Some(Limits { used_percent: 100.0, ..st.codex_limits.clone().unwrap_or_default() });
+            }
             self.store.save_meta(st);
             start
         })
@@ -755,6 +777,15 @@ fn begin_turn(t: &mut Thread, text: String) -> TurnStart {
     }
     t.items.push(Item::new(Kind::User, text.clone()));
     start_turn(t, text)
+}
+
+/// Claude's model and effort for a delegation tier (mirrors the tier table in mcp.rs).
+fn claude_for_tier(tier: &str) -> (&'static str, &'static str) {
+    match tier {
+        "small" => ("claude-haiku-5-5", "medium"),
+        "large" => ("claude-opus-5-5", "high"),
+        _ => ("claude-sonnet-5-5", "medium"),
+    }
 }
 
 fn start_turn(t: &mut Thread, text: String) -> TurnStart {
@@ -920,6 +951,27 @@ pub(crate) mod tests {
         let project = core.open_project("/tmp");
         let id = core.new_thread(&project, Provider::Codex, "default", None);
         (core, id)
+    }
+
+    #[test]
+    fn codex_worker_out_of_quota_moves_to_claude() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+        core.edit(&worker, |t| {
+            t.tier = Some("small".into());
+            t.items.push(Item::new(Kind::User, "Write the tests"));
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        let start = core.finish_turn(&worker, 1, TurnEnd::Failed("You've hit your usage limit. Try again at 6:02 AM.".into()));
+        let (provider, turn, text) = start.expect("the task is sent again");
+        assert_eq!((provider, turn, text.as_str()), (Provider::Claude, 2, "Write the tests"));
+        let st = core.lock();
+        let t = st.thread(&worker).unwrap();
+        assert_eq!((t.provider, t.model.as_str(), t.status), (Provider::Claude, "claude-haiku-5-5", Status::Running));
+        assert_eq!(st.codex_limits.as_ref().map(|l| l.used_percent), Some(100.0));
     }
 
     #[test]
