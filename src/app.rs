@@ -170,6 +170,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::theme::follow_system(&ctx);
         self.shortcuts(&ctx);
         self.sidebar(ui);
         if self.show_changes {
@@ -178,7 +179,7 @@ impl eframe::App for App {
         if self.show_terminal {
             self.terminal_drawer(ui);
         }
-        egui::CentralPanel::default().frame(Frame::new().fill(BG)).show(ui, |ui| self.main(ui));
+        egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| self.main(ui));
         if self.first_frame {
             self.first_frame = false;
             if let Some(t0) = std::env::var("LEO_T0").ok().and_then(|v| v.parse::<u128>().ok()) {
@@ -197,8 +198,8 @@ impl eframe::App for App {
 
 /// leo's ink-blot mark (from leo-cli's `leo-mark`), drawn in a square of `size`.
 pub fn blot(ui: &mut Ui, size: f32, color: Color32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
-    let p = |x: f32, y: f32| rect.min + egui::vec2(x, y) * (size / 100.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(size.max(16.0)), Sense::hover());
+    let p = |x: f32, y: f32| rect.center() + egui::vec2(x - 50.0, y - 50.0) * (size / 100.0);
     const C: [[f32; 8]; 12] = [
         [50.0, 17.4, 55.4, 17.3, 61.1, 21.3, 66.6, 24.2],
         [66.6, 24.2, 72.1, 27.1, 80.7, 30.0, 82.9, 35.0],
@@ -231,29 +232,29 @@ pub fn blot(ui: &mut Ui, size: f32, color: Color32) -> egui::Response {
 }
 
 fn dot(ui: &mut Ui, color: Color32) {
-    let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
     ui.painter().circle_filled(r.center(), 4.0, color);
 }
 
 fn status_color(t: &Thread) -> Color32 {
     match t.status {
-        Status::Running | Status::WaitingApproval => ACCENT,
-        Status::Failed => NEG,
-        Status::Idle if t.is_worker() && t.final_text.is_some() => POS,
-        _ => T3,
+        Status::Running | Status::WaitingApproval => p().agent,
+        Status::Failed => p().bad,
+        Status::Idle if t.is_worker() && t.final_text.is_some() => p().good,
+        _ => p().faint,
     }
 }
 
 fn keycap(ui: &mut Ui, s: &str) {
-    let galley = ui.painter().layout_no_wrap(s.to_string(), mono(11.0), T2);
+    let galley = ui.painter().layout_no_wrap(s.to_string(), mono(12.0), p().muted);
     let size = galley.size() + egui::vec2(8.0, 2.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size.x, 18.0), Sense::hover());
-    ui.painter().rect_stroke(rect, 4, Stroke::new(1.0, Color32::from_rgba_unmultiplied(237, 237, 237, 30)), egui::StrokeKind::Inside);
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, T2);
+    ui.painter().rect_stroke(rect, 4, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p().muted);
 }
 
 fn tag(s: &str) -> RichText {
-    RichText::new(s).font(mono(11.0)).color(T3)
+    RichText::new(s).font(mono(12.0)).color(p().faint)
 }
 
 /// A full-width 32px row; returns the click response.
@@ -261,37 +262,46 @@ fn row(ui: &mut Ui, selected: bool, indent: f32, content: impl FnOnce(&mut Ui)) 
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), Sense::click());
     let bg = if selected {
-        RAISED
+        p().soft()
     } else if resp.hovered() {
-        CARD
+        p().tint
     } else {
         Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), 8, bg);
+    ui.painter().rect_filled(rect, 8, bg);
     if resp.has_focus() {
-        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, T1), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().agent), egui::StrokeKind::Inside);
     }
     let inner = rect.shrink2(egui::vec2(8.0, 0.0)).with_min_x(rect.min.x + 8.0 + indent);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        content(ui)
-    });
+    let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+    row_ui.spacing_mut().item_spacing.x = 8.0;
+    content(&mut row_ui);
     resp
 }
 
 impl App {
     fn sidebar(&mut self, ui: &mut Ui) {
         egui::Panel::left("sidebar")
+            .show_separator_line(false)
             .exact_size(248.0)
             .resizable(false)
-            .frame(Frame::new().fill(BG0).inner_margin(Margin::symmetric(8, 12)).stroke(Stroke::new(1.0, LINE)))
+            .frame(Frame::new().fill(p().ground).inner_margin(Margin::symmetric(8, 12)))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
+                // The leo mark is the one living mark: it breathes (opacity only) while any agent works.
+                let working = self.core.lock().threads.iter().any(|t| t.busy());
+                let ink = if working {
+                    let t = ui.input(|i| i.time) as f32;
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                    p().text.gamma_multiply(0.55 + 0.45 * (0.5 + 0.5 * (t * std::f32::consts::TAU / 2.4).sin()))
+                } else {
+                    p().text
+                };
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    blot(ui, 18.0, T1);
-                    ui.label(RichText::new("leo").font(medium(15.0)).color(T1));
+                    blot(ui, 18.0, ink);
+                    ui.label(RichText::new("leo").font(medium(15.0)).color(p().text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(8.0);
                         keycap(ui, "⌘N");
@@ -299,16 +309,16 @@ impl App {
                 });
                 ui.add_space(10.0);
                 if row(ui, false, 0.0, |ui| {
-                    ui.label(ico(icon::PLUS).color(T3));
-                    ui.label(RichText::new("New thread").color(T2));
+                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
+                    ui.label(RichText::new("New thread").color(p().muted));
                 })
                 .clicked()
                 {
                     self.new_thread();
                 }
                 if row(ui, false, 0.0, |ui| {
-                    ui.label(ico(icon::FOLDER_SIMPLE).color(T3));
-                    ui.label(RichText::new("Open project").color(T2));
+                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().faint)));
+                    ui.label(RichText::new("Open project").color(p().muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⌘O"));
                 })
                 .clicked()
@@ -320,23 +330,29 @@ impl App {
                     (st.projects.clone(), st.threads.iter().map(|t| Thread { items: vec![], ..t.clone() }).collect())
                 };
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    for p in &projects {
-                        ui.add_space(16.0);
-                        let selected_project = self.project.as_deref() == Some(&p.id);
+                    for (i, proj) in projects.iter().enumerate() {
+                        if i > 0 {
+                            ui.add_space(8.0);
+                        }
+                        let selected_project = self.project.as_deref() == Some(&proj.id);
                         let label = ui
                             .horizontal(|ui| {
+                                ui.spacing_mut().interact_size.y = 16.0;
                                 ui.add_space(8.0);
                                 ui.add(
-                                    egui::Label::new(RichText::new(&p.name).size(12.0).color(if selected_project { T2 } else { T3 }))
-                                        .sense(Sense::click()),
+                                    egui::Label::new(RichText::new(&proj.name).size(12.0).color(if selected_project {
+                                        p().muted
+                                    } else {
+                                        p().faint
+                                    }))
+                                    .sense(Sense::click()),
                                 )
                             })
                             .inner;
                         if label.clicked() {
-                            self.select_project(p.id.clone());
+                            self.select_project(proj.id.clone());
                         }
-                        ui.add_space(2.0);
-                        for t in threads.iter().rev().filter(|t| t.project == p.id && t.parent.is_none()) {
+                        for t in threads.iter().rev().filter(|t| t.project == proj.id && t.parent.is_none()) {
                             self.thread_row(ui, t, &threads, 0);
                         }
                     }
@@ -349,22 +365,22 @@ impl App {
         let indent = level as f32 * 16.0;
         let resp = row(ui, selected, indent, |ui| {
             if t.busy() {
-                blot(ui, 10.0, ACCENT);
+                blot(ui, 10.0, p().agent);
             } else {
                 dot(ui, status_color(t));
             }
             let emoji = t.name.split(' ').next().unwrap_or("");
-            ui.label(RichText::new(emoji).color(if selected { T1 } else { T2 })).on_hover_text(&t.name);
+            ui.label(RichText::new(emoji).color(if selected { p().text } else { p().muted })).on_hover_text(&t.name);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(t.provider.name()).font(mono(11.0)).color(if selected { T2 } else { T3 }));
+                ui.label(RichText::new(t.provider.name()).font(mono(11.0)).color(if selected { p().muted } else { p().faint }));
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(&t.title).color(if selected { T1 } else { T2 })).truncate());
+                    ui.add(egui::Label::new(RichText::new(&t.title).color(if selected { p().text } else { p().muted })).truncate());
                 });
             });
         });
         if level > 0 {
-            let x = resp.rect.min.x + indent - 4.0;
-            ui.painter().vline(x, resp.rect.y_range(), Stroke::new(1.0, Color32::from_rgba_unmultiplied(237, 237, 237, 61)));
+            let x = resp.rect.min.x + indent;
+            ui.painter().vline(x, resp.rect.y_range().expand(1.0), Stroke::new(1.0, p().line));
         }
         if resp.clicked() {
             self.project = Some(t.project.clone());
@@ -380,7 +396,7 @@ impl App {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() / 2.0 - 40.0);
-                    ui.label(RichText::new("Open a project folder to start").color(T2));
+                    ui.label(RichText::new("Open a project folder to start").color(p().muted));
                     ui.add_space(12.0);
                     if ui.add(primary_button("Open project")).clicked() {
                         self.open_project();
@@ -392,7 +408,7 @@ impl App {
         let thread = self.thread.as_ref().and_then(|id| self.core.lock().thread(id).cloned());
         self.header(ui, thread.as_ref());
         let composer_h = 112.0;
-        let avail = ui.available_height() - composer_h;
+        let avail = ui.available_height() - composer_h - ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical().max_height(avail).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             column(ui, |ui| {
                 ui.add_space(24.0);
@@ -401,7 +417,7 @@ impl App {
                     None => {
                         ui.add_space(80.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("New thread. Pick a provider below and describe the task").color(T3))
+                            ui.label(RichText::new("New thread. Pick a provider below and describe the task").color(p().faint))
                         });
                     }
                 }
@@ -412,14 +428,18 @@ impl App {
     }
 
     fn header(&mut self, ui: &mut Ui, t: Option<&Thread>) {
+        let item_spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
                 let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
-                ui.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(T1)).truncate());
+                ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate());
                 if let Some(t) = t {
                     let mode = if t.mode == Mode::Ask { "Ask" } else { "Auto" };
-                    ui.label(tag(&format!("{} · {} · {} · {mode}", t.name, t.provider.name(), t.model)));
+                    let emoji = t.name.split(' ').next().unwrap_or("");
+                    ui.label(RichText::new(emoji).size(14.0).color(p().muted)).on_hover_text(&t.name);
+                    ui.label(tag(&format!("{} · {} · {mode}", t.provider.name(), t.model)));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", self.show_terminal).clicked() {
@@ -438,7 +458,9 @@ impl App {
             });
         });
         let r = ui.cursor();
-        ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, LINE));
+        ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.y = item_spacing;
     }
 
     fn transcript(&mut self, ui: &mut Ui, t: &Thread) {
@@ -447,9 +469,11 @@ impl App {
             match &item.kind {
                 Kind::User => {
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        Frame::new().fill(RAISED).corner_radius(12).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                        Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                             ui.set_max_width(ui.available_width() * 0.8);
-                            ui.add(egui::Label::new(RichText::new(&item.text).color(T1)).wrap());
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                ui.add(egui::Label::new(RichText::new(&item.text).font(writing(15.0)).color(p().text)).wrap());
+                            });
                         });
                     });
                 }
@@ -458,7 +482,12 @@ impl App {
                     ui.scope(|ui| {
                         ui.spacing_mut().interact_size.y = 20.0;
                         ui.spacing_mut().item_spacing.y = 8.0;
-                        ui.visuals_mut().widgets.noninteractive.fg_stroke.color = BODY;
+                        ui.visuals_mut().widgets.noninteractive.fg_stroke.color = p().text;
+                        ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, p().line);
+                        ui.visuals_mut().code_bg_color = p().code_bg;
+                        // The agents speak in the serif, as Felix does in leo notes.
+                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(16.5));
+                        ui.style_mut().text_styles.insert(egui::TextStyle::Heading, voice(20.0));
                         egui_commonmark::CommonMarkViewer::new().show(ui, &mut self.md, &item.text);
                     });
                 }
@@ -467,9 +496,9 @@ impl App {
                     let resp = ui
                         .horizontal(|ui| {
                             let ic = if item.text.starts_with('$') { icon::TERMINAL } else { icon::FILE_TEXT };
-                            ui.label(ico(ic).color(T3));
+                            ui.label(ico(ic).color(p().faint));
                             ui.add(
-                                egui::Label::new(RichText::new(item.text.lines().next().unwrap_or("")).font(mono(12.0)).color(T3))
+                                egui::Label::new(RichText::new(item.text.lines().next().unwrap_or("")).font(mono(12.0)).color(p().faint))
                                     .truncate()
                                     .sense(Sense::click()),
                             )
@@ -483,36 +512,52 @@ impl App {
                         }
                     }
                     if open {
-                        Frame::new().fill(BG0).corner_radius(8).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(&item.detail).font(mono(12.0)).color(T2)).wrap());
+                        Frame::new().fill(p().code_bg).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&item.detail).font(mono(12.0)).color(p().muted)).wrap());
                         });
                     }
                 }
                 Kind::Approval { answer, .. } => self.approval(ui, t, item, *answer),
                 Kind::Notice => {
-                    ui.label(RichText::new(&item.text).color(T3));
+                    ui.label(RichText::new(&item.text).color(p().muted));
                 }
                 Kind::Child { thread } => self.child_card(ui, item, thread),
             }
         }
         if t.status == Status::Running && !t.items.last().is_some_and(|i| i.kind == Kind::Assistant && !i.done) {
-            ui.label(RichText::new("Working…").color(T3));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                blot(ui, 12.0, p().agent);
+                let step =
+                    t.items.iter().rev().find(|i| i.kind == Kind::Tool && !i.done).map(|i| i.text.lines().next().unwrap_or("").to_string());
+                ui.label(RichText::new(step.unwrap_or_else(|| "Working".into())).color(p().faint));
+            });
         }
     }
 
     fn approval(&mut self, ui: &mut Ui, t: &Thread, item: &Item, answer: Option<bool>) {
-        let border = if answer.is_none() { Color32::from_rgba_unmultiplied(0xe8, 0xa3, 0x3d, 90) } else { LINE };
-        Frame::new().fill(CARD).stroke(Stroke::new(1.0, border)).corner_radius(12).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+        let waiting = answer.is_none();
+        let frame = Frame::new().fill(p().raised).corner_radius(14).inner_margin(Margin::symmetric(16, 14));
+        let frame = if waiting { frame.shadow(lift()) } else { frame.fill(p().tint) };
+        frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = 10.0;
             ui.horizontal(|ui| {
-                ui.label(ico(icon::SHIELD_CHECK).color(if answer.is_none() { ACCENT } else { T3 }));
-                ui.label(RichText::new(&item.text).color(T1));
+                ui.label(ico(icon::SHIELD_CHECK).color(p().muted));
+                ui.label(RichText::new(&item.text).color(p().text));
+                if waiting {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new("Waiting for you").size(12.0).color(p().agent));
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 3.0, p().agent);
+                    });
+                }
             });
             if !item.detail.is_empty() {
-                Frame::new().fill(BG0).corner_radius(8).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                Frame::new().fill(p().code_bg).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(&item.detail).font(mono(12.0)).color(T1)).wrap());
+                    ui.add(egui::Label::new(RichText::new(&item.detail).font(mono(12.0)).color(p().text)).wrap());
                 });
             }
             match answer {
@@ -525,12 +570,12 @@ impl App {
                             self.core.answer(&t.id, &item.id, false);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new("Esc stops the turn").font(mono(11.0)).color(T2))
+                            ui.label(RichText::new("Esc stops the turn").size(12.0).color(p().faint))
                         });
                     });
                 }
                 Some(a) => {
-                    ui.label(RichText::new(if a { "Allowed" } else { "Denied" }).color(T3));
+                    ui.label(RichText::new(if a { "Allowed" } else { "Denied" }).color(p().faint));
                 }
             }
         });
@@ -547,39 +592,42 @@ impl App {
                 .unwrap_or_default();
             (status_color(&c), c.status, latest, c.name.clone())
         });
-        let resp = Frame::new().fill(CARD).stroke(Stroke::new(1.0, LINE)).corner_radius(12).inner_margin(Margin::symmetric(16, 12)).show(
-            ui,
-            |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.horizontal(|ui| {
-                    ui.label(ico(icon::GIT_FORK).color(T2));
-                    if let Some((.., name)) = &c {
-                        ui.label(RichText::new(name).color(T2));
-                    }
-                    ui.add(egui::Label::new(RichText::new(&item.text).color(T1)).truncate());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some((color, status, ..)) = &c {
-                            let word = match status {
-                                Status::Running => "running",
-                                Status::WaitingApproval => "needs approval",
-                                Status::Idle => "done",
-                                Status::Failed => "failed",
-                                Status::Cancelled => "cancelled",
-                            };
-                            ui.label(tag(word));
-                            dot(ui, *color);
-                        }
-                        ui.label(tag(&item.detail));
-                    });
-                });
-                if let Some((_, _, latest, _)) = &c
-                    && !latest.is_empty()
-                {
-                    ui.add(egui::Label::new(RichText::new(latest).font(mono(11.0)).color(T3)).truncate());
+        let resp = Frame::new().fill(p().raised).shadow(lift()).corner_radius(14).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().interact_size.y = 20.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(ico(icon::GIT_FORK).color(p().muted));
+                let (emoji, name) = c.as_ref().map_or(("", ""), |(.., name)| name.split_once(' ').unwrap_or(("", name)));
+                if !emoji.is_empty() {
+                    ui.label(RichText::new(emoji).color(p().muted));
                 }
-            },
-        );
+                ui.add(egui::Label::new(RichText::new(&item.text).color(p().text)).truncate());
+                if !name.is_empty() {
+                    ui.label(tag(name));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some((color, status, ..)) = &c {
+                        let word = match status {
+                            Status::Running => "running",
+                            Status::WaitingApproval => "needs approval",
+                            Status::Idle => "done",
+                            Status::Failed => "failed",
+                            Status::Cancelled => "cancelled",
+                        };
+                        ui.label(tag(word));
+                        dot(ui, *color);
+                    }
+                    ui.label(tag(&item.detail));
+                });
+            });
+            if let Some((_, _, latest, _)) = &c
+                && !latest.is_empty()
+            {
+                ui.add(egui::Label::new(tag(latest)).truncate());
+            }
+        });
         if resp.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.thread = Some(child.to_string());
         }
@@ -589,15 +637,16 @@ impl App {
         let busy = t.is_some_and(|t| t.busy());
         let fresh = t.is_none_or(|t| t.items.is_empty());
         Frame::new()
-            .fill(CARD)
-            .stroke(Stroke::new(1.0, LINE))
-            .corner_radius(12)
+            .fill(p().raised)
+            .shadow(lift())
+            .corner_radius(14)
             .inner_margin(Margin::same(12))
             .outer_margin(Margin { bottom: 16, ..Default::default() })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let edit = egui::TextEdit::multiline(&mut self.draft)
-                    .hint_text(RichText::new("Message").color(T3))
+                    .hint_text(RichText::new("Describe the task").font(writing(15.0)).color(p().faint))
+                    .font(writing(15.0))
                     .desired_rows(2)
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY);
@@ -606,9 +655,10 @@ impl App {
                     resp.request_focus();
                 }
                 ui.horizontal(|ui| {
+                    ui.set_min_height(32.0);
                     if fresh && t.is_none() {
                         let label = format!("{} · {}  ▾", self.provider.name(), self.model);
-                        egui::containers::menu::MenuButton::new(RichText::new(label).color(T1)).ui(ui, |ui| {
+                        egui::containers::menu::MenuButton::new(RichText::new(label).color(p().text)).ui(ui, |ui| {
                             for p in [Provider::Claude, Provider::Codex] {
                                 for m in p.models() {
                                     if ui.button(format!("{} · {m}", p.name())).clicked() {
@@ -628,17 +678,21 @@ impl App {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if busy {
-                            if ui.add(egui::Button::new((ico(icon::STOP).color(T2), "Stop"))).clicked()
+                            if ui
+                                .add(egui::Button::new((ico(icon::STOP).color(p().muted), "Stop")).min_size(egui::vec2(0.0, 28.0)))
+                                .clicked()
                                 && let Some(t) = t
                             {
                                 self.core.stop(&t.id);
                             }
-                            ui.label(tag("esc"));
+                            keycap(ui, "esc");
                         } else {
-                            if ui.add_enabled(!self.draft.trim().is_empty(), primary_button("Send")).clicked() {
+                            if self.draft.trim().is_empty() {
+                                ui.add(egui::Button::new(RichText::new("Send").color(p().muted)).fill(p().tint).sense(Sense::hover()));
+                            } else if ui.add(primary_button("Send")).clicked() {
                                 self.send();
                             }
-                            ui.label(tag("⌘↵"));
+                            keycap(ui, "⌘↵");
                         }
                     });
                 });
@@ -646,13 +700,16 @@ impl App {
     }
 
     fn changes_panel(&mut self, ui: &mut Ui) {
-        egui::Panel::right("changes").exact_size(380.0).resizable(false).frame(Frame::new().fill(BG0).stroke(Stroke::new(1.0, LINE))).show(
-            ui,
-            |ui| {
+        egui::Panel::right("changes")
+            .show_separator_line(false)
+            .exact_size(380.0)
+            .resizable(false)
+            .frame(Frame::new().fill(p().ground))
+            .show(ui, |ui| {
                 Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
                     ui.set_height(52.0);
                     ui.horizontal_centered(|ui| {
-                        ui.label(RichText::new("Changes").font(medium(14.0)).color(T1));
+                        ui.label(RichText::new("Changes").font(medium(14.0)).color(p().text));
                         if let Some(Ok(c)) = &self.changes {
                             ui.label(tag(&format!(
                                 "{} files · +{} −{}",
@@ -662,7 +719,7 @@ impl App {
                             )));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(egui::Button::new(RichText::new("Refresh").size(12.0)).frame(false)).clicked() {
+                            if ui.add(egui::Button::new("Refresh").frame(false)).clicked() {
                                 self.refresh_changes();
                             }
                         });
@@ -671,7 +728,7 @@ impl App {
                 let files = match &self.changes {
                     Some(Ok(c)) => c.clone(),
                     Some(Err(e)) => {
-                        Frame::new().inner_margin(16).show(ui, |ui| ui.label(RichText::new(e).color(T2)));
+                        Frame::new().inner_margin(16).show(ui, |ui| ui.label(RichText::new(e).color(p().muted)));
                         return;
                     }
                     None => vec![],
@@ -680,13 +737,13 @@ impl App {
                 egui::ScrollArea::vertical().max_height(ui.available_height() - footer_h).auto_shrink(false).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if files.is_empty() {
-                        Frame::new().inner_margin(16).show(ui, |ui| ui.label(RichText::new("No changes").color(T3)));
+                        Frame::new().inner_margin(16).show(ui, |ui| ui.label(RichText::new("No changes").color(p().faint)));
                     }
                     for f in &files {
                         let open = self.expanded.contains(&format!("diff:{}", f.path));
                         let resp = row(ui, false, 8.0, |ui| {
-                            ui.label(RichText::new(f.status.to_string()).font(mono(11.0)).color(T3));
-                            ui.add(egui::Label::new(RichText::new(&f.path).color(T2)).truncate());
+                            ui.label(RichText::new(f.status.to_string()).font(mono(11.0)).color(p().faint));
+                            ui.add(egui::Label::new(RichText::new(&f.path).color(p().muted)).truncate());
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(8.0);
                                 ui.label(tag(&if f.removed > 0 {
@@ -703,18 +760,14 @@ impl App {
                             }
                         }
                         if open {
-                            Frame::new().fill(BG).inner_margin(Margin::symmetric(0, 8)).show(ui, |ui| {
+                            Frame::new().fill(p().page).inner_margin(Margin::symmetric(0, 8)).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 for l in f.lines.iter().take(600) {
                                     let (fg, bg) = match l.as_bytes().first() {
-                                        Some(b'+') => {
-                                            (Color32::from_rgb(0xb7, 0xe4, 0xcc), Color32::from_rgba_unmultiplied(76, 195, 138, 20))
-                                        }
-                                        Some(b'-') => {
-                                            (Color32::from_rgb(0xf0, 0xb3, 0xb5), Color32::from_rgba_unmultiplied(229, 72, 77, 20))
-                                        }
-                                        Some(b'@') => (T3, Color32::TRANSPARENT),
-                                        _ => (T2, Color32::TRANSPARENT),
+                                        Some(b'+') => (p().text, p().good.gamma_multiply(0.16)),
+                                        Some(b'-') => (p().text, p().bad.gamma_multiply(0.16)),
+                                        Some(b'@') => (p().faint, Color32::TRANSPARENT),
+                                        _ => (p().muted, Color32::TRANSPARENT),
                                     };
                                     Frame::new().fill(bg).inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
                                         ui.set_width(ui.available_width());
@@ -726,12 +779,12 @@ impl App {
                     }
                 });
                 let r = ui.cursor();
-                ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, LINE));
+                ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
                 Frame::new().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     ui.add(
                         egui::TextEdit::singleline(&mut self.commit_msg)
-                            .hint_text(RichText::new("Commit message").color(T2))
+                            .hint_text(RichText::new("Commit message").color(p().muted))
                             .desired_width(f32::INFINITY)
                             .margin(Margin::symmetric(12, 8)),
                     );
@@ -747,7 +800,7 @@ impl App {
                             }
                             self.refresh_changes();
                         }
-                        if ui.add(egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(T2), "Create PR"))).clicked()
+                        if ui.add(egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().muted), "Create PR"))).clicked()
                             && let Some(p) = self.project_path()
                         {
                             self.git_note = Some(crate::git::create_pr(&p));
@@ -755,29 +808,29 @@ impl App {
                     });
                     if let Some(note) = &self.git_note {
                         let (text, color) = match note {
-                            Ok(t) => (t.as_str(), T2),
-                            Err(e) => (e.as_str(), NEG),
+                            Ok(t) => (t.as_str(), p().muted),
+                            Err(e) => (e.as_str(), p().danger),
                         };
                         ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
                     }
                 });
-            },
-        );
+            });
     }
 
     fn terminal_drawer(&mut self, ui: &mut Ui) {
         let Some(path) = self.project_path() else { return };
         egui::Panel::bottom("terminal")
+            .show_separator_line(false)
             .exact_size(220.0)
             .resizable(false)
-            .frame(Frame::new().fill(BG0).stroke(Stroke::new(1.0, LINE)).inner_margin(Margin::symmetric(16, 8)))
+            .frame(Frame::new().fill(p().ground).stroke(Stroke::new(1.0, p().line)).inner_margin(Margin::symmetric(16, 8)))
             .show(ui, |ui| {
                 if self.terminal.as_ref().is_none_or(|t| t.cwd != path) {
                     self.terminal = Some(crate::terminal::Terminal::new(ui.ctx(), &path));
                 }
                 ui.horizontal(|ui| {
-                    ui.label(ico(icon::TERMINAL_WINDOW).color(T3));
-                    ui.label(RichText::new(&path).size(12.0).color(T3));
+                    ui.label(ico(icon::TERMINAL_WINDOW).color(p().faint));
+                    ui.label(RichText::new(&path).size(12.0).color(p().faint));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⌃`"));
                 });
                 if let Some(t) = &mut self.terminal {
@@ -825,25 +878,30 @@ fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
 }
 
 fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(BG)).fill(T1).corner_radius(CornerRadius::same(8))
+    egui::Button::new(RichText::new(text.to_string()).color(p().page))
+        .fill(p().text)
+        .corner_radius(CornerRadius::same(6))
+        .min_size(egui::vec2(0.0, 28.0))
 }
 
 fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, on: bool) -> egui::Response {
-    let b = egui::Button::new((ico(glyph).color(T2), RichText::new(text).size(12.0).color(T1)))
-        .fill(if on { RAISED } else { CARD })
-        .stroke(Stroke::new(1.0, if on { Color32::from_rgba_unmultiplied(237, 237, 237, 40) } else { LINE }));
+    let b = egui::Button::new((ico(glyph).color(p().muted), RichText::new(text).color(p().text)))
+        .fill(if on { p().soft() } else { Color32::TRANSPARENT })
+        .stroke(Stroke::NONE);
     ui.add(b)
 }
 
 /// Ask/Auto switch; returns true when changed.
 fn segmented(ui: &mut Ui, mode: &mut Mode) -> bool {
     let mut changed = false;
-    Frame::new().fill(BG0).corner_radius(8).inner_margin(2).show(ui, |ui| {
+    Frame::new().fill(p().ground).corner_radius(8).inner_margin(2).show(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
+        ui.spacing_mut().interact_size.y = 24.0;
         for (m, label) in [(Mode::Auto, "Auto"), (Mode::Ask, "Ask")] {
             let on = *mode == m;
-            let b = egui::Button::new(RichText::new(label).size(12.0).color(if on { T1 } else { T2 }))
-                .fill(if on { RAISED } else { Color32::TRANSPARENT })
+            let b = egui::Button::new(RichText::new(label).color(if on { p().text } else { p().muted }))
+                .min_size(egui::vec2(0.0, 24.0))
+                .fill(if on { p().raised } else { Color32::TRANSPARENT })
                 .stroke(Stroke::NONE)
                 .corner_radius(6);
             if ui

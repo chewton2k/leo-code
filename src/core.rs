@@ -99,6 +99,7 @@ impl Core {
                 session: None,
                 depth,
                 final_text: None,
+                usage: Default::default(),
                 items: vec![],
             });
             self.store.save_meta(st);

@@ -148,7 +148,9 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
 }
 
 const API: &str = r#"declare const leo: {
-  /** Start a worker agent on this project and return its id. It sees only `task`, not this conversation.
+  /** Start a worker on this project and return its id. The worker sees only `task`.
+   *  Include the objective, output format, sources, and boundaries. For large outputs,
+   *  ask the worker to write details to a file and return its path and a short summary.
    *  tier: "small" = search, mechanical edits, one file (default); "medium" = multi-file feature;
    *  "large" = design or debugging with unknown cause. Leo picks the provider and model for the tier;
    *  pass provider only to force one. */
@@ -168,11 +170,11 @@ fn tool_definition() -> Value {
     json!({
         "name": "leo_run",
         "description": format!(
-            "Run a short synchronous JavaScript program that orchestrates worker agents. Use it to hand off \
-             self-contained subtasks to cheaper workers and to run several in parallel. Do the filtering, \
-             merging and summarizing inside the program: only its `return` value (capped at {RETURN_CAP} \
-             characters) and print() output come back to you. No filesystem or network access.\n\n{API}\n\n\
-             Example:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({{ task: `List every TODO in ${{f}} as file:line`, tier: \"small\" }}));\n\
+            "Run a short JavaScript program to coordinate workers. Skip leo_run and delegation for trivial \
+             or single-step tasks. Favor read-heavy delegation over parallel writes. For long jobs, delegate \
+             and return the ids, then wait in a later call. Filter and merge results in JavaScript. Returned \
+             text and print() output share a {RETURN_CAP}-byte cap. JavaScript has no filesystem or network access.\n\n{API}\n\n\
+             Example:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({{ task: `List TODOs in ${{f}} as file:line. Read only that file.`, tier: \"small\" }}));\n\
              const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${{r.id}}: ${{r.status}}`).join(\"\\n\");"
         ),
         "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "description": "JavaScript function body; use `return` for the result"}}, "required": ["code"]},
@@ -187,8 +189,8 @@ pub fn route(tier: &str, provider: Option<Provider>) -> Result<(Provider, &'stat
         ("medium", None | Some(Provider::Codex)) => (Provider::Codex, "default", Some("medium")),
         ("large", Some(Provider::Codex)) => (Provider::Codex, "default", Some("high")),
         ("large", None | Some(Provider::Claude)) => (Provider::Claude, "opus", None),
-        ("small", Some(Provider::Claude)) => (Provider::Claude, "haiku", None),
-        ("medium", Some(Provider::Claude)) => (Provider::Claude, "sonnet", None),
+        ("small", Some(Provider::Claude)) => (Provider::Claude, "haiku", Some("medium")),
+        ("medium", Some(Provider::Claude)) => (Provider::Claude, "sonnet", Some("medium")),
         (t, _) => return Err(format!("unknown tier {t:?}; use small, medium or large")),
     })
 }
@@ -220,7 +222,7 @@ pub fn delegate(core: &Arc<Core>, parent: &str, task: &str, tier: &str, provider
     Ok(child)
 }
 
-fn result_of(core: &Core, id: &str) -> Value {
+fn result_of(core: &Core, id: &str, cap: usize) -> Value {
     let st = core.lock();
     let Some(t) = st.thread(id) else { return json!({"id": id, "status": "failed", "final": "no such worker"}) };
     let status = match t.status {
@@ -230,10 +232,19 @@ fn result_of(core: &Core, id: &str) -> Value {
         Status::Failed => "failed",
         Status::Cancelled => "cancelled",
     };
-    let fin = t.final_text.clone().or_else(|| {
-        (t.status == Status::Failed).then(|| t.items.iter().rev().find(|i| i.kind == Kind::Notice).map(|i| i.text.clone())).flatten()
+    let fin = t.final_text.as_deref().or_else(|| {
+        (t.status == Status::Failed).then(|| t.items.iter().rev().find(|i| i.kind == Kind::Notice).map(|i| i.text.as_str())).flatten()
     });
-    json!({"id": id, "name": t.name, "status": status, "final": fin.map(|f| truncate(&f, FINAL_CAP))})
+    let fin = fin.map(|f| {
+        if f.len() <= cap {
+            return f.to_string();
+        }
+        let marker = format!("\n… truncated; full answer in thread {}", t.name);
+        let marker = &marker[..marker.floor_char_boundary(cap)];
+        let end = f.floor_char_boundary(cap - marker.len());
+        format!("{}{marker}", &f[..end])
+    });
+    json!({"id": id, "name": t.name, "status": status, "final": fin})
 }
 
 fn owned_child(core: &Core, parent: &str, id: &str) -> Result<(), String> {
@@ -247,7 +258,10 @@ fn wait_ids(core: &Core, parent: &str, ids: &[String], seconds: f64) -> Result<V
     }
     let secs = if seconds.is_finite() && seconds > 0.0 { seconds.min(RUN_LIMIT.as_secs_f64()) } else { 600.0 };
     core.wait_until(Duration::from_secs_f64(secs), |st| ids.iter().all(|id| st.thread(id).is_none_or(|t| t.status != Status::Running)));
-    Ok(ids.iter().map(|id| result_of(core, id)).collect())
+    // Leave room for newlines when the results are joined.
+    let share = (RETURN_CAP + 1) / ids.len().max(1);
+    let cap = share.saturating_sub(1).max(500);
+    Ok(ids.iter().map(|id| result_of(core, id, cap)).collect())
 }
 
 /// Execute agent-written JavaScript with the `leo` API bound to the calling thread.
@@ -296,7 +310,7 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
             host(Box::new(move |v| {
                 let id = v.as_str().unwrap_or_default();
                 owned_child(&c, &t, id)?;
-                Ok(result_of(&c, id))
+                Ok(result_of(&c, id, FINAL_CAP / 4))
             })),
         )?;
         let (c, t) = (core.clone(), thread.to_string());
@@ -365,9 +379,23 @@ mod tests {
     use super::*;
     use crate::store::Store;
 
-    fn core() -> Arc<Core> {
-        let dir = std::env::temp_dir().join(format!("leo-mcp-{}", uuid::Uuid::new_v4()));
-        Core::new(Store::open(dir), || {})
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("leo-mcp-{}", uuid::Uuid::new_v4())))
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn core() -> (Arc<Core>, TestDir) {
+        let dir = TestDir::new();
+        (Core::new(Store::open(dir.0.clone()), || {}), dir)
     }
 
     fn parent(core: &Arc<Core>, depth: u8) -> String {
@@ -381,13 +409,14 @@ mod tests {
     fn routing_table() {
         assert_eq!(route("small", None).unwrap(), (Provider::Codex, "default", Some("low")));
         assert_eq!(route("large", None).unwrap().0, Provider::Claude);
-        assert_eq!(route("medium", Some(Provider::Claude)).unwrap().1, "sonnet");
+        assert_eq!(route("small", Some(Provider::Claude)).unwrap(), (Provider::Claude, "haiku", Some("medium")));
+        assert_eq!(route("medium", Some(Provider::Claude)).unwrap(), (Provider::Claude, "sonnet", Some("medium")));
         assert!(route("huge", None).is_err());
     }
 
     #[test]
     fn protocol_basics() {
-        let c = core();
+        let (c, _dir) = core();
         let t = parent(&c, 0);
         let init = handle(&c, &t, &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}))
             .unwrap();
@@ -401,7 +430,7 @@ mod tests {
 
     #[test]
     fn code_mode_returns_value_and_prints() {
-        let c = core();
+        let (c, _dir) = core();
         let t = parent(&c, 0);
         assert_eq!(run(&c, &t, "print('hi', {a:1}); return [1,2,3].map(x => x * 2).join(',')").unwrap(), "hi {\"a\":1}\n2,4,6");
         assert_eq!(run(&c, &t, "return {ok: true}").unwrap(), "{\"ok\":true}");
@@ -413,7 +442,7 @@ mod tests {
 
     #[test]
     fn code_mode_has_no_ambient_io() {
-        let c = core();
+        let (c, _dir) = core();
         let t = parent(&c, 0);
         assert_eq!(
             run(&c, &t, "return [typeof require, typeof fetch, typeof std, typeof os].join(',')").unwrap(),
@@ -423,7 +452,7 @@ mod tests {
 
     #[test]
     fn delegation_limits() {
-        let c = core();
+        let (c, _dir) = core();
         let deep = parent(&c, MAX_DEPTH);
         let e = run(&c, &deep, "return leo.delegate({task: 'x'})").unwrap_err();
         assert!(e.contains("depth limit"), "{e}");
@@ -440,7 +469,7 @@ mod tests {
 
     #[test]
     fn wait_times_out_and_reports_status() {
-        let c = core();
+        let (c, _dir) = core();
         let t = parent(&c, 0);
         let project = c.lock().thread(&t).unwrap().project.clone();
         let child = c.new_thread(&project, Provider::Codex, "default", Mode::Ask, Some(&t));
@@ -462,14 +491,30 @@ mod tests {
     }
 
     #[test]
+    fn wait_all_keeps_both_worker_finals() {
+        let (c, _dir) = core();
+        let t = parent(&c, 0);
+        let project = c.lock().thread(&t).unwrap().project.clone();
+        let first = c.new_thread(&project, Provider::Codex, "default", Mode::Ask, Some(&t));
+        let second = c.new_thread(&project, Provider::Codex, "default", Mode::Ask, Some(&t));
+        c.turn_done(&first, Some(format!("first worker: {}", "é".repeat(3000))));
+        c.turn_done(&second, Some(format!("second worker: {}", "b".repeat(3000))));
+        let ids = json!([first, second]);
+        let reply = run(&c, &t, &format!("return leo.waitAll({ids}).map(r => r.final).join('\\n')")).unwrap();
+        assert!(reply.len() <= RETURN_CAP);
+        assert!(reply.starts_with("first worker:") && reply.contains("\nsecond worker:"));
+        assert_eq!(reply.matches("… truncated; full answer in thread ").count(), 2);
+    }
+
+    #[test]
     fn http_rejects_unknown_token() {
-        let c = core();
-        let dir = std::env::temp_dir().join(format!("leo-mcpcfg-{}", uuid::Uuid::new_v4()));
-        start(&c, dir.clone()).unwrap();
+        let (c, _dir) = core();
+        let dir = TestDir::new();
+        start(&c, dir.0.clone()).unwrap();
         let path = c.mcp.get().unwrap().claude_config_file("t1").unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);
         let port = c.mcp.get().unwrap().port;
         use std::io::{Read, Write};
         let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -478,6 +523,5 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         assert!(out.starts_with("HTTP/1.1 401"), "{out}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

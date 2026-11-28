@@ -32,7 +32,7 @@ impl Terminal {
             self.error = Some("Shell exited. Toggle the terminal to start a new one".into());
         }
         let Some(backend) = &mut self.backend else {
-            ui.label(egui::RichText::new(self.error.as_deref().unwrap_or("")).color(theme::T3));
+            ui.label(egui::RichText::new(self.error.as_deref().unwrap_or("")).color(theme::p().faint));
             return;
         };
         let size = ui.available_size();

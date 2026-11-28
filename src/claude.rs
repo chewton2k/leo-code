@@ -52,11 +52,17 @@ pub fn args(t: &Thread, mcp_config: Option<&std::path::Path>, rtk: bool) -> Vec<
     // reaches leo, which answers in Auto mode unless crate::safety flags it.
     let mut settings = json!({"sandbox": {"enabled": true, "autoAllowBashIfSandboxed": false}});
     if t.is_worker() {
+        if let Some(effort) = &t.effort {
+            a.extend(["--effort".into(), effort.clone()]);
+        }
         // Lean worker: none of the user's MCP servers or personal settings in its context.
         a.extend(["--strict-mcp-config".into(), "--setting-sources".into(), "project".into()]);
         if rtk {
             settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}]});
         }
+    } else {
+        settings["promptCacheTtl"] = json!("1h");
+        settings["idleCompaction"] = json!(false);
     }
     a.extend(["--settings".into(), settings.to_string()]);
     a
@@ -215,6 +221,12 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     t.status = Status::WaitingApproval;
                 });
             }
+            Ev::Usage { input, cached, output } => core.edit(id, |t| {
+                t.usage.input = t.usage.input.saturating_add(input);
+                t.usage.cached = t.usage.cached.saturating_add(cached);
+                t.usage.output = t.usage.output.saturating_add(output);
+                t.usage.turns = t.usage.turns.saturating_add(1);
+            }),
             Ev::Result { text, error } => {
                 *proc.last_used.lock().unwrap() = Instant::now();
                 proc.streaming.lock().unwrap().take();
@@ -235,6 +247,7 @@ pub enum Ev {
     ToolUse { id: String, name: String, input: Value },
     ToolResult { id: String, output: String },
     Permission { request: String, name: String, input: Value },
+    Usage { input: u64, cached: u64, output: u64 },
     Result { text: Option<String>, error: Option<String> },
 }
 
@@ -287,11 +300,19 @@ pub fn events(v: &Value) -> Vec<Ev> {
         Some("result") => {
             let failed = v["is_error"].as_bool().unwrap_or(false) || v["subtype"].as_str().is_some_and(|s| s.starts_with("error"));
             let text = s("/result");
-            vec![Ev::Result {
-                error: failed
-                    .then(|| text.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Claude ended the turn with an error".into())),
-                text: if failed { None } else { text },
-            }]
+            let tokens = |name: &str| v["usage"][name].as_u64().unwrap_or_default();
+            vec![
+                Ev::Usage {
+                    input: tokens("input_tokens").saturating_add(tokens("cache_creation_input_tokens")),
+                    cached: tokens("cache_read_input_tokens"),
+                    output: tokens("output_tokens"),
+                },
+                Ev::Result {
+                    error: failed
+                        .then(|| text.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Claude ended the turn with an error".into())),
+                    text: if failed { None } else { text },
+                },
+            ]
         }
         _ => vec![],
     }
@@ -370,9 +391,15 @@ mod tests {
     }
 
     #[test]
+    fn parses_result_usage() {
+        let result = fixture().into_iter().find(|v| v["type"] == "result").unwrap();
+        assert_eq!(events(&result)[0], Ev::Usage { input: 24_757, cached: 77_826, output: 294 });
+    }
+
+    #[test]
     fn error_result_is_failure() {
         let v = json!({"type": "result", "subtype": "error_during_execution", "is_error": true});
-        assert!(matches!(&events(&v)[..], [Ev::Result { error: Some(_), text: None }]));
+        assert!(matches!(events(&v).last(), Some(Ev::Result { error: Some(_), text: None })));
     }
 
     #[test]
@@ -385,20 +412,29 @@ mod tests {
             title: String::new(),
             provider: Provider::Claude,
             model: "haiku".into(),
-            effort: None,
+            effort: Some("medium".into()),
             mode: Mode::Ask,
             status: Status::Idle,
             session: Some("s".into()),
             depth: 1,
             final_text: None,
+            usage: Default::default(),
             items: vec![],
         };
         let a = args(&t, None, true);
         assert!(a.windows(2).any(|w| w == ["--resume", "s"]));
+        assert!(a.windows(2).any(|w| w == ["--effort", "medium"]));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         assert!(a.iter().any(|x| x.contains("rtk hook claude") && x.contains("\"sandbox\"")));
+        let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
+        assert!(settings.get("promptCacheTtl").is_none());
+        assert!(settings.get("idleCompaction").is_none());
         t.parent = None;
-        assert!(!args(&t, None, true).contains(&"--strict-mcp-config".to_string()));
+        let a = args(&t, None, true);
+        assert!(!a.contains(&"--strict-mcp-config".to_string()));
+        let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
+        assert_eq!(settings["promptCacheTtl"], "1h");
+        assert_eq!(settings["idleCompaction"], false);
     }
 
     #[test]

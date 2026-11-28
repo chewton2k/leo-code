@@ -234,6 +234,7 @@ pub enum Ev {
     Started { id: String, kind: Kind, text: String },
     Delta { id: String, text: String },
     Completed { id: String, text: Option<String>, detail: Option<String> },
+    Usage { input: u64, cached: u64, output: u64 },
     TurnStarted(String),
     TurnDone { status: String, error: Option<String>, final_text: Option<String> },
     Approval { request: String, title: String, detail: String },
@@ -274,6 +275,15 @@ pub fn events(v: &Value) -> Vec<Ev> {
             }
             _ => vec![],
         },
+        "thread/tokenUsage/updated" => {
+            let total = &p["tokenUsage"]["total"];
+            let (Some(input), Some(cached), Some(output)) =
+                (total["inputTokens"].as_u64(), total["cachedInputTokens"].as_u64(), total["outputTokens"].as_u64())
+            else {
+                return vec![];
+            };
+            vec![Ev::Usage { input: input.saturating_sub(cached), cached, output }]
+        }
         "turn/started" => vec![Ev::TurnStarted(p["turn"]["id"].as_str().unwrap_or_default().into())],
         "turn/completed" => {
             let turn = &p["turn"];
@@ -342,11 +352,17 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, ev: Ev) {
                 i.done = true;
             }
         }),
+        Ev::Usage { input, cached, output } => core.edit(id, |t| {
+            t.usage.input = input;
+            t.usage.cached = cached;
+            t.usage.output = output;
+        }),
         Ev::TurnStarted(turn) => {
             srv.turns.lock().unwrap().insert(id.to_string(), turn);
         }
         Ev::TurnDone { status, error, final_text } => {
             srv.turns.lock().unwrap().remove(id);
+            core.edit(id, |t| t.usage.turns = t.usage.turns.saturating_add(1));
             match status.as_str() {
                 "failed" => core.turn_failed(id, &error.unwrap_or_else(|| "Codex could not finish this turn".into())),
                 "interrupted" => {
@@ -393,6 +409,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_total_usage() {
+        let v = json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {"tokenUsage": {
+                "total": {"totalTokens": 150, "inputTokens": 120, "cachedInputTokens": 20, "outputTokens": 30},
+                "last": {"totalTokens": 33, "inputTokens": 30, "cachedInputTokens": 10, "outputTokens": 3},
+            }},
+        });
+        assert_eq!(events(&v), vec![Ev::Usage { input: 100, cached: 20, output: 30 }]);
+    }
+
+    #[test]
     fn server_names_from_toml() {
         let toml = "model = \"x\"\n[mcp_servers.rea]\ncommand = \"npx\"\n[mcp_servers.rea.env]\nA=1\n[mcp_servers.\"context7\"]\nurl = \"u\"\n[profiles.a]\n";
         assert_eq!(parse_server_names(toml), vec!["rea", "context7"]);
@@ -414,6 +442,7 @@ mod tests {
             session: None,
             depth: 1,
             final_text: None,
+            usage: Default::default(),
             items: vec![],
         };
         let c = thread_config(&t, None, &["rea".into()]);

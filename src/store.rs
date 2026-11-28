@@ -106,6 +106,7 @@ mod tests {
             session: Some("s1".into()),
             depth: 0,
             final_text: None,
+            usage: Default::default(),
             items: vec![Item::new(Kind::User, "hi"), Item::new(Kind::Approval { request: "7".into(), answer: Some(true) }, "Run")],
         });
         store.save_meta(&st);

@@ -1,58 +1,161 @@
-use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle};
-use std::sync::Arc;
+//! leo's look, shared with leo notes: warm paper-dark (or paper-light) grounds, ink as the
+//! accent, and one signature blue that only ever means "an agent is doing this right now".
 
-pub const BG0: Color32 = Color32::from_rgb(0x0f, 0x0f, 0x10);
-pub const BG: Color32 = Color32::from_rgb(0x14, 0x14, 0x15);
-pub const CARD: Color32 = Color32::from_rgb(0x19, 0x19, 0x1b);
-pub const RAISED: Color32 = Color32::from_rgb(0x23, 0x23, 0x25);
-pub const T1: Color32 = Color32::from_rgb(0xed, 0xed, 0xed);
-/// Reading text in the transcript: brighter than T2, quieter than headings.
-pub const BODY: Color32 = Color32::from_rgb(0xd4, 0xd4, 0xd8);
-pub const T2: Color32 = Color32::from_rgb(0xa1, 0xa1, 0xa6);
-pub const T3: Color32 = Color32::from_rgb(0x85, 0x85, 0x8b);
-pub const ACCENT: Color32 = Color32::from_rgb(0xe8, 0xa3, 0x3d);
-pub const POS: Color32 = Color32::from_rgb(0x4c, 0xc3, 0x8a);
-pub const NEG: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
-pub const LINE: Color32 = Color32::from_rgba_premultiplied(19, 19, 19, 20);
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, TextStyle};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub struct Palette {
+    /// Window ground: sidebar, panels, drawers.
+    pub ground: Color32,
+    /// The main page behind the transcript.
+    pub page: Color32,
+    /// Lifted things: cards, composer, menus.
+    pub raised: Color32,
+    /// Hover and selected-row fill, user messages.
+    pub tint: Color32,
+    pub code_bg: Color32,
+    /// Ink: body text and the accent.
+    pub text: Color32,
+    pub muted: Color32,
+    pub faint: Color32,
+    pub line: Color32,
+    /// "An agent is acting right now." Never decoration.
+    pub agent: Color32,
+    pub good: Color32,
+    pub bad: Color32,
+    pub danger: Color32,
+    pub shadow: Color32,
+    dark: bool,
+}
+
+const DARK: Palette = Palette {
+    ground: Color32::from_rgb(0x18, 0x17, 0x15),
+    page: Color32::from_rgb(0x1d, 0x1c, 0x1a),
+    raised: Color32::from_rgb(0x2b, 0x2a, 0x27),
+    tint: Color32::from_rgb(0x25, 0x24, 0x21),
+    code_bg: Color32::from_rgb(0x26, 0x25, 0x22),
+    text: Color32::from_rgb(0xe9, 0xe7, 0xe2),
+    muted: Color32::from_rgb(0xaa, 0xa6, 0x9e),
+    faint: Color32::from_rgb(0x8f, 0x8b, 0x83),
+    line: Color32::from_rgb(0x34, 0x32, 0x2f),
+    agent: Color32::from_rgb(0xb4, 0xcf, 0xe7),
+    good: Color32::from_rgb(0x8d, 0xb8, 0x98),
+    bad: Color32::from_rgb(0xd4, 0x9a, 0x91),
+    danger: Color32::from_rgb(0xff, 0x6b, 0x61),
+    shadow: Color32::from_black_alpha(110),
+    dark: true,
+};
+
+const LIGHT: Palette = Palette {
+    ground: Color32::from_rgb(0xf0, 0xee, 0xe8),
+    page: Color32::from_rgb(0xfa, 0xf9, 0xf6),
+    raised: Color32::from_rgb(0xff, 0xff, 0xff),
+    tint: Color32::from_rgb(0xec, 0xe9, 0xe2),
+    code_bg: Color32::from_rgb(0xf1, 0xef, 0xea),
+    text: Color32::from_rgb(0x1c, 0x1c, 0x1a),
+    muted: Color32::from_rgb(0x5c, 0x5b, 0x56),
+    faint: Color32::from_rgb(0x69, 0x68, 0x63),
+    line: Color32::from_rgb(0xe9, 0xe7, 0xe2),
+    agent: Color32::from_rgb(0x3f, 0x6d, 0x97),
+    good: Color32::from_rgb(0x3a, 0x6f, 0x4c),
+    bad: Color32::from_rgb(0xa1, 0x4a, 0x41),
+    danger: Color32::from_rgb(0xbd, 0x2e, 0x27),
+    // Warm shadow, rgba(60, 50, 35, .2)
+    shadow: Color32::from_rgba_premultiplied(12, 10, 7, 51),
+    dark: false,
+};
+
+static IS_LIGHT: AtomicBool = AtomicBool::new(false);
+
+/// The palette for the current system appearance.
+pub fn p() -> &'static Palette {
+    if IS_LIGHT.load(Ordering::Relaxed) { &LIGHT } else { &DARK }
+}
+
+impl Palette {
+    /// Ink at a low alpha, for pressed and selected fills.
+    pub fn soft(&self) -> Color32 {
+        let c = self.text;
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), if self.dark { 28 } else { 23 })
+    }
+}
+
+/// Soft warm lift for cards and the composer: tone and shadow instead of outlines.
+pub fn lift() -> Shadow {
+    Shadow { offset: [0, 6], blur: 20, spread: 0, color: p().shadow }
+}
 
 pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
 }
 
-pub fn ico(glyph: &str) -> egui::RichText {
-    egui::RichText::new(glyph).font(FontId::new(15.0, FontFamily::Name("icons".into())))
+/// What a person writes: their messages and thread titles.
+pub fn writing(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("writing".into()))
+}
+
+/// The agents' voice: their replies, like notes from a colleague.
+pub fn voice(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("voice".into()))
 }
 
 pub fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("medium".into()))
 }
 
+pub fn ico(glyph: &str) -> egui::RichText {
+    egui::RichText::new(glyph).font(FontId::new(15.0, FontFamily::Name("icons".into())))
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     for (name, bytes) in [
         ("inter", &include_bytes!("../assets/fonts/Inter-Regular.ttf")[..]),
-        ("inter-medium", &include_bytes!("../assets/fonts/Inter-Medium.ttf")[..]),
+        ("instrument", &include_bytes!("../assets/fonts/InstrumentSans-Regular.ttf")[..]),
+        ("instrument-medium", &include_bytes!("../assets/fonts/InstrumentSans-Medium.ttf")[..]),
+        ("newsreader", &include_bytes!("../assets/fonts/Newsreader-Regular.ttf")[..]),
         ("jbmono", &include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")[..]),
     ] {
         fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
     }
-    fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "inter".into());
     // Icons get their own family: Phosphor maps letters too, and Inter has its own private-use glyphs.
     fonts.font_data.insert("phosphor".into(), Arc::new(egui_phosphor::Variant::Regular.font_data()));
     fonts.families.insert(FontFamily::Name("icons".into()), vec!["phosphor".into()]);
+    fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "inter".into());
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "jbmono".into());
-    let mut med = vec!["inter-medium".to_string()];
-    med.extend(fonts.families[&FontFamily::Proportional].iter().skip(1).cloned());
-    fonts.families.insert(FontFamily::Name("medium".into()), med);
+    let fallback: Vec<String> = fonts.families[&FontFamily::Proportional].iter().skip(1).cloned().collect();
+    for (family, first) in [("writing", "instrument"), ("medium", "instrument-medium"), ("voice", "newsreader")] {
+        let mut list = vec![first.to_string()];
+        list.extend(fallback.iter().cloned());
+        fonts.families.insert(FontFamily::Name(family.into()), list);
+    }
     ctx.set_fonts(fonts);
+    apply(ctx, ctx.system_theme() == Some(egui::Theme::Light));
+}
 
-    ctx.set_theme(egui::Theme::Dark);
+/// Switch palettes when the system appearance changes; cheap to call every frame.
+pub fn follow_system(ctx: &egui::Context) {
+    let light = match std::env::var("LEO_THEME").as_deref() {
+        Ok("light") => true,
+        Ok("dark") => false,
+        _ => ctx.system_theme() == Some(egui::Theme::Light),
+    };
+    if light != IS_LIGHT.load(Ordering::Relaxed) {
+        apply(ctx, light);
+    }
+}
+
+fn apply(ctx: &egui::Context, light: bool) {
+    IS_LIGHT.store(light, Ordering::Relaxed);
+    let c = p();
+    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
     ctx.all_styles_mut(|s| {
         s.text_styles = [
             (TextStyle::Small, FontId::proportional(12.0)),
             (TextStyle::Body, FontId::proportional(14.0)),
             (TextStyle::Button, FontId::proportional(13.0)),
-            (TextStyle::Heading, FontId::new(14.0, FontFamily::Name("medium".into()))),
+            (TextStyle::Heading, medium(15.0)),
             (TextStyle::Monospace, FontId::monospace(12.0)),
         ]
         .into();
@@ -60,38 +163,40 @@ pub fn install(ctx: &egui::Context) {
         s.spacing.button_padding = egui::vec2(10.0, 4.0);
         s.spacing.interact_size.y = 28.0;
         let v = &mut s.visuals;
-        *v = egui::Visuals::dark();
-        v.panel_fill = BG;
-        v.window_fill = CARD;
-        v.extreme_bg_color = BG0;
-        v.code_bg_color = RAISED;
-        v.faint_bg_color = CARD;
-        v.override_text_color = None;
-        v.hyperlink_color = ACCENT;
-        v.selection.bg_fill = Color32::from_rgba_unmultiplied(0xe8, 0xa3, 0x3d, 60);
-        v.selection.stroke = Stroke::new(1.0, T1);
-        v.window_stroke = Stroke::new(1.0, LINE);
-        let r = CornerRadius::same(8);
+        *v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+        v.panel_fill = c.page;
+        v.window_fill = c.raised;
+        v.extreme_bg_color = c.ground;
+        v.code_bg_color = c.code_bg;
+        v.faint_bg_color = c.tint;
+        v.hyperlink_color = c.text;
+        v.selection.bg_fill = c.soft();
+        v.selection.stroke = Stroke::new(1.0, c.text);
+        v.window_stroke = Stroke::NONE;
+        v.window_shadow = lift();
+        v.popup_shadow = lift();
+        v.window_corner_radius = CornerRadius::same(10);
+        v.menu_corner_radius = CornerRadius::same(10);
         for w in
             [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open]
         {
-            w.corner_radius = r;
-            w.bg_stroke = Stroke::new(1.0, LINE);
+            w.corner_radius = CornerRadius::same(6);
+            w.bg_stroke = Stroke::NONE;
+            w.fg_stroke = Stroke::new(1.0, c.text);
+            w.expansion = 0.0;
         }
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, T2);
-        v.widgets.noninteractive.bg_fill = BG;
-        v.widgets.inactive.bg_fill = RAISED;
-        v.widgets.inactive.weak_bg_fill = RAISED;
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, T1);
-        v.widgets.hovered.bg_fill = Color32::from_rgb(0x2b, 0x2b, 0x2e);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x2b, 0x2b, 0x2e);
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0, T1);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(237, 237, 237, 40));
-        v.widgets.active.bg_fill = Color32::from_rgb(0x30, 0x30, 0x33);
-        v.widgets.active.weak_bg_fill = Color32::from_rgb(0x30, 0x30, 0x33);
-        v.widgets.active.fg_stroke = Stroke::new(1.0, T1);
-        // focus ring: 2px off-white, per validator
-        v.widgets.active.bg_stroke = Stroke::new(2.0, T1);
-        v.text_cursor.stroke = Stroke::new(2.0, T1);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, c.muted);
+        v.widgets.noninteractive.bg_fill = c.page;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, c.line);
+        v.widgets.inactive.bg_fill = c.tint;
+        v.widgets.inactive.weak_bg_fill = c.tint;
+        v.widgets.hovered.bg_fill = c.raised;
+        v.widgets.hovered.weak_bg_fill = c.raised;
+        v.widgets.active.bg_fill = c.soft();
+        v.widgets.active.weak_bg_fill = c.soft();
+        v.widgets.open.weak_bg_fill = c.raised;
+        // Focus ring, as in leo notes: the agent blue, 2px.
+        v.widgets.active.bg_stroke = Stroke::new(2.0, c.agent);
+        v.text_cursor.stroke = Stroke::new(2.0, c.text);
     });
 }

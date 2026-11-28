@@ -77,6 +77,15 @@ pub struct Project {
     pub path: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Usage {
+    /// Input tokens excluding cache reads.
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+    pub turns: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
@@ -98,6 +107,8 @@ pub struct Thread {
     pub depth: u8,
     #[serde(default)]
     pub final_text: Option<String>,
+    #[serde(default)]
+    pub usage: Usage,
     #[serde(skip)]
     pub items: Vec<Item>,
 }
@@ -229,6 +240,7 @@ mod tests {
                 session: None,
                 depth: 0,
                 final_text: None,
+                usage: Default::default(),
                 items: vec![],
             });
         }
