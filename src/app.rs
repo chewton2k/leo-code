@@ -17,6 +17,7 @@ pub struct App {
     model: String,
     effort: String,
     show_settings: bool,
+    settings_tab: usize,
     seen_busy: std::collections::HashSet<String>,
     seen_waiting: std::collections::HashSet<String>,
     awake: Option<std::process::Child>,
@@ -61,6 +62,7 @@ impl App {
             model: settings.model.clone(),
             effort: settings.effort.clone(),
             show_settings: false,
+            settings_tab: 0,
             seen_busy: Default::default(),
             seen_waiting: Default::default(),
             awake: None,
@@ -518,6 +520,31 @@ impl App {
                     keycap(ui, "⌘N");
                 });
                 ui.add_space(4.0);
+                if self.show_settings {
+                    // Settings take over the sidebar, as in T3 and leo notes.
+                    if row(ui, false, 0.0, |ui| {
+                        ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::ARROW_LEFT).color(p().faint)));
+                        ui.label(RichText::new("Back to threads").color(p().muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "esc"));
+                    })
+                    .clicked()
+                    {
+                        self.show_settings = false;
+                    }
+                    ui.add_space(12.0);
+                    for (i, (glyph, name, _)) in SETTINGS_TABS.iter().enumerate() {
+                        let on = self.settings_tab == i;
+                        let r = row(ui, on, 0.0, |ui| {
+                            ui.add_sized([16.0, 16.0], egui::Label::new(ico(glyph).color(if on { p().text } else { p().faint })));
+                            ui.label(RichText::new(*name).color(if on { p().text } else { p().muted }));
+                        });
+                        self.hot.insert(["tab-general", "tab-providers", "tab-agents", "tab-shortcuts", "tab-about"][i], r.rect);
+                        if r.clicked() {
+                            self.settings_tab = i;
+                        }
+                    }
+                    return;
+                }
                 if row(ui, false, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
                     ui.label(RichText::new("New thread").color(p().muted));
@@ -1222,6 +1249,14 @@ impl App {
     }
 }
 
+const SETTINGS_TABS: [(&str, &str, &str); 5] = [
+    (icon::SLIDERS_HORIZONTAL, "General", "How new threads start and how leo looks"),
+    (icon::PLUG, "Providers", "The agent CLIs leo runs, signed in with your own accounts"),
+    (icon::TREE_STRUCTURE, "Agents", "How agents run unattended and hand work to each other"),
+    (icon::KEYBOARD, "Shortcuts", "Everything you can do from the keyboard"),
+    (icon::INFO, "About", "Version and where leo keeps your threads"),
+];
+
 /// What each provider CLI reports about itself, read off the UI thread.
 #[derive(Clone, Default)]
 pub struct ProviderInfo {
@@ -1408,9 +1443,61 @@ impl App {
         let r = ui.cursor();
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
         let info = self.providers.lock().unwrap().clone();
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            column(ui, |ui| {
-                ui.set_max_width(640.0);
+        const TABS: [(&str, &str, &str); 5] = SETTINGS_TABS;
+        {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                column(ui, |ui| {
+                    ui.add_space(28.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (_, title, blurb) = TABS[self.settings_tab.min(TABS.len() - 1)];
+                    ui.label(RichText::new(title).font(medium(20.0)).color(p().text));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(blurb).color(p().muted));
+                    ui.add_space(-8.0);
+                    match self.settings_tab {
+                        0 => {
+                section(ui, "New threads", |ui| {
+                    setting(
+                        ui,
+                        true,
+                        |ui| label_with_note(ui, "Model and effort", "Each thread keeps its own; this is where new ones start"),
+                        |ui| {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add_space((ui.available_width() - 260.0).max(0.0));
+                                self.model_picker(ui);
+                            });
+                        },
+                    );
+                });
+                let saved = self.core.lock().settings.clone();
+                if saved.model != self.model || saved.effort != self.effort {
+                    self.core.save_settings(crate::state::Settings { model: self.model.clone(), effort: self.effort.clone(), ..saved.clone() });
+                }
+
+                section(ui, "Appearance", |ui| {
+                    setting(
+                        ui,
+                        true,
+                        |ui| label_with_note(ui, "Theme", "Warm paper, dark or light, like leo notes"),
+                        |ui| {
+                            let mut theme = saved.theme.clone();
+                            for (value, label) in [("dark", "Dark"), ("light", "Light"), ("system", "System")] {
+                                let on = theme == value;
+                                let b = egui::Button::new(RichText::new(label).color(if on { p().text } else { p().muted }))
+                                    .fill(if on { p().soft() } else { Color32::TRANSPARENT });
+                                if ui.add(b).clicked() {
+                                    theme = value.to_string();
+                                }
+                            }
+                            if theme != saved.theme {
+                                self.core.save_settings(crate::state::Settings { theme, ..self.core.lock().settings.clone() });
+                            }
+                        },
+                    );
+                });
+
+                        }
+                        1 => {
                 section(ui, "Providers", |ui| {
                     for (i, (provider, name, login, logout)) in [
                         (Provider::Claude, "Claude Code", "claude auth login", "claude auth logout"),
@@ -1457,26 +1544,10 @@ impl App {
                     }
                 });
 
-                section(ui, "New threads", |ui| {
-                    setting(
-                        ui,
-                        true,
-                        |ui| label_with_note(ui, "Model and effort", "Each thread keeps its own; this is where new ones start"),
-                        |ui| {
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add_space((ui.available_width() - 260.0).max(0.0));
-                                self.model_picker(ui);
-                            });
-                        },
-                    );
-                });
-                let saved = self.core.lock().settings.clone();
-                if saved.model != self.model || saved.effort != self.effort {
-                    self.core.save_settings(crate::state::Settings { model: self.model.clone(), effort: self.effort.clone(), ..saved.clone() });
-                }
-
+                        }
+                        2 => {
                 let mut next = self.core.lock().settings.clone();
-                section(ui, "Agents", |ui| {
+                section(ui, "While agents work", |ui| {
                     setting(ui, true, |ui| label_with_note(ui, "Notify me", "When an agent finishes or needs you while leo is in the background"), |ui| {
                         switch(ui, &mut next.notify);
                     });
@@ -1498,28 +1569,6 @@ impl App {
                 if next != self.core.lock().settings {
                     self.core.save_settings(next);
                 }
-
-                section(ui, "Appearance", |ui| {
-                    setting(
-                        ui,
-                        true,
-                        |ui| label_with_note(ui, "Theme", "Warm paper, dark or light, like leo notes"),
-                        |ui| {
-                            let mut theme = saved.theme.clone();
-                            for (value, label) in [("dark", "Dark"), ("light", "Light"), ("system", "System")] {
-                                let on = theme == value;
-                                let b = egui::Button::new(RichText::new(label).color(if on { p().text } else { p().muted }))
-                                    .fill(if on { p().soft() } else { Color32::TRANSPARENT });
-                                if ui.add(b).clicked() {
-                                    theme = value.to_string();
-                                }
-                            }
-                            if theme != saved.theme {
-                                self.core.save_settings(crate::state::Settings { theme, ..self.core.lock().settings.clone() });
-                            }
-                        },
-                    );
-                });
 
                 section(ui, "Tiers", |ui| {
                     let small = crate::codex::codex_model(&self.core, "small");
@@ -1550,6 +1599,8 @@ impl App {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Agents choose the tier when they hand off work; leo picks the model. Small work moves to Claude when your Codex window is nearly used.").size(12.0).color(p().faint));
 
+                        }
+                        3 => {
                 section(ui, "Shortcuts", |ui| {
                     for (i, (keys, what)) in [
                         ("⌘N", "New thread"),
@@ -1576,6 +1627,8 @@ impl App {
                     }
                 });
 
+                        }
+                        _ => {
                 section(ui, "About", |ui| {
                     setting(ui, true, |ui| label_with_note(ui, "leo", &format!("Version {}", env!("CARGO_PKG_VERSION"))), |ui| {
                         blot(ui, 18.0, p().text);
@@ -1587,9 +1640,11 @@ impl App {
                         }
                     });
                 });
-                ui.add_space(32.0);
+                        }
+                    }
+                });
             });
-        });
+        }
     }
 }
 
