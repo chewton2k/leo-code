@@ -146,7 +146,7 @@ pub fn check(auto_install: impl Fn() -> bool) -> io::Result<Outcome> {
     }
 
     run(Command::new("/usr/bin/tar").arg("-xzf").arg(&archive).arg("-C").arg(&stage.0))?;
-    let new = stage.0.join("leo.app");
+    let new = stage.0.join("Leo Code.app");
     run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&new))?;
     if bundle_version(&new)? != manifest.version {
         return Err(Error::other("Update bundle version mismatch"));

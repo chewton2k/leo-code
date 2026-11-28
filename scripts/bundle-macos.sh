@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd -- "$(dirname -- "$0")/.."
 binary=${1:-target/release/leo-code}
-contents=target/leo.app/Contents
+contents="target/Leo Code.app/Contents"
 
 if [[ ! -f "$binary" ]]; then
     printf 'Missing %s. Run cargo build --release first.\n' "$binary" >&2
@@ -47,7 +47,9 @@ cat > "$contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>leo</string>
+    <string>Leo Code</string>
+    <key>CFBundleDisplayName</key>
+    <string>Leo Code</string>
     <key>CFBundleIdentifier</key>
     <string>dev.leo.code</string>
     <key>CFBundleExecutable</key>

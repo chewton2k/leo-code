@@ -182,7 +182,7 @@ impl App {
                     head_ui.add_space(2.0);
                 }
                 blot(&mut head_ui, 18.0, ink);
-                head_ui.label(RichText::new("leo").font(medium(15.0)).color(p().text));
+                head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
                 head_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(8.0);
                     keycap(ui, "⌘N");

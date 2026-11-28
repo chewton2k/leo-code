@@ -748,7 +748,7 @@ impl App {
                         Some(UpdateState::Checked(Err(_))) => "Update check failed".into(),
                         Some(UpdateState::Checked(Ok(Outcome::Current))) => "Up to date".into(),
                         Some(UpdateState::Checked(Ok(Outcome::Available(version)))) => format!("Update available · {version}"),
-                        Some(UpdateState::Checked(Ok(Outcome::Ready(version, _)))) => format!("Restart to update to leo {version}"),
+                        Some(UpdateState::Checked(Ok(Outcome::Ready(version, _)))) => format!("Restart to update to Leo Code {version}"),
                     };
                     let version = format!("Version {} · {result}", env!("CARGO_PKG_VERSION"));
                     setting(ui, true, |ui| label_with_note(ui, "Updates", &version), |ui| {
