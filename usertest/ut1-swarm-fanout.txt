@@ -9,11 +9,15 @@ wait busy 60
 wait children 3 900
 expect-children 3
 shot 20-swarm-running
+# walk away to a fresh composer, come back to the lead by its title, then let it finish
+key cmd+n
+sleep 3
+select Create a.py
+expect-children 3
+shot 21-swarm-returned
 wait idle 1500
 expect-status idle
 shot 20-swarm-done
 expect test -f a.py && test -f b.py && test -f c.py
 expect test "$(python3 a.py)" = a && test "$(python3 b.py)" = b && test "$(python3 c.py)" = c
-# gap: the driver cannot walk away and come back (no step selects an earlier thread), so the lead stays focused.
-note UT1 walk-away is not scripted
 quit

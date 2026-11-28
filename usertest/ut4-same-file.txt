@@ -12,8 +12,9 @@ type Append the line "from-B" to notes.txt with three separate edits, then reply
 key cmd+enter
 wait busy 60
 wait idle 900
-# gap: the driver cannot reselect thread A, so give it time to finish after B is idle.
-sleep 30
+select from-A
+wait idle 900
+expect-status idle
 shot 23-same-file
 expect test "$(grep -c from-A notes.txt)" -ge 1 && test "$(grep -c from-B notes.txt)" -ge 1
 quit

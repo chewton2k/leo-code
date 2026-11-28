@@ -86,6 +86,8 @@ pub struct App {
     shot: Option<String>,
     /// Frame the last screenshot request went out; resent if no image comes back.
     shot_sent: Option<u64>,
+    /// Passes that ran the UI; a screenshot is only asked for once the window has really drawn.
+    ui_passes: u32,
     driver: Option<crate::driver::Driver>,
     /// Screen rects of buttons the scripted driver can click, refreshed every frame.
     hot: std::collections::HashMap<&'static str, egui::Rect>,
@@ -143,6 +145,7 @@ impl App {
             first_frame: true,
             shot: std::env::var("LEO_SHOT").ok(),
             shot_sent: None,
+            ui_passes: 0,
             driver: crate::driver::Driver::from_env(),
             hot: Default::default(),
             diag: Default::default(),
@@ -414,6 +417,20 @@ impl crate::driver::Host for App {
     fn project_dir(&self) -> Option<String> {
         self.project_path()
     }
+    fn select_thread(&mut self, text: &str) -> bool {
+        let needle = text.to_lowercase();
+        let hit = {
+            let st = self.core.lock();
+            let find = |top: bool| {
+                st.threads.iter().rev().find(|t| (!top || t.parent.is_none()) && t.title.to_lowercase().contains(&needle))
+            };
+            find(true).or_else(|| find(false)).map(|t| (t.project.clone(), t.id.clone()))
+        };
+        let Some((project, id)) = hit else { return false };
+        self.project = Some(project);
+        self.thread = Some(id);
+        true
+    }
     fn screenshot(&mut self, path: String) {
         self.shot = Some(path);
         self.shot_sent = None;
@@ -486,6 +503,19 @@ impl eframe::App for App {
         self.palette_ui(&ctx);
         self.track_seen();
         self.sidebar(ui);
+        // Without the sidebar the header would sit under the macOS traffic lights.
+        let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if self.sidebar_hidden && !self.show_settings && !full && cfg!(target_os = "macos") {
+            egui::Panel::left("traffic-spacer")
+                .show_separator_line(false)
+                .exact_size(60.0)
+                .resizable(false)
+                .frame(Frame::new().fill(p().page))
+                .show(ui, |ui| {
+                    let r = ui.allocate_response(ui.available_size(), Sense::click_and_drag());
+                    window_drag(ui, &r);
+                });
+        }
         if self.show_settings && !was_settings {
             self.providers = Default::default();
             check_providers(&self.providers, &ctx);
@@ -518,6 +548,7 @@ impl eframe::App for App {
                 eprintln!("leo: first frame {:.1} ms after launch", (now.saturating_sub(t0)) as f64 / 1e6);
             }
         }
+        self.ui_passes = self.ui_passes.saturating_add(1);
         self.screenshot(&ctx);
     }
 
@@ -539,7 +570,7 @@ impl App {
             let _ = std::fs::write(&path, ppm);
             eprintln!("leo: screenshot saved to {path}");
             self.shot = None;
-        } else if ctx.cumulative_frame_nr() >= 30 && self.shot_sent.is_none_or(|at| ctx.cumulative_frame_nr() > at + 60) {
+        } else if self.ui_passes >= 3 && ctx.cumulative_frame_nr() >= 30 && self.shot_sent.is_none_or(|at| ctx.cumulative_frame_nr() > at + 60) {
             // A request made in a discarded pass can be lost, so ask again after a second of frames.
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             self.shot_sent = Some(ctx.cumulative_frame_nr());

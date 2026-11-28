@@ -8,6 +8,7 @@
 //!   wait idle|settled|approval|busy|stopping <seconds> | wait children <n> <seconds> | sleep <seconds> | shot <name>
 //!   type-multiline <text with \n as Enter> | expect-status <idle|running|waiting|stopping|failed|cancelled>
 //!   expect <shell command run in the project dir> | expect-threads <n> | expect-children <n> | note <text> | quit
+//!   select <text in a thread title, case-insensitive; top-level threads first>
 
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use std::collections::HashMap;
@@ -32,6 +33,7 @@ pub enum Step {
     ExpectChildren(usize),
     ExpectStatus(String),
     Note(String),
+    Select(String),
     Quit,
 }
 
@@ -78,6 +80,7 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
                 _ => return Err(bad()),
             },
             "note" => Step::Note(rest.into()),
+            "select" if !rest.is_empty() => Step::Select(rest.into()),
             "quit" => Step::Quit,
             _ => return Err(bad()),
         });
@@ -122,6 +125,8 @@ pub trait Host {
     /// (selected thread status as text, its live child count, total threads)
     fn observe(&self) -> (String, usize, usize);
     fn project_dir(&self) -> Option<String>;
+    /// Focus the first thread whose title contains `text` (case-insensitive), top-level threads before workers.
+    fn select_thread(&mut self, text: &str) -> bool;
     fn screenshot(&mut self, path: String);
     fn quit(&mut self);
     fn shot_pending(&self) -> bool;
@@ -353,6 +358,10 @@ impl Driver {
                 self.log(&step, &if status == *want { format!("ok ({status})") } else { format!("FAIL status {status}, want {want}") });
             }
             Step::Note(_) => self.log(&step, "note"),
+            Step::Select(text) => {
+                let ok = host.select_thread(text);
+                self.log(&step, &if ok { "ok".to_string() } else { format!("FAIL no thread matching '{text}'") });
+            }
             Step::Quit => {
                 self.log(&step, "ok");
                 self.finish();
@@ -394,5 +403,7 @@ mod tests {
         assert!(parse("expect-status busy").is_err());
         assert!(parse("expect-status").is_err());
         assert!(parse("expect-children many").is_err());
+        assert_eq!(parse("select Create a.py").unwrap(), vec![Step::Select("Create a.py".into())]);
+        assert!(parse("select").is_err());
     }
 }

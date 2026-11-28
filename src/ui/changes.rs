@@ -13,8 +13,15 @@ fn spawn_git<T: Send + 'static>(ctx: &egui::Context, run: impl FnOnce() -> Resul
 }
 
 impl App {
+    /// The focused thread's own directory (an isolated worker's worktree), else the project path.
+    fn git_dir(&self) -> Option<String> {
+        let st = self.core.lock();
+        let dir = self.thread.as_ref().and_then(|id| st.thread(id)).map(|t| thread_dir(&st, t)).filter(|d| !d.is_empty());
+        dir.or_else(|| self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.path.clone()))
+    }
+
     pub(super) fn update_git(&mut self, ctx: &egui::Context) {
-        let path = self.project_path();
+        let path = self.git_dir();
         if path != self.git_project {
             self.git_project = path;
             self.changes = None;
@@ -146,6 +153,10 @@ impl App {
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.label(RichText::new("Changes").font(medium(14.0)).color(p().text));
+                    let branch = self.focused.as_ref().and_then(|(_, t)| t.cwd.as_deref()).and_then(|c| std::path::Path::new(c).file_name());
+                    if let Some(name) = branch {
+                        ui.add(egui::Label::new(tag(&format!("leo/{}", name.to_string_lossy()))).truncate());
+                    }
                     if matches!(changes, Some(Ok(_))) {
                         let counts = format!(
                             "{} files · +{} −{}",
