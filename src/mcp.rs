@@ -794,7 +794,8 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
                 };
                 let isolate = v["isolate"].as_bool().unwrap_or(false);
                 let scout = v["scout"].as_bool().unwrap_or(false);
-                let pack = v["pack"].as_bool().unwrap_or(true);
+                // LEO_NO_PACK turns default packs off for the bench/eval A/B.
+                let pack = v["pack"].as_bool().unwrap_or(std::env::var_os("LEO_NO_PACK").is_none());
                 let task = v["task"].as_str().unwrap_or_default();
                 let (id, notices) = delegate(&c, &shared, &t, task, tier, provider, v["key"].as_str(), isolate, scout, pack)?;
                 for text in notices {

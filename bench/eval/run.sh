@@ -2,6 +2,7 @@
 # Routing eval: runs the real-provider `eval_*` tests (Sonnet lead, tiny repos) and writes bench/eval/results.md.
 # Each test prints one `EVAL {json}` line (task, expected tier, pass, worker turn_end events); temp dirs are gone by then.
 # Usage: bench/eval/run.sh   (spends real tokens; roughly cents per task)
+#        LEO_NO_PACK=1 bench/eval/run.sh   writes results-nopack.md with default context packs off
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
@@ -14,7 +15,7 @@ cargo test -- --ignored --test-threads=1 --nocapture eval_ >"$work/cargo.log" 2>
 grep -o 'EVAL {.*' "$work/cargo.log" | sed 's/^EVAL //' >"$work/evals.jsonl" || true
 [ "$status" -eq 0 ] || { echo "cargo test exited $status; tail of its log:" >&2; tail -n 40 "$work/cargo.log" >&2; }
 
-python3 -I - "$work/evals.jsonl" "$here/results.md" <<'PY'
+python3 -I - "$work/evals.jsonl" "$here/results${LEO_NO_PACK:+-nopack}.md" <<'PY'
 import datetime, json, sys
 
 src, dst = sys.argv[1:3]
@@ -64,5 +65,5 @@ out = [
 ]
 open(dst, "w").write("\n".join(out))
 PY
-cat "$here/results.md"
+cat "$here/results${LEO_NO_PACK:+-nopack}.md"
 exit "$status"
