@@ -250,12 +250,36 @@ impl App {
 
     pub(super) fn transcript(&mut self, ui: &mut Ui, t: &Thread) {
         ui.spacing_mut().item_spacing.y = 16.0;
+        let cache_id = ui.make_persistent_id(("row-heights", &t.id));
+        let mut rows: RowHeights = ui.data_mut(|d| d.remove_temp(cache_id)).unwrap_or_default();
+        let width = ui.available_width().round() as u32;
+        if rows.width != width {
+            rows.width = width;
+            rows.by_id.clear();
+        }
+        let view = ui.clip_rect();
+        let known = rows.known;
+        let (mut index, mut skipped, mut above) = (0, 0.0_f32, 0.0_f32);
         for run in t.items.chunk_by(|left, right| left.kind == Kind::Tool && right.kind == Kind::Tool) {
             let item = &run[0];
+            let first = index;
+            index += run.len();
+            let guess = if rows.n == 0 { 72.0 } else { rows.avg };
+            let estimate = rows.by_id.get(&item.id).copied().unwrap_or(guess);
+            let top = ui.cursor().min.y + skipped;
+            if top + estimate < view.top() - view.height() || top > view.bottom() + view.height() {
+                skipped += estimate;
+                continue;
+            }
+            if skipped > 0.0 {
+                ui.add_space(skipped);
+                skipped = 0.0;
+            }
+            let old = first < known;
             match &item.kind {
                 Kind::User => {
                     let width = (ui.available_width() * 0.86 - 24.0).max(0.0);
-                    let galley = ui.painter().layout(item.text.clone(), writing(15.0), arrive(ui, item, p().text), width);
+                    let galley = ui.painter().layout(item.text.clone(), writing(15.0), arrive(ui, item, p().text, old), width);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                             ui.set_width(galley.size().x.min(width));
@@ -266,7 +290,7 @@ impl App {
                 Kind::Assistant => {
                     // Markdown rows must be text height, or list bullets sit above their line.
                     let width = ui.available_width();
-                    let ink = arrive(ui, item, p().text);
+                    let ink = arrive(ui, item, p().text, old);
                     let message = ui.scope(|ui| {
                         ui.set_max_width(width);
                         ui.spacing_mut().interact_size.y = 20.0;
@@ -292,7 +316,7 @@ impl App {
                     );
                 }
                 Kind::Tool => {
-                    if run.len() >= 3 {
+                    let open = run.len() < 3 || {
                         let key = format!("tools:{}", item.id);
                         let caret = if self.expanded.contains(&key) { icon::CARET_DOWN } else { icon::CARET_RIGHT };
                         let button = egui::Button::new((
@@ -300,19 +324,19 @@ impl App {
                             RichText::new(format!("{} tool calls", run.len())).font(mono(12.0)).color(p().muted),
                         ))
                         .frame(false);
-                        if !self.toggle_expanded(&key, ui.add(button).clicked()) {
-                            continue;
+                        self.toggle_expanded(&key, ui.add(button).clicked())
+                    };
+                    if open {
+                        for (k, item) in run.iter().enumerate() {
+                            self.tool_row(ui, t.provider, item, first + k < known);
                         }
-                    }
-                    for item in run {
-                        self.tool_row(ui, t.provider, item);
                     }
                 }
                 Kind::Approval { answer, .. } => self.approval(ui, t, item, *answer),
                 Kind::Notice => {
                     let failed = t.status == Status::Failed;
                     let frame = if failed { Frame::new().inner_margin(Margin { left: 8, ..Default::default() }) } else { Frame::NONE };
-                    let ink = arrive(ui, item, p().muted);
+                    let ink = arrive(ui, item, p().muted, old);
                     let notice = frame.show(ui, |ui| ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap()));
                     if failed {
                         let rect = notice.response.rect;
@@ -321,7 +345,31 @@ impl App {
                 }
                 Kind::Child { thread } => self.child_card(ui, item, thread),
             }
+            let height = ui.cursor().min.y - top;
+            if top + height <= view.top() {
+                above += height - estimate;
+            }
+            if (height - estimate).abs() > 0.5 {
+                ui.ctx().request_repaint();
+            }
+            match rows.by_id.get_mut(&item.id) {
+                Some(h) => *h = height,
+                None => {
+                    rows.by_id.insert(item.id.clone(), height);
+                    rows.n += 1;
+                    rows.avg += (height - rows.avg) / rows.n as f32;
+                }
+            }
         }
+        if skipped > 0.0 {
+            ui.add_space(skipped);
+        }
+        // Rows measured above the viewport must not push what the reader is looking at; at the bottom, stick-to-bottom owns the offset.
+        if above.abs() > 0.5 && ui.cursor().min.y - view.bottom() > 2.0 {
+            ui.scroll_with_delta_animation(egui::vec2(0.0, -above), egui::style::ScrollAnimation::none());
+        }
+        rows.known = t.items.len();
+        ui.data_mut(|d| d.insert_temp(cache_id, rows));
         if t.busy() {
             self.working_row(ui, t);
         }
@@ -334,8 +382,8 @@ impl App {
         self.expanded.contains(key)
     }
 
-    fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item) {
-        let ink = arrive(ui, item, p().faint);
+    fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item, old: bool) {
+        let ink = arrive(ui, item, p().faint, old);
         let color = if tool_failed(provider, item) { p().bad } else { ink };
         let title = RichText::new(item.text.lines().next().unwrap_or("")).font(mono(12.0)).color(ink);
         let button = egui::Button::new((ico(tool_icon(&item.text)).color(color), title)).frame(false).truncate();
@@ -575,12 +623,22 @@ fn copy_button(ui: &mut Ui, item: &Item, area: egui::Rect) {
     }
 }
 
+/// Laid-out row heights for one thread at one column width; unmeasured rows are estimated by the mean.
+#[derive(Clone, Default)]
+struct RowHeights {
+    width: u32,
+    known: usize,
+    n: u32,
+    avg: f32,
+    by_id: std::collections::HashMap<String, f32>,
+}
+
 /// Fades a new item from the agent blue to its resting colour over 600 ms.
-fn arrive(ui: &Ui, item: &Item, to: Color32) -> Color32 {
+fn arrive(ui: &Ui, item: &Item, to: Color32, old: bool) -> Color32 {
     let now = ui.input(|i| i.time);
     let open = ui.data(|d| d.get_temp::<f64>(egui::Id::new("arrive-open"))).unwrap_or(f64::MAX);
     let id = ui.make_persistent_id(("arrive", &item.id));
-    let seen = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || if now <= open + 0.1 { f64::NEG_INFINITY } else { now }));
+    let seen = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || if old || now <= open + 0.1 { f64::NEG_INFINITY } else { now }));
     let t = ((now - seen) / 0.6) as f32;
     if t >= 1.0 {
         return to;
