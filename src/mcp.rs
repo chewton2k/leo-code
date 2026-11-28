@@ -249,6 +249,7 @@ fn result_of(core: &Core, id: &str, cap: usize) -> Value {
     let status = match t.status {
         Status::Running => "running",
         Status::WaitingApproval => "waiting_approval",
+        Status::Stopping => "stopping",
         Status::Idle => "done",
         Status::Failed => "failed",
         Status::Cancelled => "cancelled",

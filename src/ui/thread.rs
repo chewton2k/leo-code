@@ -46,14 +46,26 @@ impl App {
         if let Some(id) = &self.thread {
             self.core.ensure_loaded(id);
         }
-        let thread = self.thread.as_ref().and_then(|id| self.core.lock().thread(id).cloned());
-        self.header(ui, thread.as_ref());
+        {
+            let st = self.core.lock();
+            match self.thread.as_ref().and_then(|id| st.thread(id)) {
+                Some(t) if !matches!(&self.focused, Some((rev, f)) if f.id == t.id && *rev == t.rev) => {
+                    self.focused = Some((t.rev, t.clone()))
+                }
+                None => self.focused = None,
+                _ => {}
+            }
+        }
+        // Taken for the frame so drawing can borrow `self` mutably; put back below.
+        let focused = self.focused.take();
+        let thread = focused.as_ref().map(|(_, t)| t);
+        self.header(ui, thread);
         let composer_h = 112.0;
         let avail = ui.available_height() - composer_h - ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical().max_height(avail).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             column(ui, |ui| {
                 ui.add_space(24.0);
-                match &thread {
+                match thread {
                     Some(t) => self.transcript(ui, t),
                     None => {
                         ui.add_space(80.0);
@@ -65,7 +77,10 @@ impl App {
                 ui.add_space(16.0);
             });
         });
-        column(ui, |ui| self.composer(ui, thread.as_ref()));
+        column(ui, |ui| self.composer(ui, thread));
+        if self.focused.is_none() {
+            self.focused = focused;
+        }
     }
 
     pub(super) fn header(&mut self, ui: &mut Ui, t: Option<&Thread>) {
@@ -274,6 +289,7 @@ impl App {
                         let word = match status {
                             Status::Running => "running",
                             Status::WaitingApproval => "needs you",
+                            Status::Stopping => "stopping",
                             Status::Idle => "done",
                             Status::Failed => "failed",
                             Status::Cancelled => "cancelled",

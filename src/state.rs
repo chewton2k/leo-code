@@ -59,6 +59,8 @@ pub enum Status {
     Idle,
     Running,
     WaitingApproval,
+    /// Asked to stop; the provider has not confirmed yet.
+    Stopping,
     Failed,
     Cancelled,
 }
@@ -137,6 +139,23 @@ pub struct Thread {
     pub final_text: Option<String>,
     #[serde(default)]
     pub usage: Usage,
+    /// Bumped by every `send`; provider events from an older turn are dropped.
+    #[serde(default)]
+    pub turn: u64,
+    #[serde(default)]
+    pub archived: bool,
+    /// Messages typed while the thread was busy, sent in order when the turn ends.
+    #[serde(default)]
+    pub queue: Vec<String>,
+    /// Unix seconds of the last turn end, to tell whether the provider's prompt cache went cold.
+    #[serde(default)]
+    pub last_active: i64,
+    /// Prompt size of the latest model call (input + cache read + cache write).
+    #[serde(default)]
+    pub context_tokens: u64,
+    /// Bumped on every mutable access, so the UI re-clones a transcript only when it changed.
+    #[serde(skip)]
+    pub rev: u64,
     #[serde(skip)]
     pub items: Vec<Item>,
     /// Whether `items` holds the transcript; idle threads drop it to free memory and reload on demand.
@@ -154,12 +173,43 @@ impl Thread {
         self.parent.is_some()
     }
     pub fn busy(&self) -> bool {
-        matches!(self.status, Status::Running | Status::WaitingApproval)
+        matches!(self.status, Status::Running | Status::WaitingApproval | Status::Stopping)
+    }
+    /// Everything but the transcript, for lists drawn every frame.
+    pub fn summary(&self) -> Thread {
+        Thread {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            project: self.project.clone(),
+            parent: self.parent.clone(),
+            title: self.title.clone(),
+            provider: self.provider,
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            tier: self.tier.clone(),
+            status: self.status,
+            session: self.session.clone(),
+            depth: self.depth,
+            final_text: None,
+            usage: self.usage.clone(),
+            turn: self.turn,
+            archived: self.archived,
+            queue: self.queue.clone(),
+            last_active: self.last_active,
+            context_tokens: self.context_tokens,
+            rev: self.rev,
+            items: Vec::new(),
+            loaded: self.loaded,
+            touched: self.touched,
+        }
     }
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
+    /// Schema version of `state.json`.
+    #[serde(default)]
+    pub version: u32,
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
     /// Agent process groups this app started: (pid, start time from `ps -o lstart=`).
@@ -197,6 +247,33 @@ pub struct Settings {
     pub max_workers: usize,
     /// Codex plan percentage at which small and medium work moves to Claude; 0 never moves it.
     pub codex_fallback: u8,
+    pub claude: ProviderPrefs,
+    pub codex: ProviderPrefs,
+    /// Lead Claude threads ask for the 1-hour prompt cache instead of 5 minutes.
+    pub lead_cache_1h: bool,
+    /// Compact a long thread whose prompt cache went cold before sending to it.
+    pub compact_cold: bool,
+    /// Context size at which a cold thread is compacted first.
+    pub compact_tokens: u64,
+    /// Most provider processes leo runs at once; further delegations wait.
+    pub max_procs: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ProviderPrefs {
+    pub enabled: bool,
+    /// CLI to run instead of the one found on PATH.
+    pub path: String,
+    /// Model and effort a thread gets when the picker switches to this provider; empty is the CLI default.
+    pub model: String,
+    pub effort: String,
+}
+
+impl Default for ProviderPrefs {
+    fn default() -> Self {
+        ProviderPrefs { enabled: true, path: String::new(), model: String::new(), effort: String::new() }
+    }
 }
 
 impl Default for Settings {
@@ -210,6 +287,12 @@ impl Default for Settings {
             idle_minutes: 10,
             max_workers: 4,
             codex_fallback: 90,
+            claude: ProviderPrefs::default(),
+            codex: ProviderPrefs::default(),
+            lead_cache_1h: true,
+            compact_cold: true,
+            compact_tokens: 100_000,
+            max_procs: 10,
         }
     }
 }
@@ -217,6 +300,12 @@ impl Default for Settings {
 impl Settings {
     pub fn provider(&self) -> Provider {
         if self.model.starts_with("claude") { Provider::Claude } else { Provider::Codex }
+    }
+    pub fn prefs(&self, provider: Provider) -> &ProviderPrefs {
+        match provider {
+            Provider::Claude => &self.claude,
+            Provider::Codex => &self.codex,
+        }
     }
 }
 
@@ -233,7 +322,9 @@ impl State {
         self.threads.iter().find(|t| t.id == id)
     }
     pub fn thread_mut(&mut self, id: &str) -> Option<&mut Thread> {
-        self.threads.iter_mut().find(|t| t.id == id)
+        let t = self.threads.iter_mut().find(|t| t.id == id)?;
+        t.rev += 1;
+        Some(t)
     }
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)

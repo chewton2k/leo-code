@@ -76,7 +76,7 @@ impl App {
                 }
                 let (projects, threads): (Vec<Project>, Vec<Thread>) = {
                     let st = self.core.lock();
-                    (st.projects.clone(), st.threads.iter().map(|t| Thread { items: vec![], ..t.clone() }).collect())
+                    (st.projects.clone(), st.threads.iter().map(Thread::summary).collect())
                 };
                 let limits = self.core.lock().codex_limits.clone();
                 let footer = if limits.is_some() { 28.0 } else { 0.0 } + 40.0;

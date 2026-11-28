@@ -42,6 +42,8 @@ pub struct App {
     show_terminal: bool,
     expanded: HashSet<String>,
     md: egui_commonmark::CommonMarkCache,
+    /// The focused thread as of `rev`, re-cloned only when it changes.
+    focused: Option<(u64, Thread)>,
     changes: Option<Result<Vec<FileChange>, String>>,
     commit_msg: String,
     git_note: Option<Result<String, String>>,
@@ -87,6 +89,7 @@ impl App {
             show_terminal: false,
             expanded: HashSet::new(),
             md: Default::default(),
+            focused: None,
             changes: None,
             commit_msg: String::new(),
             git_note: None,
@@ -266,6 +269,7 @@ impl crate::driver::Host for App {
         let status = match t.map(|t| t.status) {
             Some(Status::Running) => "running",
             Some(Status::WaitingApproval) => "waiting",
+            Some(Status::Stopping) => "stopping",
             Some(Status::Idle) => "idle",
             Some(Status::Failed) => "failed",
             Some(Status::Cancelled) => "cancelled",
