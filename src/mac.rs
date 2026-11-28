@@ -14,7 +14,7 @@ mod imp {
             NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventMask, NSEventModifierFlags,
             NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
         };
-        use objc2_foundation::{NSArray, NSDictionary};
+        use objc2_foundation::NSDictionary;
         use std::ptr::NonNull;
         use std::sync::Once;
 
@@ -32,7 +32,7 @@ mod imp {
                         return event.as_ptr();
                     }
                     let board = NSPasteboard::generalPasteboard();
-                    if board.availableTypeFromArray(&NSArray::from_slice(&[NSPasteboardTypeString])).is_some() {
+                    if board.stringForType(NSPasteboardTypeString).is_some() {
                         return event.as_ptr();
                     }
                     board.dataForType(NSPasteboardTypePNG).or_else(|| {
