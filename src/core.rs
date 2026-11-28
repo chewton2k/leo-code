@@ -14,6 +14,7 @@ pub struct Core {
     pub(crate) claude: Mutex<HashMap<String, Arc<claude::Proc>>>,
     pub(crate) codex: Mutex<Option<Arc<codex::Server>>>,
     pub mcp: OnceLock<crate::mcp::Endpoint>,
+    focus: Mutex<Option<String>>,
 }
 
 impl Core {
@@ -29,8 +30,11 @@ impl Core {
         }
         for t in &mut st.threads {
             if t.busy() {
+                t.items = store.read_items(&t.id);
+                t.loaded = true;
                 t.status = Status::Failed;
                 t.items.push(Item::new(Kind::Notice, "leo closed during this turn. Send again to continue"));
+                store.save_items(&t.id, &t.items);
             }
         }
         store.save_meta(&st);
@@ -42,6 +46,7 @@ impl Core {
             claude: Mutex::new(HashMap::new()),
             codex: Mutex::new(None),
             mcp: OnceLock::new(),
+            focus: Mutex::new(None),
         });
         claude::start_reaper(&core);
         core
@@ -62,9 +67,55 @@ impl Core {
     pub fn edit(&self, thread: &str, f: impl FnOnce(&mut Thread)) {
         self.update(|st| {
             if let Some(t) = st.thread_mut(thread) {
+                t.touched = Some(std::time::Instant::now());
                 f(t)
             }
         });
+    }
+
+    fn save_thread(&self, t: &Thread) {
+        // An unloaded thread's items are empty in memory; writing them would erase its history.
+        if t.loaded {
+            self.store.save_items(&t.id, &t.items);
+        }
+    }
+
+    /// Load a thread's transcript from disk if it was dropped or never read.
+    pub fn ensure_loaded(&self, thread: &str) {
+        if self.lock().thread(thread).is_none_or(|t| t.loaded) {
+            return;
+        }
+        let items = self.store.read_items(thread);
+        self.update(|st| {
+            if let Some(t) = st.thread_mut(thread)
+                && !t.loaded
+            {
+                t.items = items;
+                t.loaded = true;
+                t.touched = Some(std::time::Instant::now());
+            }
+        });
+    }
+
+    pub fn set_focus(&self, thread: Option<&str>) {
+        let mut f = self.focus.lock().unwrap();
+        if f.as_deref() != thread {
+            *f = thread.map(str::to_string);
+        }
+    }
+
+    /// Drop transcripts of threads nobody is looking at and nothing is running in.
+    pub fn collect_garbage(&self, idle: Duration) {
+        let focus = self.focus.lock().unwrap().clone();
+        let mut st = self.lock();
+        let busy_parents: Vec<String> = st.threads.iter().filter(|t| t.busy()).filter_map(|t| t.parent.clone()).collect();
+        for t in &mut st.threads {
+            let idle_long = t.touched.is_none_or(|at| at.elapsed() >= idle);
+            if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !busy_parents.contains(&t.id) {
+                t.items = Vec::new();
+                t.loaded = false;
+            }
+        }
     }
 
     pub fn open_project(&self, path: &str) -> String {
@@ -101,6 +152,8 @@ impl Core {
                 final_text: None,
                 usage: Default::default(),
                 items: vec![],
+                loaded: true,
+                touched: Some(std::time::Instant::now()),
             });
             self.store.save_meta(st);
             id
@@ -112,6 +165,7 @@ impl Core {
         if text.is_empty() {
             return;
         }
+        self.ensure_loaded(thread);
         let mut provider = None;
         self.edit(thread, |t| {
             if t.busy() {
@@ -187,7 +241,7 @@ impl Core {
     pub fn checkpoint(&self, thread: &str) {
         let st = self.lock();
         if let Some(t) = st.thread(thread) {
-            self.store.save_items(&t.id, &t.items);
+            self.save_thread(t);
         }
         self.store.save_meta(&st);
     }
@@ -200,7 +254,7 @@ impl Core {
                     t.status = Status::Idle;
                 }
                 t.final_text = final_text;
-                self.store.save_items(&t.id, &t.items);
+                self.save_thread(t);
             }
             self.store.save_meta(st);
         });
@@ -214,7 +268,7 @@ impl Core {
                     t.status = Status::Failed;
                 }
                 finish_items(t);
-                self.store.save_items(&t.id, &t.items);
+                self.save_thread(t);
             }
             self.store.save_meta(st);
         });
@@ -253,7 +307,7 @@ impl Core {
         let pids = {
             let mut st = self.lock();
             for t in &mut st.threads {
-                self.store.save_items(&t.id, &t.items);
+                self.save_thread(t);
             }
             std::mem::take(&mut st.procs)
         };
@@ -346,5 +400,40 @@ fn sweep(procs: &[(u32, String)]) {
         if !started.is_empty() && start_time(*pid) == *started {
             kill_group(*pid);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn garbage_collection_keeps_history() {
+        let dir = std::env::temp_dir().join(format!("leo-gc-{}", uuid::Uuid::new_v4()));
+        let core = Core::new(Store::open(dir.clone()), || {});
+        let p = core.open_project("/tmp");
+        let idle = core.new_thread(&p, Provider::Claude, "claude-haiku-5-5", None);
+        let busy = core.new_thread(&p, Provider::Claude, "claude-haiku-5-5", None);
+        let shown = core.new_thread(&p, Provider::Claude, "claude-haiku-5-5", None);
+        for t in [&idle, &busy, &shown] {
+            core.edit(t, |x| x.items.push(Item::new(Kind::User, "hello")));
+            core.turn_done(t, None);
+        }
+        core.edit(&busy, |x| x.status = Status::Running);
+        core.set_focus(Some(&shown));
+        core.collect_garbage(Duration::ZERO);
+        {
+            let st = core.lock();
+            assert!(!st.thread(&idle).unwrap().loaded && st.thread(&idle).unwrap().items.is_empty());
+            assert!(st.thread(&busy).unwrap().loaded, "running threads stay in memory");
+            assert!(st.thread(&shown).unwrap().loaded, "the thread on screen stays in memory");
+        }
+        // Saving an unloaded thread must not erase its file; loading brings the history back.
+        core.turn_done(&idle, None);
+        core.store.flush();
+        core.ensure_loaded(&idle);
+        assert_eq!(core.lock().thread(&idle).unwrap().items.len(), 1);
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

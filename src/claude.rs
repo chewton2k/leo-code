@@ -6,6 +6,7 @@ use std::process::ChildStdin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 const IDLE_REAP: Duration = Duration::from_secs(600);
 
 pub struct Proc {
@@ -14,6 +15,8 @@ pub struct Proc {
     last_used: Mutex<Instant>,
     /// Text item currently being streamed, if any.
     streaming: Mutex<Option<String>>,
+    /// Set when the user stops the turn, so its error result reads as a stop.
+    stopping: std::sync::atomic::AtomicBool,
 }
 
 impl Proc {
@@ -90,6 +93,7 @@ fn ensure(core: &Arc<Core>, id: &str) -> Result<Arc<Proc>, String> {
         stdin: Mutex::new(child.stdin.take().ok_or("no stdin")?),
         last_used: Mutex::new(Instant::now()),
         streaming: Mutex::new(None),
+        stopping: Default::default(),
     });
     core.claude.lock().unwrap().insert(id.to_string(), proc.clone());
     let (core2, id2, proc2) = (core.clone(), id.to_string(), proc.clone());
@@ -132,6 +136,7 @@ pub fn send(core: &Arc<Core>, id: &str, text: &str) -> Result<(), String> {
 pub fn interrupt(core: &Arc<Core>, id: &str) {
     let p = core.claude.lock().unwrap().get(id).cloned();
     if let Some(p) = p {
+        p.stopping.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = p.write(
             &json!({"type": "control_request", "request_id": uuid::Uuid::new_v4().to_string(), "request": {"subtype": "interrupt"}}),
         );
@@ -229,7 +234,12 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             Ev::Result { text, error } => {
                 *proc.last_used.lock().unwrap() = Instant::now();
                 proc.streaming.lock().unwrap().take();
+                let stopped = proc.stopping.swap(false, std::sync::atomic::Ordering::Relaxed);
                 match error {
+                    Some(_) if stopped => {
+                        core.edit(id, |t| t.items.push(Item::new(Kind::Notice, "Stopped")));
+                        core.turn_done(id, text);
+                    }
                     Some(e) => core.turn_failed(id, &e),
                     None => core.turn_done(id, text),
                 }
@@ -340,22 +350,25 @@ pub fn start_reaper(core: &Arc<Core>) {
         loop {
             std::thread::sleep(Duration::from_secs(60));
             let Some(core) = weak.upgrade() else { return };
+            let limit = Duration::from_secs(core.lock().settings.idle_minutes.max(1) * 60);
             let idle: Vec<(String, u32)> = {
                 let st = core.lock();
                 core.claude
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|(id, p)| should_reap(p.last_used.lock().unwrap().elapsed(), st.thread(id).is_some_and(|t| t.busy())))
+                    .filter(|(id, p)| should_reap(p.last_used.lock().unwrap().elapsed(), limit, st.thread(id).is_some_and(|t| t.busy())))
                     .map(|(id, p)| (id.clone(), p.pid))
                     .collect()
             };
+            core.collect_garbage(Duration::from_secs(300));
+            crate::codex::reap_idle(&core, limit);
             for (id, pid) in idle {
                 // Re-check under both locks: a send may have reused this process since the snapshot.
                 let st = core.lock();
                 let mut map = core.claude.lock().unwrap();
                 let still_idle = map.get(&id).is_some_and(|p| {
-                    p.pid == pid && should_reap(p.last_used.lock().unwrap().elapsed(), st.thread(&id).is_some_and(|t| t.busy()))
+                    p.pid == pid && should_reap(p.last_used.lock().unwrap().elapsed(), limit, st.thread(&id).is_some_and(|t| t.busy()))
                 });
                 if still_idle {
                     map.remove(&id);
@@ -366,8 +379,8 @@ pub fn start_reaper(core: &Arc<Core>) {
     });
 }
 
-pub fn should_reap(idle_for: Duration, busy: bool) -> bool {
-    !busy && idle_for >= IDLE_REAP
+pub fn should_reap(idle_for: Duration, limit: Duration, busy: bool) -> bool {
+    !busy && idle_for >= limit
 }
 
 #[cfg(test)]
@@ -419,6 +432,8 @@ mod tests {
             final_text: None,
             usage: Default::default(),
             items: vec![],
+            loaded: true,
+            touched: None,
         };
         let a = args(&t, None, true);
         assert!(a.windows(2).any(|w| w == ["--resume", "s"]));
@@ -438,8 +453,8 @@ mod tests {
 
     #[test]
     fn reap_only_idle() {
-        assert!(should_reap(IDLE_REAP, false));
-        assert!(!should_reap(IDLE_REAP, true));
-        assert!(!should_reap(Duration::from_secs(5), false));
+        assert!(should_reap(IDLE_REAP, IDLE_REAP, false));
+        assert!(!should_reap(IDLE_REAP, IDLE_REAP, true));
+        assert!(!should_reap(Duration::from_secs(5), IDLE_REAP, false));
     }
 }

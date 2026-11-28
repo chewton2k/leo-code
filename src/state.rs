@@ -139,6 +139,11 @@ pub struct Thread {
     pub usage: Usage,
     #[serde(skip)]
     pub items: Vec<Item>,
+    /// Whether `items` holds the transcript; idle threads drop it to free memory and reload on demand.
+    #[serde(skip)]
+    pub loaded: bool,
+    #[serde(skip)]
+    pub touched: Option<std::time::Instant>,
 }
 
 impl Thread {
@@ -179,11 +184,30 @@ pub struct Settings {
     pub effort: String,
     /// "system", "light" or "dark".
     pub theme: String,
+    /// System notification when an agent finishes or needs you while leo is in the background.
+    pub notify: bool,
+    /// Keep the Mac awake while any agent works.
+    pub keep_awake: bool,
+    /// Close idle agent processes after this many minutes; their next message resumes them.
+    pub idle_minutes: u64,
+    /// Most workers one thread may run at once.
+    pub max_workers: usize,
+    /// Codex plan percentage at which small and medium work moves to Claude; 0 never moves it.
+    pub codex_fallback: u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { model: "claude-opus-5-5".into(), effort: "high".into(), theme: "system".into() }
+        Settings {
+            model: "claude-opus-5-5".into(),
+            effort: "high".into(),
+            theme: "system".into(),
+            notify: true,
+            keep_awake: true,
+            idle_minutes: 10,
+            max_workers: 4,
+            codex_fallback: 90,
+        }
     }
 }
 
@@ -309,6 +333,8 @@ mod tests {
                 final_text: None,
                 usage: Default::default(),
                 items: vec![],
+                loaded: true,
+                touched: None,
             });
         }
         assert_eq!(pick_name(&st, "other"), NAMES[0]);

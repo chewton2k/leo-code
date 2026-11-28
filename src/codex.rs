@@ -22,6 +22,8 @@ pub struct Server {
     /// codex threads loaded in this server process (resumed or started)
     loaded: Mutex<HashSet<String>>,
     models: OnceLock<HashMap<&'static str, String>>,
+    pid: u32,
+    last_used: Mutex<std::time::Instant>,
 }
 
 impl Server {
@@ -31,6 +33,7 @@ impl Server {
     }
 
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        *self.last_used.lock().unwrap() = std::time::Instant::now();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -58,6 +61,8 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         turns: Mutex::new(HashMap::new()),
         loaded: Mutex::new(HashSet::new()),
         models: OnceLock::new(),
+        pid,
+        last_used: Mutex::new(std::time::Instant::now()),
     });
     let (core2, srv) = (core.clone(), server.clone());
     std::thread::spawn(move || {
@@ -240,7 +245,20 @@ pub fn answer(core: &Arc<Core>, request: &str, allow: bool) {
     }
 }
 
+/// Stop the shared app-server when no Codex thread has used it for `idle`; the next send restarts
+/// it and resumes each thread from its saved id.
+pub fn reap_idle(core: &Arc<Core>, idle: Duration) {
+    let busy = core.lock().threads.iter().any(|t| t.provider == Provider::Codex && t.busy());
+    let mut slot = core.codex.lock().unwrap();
+    if !busy && slot.as_ref().is_some_and(|s| s.last_used.lock().unwrap().elapsed() >= idle) {
+        if let Some(s) = slot.take() {
+            crate::core::kill_group(s.pid);
+        }
+    }
+}
+
 fn dispatch(core: &Arc<Core>, srv: &Server, v: &Value) {
+    *srv.last_used.lock().unwrap() = std::time::Instant::now();
     // Response to one of our requests.
     if v.get("method").is_none() {
         if let Some(id) = v["id"].as_u64()
@@ -521,6 +539,8 @@ mod tests {
             final_text: None,
             usage: Default::default(),
             items: vec![],
+            loaded: true,
+            touched: None,
         };
         let c = thread_config(&t, None, &["rea".into()]);
         assert_eq!(c["mcp_servers"]["rea"]["enabled"], false);

@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub const MAX_DEPTH: u8 = 1;
-pub const MAX_LIVE_CHILDREN: usize = 4;
 const DEFAULT_TIER: &str = "medium";
 const RETURN_CAP: usize = 4000;
 const FINAL_CAP: usize = 16_000;
@@ -198,24 +197,25 @@ fn route<'a>(tier: &str, provider: Option<Provider>, codex_model: &'a str) -> Re
     })
 }
 
-fn use_claude_fallback(routed: Provider, forced: Option<Provider>, used_percent: Option<f64>) -> bool {
-    routed == Provider::Codex && forced.is_none() && used_percent.is_some_and(|used| used >= 90.0)
+fn use_claude_fallback(routed: Provider, forced: Option<Provider>, used_percent: Option<f64>, threshold: u8) -> bool {
+    threshold > 0 && routed == Provider::Codex && forced.is_none() && used_percent.is_some_and(|used| used >= threshold as f64)
 }
 
 pub fn delegate(core: &Arc<Core>, parent: &str, task: &str, tier: &str, provider: Option<Provider>) -> Result<String, String> {
     if task.trim().is_empty() {
         return Err("task is empty".into());
     }
-    let (project, used_percent) = {
+    let (project, used_percent, threshold) = {
         let st = core.lock();
         let p = st.thread(parent).ok_or("parent thread is gone")?;
         if p.is_worker() || p.depth >= MAX_DEPTH {
             return Err(format!("workers cannot delegate further (depth limit {MAX_DEPTH})"));
         }
-        if st.children(parent).filter(|c| c.busy()).count() >= MAX_LIVE_CHILDREN {
-            return Err(format!("at most {MAX_LIVE_CHILDREN} workers can run at once; wait for one first"));
+        let max_workers = st.settings.max_workers.max(1);
+        if st.children(parent).filter(|c| c.busy()).count() >= max_workers {
+            return Err(format!("at most {max_workers} workers can run at once; wait for one first"));
         }
-        (p.project.clone(), st.codex_limits.as_ref().map(|limits| limits.used_percent))
+        (p.project.clone(), st.codex_limits.as_ref().map(|limits| limits.used_percent), st.settings.codex_fallback)
     };
     let resolved_model = match (tier, provider) {
         ("small", None | Some(Provider::Codex)) => codex_model(core, "small"),
@@ -224,7 +224,7 @@ pub fn delegate(core: &Arc<Core>, parent: &str, task: &str, tier: &str, provider
         _ => "default".into(),
     };
     let (prov, model, effort) = route(tier, provider, &resolved_model)?;
-    let (prov, model, effort) = if use_claude_fallback(prov, provider, used_percent) {
+    let (prov, model, effort) = if use_claude_fallback(prov, provider, used_percent, threshold) {
         route(tier, Some(Provider::Claude), &resolved_model)?
     } else {
         (prov, model, effort)
@@ -450,11 +450,12 @@ mod tests {
     #[test]
     fn codex_quota_fallback_respects_provider_override() {
         use Provider::{Claude, Codex};
-        assert!(use_claude_fallback(Codex, None, Some(90.0)));
-        assert!(!use_claude_fallback(Codex, None, Some(89.9)));
-        assert!(!use_claude_fallback(Codex, None, None));
-        assert!(!use_claude_fallback(Codex, Some(Codex), Some(100.0)));
-        assert!(!use_claude_fallback(Claude, None, Some(100.0)));
+        assert!(use_claude_fallback(Codex, None, Some(90.0), 90));
+        assert!(!use_claude_fallback(Codex, None, Some(89.9), 90));
+        assert!(!use_claude_fallback(Codex, None, None, 90));
+        assert!(!use_claude_fallback(Codex, Some(Codex), Some(100.0), 90));
+        assert!(!use_claude_fallback(Claude, None, Some(100.0), 90));
+        assert!(!use_claude_fallback(Codex, None, Some(100.0), 0), "0 turns the fallback off");
     }
 
     #[test]
@@ -504,7 +505,7 @@ mod tests {
         assert!(e.contains("depth limit"), "{e}");
         assert!(run(&c, &t, "return leo.delegate({task: 'x', tier: 'huge'})").unwrap_err().contains("unknown tier"));
         assert!(run(&c, &t, "return leo.status('someone-else')").unwrap_err().contains("not one of your workers"));
-        for _ in 0..MAX_LIVE_CHILDREN {
+        for _ in 0..Settings::default().max_workers {
             let child = c.new_thread(&project, Provider::Codex, "default", Some(&t));
             c.edit(&child, |x| x.status = Status::Running);
         }

@@ -64,14 +64,16 @@ impl Store {
         }
     }
 
+    /// Thread metadata only; transcripts load on demand with `read_items`.
     pub fn load(&self) -> State {
-        let mut st: State = fs::read(self.dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        for t in &mut st.threads {
-            if let Ok(f) = fs::File::open(self.thread_path(&t.id)) {
-                t.items = BufReader::new(f).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Item>(&l).ok()).collect();
-            }
+        fs::read(self.dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn read_items(&self, thread: &str) -> Vec<Item> {
+        match fs::File::open(self.thread_path(thread)) {
+            Ok(f) => BufReader::new(f).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Item>(&l).ok()).collect(),
+            Err(_) => vec![],
         }
-        st
     }
 
     pub fn save_meta(&self, st: &State) {
@@ -136,14 +138,18 @@ mod tests {
             final_text: None,
             usage: Default::default(),
             items: vec![Item::new(Kind::User, "hi"), Item::new(Kind::Approval { request: "7".into(), answer: Some(true) }, "Run")],
+            loaded: true,
+            touched: None,
         });
         store.save_meta(&st);
         store.save_items("t", &st.threads[0].items);
         store.flush();
         let back = store.load();
         assert_eq!(back.threads[0].session.as_deref(), Some("s1"));
-        assert_eq!(back.threads[0].items.len(), 2);
-        assert_eq!(back.threads[0].items[1].kind, Kind::Approval { request: "7".into(), answer: Some(true) });
+        assert!(back.threads[0].items.is_empty(), "transcripts load lazily");
+        let items = store.read_items("t");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].kind, Kind::Approval { request: "7".into(), answer: Some(true) });
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -17,6 +17,8 @@ pub struct App {
     model: String,
     effort: String,
     show_settings: bool,
+    shown: Option<String>,
+    changes_at: std::time::Instant,
     providers: Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>,
     terminal_cmd: Option<String>,
     focus_composer: bool,
@@ -56,6 +58,8 @@ impl App {
             model: settings.model.clone(),
             effort: settings.effort.clone(),
             show_settings: false,
+            shown: None,
+            changes_at: std::time::Instant::now(),
             providers: Default::default(),
             terminal_cmd: None,
             focus_composer: true,
@@ -213,6 +217,7 @@ impl App {
 
     fn refresh_changes(&mut self) {
         self.changes = self.project_path().map(|p| crate::git::changes(&p));
+        self.changes_at = std::time::Instant::now();
     }
 }
 
@@ -311,6 +316,10 @@ impl eframe::App for App {
         self.shortcuts(&ctx);
         self.sidebar(ui);
         if self.show_changes {
+            // Agents change files under us; re-read at most every 2 s while the panel is open.
+            if self.changes_at.elapsed() > std::time::Duration::from_secs(2) {
+                self.refresh_changes();
+            }
             self.changes_panel(ui);
         }
         if self.show_terminal {
@@ -376,6 +385,21 @@ fn window_drag(ui: &Ui, resp: &egui::Response) {
     if resp.double_clicked() {
         let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+    }
+}
+
+/// One line icon per kind of tool call, from its summary line ("Bash cargo test", "$ ls", "leo.leo_run").
+fn tool_icon(summary: &str) -> &'static str {
+    let first = summary.split_whitespace().next().unwrap_or("");
+    match first {
+        "$" | "Bash" => icon::TERMINAL,
+        "Read" | "NotebookRead" => icon::FILE_TEXT,
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => icon::PENCIL_SIMPLE,
+        "Grep" | "Glob" | "ToolSearch" | "Search" => icon::MAGNIFYING_GLASS,
+        "WebFetch" | "WebSearch" => icon::GLOBE,
+        f if f.contains("leo_run") || f.starts_with("leo.") => icon::GIT_FORK,
+        f if f.starts_with("mcp__") || f.contains('.') => icon::PLUG,
+        _ => icon::FILE_TEXT,
     }
 }
 
@@ -624,6 +648,16 @@ impl App {
             });
             return;
         };
+        if self.shown != self.thread {
+            // A different transcript: drop caches that belonged to the old one.
+            self.md = Default::default();
+            self.expanded.clear();
+            self.shown = self.thread.clone();
+            self.core.set_focus(self.thread.as_deref());
+        }
+        if let Some(id) = &self.thread {
+            self.core.ensure_loaded(id);
+        }
         let thread = self.thread.as_ref().and_then(|id| self.core.lock().thread(id).cloned());
         self.header(ui, thread.as_ref());
         let composer_h = 112.0;
@@ -652,20 +686,7 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
-                let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
-                ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate());
-                if let Some(t) = t {
-                    let emoji = t.name.split(' ').next().unwrap_or("");
-                    ui.label(RichText::new(emoji).size(14.0).color(p().muted)).on_hover_text(&t.name);
-                    let model = model_label(&self.core.lock(), &t.model);
-                    ui.add(provider_logo(t.provider, 13.0)).on_hover_text(t.provider.name());
-                    ui.label(tag(&format!("{model} · {}", effort_label(t.effort.as_deref().unwrap_or("default")))));
-                    let u = &t.usage;
-                    if u.input + u.cached + u.output > 0 {
-                        let s = format!("{} in · {} cached · {} out", compact(u.input), compact(u.cached), compact(u.output));
-                        ui.label(tag(&s)).on_hover_text("Tokens billed for this thread");
-                    }
-                }
+                // Right side first so the title truncates instead of running under the buttons.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", self.show_terminal).clicked() {
                         self.show_terminal = !self.show_terminal;
@@ -679,6 +700,30 @@ impl App {
                     if toggle_button(ui, icon::GIT_DIFF, &format!("Changes{counts}"), self.show_changes).clicked() {
                         self.toggle_changes();
                     }
+                    ui.add_space(16.0);
+                    if let Some(t) = t {
+                        let u = &t.usage;
+                        if u.input + u.cached + u.output > 0 {
+                            ui.label(tag(&format!("{} tokens", compact(u.input + u.cached + u.output)))).on_hover_text(format!(
+                                "Billed for this thread: {} in, {} read from cache, {} out over {} turns",
+                                compact(u.input),
+                                compact(u.cached),
+                                compact(u.output),
+                                u.turns
+                            ));
+                        }
+                        let model = model_label(&self.core.lock(), &t.model);
+                        ui.label(tag(&format!("{model} · {}", effort_label(t.effort.as_deref().unwrap_or("default")))));
+                        ui.add(provider_logo(t.provider, 13.0)).on_hover_text(t.provider.name());
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if let Some(t) = t {
+                            let emoji = t.name.split(' ').next().unwrap_or("");
+                            ui.label(RichText::new(emoji).size(14.0).color(p().muted)).on_hover_text(&t.name);
+                        }
+                        let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
+                        ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate());
+                    });
                 });
             });
         });
@@ -723,7 +768,7 @@ impl App {
                     let open = self.expanded.contains(&item.id);
                     let resp = ui
                         .horizontal(|ui| {
-                            let ic = if item.text.starts_with('$') { icon::TERMINAL } else { icon::FILE_TEXT };
+                            let ic = tool_icon(&item.text);
                             ui.label(ico(ic).color(p().faint));
                             ui.add(
                                 egui::Label::new(RichText::new(item.text.lines().next().unwrap_or("")).font(mono(12.0)).color(p().faint))
@@ -818,6 +863,7 @@ impl App {
     }
 
     fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
+        self.core.ensure_loaded(child);
         let c = self.core.lock().thread(child).map(|c| {
             let latest = c
                 .items
@@ -834,20 +880,12 @@ impl App {
             ui.spacing_mut().interact_size.y = 20.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(ico(icon::GIT_FORK).color(p().muted));
-                let (emoji, name) = c.as_ref().map_or(("", ""), |(.., name)| name.split_once(' ').unwrap_or(("", name)));
-                if !emoji.is_empty() {
-                    ui.label(RichText::new(emoji).color(p().muted));
-                }
-                ui.add(egui::Label::new(RichText::new(&item.text).color(p().text)).truncate());
-                if !name.is_empty() {
-                    ui.label(tag(name));
-                }
+                // Status on the right first, so a long task line truncates instead of overlapping it.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some((color, status, ..)) = &c {
                         let word = match status {
                             Status::Running => "running",
-                            Status::WaitingApproval => "needs approval",
+                            Status::WaitingApproval => "needs you",
                             Status::Idle => "done",
                             Status::Failed => "failed",
                             Status::Cancelled => "cancelled",
@@ -855,7 +893,16 @@ impl App {
                         ui.label(tag(word));
                         dot(ui, *color);
                     }
-                    ui.label(tag(&item.detail));
+                    let (emoji, name) = c.as_ref().map_or(("", ""), |(.., name)| name.split_once(' ').unwrap_or(("", name)));
+                    ui.add_space(8.0);
+                    ui.label(tag(&format!("{name} · {}", item.detail)));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(ico(icon::GIT_FORK).color(p().muted));
+                        if !emoji.is_empty() {
+                            ui.label(RichText::new(emoji).color(p().muted));
+                        }
+                        ui.add(egui::Label::new(RichText::new(&item.text).color(p().text)).truncate());
+                    });
                 });
             });
             if let Some((_, _, latest, _)) = &c
@@ -1009,7 +1056,7 @@ impl App {
                     }
                     None => vec![],
                 };
-                let footer_h = 96.0;
+                let footer_h = 140.0;
                 egui::ScrollArea::vertical().max_height(ui.available_height() - footer_h).auto_shrink(false).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if files.is_empty() {
@@ -1068,7 +1115,7 @@ impl App {
                         Some(Provider::Codex) => Provider::Claude,
                         _ => Provider::Codex,
                     };
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         let label = format!("Commit {} file{}", files.len(), if files.len() == 1 { "" } else { "s" });
                         let commit = ui.add_enabled(!files.is_empty(), primary_button(&label));
                         self.hot.insert("commit", commit.rect);
@@ -1087,17 +1134,25 @@ impl App {
                         {
                             self.git_note = Some(crate::git::create_pr(&p));
                         }
-                        let label = format!("Review with {}", if other == Provider::Codex { "Codex" } else { "Claude" });
-                        let review = ui.add(egui::Button::new(label));
-                        self.hot.insert("review", review.rect);
-                        if review.clicked()
-                            && let Some(project) = self.project.clone()
-                        {
-                            let id = self.core.new_thread(&project, other, "default", None);
-                            self.core.send(&id, REVIEW_PROMPT);
-                            self.thread = Some(id);
-                        }
                     });
+                    let label = format!("Review with {}", if other == Provider::Codex { "Codex" } else { "Claude" });
+                    let review = ui.add_enabled(
+                        !files.is_empty(),
+                        egui::Button::new((provider_logo(other, 14.0), label)).min_size(egui::vec2(ui.available_width(), 28.0)),
+                    );
+                    self.hot.insert("review", review.rect);
+                    if review.clicked()
+                        && let Some(project) = self.project.clone()
+                    {
+                        let model = match other {
+                            Provider::Claude => "claude-sonnet-5-5".to_string(),
+                            Provider::Codex => crate::codex::codex_model(&self.core, "mid"),
+                        };
+                        let id = self.core.new_thread(&project, other, &model, None);
+                        self.core.edit(&id, |t| t.effort = Some("medium".into()));
+                        self.core.send(&id, REVIEW_PROMPT);
+                        self.thread = Some(id);
+                    }
                     if let Some(note) = &self.git_note {
                         let (text, color) = match note {
                             Ok(t) => (t.as_str(), p().muted),
