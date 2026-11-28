@@ -235,12 +235,20 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
 fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, graph: Option<Value>, compact_at: Option<u64>, user_servers: &[String]) -> Value {
     let mut p = json!({
         "cwd": cwd,
-        // Commands run in Codex's workspace-write OS sandbox without asking; Codex asks only to
-        // leave the sandbox, and leo always shows that to the user.
+        // Commands run in Codex's OS sandbox without asking; Codex asks only to leave the sandbox,
+        // and leo always shows that to the user.
         "approvalPolicy": "on-request",
-        "sandbox": if t.scout { "read-only" } else { "workspace-write" },
         "config": thread_config(t, mcp, user_servers, graph),
     });
+    // A permission profile instead of the plain sandbox mode, so it can also keep agent config
+    // read-only (a Codex-written .claude/settings.json would run hooks outside any sandbox in a
+    // Claude thread) and hide leo's MCP tokens. The profile does not protect .git on its own.
+    let mut files = json!({":project_roots": {".git": "read", ".codex": "read", ".agents": "read", ".claude": "read"}});
+    if let Some(m) = mcp {
+        files[m.dir().to_string_lossy().as_ref()] = json!("none");
+    }
+    p["config"]["default_permissions"] = json!("leo");
+    p["config"]["permissions"] = json!({"leo": {"extends": if t.scout { ":read-only" } else { ":workspace" }, "filesystem": files}});
     if t.model != "default" {
         p["model"] = json!(t.model);
     }
@@ -1593,10 +1601,14 @@ mod tests {
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(t.status == Status::Running && t.items.iter().any(|i| i.text.contains("read-only")));
-        assert_eq!(thread_params(t, "/tmp", None, None, None, &[])["sandbox"], "read-only");
+        assert_eq!(thread_params(t, "/tmp", None, None, None, &[])["config"]["permissions"]["leo"]["extends"], ":read-only");
         let mut plain = t.clone();
         plain.scout = false;
-        assert_eq!(thread_params(&plain, "/tmp", None, None, None, &[])["sandbox"], "workspace-write");
+        let p = thread_params(&plain, "/tmp", None, None, None, &[]);
+        assert_eq!(p["config"]["default_permissions"], "leo");
+        assert_eq!(p["config"]["permissions"]["leo"]["extends"], ":workspace");
+        assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".claude"], "read");
+        assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".git"], "read");
     }
 
     #[test]

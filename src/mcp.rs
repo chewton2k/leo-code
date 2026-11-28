@@ -55,6 +55,11 @@ impl Endpoint {
         self.tokens.lock().unwrap().retain(|_, id| id != thread && !workers.contains(id));
     }
 
+    /// Folder holding the Claude MCP config files, which carry bearer tokens; agents are denied reads here.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
     fn token_for(&self, thread: &str) -> String {
         let mut map = self.tokens.lock().unwrap();
         if let Some((tok, _)) = map.iter().find(|(_, t)| *t == thread) {
@@ -73,6 +78,8 @@ impl Endpoint {
     pub fn claude_config_file(&self, thread: &str, leo: bool, graph: Option<Value>) -> Result<std::path::PathBuf, String> {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        // A fresh token per spawn, so one read during an earlier spawn's short file lifetime is useless now.
+        self.tokens.lock().unwrap().retain(|_, id| id != thread);
         let leo = leo.then(|| json!({"type": "http", "url": self.url(), "headers": {"Authorization": format!("Bearer {}", self.token_for(thread))}}));
         let cfg = claude_mcp_json(leo, graph);
         std::fs::DirBuilder::new()
@@ -1269,7 +1276,13 @@ mod tests {
         let worker: Value = serde_json::from_str(&text(false)).unwrap();
         assert_eq!(worker["mcpServers"], json!({"codegraph": graph}));
         let lead: Value = serde_json::from_str(&text(true)).unwrap();
-        assert!(lead["mcpServers"]["leo"]["headers"]["Authorization"].as_str().unwrap().starts_with("Bearer "));
+        let first = lead["mcpServers"]["leo"]["headers"]["Authorization"].as_str().unwrap().to_string();
+        assert!(first.starts_with("Bearer "));
+        let again: Value = serde_json::from_str(&text(true)).unwrap();
+        let second = again["mcpServers"]["leo"]["headers"]["Authorization"].as_str().unwrap();
+        let endpoint = c.mcp.get().unwrap();
+        assert!(first != second && endpoint.thread_for(Some(&first)).is_none(), "a respawn must retire the earlier token");
+        assert_eq!(endpoint.thread_for(Some(second)).as_deref(), Some("w"));
     }
 
     #[test]

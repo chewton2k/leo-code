@@ -41,7 +41,7 @@ fn write_line(w: &mut ChildStdin, v: &Value) -> Result<(), String> {
     writeln!(w, "{v}").and_then(|_| w.flush()).map_err(|e| format!("Claude stopped accepting input: {e}"))
 }
 
-pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, rtk: bool) -> Vec<String> {
+pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, token_dir: Option<&std::path::Path>, rtk: bool) -> Vec<String> {
     let mut a: Vec<String> = [
         "-p",
         "--input-format",
@@ -73,6 +73,11 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     // Bash runs in Claude's OS sandbox (writes confined to the project); every command still
     // reaches leo, which answers in Auto mode unless crate::gate flags it.
     let mut settings = json!({"sandbox": {"enabled": true, "autoAllowBashIfSandboxed": false}});
+    if let Some(dir) = token_dir {
+        // Leads' MCP tokens live here; a Read deny also binds sandboxed Bash, so no thread can act as another.
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        settings["permissions"] = json!({"deny": [format!("Read(/{}/**)", dir.display())]});
+    }
     if let Some(effort) = &t.effort {
         a.extend(["--effort".into(), effort.clone()]);
     }
@@ -127,7 +132,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         Some(m) if !t.is_worker() || graph.is_some() => Some(m.claude_config_file(id, !t.is_worker(), graph)?),
         _ => None,
     };
-    let a = args(&t, &prefs, cfg.as_deref(), crate::env::resolve("rtk", "").is_some());
+    let a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), crate::env::resolve("rtk", "").is_some());
     let (mut child, stderr) = spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())])?;
     core.log_event("proc_spawn", id, json!({"program": "claude", "pid": child.id()}));
     let stdout = child.stdout.take().ok_or("no stdout")?;
@@ -146,10 +151,14 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         }
         active
     };
-    let (core2, id2, proc2) = (core.clone(), id.to_string(), proc.clone());
+    let (core2, id2, proc2, mut token_file) = (core.clone(), id.to_string(), proc.clone(), cfg);
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                // Claude has read its MCP config by the time it reports init; the token stays only in its memory.
+                if v["type"] == "system" && v["subtype"] == "init" && let Some(path) = token_file.take() {
+                    let _ = std::fs::remove_file(path);
+                }
                 handle(&core2, &id2, &proc2, &v);
             }
         }
@@ -943,7 +952,7 @@ mod tests {
 
     #[test]
     fn worker_args_are_lean() {
-        let a = args(&worker(), &Settings::default(), None, true);
+        let a = args(&worker(), &Settings::default(), None, None, true);
         assert!(!a.contains(&"--mcp-config".to_string()));
         assert!(a.windows(2).any(|w| w == ["--resume", "s"]));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
@@ -965,16 +974,18 @@ mod tests {
         let mut scout = worker();
         scout.scout = true;
         assert_eq!(denied(&scout).as_deref(), Some("Write,Edit,MultiEdit,NotebookEdit"));
-        let a = args(&scout, &Settings::default(), None, true);
+        let a = args(&scout, &Settings::default(), None, None, true);
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert!(settings.get("hooks").is_none());
     }
 
     #[test]
     fn worker_with_a_config_still_ignores_user_servers() {
-        let a = args(&worker(), &Settings::default(), Some(std::path::Path::new("/tmp/graph.json")), false);
+        let a = args(&worker(), &Settings::default(), Some(std::path::Path::new("/tmp/graph.json")), Some(std::path::Path::new("/leo-tokens")), false);
         assert!(a.windows(2).any(|w| w == ["--mcp-config", "/tmp/graph.json"]));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
+        let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
+        assert_eq!(settings["permissions"]["deny"], json!(["Read(//leo-tokens/**)"]));
     }
 
     fn live_proc(core: &Core, id: &str, ready: bool) -> (Arc<Proc>, std::io::PipeReader) {
@@ -1126,7 +1137,7 @@ mod tests {
         let mut t = worker();
         t.parent = None;
         let mut prefs = Settings { lead_cache_1h: true, compact_cold: true, ..Settings::default() };
-        let a = args(&t, &prefs, None, true);
+        let a = args(&t, &prefs, None, None, true);
         assert!(!a.contains(&"--strict-mcp-config".to_string()));
         assert!(a.windows(2).any(|w| w == ["--effort", "medium"]));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
@@ -1134,7 +1145,7 @@ mod tests {
         assert_eq!(settings["idleCompaction"], true);
         prefs.lead_cache_1h = false;
         prefs.compact_cold = false;
-        let a = args(&t, &prefs, None, true);
+        let a = args(&t, &prefs, None, None, true);
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert!(settings.get("promptCacheTtl").is_none());
         assert_eq!(settings["idleCompaction"], false);
