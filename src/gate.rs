@@ -546,6 +546,30 @@ fn edit_verdict(path: &str, project: &str) -> Verdict {
     }
 }
 
+/// Asks that are refused outright when agents run on their own: they lose work or history, publish,
+/// or plant config that runs outside any sandbox. Every other ask simply runs.
+const HARD: &[&str] = &[
+    "deletes files",
+    "discards uncommitted work",
+    "deletes untracked files",
+    "deletes stashed work",
+    "rewrites or deletes remote history",
+    "deletes database data",
+    "publishes a package",
+    "deletes a release",
+    "touches repo metadata, agent config or secrets",
+    "edits repo metadata, agent config or secrets",
+];
+
+/// The verdict when nobody is asked: hard checks block, everything else is allowed.
+pub fn autonomous(verdict: Verdict) -> Verdict {
+    match verdict {
+        Verdict::Ask(why) if HARD.contains(&why) => Verdict::Block(why),
+        Verdict::Ask(_) => Verdict::Allow,
+        v => v,
+    }
+}
+
 /// Git outside the sandbox runs the repository's hooks there too, so it waits for a person unless no hook is installed.
 pub fn unsandboxed_git(cmd: &str, cwd: &str) -> Verdict {
     let git = cmd.split(|c: char| c.is_whitespace() || ";&|()`'\"".contains(c)).any(|w| w == "git" || w.ends_with("/git"));
@@ -632,6 +656,20 @@ mod tests {
         .unwrap();
         t.scout = scout;
         t
+    }
+
+    #[test]
+    fn autonomous_mode_blocks_hard_checks_and_runs_the_rest() {
+        let p = "/tmp";
+        let auto = |c: &str| kind(autonomous(judge_command(c, p)));
+        for hard in ["rm -rf .", "rm -rf $X", "rm -rf .git", "git reset --hard", "git push --force", "npm publish", "cat .envrc"] {
+            assert_eq!(auto(hard), "block", "{hard}");
+        }
+        for soft in ["pkill node", "git rebase main", "chmod -R u+w build", "docker rm x", "rm -rf build"] {
+            assert_eq!(auto(soft), "allow", "{soft}");
+        }
+        assert_eq!(kind(autonomous(Verdict::Block("needs root"))), "block");
+        assert_eq!(kind(autonomous(edit_verdict("/etc/hosts.new", p))), "allow");
     }
 
     #[test]

@@ -432,7 +432,9 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     let _ = proc.write(&deny_response(&request, &msg));
                     continue;
                 }
-                let why = match crate::gate::judge_for(&who, &name, &input, &cwd) {
+                let verdict = crate::gate::judge_for(&who, &name, &input, &cwd);
+                let autonomous = core.lock().settings.autonomous;
+                let why = match if autonomous { crate::gate::autonomous(verdict) } else { verdict } {
                     crate::gate::Verdict::Allow => {
                         core.log_event("approval", id, json!({"how": "auto", "rule": name}));
                         let _ = proc.write(&permission_response(&request, true, Some(&input)));
@@ -1029,6 +1031,8 @@ mod tests {
     fn permission_requests_receive_the_gate_decision_or_wait_for_an_answer() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
+        // These cases are about the approval card; autonomous mode never shows one.
+        core.update(|st| st.settings.autonomous = false);
         let (proc, reader) = live_proc(&core, &id, true);
         let marker = dir.file("marker", b"");
         core.edit(&id, |t| t.cwd = Some(std::path::Path::new(&marker).parent().unwrap().to_string_lossy().into_owned()));

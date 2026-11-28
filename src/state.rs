@@ -412,6 +412,8 @@ pub struct Settings {
     pub auto_compact_workers: bool,
     /// Most provider processes leo runs at once; further delegations wait.
     pub max_procs: usize,
+    /// Nothing waits for a person: hard checks block, every other ask runs.
+    pub autonomous: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -453,6 +455,7 @@ impl Default for Settings {
             auto_compact_pct: 0,
             auto_compact_workers: true,
             max_procs: 10,
+            autonomous: true,
         }
     }
 }

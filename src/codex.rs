@@ -970,6 +970,8 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     ("Edit files", truncate(&detail, 8192), verdict, "file edit")
                 }
             };
+            let autonomous = core.lock().settings.autonomous;
+            let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
             if verdict == Verdict::Allow {
                 core.log_event("approval", id, json!({"how": "auto", "rule": auto_rule}));
                 answer(srv, &request, !stopping);
@@ -1441,6 +1443,8 @@ mod tests {
         use std::os::unix::fs::symlink;
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
+        // These cases are about the approval card; autonomous mode never shows one.
+        core.update(|st| st.settings.autonomous = false);
         let repo = Path::new(&dir.file("marker", b"")).with_file_name("repo");
         std::fs::create_dir(&repo).unwrap();
         assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
@@ -1521,6 +1525,8 @@ mod tests {
         let run = |started: Option<Value>, ask: Value| {
             let dir = TestDir::new();
             let (core, id) = thread(&dir);
+            // These cases are about the approval card; autonomous mode never shows one.
+            core.update(|st| st.settings.autonomous = false);
             let (srv, reader) = fake_server();
             bound_turn(&core, &srv, &id);
             let sent: Vec<Value> = started.into_iter().chain([ask]).collect();
