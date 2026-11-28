@@ -99,6 +99,12 @@ jobs:
           codesign --force --deep --sign - target/leo.app
           codesign --verify --deep --strict target/leo.app
           tar -czf "dist/$ASSET" -C target leo.app
+          cp scripts/install.sh dist/install.sh
+      - name: Try the installer in a throwaway folder
+        if: steps.bump.outputs.sha != ''
+        run: |
+          LEO_APPLICATIONS_DIR="$RUNNER_TEMP/Applications" LEO_INSTALL_ARCHIVE="dist/$ASSET" sh dist/install.sh
+          codesign --verify --deep --strict "$RUNNER_TEMP/Applications/leo.app"
       - name: Sign the archive and write the update manifest
         if: steps.bump.outputs.sha != ''
         env:
@@ -125,3 +131,4 @@ jobs:
           files: |
             dist/${{ env.ASSET }}
             dist/latest.json
+            dist/install.sh
