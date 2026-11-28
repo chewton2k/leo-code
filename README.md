@@ -108,7 +108,7 @@ Release build, Apple M3 Pro, 18 GB, macOS 27.3, 2026-11-28. Reproduce with `scri
 | Idle memory, Activity Monitor "Memory" (phys_footprint) | 71–73 MB (103 MB RSS) |
 | A 3,000-message thread open | about the same as idle; only visible messages are drawn |
 
-Each running agent is a `claude` process (one per active Claude thread) or a thread on one shared `codex app-server`; those processes cost what the CLIs cost, typically 170–270 MB each for Claude Code, and leo closes idle ones after the time set in Settings. While an agent is working, leo repaints for the activity indicator, so its own footprint rises (macOS keeps recent GPU memory counted while an app draws). How these numbers compare with other tools, and how they were measured, is in `reports/Agent app performance benchmarks.md`.
+Each running agent is a `claude` process (one per active Claude thread) or a thread on one shared `codex app-server`; those processes cost what the CLIs cost, typically 170–270 MB each for Claude Code, and leo closes idle ones after the time set in Settings. While an agent is working, leo repaints for the activity indicator, so its own footprint rises (macOS keeps recent GPU memory counted while an app draws). `scripts/bench-perf.sh` prints the hardware it ran on, so results can be compared across machines.
 
 ## Data and privacy
 
