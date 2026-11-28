@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 pub struct App {
     core: Arc<Core>,
+    _lock: std::fs::File,
     project: Option<String>,
     thread: Option<String>,
     draft: String,
@@ -29,7 +30,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(core: Arc<Core>) -> Self {
+    pub fn new(core: Arc<Core>, lock: std::fs::File) -> Self {
         let st = core.lock();
         let thread = st.threads.iter().rev().find(|t| t.parent.is_none()).map(|t| t.id.clone());
         let project =
@@ -37,6 +38,7 @@ impl App {
         drop(st);
         App {
             core,
+            _lock: lock,
             project,
             thread,
             draft: String::new(),

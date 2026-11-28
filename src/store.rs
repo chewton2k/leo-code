@@ -13,6 +13,17 @@ impl Store {
         Store { dir }
     }
 
+    /// Hold an exclusive lock on the data folder for the app's lifetime: a second leo would
+    /// otherwise sweep the first one's agents and race on the same files.
+    pub fn lock(&self) -> Result<fs::File, String> {
+        use std::os::fd::AsRawFd;
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join("lock")).map_err(|e| e.to_string())?;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("leo is already running".into());
+        }
+        Ok(f)
+    }
+
     pub fn default_dir() -> PathBuf {
         if let Ok(d) = std::env::var("LEO_DATA_DIR") {
             return PathBuf::from(d);

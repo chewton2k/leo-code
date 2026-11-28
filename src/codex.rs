@@ -82,12 +82,14 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
             }
         }
     });
-    server.request(
-        "initialize",
-        json!({"clientInfo": {"name": "leo-code", "version": env!("CARGO_PKG_VERSION")}}),
-        Duration::from_secs(30),
-    )?;
-    server.write(&json!({"method": "initialized"}))?;
+    let init = server
+        .request("initialize", json!({"clientInfo": {"name": "leo-code", "version": env!("CARGO_PKG_VERSION")}}), Duration::from_secs(30))
+        .and_then(|_| server.write(&json!({"method": "initialized"})));
+    if let Err(e) = init {
+        // The reader thread reaps the child once it exits; never leave a half-started server running.
+        crate::core::kill_group(pid);
+        return Err(e);
+    }
     *slot = Some(server.clone());
     Ok(server)
 }
@@ -109,8 +111,9 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
 fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>) -> Value {
     let mut p = json!({
         "cwd": cwd,
-        // Codex asks about every non-trivial command; leo answers in Auto mode unless it is risky.
-        "approvalPolicy": "untrusted",
+        // Auto: commands run in Codex's workspace-write OS sandbox without asking; Codex asks only to
+        // leave the sandbox, and leo always shows that to the user. Ask: Codex asks before most commands.
+        "approvalPolicy": if t.mode == Mode::Auto { "on-request" } else { "untrusted" },
         "sandbox": "workspace-write",
         "config": thread_config(t, mcp, &user_mcp_servers()),
     });
@@ -299,8 +302,10 @@ pub fn events(v: &Value) -> Vec<Ev> {
     }
 }
 
+/// Every action of a command, so nothing hides behind the first one in an approval card.
 fn command_of(item: &Value) -> String {
-    item["commandActions"][0]["command"].as_str().or(item["command"].as_str()).unwrap_or("").to_string()
+    let actions: Vec<&str> = item["commandActions"].as_array().into_iter().flatten().filter_map(|a| a["command"].as_str()).collect();
+    if actions.is_empty() { item["command"].as_str().unwrap_or("").to_string() } else { actions.join("\n") }
 }
 
 fn changed_paths(item: &Value) -> String {
@@ -352,11 +357,6 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, ev: Ev) {
             }
         }
         Ev::Approval { request, title, detail } => {
-            let risky = title != "Run a command" || crate::safety::risky_command(&detail);
-            if core.lock().thread(id).map(|t| t.mode) == Some(Mode::Auto) && !risky {
-                answer(core, &request, true);
-                return;
-            }
             core.edit(id, |t| {
                 let mut i = Item::new(Kind::Approval { request, answer: None }, title);
                 i.detail = detail;

@@ -118,8 +118,9 @@ impl Thread {
 pub struct State {
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
+    /// Agent process groups this app started: (pid, start time from `ps -o lstart=`).
     #[serde(default)]
-    pub pids: Vec<u32>,
+    pub procs: Vec<(u32, String)>,
 }
 
 impl State {

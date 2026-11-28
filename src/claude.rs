@@ -23,7 +23,7 @@ impl Proc {
     }
 }
 
-pub fn args(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, rtk: bool) -> Vec<String> {
+pub fn args(t: &Thread, mcp_config: Option<&std::path::Path>, rtk: bool) -> Vec<String> {
     let mut a: Vec<String> = [
         "-p",
         "--input-format",
@@ -42,24 +42,23 @@ pub fn args(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, rtk: bool) -> Vec<St
     if t.model != "default" {
         a.extend(["--model".into(), t.model.clone()]);
     }
-    if t.mode == Mode::Auto {
-        a.extend(["--permission-mode".into(), "acceptEdits".into()]);
-    }
     if let Some(s) = &t.session {
         a.extend(["--resume".into(), s.clone()]);
     }
-    if let Some(m) = mcp {
-        a.extend(["--mcp-config".into(), m.claude_config(&t.id).to_string()]);
+    if let Some(path) = mcp_config {
+        a.extend(["--mcp-config".into(), path.to_string_lossy().into_owned()]);
     }
+    // Bash runs in Claude's OS sandbox (writes confined to the project); every command still
+    // reaches leo, which answers in Auto mode unless crate::safety flags it.
+    let mut settings = json!({"sandbox": {"enabled": true, "autoAllowBashIfSandboxed": false}});
     if t.is_worker() {
         // Lean worker: none of the user's MCP servers or personal settings in its context.
         a.extend(["--strict-mcp-config".into(), "--setting-sources".into(), "project".into()]);
         if rtk {
-            let hook =
-                json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}]}});
-            a.extend(["--settings".into(), hook.to_string()]);
+            settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}]});
         }
     }
+    a.extend(["--settings".into(), settings.to_string()]);
     a
 }
 
@@ -73,7 +72,11 @@ fn ensure(core: &Arc<Core>, id: &str) -> Result<Arc<Proc>, String> {
         let cwd = st.project(&t.project).map(|p| p.path.clone()).ok_or("project is gone")?;
         (t, cwd)
     };
-    let a = args(&t, core.mcp.get(), crate::env::which("rtk"));
+    let cfg = match core.mcp.get() {
+        Some(m) => Some(m.claude_config_file(id)?),
+        None => None,
+    };
+    let a = args(&t, cfg.as_deref(), crate::env::which("rtk"));
     let mut child = spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())])?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let proc = Arc::new(Proc {
@@ -82,7 +85,6 @@ fn ensure(core: &Arc<Core>, id: &str) -> Result<Arc<Proc>, String> {
         last_used: Mutex::new(Instant::now()),
         streaming: Mutex::new(None),
     });
-    proc.write(&json!({"type": "control_request", "request_id": uuid::Uuid::new_v4().to_string(), "request": {"subtype": "initialize"}}))?;
     core.claude.lock().unwrap().insert(id.to_string(), proc.clone());
     let (core2, id2, proc2) = (core.clone(), id.to_string(), proc.clone());
     std::thread::spawn(move || {
@@ -106,6 +108,12 @@ fn ensure(core: &Arc<Core>, id: &str) -> Result<Arc<Proc>, String> {
             core2.turn_failed(&id2, "Claude stopped during this turn. Send again to continue");
         }
     });
+    let init = json!({"type": "control_request", "request_id": uuid::Uuid::new_v4().to_string(), "request": {"subtype": "initialize"}});
+    if let Err(e) = proc.write(&init) {
+        // The reader thread sees EOF, reaps the child and clears the map entry.
+        kill_group(proc.pid);
+        return Err(e);
+    }
     Ok(proc)
 }
 
@@ -148,7 +156,10 @@ static INPUTS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Value
 fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
     for ev in events(v) {
         match ev {
-            Ev::Session(s) => core.edit(id, |t| t.session = Some(s)),
+            Ev::Session(s) => {
+                core.edit(id, |t| t.session = Some(s));
+                core.checkpoint(id);
+            }
             Ev::TextDelta(d) => {
                 let mut cur = proc.streaming.lock().unwrap();
                 let item_id = cur.get_or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone();
@@ -320,8 +331,16 @@ pub fn start_reaper(core: &Arc<Core>) {
                     .collect()
             };
             for (id, pid) in idle {
-                core.claude.lock().unwrap().remove(&id);
-                kill_group(pid);
+                // Re-check under both locks: a send may have reused this process since the snapshot.
+                let st = core.lock();
+                let mut map = core.claude.lock().unwrap();
+                let still_idle = map.get(&id).is_some_and(|p| {
+                    p.pid == pid && should_reap(p.last_used.lock().unwrap().elapsed(), st.thread(&id).is_some_and(|t| t.busy()))
+                });
+                if still_idle {
+                    map.remove(&id);
+                    kill_group(pid);
+                }
             }
         }
     });
@@ -377,7 +396,7 @@ mod tests {
         let a = args(&t, None, true);
         assert!(a.windows(2).any(|w| w == ["--resume", "s"]));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
-        assert!(a.iter().any(|x| x.contains("rtk hook claude")));
+        assert!(a.iter().any(|x| x.contains("rtk hook claude") && x.contains("\"sandbox\"")));
         t.parent = None;
         assert!(!args(&t, None, true).contains(&"--strict-mcp-config".to_string()));
     }

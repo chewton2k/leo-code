@@ -2,6 +2,7 @@
 //! hard-to-undo commands, and edits outside the project folder.
 
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 
 const RISKY: &[&str] = &[
     "sudo ",
@@ -75,20 +76,42 @@ pub fn risky_command(cmd: &str) -> bool {
     RISKY.iter().any(|p| has(&c, p)) || shell_pipe(&c)
 }
 
-fn outside(path: &str, project: &str) -> bool {
-    let p = std::path::Path::new(path);
-    if p.is_relative() {
-        return path.split('/').any(|s| s == "..");
+/// Resolve symlinks and `..` for an existing path, or for the nearest existing ancestor of a new one.
+fn resolve(path: &Path) -> PathBuf {
+    let mut tail = vec![];
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&cur) {
+            return tail.iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (cur.file_name().map(|f| f.to_owned()), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                cur = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
     }
-    !p.starts_with(project) || path.contains("/../")
 }
 
-/// True when Auto mode should still ask. `tool` is Claude's tool name or "Bash" for Codex commands.
+const PROTECTED: &[&str] = &[".git", ".claude", ".codex", ".ssh", ".zshrc", ".bashrc", ".bash_profile", ".profile", ".zprofile", ".env"];
+
+/// Edits outside the project, or to repo metadata, agent config, shell rc files and secrets, need a person.
+fn edit_needs_person(path: &str, project: &str) -> bool {
+    let p = Path::new(path);
+    let abs = if p.is_relative() { Path::new(project).join(p) } else { p.to_path_buf() };
+    let (target, root) = (resolve(&abs), resolve(Path::new(project)));
+    let Ok(rel) = target.strip_prefix(&root) else { return true };
+    rel.components().any(|c| PROTECTED.iter().any(|x| c.as_os_str() == *x))
+}
+
+/// True when Auto mode should still ask. `tool` is Claude's tool name.
+/// Commands also run inside the provider's OS sandbox; this is the second layer.
 pub fn needs_person(tool: &str, input: &Value, project: &str) -> bool {
     match tool {
-        "Bash" => risky_command(input["command"].as_str().unwrap_or("")),
+        "Bash" => input["dangerouslyDisableSandbox"] == true || risky_command(input["command"].as_str().unwrap_or("")),
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
-            input["file_path"].as_str().or(input["notebook_path"].as_str()).is_none_or(|p| outside(p, project))
+            input["file_path"].as_str().or(input["notebook_path"].as_str()).is_none_or(|p| edit_needs_person(p, project))
         }
         _ => false,
     }
@@ -130,11 +153,22 @@ mod tests {
 
     #[test]
     fn edits_outside_project_need_a_person() {
-        let p = "/Users/dev/code/app";
-        assert!(!needs_person("Edit", &json!({"file_path": "/Users/dev/code/app/src/a.rs"}), p));
-        assert!(needs_person("Write", &json!({"file_path": "/Users/dev/.zshrc"}), p));
-        assert!(needs_person("Write", &json!({"file_path": "/Users/dev/code/app/../other/x"}), p));
+        let dir = std::env::temp_dir().join(format!("leo-safety-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let p = dir.to_str().unwrap();
+        let at = |rel: &str| json!({"file_path": format!("{p}/{rel}")});
+        assert!(!needs_person("Edit", &at("src/a.rs"), p));
+        assert!(!needs_person("Write", &at("new/dir/file.rs"), p));
+        assert!(!needs_person("Write", &json!({"file_path": "src/rel.rs"}), p));
+        assert!(needs_person("Write", &at("../escape.txt"), p));
+        assert!(needs_person("Write", &at(".git/hooks/pre-commit"), p));
+        assert!(needs_person("Write", &at(".env"), p));
+        assert!(needs_person("Write", &json!({"file_path": "/etc/hosts"}), p));
         assert!(!needs_person("Read", &json!({"file_path": "/etc/hosts"}), p));
         assert!(needs_person("Bash", &json!({"command": "rm -rf /"}), p));
+        assert!(needs_person("Bash", &json!({"command": "ls", "dangerouslyDisableSandbox": true}), p));
+        std::os::unix::fs::symlink("/tmp", dir.join("link")).unwrap();
+        assert!(needs_person("Write", &at("link/x.txt"), p));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

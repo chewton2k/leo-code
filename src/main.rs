@@ -2,6 +2,8 @@ mod app;
 mod claude;
 mod codex;
 mod core;
+#[cfg(test)]
+mod e2e;
 mod env;
 mod git;
 mod mac;
@@ -47,11 +49,14 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
-            let core = core::Core::new(store::Store::open(store::Store::default_dir()), move || ctx.request_repaint());
-            if let Err(e) = mcp::start(&core) {
+            let dir = store::Store::default_dir();
+            let store = store::Store::open(dir.clone());
+            let lock = store.lock()?;
+            let core = core::Core::new(store, move || ctx.request_repaint());
+            if let Err(e) = mcp::start(&core, dir.join("mcp")) {
                 eprintln!("leo: {e}");
             }
-            Ok(Box::new(app::App::new(core)))
+            Ok(Box::new(app::App::new(core, lock)))
         }),
     )
 }

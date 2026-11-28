@@ -19,6 +19,8 @@ const RUN_LIMIT: Duration = Duration::from_secs(1500);
 pub struct Endpoint {
     pub port: u16,
     tokens: Mutex<HashMap<String, String>>,
+    /// Owner-only folder for Claude's MCP config files, so tokens never appear in `ps` output.
+    dir: std::path::PathBuf,
 }
 
 impl Endpoint {
@@ -36,8 +38,27 @@ impl Endpoint {
         format!("http://127.0.0.1:{}/mcp", self.port)
     }
 
-    pub fn claude_config(&self, thread: &str) -> Value {
-        json!({"mcpServers": {"leo": {"type": "http", "url": self.url(), "headers": {"Authorization": format!("Bearer {}", self.token_for(thread))}}}})
+    /// Write this thread's Claude MCP config to a 0600 file and return its path.
+    pub fn claude_config_file(&self, thread: &str) -> Result<std::path::PathBuf, String> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        let cfg = json!({"mcpServers": {"leo": {"type": "http", "url": self.url(), "headers": {"Authorization": format!("Bearer {}", self.token_for(thread))}}}});
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.dir)
+            .map_err(|e| format!("Could not prepare delegation: {e}"))?;
+        let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+        let path = self.dir.join(format!("{thread}.json"));
+        let _ = std::fs::remove_file(&path);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut f| f.write_all(cfg.to_string().as_bytes()))
+            .map_err(|e| format!("Could not prepare delegation: {e}"))?;
+        Ok(path)
     }
 
     pub fn codex_config(&self, thread: &str) -> Value {
@@ -50,36 +71,39 @@ impl Endpoint {
     }
 }
 
-pub fn start(core: &Arc<Core>) -> Result<(), String> {
+pub fn start(core: &Arc<Core>, dir: std::path::PathBuf) -> Result<(), String> {
     let server = tiny_http::Server::http("127.0.0.1:0").map_err(|e| format!("Delegation is off: could not open a local port ({e})"))?;
     let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("Delegation is off: no local port")?;
-    let _ = core.mcp.set(Endpoint { port, tokens: Mutex::new(HashMap::new()) });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = core.mcp.set(Endpoint { port, tokens: Mutex::new(HashMap::new()), dir });
     let weak = Arc::downgrade(core);
     std::thread::spawn(move || {
         for req in server.incoming_requests() {
+            // Authenticate before spending a thread on the request.
+            let auth = req.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.as_str().to_string());
+            let Some(core) = weak.upgrade() else { return };
+            let Some(thread) = core.mcp.get().and_then(|e| e.thread_for(auth.as_deref())) else {
+                let _ = req.respond(tiny_http::Response::empty(401));
+                continue;
+            };
             let weak = weak.clone();
-            std::thread::spawn(move || serve(weak, req));
+            std::thread::spawn(move || serve(weak, thread, req));
         }
     });
     Ok(())
 }
 
-fn serve(core: Weak<Core>, mut req: tiny_http::Request) {
+fn serve(core: Weak<Core>, thread: String, mut req: tiny_http::Request) {
     use tiny_http::{Header, Response};
-    let auth = req.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.as_str().to_string());
     let Some(core) = core.upgrade() else { return };
-    let thread = core.mcp.get().and_then(|e| e.thread_for(auth.as_deref()));
-    let Some(thread) = thread else {
-        let _ = req.respond(Response::empty(401));
-        return;
-    };
     if *req.method() != tiny_http::Method::Post {
         let _ = req.respond(Response::empty(405));
         return;
     }
     let mut body = String::new();
-    if std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), 1 << 20), &mut body).is_err() {
-        let _ = req.respond(Response::empty(400));
+    let read = std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), (1 << 20) + 1), &mut body);
+    if read.is_err() || body.len() > 1 << 20 {
+        let _ = req.respond(Response::empty(if read.is_err() { 400 } else { 413 }));
         return;
     }
     let Ok(msg) = serde_json::from_str::<Value>(&body) else {
@@ -286,7 +310,17 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
             })),
         )?;
         let l = logs.clone();
-        g.set("__print", Function::new(ctx.clone(), move |s: String| l.lock().unwrap().push(s)))?;
+        g.set(
+            "__print",
+            Function::new(ctx.clone(), move |s: String| {
+                // Budget print() output before keeping it; the QuickJS heap limit does not cover it.
+                let mut logs = l.lock().unwrap();
+                let used: usize = logs.iter().map(String::len).sum();
+                if used < RETURN_CAP {
+                    logs.push(truncate(&s, RETURN_CAP - used));
+                }
+            }),
+        )?;
         ctx.eval::<(), _>(PRELUDE)
     })
     .map_err(|e: rquickjs::Error| e.to_string())?;
@@ -430,7 +464,12 @@ mod tests {
     #[test]
     fn http_rejects_unknown_token() {
         let c = core();
-        start(&c).unwrap();
+        let dir = std::env::temp_dir().join(format!("leo-mcpcfg-{}", uuid::Uuid::new_v4()));
+        start(&c, dir.clone()).unwrap();
+        let path = c.mcp.get().unwrap().claude_config_file("t1").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         let port = c.mcp.get().unwrap().port;
         use std::io::{Read, Write};
         let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -439,5 +478,6 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -19,8 +19,8 @@ pub struct Core {
 impl Core {
     pub fn new(store: Store, repaint: impl Fn() + Send + Sync + 'static) -> Arc<Core> {
         let mut st = store.load();
-        sweep(&st.pids);
-        st.pids.clear();
+        sweep(&st.procs);
+        st.procs.clear();
         for i in 0..st.threads.len() {
             if st.threads[i].name.is_empty() {
                 let project = st.threads[i].project.clone();
@@ -125,6 +125,7 @@ impl Core {
             provider = Some(t.provider);
         });
         let Some(provider) = provider else { return };
+        self.checkpoint(thread);
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
             let res = match provider {
@@ -181,12 +182,19 @@ impl Core {
         }
     }
 
+    /// Save one thread's transcript and the metadata now, so a crash mid-turn loses little.
+    pub fn checkpoint(&self, thread: &str) {
+        let st = self.lock();
+        if let Some(t) = st.thread(thread) {
+            self.store.save_items(&t.id, &t.items);
+        }
+        self.store.save_meta(&st);
+    }
+
     pub fn turn_done(&self, thread: &str, final_text: Option<String>) {
         self.update(|st| {
             if let Some(t) = st.thread_mut(thread) {
-                for i in &mut t.items {
-                    i.done = true;
-                }
+                finish_items(t);
                 if t.status != Status::Cancelled {
                     t.status = Status::Idle;
                 }
@@ -204,9 +212,7 @@ impl Core {
                 if t.status != Status::Cancelled {
                     t.status = Status::Failed;
                 }
-                for i in &mut t.items {
-                    i.done = true;
-                }
+                finish_items(t);
                 self.store.save_items(&t.id, &t.items);
             }
             self.store.save_meta(st);
@@ -214,15 +220,16 @@ impl Core {
     }
 
     pub fn add_pid(&self, pid: u32) {
+        let started = start_time(pid);
         self.update(|st| {
-            st.pids.push(pid);
+            st.procs.push((pid, started));
             self.store.save_meta(st);
         });
     }
 
     pub fn remove_pid(&self, pid: u32) {
         self.update(|st| {
-            st.pids.retain(|p| *p != pid);
+            st.procs.retain(|(p, _)| *p != pid);
             self.store.save_meta(st);
         });
     }
@@ -240,9 +247,9 @@ impl Core {
             for t in &mut st.threads {
                 self.store.save_items(&t.id, &t.items);
             }
-            std::mem::take(&mut st.pids)
+            std::mem::take(&mut st.procs)
         };
-        for pid in pids {
+        for (pid, _) in pids {
             kill_group(pid);
         }
         self.store.save_meta(&self.lock());
@@ -304,17 +311,31 @@ pub fn kill_group(pid: u32) {
     }
 }
 
-/// Kill leftover process groups from a previous run (crash or kill -9).
-/// PIDs get reused after a reboot, so only groups still led by claude/codex are touched.
-fn sweep(pids: &[u32]) {
-    for &pid in pids {
-        let comm = Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output();
-        let ours = comm.is_ok_and(|o| {
-            let c = String::from_utf8_lossy(&o.stdout).to_lowercase();
-            c.contains("claude") || c.contains("codex")
-        });
-        if ours {
-            kill_group(pid);
+/// Mark every item finished and expire approvals nobody answered, so a stale card can never
+/// send its request id to a later turn or a restarted provider.
+fn finish_items(t: &mut Thread) {
+    for i in &mut t.items {
+        i.done = true;
+        if let Kind::Approval { answer: answer @ None, .. } = &mut i.kind {
+            *answer = Some(false);
+        }
+    }
+}
+
+fn start_time(pid: u32) -> String {
+    Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Kill leftover process groups from a previous run (crash or kill -9). A group is only touched
+/// when its leader is the same process we started: same PID and same start time.
+fn sweep(procs: &[(u32, String)]) {
+    for (pid, started) in procs {
+        if !started.is_empty() && start_time(*pid) == *started {
+            kill_group(*pid);
         }
     }
 }
