@@ -754,6 +754,18 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             return;
         }
         Ev::Approval { request, title, detail } => {
+            // Codex asks only to leave its sandbox; the gate still refuses the catastrophic ones outright.
+            let project = {
+                let st = core.lock();
+                st.thread(id).and_then(|t| st.project(&t.project)).map(|p| p.path.clone()).unwrap_or_default()
+            };
+            let verdict = if title == "Run a command" { crate::gate::judge_command(&detail, &project) } else { crate::gate::Verdict::Allow };
+            if let crate::gate::Verdict::Block(why) = verdict {
+                core.log_event("approval", id, json!({"how": "block", "rule": why}));
+                core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, format!("Blocked a command that {why}"))));
+                answer(srv, &request, false);
+                return;
+            }
             let mut presented = false;
             core.edit_turn(id, number, |t| {
                 if t.status == Status::Stopping {

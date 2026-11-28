@@ -9,7 +9,7 @@ mod env;
 mod git;
 mod mac;
 mod mcp;
-mod safety;
+mod gate;
 mod state;
 mod store;
 mod terminal;

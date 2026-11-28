@@ -299,10 +299,20 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     let _ = proc.write(&deny_response(&request, msg));
                     continue;
                 }
-                if !crate::safety::needs_person(&name, &input, &cwd) {
-                    core.log_event("approval", id, json!({"how": "auto", "rule": name}));
-                    let _ = proc.write(&permission_response(&request, true, Some(&input)));
-                    continue;
+                match crate::gate::judge(&name, &input, &cwd) {
+                    crate::gate::Verdict::Allow => {
+                        core.log_event("approval", id, json!({"how": "auto", "rule": name}));
+                        let _ = proc.write(&permission_response(&request, true, Some(&input)));
+                        continue;
+                    }
+                    crate::gate::Verdict::Block(why) => {
+                        core.log_event("approval", id, json!({"how": "block", "rule": why}));
+                        let msg = format!("leo blocked this because it {why}. It is never allowed here; do the task another way, or say what you need in your reply.");
+                        core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Notice, format!("Blocked a command that {why}"))));
+                        let _ = proc.write(&deny_response(&request, &msg));
+                        continue;
+                    }
+                    crate::gate::Verdict::Ask(_) => {}
                 }
                 core.edit_turn(id, turn, |t| {
                     if t.status == Status::Stopping {
