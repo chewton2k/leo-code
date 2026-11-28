@@ -946,7 +946,10 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 ApprovalKind::Command { cwd, actions } => {
                     let cwd = cwd.as_deref().filter(|cwd| !cwd.is_empty());
                     let base = Path::new(&project).join(cwd.unwrap_or(""));
-                    let judge = |cmd: &str| judge_command_in(cmd, &project, Some(base.as_path()));
+                    // Codex asks only to leave its sandbox, so git here would run the repo's hooks unsandboxed.
+                    let judge = |cmd: &str| {
+                        judge_command_in(cmd, &project, Some(base.as_path())).max(crate::gate::unsandboxed_git(cmd, &base.to_string_lossy()))
+                    };
                     let verdict = if detail.trim().is_empty() && actions.iter().all(|a| a.trim().is_empty()) {
                         Verdict::Ask("runs an unspecified command")
                     } else {
@@ -1442,6 +1445,7 @@ mod tests {
         let (core, id) = thread(&dir);
         let repo = Path::new(&dir.file("marker", b"")).with_file_name("repo");
         std::fs::create_dir(&repo).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
         let cwd = repo.to_str().unwrap();
         core.edit(&id, |t| t.cwd = Some(cwd.into()));
         let run = |command: &str, cwd: Option<&str>, action: &str| {
@@ -1486,6 +1490,12 @@ mod tests {
             let (written, status, card, blocked) = run(command, Some(cwd), action);
             assert_eq!((written.as_str(), status, card, blocked), (decline, Status::Running, None, true));
         }
+
+        use std::os::unix::fs::PermissionsExt;
+        let hook = repo.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(run(git_commit, Some(cwd), git_commit).1, Status::WaitingApproval);
     }
 
     #[test]

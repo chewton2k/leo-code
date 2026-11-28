@@ -293,14 +293,16 @@ fn find_deletion(args: &[&str], project: &str, cwd: Option<&Path>) -> Verdict {
     let local = |path: &str| {
         !path.contains(['*', '?', '[']) && !under_git(Path::new(path)) && deletion_target(path, project, cwd).is_ok_and(|rel| !under_git(&rel))
     };
+    let root = |path: &str| deletion_target(path, project, cwd).is_ok_and(|rel| rel.as_os_str().is_empty());
     let mut words = args.iter().copied().peekable();
-    let mut explicit = false;
+    let (mut explicit, mut whole) = (false, false);
     while let Some(&word) = words.peek() {
         match word {
             "-P" | "-E" | "-X" | "-d" | "-s" | "-x" | "--" => { words.next(); }
             "-f" => {
                 words.next();
-                if !words.next().is_some_and(local) { return ask }
+                let Some(path) = words.next().filter(|p| local(p)) else { return ask };
+                whole |= root(path);
                 explicit = true;
             }
             _ => break,
@@ -308,7 +310,14 @@ fn find_deletion(args: &[&str], project: &str, cwd: Option<&Path>) -> Verdict {
     }
     while let Some(path) = words.next_if(|p| !p.starts_with('-') && !matches!(*p, "!" | "(")) {
         if !local(path) { return ask }
+        whole |= root(path);
         explicit = true;
+    }
+    // From the project root, only a name or path filter that nothing widens keeps it from deleting everything.
+    let narrowed = args.iter().any(|w| matches!(*w, "-name" | "-iname" | "-path" | "-ipath"))
+        && !args.iter().any(|w| matches!(*w, "-o" | "-or" | "!" | "-not" | ","));
+    if (whole || !explicit) && !narrowed {
+        return ask;
     }
     // Without a start path find searches ".". Unrecognized leading options can supply other paths.
     if !explicit && (!local(".") || !matches!(words.peek(), Some(&("-delete" | "-exec" | "-execdir" | "-name" | "-iname" |
@@ -537,6 +546,12 @@ fn edit_verdict(path: &str, project: &str) -> Verdict {
     }
 }
 
+/// Git outside the sandbox runs the repository's hooks there too, so it waits for a person unless no hook is installed.
+pub fn unsandboxed_git(cmd: &str, cwd: &str) -> Verdict {
+    let git = cmd.split(|c: char| c.is_whitespace() || ";&|()`'\"".contains(c)).any(|w| w == "git" || w.ends_with("/git"));
+    if git && !crate::git::can_auto_stage_or_commit(cwd) { Verdict::Ask("runs git hooks outside the sandbox") } else { Verdict::Allow }
+}
+
 /// Only the instruction folder itself is exempt. Other protected components still count.
 fn instruction_path(path: &str) -> bool {
     let path = clean(path).to_lowercase();
@@ -550,7 +565,11 @@ fn instruction_path(path: &str) -> bool {
 /// The gate's verdict on one tool call. `tool` is Claude's tool name.
 pub fn judge(tool: &str, input: &Value, project: &str) -> Verdict {
     match tool {
-        "Bash" => judge_command(input["command"].as_str().unwrap_or(""), project),
+        "Bash" => {
+            let cmd = input["command"].as_str().unwrap_or("");
+            let hooks = if input["dangerouslyDisableSandbox"] == true { unsandboxed_git(cmd, project) } else { Verdict::Allow };
+            judge_command(cmd, project).max(hooks)
+        }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => match input["file_path"].as_str().or(input["notebook_path"].as_str()) {
             Some(p) => edit_verdict(p, project),
             None => Verdict::Ask("edits an unnamed file"),
@@ -738,6 +757,12 @@ mod tests {
             ("xargs -I X find X -delete", "ask"),
             ("rm -rf target", "allow"),
             ("rm -rf src/*.o", "allow"),
+            ("find . -delete", "ask"),
+            ("find -type f -delete", "ask"),
+            ("find . -name '*.o' -o -true -delete", "ask"),
+            ("find . -not -name keep -delete", "ask"),
+            ("find . -name __pycache__ -exec rm -rf {} +", "allow"),
+            ("find src -type f -delete", "allow"),
             ("rm -rf *", "ask"),
             (inside.as_str(), "allow"),
             ("rm -rf __pycache__ src", "allow"),
@@ -751,7 +776,7 @@ mod tests {
             ("git   clean   -fdx", "ask"),
             ("DROP TABLE users;", "ask"),
             ("find . -name '*.o' -delete", "allow"),
-            ("find . -execdir rm {} +", "allow"),
+            ("find . -execdir rm {} +", "ask"),
             ("bash -lc \"git push --force\"", "ask"),
             ("eval 'rm -rf build'", "allow"),
             ("env FOO=1 rm -rf x", "allow"),
@@ -785,7 +810,7 @@ mod tests {
             ("find src build -delete", "allow"),
             ("find -f src -delete", "allow"),
             ("find src build -exec /bin/rm {} +", "allow"),
-            ("sh -c 'find . -delete'", "allow"),
+            ("sh -c 'find . -delete'", "ask"),
             ("cargo test -- --test-threads=2", "allow"),
             ("ls -la", "allow"),
             ("git status", "allow"),
@@ -810,12 +835,12 @@ mod tests {
             ("cat ~/.ss?/id_ed25519", "block"),
             ("cp x .gi?/hooks/pre-commit", "ask"),
             ("ls *", "allow"),
-            ("find . -name __pycache__ -o -name src -exec rm -rf {} +", "allow"),
-            ("find . -not -name __pycache__ -exec rm -rf {} +", "allow"),
-            ("find . ! -name node_modules -exec rm -rf {} +", "allow"),
+            ("find . -name __pycache__ -o -name src -exec rm -rf {} +", "ask"),
+            ("find . -not -name __pycache__ -exec rm -rf {} +", "ask"),
+            ("find . ! -name node_modules -exec rm -rf {} +", "ask"),
             ("find . -name __pycache__ -exec rm -rf {} + -exec rm -rf src +", "allow"),
             ("find . -name __pycache__ -exec rm -rf src {} +", "allow"),
-            ("find . -name __pycache__ , -name src -exec rm -rf {} +", "allow"),
+            ("find . -name __pycache__ , -name src -exec rm -rf {} +", "ask"),
             ("find . -type d -name __pycache__ -prune -exec rm -rf {} +", "allow"),
             ("find / -name node_modules -exec rm -rf {} +", "ask"),
             ("echo \"rm -rf is dangerous\"", "allow"),
