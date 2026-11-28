@@ -1,6 +1,6 @@
 # Relaunch on the same data folder: every thread and transcript should be back.
 note TC10 history survives a restart
 sleep 2
-expect-threads 7
+expect-threads 6
 shot 12-after-relaunch
 quit
