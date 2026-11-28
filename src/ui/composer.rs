@@ -471,7 +471,7 @@ impl App {
         }
     }
 
-    fn queued_messages(&self, ui: &mut Ui, t: &Thread, height: f32) {
+    fn queued_messages(&mut self, ui: &mut Ui, t: &Thread, height: f32) {
         egui::ScrollArea::vertical().id_salt(("queued", &t.id)).max_height(height).min_scrolled_height(0.0).show(ui, |ui| {
             for (index, text) in t.queue.iter().enumerate() {
                 ui.push_id(index, |ui| {
@@ -491,14 +491,19 @@ impl App {
                                 ui.set_max_width((ui.available_width() - 28.0).max(0.0));
                                 ui.add(egui::Label::new(RichText::new(label).color(p().muted)).truncate());
                             });
-                            if ui.small_button("×").on_hover_text("Remove queued message").clicked()
-                                && self
-                                    .core
-                                    .lock()
-                                    .thread(&t.id)
-                                    .is_some_and(|current| current.turn == t.turn && current.queue.get(index) == Some(text))
-                            {
-                                self.core.unqueue(&t.id, index);
+                            let clicked = ui.small_button("×").on_hover_text("Back to the composer").clicked();
+                            let current = clicked
+                                && self.core.lock().thread(&t.id).is_some_and(|c| c.turn == t.turn && c.queue.get(index) == Some(text));
+                            if let Some((text, imgs)) = current.then(|| self.core.unqueue(&t.id, index)).flatten() {
+                                // An accidental Enter queues; × brings the message back so it can go out with Send now.
+                                self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
+                                let mut held = images();
+                                for path in imgs.into_iter().map(PathBuf::from) {
+                                    if !held.contains(&path) {
+                                        held.push(path);
+                                    }
+                                }
+                                self.focus_composer = true;
                             }
                         });
                     });

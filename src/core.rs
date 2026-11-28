@@ -604,13 +604,13 @@ impl Core {
         })
     }
 
-    pub fn unqueue(&self, thread: &str, index: usize) {
+    /// Take a queued message out, returning its text and images so the composer can hold them again.
+    pub fn unqueue(&self, thread: &str, index: usize) -> Option<(String, Vec<String>)> {
         self.update(|st| {
-            if let Some(t) = st.thread_mut_if(thread, |t| index < t.queue.len()) {
-                t.queue_take(index);
-                self.store.save_meta(st);
-            }
-        });
+            let taken = st.thread_mut_if(thread, |t| index < t.queue.len())?.queue_take(index);
+            self.store.save_meta(st);
+            Some(taken)
+        })
     }
 
     pub(crate) fn launch_turn(self: &Arc<Self>, thread: &str, (provider, turn, text, images): TurnStart) {
@@ -2809,6 +2809,16 @@ pub(crate) mod tests {
         });
         let s = core.lock().thread(&id).unwrap().summary();
         assert_eq!((s.handoff, s.resume_text, s.touched_paths.len()), (None, None, 50));
+    }
+
+    #[test]
+    fn unqueue_hands_back_text_and_images_once() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.queue_insert(0, "oops".into(), vec!["/tmp/a.png".into()]));
+        assert_eq!(core.unqueue(&id, 0), Some(("oops".into(), vec!["/tmp/a.png".into()])));
+        assert_eq!(core.unqueue(&id, 0), None);
+        assert!(core.lock().thread(&id).unwrap().queue.is_empty());
     }
 
     #[test]
