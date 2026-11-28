@@ -406,6 +406,7 @@ mod tests {
             turn: 0,
             archived: false,
             queue: vec![],
+            queue_images: vec![],
             last_active: 0,
             context_tokens: 0,
             context_window: 0,

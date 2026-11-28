@@ -312,9 +312,46 @@ pub fn compact(core: &Arc<Core>, id: &str, number: u64) -> Result<(), String> {
     Ok(())
 }
 
-pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str) -> Result<(), String> {
+/// Files named as `@path` in `text` that exist under `cwd`, one prompt line. Claude expands these itself; Codex does not.
+fn mentioned_files(text: &str, cwd: &str) -> Option<String> {
+    let mut found: Vec<String> = vec![];
+    for word in text.split_whitespace().filter_map(|w| w.strip_prefix('@')) {
+        let word = word.trim_end_matches([',', ';', ':', ')', '!', '?', '"', '\'']);
+        let path = std::path::Path::new(cwd).join(word.strip_prefix("~/").map_or(word.into(), |r| format!("{}/{r}", std::env::var("HOME").unwrap_or_default())));
+        let hit = [path.clone(), path.to_string_lossy().trim_end_matches('.').into()].into_iter().find(|p| !word.is_empty() && p.exists());
+        if let Some(p) = hit.map(|p| p.to_string_lossy().into_owned())
+            && !found.contains(&p)
+        {
+            found.push(p);
+        }
+    }
+    (!found.is_empty()).then(|| format!("Files the user referenced: {}", found.join(", ")))
+}
+
+/// The `turn/start` input items: the text, any skill the message names, then one local image per file.
+fn turn_input(text: &str, skill: Option<Value>, images: &[String]) -> Value {
+    let text = (!text.is_empty()).then(|| json!({"type": "text", "text": text}));
+    let images = images.iter().map(|p| json!({"type": "localImage", "path": p}));
+    json!(text.into_iter().chain(skill).chain(images).collect::<Vec<_>>())
+}
+
+/// A `skill` input item when the message starts `/name` and Codex lists a skill by that name.
+fn skill_item(text: &str, listed: &Value) -> Option<Value> {
+    let name = text.strip_prefix('/')?.split_whitespace().next()?;
+    let skill = listed["data"].as_array()?.iter().flat_map(|e| e["skills"].as_array().into_iter().flatten()).find(|s| s["name"] == name && s["enabled"] != false)?;
+    Some(json!({"type": "skill", "name": name, "path": skill["path"]}))
+}
+
+pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[String]) -> Result<(), String> {
     let Some((srv, t, codex_id)) = open(core, id, number)? else { return Ok(()) };
-    let mut turn = json!({"threadId": codex_id, "input": [{"type": "text", "text": text}]});
+    let cwd = thread_dir(&core.lock(), &t);
+    let skill = text
+        .starts_with('/')
+        .then(|| srv.request("skills/list", json!({"cwds": [cwd]}), Duration::from_secs(10)).ok())
+        .flatten()
+        .and_then(|listed| skill_item(text, &listed));
+    let prompt = mentioned_files(text, &cwd).map_or(text.to_string(), |files| format!("{text}\n\n{files}"));
+    let mut turn = json!({"threadId": codex_id, "input": turn_input(&prompt, skill, images)});
     if let Some(e) = &t.effort {
         turn["effort"] = json!(e);
     }
@@ -931,6 +968,26 @@ mod tests {
     use crate::core::tests::{TestDir, thread};
     use std::io::{PipeReader, Read};
 
+    #[test]
+    fn turn_input_has_text_skill_and_local_images_and_mentions_become_a_line() {
+        let dir = TestDir::new();
+        let file = dir.file("note.txt", b"x");
+        let root = std::path::Path::new(&file).parent().unwrap().to_string_lossy().into_owned();
+        let skill = json!({"type": "skill", "name": "x", "path": "/s/x/SKILL.md"});
+        assert_eq!(
+            turn_input("hi", Some(skill.clone()), &["/a/b.png".into()]),
+            json!([{"type": "text", "text": "hi"}, skill, {"type": "localImage", "path": "/a/b.png"}])
+        );
+        assert_eq!(turn_input("", None, &["/a/b.png".into()]), json!([{"type": "localImage", "path": "/a/b.png"}]));
+        assert_eq!(mentioned_files("read @note.txt, and @note.txt. also @gone.rs", &root), Some(format!("Files the user referenced: {file}")));
+        assert_eq!(mentioned_files(&format!("see @{file}."), "/nowhere"), Some(format!("Files the user referenced: {file}")));
+        assert_eq!(mentioned_files("mail me@home.com", &root), None);
+        let listed = json!({"data": [{"cwd": "/p", "errors": [], "skills": [
+            {"name": "off", "enabled": false, "path": "/s/off/SKILL.md"}, {"name": "x", "enabled": true, "path": "/s/x/SKILL.md"}]}]});
+        assert_eq!(skill_item("/x do it", &listed), Some(skill));
+        assert_eq!((skill_item("/off", &listed), skill_item("/y", &listed), skill_item("x", &listed)), (None, None, None));
+    }
+
     fn fake_server() -> (Arc<Server>, PipeReader) {
         let (reader, writer) = std::io::pipe().unwrap();
         let srv = Arc::new(Server {
@@ -1194,6 +1251,7 @@ mod tests {
             turn: 0,
             archived: false,
             queue: vec![],
+            queue_images: vec![],
             last_active: 0,
             context_tokens: 0,
             context_window: 0,

@@ -22,6 +22,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/mcp.rs` | loopback MCP endpoint with one Code Mode tool `leo_run` (QuickJS sandbox), tier routing, delegation limits |
 | `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow |
 | `src/store.rs` | `state.json` + `threads/<id>.jsonl`, atomic writes |
+| `src/skills.rs` | `/` menu entries: Claude and Codex skills, commands and enabled plugins, cached off the UI thread |
 | `src/git.rs` | changes panel data, commit, PR via `gh` |
 | `src/terminal.rs` | egui_term drawer |
 | `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |

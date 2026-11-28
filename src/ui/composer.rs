@@ -1,6 +1,235 @@
 use super::*;
+use crate::skills;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+const MENU_ROWS: usize = 8;
+const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
+/// Image chips of the draft; the draft itself is global, so they are too.
+static IMAGES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static FILES: skills::Slots<String> = skills::Slots::new();
+/// Frame number + 1 of the last frame a popup was open, so `shortcuts` leaves Esc to it.
+static MENU_FRAME: AtomicU64 = AtomicU64::new(0);
+
+fn images() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    IMAGES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn take_images() -> Vec<PathBuf> {
+    std::mem::take(&mut *images())
+}
+
+pub(super) fn menu_open(ctx: &egui::Context) -> bool {
+    ctx.cumulative_frame_nr() <= MENU_FRAME.load(Relaxed)
+}
+
+fn is_image(path: &Path) -> bool {
+    path.extension().is_some_and(|e| IMAGE_EXT.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+#[derive(Clone)]
+struct Hit {
+    name: String,
+    hint: String,
+    tag: &'static str,
+    insert: String,
+}
+
+struct Menu {
+    key: String,
+    start: usize,
+    end: usize,
+    sel: usize,
+    rows: Vec<Hit>,
+}
+
+/// The `/` or `@` word the cursor is in: (trigger, start char, text after it).
+fn token(draft: &str, cursor: usize) -> Option<(char, usize, String)> {
+    let before: Vec<char> = draft.chars().take(cursor).collect();
+    let start = before.iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i + 1);
+    let trigger = *before.get(start).filter(|c| matches!(c, '/' | '@'))?;
+    Some((trigger, start, before[start + 1..].iter().collect()))
+}
+
+fn skill_rows(list: &[skills::Skill], q: &str) -> Vec<Hit> {
+    let mut v: Vec<(u8, &skills::Skill)> = list.iter().filter_map(|s| Some((skills::rank(&s.name, q)?, s))).collect();
+    v.sort_by_key(|(r, s)| (*r, s.name.len()));
+    v.into_iter()
+        .take(MENU_ROWS)
+        .map(|(_, s)| Hit { name: format!("/{}", s.name), hint: s.description.clone(), tag: s.source, insert: format!("/{} ", s.name) })
+        .collect()
+}
+
+fn file_rows(list: &[String], q: &str) -> Vec<Hit> {
+    let mut v: Vec<(u8, &String)> = list
+        .iter()
+        .filter_map(|f| {
+            let name = f.rsplit('/').next().unwrap_or(f);
+            Some((skills::rank(name, q).or_else(|| skills::rank(f, q).map(|r| r + 3))?, f))
+        })
+        .collect();
+    v.sort_by_key(|(r, f)| (*r, f.len()));
+    v.into_iter()
+        .take(MENU_ROWS)
+        .map(|(_, f)| {
+            let (dir, name) = f.rsplit_once('/').unwrap_or(("", f));
+            Hit { name: name.into(), hint: dir.into(), tag: "", insert: format!("@{f} ") }
+        })
+        .collect()
+}
 
 impl App {
+    /// Directory and provider the menus read for this thread, or for the new thread being drafted.
+    fn menu_scope(&self, t: Option<&Thread>) -> (String, Provider) {
+        let st = self.core.lock();
+        match t {
+            Some(t) => (thread_dir(&st, t), t.provider),
+            None => (self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.path.clone()).unwrap_or_default(), self.provider),
+        }
+    }
+
+    fn cursor(&self, ctx: &egui::Context, edit_id: egui::Id) -> usize {
+        egui::TextEdit::load_state(ctx, edit_id).and_then(|s| s.cursor.char_range()).map_or(self.draft.chars().count(), |r| r.primary.index.into())
+    }
+
+    /// The popup for the `/` or `@` word at the cursor, unless it was dismissed or nothing matches.
+    fn menu(&self, ui: &Ui, t: Option<&Thread>, edit_id: egui::Id) -> Option<Menu> {
+        let dismissed = egui::Id::new("composer-menu-dismissed");
+        let end = self.cursor(ui.ctx(), edit_id);
+        let Some((trigger, start, query)) = token(&self.draft, end) else {
+            ui.data_mut(|d| d.remove_temp::<usize>(dismissed));
+            return None;
+        };
+        if ui.data(|d| d.get_temp::<usize>(dismissed)) == Some(start) {
+            return None;
+        }
+        let (root, provider) = self.menu_scope(t);
+        let q = query.to_lowercase();
+        let ctx = ui.ctx().clone();
+        let wake = move || ctx.request_repaint();
+        let rows = if trigger == '/' {
+            skill_rows(&skills::cached(&root, provider, wake), &q)
+        } else {
+            let dir = root.clone();
+            let files = FILES.get(&root, move || crate::graph::files(&dir), wake);
+            // Filtering every indexed path is the costly part, so it is redone only when the query or the list changes.
+            let (memo, key) = (egui::Id::new("composer-menu-memo"), format!("{q}\0{root}\0{:p}", Arc::as_ptr(&files)));
+            match ui.data(|d| d.get_temp::<(String, Vec<Hit>)>(memo)).filter(|m| m.0 == key) {
+                Some(m) => m.1,
+                None => {
+                    let rows = file_rows(&files, &q);
+                    ui.data_mut(|d| d.insert_temp(memo, (key, rows.clone())));
+                    rows
+                }
+            }
+        };
+        if rows.is_empty() {
+            return None;
+        }
+        let key = format!("{trigger}{q}");
+        let sel = ui.data(|d| d.get_temp::<(String, usize)>(egui::Id::new("composer-menu-sel"))).filter(|s| s.0 == key).map_or(0, |s| s.1);
+        Some(Menu { key, start, end, sel: sel.min(rows.len() - 1), rows })
+    }
+
+    /// Replace chars `start..end` of the draft and put the cursor after the new text.
+    fn splice(&mut self, ctx: &egui::Context, edit_id: egui::Id, start: usize, end: usize, text: &str) {
+        let at = |c: usize| self.draft.char_indices().nth(c).map_or(self.draft.len(), |(i, _)| i);
+        let (a, b) = (at(start), at(end));
+        self.draft.replace_range(a..b, text);
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, edit_id) {
+            let cursor = egui::text::CCursor::new(start + text.chars().count());
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+            state.store(ctx, edit_id);
+        }
+        self.focus_composer = true;
+    }
+
+    /// Files dropped on the window: images become chips, anything else an `@` mention at the cursor.
+    fn dropped(&mut self, ui: &Ui, t: Option<&Thread>, edit_id: egui::Id) {
+        let files: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if files.is_empty() {
+            return;
+        }
+        let root = self.menu_scope(t).0;
+        for path in files {
+            if is_image(&path) {
+                let mut imgs = images();
+                if !imgs.contains(&path) {
+                    imgs.push(path);
+                }
+                continue;
+            }
+            let shown = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().into_owned();
+            let end = self.cursor(ui.ctx(), edit_id);
+            let lead = if self.draft.chars().take(end).last().is_none_or(char::is_whitespace) { "" } else { " " };
+            self.splice(ui.ctx(), edit_id, end, end, &format!("{lead}@{shown} "));
+        }
+    }
+
+    fn image_chips(&self, ui: &mut Ui) {
+        let imgs = images().clone();
+        if imgs.is_empty() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for path in imgs {
+                Frame::new().fill(p().tint).corner_radius(8).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+                    ui.set_max_width(200.0);
+                    ui.horizontal(|ui| {
+                        ui.label(ico(icon::IMAGE).color(p().muted));
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        ui.scope(|ui| {
+                            ui.set_max_width((ui.available_width() - 24.0).max(0.0));
+                            ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
+                        });
+                        if ui.small_button("×").on_hover_text("Remove image").clicked() {
+                            images().retain(|x| *x != path);
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    /// Draws the popup above the composer; returns the row clicked.
+    fn menu_popup(&self, ctx: &egui::Context, m: &Menu, above: egui::Rect) -> Option<usize> {
+        let mut picked = None;
+        // Height from the row count: a bottom pivot uses last frame's size and leaves a gap when the rows shrink.
+        let height = m.rows.len() as f32 * 34.0 + 10.0;
+        egui::Area::new(egui::Id::new("composer-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(above.left_top() - egui::vec2(0.0, 8.0 + height))
+            .show(ctx, |ui| {
+                Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(pop()).corner_radius(10).inner_margin(4).show(ui, |ui| {
+                    ui.set_width(above.width() - 8.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (i, h) in m.rows.iter().enumerate() {
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::click());
+                        let bg = if i == m.sel { p().soft() } else if resp.hovered() { p().wash } else { Color32::TRANSPARENT };
+                        ui.painter().rect_filled(rect, 8, bg);
+                        let mut row = ui.new_child(
+                            egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(10.0, 0.0))).layout(Layout::right_to_left(Align::Center)),
+                        );
+                        if !h.tag.is_empty() {
+                            row.add(egui::Label::new(RichText::new(h.tag).size(12.0).color(p().faint)));
+                        }
+                        row.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add(egui::Label::new(RichText::new(&h.name).color(p().text)).truncate());
+                            ui.add(egui::Label::new(RichText::new(&h.hint).size(12.0).color(p().faint)).truncate());
+                        });
+                        // Picked on press: the press already moves focus off the draft.
+                        if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+                            picked = Some(i);
+                        }
+                    }
+                });
+            });
+        picked
+    }
+
+
     pub(super) fn composer(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         let busy = t.is_some_and(|t| t.busy());
         if let Some(t) = t {
@@ -13,7 +242,9 @@ impl App {
         if let Some(t) = t {
             self.continue_chip(ui, t);
         }
-        Frame::new()
+        let mut edit_id = egui::Id::NULL;
+        let mut shown = None;
+        let frame = Frame::new()
             .fill(p().raised)
             .shadow(lift())
             .corner_radius(14)
@@ -21,11 +252,32 @@ impl App {
             .outer_margin(Margin { bottom: 16, ..Default::default() })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let edit_id = ui.make_persistent_id("composer-draft");
+                edit_id = ui.make_persistent_id("composer-draft");
                 // Typing should land in the composer whenever nothing else holds focus.
                 if self.focus_composer || ui.memory(|m| m.focused().is_none()) {
                     ui.memory_mut(|m| m.request_focus(edit_id));
                     self.focus_composer = false;
+                }
+                let focused = ui.memory(|m| m.has_focus(edit_id));
+                if let Some(m) = focused.then(|| self.menu(ui, t, edit_id)).flatten() {
+                    let (up, down, pick, esc) = ui.input_mut(|i| {
+                        (
+                            i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                            i.consume_key(egui::Modifiers::NONE, Key::Enter) | i.consume_key(egui::Modifiers::NONE, Key::Tab),
+                            i.consume_key(egui::Modifiers::NONE, Key::Escape),
+                        )
+                    });
+                    let sel = if down { (m.sel + 1).min(m.rows.len() - 1) } else if up { m.sel.saturating_sub(1) } else { m.sel };
+                    if sel != m.sel {
+                        ui.data_mut(|d| d.insert_temp(egui::Id::new("composer-menu-sel"), (m.key.clone(), sel)));
+                    }
+                    if esc {
+                        ui.data_mut(|d| d.insert_temp(egui::Id::new("composer-menu-dismissed"), m.start));
+                    } else if pick {
+                        let insert = m.rows[sel].insert.clone();
+                        self.splice(ui.ctx(), edit_id, m.start, m.end, &insert);
+                    }
                 }
                 let queue_on_enter = busy
                     && ui.memory(|m| m.has_focus(edit_id))
@@ -43,6 +295,7 @@ impl App {
                 if let Some(t) = t.filter(|_| ui.memory(|m| m.has_focus(edit_id))) {
                     self.prompt_history(ui, t, edit_id);
                 }
+                self.image_chips(ui);
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
                     .hint_text(RichText::new("Describe the task").font(writing(15.0)).color(p().faint))
@@ -53,6 +306,8 @@ impl App {
                 let footer_height = 32.0;
                 let edit_height = (ui.available_height() - footer_height - ui.spacing().item_spacing.y).clamp(0.0, 168.0);
                 egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit));
+                self.dropped(ui, t, edit_id);
+                shown = focused.then(|| self.menu(ui, t, edit_id)).flatten();
                 if queue_on_enter {
                     self.send();
                 }
@@ -102,6 +357,16 @@ impl App {
                     });
                 });
             });
+        let rect = frame.response.rect;
+        if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            ui.painter().rect_stroke(rect.with_max_y(rect.max.y - 16.0), 14, Stroke::new(1.5, p().muted), egui::StrokeKind::Inside);
+        }
+        if let Some(m) = shown {
+            MENU_FRAME.store(ui.ctx().cumulative_frame_nr() + 1, Relaxed);
+            if let Some(i) = self.menu_popup(ui.ctx(), &m, rect) {
+                self.splice(ui.ctx(), edit_id, m.start, m.end, &m.rows[i].insert);
+            }
+        }
     }
 
     /// Stop on a lead with busy workers asks first: stop everything, or only this thread.
@@ -343,5 +608,19 @@ impl App {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_is_the_trigger_word_at_the_cursor() {
+        assert_eq!(token("/co", 3), Some(('/', 0, "co".into())));
+        assert_eq!(token("fix @src/ma", 11), Some(('@', 4, "src/ma".into())));
+        assert_eq!(token("a/b", 3), None);
+        assert_eq!(token("/compact next", 13), None);
+        assert_eq!(token("héy @é", 6), Some(('@', 4, "é".into())));
     }
 }

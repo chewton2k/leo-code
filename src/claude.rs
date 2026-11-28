@@ -181,7 +181,63 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
     Ok(Some(proc))
 }
 
-pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str) -> Result<(), String> {
+/// Largest image file sent to Claude, in bytes.
+const IMAGE_CAP: u64 = 5 * 1024 * 1024;
+
+fn base64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// One image content block per readable file; a file that is too big or unreadable is skipped with a notice.
+fn image_blocks(paths: &[String], cap: u64) -> (Vec<Value>, Vec<String>) {
+    let (mut blocks, mut notices) = (vec![], vec![]);
+    for p in paths {
+        let name = std::path::Path::new(p).file_name().map_or(p.clone(), |n| n.to_string_lossy().into_owned());
+        let ext = p.rsplit('.').next().unwrap_or("").to_lowercase();
+        let Some(media) = [("png", "image/png"), ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("gif", "image/gif"), ("webp", "image/webp")]
+            .iter()
+            .find_map(|(e, m)| (*e == ext).then_some(*m))
+        else {
+            notices.push(format!("{name} is not a PNG, JPEG, GIF or WebP image, so it was not sent"));
+            continue;
+        };
+        match std::fs::metadata(p).map(|m| m.len()) {
+            Ok(len) if len > cap => notices.push(format!("{name} is over {} MB, so it was not sent", cap >> 20)),
+            Ok(_) => match std::fs::read(p) {
+                Ok(b) => blocks.push(json!({"type": "image", "source": {"type": "base64", "media_type": media, "data": base64(&b)}})),
+                Err(e) => notices.push(format!("{name} could not be read ({e}), so it was not sent")),
+            },
+            Err(e) => notices.push(format!("{name} could not be read ({e}), so it was not sent")),
+        }
+    }
+    (blocks, notices)
+}
+
+/// The stream-json user message: plain text, or text plus image blocks. Claude expands `@path` mentions itself.
+fn user_message(text: &str, images: Vec<Value>) -> Value {
+    if images.is_empty() {
+        return json!({"type": "user", "message": {"role": "user", "content": text}});
+    }
+    let text = (!text.is_empty()).then(|| json!({"type": "text", "text": text}));
+    json!({"type": "user", "message": {"role": "user", "content": text.into_iter().chain(images).collect::<Vec<_>>()}})
+}
+
+pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]) -> Result<(), String> {
+    let (blocks, notices) = image_blocks(images, IMAGE_CAP);
+    if !notices.is_empty() {
+        core.edit_turn(id, turn, |t| t.items.extend(notices.iter().map(|n| Item::new(Kind::Notice, n.clone()))));
+    }
+    if text.is_empty() && blocks.is_empty() {
+        return Err("no image could be sent".into());
+    }
     let Some(p) = ensure(core, id, turn)? else { return Ok(()) };
     *p.last_used.lock().unwrap() = Instant::now();
     {
@@ -190,7 +246,7 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str) -> Result<(), Str
             return Ok(());
         }
         p.turn.lock().unwrap().ready = true;
-        write_line(&mut w, &json!({"type": "user", "message": {"role": "user", "content": text}}))?;
+        write_line(&mut w, &user_message(text, blocks))?;
     }
     interrupt(core, id, turn);
     Ok(())
@@ -676,6 +732,23 @@ mod tests {
     }
 
     #[test]
+    fn user_message_carries_image_blocks_and_skips_oversized_ones() {
+        let dir = TestDir::new();
+        let small = dir.file("s.PNG", &[0, 1, 2, 250]);
+        let big = dir.file("b.png", &[7; 40]);
+        let odd = dir.file("n.txt", b"x");
+        let (blocks, notices) = image_blocks(&[small, big, odd, "/nope/x.png".into()], 32);
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert!(notices[0].starts_with("b.png is over") && notices[1].starts_with("n.txt is not"), "{notices:?}");
+        assert_eq!(blocks, [json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAEC+g=="}})]);
+        let msg = user_message("what is this", blocks.clone());
+        assert_eq!(msg["message"]["content"], json!([{"type": "text", "text": "what is this"}, blocks[0]]));
+        assert_eq!(user_message("hi", vec![])["message"]["content"], "hi");
+        assert_eq!(user_message("", blocks.clone())["message"]["content"], json!([blocks[0]]));
+        assert_eq!([base64(b"M"), base64(b"Ma"), base64(b"Man")], ["TQ==", "TWE=", "TWFu"]);
+    }
+
+    #[test]
     fn interrupt_ack_waits_for_result_and_keeps_the_process() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -825,6 +898,7 @@ mod tests {
             turn: 0,
             archived: false,
             queue: vec![],
+            queue_images: vec![],
             last_active: 0,
             context_tokens: 0,
             context_window: 0,

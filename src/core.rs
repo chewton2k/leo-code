@@ -27,7 +27,8 @@ impl TurnEnd {
     }
 }
 
-type TurnStart = (Provider, u64, String);
+/// Provider, turn number, prompt text, image paths.
+type TurnStart = (Provider, u64, String, Vec<String>);
 
 /// Codex's prompt cache lifetime is not documented; 10 minutes is an assumption.
 const CODEX_CACHE_SECS: i64 = 600;
@@ -116,7 +117,7 @@ impl Core {
                     && Some(promoted) == t.turn.checked_add(1)
                     && t.queue.first() == Some(&last.text)
                 {
-                    t.queue.remove(0);
+                    t.queue_take(0);
                     t.turn = promoted;
                 }
                 t.loaded = true;
@@ -335,6 +336,7 @@ impl Core {
                 turn: 0,
                 archived: false,
                 queue: vec![],
+                queue_images: vec![],
                 last_active: 0,
                 context_tokens: 0,
                 context_window: 0,
@@ -356,8 +358,14 @@ impl Core {
     }
 
     pub fn send(self: &Arc<Self>, thread: &str, text: &str) {
+        self.send_with(thread, text, vec![]);
+    }
+
+    /// `send` with image files attached; they ride the turn to the provider and show on the transcript item.
+    pub fn send_with(self: &Arc<Self>, thread: &str, text: &str, images: Vec<std::path::PathBuf>) {
         let text = text.trim().to_string();
-        if text.is_empty() {
+        let images: Vec<String> = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        if text.is_empty() && images.is_empty() {
             return;
         }
         self.ensure_loaded(thread);
@@ -374,7 +382,7 @@ impl Core {
                 return None;
             }
             let start = if t.busy() {
-                t.queue.push(text);
+                t.queue_insert(t.queue.len(), text, images);
                 None
             } else if compact {
                 let mins = (now - t.last_active) / 60;
@@ -383,7 +391,7 @@ impl Core {
                     Kind::Notice,
                     format!("The cache went cold after {mins} min. Compacting about {tokens}k tokens before sending."),
                 ));
-                t.queue.insert(0, text);
+                t.queue_insert(0, text, images);
                 let start = start_turn(t, "/compact".into());
                 self.log_event("compact", thread, json!({"idle_min": mins, "tokens": t.context_tokens}));
                 self.log_turn_start(t, true);
@@ -391,7 +399,7 @@ impl Core {
                 self.save_thread(t);
                 Some(start)
             } else {
-                let start = begin_turn(t, text);
+                let start = begin_turn_with(t, text, images);
                 self.log_turn_start(t, false);
                 self.save_thread(t);
                 Some(start)
@@ -556,20 +564,20 @@ impl Core {
             if let Some(t) = st.thread_mut(thread)
                 && index < t.queue.len()
             {
-                t.queue.remove(index);
+                t.queue_take(index);
                 self.store.save_meta(st);
             }
         });
     }
 
-    fn launch_turn(self: &Arc<Self>, thread: &str, (provider, turn, text): TurnStart) {
+    fn launch_turn(self: &Arc<Self>, thread: &str, (provider, turn, text, images): TurnStart) {
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
             let compact = core.compacting.lock().unwrap().get(&id) == Some(&turn);
             let res = match provider {
-                Provider::Claude => claude::send(&core, &id, turn, &text),
+                Provider::Claude => claude::send(&core, &id, turn, &text, &images),
                 Provider::Codex if compact => codex::compact(&core, &id, turn),
-                Provider::Codex => codex::send(&core, &id, turn, &text),
+                Provider::Codex => codex::send(&core, &id, turn, &text, &images),
             };
             if let Err(e) = res {
                 core.end_turn(&id, turn, TurnEnd::SendFailed(e));
@@ -896,11 +904,11 @@ impl Core {
 
     pub(crate) fn end_turn(self: &Arc<Self>, thread: &str, turn: u64, end: TurnEnd) {
         if let TurnEnd::Failed(why) = &end
-            && let Some((text, delay)) = self.schedule_retry(thread, turn, why)
+            && let Some((text, images, delay)) = self.schedule_retry(thread, turn, why)
         {
             let (core, id) = (self.clone(), thread.to_string());
             std::thread::spawn(move || {
-                if let Some(start) = core.await_retry(&id, turn, text, delay) {
+                if let Some(start) = core.await_retry(&id, turn, text, images, delay) {
                     core.launch_turn(&id, start);
                 }
             });
@@ -913,7 +921,7 @@ impl Core {
 
     /// An overloaded or rate-limited turn stays Running and is sent again once, after a backoff
     /// (20 s for a lead, 10 s for a worker). Returns the text to resend and the wait.
-    fn schedule_retry(&self, thread: &str, turn: u64, why: &str) -> Option<(String, Duration)> {
+    fn schedule_retry(&self, thread: &str, turn: u64, why: &str) -> Option<(String, Vec<String>, Duration)> {
         self.update(|st| {
             let t = st.thread_mut(thread).filter(|t| t.active_turn(turn) && t.status != Status::Stopping)?;
             let transient = if t.provider == Provider::Claude { claude::transient(why) } else { codex::transient(why) };
@@ -921,7 +929,8 @@ impl Core {
             if !transient || retried.get(thread) == Some(&turn) || self.compacting.lock().unwrap().get(thread) == Some(&turn) {
                 return None;
             }
-            let text = t.items.iter().rev().find(|i| i.kind == Kind::User)?.text.clone();
+            let last = t.items.iter().rev().find(|i| i.kind == Kind::User)?;
+            let (text, images) = (last.text.clone(), last.attachments.clone());
             retried.insert(thread.to_string(), turn);
             if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
                 kill_group(proc.pid);
@@ -939,16 +948,16 @@ impl Core {
             t.items.push(Item::new(Kind::Notice, format!("{name} is {what}; retrying in {} s", delay.as_secs())));
             self.save_thread(t);
             self.log_event("retry", thread, json!({"turn": turn, "delay_s": delay.as_secs()}));
-            Some((text, delay))
+            Some((text, images, delay))
         })
     }
 
     /// Sleep out the backoff; a Stop or cancel in the meantime wakes this at once and ends or drops the retry.
-    fn await_retry(self: &Arc<Self>, thread: &str, turn: u64, text: String, delay: Duration) -> Option<TurnStart> {
+    fn await_retry(self: &Arc<Self>, thread: &str, turn: u64, text: String, images: Vec<String>, delay: Duration) -> Option<TurnStart> {
         self.wait_until(delay, |st| !st.thread(thread).is_some_and(|t| t.active_turn(turn) && t.status == Status::Running));
         let (provider, status) = self.lock().thread(thread).filter(|t| t.active_turn(turn)).map(|t| (t.provider, t.status))?;
         match status {
-            Status::Running => Some((provider, turn, text)),
+            Status::Running => Some((provider, turn, text, images)),
             Status::Stopping => {
                 self.end_turn(thread, turn, TurnEnd::Stopped(None));
                 None
@@ -1037,8 +1046,8 @@ impl Core {
                         }
                         None
                     } else {
-                        let text = t.queue.remove(0);
-                        let start = begin_turn(t, text);
+                        let (text, images) = t.queue_take(0);
+                        let start = begin_turn_with(t, text, images);
                         t.items.last_mut().unwrap().promoted_turn = Some(t.turn);
                         self.log_turn_start(t, false);
                         Some(start)
@@ -1229,14 +1238,22 @@ fn peer_targets(
 }
 
 fn begin_turn(t: &mut Thread, text: String) -> TurnStart {
-    if t.title == "New thread" {
+    begin_turn_with(t, text, vec![])
+}
+
+fn begin_turn_with(t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
+    if t.title == "New thread" && !text.is_empty() {
         t.title = title_from(&text);
     }
-    t.items.push(Item::new(Kind::User, text.clone()));
+    let mut item = Item::new(Kind::User, text.clone());
+    item.attachments = images.clone();
+    t.items.push(item);
     // The handoff goes to the provider only; the stored item keeps just the user's text.
     // Kept until a turn completes, so a retry after a failed first turn still carries it.
     let prompt = t.handoff.clone().map_or(text.clone(), |h| format!("{h}\n\n{text}"));
-    start_turn(t, prompt)
+    let mut start = start_turn(t, prompt);
+    start.3 = images;
+    start
 }
 
 /// Longest handoff, in characters (about 3k tokens).
@@ -1330,7 +1347,7 @@ fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     (t.resume_at, t.resume_text) = (None, None);
     t.turn += 1;
     t.touched = Some(Instant::now());
-    (t.provider, t.turn, text)
+    (t.provider, t.turn, text, vec![])
 }
 
 impl Drop for Core {
@@ -1477,6 +1494,16 @@ pub(crate) mod tests {
         }
     }
 
+    impl TestDir {
+        /// Write a scratch file under the directory (removed with it) and return its path.
+        pub(crate) fn file(&self, name: &str, bytes: &[u8]) -> String {
+            std::fs::create_dir_all(&self.0).unwrap();
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        }
+    }
+
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -1601,7 +1628,7 @@ pub(crate) mod tests {
             t.status = Status::Running;
         });
         let start = core.finish_turn(&worker, 1, TurnEnd::Failed("You've hit your usage limit. Try again at 6:02 AM.".into()));
-        let (provider, turn, text) = start.expect("the task is sent again");
+        let (provider, turn, text, _) = start.expect("the task is sent again");
         assert_eq!((provider, turn), (Provider::Claude, 2));
         assert!(text.contains("with Codex") && text.ends_with("\n\nWrite the tests"), "the worker carries its context over");
         let st = core.lock();
@@ -1735,7 +1762,7 @@ pub(crate) mod tests {
         core.update(|st| st.codex_models = vec![("luna-9".into(), "Luna".into())]);
         let worker = tiered_worker(&core, &lead, Provider::Claude);
         let start = core.finish_turn(&worker, 1, TurnEnd::Failed("Usage limit reached: Claude usage limit reached, resets 3pm".into()));
-        let (provider, turn, text) = start.expect("the task is sent again");
+        let (provider, turn, text, _) = start.expect("the task is sent again");
         assert_eq!((provider, turn), (Provider::Codex, 2));
         assert!(text.contains("with Claude") && text.ends_with("\n\nWrite the tests"), "the worker carries its context over");
         {
@@ -1807,8 +1834,8 @@ pub(crate) mod tests {
         core.send(&id, "second");
         core.unqueue(&id, 1);
         core.unqueue(&id, 5);
-        assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), Some((Provider::Codex, 2, "first".into())));
-        assert_eq!(core.finish_turn(&id, 2, TurnEnd::Completed(None)), Some((Provider::Codex, 3, "second".into())));
+        assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), Some((Provider::Codex, 2, "first".into(), vec![])));
+        assert_eq!(core.finish_turn(&id, 2, TurnEnd::Completed(None)), Some((Provider::Codex, 3, "second".into(), vec![])));
         core.edit(&id, |t| t.status = Status::Stopping);
         core.send(&id, "kept");
         core.end_turn(&id, 3, TurnEnd::SendFailed("start request timed out".into()));
@@ -1831,7 +1858,7 @@ pub(crate) mod tests {
             begin_turn(t, "first".into());
             t.queue.extend(["second".into(), "third".into()]);
         });
-        assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), Some((Provider::Codex, 2, "second".into())));
+        assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), Some((Provider::Codex, 2, "second".into(), vec![])));
         core.cancel(&id);
         core.end_turn(&id, 1, TurnEnd::Completed(None));
         let st = core.lock();
@@ -1924,12 +1951,40 @@ pub(crate) mod tests {
             t.queue.push("hello".into());
         });
         core.compacting.lock().unwrap().insert(id.clone(), 1);
-        assert_eq!(core.finish_turn(&id, 1, TurnEnd::SendFailed("no server".into())), Some((Provider::Codex, 2, "hello".into())));
+        assert_eq!(core.finish_turn(&id, 1, TurnEnd::SendFailed("no server".into())), Some((Provider::Codex, 2, "hello".into(), vec![])));
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert_eq!(t.status, Status::Running);
         assert!(t.items.iter().any(|i| i.text == "Compaction failed: no server"));
         assert_eq!(t.items.last().unwrap().text, "hello");
+    }
+
+    #[test]
+    fn images_ride_the_turn_persist_on_the_item_and_survive_the_queue() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let shot = dir.file("a.png", b"png");
+        let start = core.update(|st| begin_turn_with(st.thread_mut(&id).unwrap(), "look".into(), vec![shot.clone()]));
+        assert_eq!(start.3, [shot.clone()]);
+        let item = core.lock().thread(&id).unwrap().items.last().unwrap().clone();
+        assert_eq!((item.text.as_str(), item.attachments.clone()), ("look", vec![shot.clone()]));
+        let back: Item = serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
+        assert_eq!(back.attachments, [shot.clone()]);
+        // Sent while busy: queued with its image, then promoted with it.
+        core.send_with(&id, "and this", vec![shot.clone().into()]);
+        core.send(&id, "plain");
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.queue.clone(), t.queue_images.clone()), (vec!["and this".to_string(), "plain".into()], vec![vec![shot.clone()], vec![]]));
+            let t: Thread = serde_json::from_str(&serde_json::to_string(t).unwrap()).unwrap();
+            assert_eq!(t.queue_images[0], [shot.clone()]);
+        }
+        let next = core.finish_turn(&id, 1, TurnEnd::Completed(None)).unwrap();
+        assert_eq!((next.2.as_str(), next.3.clone()), ("and this", vec![shot.clone()]));
+        assert_eq!(core.lock().thread(&id).unwrap().items.last().unwrap().attachments, [shot.clone()]);
+        let next = core.finish_turn(&id, 2, TurnEnd::Completed(None)).unwrap();
+        assert_eq!((next.2.as_str(), next.3), ("plain", vec![]));
     }
 
     #[test]
@@ -1957,9 +2012,9 @@ pub(crate) mod tests {
         }
         let why = "API Error: 529 overloaded_error (success)";
         assert_eq!(core.schedule_retry(&lead, 1, "Usage limit reached: You've hit your limit, resets 3pm"), None);
-        assert_eq!(core.schedule_retry(&lead, 1, why), Some(("go".into(), Duration::from_secs(20))));
+        assert_eq!(core.schedule_retry(&lead, 1, why), Some(("go".into(), vec![], Duration::from_secs(20))));
         assert_eq!(core.schedule_retry(&lead, 1, why), None, "only one retry per turn");
-        assert_eq!(core.schedule_retry(&worker, 1, why).map(|r| r.1), Some(Duration::from_secs(10)));
+        assert_eq!(core.schedule_retry(&worker, 1, why).map(|r| r.2), Some(Duration::from_secs(10)));
         let st = core.lock();
         let t = st.thread(&lead).unwrap();
         assert_eq!(t.status, Status::Running);
@@ -1968,14 +2023,14 @@ pub(crate) mod tests {
 
         let waiting = core.clone();
         let id = lead.clone();
-        let sleeper = std::thread::spawn(move || waiting.await_retry(&id, 1, "go".into(), Duration::from_secs(60)));
+        let sleeper = std::thread::spawn(move || waiting.await_retry(&id, 1, "go".into(), vec![], Duration::from_secs(60)));
         core.stop_only(&lead);
         assert_eq!(sleeper.join().unwrap(), None);
         let st = core.lock();
         let t = st.thread(&lead).unwrap();
         assert_eq!((t.status, t.items.last().unwrap().text.as_str()), (Status::Idle, "Stopped"));
         drop(st);
-        assert_eq!(core.await_retry(&worker, 1, "go".into(), Duration::ZERO), Some((Provider::Claude, 1, "go".into())));
+        assert_eq!(core.await_retry(&worker, 1, "go".into(), vec![], Duration::ZERO), Some((Provider::Claude, 1, "go".into(), vec![])));
     }
 
     #[test]
@@ -2444,7 +2499,7 @@ pub(crate) mod tests {
         let turn = near_full(&core, &id, 136_000);
         core.edit(&id, |t| t.queue.push("next".into()));
         let start = core.finish_turn(&id, turn, TurnEnd::Completed(None));
-        assert_eq!(start, Some((Provider::Codex, turn + 1, "/compact".into())));
+        assert_eq!(start, Some((Provider::Codex, turn + 1, "/compact".into(), vec![])));
         assert_eq!(core.compacting.lock().unwrap().get(&id), Some(&(turn + 1)));
         {
             let st = core.lock();
@@ -2454,7 +2509,7 @@ pub(crate) mod tests {
         }
         // The compaction turn does not trigger itself, even with the context still over; the queue then drains.
         let after = core.finish_turn(&id, turn + 1, TurnEnd::Completed(None));
-        assert_eq!(after, Some((Provider::Codex, turn + 2, "next".into())));
+        assert_eq!(after, Some((Provider::Codex, turn + 2, "next".into(), vec![])));
         assert!(core.compacting.lock().unwrap().is_empty());
     }
 
@@ -2481,7 +2536,7 @@ pub(crate) mod tests {
             begin_turn(t, "again".into());
         });
         let start = core.finish_turn(&worker, 2, TurnEnd::Completed(Some("answer".into())));
-        assert_eq!(start, Some((Provider::Codex, 3, "/compact".into())));
+        assert_eq!(start, Some((Provider::Codex, 3, "/compact".into(), vec![])));
         assert_eq!(core.lock().thread(&worker).unwrap().final_text.as_deref(), Some("answer"), "the answer waits through the compaction");
         core.finish_turn(&worker, 3, TurnEnd::Completed(None));
         assert_eq!(core.lock().thread(&worker).unwrap().final_text.as_deref(), Some("answer"));
@@ -2527,7 +2582,7 @@ pub(crate) mod tests {
             begin_turn(t, "fix the parser".into());
         });
         let start = core.finish_turn(&worker, 1, TurnEnd::Failed("You've hit your usage limit.".into()));
-        let (provider, _, prompt) = start.expect("rerouted to Claude");
+        let (provider, _, prompt, _) = start.expect("rerouted to Claude");
         assert_eq!(provider, Provider::Claude);
         assert_eq!(prompt.matches("fix the parser").count(), 1, "{prompt}");
     }

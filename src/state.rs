@@ -92,6 +92,9 @@ pub struct Item {
     pub detail: String,
     #[serde(default)]
     pub done: bool,
+    /// Image paths the user attached to this message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
     #[serde(skip)]
     pub(crate) approval_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +109,7 @@ impl Item {
             text: text.into(),
             detail: String::new(),
             done: true,
+            attachments: vec![],
             approval_generation: None,
             promoted_turn: None,
         }
@@ -183,6 +187,9 @@ pub struct Thread {
     /// Messages typed while the thread was busy, sent in order when the turn ends.
     #[serde(default)]
     pub queue: Vec<String>,
+    /// Image paths per queued message, parallel to `queue` (shorter means no images).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue_images: Vec<Vec<String>>,
     /// Unix seconds of the last turn end, to tell whether the provider's prompt cache went cold.
     #[serde(default)]
     pub last_active: i64,
@@ -225,6 +232,17 @@ pub struct Thread {
 }
 
 impl Thread {
+    /// Queue a message with its images, keeping `queue_images` aligned with `queue`.
+    pub fn queue_insert(&mut self, at: usize, text: String, images: Vec<String>) {
+        self.queue_images.resize(self.queue.len(), vec![]);
+        self.queue.insert(at, text);
+        self.queue_images.insert(at, images);
+    }
+    /// Remove a queued message and its images.
+    pub fn queue_take(&mut self, at: usize) -> (String, Vec<String>) {
+        let images = if at < self.queue_images.len() { self.queue_images.remove(at) } else { vec![] };
+        (self.queue.remove(at), images)
+    }
     pub fn item_mut(&mut self, id: &str) -> Option<&mut Item> {
         self.items.iter_mut().rev().find(|i| i.id == id)
     }
@@ -258,6 +276,7 @@ impl Thread {
             turn: self.turn,
             archived: self.archived,
             queue: self.queue.clone(),
+            queue_images: self.queue_images.clone(),
             last_active: self.last_active,
             context_tokens: self.context_tokens,
             context_window: self.context_window,
@@ -550,6 +569,7 @@ mod tests {
                 turn: 0,
                 archived: false,
                 queue: vec![],
+                queue_images: vec![],
                 last_active: 0,
                 context_tokens: 0,
                 context_window: 0,
@@ -592,6 +612,7 @@ mod tests {
                 turn: 0,
                 archived: false,
                 queue: vec![],
+                queue_images: vec![],
                 last_active: 0,
                 context_tokens: 0,
                 context_window: 0,

@@ -208,7 +208,10 @@ impl App {
                 t
             }
         };
-        self.core.send(&id, &text);
+        match composer::take_images() {
+            images if images.is_empty() => self.core.send(&id, &text),
+            images => self.core.send_with(&id, &text, images),
+        }
         self.draft.clear();
     }
 
@@ -266,7 +269,8 @@ impl App {
         if settings {
             self.toggle_settings();
         }
-        let sidebar_escape = !self.show_settings && !self.sidebar_hidden && self.sidebar_wants_escape(ctx);
+        // Outside the input lock: reading the frame number takes the context lock again.
+        let escape_taken = !self.show_settings && !self.sidebar_hidden && self.sidebar_wants_escape(ctx) || composer::menu_open(ctx);
         let (n, o, d, j, tick, enter, esc) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&K::new(M::COMMAND, Key::N)),
@@ -275,7 +279,7 @@ impl App {
                 i.consume_shortcut(&K::new(M::COMMAND, Key::J)),
                 i.consume_shortcut(&K::new(M::CTRL, Key::Backtick)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::Enter)),
-                !sidebar_escape && (self.show_settings || !terminal_focused) && i.consume_key(M::NONE, Key::Escape),
+                !escape_taken && (self.show_settings || !terminal_focused) && i.consume_key(M::NONE, Key::Escape),
             )
         });
         if n {

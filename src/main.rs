@@ -12,6 +12,7 @@ mod mac;
 mod mcp;
 mod gate;
 mod graph;
+mod skills;
 mod state;
 mod store;
 mod terminal;
