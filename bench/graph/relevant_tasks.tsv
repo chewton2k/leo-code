@@ -1,280 +1,280 @@
-leo-code	name	0	1	src/mcp.rs	send_reaches_only_your_own_workers	749	Change how send_reaches_only_your_own_workers works
-leo-code	name	1	1	src/mcp.rs	isolate_outside_a_git_repo_fails_without_leaving_a_worker	936	Change how isolate_outside_a_git_repo_fails_without_leaving_a_worker works
-leo-code	name	2	1	src/codegraph.rs	missing_binary_gives_none	123	Change how missing_binary_gives_none works
-leo-code	name	3	1	src/core.rs	thread_dir_prefers_the_cwd_override	1901	Change how thread_dir_prefers_the_cwd_override works
-leo-code	name	4	1	src/mcp.rs	codex_quota_fallback_respects_provider_override	806	Change how codex_quota_fallback_respects_provider_override works
-leo-code	name	5	1	src/mcp.rs	claude_config_file	56	Change how claude_config_file works
-leo-code	name	6	1	src/e2e.rs	eval_medium_fix_stated_cause	226	Change how eval_medium_fix_stated_cause works
-leo-code	name	7	1	src/claude.rs	control_response	251	Change how control_response works
-leo-code	name	8	1	src/ui/widgets.rs	window_drag	48	Change how window_drag works
-leo-code	name	9	1	src/core.rs	quota_reroute_needs_the_other_provider_and_runs_once_either_way	1577	Change how quota_reroute_needs_the_other_provider_and_runs_once_either_way works
-leo-code	name	10	1	src/git.rs	worktree_add_and_remove	221	Change how worktree_add_and_remove works
-leo-code	name	11	1	src/codex.rs	reasoning_summary_becomes_a_thinking_item	1099	Change how reasoning_summary_becomes_a_thinking_item works
-leo-code	name	12	1	src/core.rs	collect_garbage	258	Change how collect_garbage works
-leo-code	name	13	1	src/gate.rs	judge_command	318	Change how judge_command works
-leo-code	name	14	2	src/core.rs	edit_turn	161	Change how edit_turn works
-leo-code	name	15	1	src/mcp.rs	protocol_basics	859	Change how protocol_basics works
-leo-code	name	16	1	src/store.rs	tail_skips_the_cut_line_and_dates_are_utc	362	Change how tail_skips_the_cut_line_and_dates_are_utc works
-leo-code	name	17	1	src/mcp.rs	codex_config	79	Change how codex_config works
-leo-code	name	18	1	src/theme.rs	menu_rows	99	Change how menu_rows works
-leo-code	name	19	1	src/core.rs	failed_compaction_still_sends_the_queued_message	1741	Change how failed_compaction_still_sends_the_queued_message works
-leo-code	name	20	2	src/gate.rs	leads_cannot_start_subagents	426	Change how leads_cannot_start_subagents works
-leo-code	name	21	1	src/core.rs	in_flight_transcript_is_checkpointed_every_fifty_items	2089	Change how in_flight_transcript_is_checkpointed_every_fifty_items works
-leo-code	name	22	1	src/claude.rs	permission_response	239	Change how permission_response works
-leo-code	name	23	1	src/ui/settings.rs	ProviderInfo	14	Change how ProviderInfo works
-leo-code	name	24	1	src/core.rs	launch_turn	491	Change how launch_turn works
-leo-code	name	25	1	src/ui/sidebar.rs	guarded_modal	23	Change how guarded_modal works
-leo-code	name	26	1	src/core.rs	rel_path	1088	Change how rel_path works
-leo-code	name	27	1	src/codex.rs	scout_approvals_are_declined_and_its_sandbox_is_read_only	1284	Change how scout_approvals_are_declined_and_its_sandbox_is_read_only works
-leo-code	name	28	1	src/git.rs	changes_include_untracked_in_real_repo	206	Change how changes_include_untracked_in_real_repo works
-leo-code	name	29	1	src/core.rs	stop_threads	523	Change how stop_threads works
-leo-code	doc	30	0	src/theme.rs	provider_logo	127	mark only identifies notes rule
-leo-code	doc	31	1	src/core.rs	stop_only	512	leaves thread workers running
-leo-code	doc	32	1	src/core.rs	workers_settled	517	done total over lead direct means busy none without
-leo-code	doc	33	1	src/store.rs	save_items	257	rewrites file only finished changed otherwise keeps prefix replaces flight
-leo-code	doc	34	1	src/ui/composer.rs	model_picker	270	effort chips composer real versions grouped provider
-leo-code	doc	35	1	src/core.rs	remove_project	635	stop forget threads unless worker worktree holds unlanded work folder
-leo-code	doc	36	1	src/core.rs	checkpoint	815	save thread transcript metadata crash turn loses little
-leo-code	doc	37	0	src/env.rs	login_path	10	user shell apps opened finder only hide claude codex installed
-leo-code	doc	38	0	src/ui/composer.rs	continue_chip	142	idle lead whose workers finished after last word offers carry
-leo-code	doc	39	2	src/gate.rs	edit_verdict	348	lands outside project protected config needs person keys shell startup
-egui	name	0	1	src/grid.rs	num_columns	352	Change how num_columns works
-egui	name	1	1	src/widgets/drag_value.rs	clamp_value_to_range	750	Change how clamp_value_to_range works
-egui	name	2	4	src/viewport.rs	with_close_button	574	Change how with_close_button works
-egui	name	3	4	src/widgets/image.rs	from_bytes	110	Change how from_bytes works
-egui	name	4	1	src/atomics/atom_layout.rs	main_cross_axis	14	Change how main_cross_axis works
-egui	name	5	1	src/response.rs	show_tooltip_text	677	Change how show_tooltip_text works
-egui	name	6	1	src/memory/mod.rs	compare_order	1205	Change how compare_order works
-egui	name	7	1	src/widget_style.rs	WidgetStyle	26	Change how WidgetStyle works
-egui	name	8	1	src/ui.rs	allocate_exact_size	1150	Change how allocate_exact_size works
-egui	name	9	1	src/grid.rs	set_min_col_width	31	Change how set_min_col_width works
-egui	name	10	1	src/style.rs	valign_name	1832	Change how valign_name works
-egui	name	11	1	src/text_selection/cursor_range.rs	move_single_cursor	256	Change how move_single_cursor works
-egui	name	12	1	src/context.rs	request_repaint_after_secs	1812	Change how request_repaint_after_secs works
-egui	name	13	1	src/layout.rs	with_main_justify	262	Change how with_main_justify works
-egui	name	14	1	src/context.rs	animate_value_with_time	3162	Change how animate_value_with_time works
-egui	name	15	1	src/containers/panel.rs	with_slide_fraction	987	Change how with_slide_fraction works
-egui	name	16	1	src/input_state/touch_state.rs	ActiveTouch	120	Change how ActiveTouch works
-egui	name	17	1	src/context.rs	embed_viewports	3899	Change how embed_viewports works
-egui	name	18	2	src/containers/panel.rs	clamp_to_range	1108	Change how clamp_to_range works
-egui	name	19	1	src/widgets/slider.rs	normalized_from_value	1107	Change how normalized_from_value works
-egui	name	20	3	src/context.rs	load_texture	2322	Change how load_texture works
-egui	name	21	1	src/context.rs	stop_dragging	4143	Change how stop_dragging works
-egui	name	22	1	src/widgets/slider.rs	allocate_slider_space	650	Change how allocate_slider_space works
-egui	name	23	1	src/widgets/label.rs	show_tooltip_when_elided	132	Change how show_tooltip_when_elided works
-egui	name	24	1	src/layout.rs	cross_align	297	Change how cross_align works
-egui	name	25	1	src/containers/area.rs	set_left_top_pos	75	Change how set_left_top_pos works
-egui	name	26	4	src/context.rs	set_cursor_icon	1578	Change how set_cursor_icon works
-egui	name	27	1	src/widgets/mod.rs	global_theme_preference_buttons	131	Change how global_theme_preference_buttons works
-egui	name	28	1	src/widgets/slider.rs	logarithmic	229	Change how logarithmic works
-egui	name	29	1	src/response.rs	fill_accesskit_node_common	888	Change how fill_accesskit_node_common works
-egui	doc	30	10	src/hit_test.rs	WidgetHits	14	result test against answers question under mouse pointer note doesn
-egui	doc	31	7	src/widgets/drag_value.rs	clamp_existing_to_range	145	true values self false only entered user dragging text editing
-egui	doc	32	5	src/containers/panel.rs	outer_size	916	current width height panel previous frame including margin border fall
-egui	doc	33	11	src/ui.rs	radio_value	1910	show selected current clicked assigned egui test derive partialeq enum
-egui	doc	34	0	src/ui_builder.rs	closable	181	calling close child mark closing after called crate response return
-egui	doc	35	0	src/style.rs	font_tweak_ui	2999	show editing axes variation applies returned epaint text empty coordinates
-egui	doc	36	1	src/widgets/color_picker.rs	show_color_at	70	background checkers demonstrate transparency
-egui	doc	37	1	src/context.rs	will_discard	1943	visual output pass true early expensive graphics operations self request
-egui	doc	38	11	src/context.rs	egui_wants_keyboard_input	2884	true currently listening text typing crate textedit
-egui	doc	39	5	src/context.rs	pointer_interact_pos	2941	detect click drag know happened latest mouse ignoring crate event
-t3code	name	0	1	.repos/alchemy-effect/packages/gcp/src/Compute/Reservation.ts	ReservationConfidentialComputeType	32	Change how ReservationConfidentialComputeType works
-t3code	name	1	13	.repos/alchemy-effect/packages/integration-tests/test/Cloudflare/Workers/WorkflowBinding.types.ts	_ExternalWorkerIsAWorker	132	Change how _ExternalWorkerIsAWorker works
-t3code	name	2	3	.repos/effect/packages/effect/src/crypto/internal/chacha.ts	isAligned32	252	Change how isAligned32 works
-t3code	name	3	2	.repos/alchemy-effect/packages/aws/src/EC2/Network.ts	NetworkNat	31	Change how NetworkNat works
-t3code	name	4	1	apps/web/src/components/settings/SnoozePresetsSettings.tsx	SnoozePresetFields	358	Change how SnoozePresetFields works
-t3code	name	5	8	apps/web/src/components/chat/ComposerPendingUserInputPanel.navigation.browser.test.tsx	questionProjection	41	Change how questionProjection works
-t3code	name	6	1	.repos/effect/packages/effect/src/observability/internal/otlpProtobuf.ts	ValueAtQuantile	437	Change how ValueAtQuantile works
-t3code	name	7	3	.repos/effect/packages/effect/src/cli/Prompt.ts	processFileCursorUp	2558	Change how processFileCursorUp works
-t3code	name	8	1	.repos/effect/packages/effect/test/cluster/ClusterWorkflowEngine.test.ts	verifyZeroThreshold	4883	Change how verifyZeroThreshold works
-t3code	name	9	1	.repos/effect/packages/effect/src/Terminal.ts	QuitError	147	Change how QuitError works
-t3code	name	10	3	packages/shared/src/codexAuthHandoff.ts	codexAuthorizationRequest	27	Change how codexAuthorizationRequest works
-t3code	name	11	1	apps/server/schema/expo.graphql	AndroidKeystoreType	1078	Change how AndroidKeystoreType works
-t3code	name	12	1	.repos/alchemy-effect/packages/aws/src/Route53/HostedZoneLookup.ts	findPublicHostedZoneId	21	Change how findPublicHostedZoneId works
-t3code	name	13	1	.repos/alchemy-effect/packages/aws/src/Omics/ListReferenceImportJobs.ts	ListReferenceImportJobsRequest	6	Change how ListReferenceImportJobsRequest works
-t3code	name	14	18	.repos/alchemy-effect/packages/railway/src/SandboxCheckpoint.ts	sameCapture	143	Change how sameCapture works
-t3code	name	15	2	apps/server/src/provider/codexUsageLimits.ts	codexUsageLimitResetAt	190	Change how codexUsageLimitResetAt works
-t3code	name	16	1	.repos/alchemy-effect/packages/cloudflare/src/Alerting/Silence.ts	SilenceProps	17	Change how SilenceProps works
-t3code	name	17	7	.repos/alchemy-effect/packages/cloudflare/src/Workflows/Workflow.ts	WorkflowRefProps	290	Change how WorkflowRefProps works
-t3code	name	18	2	apps/web/src/components/pullRequest/PullRequestResolveThreadButton.tsx	PullRequestResolveThreadButton	23	Change how PullRequestResolveThreadButton works
-t3code	name	19	3	apps/server/src/git/GitManager.ts	isNotGitRepositoryError	285	Change how isNotGitRepositoryError works
-t3code	name	20	15	.repos/alchemy-effect/packages/aws/src/PaymentCryptography/Key.ts	KeyAttributes	61	Change how KeyAttributes works
-t3code	name	21	1	.repos/effect/packages/effect/src/internal/schema/fromJsonSchemaDocument.ts	checkHasChoices	845	Change how checkHasChoices works
-t3code	name	22	1	apps/mobile/src/native/useEnrichedLinkVariants.ts	enrichedThreadLinkCustomization	51	Change how enrichedThreadLinkCustomization works
-t3code	name	23	1	apps/web/src/components/usage/UsageAccessDialog.tsx	UsageAccessDialog	257	Change how UsageAccessDialog works
-t3code	name	24	1	.repos/alchemy-effect/packages/cloudflare/src/Email/RoutingSubdomain.ts	isRoutingSubdomain	90	Change how isRoutingSubdomain works
-t3code	name	25	3	.repos/effect/packages/effect/typeperf/suites/httpapi/fixtures/endpoint-class-count-500.ts	GetUser0406	2044	Change how GetUser0406 works
-t3code	name	26	1	.repos/alchemy-effect/packages/aws/src/ApplicationAutoScaling/ScalingActivityEventSource.ts	ScalingActivityEventDetail	14	Change how ScalingActivityEventDetail works
-t3code	name	27	13	.repos/effect/packages/effect/src/Function.ts	FunctionTypeLambda	37	Change how FunctionTypeLambda works
-t3code	name	28	10	apps/web/src/components/pullRequest/PullRequestTimelineTab.tsx	ReactionSurface	79	Change how ReactionSurface works
-t3code	name	29	1	apps/mobile/src/features/workflows/WorkflowsScreen.tsx	WorkflowsScreen	223	Change how WorkflowsScreen works
-t3code	doc	30	0	apps/web/src/terminal/ghostty/renderer.browser.test.ts	isDarkAt	33	whether device pixel under position closer black white
-t3code	doc	31	0	apps/server/src/auth/PayloadSigner.ts	PayloadSigner	9	hmac signatures over unpadded base
-t3code	doc	32	5	.repos/effect/packages/effect/src/ai/Tool.ts	NeedsApprovalFunction	154	type dynamically determining tool requires stability unstable category models since
-t3code	doc	33	0	.repos/effect/packages/tools/doctest/src/Source.ts	extractFile	108	reads marked code snippets category since
-t3code	doc	34	0	.repos/effect/packages/effect/src/cluster/SingletonAddress.ts	SingletonAddress	25	represents unique within cluster stability unstable category schemas since
-t3code	doc	35	7	apps/mobile/src/features/voice-input/voiceDestination.ts	voiceRouteAtom	249	null selects device grant usable transcriber must never fall back
-t3code	doc	36	0	.repos/alchemy-effect/packages/aws/src/Bedrock/IngestKnowledgeBaseDocuments.ts	IngestKnowledgeBaseDocumentsRequest	11	binding injected datasourceid removed supplied automatically bound link datasource
-t3code	doc	37	0	.repos/alchemy-effect/packages/aws/src/StepFunctions/Asl/combinators.ts	integrate	50	call optimized service integration task state states sendmessage provide exact
-t3code	doc	38	4	packages/provider-acp/src/server/adapter.ts	selectAutoApprovedPermissionOption	1793	prefer allow once always persist beyond session
-t3code	doc	39	0	.repos/alchemy-effect/examples/stripe-connect/src/Api.ts	Merchant	13	platform charges enabled flag matters until stripe sets cannot take
-django	name	0	1	tests/template_tests/syntax_tests/test_url.py	test_url_namespace_no_current_app	271	Change how test_url_namespace_no_current_app works
-django	name	1	4	django/template/defaulttags.py	widthratio	1621	Change how widthratio works
-django	name	2	2	tests/check_framework/test_templates.py	test_template_tags_with_same_name	130	Change how test_template_tags_with_same_name works
-django	name	3	1	tests/file_storage/test_inmemory_storage.py	test_file_node_cannot_have_children	121	Change how test_file_node_cannot_have_children works
-django	name	4	2	tests/check_framework/tests.py	ModelWithFieldCalledCheck	354	Change how ModelWithFieldCalledCheck works
-django	name	5	5	tests/auth_tests/test_auth_backends.py	ModelBackendTest	533	Change how ModelBackendTest works
-django	name	6	9	tests/admin_inlines/models.py	UUIDParent	406	Change how UUIDParent works
-django	name	7	10	tests/modeladmin/test_checks.py	ListSelectRelatedCheckTests	1244	Change how ListSelectRelatedCheckTests works
-django	name	8	2	tests/aggregation_regress/models.py	RecipeProxy	105	Change how RecipeProxy works
-django	name	9	7	django/contrib/admin/exceptions.py	NotRegistered	22	Change how NotRegistered works
-django	name	10	4	django/db/models/fields/mixins.py	get_cached_value	20	Change how get_cached_value works
-django	name	11	1	tests/auth_tests/test_auth_backends.py	test_backend_uses_deferred_annotations	1353	Change how test_backend_uses_deferred_annotations works
-django	name	12	0	tests/deprecation/test_deprecate_posargs.py	test_async	285	Change how test_async works
-django	name	13	5	django/db/models/fields/related.py	_get_m2m_attr	2052	Change how _get_m2m_attr works
-django	name	14	2	tests/queries/tests.py	QuerySetCloningTests	4680	Change how QuerySetCloningTests works
-django	name	15	9	tests/template_tests/syntax_tests/test_static.py	StaticTagTests	12	Change how StaticTagTests works
-django	name	16	4	django/db/backends/base/schema.py	_create_check_sql	2023	Change how _create_check_sql works
-django	name	17	20	tests/custom_columns/tests.py	test_m2m_table	103	Change how test_m2m_table works
-django	name	18	4	tests/urlpatterns_reverse/tests.py	test_no_args_message	511	Change how test_no_args_message works
-django	name	19	2	tests/postgres_tests/test_array.py	test_array_display_for_field	1550	Change how test_array_display_for_field works
-django	name	20	1	tests/migrations/test_commands.py	test_makemigrations_field_rename_interactive	2219	Change how test_makemigrations_field_rename_interactive works
-django	name	21	2	django/contrib/admin/templatetags/admin_urls.py	admin_urlquote	17	Change how admin_urlquote works
-django	name	22	1	tests/get_or_create/tests.py	test_manual_primary_key_test	349	Change how test_manual_primary_key_test works
-django	name	23	1	scripts/pr_quality/tests/test_check_pr.py	test_too_short_fails	488	Change how test_too_short_fails works
-django	name	24	1	docs/_ext/djangodocs.py	DjangoCLIDirective	90	Change how DjangoCLIDirective works
-django	name	25	11	django/db/models/expressions.py	ValueRange	2231	Change how ValueRange works
-django	name	26	5	tests/inspectdb/tests.py	test_char_field_db_collation	169	Change how test_char_field_db_collation works
-django	name	27	1	tests/model_inheritance/tests.py	PropertyOverride	333	Change how PropertyOverride works
-django	name	28	4	tests/backends/base/test_base.py	test_no_logs_without_debug	141	Change how test_no_logs_without_debug works
-django	name	29	2	tests/schema/tests.py	get_uniques	213	Change how get_uniques works
-django	doc	30	1	tests/cache/tests.py	test_cache_key_varies_by_url	2394	differ fully qualified instead path
-django	doc	31	0	tests/schema/tests.py	test_rename_keep_db_default	2543	renaming field shouldn affect database
-django	doc	32	0	tests/test_client/auth_backends.py	BackendWithoutGetUserMethod	8	class inherits does implement
-django	doc	33	0	tests/admin_views/test_actions.py	test_model_admin_default_delete_action_protected	140	some related objects deletion
-django	doc	34	0	docs/_ext/djangodocs.py	visit_console_dummy	119	defer corresponding parent handler
-django	doc	35	9	tests/extra_regress/tests.py	test_regression_8063	126	limiting query shouldn discard extra bits
-django	doc	36	0	tests/admin_views/tests.py	test_user_fk_change_popup	8099	through return appropriate javascript response
-django	doc	37	2	tests/urlpatterns_reverse/tests.py	test_non_regex	674	resolver raised resolving doesn meet basic requirements path match very
-django	doc	38	0	django/test/runner.py	reorder_test_bin	1267	return iterator given keeping next other their class iterable supports
-django	doc	39	4	tests/signals/tests.py	test_disconnect_in_dispatch	367	signals being called mess future
-cobra	name	0	1	command_test.go	TestVersionFlagExecutedDiplayName	1179	Change how TestVersionFlagExecutedDiplayName works
-cobra	name	1	1	active_help_test.go	TestActiveHelpAlone	29	Change how TestActiveHelpAlone works
-cobra	name	2	1	command_test.go	TestUsageHelpGroup	1977	Change how TestUsageHelpGroup works
-cobra	name	3	1	command_test.go	TestHelpFlagExecutedOnChild	1075	Change how TestHelpFlagExecutedOnChild works
-cobra	name	4	1	args_test.go	TestArbitraryArgs_WithValid	201	Change how TestArbitraryArgs_WithValid works
-cobra	name	5	1	command_test.go	TestHelpCommandExecutedWithVersionSet	2737	Change how TestHelpCommandExecutedWithVersionSet works
-cobra	name	6	1	powershell_completions.go	GenPowerShellCompletionFileWithDesc	342	Change how GenPowerShellCompletionFileWithDesc works
-cobra	name	7	1	command_test.go	TestConsistentNormalizedName	1851	Change how TestConsistentNormalizedName works
-cobra	name	8	1	bash_completions.go	writeArgAliases	644	Change how writeArgAliases works
-cobra	name	9	1	completions_test.go	TestValidArgsFuncCmdContext	1276	Change how TestValidArgsFuncCmdContext works
-cobra	name	10	1	command_test.go	TestUseDeprecatedFlags	2310	Change how TestUseDeprecatedFlags works
-cobra	name	11	1	command_test.go	TestInitHelpFlagMergesFlags	927	Change how TestInitHelpFlagMergesFlags works
-cobra	name	12	2	command_test.go	TestPersistentRequiredFlagsWithDisableFlagParsing	896	Change how TestPersistentRequiredFlagsWithDisableFlagParsing works
-cobra	name	13	1	args_test.go	maximumNArgsWithMoreArgs	77	Change how maximumNArgsWithMoreArgs works
-cobra	name	14	2	completions.go	CompDebug	955	Change how CompDebug works
-cobra	name	15	2	command.go	SetHelpFunc	333	Change how SetHelpFunc works
-cobra	name	16	3	completions.go	CompletionFunc	139	Change how CompletionFunc works
-cobra	name	17	1	args_test.go	TestRangeArgs	371	Change how TestRangeArgs works
-cobra	name	18	1	command_test.go	TestTraverseNoParentFlags	2344	Change how TestTraverseNoParentFlags works
-cobra	name	19	2	command.go	AllChildCommandsHaveGroup	1376	Change how AllChildCommandsHaveGroup works
-cobra	name	20	1	command_test.go	TestExecuteContextC	206	Change how TestExecuteContextC works
-cobra	name	21	2	command_test.go	executeCommandWithContext	37	Change how executeCommandWithContext works
-cobra	name	22	1	command.go	shortHasNoOptDefVal	662	Change how shortHasNoOptDefVal works
-cobra	name	23	1	bash_completions.go	writeRequiredFlag	593	Change how writeRequiredFlag works
-cobra	name	24	1	args_test.go	TestLegacyArgsSubcmdAcceptsArgs	567	Change how TestLegacyArgsSubcmdAcceptsArgs works
-cobra	name	25	2	bash_completions_test.go	TestBashCompletionHiddenFlag	229	Change how TestBashCompletionHiddenFlag works
-cobra	name	26	2	args.go	ArbitraryArgs	82	Change how ArbitraryArgs works
-cobra	name	27	1	bash_completions.go	writeFlags	551	Change how writeFlags works
-cobra	name	28	1	command_test.go	TestShorthandVersionFlagOnlyAddedIfShorthandNotDefined	1368	Change how TestShorthandVersionFlagOnlyAddedIfShorthandNotDefined works
-cobra	name	29	1	command_test.go	TestVisitParents	1402	Change how TestVisitParents works
-cobra	doc	30	1	command.go	HasLocalFlags	1811	checks command specifically declared
-cobra	doc	31	1	command_test.go	TestMergeCommandLineToFlags	2296	checks pflag correctly after first call related https github cobra
-cobra	doc	32	1	command.go	PersistentFlags	1775	returns specifically current command
-cobra	doc	33	2	command.go	NonInheritedFlags	1770	returns parent commands function does modify current command purpose return
-cobra	doc	34	0	flag_groups.go	MarkFlagsMutuallyExclusive	65	given annotations cobra errors command invoked more
-cobra	doc	35	3	command.go	LocalFlags	1716	returns specifically current command function does modify purpose return state
-cobra	doc	36	2	command.go	ContainsGroup	1386	return exists list command
-cobra	doc	37	1	command.go	HasHelpSubCommands	1648	determines available shown usage default template under additional topics
-cobra	doc	38	3	command.go	InitDefaultVersionFlag	1238	adds called automatically executing already nothing empty
-cobra	doc	39	0	doc/md_docs.go	GenMarkdownTree	125	page command descendants directory given header function work correctly names
-hugo	name	0	1	hugofs/component_fs.go	componentFsDir	63	Change how componentFsDir works
-hugo	name	1	1	config/commonConfig.go	MatchCacheBuster	194	Change how MatchCacheBuster works
-hugo	name	2	6	tpl/internal/go_templates/testenv/testenv.go	HasSymlink	334	Change how HasSymlink works
-hugo	name	3	1	markup/goldmark/internal/render/context.go	GetAndIncrementOrdinal	69	Change how GetAndIncrementOrdinal works
-hugo	name	4	3	hugolib/hugo_sites.go	GetContentPage	550	Change how GetContentPage works
-hugo	name	5	2	hugolib/page_test.go	checkPageDate	308	Change how checkPageDate works
-hugo	name	6	2	markup/converter/converter.go	ResultParse	109	Change how ResultParse works
-hugo	name	7	2	hugolib/pagesfromdata/pagesfromgotmpl.go	toPathSitesMap	65	Change how toPathSitesMap works
-hugo	name	8	1	resources/page/page_matcher.go	checkCascadePattern	123	Change how checkCascadePattern works
-hugo	name	9	1	markup/goldmark/render_hooks.go	newLinks	44	Change how newLinks works
-hugo	name	10	1	hugofs/hglob/glob_test.go	TestFilterGlobParts	39	Change how TestFilterGlobParts works
-hugo	name	11	1	commands/hugobuilder.go	copyStaticTo	479	Change how copyStaticTo works
-hugo	name	12	1	publisher/htmlElementsCollector.go	newHTMLElementsCollectorWriter	57	Change how newHTMLElementsCollectorWriter works
-hugo	name	13	1	resources/images/image.go	ImageProcessor	169	Change how ImageProcessor works
-hugo	name	14	2	resources/resource.go	resourceHash	662	Change how resourceHash works
-hugo	name	15	1	hugolib/hugo_sites.go	progressReporter	147	Change how progressReporter works
-hugo	name	16	1	config/allconfig/configlanguage.go	TemplateMetricsHints	106	Change how TemplateMetricsHints works
-hugo	name	17	1	tpl/collections/collections_test.go	tstGrouper	76	Change how tstGrouper works
-hugo	name	18	4	tpl/internal/go_templates/texttemplate/parse/lex.go	thisItem	171	Change how thisItem works
-hugo	name	19	1	hugofs/rootmapping_fs.go	getRootsReverse	448	Change how getRootsReverse works
-hugo	name	20	1	hugolib/menu_test.go	TestMenusFrontMatterPrePostHTML	718	Change how TestMenusFrontMatterPrePostHTML works
-hugo	name	21	3	hugolib/page__per_output.go	renderContentWithConverter	477	Change how renderContentWithConverter works
-hugo	name	22	1	internal/js/esbuild/batch.go	setBuilt	810	Change how setBuilt works
-hugo	name	23	2	parser/metadecoders/decoder_test.go	TestCalculateAliasLimit	190	Change how TestCalculateAliasLimit works
-hugo	name	24	1	langs/language.go	LanguageTranslateOps	42	Change how LanguageTranslateOps works
-hugo	name	25	3	common/herrors/file_error.go	NewFileError	164	Change how NewFileError works
-hugo	name	26	11	resources/images/image.go	WithSpec	87	Change how WithSpec works
-hugo	name	27	6	markup/tableofcontents/tableofcontents.go	SetIdentifiers	47	Change how SetIdentifiers works
-hugo	name	28	1	common/hugio/hasBytesWriter.go	maxPatternLen	36	Change how maxPatternLen works
-hugo	name	29	1	hugolib/sitesmatrix/vectorstores_test.go	BenchmarkSets	360	Change how BenchmarkSets works
-hugo	doc	30	0	langs/config.go	LanguageConfig	31	holds single read file
-hugo	doc	31	1	hugolib/sitesmatrix/sitematrix_integration_test.go	TestUnmarshalSitesMatrixConfig	1297	recently reworked structs languages versions roles made incomplete generating docshelper
-hugo	doc	32	0	hugolib/content_map.go	cleanTreeKey	485	home page represented zero string other starts leading slash trailing
-hugo	doc	33	1	common/version/version.go	IsAlphaBetaOrRC	51	returns whether version release candidate
-hugo	doc	34	6	modules/npm/package_builder.go	usePackageJSON	509	checks import config module applies setting auto hugo files root
-hugo	doc	35	0	hugolib/doctree/nodeshifttree.go	InsertWithLock	230	returns updated existing bool indicating record
-hugo	doc	36	15	related/inverted_index.go	InvertedIndex	163	holds sometimes named posting list lists every possible search term
-hugo	doc	37	0	resources/resource/resourcetypes.go	UnmarshableResource	268	represents unmarshaled some other format
-hugo	doc	38	0	related/inverted_index.go	splitWordsSeq	689	iterates normalized title stripping html entities leading trailing punctuation each
-hugo	doc	39	19	hugolib/page__meta.go	prepareRebuild	402	data passed front matter
-redis	name	0	1	tests/unit/type/array.tcl	iterator_stress_arop_sum	1227	Change how iterator_stress_arop_sum works
-redis	name	1	6	modules/vector-sets/test.py	teardown	112	Change how teardown works
-redis	name	2	1	tests/support/cli.tcl	rediscli_exec	29	Change how rediscli_exec works
-redis	name	3	1	modules/vector-sets/tests/rdb_params_count_cap.py	assert_rejected	41	Change how assert_rejected works
-redis	name	4	1	tests/support/util.tcl	start_bg_complex_data	939	Change how start_bg_complex_data works
-redis	name	5	14	tests/unit/bitops.tcl	test_one	670	Change how test_one works
-redis	name	6	6	tests/support/cluster_util.tcl	cluster_has_flag	390	Change how cluster_has_flag works
-redis	name	7	1	tests/unit/type/zset.tcl	zbt_check	1914	Change how zbt_check works
-redis	name	8	5	tools/array-bench.py	stop_server	113	Change how stop_server works
-redis	name	9	1	tests/unit/type/list.tcl	check_numbered_list_consistency	1543	Change how check_numbered_list_consistency works
-redis	name	10	2	tests/test_helper.tcl	print_help_screen	823	Change how print_help_screen works
-redis	name	11	1	deps/jemalloc/bin/jeprof.in	FillFullnameToShortnameMap	2571	Change how FillFullnameToShortnameMap works
-redis	name	12	1	deps/jemalloc/scripts/gen_travis.py	generate_macos	253	Change how generate_macos works
-redis	name	13	6	deps/jemalloc/bin/jeprof.in	sighandler	5336	Change how sighandler works
-redis	name	14	14	utils/generate-command-code.py	Argument	166	Change how Argument works
-redis	name	15	7	deps/hiredis/hiredis.h	redisSsl	153	Change how redisSsl works
-redis	name	16	1	tests/sentinel/tests/includes/utils.tcl	verify_sentinel_auto_discovery	13	Change how verify_sentinel_auto_discovery works
-redis	name	17	10	tests/unit/cluster/atomic-slot-migration.tcl	clear_module_event_log	210	Change how clear_module_event_log works
-redis	name	18	1	tests/test_helper.tcl	run_solo	282	Change how run_solo works
-redis	name	19	2	tests/support/aofmanifest.tcl	get_last_incr_aof_name	57	Change how get_last_incr_aof_name works
-redis	name	20	3	src/functions.h	functionLibInfo	97	Change how functionLibInfo works
-redis	name	21	1	tests/unit/slowlog.tcl	start_busy_loops	599	Change how start_busy_loops works
-redis	name	22	1	tests/unit/cluster/slot-stats.tcl	get_cmdstat_usec	33	Change how get_cmdstat_usec works
-redis	name	23	1	deps/jemalloc/include/jemalloc/internal/ticker.h	ticker_s	15	Change how ticker_s works
-redis	name	24	4	src/ebuckets.c	TestParams	2235	Change how TestParams works
-redis	name	25	2	deps/jemalloc/scripts/gen_travis.py	as_configure_flag	84	Change how as_configure_flag works
-redis	name	26	1	deps/jemalloc/bin/jeprof.in	GetTopLevelLineNumbers	1607	Change how GetTopLevelLineNumbers works
-redis	name	27	1	tests/support/util.tcl	assert_aof_content	1440	Change how assert_aof_content works
-redis	name	28	1	modules/vector-sets/tests/dimension_max_limit.py	DimensionMaxLimitVsimAtLimit	50	Change how DimensionMaxLimitVsimAtLimit works
-redis	name	29	10	deps/jemalloc/test/unit/mq.c	mq_msg_s	7	Change how mq_msg_s works
-redis	doc	30	0	deps/lua/src/llex.h	RESERVED	24	warning change order enumeration grep
-redis	doc	31	2	modules/vector-sets/tests/filter_int.py	safe_decode	202	calculate recall percentage correct results retrieved
-redis	doc	32	0	deps/jemalloc/configure	anonymous	2728	structures unions taken example
-redis	doc	33	1	src/cluster_asm.c	asmManager	126	global singleton manages operations coordinates migration tasks trim jobs maintains
-redis	doc	34	7	modules/vector-sets/tests/concurrent_vadd_cas_del_vsim.py	log_error	27	thread function perform vadd operations
-redis	doc	35	0	deps/linenoise/linenoise.c	linenoiseState	155	structure represents during editing pass functions implementing specific functionalities
-redis	doc	36	0	modules/vector-sets/tests/with.py	is_numeric	37	check value converted float
-redis	doc	37	0	deps/lua/src/lparser.c	LHS_assign	900	structure chain variables left hand side
-redis	doc	38	0	src/cli_commands.h	commandDocs	33	documentation info help output
-redis	doc	39	4	src/module.c	AutoMemEntry	86	entries context amqueue array representing objects free callback returns
+leo-code	name	0	1	src/ui/mod.rs	toggle_settings	379	Change how toggle_settings works
+leo-code	name	1	1	src/env.rs	resolve_override_and_fallback	108	Change how resolve_override_and_fallback works
+leo-code	name	2	1	src/core.rs	usage_limit_stores_a_resume_for_claude_and_codex	2287	Change how usage_limit_stores_a_resume_for_claude_and_codex works
+leo-code	name	3	1	src/core.rs	start_turn	1304	Change how start_turn works
+leo-code	name	4	1	src/gate.rs	cache_dir	218	Change how cache_dir works
+leo-code	name	5	1	src/core.rs	set_focus	274	Change how set_focus works
+leo-code	name	6	1	src/core.rs	expire_stop	647	Change how expire_stop works
+leo-code	name	7	1	src/env.rs	expands_home_override	119	Change how expands_home_override works
+leo-code	name	8	1	src/core.rs	a_worktree_git_cannot_read_counts_as_unlanded	1685	Change how a_worktree_git_cannot_read_counts_as_unlanded works
+leo-code	name	9	1	src/gate.rs	read_only	394	Change how read_only works
+leo-code	name	10	1	src/ui/toast.rs	toast_with_action	26	Change how toast_with_action works
+leo-code	name	11	1	src/mcp.rs	worker_of	948	Change how worker_of works
+leo-code	name	12	1	src/state.rs	model_label	35	Change how model_label works
+leo-code	name	13	1	src/env.rs	expand_home	69	Change how expand_home works
+leo-code	name	14	1	src/git.rs	remove_worktree	147	Change how remove_worktree works
+leo-code	name	15	1	src/mcp.rs	graph_limit	619	Change how graph_limit works
+leo-code	name	16	1	src/graph.rs	repo_map_respects_budget	1047	Change how repo_map_respects_budget works
+leo-code	name	17	1	src/core.rs	touched_paths_are_recorded_once_for_the_active_turn	1489	Change how touched_paths_are_recorded_once_for_the_active_turn works
+leo-code	name	18	1	src/core.rs	remove_project	702	Change how remove_project works
+leo-code	name	19	1	src/ui/composer.rs	effort_chip	332	Change how effort_chip works
+leo-code	name	20	1	src/codex.rs	worker_config_disables_user_servers	1168	Change how worker_config_disables_user_servers works
+leo-code	name	21	1	src/graph.rs	refs_match_whole_words_and_skip_definitions	903	Change how refs_match_whole_words_and_skip_definitions works
+leo-code	name	22	1	src/core.rs	run_turn	2168	Change how run_turn works
+leo-code	name	23	1	src/gate.rs	find_clears_caches	229	Change how find_clears_caches works
+leo-code	name	24	1	src/core.rs	delete_anyway	778	Change how delete_anyway works
+leo-code	name	25	1	src/graph.rs	with_index	422	Change how with_index works
+leo-code	name	26	1	src/core.rs	deliver_steer	439	Change how deliver_steer works
+leo-code	name	27	1	src/gate.rs	judge_for	399	Change how judge_for works
+leo-code	name	28	1	src/ui/settings.rs	PathCheck	142	Change how PathCheck works
+leo-code	name	29	1	src/core.rs	child_line	231	Change how child_line works
+leo-code	doc	30	7	src/codex.rs	file_verdict	530	gate approval paths never session wide grant person
+leo-code	doc	31	1	src/claude.rs	rate_windows	417	percent reset unix seconds limit event utilization fraction
+leo-code	doc	32	9	src/core.rs	codex_for_tier	1293	model effort delegation table picks live holds server small listed
+leo-code	doc	33	3	src/core.rs	unlanded	729	naming every worktree tops their workers uncommitted changes unmerged commits
+leo-code	doc	34	0	src/ui/mod.rs	watch_agents	632	notifications while background keeping awake work
+leo-code	doc	35	2	src/core.rs	resume_due	520	send again every failed thread whose usage limit reset passed
+leo-code	doc	36	1	src/store.rs	save_items	257	rewrites only finished changed otherwise keeps prefix replaces flight tail
+leo-code	doc	37	1	src/core.rs	await_retry	940	sleep backoff stop cancel meantime wakes once ends drops
+leo-code	doc	38	0	src/ui/thread.rs	copy_button	712	faint icon right message shown hover check after click
+leo-code	doc	39	2	src/ui/sidebar.rs	guarded_modal	23	confirm backed check thread offer delete anyway refuses none while
+egui	name	0	1	src/ui.rs	unique_id	356	Change how unique_id works
+egui	name	1	1	src/util/undoer.rs	has_redo	124	Change how has_redo works
+egui	name	2	1	src/containers/scene.rs	zoom_range	112	Change how zoom_range works
+egui	name	3	1	src/painter.rs	set_layer_id	81	Change how set_layer_id works
+egui	name	4	1	src/widget_style.rs	ButtonStyle	35	Change how ButtonStyle works
+egui	name	5	1	src/containers/scroll_area.rs	show_rows	984	Change how show_rows works
+egui	name	6	1	src/ui.rs	spacing_mut	411	Change how spacing_mut works
+egui	name	7	1	src/util/id_type_map.rs	test_mix_serialize	916	Change how test_mix_serialize works
+egui	name	8	1	src/containers/combo_box.rs	show_index	280	Change how show_index works
+egui	name	9	1	src/cache/cache_storage.rs	num_values	43	Change how num_values works
+egui	name	10	1	src/viewport.rs	SystemTheme	1037	Change how SystemTheme works
+egui	name	11	1	src/widgets/button.rs	shortcut_text	225	Change how shortcut_text works
+egui	name	12	1	src/util/id_type_map.rs	get_temp_raw_mut	465	Change how get_temp_raw_mut works
+egui	name	13	1	src/ui.rs	take_available_height	776	Change how take_available_height works
+egui	name	14	1	src/widgets/text_edit/builder.rs	multiline	122	Change how multiline works
+egui	name	15	1	src/id.rs	null_prints_as_null	259	Change how null_prints_as_null works
+egui	name	16	1	src/input_state/mod.rs	button_clicked	1426	Change how button_clicked works
+egui	name	17	1	src/context.rs	has_pending_images	3832	Change how has_pending_images works
+egui	name	18	1	src/atomics/atom_layout.rs	allocate	434	Change how allocate works
+egui	name	19	1	src/text_selection/label_text_selection.rs	is_active	280	Change how is_active works
+egui	name	20	1	src/context.rs	embed_viewports	3899	Change how embed_viewports works
+egui	name	21	1	src/widgets/slider.rs	slider_ui	659	Change how slider_ui works
+egui	name	22	1	src/placer.rs	next_space	113	Change how next_space works
+egui	name	23	1	src/util/undoer.rs	is_in_flux	129	Change how is_in_flux works
+egui	name	24	1	src/containers/panel.rs	set_rect_size	130	Change how set_rect_size works
+egui	name	25	1	src/context.rs	egui_wants_keyboard_input	2884	Change how egui_wants_keyboard_input works
+egui	name	26	1	src/util/id_type_map.rs	test_serialize_gc	1019	Change how test_serialize_gc works
+egui	name	27	1	src/containers/scroll_area.rs	scroll_offset	495	Change how scroll_offset works
+egui	name	28	1	src/layout.rs	with_cross_justify	276	Change how with_cross_justify works
+egui	name	29	1	src/context.rs	cumulative_pass_nr_for	1720	Change how cumulative_pass_nr_for works
+egui	doc	30	0	src/context.rs	dragging_something_else	4160	being returns true given widget
+egui	doc	31	7	src/drag_and_drop.rs	take_payload	111	retrieve clear returns none there requested type some both during
+egui	doc	32	1	src/widgets/image.rs	fit_to_fraction	185	image available space size guaranteed never exceed limit
+egui	doc	33	1	src/ui.rs	with_visual_transform	2745	create scope contents emath only affects inputs mostly useful effects
+egui	doc	34	1	src/context.rs	layer_transform_to_global	2976	return graphics given coordinate system self
+egui	doc	35	2	src/memory/theme.rs	radio_buttons	90	show switch between light mode dark following system theme
+egui	doc	36	0	src/context.rs	check_for_id_clash	1097	given been previously same pass different position error printed screen
+egui	doc	37	0	src/ui.rs	color_edit_button_rgba_premultiplied	2098	shows given user clicks full picker shown linear space alpha
+egui	doc	38	1	src/data/input/modifiers.rs	command_only	172	true self ctrl pressed
+egui	doc	39	0	src/gui_zoom.rs	zoom_menu_buttons	72	show meant called within
+t3code	name	0	1	apps/server/src/cli/pair.ts	DiscoveredPairTarget	265	Change how DiscoveredPairTarget works
+t3code	name	1	1	packages/client-runtime/src/state/threadExecution.ts	formatSubagentEffort	373	Change how formatSubagentEffort works
+t3code	name	2	1	.repos/alchemy-effect/packages/cloudflare/src/WorkersForPlatforms/Get.ts	DispatchNamespaceError	52	Change how DispatchNamespaceError works
+t3code	name	3	1	.repos/alchemy-effect/packages/gcp/src/SasPortal/SignedNodesDeploymentsDevice.ts	SignedNodesDeploymentsDeviceProvider	196	Change how SignedNodesDeploymentsDeviceProvider works
+t3code	name	4	1	apps/server/schema/expo.graphql	WorkerDeploymentCrashesTimeseriesEdge	10502	Change how WorkerDeploymentCrashesTimeseriesEdge works
+t3code	name	5	1	.repos/effect/packages/sql/pg/benchmark/PgCodec.ts	decodePostgresJs	43	Change how decodePostgresJs works
+t3code	name	6	1	packages/shared/src/toolActivity.ts	deriveToolActivityPresentation	446	Change how deriveToolActivityPresentation works
+t3code	name	7	1	.repos/alchemy-effect/packages/cloudflare/src/Domain/index.ts	scannerName	595	Change how scannerName works
+t3code	name	8	1	.repos/alchemy-effect/packages/integration-tests/test/AWS/ApiGateway/TestLease.ts	makeApiGatewayTestLease	44	Change how makeApiGatewayTestLease works
+t3code	name	9	1	apps/web/src/components/settings/colorPickers.browser.test.tsx	renderThemeField	57	Change how renderThemeField works
+t3code	name	10	1	apps/server/src/orchestration-v2/ProjectionStore.ts	matchesNothing	1370	Change how matchesNothing works
+t3code	name	11	1	.repos/alchemy-effect/packages/git/src/Protocol/ObjectCodec.ts	formatIdentity	463	Change how formatIdentity works
+t3code	name	12	1	apps/web/src/components/ui/button.tsx	InlineButton	123	Change how InlineButton works
+t3code	name	13	1	.repos/alchemy-effect/packages/gcp/src/DNS/ManagedZone.ts	toZoneName	171	Change how toZoneName works
+t3code	name	14	1	infra/relay/src/hooks/upstream.ts	ResponseTooLarge	43	Change how ResponseTooLarge works
+t3code	name	15	1	.repos/alchemy-effect/packages/aws/src/FinSpace/KxEnvironment.ts	KxEnvironmentProvider	282	Change how KxEnvironmentProvider works
+t3code	name	16	1	oxlint-plugin-t3code/rules/require-disposable-render.ts	namesActEnvironment	69	Change how namesActEnvironment works
+t3code	name	17	1	apps/web/src/components/AddProjectToMachineDialog.browser.test.tsx	CloneDialogWithToasts	123	Change how CloneDialogWithToasts works
+t3code	name	18	1	.repos/effect/packages/effect/src/internal/arbitrary/runner.ts	makeGenerationRandom	134	Change how makeGenerationRandom works
+t3code	name	19	1	.repos/alchemy-effect/packages/aws/src/EventBridge/ToLambda.ts	LambdaRouteTargetProps	16	Change how LambdaRouteTargetProps works
+t3code	name	20	1	.repos/effect/packages/effect/src/eventlog/EventRow.ts	DefaultKeyField	171	Change how DefaultKeyField works
+t3code	name	21	1	.repos/alchemy-effect/packages/aws/src/OpenSearch/DataPlaneTypes.ts	GetDocumentResponse	73	Change how GetDocumentResponse works
+t3code	name	22	1	apps/server/schema/expo.graphql	AppObserveEventEdge	2377	Change how AppObserveEventEdge works
+t3code	name	23	1	.repos/alchemy-effect/packages/integration-tests/test/AWS/Secret/fixtures/handler.ts	SecretsTestFunction	30	Change how SecretsTestFunction works
+t3code	name	24	1	.repos/alchemy-effect/packages/gcp/src/Integrations/IntegrationsVersionsTestCases.ts	IntegrationsVersionsTestCasesProvider	184	Change how IntegrationsVersionsTestCasesProvider works
+t3code	name	25	1	apps/mobile/src/state/use-selected-thread-requests.ts	collectAnsweredRequestDrafts	181	Change how collectAnsweredRequestDrafts works
+t3code	name	26	1	packages/effect-acp/src/protocol.ts	decodeFailureDiagnostics	282	Change how decodeFailureDiagnostics works
+t3code	name	27	1	apps/server/src/orchestration-v2/testkit/fixtures/shared.ts	assertUserMessageInputIntents	1489	Change how assertUserMessageInputIntents works
+t3code	name	28	1	.repos/effect/packages/sql/sqlite-node/test/SqlEventJournal.test.ts	importFromOtherProcess	77	Change how importFromOtherProcess works
+t3code	name	29	1	apps/server/src/orchestration-v2/testkit/OrchestratorScenario.ts	collectProjectionThreadIds	252	Change how collectProjectionThreadIds works
+t3code	doc	30	0	.repos/alchemy-effect/packages/cloudflare/src/Pipelines/StreamSchema.ts	StreamFieldType	8	scalar accepted structured schema
+t3code	doc	31	0	apps/web/src/components/chat/timelineScrollAnchoring.ts	timelineContentOverflowsViewport	70	list length includes composer inset spacer measures last instead unknown
+t3code	doc	32	0	.repos/alchemy-effect/packages/integration-tests/test/Cloudflare/Access/WorkerApplication.test.ts	expectAccessLoginRedirect	32	probe without following until cloudflare intercepts team page freshly deployed
+t3code	doc	33	0	packages/shared/src/paletteSearch.ts	scoreSearchTerms	1443	keywords count less hidden cannot lift group above matching name
+t3code	doc	34	0	.repos/alchemy-effect/packages/aws/src/Batch/JobQueue.ts	JobQueueDeleteTimeoutError	24	raised asynchronous does complete within provider poll budget reporting success
+t3code	doc	35	3	.repos/alchemy-effect/packages/domain/src/Telemetry.ts	Correlation	69	flow work belongs first command chain commands events reactions policies
+t3code	doc	36	8	.repos/effect/packages/effect/src/SchemaGetter.ts	forbiddenEncoding	475	getter always fails issue indicating unsupported side decode only schema
+t3code	doc	37	0	packages/client-runtime/src/connection/presentation.ts	environmentMcpUrl	156	connect address wins whenever known works agents anywhere while connected
+t3code	doc	38	0	.repos/alchemy-effect/packages/aws/src/Lambda/KafkaEventSource.ts	ec2ArnPrefix	29	partition kafka region account cluster
+t3code	doc	39	1	apps/mobile/modules/t3-native-controls/ios/T3NativeImageViewer.swift	updateActions	636	save share original wait until current page shows
+django	name	0	1	tests/gis_tests/gdal_tests/test_ds.py	test06_spatial_filter	308	Change how test06_spatial_filter works
+django	name	1	1	tests/model_formsets/tests.py	test_deletion_not_allowed_outside_formset_queryset_editable_pk	186	Change how test_deletion_not_allowed_outside_formset_queryset_editable_pk works
+django	name	2	1	tests/template_tests/syntax_tests/test_if.py	test_if_tag_and03	243	Change how test_if_tag_and03 works
+django	name	3	1	tests/annotations/tests.py	test_alias_default_alias_expression	1469	Change how test_alias_default_alias_expression works
+django	name	4	1	tests/template_tests/syntax_tests/test_firstof.py	test_all_false_arguments_asvar	92	Change how test_all_false_arguments_asvar works
+django	name	5	1	django/contrib/gis/gdal/prototypes/geom.py	topology_func	32	Change how topology_func works
+django	name	6	1	django/db/backends/postgresql/psycopg_any.py	register_tzloader	43	Change how register_tzloader works
+django	name	7	1	tests/logging_tests/tests.py	ManagerEmailHandler	511	Change how ManagerEmailHandler works
+django	name	8	1	tests/model_fields/models.py	DecimalWithoutPrecision	38	Change how DecimalWithoutPrecision works
+django	name	9	1	scripts/github.py	get_recent_commit_count	32	Change how get_recent_commit_count works
+django	name	10	1	django/contrib/admin/widgets.py	AdminFileWidget	125	Change how AdminFileWidget works
+django	name	11	1	tests/many_to_one_null/tests.py	test_related_set	34	Change how test_related_set works
+django	name	12	1	tests/defer_regress/models.py	ProxyRelated	25	Change how ProxyRelated works
+django	name	13	1	django/db/models/expressions.py	__rtruediv__	142	Change how __rtruediv__ works
+django	name	14	1	tests/utils_tests/test_duration.py	TestDurationMicroseconds	87	Change how TestDurationMicroseconds works
+django	name	15	1	tests/many_to_one/tests.py	test_fk_to_smallautofield	725	Change how test_fk_to_smallautofield works
+django	name	16	1	tests/staticfiles_tests/test_storage.py	test_file_change_after_collectstatic	990	Change how test_file_change_after_collectstatic works
+django	name	17	1	django/db/models/fields/__init__.py	_check_db_default	426	Change how _check_db_default works
+django	name	18	1	tests/syndication_tests/feeds.py	TestMultipleEnclosureAtomFeed	314	Change how TestMultipleEnclosureAtomFeed works
+django	name	19	1	django/db/migrations/executor.py	_create_project_state	75	Change how _create_project_state works
+django	name	20	1	django/db/backends/oracle/base.py	VariableWrapper	480	Change how VariableWrapper works
+django	name	21	1	tests/migrations/test_commands.py	MakeMigrationsTests	1630	Change how MakeMigrationsTests works
+django	name	22	1	tests/model_formsets_regress/tests.py	test_modelformset_factory_default	371	Change how test_modelformset_factory_default works
+django	name	23	1	tests/delete/tests.py	test_db_setdefault_none	117	Change how test_db_setdefault_none works
+django	name	24	1	tests/admin_views/tests.py	test_non_admin_url_shares_url_prefix	9549	Change how test_non_admin_url_shares_url_prefix works
+django	name	25	1	tests/admin_views/models.py	PluggableSearchPerson	819	Change how PluggableSearchPerson works
+django	name	26	1	tests/delete/tests.py	test_setnull_from_child	223	Change how test_setnull_from_child works
+django	name	27	1	tests/responses/test_cookie.py	test_delete_cookie_secure_samesite_none	150	Change how test_delete_cookie_secure_samesite_none works
+django	name	28	1	tests/migrations/test_loader.py	test_load_import_error	221	Change how test_load_import_error works
+django	name	29	1	django/db/models/enums.py	ChoicesType	10	Change how ChoicesType works
+django	doc	30	0	tests/middleware/tests.py	test_append_slash_disabled_custom_urlconf	280	functionality leave urls alone
+django	doc	31	1	tests/auth_tests/test_management.py	mock_inputs	52	decorator temporarily replace getpass allow interactive createsuperuser
+django	doc	32	0	tests/admin_widgets/tests.py	test_show_hide_date_time_picker_widgets	1008	pressing clicking value closes
+django	doc	33	0	tests/admin_views/tests.py	test_within_month	8544	level links appear changelist single
+django	doc	34	9	tests/i18n/tests.py	test_plural	96	ngettext french differs english singular
+django	doc	35	13	tests/mail/test_backends.py	test_auth_attempted	788	opening backend empty username password tries against smtp server
+django	doc	36	5	django/db/models/sql/query.py	get_count	653	perform query current filter constraints
+django	doc	37	4	django/db/models/query.py	select_for_update	1818	return queryset instance objects lock
+django	doc	38	0	tests/template_tests/syntax_tests/test_extends.py	test_inheritance36	388	base template putting block
+django	doc	39	0	tests/forms_tests/tests/test_formsets.py	test_formset_validation_count	201	managementform validated once call each cleaned
+cobra	name	0	1	doc/man_docs.go	fillHeader	118	Change how fillHeader works
+cobra	name	1	1	args_test.go	maximumNArgsWithMoreArgs	77	Change how maximumNArgsWithMoreArgs works
+cobra	name	2	1	command.go	LocalNonPersistentFlags	1702	Change how LocalNonPersistentFlags works
+cobra	name	3	1	flag_groups.go	MarkFlagsRequiredTogether	33	Change how MarkFlagsRequiredTogether works
+cobra	name	4	1	command_test.go	TestFlagErrorFuncHelp	2235	Change how TestFlagErrorFuncHelp works
+cobra	name	5	1	cobra_test.go	TestDeadcodeElimination	245	Change how TestDeadcodeElimination works
+cobra	name	6	1	command.go	InOrStdin	408	Change how InOrStdin works
+cobra	name	7	1	completions.go	CompErrorln	991	Change how CompErrorln works
+cobra	name	8	1	command.go	HasAvailableSubCommands	1662	Change how HasAvailableSubCommands works
+cobra	name	9	1	command_test.go	TestPersistentRequiredFlags	871	Change how TestPersistentRequiredFlags works
+cobra	name	10	1	doc/man_docs.go	GenManTreeFromOpts	48	Change how GenManTreeFromOpts works
+cobra	name	11	1	active_help_test.go	TestConfigActiveHelp	266	Change how TestConfigActiveHelp works
+cobra	name	12	1	command.go	Traverse	821	Change how Traverse works
+cobra	name	13	1	doc/man_docs_test.go	TestGenManTree	164	Change how TestGenManTree works
+cobra	name	14	1	doc/yaml_docs.go	genFlagResult	149	Change how genFlagResult works
+cobra	name	15	1	command_test.go	TestReplaceCommandWithRemove	1597	Change how TestReplaceCommandWithRemove works
+cobra	name	16	1	command.go	SetUsageFunc	313	Change how SetUsageFunc works
+cobra	name	17	1	fish_completions_test.go	TestCompleteNoDesCmdInFishScript	26	Change how TestCompleteNoDesCmdInFishScript works
+cobra	name	18	1	command_test.go	TestUsageWithGroup	1956	Change how TestUsageWithGroup works
+cobra	name	19	1	args.go	ExactValidArgs	142	Change how ExactValidArgs works
+cobra	name	20	1	command_test.go	TestPluginWithSubCommands	394	Change how TestPluginWithSubCommands works
+cobra	name	21	1	cobra.go	AddTemplateFunc	85	Change how AddTemplateFunc works
+cobra	name	22	1	completions_test.go	TestCompleteCmdInZshScript	1607	Change how TestCompleteCmdInZshScript works
+cobra	name	23	1	completions_test.go	customMultiString	676	Change how customMultiString works
+cobra	name	24	1	cobra.go	WriteStringAndCheck	243	Change how WriteStringAndCheck works
+cobra	name	25	1	zsh_completions.go	MarkZshCompPositionalArgumentWords	66	Change how MarkZshCompPositionalArgumentWords works
+cobra	name	26	1	args_test.go	TestNoArgs_WithValidOnly_WithInvalidArgs	147	Change how TestNoArgs_WithValidOnly_WithInvalidArgs works
+cobra	name	27	1	command.go	AddGroup	1396	Change how AddGroup works
+cobra	name	28	1	completions.go	InitDefaultCompletionCmd	748	Change how InitDefaultCompletionCmd works
+cobra	name	29	1	completions_test.go	TestValidArgsFuncChildCmds	1384	Change how TestValidArgsFuncChildCmds works
+cobra	doc	30	12	completions.go	configEnvVar	1006	returns name program specific format suffix root command upper case
+cobra	doc	31	1	command.go	HasAvailableFlags	1822	checks command contains local plus persistent entire structure hidden deprecated
+cobra	doc	32	6	command.go	PrintErr	1450	convenience method defined output fallback
+cobra	doc	33	5	command.go	ValidateRequiredFlags	1180	present returns error otherwise
+cobra	doc	34	2	completions.go	CompDebug	955	prints specified string same script logs note printouts never stdout
+cobra	doc	35	0	completions.go	RegisterFlagCompletionFunc	170	called provide defined such define
+cobra	doc	36	4	doc/rest_docs.go	GenReSTTree	138	rest page command descendants directory given work correctly names subcmds
+cobra	doc	37	0	command_test.go	TestNormPassedOnInherited	1823	related https github cobra issues
+cobra	doc	38	0	command_test.go	TestGlobalNormFuncPropagation	1789	related https github cobra issues
+cobra	doc	39	1	command.go	ContainsGroup	1386	return exists list command
+hugo	name	0	1	markup/goldmark/passthrough/passthrough_integration_test.go	TestPassthroughRenderHook	23	Change how TestPassthroughRenderHook works
+hugo	name	1	1	hugolib/integrationtest_builder.go	IntegrationTestImageHelper	512	Change how IntegrationTestImageHelper works
+hugo	name	2	1	hugolib/page_permalink_test.go	TestRelativeURLInFrontMatter	104	Change how TestRelativeURLInFrontMatter works
+hugo	name	3	1	common/loggers/logger_test.go	TestLogCount	90	Change how TestLogCount works
+hugo	name	4	1	resources/postpub/fields.go	structToMap	30	Change how structToMap works
+hugo	name	5	1	cache/dynacache/dynacache.go	keysProvider	190	Change how keysProvider works
+hugo	name	6	1	hugolib/hugo_sites_build_errors_test.go	getFileError	18	Change how getFileError works
+hugo	name	7	1	modules/npm/package_builder.go	resolveProjectWorkspaces	403	Change how resolveProjectWorkspaces works
+hugo	name	8	1	common/loggers/logger.go	TimeTrackfn	392	Change how TimeTrackfn works
+hugo	name	9	1	resources/transform_integration_test.go	TestTransformCached	22	Change how TestTransformCached works
+hugo	name	10	1	markup/rst/convert.go	rstConverter	46	Change how rstConverter works
+hugo	name	11	1	hugolib/integrationtest_builder.go	IntegrationTestBuilder	230	Change how IntegrationTestBuilder works
+hugo	name	12	1	resources/page/pagemeta/page_frontmatter.go	FrontMatterHandler	579	Change how FrontMatterHandler works
+hugo	name	13	1	deploy/deploy.go	CacheControl	411	Change how CacheControl works
+hugo	name	14	1	hugolib/sitesmatrix/sitematrix_integration_test.go	TestContentAdapterSitesMatrixContentPageSwitchLanguage	997	Change how TestContentAdapterSitesMatrixContentPageSwitchLanguage works
+hugo	name	15	1	tpl/internal/go_templates/htmltemplate/escape_test.go	TestAliasedParseTreeDoesNotOverescape	2250	Change how TestAliasedParseTreeDoesNotOverescape works
+hugo	name	16	1	resources/resource_transformers/tocss/dartsass/dartsass_integration_test.go	TestTransformImportOutsideProject	767	Change how TestTransformImportOutsideProject works
+hugo	name	17	1	cache/filecache/filecache.go	NamedLock	190	Change how NamedLock works
+hugo	name	18	1	hugolib/page.go	ApplyFilterToHeadings	310	Change how ApplyFilterToHeadings works
+hugo	name	19	1	tpl/internal/go_templates/texttemplate/parse/lex.go	lexComment	344	Change how lexComment works
+hugo	name	20	1	magefile.go	testGoFlags	159	Change how testGoFlags works
+hugo	name	21	1	hugolib/rebuild_test.go	TestRebuildDeeplyNestedLink	837	Change how TestRebuildDeeplyNestedLink works
+hugo	name	22	1	tpl/tplimpl/templatetransform.go	applyTransformations	144	Change how applyTransformations works
+hugo	name	23	1	commands/config.go	configCommand	44	Change how configCommand works
+hugo	name	24	1	config/security/securityConfig_test.go	TestCheckAllowedContent	386	Change how TestCheckAllowedContent works
+hugo	name	25	1	identity/identity.go	IsProbablyDependentProvider	269	Change how IsProbablyDependentProvider works
+hugo	name	26	1	watcher/filenotify/poller.go	checkChange	302	Change how checkChange works
+hugo	name	27	1	hugolib/rebuild_test.go	TestRebuildBaseofAtomicSaveViaTempFile	730	Change how TestRebuildBaseofAtomicSaveViaTempFile works
+hugo	name	28	1	hugolib/shortcode.go	extractShortcode	572	Change how extractShortcode works
+hugo	name	29	1	navigation/pagemenus.go	MenusGetter	37	Change how MenusGetter works
+hugo	doc	30	5	commands/hugobuilder.go	recoverIfBroken	758	triggers full rebuild hugosites object wasm instances failed because instance
+hugo	doc	31	0	deploy/deploy_test.go	TestIncludeExclude	781	verifies options targets work
+hugo	doc	32	3	common/hreflect/convert.go	ToFloat64	54	tofloat converts possible panicking
+hugo	doc	33	0	config/namespace.go	ConfigNamespace	53	holds hugo construct looks little built elements both self documenting
+hugo	doc	34	0	markup/goldmark/render_hooks.go	renderImageDefault	196	fall back goldmark funcs method below borrowed https github yuin
+hugo	doc	35	0	tpl/strings/strings.go	TrimPrefix	551	returns without provided leading string doesn start returned unchanged
+hugo	doc	36	0	resources/page/permalinks.go	PermalinksConfig	44	ordered slice rules given page first matching rule wins
+hugo	doc	37	0	internal/js/api.go	BatchPackage	30	holds group javascript resources
+hugo	doc	38	1	tpl/internal/go_templates/texttemplate/parse/parse.go	ifControl	600	pipeline itemlist else keyword past
+hugo	doc	39	0	hugolib/filesystems/basefs.go	AbsProjectContentDir	168	tries construct filename below most relevant
+redis	name	0	1	deps/jemalloc/bin/jeprof.in	RunKcachegrind	815	Change how RunKcachegrind works
+redis	name	1	1	src/t_hash.c	tmplIdGetOrCreateChunk	390	Change how tmplIdGetOrCreateChunk works
+redis	name	2	1	deps/jemalloc/include/jemalloc/internal/ecache.h	ecache_postfork_parent	52	Change how ecache_postfork_parent works
+redis	name	3	1	src/module.c	RM_RegisterEnumConfig	14926	Change how RM_RegisterEnumConfig works
+redis	name	4	1	src/hash_entry.c	hEntrySetWriteInfo	141	Change how hEntrySetWriteInfo works
+redis	name	5	1	tests/unit/type/hash-templates.tcl	cur_tot_mem	316	Change how cur_tot_mem works
+redis	name	6	1	tests/modules/atomicslotmigration.c	asmGetCommand	560	Change how asmGetCommand works
+redis	name	7	1	tests/modules/keyspecs.c	createKspecTwoRanges	37	Change how createKspecTwoRanges works
+redis	name	8	1	src/defrag.c	defragZsetBtree	821	Change how defragZsetBtree works
+redis	name	9	1	deps/lua/src/lua.c	dostring	140	Change how dostring works
+redis	name	10	1	src/module.c	RM_GetKeyNameFromDefragCtx	16096	Change how RM_GetKeyNameFromDefragCtx works
+redis	name	11	1	src/acl.c	ACLUpdateInfoMetrics	2772	Change how ACLUpdateInfoMetrics works
+redis	name	12	1	deps/lua/src/lvm.c	luaV_settable	134	Change how luaV_settable works
+redis	name	13	1	tests/integration/redis-cli.tcl	run_command_until	94	Change how run_command_until works
+redis	name	14	1	src/tls.c	connTLSClose	1035	Change how connTLSClose works
+redis	name	15	1	src/slowlog.c	offCpuLabel	144	Change how offCpuLabel works
+redis	name	16	1	deps/jemalloc/include/jemalloc/internal/mutex.h	malloc_mutex_boot	144	Change how malloc_mutex_boot works
+redis	name	17	1	src/dict.c	dictVerify	2743	Change how dictVerify works
+redis	name	18	1	src/pubsub.c	pubsubEntryOwner	77	Change how pubsubEntryOwner works
+redis	name	19	1	deps/lua/src/ltable.c	numusehash	247	Change how numusehash works
+redis	name	20	1	deps/jemalloc/include/jemalloc/internal/emitter.h	emitter_output_e	7	Change how emitter_output_e works
+redis	name	21	1	deps/jemalloc/src/zone.c	zone_force_unlock	121	Change how zone_force_unlock works
+redis	name	22	1	tests/modules/mallocsize.c	cmd_setdict	187	Change how cmd_setdict works
+redis	name	23	1	deps/lua/src/ldebug.c	funcinfo	149	Change how funcinfo works
+redis	name	24	1	src/t_hash.c	GetFieldRes	38	Change how GetFieldRes works
+redis	name	25	1	src/server.c	dismissClientMemory	8009	Change how dismissClientMemory works
+redis	name	26	1	tests/unit/querybuf.tcl	client_query_buffer	22	Change how client_query_buffer works
+redis	name	27	1	deps/lua/src/lgc.c	propagatemark	277	Change how propagatemark works
+redis	name	28	1	deps/lua/src/ltablib.c	addfield	135	Change how addfield works
+redis	name	29	1	src/rio.c	rioBufferRead	55	Change how rioBufferRead works
+redis	doc	30	0	deps/hiredis/async.c	__redisAsyncCommand	834	helper family functions writes formatted output buffer registers provided callback
+redis	doc	31	0	src/config.c	rewriteConfigRemoveOrphaned	1899	process state contains remaining between option name lines original other
+redis	doc	32	0	src/modules/helloworld.c	HelloRepl1_RedisCommand	220	simple test replication because modified call incrs replicated note echo
+redis	doc	33	4	src/bitops.c	bitroarPropagateBitroarop	1522	replay native store directly bitop followed bitconvert expose transient string
+redis	doc	34	18	src/quicklist.c	_itrprintr	1959	iterate over entire quicklist list returns physical count elements found
+redis	doc	35	0	src/config.c	isValidClusterAnnounceIp	3303	ensures address rejects control characters
+redis	doc	36	0	src/zset_btree.c	zbtScoreLeaf	228	data array starts packed offsets member records occupy record start
+redis	doc	37	0	src/dict.c	prefetchBucketValues	1646	entries whose must cache
+redis	doc	38	0	src/server.c	trackInstantaneousMetric	879	sample computes quotient increment value base useful record operation count
+redis	doc	39	0	src/server.h	redisOpArray	1960	defines operations there structure easy dbid robj argv argc target

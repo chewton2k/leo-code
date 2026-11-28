@@ -3,7 +3,6 @@
 #![allow(dead_code, unused)]
 include!("graph.rs");
 use std::io::Write as _;
-use std::time::Instant;
 
 struct Lcg(u64);
 impl Lcg {
@@ -56,7 +55,11 @@ impl Rows {
 }
 
 fn snapshot(root: &str) -> (Vec<String>, Vec<Symbol>) {
-    let (mut f, s) = with_index(root, |idx, files| (files.to_vec(), files.iter().flat_map(|p| idx[p].syms.clone()).collect::<Vec<_>>()));
+    let (mut f, s) = with_index(root, |ix, _| {
+        let f: Vec<String> = ix.files.keys().cloned().collect();
+        let s = ix.files.iter().flat_map(|(p, e)| e.syms.iter().map(move |y| Symbol { name: y.name.to_string(), kind: y.kind, path: p.clone(), line: y.line as usize, signature: String::new() })).collect::<Vec<_>>();
+        (f, s)
+    });
     f.sort();
     (f, s)
 }
@@ -77,7 +80,7 @@ fn speed(out: &str, c: &str, root: &str, run: &str) {
     rw.add("speed", c, run, 0, "symbols", syms.len() as f64, "n");
     for i in 0..5 {
         let t = Instant::now();
-        let n = list(root).len();
+        let n = list(Path::new(root)).0.len();
         rw.add("speed", c, run, i, "list_us", us(t), "us");
         if i == 0 {
             rw.add("speed", c, run, 0, "listed_files", n as f64, "n");

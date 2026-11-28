@@ -1,26 +1,14 @@
 ## leo-code
 
-5875 chars, 159 lines, budget 6000
+5965 chars, 196 lines, budget 6000
 
 ~~~~text
-./ (8 files)
-assets/ (14 files)
-assets/fonts/ (10 files)
-docs/ (2 files)
-reports/ (5 files)
-research_notes/ (24 files)
-research_notes/Agent app performance benchmarks/ (3 files)
-research_notes/Agent auto routing by difficulty/ (3 files)
-research_notes/Agent orchestrator competitor landscape/ (4 files)
-research_notes/Code graph and agent messaging/ (3 files)
-research_notes/Firstmate orchestration/ (1 files)
-research_notes/Token saving for agent orchestration/ (4 files)
-research_notes/v1 port backlog/ (6 files)
+./ (6 files)
+assets/ (4 files)
+assets/fonts/ (4 files)
 scripts/ (3 files)
 src/ (26 files)
 src/ui/ (9 files)
-tests/ (2 files)
-tests/fixtures/ (2 files)
 usertest/ (11 files)
 src/gate.rs:10 const BLOCK
 src/gate.rs:30 const ASK
@@ -31,10 +19,11 @@ src/gate.rs:87 fn basename
 src/gate.rs:92 fn shell_split
 src/gate.rs:110 fn assignment
 src/gate.rs:117 fn executable
-src/gate.rs:150 block protected
 src/gate.rs:178 fn home_dir
 src/gate.rs:183 fn writes_device
-scripts/measure.sh:12 block cleanup
+src/gate.rs:192 fn rm_verdict
+scripts/bench-perf.sh:14 fn cleanup
+scripts/bench-perf.sh:26 fn launch
 src/core.rs:10 enum TurnEnd
 src/core.rs:18 impl TurnEnd
 src/core.rs:30 type TurnStart
@@ -47,18 +36,30 @@ src/core.rs:40 fn stall_limit
 src/core.rs:44 fn cache_ttl
 src/core.rs:53 fn should_compact
 src/core.rs:63 struct Core
-src/mcp.rs:14 const MAX_DEPTH
-src/mcp.rs:15 const DEFAULT_TIER
-src/mcp.rs:16 const RETURN_CAP
-src/mcp.rs:17 const MIN_TASK
-src/mcp.rs:18 const TOUCHED_CAP
-src/mcp.rs:19 const RUN_LIMIT
-src/mcp.rs:20 const WAIT_RESERVE
-src/mcp.rs:23 struct Coordination
-src/mcp.rs:28 struct Endpoint
-src/mcp.rs:36 impl Endpoint
-src/mcp.rs:89 fn claude_mcp_json
-src/mcp.rs:96 fn start
+src/mcp.rs:15 const MAX_DEPTH
+src/mcp.rs:16 const DEFAULT_TIER
+src/mcp.rs:17 const RETURN_CAP
+src/mcp.rs:18 const MIN_TASK
+src/mcp.rs:19 const TOUCHED_CAP
+src/mcp.rs:20 const RUN_LIMIT
+src/mcp.rs:21 const WAIT_RESERVE
+src/mcp.rs:22 const PACK_CAP
+src/mcp.rs:23 const GIT_TIMEOUT
+src/mcp.rs:26 struct Coordination
+src/mcp.rs:37 struct Endpoint
+src/mcp.rs:45 impl Endpoint
+src/graph.rs:10 const MAX_BYTES
+src/graph.rs:11 const MAX_FILES
+src/graph.rs:12 const MAX_ROOTS
+src/graph.rs:13 const RELIST
+src/graph.rs:14 const SCAN_BYTES
+src/graph.rs:15 const SKIP
+src/graph.rs:16 const SKIP_EXT
+src/graph.rs:17 const MODS
+src/graph.rs:21 const KW
+src/graph.rs:29 const CTRL
+src/graph.rs:34 const STOP
+src/graph.rs:41 struct Symbol
 src/codex.rs:11 type Reply
 src/codex.rs:14 const INTERRUPT_TIMEOUT
 src/codex.rs:15 const COMPACT_TIMEOUT
@@ -71,30 +72,6 @@ src/codex.rs:146 fn server_exited
 src/codex.rs:165 fn model_picks
 src/codex.rs:177 fn load_models
 src/codex.rs:184 fn codex_model
-src/state.rs:5 enum Provider
-src/state.rs:10 impl Provider
-src/state.rs:27 const CLAUDE_MODELS
-src/state.rs:35 fn model_label
-src/state.rs:50 fn effort_label
-src/state.rs:58 enum Status
-src/state.rs:69 enum Kind
-src/state.rs:87 struct Item
-src/state.rs:101 impl Item
-src/state.rs:116 struct Project
-src/state.rs:126 struct Usage
-src/state.rs:137 impl Usage
-src/graph.rs:8 const MAX_BYTES
-src/graph.rs:9 const SKIP
-src/graph.rs:10 const MODS
-src/graph.rs:11 const KW
-src/graph.rs:18 const CTRL
-src/graph.rs:22 struct Symbol
-src/graph.rs:31 struct Hit
-src/graph.rs:37 struct Entry
-src/graph.rs:43 type Index
-src/graph.rs:46 fn is_id
-src/graph.rs:50 fn ident
-src/graph.rs:54 fn indent_of
 src/claude.rs:11 const IDLE_REAP
 src/claude.rs:13 struct Proc
 src/claude.rs:23 struct ProcTurn
@@ -107,6 +84,18 @@ src/claude.rs:194 fn steer
 src/claude.rs:207 fn interrupt
 src/claude.rs:224 fn answer
 src/claude.rs:239 fn permission_response
+src/state.rs:5 enum Provider
+src/state.rs:10 impl Provider
+src/state.rs:27 const CLAUDE_MODELS
+src/state.rs:35 fn model_label
+src/state.rs:50 fn effort_label
+src/state.rs:58 enum Status
+src/state.rs:69 enum Kind
+src/state.rs:87 struct Item
+src/state.rs:101 impl Item
+src/state.rs:116 struct Project
+src/state.rs:126 struct Usage
+src/state.rs:137 impl Usage
 src/ui/mod.rs:11 mod changes
 src/ui/mod.rs:12 mod composer
 src/ui/mod.rs:13 mod palette
@@ -131,18 +120,18 @@ src/store.rs:65 fn append
 src/store.rs:73 struct Disk
 src/store.rs:80 fn settled
 src/store.rs:84 fn feed
-research_notes/v1 port backlog/backend_design.md:1 heading leo-code backend: system-design and agent-harness review (v1)
-research_notes/v1 port backlog/backend_design.md:5 heading 0. Summary
-research_notes/v1 port backlog/backend_design.md:27 heading 1. Requirements
-research_notes/v1 port backlog/backend_design.md:29 heading Functional
-research_notes/v1 port backlog/backend_design.md:37 heading Non-functional targets (proposed; estimates)
-research_notes/v1 port backlog/backend_design.md:51 heading 2. Boundaries and assumptions
-research_notes/v1 port backlog/backend_design.md:62 heading 3. Architecture
-research_notes/v1 port backlog/backend_design.md:74 heading Components
-research_notes/v1 port backlog/backend_design.md:89 heading 4. Data design
-research_notes/v1 port backlog/backend_design.md:91 heading Entities
-research_notes/v1 port backlog/backend_design.md:98 heading Persistence and consistency
-research_notes/v1 port backlog/backend_design.md:110 heading Lifecycle
+src/ui/settings.rs:4 const SETTINGS_TABS
+src/ui/settings.rs:14 struct ProviderInfo
+src/ui/settings.rs:26 struct Diag
+src/ui/settings.rs:34 fn run_text
+src/ui/settings.rs:39 impl Diag
+src/ui/settings.rs:67 fn log_tail
+src/ui/settings.rs:77 fn cli
+src/ui/settings.rs:83 fn check_providers
+src/ui/settings.rs:87 const PROVIDERS
+src/ui/settings.rs:89 fn override_binary
+src/ui/settings.rs:96 fn check_provider_paths
+src/ui/settings.rs:106 fn provider_info
 src/e2e.rs:12 struct Env
 src/e2e.rs:18 impl Env
 src/e2e.rs:27 fn env
@@ -155,21 +144,69 @@ src/e2e.rs:71 const id
 src/e2e.rs:75 fn e2e_claude_delegates_to_codex
 src/e2e.rs:93 fn e2e_codex_delegates_to_claude
 src/e2e.rs:104 fn e2e_codex_crash_is_per_thread_and_recovers
-research_notes/Code graph and agent messaging/codegraph.md:1 heading codegraph (colbymchenry/codegraph and look-alike code-graph MCP tools)
-research_notes/Code graph and agent messaging/codegraph.md:5 heading 1. What is it, and how does it index? (method, languages, graph model, incremental updates)
-research_notes/Code graph and agent messaging/codegraph.md:7 heading Takeaway
-research_notes/Code graph and agent messaging/codegraph.md:10 heading Cited Findings
-research_notes/Code graph and agent messaging/codegraph.md:20 heading Inferences
-research_notes/Code graph and agent messaging/codegraph.md:23 heading Gaps
-… 54 more files
+src/ui/thread.rs:3 impl App
+src/ui/thread.rs:676 struct Overlap
+src/ui/thread.rs:682 impl Overlap
+src/ui/thread.rs:693 fn short
+src/ui/thread.rs:697 fn overlaps
+src/ui/thread.rs:712 fn copy_button
+src/ui/thread.rs:743 struct RowHeights
+src/ui/thread.rs:752 fn arrive
+src/ui/thread.rs:766 fn tool_path
+src/ui/thread.rs:772 fn home_summary
+src/ui/thread.rs:788 fn working_step
+src/ui/thread.rs:803 fn tool_failed
+Cargo.toml:1 key package
+Cargo.toml:2 key name
+Cargo.toml:3 key version
+Cargo.toml:4 key edition
+Cargo.toml:6 key dependencies
+Cargo.toml:7 key eframe
+Cargo.toml:8 key serde
+Cargo.toml:9 key serde_json
+Cargo.toml:10 key uuid
+Cargo.toml:11 key rfd
+Cargo.toml:12 key tiny_http
+Cargo.toml:13 key libc
+src/ui/sidebar.rs:3 const FILTER
+src/ui/sidebar.rs:4 const RENAME
+src/ui/sidebar.rs:5 const DELETE
+src/ui/sidebar.rs:6 const COLLAPSED
+src/ui/sidebar.rs:7 const PROJECT_RENAME
+src/ui/sidebar.rs:8 const REMOVE
+src/ui/sidebar.rs:9 const FILTER_EDIT
+src/ui/sidebar.rs:11 type Slot
+src/ui/sidebar.rs:12 type Run
+src/ui/sidebar.rs:15 enum Phase
+src/ui/sidebar.rs:23 fn guarded_modal
+src/ui/sidebar.rs:78 impl App
+src/driver.rs:19 enum Step
+src/driver.rs:40 fn parse
+src/driver.rs:91 fn key
+src/driver.rs:127 trait Host
+src/driver.rs:142 struct Driver
+src/driver.rs:156 impl Driver
+src/driver.rs:383 mod tests
+src/ui/changes.rs:3 fn spawn_git
+src/ui/changes.rs:15 impl App
+src/ui/changes.rs:394 struct DiffNote
+src/ui/changes.rs:402 impl DiffNote
+src/ui/changes.rs:413 struct DiffDraft
+src/ui/changes.rs:420 fn folded
+src/ui/changes.rs:424 fn notes_id
+src/ui/changes.rs:428 fn file_diff
+src/ui/changes.rs:534 mod tests
+src/ui/widgets.rs:4 fn breathe
+src/ui/widgets.rs:12 fn blot
+… 18 more files
 ~~~~
 
 ## egui
 
-5963 chars, 162 lines, budget 6000
+5952 chars, 162 lines, budget 6000
 
 ~~~~text
-./ (6 files)
+./ (5 files)
 src/ (114 files)
 src/atomics/ (8 files)
 src/cache/ (5 files)
@@ -277,18 +314,16 @@ src/util/id_type_map.rs:59 struct SerializedElement
 src/util/id_type_map.rs:75 type Serializer
 src/util/id_type_map.rs:77 enum Element
 src/util/id_type_map.rs:96 impl Element
-src/load.rs:55 mod bytes_loader
-src/load.rs:56 mod texture_loader
-src/load.rs:76 enum LoadError
-src/load.rs:102 impl LoadError
-src/load.rs:116 impl LoadError
-src/load.rs:139 impl LoadError
-src/load.rs:141 type Result
-src/load.rs:148 enum SizeHint
-src/load.rs:175 impl SizeHint
-src/load.rs:195 impl SizeHint
-src/load.rs:206 enum Bytes
-src/load.rs:211 impl Bytes
+src/response.rs:23 struct Response
+src/response.rs:78 fn test_response_size
+src/response.rs:89 struct Flags
+src/response.rs:153 impl Response
+src/response.rs:1044 impl Response
+src/response.rs:1076 impl Response
+src/response.rs:1096 impl Response
+src/response.rs:1117 impl Response
+src/response.rs:1139 struct InnerResponse
+src/response.rs:1147 impl InnerResponse
 src/viewport.rs:83 enum ViewportClass
 src/viewport.rs:119 struct ViewportId
 src/viewport.rs:123 impl ViewportId
@@ -301,28 +336,18 @@ src/viewport.rs:165 impl ViewportId
 src/viewport.rs:168 type ViewportIdSet
 src/viewport.rs:171 type ViewportIdMap
 src/viewport.rs:174 type OrderedViewportIdMap
-src/response.rs:23 struct Response
-src/response.rs:78 fn test_response_size
-src/response.rs:89 struct Flags
-src/response.rs:153 impl Response
-src/response.rs:1044 impl Response
-src/response.rs:1076 impl Response
-src/response.rs:1096 impl Response
-src/response.rs:1117 impl Response
-src/response.rs:1139 struct InnerResponse
-src/response.rs:1147 impl InnerResponse
-src/containers/scroll_area.rs:18 struct ScrollingToTarget
-src/containers/scroll_area.rs:26 struct State
-src/containers/scroll_area.rs:58 impl State
-src/containers/scroll_area.rs:74 impl State
-src/containers/scroll_area.rs:89 struct ScrollAreaOutput
-src/containers/scroll_area.rs:110 enum ScrollBarVisibility
-src/containers/scroll_area.rs:129 impl ScrollBarVisibility
-src/containers/scroll_area.rs:136 impl ScrollBarVisibility
-src/containers/scroll_area.rs:147 enum DragScroll
-src/containers/scroll_area.rs:160 impl DragScroll
-src/containers/scroll_area.rs:174 impl DragScroll
-src/containers/scroll_area.rs:192 struct ScrollSource
+src/load.rs:55 mod bytes_loader
+src/load.rs:56 mod texture_loader
+src/load.rs:76 enum LoadError
+src/load.rs:102 impl LoadError
+src/load.rs:116 impl LoadError
+src/load.rs:139 impl LoadError
+src/load.rs:141 type Result
+src/load.rs:148 enum SizeHint
+src/load.rs:175 impl SizeHint
+src/load.rs:195 impl SizeHint
+src/load.rs:206 enum Bytes
+src/load.rs:211 impl Bytes
 src/containers/window.rs:17 enum WindowDrag
 src/containers/window.rs:43 impl WindowDrag
 src/containers/window.rs:82 struct Window
@@ -330,71 +355,73 @@ src/containers/window.rs:97 impl Window
 src/containers/window.rs:530 impl Window
 src/containers/window.rs:799 fn paint_resize_corner
 src/containers/window.rs:857 struct PossibleInteractions
+src/containers/window.rs:865 impl PossibleInteractions
+src/containers/window.rs:887 struct ResizeInteraction
+src/containers/window.rs:901 struct SideResponse
+src/containers/window.rs:906 impl SideResponse
+src/containers/window.rs:912 impl SideResponse
+src/containers/scroll_area.rs:18 struct ScrollingToTarget
+src/containers/scroll_area.rs:26 struct State
+src/containers/scroll_area.rs:58 impl State
+src/containers/scroll_area.rs:74 impl State
+src/containers/scroll_area.rs:89 struct ScrollAreaOutput
+src/containers/scroll_area.rs:110 enum ScrollBarVisibility
+src/containers/scroll_area.rs:129 impl ScrollBarVisibility
 … 103 more files
 ~~~~
 
 ## t3code
 
-5921 chars, 158 lines, budget 6000
+5930 chars, 144 lines, budget 6000
 
 ~~~~text
 ./ (23 files)
-.agents/ (31 files)
-.agents/skills/ (31 files)
-.cargo/ (1 files)
+.agents/ (28 files)
+.agents/skills/ (28 files)
 .cursor/ (2 files)
-.cursor/rules/ (1 files)
 .devcontainer/ (3 files)
 .github/ (65 files)
 .github/ISSUE_TEMPLATE/ (3 files)
 .github/actions/ (6 files)
-.github/readme/ (1 files)
 .github/scripts/ (21 files)
-.github/triage/ (1 files)
 .github/workflows/ (29 files)
 .macroscope/ (5 files)
 .macroscope/check-run-agents/ (3 files)
-.repos/ (24490 files)
-.repos/alchemy-effect/ (21111 files)
-.repos/effect/ (3379 files)
-.vite-hooks/ (1 files)
+.repos/ (24306 files)
+.repos/alchemy-effect/ (20939 files)
+.repos/effect/ (3367 files)
 .vscode/ (3 files)
-.vscode/tsdk/ (1 files)
-apps/ (6585 files)
-apps/desktop/ (347 files)
-apps/marketing/ (106 files)
-apps/mobile/ (1960 files)
+apps/ (6433 files)
+apps/desktop/ (345 files)
+apps/marketing/ (95 files)
+apps/mobile/ (1839 files)
 apps/server/ (1858 files)
-apps/web/ (2314 files)
-assets/ (37 files)
-assets/dev/ (11 files)
-assets/nightly/ (12 files)
-assets/prod/ (13 files)
-docs/ (87 files)
-docs/internals/ (21 files)
+apps/web/ (2296 files)
+assets/ (4 files)
+docs/ (85 files)
+docs/internals/ (19 files)
 docs/operations/ (6 files)
 docs/user/ (59 files)
-evals/ (66 files)
-evals/mcp-tool-use/ (33 files)
+evals/ (64 files)
+evals/mcp-tool-use/ (31 files)
 evals/pr-content/ (4 files)
 evals/shared/ (2 files)
 evals/test-signal/ (5 files)
 evals/thread-titles/ (3 files)
 evals/voice-cleanup/ (4 files)
 evals/workflow-authoring/ (11 files)
-infra/ (207 files)
+infra/ (189 files)
 infra/relay/ (143 files)
-infra/task-cache/ (64 files)
-native/ (67 files)
+infra/task-cache/ (46 files)
+native/ (64 files)
 native/apple-speech/ (2 files)
 native/browser-secret/ (2 files)
-native/hyprland-snap-shot/ (10 files)
-native/kde-snap-shot/ (14 files)
+native/hyprland-snap-shot/ (9 files)
+native/kde-snap-shot/ (13 files)
 native/libghostty-vt/ (34 files)
-native/resource-monitor/ (5 files)
+native/resource-monitor/ (4 files)
 oxlint-plugin-t3code/ (73 files)
 oxlint-plugin-t3code/rules/ (68 files)
-oxlint-plugin-t3code/test/ (1 files)
 packages/ (1571 files)
 packages/client-runtime/ (478 files)
 packages/contracts/ (119 files)
@@ -436,15 +463,11 @@ patches/ (42 files)
 scripts/ (356 files)
 scripts/fixtures/ (3 files)
 scripts/lib/ (36 files)
-scripts/licenses/ (1 files)
 scripts/metrics/ (18 files)
 scripts/mobile-audit/ (3 files)
 scripts/mobile-behavior/ (12 files)
 scripts/mobile-e2e/ (8 files)
-scripts/npm-launcher/ (2 files)
 scripts/scenarios/ (197 files)
-skills/ (1 files)
-skills/t3-workflows/ (1 files)
 third-party-licenses/ (8 files)
 third-party-licenses/spdx/ (8 files)
 packages/contracts/src/relay.ts:19 const RelayAgentAwarenessPlatform
@@ -483,37 +506,34 @@ evals/mcp-tool-use/secret-grading.ts:120 const VERB
 evals/mcp-tool-use/secret-grading.ts:121 const WHO
 evals/mcp-tool-use/secret-grading.ts:122 const DET
 evals/mcp-tool-use/secret-grading.ts:124 const MODS
-evals/mcp-tool-use/run.test.ts:49 block it
-evals/mcp-tool-use/run.test.ts:159 block it
-evals/mcp-tool-use/run.test.ts:174 fn bash
-evals/mcp-tool-use/run.test.ts:175 fn write
-evals/mcp-tool-use/run.test.ts:180 const LAUNCH
-evals/mcp-tool-use/run.test.ts:181 const LOOK
-evals/mcp-tool-use/run.test.ts:182 const UNASKED
-evals/mcp-tool-use/run.test.ts:183 const CHOSE
-evals/mcp-tool-use/run.test.ts:270 block it
-evals/mcp-tool-use/run.test.ts:349 block it
-evals/mcp-tool-use/run.test.ts:397 block it
-evals/mcp-tool-use/run.test.ts:415 block it
-… 28302 more files
+apps/web/src/terminal/ghostty/surface.ts:28 const DEFAULT_TERMINAL_FONT_SIZE
+apps/web/src/terminal/ghostty/surface.ts:29 const MIN_TERMINAL_FONT_SIZE
+apps/web/src/terminal/ghostty/surface.ts:30 const MAX_TERMINAL_FONT_SIZE
+apps/web/src/terminal/ghostty/surface.ts:31 const TERMINAL_GLYPH_FALLBACKS
+apps/web/src/terminal/ghostty/surface.ts:38 const DEFAULT_TERMINAL_FONT_FAMILY
+apps/web/src/terminal/ghostty/surface.ts:40 const CONTENT_PADDING
+apps/web/src/terminal/ghostty/surface.ts:41 const MIN_SCROLLBAR_THUMB_HEIGHT
+apps/web/src/terminal/ghostty/surface.ts:42 const CURSOR_BLINK_INTERVAL_MS
+apps/web/src/terminal/ghostty/surface.ts:43 const TERMINAL_LINK_HOVER_DELAY_MS
+apps/web/src/terminal/ghostty/surface.ts:45 const SYNCHRONIZED_OUTPUT_RENDER_TIMEOUT_MS
+apps/web/src/terminal/ghostty/surface.ts:46 const TERMINAL_FONT_LOAD_TEXT
+apps/web/src/terminal/ghostty/surface.ts:47 const TERMINAL_FONT_LOAD_VARIANTS
+… 27114 more files
 ~~~~
 
 ## django
 
-5964 chars, 201 lines, budget 6000
+5978 chars, 160 lines, budget 6000
 
 ~~~~text
 ./ (21 files)
 .github/ (30 files)
 .github/workflows/ (25 files)
-.tx/ (1 files)
-django/ (3690 files)
-django/apps/ (3 files)
+django/ (3585 files)
 django/conf/ (385 files)
-django/contrib/ (2808 files)
+django/contrib/ (2703 files)
 django/core/ (112 files)
 django/db/ (123 files)
-django/dispatch/ (3 files)
 django/forms/ (105 files)
 django/http/ (5 files)
 django/middleware/ (10 files)
@@ -524,197 +544,158 @@ django/test/ (7 files)
 django/urls/ (7 files)
 django/utils/ (48 files)
 django/views/ (29 files)
-docs/ (734 files)
-docs/_ext/ (2 files)
-docs/_static/ (1 files)
-docs/_theme/ (11 files)
+docs/ (702 files)
+docs/_theme/ (7 files)
 docs/faq/ (9 files)
-docs/howto/ (40 files)
-docs/internals/ (25 files)
-docs/intro/ (29 files)
-docs/man/ (1 files)
-docs/misc/ (4 files)
-docs/ref/ (126 files)
+docs/howto/ (38 files)
+docs/internals/ (23 files)
+docs/intro/ (14 files)
+docs/ref/ (120 files)
 docs/releases/ (402 files)
-docs/topics/ (72 files)
-extras/ (2 files)
+docs/topics/ (69 files)
 js_tests/ (12 files)
 js_tests/admin/ (10 files)
-js_tests/gis/ (1 files)
 scripts/ (17 files)
-scripts/pr_limit/ (3 files)
-scripts/pr_quality/ (5 files)
-tests/ (2597 files)
-tests/absolute_url_overrides/ (2 files)
-tests/admin_autodiscover/ (4 files)
+tests/ (2556 files)
 tests/admin_changelist/ (6 files)
-tests/admin_checks/ (3 files)
-tests/admin_custom_urls/ (4 files)
-tests/admin_default_site/ (4 files)
 tests/admin_docs/ (11 files)
-tests/admin_filters/ (3 files)
 tests/admin_inlines/ (6 files)
-tests/admin_ordering/ (3 files)
-tests/admin_registration/ (3 files)
-tests/admin_scripts/ (65 files)
+tests/admin_scripts/ (64 files)
 tests/admin_utils/ (6 files)
 tests/admin_views/ (33 files)
 tests/admin_widgets/ (6 files)
-tests/aggregation/ (4 files)
-tests/aggregation_regress/ (3 files)
-tests/annotations/ (3 files)
 tests/app_loading/ (8 files)
 tests/apps/ (17 files)
-tests/asgi/ (4 files)
 tests/async/ (8 files)
 tests/auth_tests/ (69 files)
 tests/backends/ (44 files)
-tests/base/ (2 files)
-tests/bash_completion/ (5 files)
-tests/basic/ (3 files)
-tests/builtin_server/ (4 files)
-tests/bulk_create/ (3 files)
 tests/cache/ (7 files)
 tests/check_framework/ (55 files)
 tests/composite_pk/ (16 files)
-tests/conditional_processing/ (4 files)
-tests/constraints/ (3 files)
 tests/contenttypes_tests/ (14 files)
 tests/context_processors/ (8 files)
-tests/csrf_tests/ (5 files)
-tests/custom_columns/ (3 files)
-tests/custom_lookups/ (3 files)
-tests/custom_managers/ (3 files)
-tests/custom_methods/ (3 files)
-tests/custom_migration_operations/ (3 files)
-tests/custom_pk/ (4 files)
-tests/datatypes/ (3 files)
-tests/dates/ (3 files)
-tests/datetimes/ (3 files)
 tests/db_functions/ (68 files)
-tests/db_typecasts/ (2 files)
-tests/db_utils/ (2 files)
 tests/dbshell/ (7 files)
 tests/decorators/ (10 files)
-tests/defer/ (3 files)
-tests/defer_regress/ (3 files)
-tests/delete/ (3 files)
-tests/delete_regress/ (3 files)
 tests/deprecation/ (9 files)
-tests/dispatch/ (2 files)
-tests/distinct_on_fields/ (3 files)
-tests/empty/ (4 files)
-tests/empty_models/ (3 files)
-tests/expressions/ (4 files)
-tests/expressions_case/ (3 files)
-tests/expressions_window/ (3 files)
-tests/extra_regress/ (3 files)
-tests/field_deconstruction/ (2 files)
-tests/field_defaults/ (3 files)
-tests/field_subclassing/ (3 files)
 tests/file_storage/ (7 files)
 tests/file_uploads/ (6 files)
-tests/files/ (7 files)
-tests/filtered_relation/ (3 files)
-tests/fixtures/ (34 files)
-tests/fixtures_model_package/ (5 files)
-tests/fixtures_regress/ (33 files)
+tests/fixtures/ (29 files)
+tests/fixtures_regress/ (31 files)
 tests/flatpages_tests/ (14 files)
-tests/force_insert_update/ (3 files)
 tests/foreign_object/ (11 files)
-tests/forms_tests/ (106 files)
-tests/from_db_value/ (3 files)
-tests/generic_inline_admin/ (5 files)
-tests/generic_relations/ (4 files)
-tests/generic_relations_regress/ (3 files)
+tests/forms_tests/ (104 files)
 tests/generic_views/ (36 files)
-tests/get_earliest_or_latest/ (3 files)
-tests/get_object_or_404/ (3 files)
-tests/get_or_create/ (3 files)
-tests/gis_tests/ (137 files)
+tests/gis_tests/ (135 files)
 tests/handlers/ (7 files)
-tests/httpwrappers/ (3 files)
-tests/humanize_tests/ (4 files)
 tests/i18n/ (123 files)
-tests/import_error_package/ (1 files)
-tests/indexes/ (3 files)
-tests/inline_formsets/ (3 files)
-tests/inspectdb/ (3 files)
-tests/introspection/ (3 files)
 tests/invalid_models_tests/ (7 files)
-tests/known_related_objects/ (3 files)
 tests/logging_tests/ (6 files)
 tests/lookup/ (6 files)
-tests/m2m_and_m2o/ (3 files)
-tests/m2m_intermediary/ (3 files)
-tests/m2m_multiple/ (3 files)
-tests/m2m_recursive/ (3 files)
-tests/m2m_regress/ (3 files)
-tests/m2m_signals/ (3 files)
-tests/m2m_through/ (3 files)
-tests/m2m_through_regress/ (5 files)
-tests/m2o_recursive/ (3 files)
-tests/mail/ (14 files)
-tests/managers_regress/ (3 files)
-tests/many_to_many/ (3 files)
-tests/many_to_one/ (3 files)
-tests/many_to_one_null/ (3 files)
-tests/max_lengths/ (3 files)
+tests/mail/ (12 files)
 tests/messages_tests/ (12 files)
 tests/middleware/ (8 files)
-tests/middleware_exceptions/ (5 files)
-tests/migrate_signals/ (5 files)
 tests/migration_test_data_persistence/ (6 files)
 tests/migrations/ (249 files)
 tests/migrations2/ (11 files)
-tests/model_enums/ (2 files)
-tests/model_fields/ (29 files)
-tests/model_forms/ (7 files)
-tests/model_formsets/ (4 files)
-tests/model_formsets_regress/ (3 files)
-tests/model_indexes/ (3 files)
-tests/model_inheritance/ (4 files)
-tests/model_inheritance_regress/ (3 files)
-tests/model_meta/ (4 files)
+tests/model_fields/ (27 files)
 tests/model_options/ (8 files)
-tests/model_package/ (5 files)
-tests/model_regress/ (5 files)
-tests/model_utils/ (2 files)
-tests/modeladmin/ (5 files)
 tests/multiple_database/ (8 files)
-tests/mutually_referential/ (3 files)
-tests/nested_foreign_keys/ (3 files)
-tests/no_models/ (2 files)
-tests/null_fk/ (3 files)
-tests/null_fk_ordering/ (3 files)
-tests/null_queries/ (3 files)
-tests/one_to_one/ (3 files)
-tests/or_lookups/ (3 files)
-tests/order_with_respect_to/ (4 files)
-tests/ordering/ (3 files)
-tests/pagination/ (4 files)
-tests/playwright_tests/ (3 files)
 tests/postgres_tests/ (29 files)
-tests/prefetch_related/ (5 files)
-tests/project_template/ (4 files)
-tests/properties/ (3 files)
 tests/proxy_model_inheritance/ (7 files)
 tests/proxy_models/ (6 files)
 tests/queries/ (12 files)
-tests/queryset_pickle/ (3 files)
-tests/raw_query/ (3 files)
-… 2347 more files
+tests/requirements/ (6 files)
+tests/serializers/ (14 files)
+tests/servers/ (12 files)
+tests/shortcuts/ (7 files)
+tests/sitemaps_tests/ (11 files)
+tests/sphinx_tests/ (10 files)
+tests/staticfiles_tests/ (74 files)
+tests/syndication_tests/ (9 files)
+tests/tasks/ (6 files)
+tests/template_backends/ (29 files)
+tests/template_loader/ (6 files)
+tests/template_tests/ (207 files)
+tests/templates/ (27 files)
+tests/test_client/ (8 files)
+tests/test_client_regress/ (11 files)
+tests/test_runner/ (8 files)
+tests/test_runner_apps/ (19 files)
+tests/test_utils/ (15 files)
+tests/timezones/ (6 files)
+tests/urlpatterns/ (13 files)
+tests/urlpatterns_reverse/ (38 files)
+tests/user_commands/ (28 files)
+tests/utils_tests/ (60 files)
+tests/validation/ (9 files)
+tests/view_tests/ (65 files)
+tests/runtests.py:108 fn get_test_modules
+tests/runtests.py:140 fn get_label_module
+tests/runtests.py:156 fn get_filtered_test_modules
+tests/runtests.py:194 fn setup_collect_tests
+tests/runtests.py:264 fn teardown_collect_tests
+tests/runtests.py:270 fn get_installed
+tests/runtests.py:276 fn get_apps_to_install
+tests/runtests.py:288 fn setup_run_tests
+tests/runtests.py:321 fn teardown_run_tests
+tests/runtests.py:326 class ActionPlaywright
+tests/runtests.py:348 fn django_tests
+tests/runtests.py:419 fn collect_test_modules
+docs/intro/tutorial02.txt:588 block Things
+docs/intro/tutorial02.txt:601 block The
+docs/intro/tutorial01.txt:10 block It
+docs/intro/tutorial01.txt:79 block These
+docs/intro/install.txt:42 block You
+tests/admin_views/tests.py:159 fn make_aware_datetimes
+tests/admin_views/tests.py:164 class AdminFieldExtractionMixin
+tests/admin_views/tests.py:196 class AdminViewBasicTestCase
+tests/admin_views/tests.py:311 class AdminViewBasicTest
+tests/admin_views/tests.py:1887 class AdminCustomTemplateTests
+tests/admin_views/tests.py:2081 class AdminViewFormUrlTest
+tests/admin_views/tests.py:2144 class AdminJavaScriptTest
+tests/admin_views/tests.py:2176 class SaveAsTests
+tests/admin_views/tests.py:2284 class CustomModelAdminTest
+tests/admin_views/tests.py:2364 fn get_perm
+tests/admin_views/tests.py:2388 class AdminViewPermissionsTest
+tests/admin_views/tests.py:3772 class AdminConsecutiveWhiteSpaceObjectDisplayTest
+tests/invalid_models_tests/test_models.py:14 class EmptyRouter
+tests/invalid_models_tests/test_models.py:18 fn get_max_column_name_length
+tests/invalid_models_tests/test_models.py:34 class UniqueTogetherTests
+tests/invalid_models_tests/test_models.py:221 class IndexesTests
+tests/invalid_models_tests/test_models.py:737 class FieldNamesTests
+tests/invalid_models_tests/test_models.py:964 class ShadowingFieldsTests
+tests/invalid_models_tests/test_models.py:1142 class OtherModelTests
+tests/invalid_models_tests/test_models.py:1935 class DbTableCommentTests
+tests/invalid_models_tests/test_models.py:1965 class MultipleAutoFieldsTests
+tests/invalid_models_tests/test_models.py:1979 class JSONFieldTests
+tests/invalid_models_tests/test_models.py:2013 class ConstraintsTests
+tests/invalid_models_tests/test_models.py:3070 class RelatedFieldTests
+tests/schema/tests.py:104 class SchemaTests
+tests/model_forms/tests.py:101 class ProductForm
+tests/model_forms/tests.py:107 class PriceForm
+tests/model_forms/tests.py:113 class BookForm
+tests/model_forms/tests.py:119 class DerivedBookForm
+tests/model_forms/tests.py:125 class ExplicitPKForm
+tests/model_forms/tests.py:134 class PostForm
+tests/model_forms/tests.py:140 class DerivedPostForm
+tests/model_forms/tests.py:146 class CustomWriterForm
+tests/model_forms/tests.py:154 class BaseCategoryForm
+tests/model_forms/tests.py:160 class ArticleForm
+tests/model_forms/tests.py:166 class RoykoForm
+tests/model_forms/tests.py:172 class ArticleStatusForm
+tests/queries/tests.py:117 class UnpickleableError
+… 2286 more files
 ~~~~
 
 ## cobra
 
-5970 chars, 141 lines, budget 6000
+5991 chars, 139 lines, budget 6000
 
 ~~~~text
 ./ (37 files)
 .github/ (4 files)
 .github/workflows/ (2 files)
-assets/ (1 files)
 doc/ (11 files)
 site/ (13 files)
 site/content/ (13 files)
@@ -731,19 +712,6 @@ site/content/user_guide.md:253 heading Assign flags to a command
 site/content/user_guide.md:266 heading Persistent Flags
 site/content/user_guide.md:276 heading Local Flags
 site/content/projects_using_cobra.md:1 heading Projects using Cobra
-command.go:17 package cobra
-command.go:45 type Group
-command.go:54 type Command
-command.go:269 method Context
-command.go:275 method SetContext
-command.go:281 method SetArgs
-command.go:289 method SetOutput
-command.go:296 method SetOut
-command.go:302 method SetErr
-command.go:308 method SetIn
-command.go:313 method SetUsageFunc
-command.go:318 method SetUsageTemplate
-command_test.go:15 package cobra
 command_test.go:30 fn emptyRun
 command_test.go:32 fn executeCommand
 command_test.go:37 fn executeCommandWithContext
@@ -755,7 +723,19 @@ command_test.go:80 fn checkStringOmits
 command_test.go:86 const onetwo
 command_test.go:88 fn TestSingleCommand
 command_test.go:113 fn TestChildCommand
-args_test.go:15 package cobra
+command_test.go:138 fn TestCallCommandWithoutSubcommands
+command.go:45 type Group
+command.go:54 type Command
+command.go:269 method Context
+command.go:275 method SetContext
+command.go:281 method SetArgs
+command.go:289 method SetOutput
+command.go:296 method SetOut
+command.go:302 method SetErr
+command.go:308 method SetIn
+command.go:313 method SetUsageFunc
+command.go:318 method SetUsageTemplate
+command.go:328 method SetFlagErrorFunc
 args_test.go:23 fn getCommand
 args_test.go:35 fn expectSuccess
 args_test.go:44 fn validOnlyWithInvalidArgs
@@ -767,7 +747,7 @@ args_test.go:99 fn rangeArgsWithInvalidCount
 args_test.go:110 fn noDuplicateArgsWithDuplicate
 args_test.go:123 fn TestNoArgs
 args_test.go:129 fn TestNoArgs_WithArgs
-completions_test.go:15 package cobra
+args_test.go:135 fn TestNoArgs_WithValid_WithArgs
 completions_test.go:27 fn validArgsFunc
 completions_test.go:41 fn validArgsFunc2
 completions_test.go:55 fn TestCmdNameCompletionInGo
@@ -779,18 +759,7 @@ completions_test.go:493 fn TestFlagNameCompletionInGo
 completions_test.go:583 fn TestFlagNameCompletionInGoWithDesc
 completions_test.go:676 type customMultiString
 completions_test.go:680 method String
-completions.go:15 package cobra
-completions.go:47 type flagCompError
-completions.go:52 method Error
-completions.go:107 type CompletionOptions
-completions.go:123 method SetDefaultShellCompDirective
-completions.go:136 type Completion
-completions.go:139 type CompletionFunc
-completions.go:142 fn CompletionWithDesc
-completions.go:151 fn NoFileCompletions
-completions.go:160 fn FixedCompletions
-completions.go:170 method RegisterFlagCompletionFunc
-completions.go:186 method GetFlagCompletionFunc
+completions_test.go:684 method Set
 site/content/completions/_index.md:1 heading Generating shell completions
 site/content/completions/_index.md:14 heading Creating your own completion command
 site/content/completions/_index.md:93 heading Adapting the default completion command
@@ -803,7 +772,18 @@ site/content/completions/_index.md:240 heading Debugging
 site/content/completions/_index.md:273 heading Completions for flags
 site/content/completions/_index.md:275 heading Mark flags as required
 site/content/completions/_index.md:291 heading Specify dynamic flag completion
-bash_completions.go:15 package cobra
+completions.go:47 type flagCompError
+completions.go:52 method Error
+completions.go:107 type CompletionOptions
+completions.go:123 method SetDefaultShellCompDirective
+completions.go:136 type Completion
+completions.go:139 type CompletionFunc
+completions.go:142 fn CompletionWithDesc
+completions.go:151 fn NoFileCompletions
+completions.go:160 fn FixedCompletions
+completions.go:170 method RegisterFlagCompletionFunc
+completions.go:186 method GetFlagCompletionFunc
+completions.go:200 method string
 bash_completions.go:36 fn writePreamble
 bash_completions.go:404 fn writePostscript
 bash_completions.go:447 fn writeCommands
@@ -815,7 +795,7 @@ bash_completions.go:523 fn writeLocalNonPersistentFlag
 bash_completions.go:536 fn prepareCustomAnnotationsForFlags
 bash_completions.go:551 fn writeFlags
 bash_completions.go:593 fn writeRequiredFlag
-cobra.go:18 package cobra
+bash_completions.go:615 fn writeRequiredNouns
 cobra.go:85 fn AddTemplateFunc
 cobra.go:91 fn AddTemplateFuncs
 cobra.go:99 fn OnInitialize
@@ -827,19 +807,7 @@ cobra.go:166 fn appendIfNotPresent
 cobra.go:174 fn rpad
 cobra.go:179 fn tmpl
 cobra.go:192 fn ld
-bash_completions_test.go:15 package cobra
-bash_completions_test.go:27 fn checkOmit
-bash_completions_test.go:33 fn check
-bash_completions_test.go:39 fn checkNumOccurrences
-bash_completions_test.go:46 fn checkRegex
-bash_completions_test.go:56 fn runShellCheck
-bash_completions_test.go:78 const bashCompletionFunc
-bash_completions_test.go:83 fn TestBashCompletions
-bash_completions_test.go:229 fn TestBashCompletionHiddenFlag
-bash_completions_test.go:245 fn TestBashCompletionDeprecatedFlag
-bash_completions_test.go:261 fn TestBashCompletionTraverseChildren
-bash_completions_test.go:279 fn TestBashCompletionNoActiveHelp
-args.go:15 package cobra
+cobra.go:225 fn stringInSlice
 args.go:28 fn legacyArgs
 args.go:42 fn NoArgs
 args.go:51 fn OnlyValidArgs
@@ -851,16 +819,27 @@ args.go:107 fn ExactArgs
 args.go:117 fn RangeArgs
 args.go:127 fn MatchAll
 args.go:142 fn ExactValidArgs
-… 46 more files
+bash_completions_test.go:27 fn checkOmit
+bash_completions_test.go:33 fn check
+bash_completions_test.go:39 fn checkNumOccurrences
+bash_completions_test.go:46 fn checkRegex
+bash_completions_test.go:56 fn runShellCheck
+bash_completions_test.go:78 const bashCompletionFunc
+bash_completions_test.go:83 fn TestBashCompletions
+bash_completions_test.go:229 fn TestBashCompletionHiddenFlag
+bash_completions_test.go:245 fn TestBashCompletionDeprecatedFlag
+bash_completions_test.go:261 fn TestBashCompletionTraverseChildren
+bash_completions_test.go:279 fn TestBashCompletionNoActiveHelp
+doc/man_docs_test.go:29 fn assertNoErr
+… 44 more files
 ~~~~
 
 ## hugo
 
-5990 chars, 207 lines, budget 6000
+5948 chars, 176 lines, budget 6000
 
 ~~~~text
 ./ (26 files)
-.circleci/ (1 files)
 .github/ (8 files)
 .github/ISSUE_TEMPLATE/ (3 files)
 .github/workflows/ (3 files)
@@ -873,97 +852,61 @@ codegen/ (3 files)
 commands/ (19 files)
 common/ (116 files)
 common/collections/ (8 files)
-common/constants/ (1 files)
-common/hashing/ (2 files)
-common/hdebug/ (1 files)
 common/herrors/ (8 files)
 common/hexec/ (6 files)
-common/hhtml/ (2 files)
-common/himage/ (1 files)
-common/hiter/ (1 files)
 common/hmaps/ (10 files)
 common/hreflect/ (6 files)
-common/hstore/ (2 files)
-common/hstrings/ (2 files)
-common/hsync/ (2 files)
 common/htime/ (3 files)
 common/hugio/ (7 files)
 common/hugo/ (6 files)
 common/loggers/ (7 files)
-common/math/ (2 files)
-common/para/ (2 files)
 common/paths/ (9 files)
 common/predicate/ (3 files)
-common/rungroup/ (2 files)
-common/tasks/ (1 files)
-common/terminal/ (2 files)
 common/text/ (4 files)
 common/types/ (10 files)
 common/urls/ (3 files)
-common/version/ (2 files)
 compare/ (4 files)
 config/ (29 files)
 config/allconfig/ (7 files)
-config/privacy/ (2 files)
 config/security/ (5 files)
-config/services/ (2 files)
-config/testconfig/ (1 files)
-create/ (36 files)
-create/skeletons/ (34 files)
+create/ (34 files)
+create/skeletons/ (32 files)
 deploy/ (7 files)
-deploy/deployconfig/ (2 files)
-deps/ (2 files)
-docs/ (1277 files)
+docs/ (1149 files)
 docs/.github/ (6 files)
 docs/archetypes/ (5 files)
-docs/assets/ (49 files)
-docs/content/ (1081 files)
+docs/assets/ (24 files)
+docs/content/ (1003 files)
 docs/data/ (7 files)
 docs/layouts/ (80 files)
-docs/scripts/ (1 files)
-docs/static/ (31 files)
-docshelper/ (1 files)
+docs/static/ (6 files)
 helpers/ (14 files)
 htesting/ (3 files)
-htesting/hqt/ (1 files)
 hugofs/ (30 files)
-hugofs/files/ (2 files)
 hugofs/hglob/ (4 files)
-hugolib/ (133 files)
+hugolib/ (131 files)
 hugolib/doctree/ (8 files)
-hugolib/filesystems/ (2 files)
 hugolib/pagesfromdata/ (3 files)
-hugolib/paths/ (1 files)
-hugolib/roles/ (2 files)
 hugolib/segments/ (3 files)
 hugolib/sitesmatrix/ (5 files)
-hugolib/testdata/ (6 files)
+hugolib/testdata/ (4 files)
 hugolib/testsite/ (4 files)
-hugolib/versions/ (2 files)
 identity/ (9 files)
-identity/identitytesting/ (1 files)
-internal/ (48 files)
+internal/ (45 files)
 internal/js/ (11 files)
-internal/warpc/ (37 files)
+internal/warpc/ (34 files)
 langs/ (8 files)
 langs/i18n/ (4 files)
-livereload/ (7 files)
-livereload/gen/ (2 files)
+livereload/ (6 files)
 markup/ (60 files)
 markup/asciidocext/ (5 files)
-markup/blackfriday/ (1 files)
-markup/converter/ (2 files)
 markup/goldmark/ (25 files)
 markup/highlight/ (7 files)
-markup/internal/ (2 files)
-markup/markup_config/ (2 files)
-markup/org/ (2 files)
 markup/pandoc/ (5 files)
 markup/rst/ (4 files)
 markup/tableofcontents/ (3 files)
-media/ (26 files)
-media/testdata/ (21 files)
-metrics/ (2 files)
+media/ (18 files)
+media/testdata/ (13 files)
 minifiers/ (4 files)
 modules/ (13 files)
 modules/npm/ (3 files)
@@ -974,32 +917,21 @@ parser/metadecoders/ (6 files)
 parser/pageparser/ (13 files)
 publisher/ (3 files)
 related/ (3 files)
-releaser/ (1 files)
-resources/ (298 files)
-resources/assets/ (1 files)
-resources/images/ (129 files)
+resources/ (193 files)
+resources/images/ (57 files)
 resources/internal/ (3 files)
-resources/jsconfig/ (2 files)
-resources/kinds/ (2 files)
 resources/page/ (58 files)
 resources/postpub/ (3 files)
 resources/resource/ (7 files)
 resources/resource_factories/ (6 files)
 resources/resource_transformers/ (24 files)
-resources/testdata/ (46 files)
+resources/testdata/ (14 files)
 scripts/ (3 files)
-scripts/docker/ (1 files)
-scripts/fork_go_templates/ (2 files)
-snap/ (2 files)
-snap/local/ (1 files)
 source/ (3 files)
 testscripts/ (89 files)
 testscripts/commands/ (65 files)
 testscripts/server/ (20 files)
-testscripts/unfinished/ (1 files)
-testscripts/withdeploy-off/ (1 files)
-testscripts/withdeploy/ (1 files)
-tpl/ (270 files)
+tpl/ (262 files)
 tpl/cast/ (5 files)
 tpl/collections/ (24 files)
 tpl/compare/ (4 files)
@@ -1009,34 +941,25 @@ tpl/debug/ (3 files)
 tpl/diagrams/ (3 files)
 tpl/encoding/ (3 files)
 tpl/fmt/ (3 files)
-tpl/hash/ (2 files)
-tpl/hugo/ (1 files)
-tpl/images/ (10 files)
+tpl/images/ (4 files)
 tpl/inflect/ (3 files)
-tpl/internal/ (76 files)
-tpl/js/ (2 files)
+tpl/internal/ (75 files)
 tpl/lang/ (3 files)
 tpl/math/ (4 files)
 tpl/openapi/ (4 files)
 tpl/os/ (4 files)
-tpl/page/ (2 files)
 tpl/partials/ (3 files)
 tpl/path/ (3 files)
 tpl/reflect/ (4 files)
 tpl/resources/ (3 files)
 tpl/safe/ (3 files)
-tpl/site/ (1 files)
 tpl/strings/ (8 files)
 tpl/templates/ (6 files)
-tpl/testinginternal/ (2 files)
 tpl/time/ (4 files)
-tpl/tplimpl/ (55 files)
-tpl/tplimplinit/ (1 files)
+tpl/tplimpl/ (54 files)
 tpl/transform/ (9 files)
 tpl/urls/ (3 files)
 transform/ (9 files)
-transform/livereloadinject/ (2 files)
-transform/metainject/ (2 files)
 transform/urlreplacers/ (3 files)
 watcher/ (5 files)
 watcher/filenotify/ (4 files)
@@ -1051,7 +974,18 @@ CONTRIBUTING.md:81 heading AI Assistance Notice
 CONTRIBUTING.md:94 heading Git Commit Message Guidelines
 CONTRIBUTING.md:126 heading Fetching the Sources From GitHub
 CONTRIBUTING.md:174 heading Building Hugo with Your Changes
-tpl/internal/go_templates/texttemplate/parse/node.go:7 package parse
+internal/warpc/deps/parson/parson.c:112 struct json_string
+internal/warpc/deps/parson/parson.c:127 struct json_value_t
+internal/warpc/deps/parson/parson.c:133 struct json_object_t
+internal/warpc/deps/parson/parson.c:145 struct json_array_t
+internal/warpc/deps/parson/parson.c:153 fn read_file
+internal/warpc/deps/parson/parson.c:154 fn remove_comments
+internal/warpc/deps/parson/parson.c:155 fn parson_strndup
+internal/warpc/deps/parson/parson.c:156 fn parson_strdup
+internal/warpc/deps/parson/parson.c:157 fn parson_sprintf
+internal/warpc/deps/parson/parson.c:159 fn hex_char_to_int
+internal/warpc/deps/parson/parson.c:160 fn parse_utf16_hex
+internal/warpc/deps/parson/parson.c:161 fn num_bytes_in_utf8_sequence
 tpl/internal/go_templates/texttemplate/parse/node.go:20 type Node
 tpl/internal/go_templates/texttemplate/parse/node.go:42 method Position
 tpl/internal/go_templates/texttemplate/parse/node.go:48 method Type
@@ -1063,14 +997,29 @@ tpl/internal/go_templates/texttemplate/parse/node.go:100 method String
 tpl/internal/go_templates/texttemplate/parse/node.go:106 method writeTo
 tpl/internal/go_templates/texttemplate/parse/node.go:112 method CopyList
 tpl/internal/go_templates/texttemplate/parse/node.go:123 method Copy
-livereload/livereload.js:917 block require
-livereload/livereload.js:1286 block $export
-… 1311 more files
+tpl/internal/go_templates/texttemplate/parse/node.go:128 type TextNode
+resources/page/page_nop.go:62 method Aliases
+resources/page/page_nop.go:66 method Sitemap
+resources/page/page_nop.go:70 method Layout
+resources/page/page_nop.go:74 method AllTranslations
+resources/page/page_nop.go:78 method LanguagePrefix
+resources/page/page_nop.go:82 method AlternativeOutputFormats
+resources/page/page_nop.go:86 method BaseFileName
+resources/page/page_nop.go:90 method BundleType
+resources/page/page_nop.go:94 method Markup
+resources/page/page_nop.go:98 method Content
+resources/page/page_nop.go:102 method ContentWithoutSummary
+resources/page/page_nop.go:106 method ContentBaseName
+resources/page/testhelpers_test.go:50 fn newTestPage
+resources/page/testhelpers_test.go:54 fn newTestPageWithFile
+resources/page/testhelpers_test.go:83 type testPage
+resources/page/testhelpers_test.go:119 method Aliases
+… 1288 more files
 ~~~~
 
 ## redis
 
-5980 chars, 142 lines, budget 6000
+5933 chars, 137 lines, budget 6000
 
 ~~~~text
 ./ (21 files)
@@ -1078,16 +1027,16 @@ livereload/livereload.js:1286 block $export
 .github/ (16 files)
 .github/ISSUE_TEMPLATE/ (5 files)
 .github/workflows/ (10 files)
-deps/ (769 files)
+deps/ (763 files)
 deps/croaring/ (58 files)
 deps/fpconv/ (6 files)
 deps/hdr_histogram/ (7 files)
 deps/hiredis/ (73 files)
-deps/jemalloc/ (469 files)
+deps/jemalloc/ (468 files)
 deps/linenoise/ (6 files)
-deps/lua/ (110 files)
+deps/lua/ (107 files)
 deps/tre/ (31 files)
-deps/xxhash/ (7 files)
+deps/xxhash/ (5 files)
 docker/ (1 files)
 modules/ (69 files)
 modules/vector-sets/ (62 files)
@@ -1115,8 +1064,22 @@ utils/lru/ (3 files)
 utils/releasetools/ (5 files)
 utils/req-res-validator/ (1 files)
 utils/srandmember/ (3 files)
+src/server.h:74 struct redisObject
+src/server.h:75 struct RedisModule
+src/server.h:78 struct RedisModuleKeyOptCtx
+src/server.h:100 struct kvSpec
+src/server.h:109 fn kvSpecInit
+src/server.h:116 struct hdr_histogram
+src/server.h:534 enum blocking_type
+src/server.h:975 struct RedisModule
+src/server.h:976 struct RedisModuleIO
+src/server.h:977 struct RedisModuleDigest
+src/server.h:978 struct RedisModuleCtx
+src/server.h:979 struct moduleLoadQueueEntry
 deps/jemalloc/configure:100 block IFS
-deps/jemalloc/configure:184 block $
+deps/jemalloc/configure:373 block as_fn_executable_p
+deps/jemalloc/configure:417 block as_fn_nop
+deps/jemalloc/configure:428 block as_fn_error
 deps/jemalloc/configure:1253 block Try
 deps/jemalloc/configure:1416 block Configuration
 deps/jemalloc/configure:1427 block Installation
@@ -1124,21 +1087,43 @@ deps/jemalloc/configure:1440 block Fine
 deps/jemalloc/configure:1465 block System
 deps/jemalloc/configure:1475 block Optional
 deps/jemalloc/configure:1516 block Optional
-deps/jemalloc/configure:1548 block Some
-deps/jemalloc/configure:2461 block See
-deps/jemalloc/configure:2493 struct stat
-src/bitroar.c:89 block bitroarGet
-src/bitroar.c:95 block bitroarAdjustAllocSize
-src/bitroar.c:137 block bitroarReverseByte
-src/bitroar.c:144 block bitroarRawChunkFitsArray
-src/bitroar.c:206 block bitroarFromRaw
-src/bitroar.c:233 block bitroarNormalizeAlignment
-src/bitroar.c:258 block bitroarAlignedMalloc
-src/bitroar.c:264 block bitroarAlignedAllocBase
-src/bitroar.c:270 block bitroarAlignedMalloc
-src/bitroar.c:287 block bitroarAlignedAllocBase
-src/bitroar.c:293 block bitroarAlignedFree
-src/bitroar.c:299 block bitroarMallocSize
+deps/jemalloc/configure:1644 block ac_fn_c_try_compile
+deps/hdr_histogram/hdr_histogram.c:52 fn counts_index_for
+deps/hdr_histogram/hdr_histogram.c:62 fn hdr_reset_internal_counters_checked
+deps/hdr_histogram/hdr_histogram.c:63 fn hdr_encode_compressed
+deps/hdr_histogram/hdr_histogram.c:64 fn hdr_decode_compressed
+deps/hdr_histogram/hdr_histogram.c:65 fn hdr_base64_decode_block
+deps/hdr_histogram/hdr_histogram.c:66 fn hdr_base64_encode_block
+deps/hdr_histogram/hdr_histogram.c:95 fn hdr_atomic_exchange_64
+deps/hdr_histogram/hdr_histogram.c:113 fn hdr_atomic_add_fetch_64
+deps/hdr_histogram/hdr_histogram.c:131 fn hdr_atomic_compare_exchange_64
+deps/hdr_histogram/hdr_histogram.c:137 fn hdr_atomic_load_64
+deps/hdr_histogram/hdr_histogram.c:147 fn hdr_atomic_store_64
+deps/hdr_histogram/hdr_histogram.c:178 fn hdr_atomic_load_64
+src/bitroar.c:75 struct bitroar
+src/bitroar.c:81 fn bitroarRoaringAllocSize
+src/bitroar.c:84 fn bitroarRefreshAllocSize
+src/bitroar.c:87 fn bitroarArtKeyFromHigh48
+src/bitroar.c:89 fn bitroarGet
+src/bitroar.c:95 fn bitroarAdjustAllocSize
+src/bitroar.c:137 fn bitroarReverseByte
+src/bitroar.c:144 fn bitroarRawChunkFitsArray
+src/bitroar.c:206 fn bitroarFromRaw
+src/bitroar.c:233 fn bitroarNormalizeAlignment
+src/bitroar.c:258 fn bitroarAlignedMalloc
+src/bitroar.c:264 fn bitroarAlignedAllocBase
+modules/vector-sets/hnsw.c:147 fn hnsw_cursor_element_deleted
+modules/vector-sets/hnsw.c:182 fn pq_new
+modules/vector-sets/hnsw.c:198 fn pq_free
+modules/vector-sets/hnsw.c:205 fn pq_push
+modules/vector-sets/hnsw.c:234 fn pq_pop
+modules/vector-sets/hnsw.c:244 fn pq_max_distance
+modules/vector-sets/hnsw.c:252 fn hnsw_cpu_supports_popcnt
+modules/vector-sets/hnsw.c:265 fn hnsw_popcount64
+modules/vector-sets/hnsw.c:279 fn hnsw_popcount
+modules/vector-sets/hnsw.c:289 fn hnsw_vectors_distance_bin
+modules/vector-sets/hnsw.c:303 fn vectors_distance_float_avx512
+modules/vector-sets/hnsw.c:329 fn vectors_distance_float_avx2
 deps/croaring/README.md:1 heading CRoaring
 deps/croaring/README.md:12 heading Table of Contents
 deps/croaring/README.md:47 heading Introduction
@@ -1151,69 +1136,28 @@ deps/croaring/README.md:252 heading The C++ API
 deps/croaring/README.md:313 heading Using Roaring as a CPM dependency
 deps/croaring/README.md:344 heading Using as a CMake dependency with FetchContent
 deps/croaring/README.md:381 heading Amalgamating
-modules/vector-sets/hnsw.c:182 block pq_new
-modules/vector-sets/hnsw.c:198 block pq_free
-modules/vector-sets/hnsw.c:205 block pq_push
-modules/vector-sets/hnsw.c:234 block pq_pop
-modules/vector-sets/hnsw.c:244 block pq_max_distance
-modules/vector-sets/hnsw.c:252 block hnsw_cpu_supports_popcnt
-modules/vector-sets/hnsw.c:265 block hnsw_popcount64
-modules/vector-sets/hnsw.c:279 block hnsw_popcount
-modules/vector-sets/hnsw.c:289 block hnsw_vectors_distance_bin
-modules/vector-sets/hnsw.c:303 block vectors_distance_float_avx512
-modules/vector-sets/hnsw.c:329 block vectors_distance_float_avx2
-modules/vector-sets/hnsw.c:370 block vectors_distance_float
-src/server.h:74 struct redisObject
-src/server.h:75 struct RedisModule
-src/server.h:78 struct RedisModuleKeyOptCtx
-src/server.h:109 block kvSpecInit
-src/server.h:116 struct hdr_histogram
-src/server.h:975 struct RedisModule
-src/server.h:976 struct RedisModuleIO
-src/server.h:977 struct RedisModuleDigest
-src/server.h:978 struct RedisModuleCtx
-src/server.h:979 struct moduleLoadQueueEntry
-src/server.h:980 struct RedisModuleCommand
-src/server.h:981 struct clusterState
 deps/croaring/src/roaring.c:21 namespace roaring
 deps/croaring/src/roaring.c:22 namespace api
-deps/croaring/src/roaring.c:41 block is_cow
-deps/croaring/src/roaring.c:44 block is_frozen
-deps/croaring/src/roaring.c:86 block roaring_bitmap_create_with_capacity
-deps/croaring/src/roaring.c:100 block roaring_bitmap_init_with_capacity
-deps/croaring/src/roaring.c:195 block roaring_bitmap_of_ptr
-deps/croaring/src/roaring.c:201 block roaring_bitmap_of
-deps/croaring/src/roaring.c:216 block minimum_uint64
-deps/croaring/src/roaring.c:341 block roaring_bitmap_printf
-deps/croaring/src/roaring.c:356 block roaring_bitmap_printf_describe
-deps/croaring/src/roaring.c:421 block roaring_contains_shared
-deps/hiredis/README.md:6 heading HIREDIS
-deps/hiredis/README.md:26 heading Upgrading to `1.1.0`
-deps/hiredis/README.md:33 heading Upgrading to `1.0.2`
-deps/hiredis/README.md:39 heading Upgrading to `1.0.0`
-deps/hiredis/README.md:48 heading IMPORTANT:  Breaking changes from `0.14.1` -> `1.0.0`
-deps/hiredis/README.md:54 heading IMPORTANT:  Breaking changes when upgrading from 0.13.x -> 0.14.x
-deps/hiredis/README.md:66 heading Upgrading from `<0.9.0`
-deps/hiredis/README.md:73 heading Synchronous API
-deps/hiredis/README.md:83 heading Connecting
-deps/hiredis/README.md:128 heading Configurable redisOptions flags
-deps/hiredis/README.md:143 heading Other configuration using socket options
-deps/hiredis/README.md:173 heading Sending commands
-deps/hiredis/CMakeLists.txt:10 block MACRO
-deps/hiredis/CMakeLists.txt:31 block SET
-deps/hiredis/CMakeLists.txt:42 block IF
-deps/hiredis/CMakeLists.txt:51 block SET_TARGET_PROPERTIES
-deps/hiredis/CMakeLists.txt:54 block IF
-deps/hiredis/CMakeLists.txt:58 block IF
-deps/hiredis/CMakeLists.txt:60 block ELSEIF
-deps/hiredis/CMakeLists.txt:62 block ELSEIF
-deps/hiredis/CMakeLists.txt:96 block INSTALL
-deps/hiredis/CMakeLists.txt:109 block INSTALL
-deps/hiredis/CMakeLists.txt:112 block INSTALL
-deps/hiredis/CMakeLists.txt:115 block INSTALL
-modules/vector-sets/README.md:12 heading Installation
-modules/vector-sets/README.md:32 heading Reference of available commands
-modules/vector-sets/README.md:373 heading Filtered search
-… 878 more files
+deps/croaring/src/roaring.c:29 fn roaring_trailing_zeroes
+deps/croaring/src/roaring.c:30 fn roaring_leading_zeroes
+deps/croaring/src/roaring.c:31 fn roaring_bitmap_init_cleared
+deps/croaring/src/roaring.c:32 fn roaring_bitmap_get_copy_on_write
+deps/croaring/src/roaring.c:35 fn roaring_bitmap_create
+deps/croaring/src/roaring.c:41 fn is_cow
+deps/croaring/src/roaring.c:44 fn is_frozen
+deps/croaring/src/roaring.c:86 fn roaring_bitmap_create_with_capacity
+deps/croaring/src/roaring.c:100 fn roaring_bitmap_init_with_capacity
+deps/croaring/src/roaring.c:195 fn roaring_bitmap_of_ptr
+deps/croaring/include/roaring/roaring.h:35 namespace roaring
+deps/croaring/include/roaring/roaring.h:36 namespace api
+deps/croaring/include/roaring/roaring.h:39 struct roaring_bitmap_s
+deps/croaring/include/roaring/roaring.h:49 fn roaring_bitmap_create_with_capacity
+deps/croaring/include/roaring/roaring.h:56 fn roaring_bitmap_create
+deps/croaring/include/roaring/roaring.h:65 fn roaring_bitmap_init_with_capacity
+deps/croaring/include/roaring/roaring.h:72 fn roaring_bitmap_init_cleared
+deps/croaring/include/roaring/roaring.h:88 fn roaring_bitmap_of_ptr
+deps/croaring/include/roaring/roaring.h:93 fn roaring_contains_shared
+deps/croaring/include/roaring/roaring.h:100 fn roaring_unshare_all
+… 844 more files
 ~~~~
 

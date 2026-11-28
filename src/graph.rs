@@ -621,8 +621,24 @@ pub fn relevant(root: &str, task: &str, limit: usize) -> Vec<(String, f32, Vec<S
     if limit == 0 {
         return vec![];
     }
+    // Whole identifiers in the task, to reward the file that defines exactly the symbol named.
+    let idents: HashSet<String> = task
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|t| t.len() >= 3)
+        .map(str::to_lowercase)
+        .collect();
     with_index(root, |ix, base| {
         let named = named_in(&ix.files, base, task);
+        let mut exact_df: HashMap<String, f32> = HashMap::new();
+        for e in ix.files.values() {
+            let mut seen = HashSet::new();
+            for y in &e.syms {
+                let l = y.name.to_lowercase();
+                if idents.contains(&l) && seen.insert(l.clone()) {
+                    *exact_df.entry(l).or_default() += 1.0;
+                }
+            }
+        }
         // Every stem is a prefix of its word, so a plain substring test skips the costly `words` for most names.
         let hit = |s: &str| {
             let l = s.to_lowercase();
@@ -664,6 +680,11 @@ pub fn relevant(root: &str, task: &str, limit: usize) -> Vec<(String, f32, Vec<S
                         (1.0 + (n - d + 0.5) / (d + 0.5)).ln() * tf * 2.2 / (tf + 1.2 * norm)
                     })
                     .sum();
+                // Outside the length norm: defining the named symbol is the strongest signal, scaled by its rarity.
+                let mut exact: Vec<String> = e.syms.iter().map(|y| y.name.to_lowercase()).filter(|l| exact_df.contains_key(l)).collect();
+                exact.sort();
+                exact.dedup();
+                s += exact.iter().map(|l| 6.0 * (1.0 + n / exact_df[l]).ln()).sum::<f32>();
                 if named.contains(p) {
                     s += 100.0;
                 } else if is_doc(p) {
