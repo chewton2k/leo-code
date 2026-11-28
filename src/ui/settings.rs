@@ -21,6 +21,59 @@ pub struct ProviderInfo {
     binary: Option<PathBuf>,
 }
 
+/// Numbers shown in About > Diagnostics; the process size is read off the UI thread.
+#[derive(Default)]
+pub(super) struct Diag {
+    rss_kb: Arc<Mutex<Option<u64>>>,
+    at: Option<Instant>,
+    dts: std::collections::VecDeque<f32>,
+}
+
+static MACOS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn run_text(program: &str, args: &[&str]) -> String {
+    let out = std::process::Command::new(program).args(args).output().ok();
+    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+
+impl Diag {
+    pub(super) fn frame(&mut self, dt: f32) {
+        // A long gap is the app idling between repaints, not a slow frame.
+        if dt < 0.25 {
+            if self.dts.len() == 120 {
+                self.dts.pop_front();
+            }
+            self.dts.push_back(dt);
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let every = Duration::from_secs(5);
+        let left = self.at.map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()));
+        if !left.is_zero() {
+            ctx.request_repaint_after(left);
+            return;
+        }
+        self.at = Some(Instant::now());
+        let (slot, ctx) = (self.rss_kb.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            MACOS.get_or_init(|| run_text("sw_vers", &["-productVersion"]));
+            *slot.lock().unwrap() = run_text("ps", &["-o", "rss=", "-p", &std::process::id().to_string()]).parse().ok();
+            ctx.request_repaint();
+        });
+    }
+}
+
+fn log_tail(dir: &Path) -> Option<(String, String)> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as libc::time_t;
+    let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+    unsafe { libc::gmtime_r(&now, &mut tm) };
+    let name = format!("leo-{:04}{:02}{:02}.jsonl", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    let text = std::fs::read_to_string(dir.join("logs").join(&name)).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    Some((name, lines[lines.len().saturating_sub(30)..].join("\n")))
+}
+
 fn cli(program: &Path, args: &[&str]) -> Option<(bool, String)> {
     let out = std::process::Command::new(program).args(args).env("PATH", crate::env::login_path()).output().ok()?;
     let text = String::from_utf8_lossy(if out.stdout.is_empty() { &out.stderr } else { &out.stdout }).trim().to_string();
@@ -333,6 +386,60 @@ impl App {
         }
     }
 
+    fn diagnostics(&mut self, ui: &mut Ui, dir: &Path) {
+        self.diag.poll(ui.ctx());
+        let (total, loaded, running) = {
+            let st = self.core.lock();
+            (st.threads.len(), st.threads.iter().filter(|t| t.loaded).count(), st.threads.iter().filter(|t| t.busy()).count())
+        };
+        let claude = self.core.claude.lock().unwrap().len();
+        let codex = self.core.codex.lock().unwrap().is_some();
+        let memory = self.diag.rss_kb.lock().unwrap().map_or("Checking".to_string(), |kb| format!("{:.0} MB", kb as f64 / 1024.0));
+        let frame = if self.diag.dts.is_empty() {
+            "Measuring".to_string()
+        } else {
+            format!("{:.1} ms", self.diag.dts.iter().sum::<f32>() / self.diag.dts.len() as f32 * 1000.0)
+        };
+        let rows = [
+            ("Memory", memory),
+            ("Threads", format!("{total} total · {loaded} loaded · {running} running")),
+            ("Agent processes", format!("{claude} Claude · Codex server {}", if codex { "up" } else { "down" })),
+            ("Frame time", frame),
+        ];
+        let mut copy = false;
+        section(ui, "Diagnostics", |ui| {
+            for (i, (label, value)) in rows.iter().enumerate() {
+                setting(ui, i == 0, |ui| label_with_note(ui, label, ""), |ui| {
+                    ui.label(RichText::new(value).font(mono(12.0)).color(p().muted));
+                });
+            }
+            setting(ui, false, |ui| label_with_note(ui, "Copy diagnostics", "Versions, counts and recent log lines; never prompts or tokens"), |ui| {
+                copy = ui.button("Copy").clicked();
+            });
+        });
+        if copy {
+            let mut text = format!("leo {}\nmacOS {}\n", env!("CARGO_PKG_VERSION"), MACOS.get().map_or("unknown", |v| v.as_str()));
+            for (label, value) in &rows {
+                text += &format!("{label}: {value}\n");
+            }
+            text += &format!("Data folder: {}\n", dir.display());
+            let info = self.providers.lock().unwrap().clone();
+            for (i, (_, name)) in PROVIDERS.into_iter().enumerate() {
+                let note = match info.as_ref().map(|info| &info[i]) {
+                    None => "checking".to_string(),
+                    Some(x) if !x.installed => "not installed".to_string(),
+                    Some(x) => format!("{}{}", x.version, if x.signed_in { "" } else { " (not signed in)" }),
+                };
+                text += &format!("{name}: {note}\n");
+            }
+            if let Some((name, tail)) = log_tail(dir) {
+                text += &format!("\nLast 30 lines of logs/{name}\n{tail}\n");
+            }
+            ui.ctx().copy_text(text);
+            self.toast("Diagnostics copied");
+        }
+    }
+
     pub(super) fn settings_page(&mut self, ui: &mut Ui) {
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
@@ -500,6 +607,7 @@ impl App {
                         },
                     );
                 });
+                self.diagnostics(ui, &crate::store::Store::default_dir());
                         }
                     }
                 });

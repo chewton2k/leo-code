@@ -41,6 +41,9 @@ impl App {
             self.md = Default::default();
             self.expanded.clear();
             self.shown = self.thread.clone();
+            // Items already on screen when a thread opens do not fade in.
+            let now = ui.input(|i| i.time);
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("arrive-open"), now));
             self.core.set_focus(self.thread.as_deref());
         }
         if let Some(id) = &self.thread {
@@ -109,6 +112,12 @@ impl App {
     }
 
     fn empty_state(&self, ui: &mut Ui) {
+        let home_line = self.thread.is_none().then(|| {
+            let st = self.core.lock();
+            let busy = st.threads.iter().filter(|t| !t.archived && t.busy());
+            let (running, needs) = busy.fold((0, 0), |(r, n), t| (r + 1, n + usize::from(t.status == Status::WaitingApproval)));
+            home_summary(running, needs)
+        });
         let path = self.project.as_ref().and_then(|id| self.core.lock().project(id).map(|pr| pr.path.clone())).unwrap_or_default();
         let home = std::env::var("HOME").unwrap_or_default();
         let shown = match path.strip_prefix(&home) {
@@ -117,9 +126,14 @@ impl App {
         };
         ui.add_space((ui.available_height() * 0.25).max(24.0));
         ui.vertical_centered(|ui| {
+            // ⌘N and "nothing selected" are the same state, so the prompt leads and the swarm summary follows.
             ui.label(RichText::new("What should we build?").font(voice(20.0)).color(p().text));
             ui.add_space(4.0);
             ui.add(egui::Label::new(RichText::new(shown).color(p().faint)).truncate());
+            if let Some(line) = home_line.filter(|l| l != "Nothing running.") {
+                ui.add_space(4.0);
+                ui.label(RichText::new(line).color(p().muted));
+            }
             ui.add_space(12.0);
             let word = egui::FontId::new(12.0, egui::TextStyle::Body.resolve(ui.style()).family);
             let width = |text: &str, font: egui::FontId| ui.painter().layout_no_wrap(text.into(), font, p().faint).size().x;
@@ -166,16 +180,24 @@ impl App {
                         let usage = t.map(|t| self.core.lock().usage_with_workers(&t.id)).unwrap_or_default();
                         let total = usage.input + usage.cached + usage.output;
                         let tokens = (total > 0).then(|| format!("· {} tokens", compact(total)));
+                        let swarm = t
+                            .and_then(|t| self.core.workers_settled(&t.id))
+                            .filter(|(done, total)| done < total)
+                            .map(|(done, total)| format!("{done} of {total} workers done"));
                         let context = t.filter(|t| t.context_tokens > 0).map(|t| format!("· {} context", compact(t.context_tokens)));
                         let model_width = model.as_deref().map_or(0.0, |s| tag_width(s) + 13.0 + 2.0 * gap);
                         let tokens_width = tokens.as_deref().map_or(0.0, |s| tag_width(s) + gap);
                         let context_width = context.as_deref().map_or(0.0, |s| tag_width(s) + gap);
+                        let swarm_width = swarm.as_deref().map_or(0.0, |s| tag_width(s) + gap);
                         let min_title_width = 140.0;
                         let show_tokens = width - model_width - tokens_width >= min_title_width;
                         // The context chip goes first when space is short.
                         let show_context = show_tokens && width - model_width - tokens_width - context_width >= min_title_width;
+                        // The swarm tag is the first to go when space is short.
+                        let show_swarm = show_context && width - model_width - tokens_width - context_width - swarm_width >= min_title_width;
                         let title_width = (width
                             - model_width
+                            - if show_swarm { swarm_width } else { 0.0 }
                             - if show_tokens { tokens_width } else { 0.0 }
                             - if show_context { context_width } else { 0.0 })
                         .max(min_title_width)
@@ -196,6 +218,9 @@ impl App {
                         {
                             ui.add(provider_logo(t.provider, 13.0)).on_hover_text(t.provider.name());
                             ui.add(egui::Label::new(tag(&model)).truncate());
+                            if let Some(swarm) = swarm.filter(|_| show_swarm) {
+                                ui.add(egui::Label::new(tag(&swarm)).truncate());
+                            }
                             if let Some(tokens) = tokens.filter(|_| show_tokens) {
                                 let u = &usage;
                                 ui.add(egui::Label::new(tag(&tokens)).truncate()).on_hover_text(format!(
@@ -230,7 +255,7 @@ impl App {
             match &item.kind {
                 Kind::User => {
                     let width = (ui.available_width() * 0.86 - 24.0).max(0.0);
-                    let galley = ui.painter().layout(item.text.clone(), writing(15.0), p().text, width);
+                    let galley = ui.painter().layout(item.text.clone(), writing(15.0), arrive(ui, item, p().text), width);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                             ui.set_width(galley.size().x.min(width));
@@ -241,11 +266,12 @@ impl App {
                 Kind::Assistant => {
                     // Markdown rows must be text height, or list bullets sit above their line.
                     let width = ui.available_width();
+                    let ink = arrive(ui, item, p().text);
                     let message = ui.scope(|ui| {
                         ui.set_max_width(width);
                         ui.spacing_mut().interact_size.y = 20.0;
                         ui.spacing_mut().item_spacing.y = 10.0;
-                        ui.visuals_mut().widgets.noninteractive.fg_stroke.color = p().text;
+                        ui.visuals_mut().widgets.noninteractive.fg_stroke.color = ink;
                         ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, p().line);
                         ui.visuals_mut().code_bg_color = p().code_bg;
                         // The agents speak in the serif, as Felix does in leo notes.
@@ -286,7 +312,8 @@ impl App {
                 Kind::Notice => {
                     let failed = t.status == Status::Failed;
                     let frame = if failed { Frame::new().inner_margin(Margin { left: 8, ..Default::default() }) } else { Frame::NONE };
-                    let notice = frame.show(ui, |ui| ui.add(egui::Label::new(RichText::new(&item.text).color(p().muted)).wrap()));
+                    let ink = arrive(ui, item, p().muted);
+                    let notice = frame.show(ui, |ui| ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap()));
                     if failed {
                         let rect = notice.response.rect;
                         ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())), 0, p().bad);
@@ -308,12 +335,34 @@ impl App {
     }
 
     fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item) {
-        let color = if tool_failed(provider, item) { p().bad } else { p().faint };
-        let title = RichText::new(item.text.lines().next().unwrap_or("")).font(mono(12.0)).color(p().faint);
+        let ink = arrive(ui, item, p().faint);
+        let color = if tool_failed(provider, item) { p().bad } else { ink };
+        let title = RichText::new(item.text.lines().next().unwrap_or("")).font(mono(12.0)).color(ink);
         let button = egui::Button::new((ico(tool_icon(&item.text)).color(color), title)).frame(false).truncate();
         let has_detail = !item.detail.is_empty();
-        let button = if has_detail { button } else { button.sense(Sense::hover()) };
-        let open = self.toggle_expanded(&item.id, ui.add(button).clicked());
+        let path = tool_path(&item.text);
+        // A context menu needs a click sense, even on rows without detail.
+        let button = if has_detail || path.is_some() { button } else { button.sense(Sense::hover()) };
+        let resp = ui.add(button);
+        let open = self.toggle_expanded(&item.id, resp.clicked());
+        if let Some(path) = path {
+            resp.context_menu(|ui| {
+                menu_rows(ui);
+                let root = self.project.as_ref().and_then(|id| self.core.lock().project(id).map(|pr| pr.path.clone())).unwrap_or_default();
+                let abs = if path.starts_with('/') { path } else { format!("{root}/{path}") };
+                if ui.button("Copy path").clicked() {
+                    ui.ctx().copy_text(abs.clone());
+                    ui.close();
+                }
+                if ui.button("Show in Finder").clicked() {
+                    // A thread reaps the child; the UI never waits on it.
+                    std::thread::spawn(move || {
+                        let _ = std::process::Command::new("open").arg("-R").arg(abs).status();
+                    });
+                    ui.close();
+                }
+            });
+        }
         if open && has_detail {
             Frame::new().fill(p().code_bg).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                 let key = format!("tool-output:{}", item.id);
@@ -526,6 +575,43 @@ fn copy_button(ui: &mut Ui, item: &Item, area: egui::Rect) {
     }
 }
 
+/// Fades a new item from the agent blue to its resting colour over 600 ms.
+fn arrive(ui: &Ui, item: &Item, to: Color32) -> Color32 {
+    let now = ui.input(|i| i.time);
+    let open = ui.data(|d| d.get_temp::<f64>(egui::Id::new("arrive-open"))).unwrap_or(f64::MAX);
+    let id = ui.make_persistent_id(("arrive", &item.id));
+    let seen = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || if now <= open + 0.1 { f64::NEG_INFINITY } else { now }));
+    let t = ((now - seen) / 0.6) as f32;
+    if t >= 1.0 {
+        return to;
+    }
+    ui.ctx().request_repaint();
+    p().agent.lerp_to_gamma(to, t)
+}
+
+/// The file a Read, Edit or Write row names, if its summary holds one.
+fn tool_path(text: &str) -> Option<String> {
+    let (tool, rest) = text.lines().next()?.split_once(' ')?;
+    let path = rest.split(", ").next()?.trim();
+    (matches!(tool, "Read" | "NotebookRead" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit") && path.contains('/')).then(|| path.to_string())
+}
+
+fn home_summary(running: usize, needs: usize) -> String {
+    let word = |n: usize| match n {
+        0..=9 => ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"][n].to_string(),
+        _ => n.to_string(),
+    };
+    let cap = |s: String| s[..1].to_uppercase() + &s[1..];
+    if running == 0 {
+        return "Nothing running.".into();
+    }
+    let mut line = format!("{} agent{} running.", cap(word(running)), if running == 1 { "" } else { "s" });
+    if needs > 0 {
+        line += &format!(" {} {} you.", cap(word(needs)), if needs == 1 { "needs" } else { "need" });
+    }
+    line
+}
+
 fn working_step(summary: &str) -> String {
     let (tool, argument) = summary.split_once(' ').unwrap_or((summary, ""));
     let verb = match tool {
@@ -558,6 +644,15 @@ fn tool_failed(provider: Provider, item: &Item) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_summary_uses_number_words() {
+        assert_eq!(home_summary(0, 0), "Nothing running.");
+        assert_eq!(home_summary(2, 1), "Two agents running. One needs you.");
+        assert_eq!(home_summary(12, 3), "12 agents running. Three need you.");
+        assert_eq!(tool_path("Read /a/b.rs").as_deref(), Some("/a/b.rs"));
+        assert_eq!(tool_path("$ ls /a"), None);
+    }
 
     #[test]
     fn tool_failure_uses_the_final_command_exit_code() {

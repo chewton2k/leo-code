@@ -66,7 +66,7 @@ fn e2e_codex_streams() {
 }
 
 const DELEGATE: &str = "Call the leo_run tool with exactly this code, then reply with only the text it returned:\n\
-const id = leo.delegate({task: 'Reply with exactly the word: kiwi', tier: 'small'PROVIDER});\nconst r = leo.wait(id, 300);\nreturn r.final || r.status;";
+const id = leo.delegate({task: 'Reply with exactly the word kiwi and nothing else. Do not run any tools or edit any files for this task.', tier: 'small'PROVIDER});\nconst r = leo.wait(id, 300);\nreturn r.final || r.status;";
 
 #[test]
 #[ignore]
@@ -77,7 +77,7 @@ fn e2e_claude_delegates_to_codex() {
     let st = e.core.lock();
     let child = st.children(&parent).next().expect("child thread");
     assert_eq!(child.provider, Provider::Codex);
-    assert_eq!(child.items.first().map(|i| i.text.as_str()), Some("Reply with exactly the word: kiwi"), "child sees only the task");
+    assert_eq!(child.items.first().map(|i| i.text.as_str()), Some("Reply with exactly the word kiwi and nothing else. Do not run any tools or edit any files for this task."), "child sees only the task");
 }
 
 #[test]

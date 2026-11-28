@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 pub const MAX_DEPTH: u8 = 1;
 const DEFAULT_TIER: &str = "medium";
 const RETURN_CAP: usize = 4000;
-const FINAL_CAP: usize = 16_000;
+const MIN_TASK: usize = 80;
 const RUN_LIMIT: Duration = Duration::from_secs(1500);
 const WAIT_RESERVE: Duration = Duration::from_secs(30);
 
@@ -170,18 +170,21 @@ const API: &str = r#"declare const leo: {
    *  The lead runs the acceptance check after the worker returns. On failure, retry once with
    *  a fresh worker one tier up (large is the ceiling). Replace the transcript with a short
    *  verified summary of files touched, the error and what was tried.
-   *  A key reuses a still-active worker under this lead. {provider_hint} */
-  delegate(o: { task: string; tier?: "small" | "medium" | "large"; key?: string{provider_option} }): string;
+   *  A key reuses a still-active worker under this lead. isolate: true runs the worker in its
+   *  own git worktree and branch (see branch on its Result), for workers that edit files in
+   *  parallel; you merge their branches afterwards with git. {provider_hint} */
+  delegate(o: { task: string; tier?: "small" | "medium" | "large"; key?: string; isolate?: boolean{provider_option} }): string;
   /** Block until the worker finishes, needs a newly reported approval, or `seconds` pass.
-   *  The default is 600 seconds, limited by the remaining tool deadline. */
-  wait(id: string, seconds?: number): Result;
+   *  The default is 600 seconds, limited by the remaining tool deadline.
+   *  With {format: "json"}, json holds the worker's final text parsed as JSON when it parses. */
+  wait(id: string, seconds?: number, o?: { format?: "json" }): Result;
   /** Same as wait, returning every worker's status on completion, approval, or timeout. */
-  waitAll(ids: string[], seconds?: number): Result[];
+  waitAll(ids: string[], seconds?: number, o?: { format?: "json" }): Result[];
   status(id: string): Result;
   /** Stop a worker and its own workers. */
   cancel(id: string): void;
 };
-type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean };
+type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; json?: unknown };
 // Errors thrown by leo methods have a boolean retryable property.
 declare function print(...values: unknown[]): void;"#;
 
@@ -281,14 +284,18 @@ fn delegate(
     tier: &str,
     provider: Option<Provider>,
     key: Option<&str>,
+    isolate: bool,
 ) -> Result<(String, Option<String>), HostError> {
     if task.trim().is_empty() {
         return Err("task is empty".to_string().into());
     }
+    if task.trim().chars().count() < MIN_TASK {
+        return Err("Task too short to run unattended: say what to change, where, and how to check it.".to_string().into());
+    }
     route(tier, provider, "default")?;
     let key = key.map(|key| (parent.to_string(), key.to_string()));
     let mut keys = coordination.keys.lock().unwrap();
-    let project = {
+    let (project, repo) = {
         let st = core.lock();
         let p = st.thread(parent).ok_or_else(|| "parent thread is gone".to_string())?;
         if p.is_worker() || p.depth >= MAX_DEPTH {
@@ -316,14 +323,28 @@ fn delegate(
                 retryable: true,
             });
         }
-        p.project.clone()
+        (p.project.clone(), st.project(&p.project).map(|p| p.path.clone()).unwrap_or_default())
     };
     let (prov, model, effort, redirect) = worker_route(core, tier, provider)?;
     let child = core.new_thread(&project, prov, &model, Some(parent));
+    let worktree = if isolate {
+        let slug: String = core.lock().thread(&child).map(|t| t.name.chars().filter(char::is_ascii_alphanumeric).collect()).unwrap_or_default();
+        match crate::git::add_worktree(&repo, &format!("{slug}-{}", &child[..6])) {
+            Ok((path, _)) => Some(path),
+            Err(e) => {
+                core.delete(&child);
+                return Err(format!("could not create a worktree for this worker: {e}").into());
+            }
+        }
+    } else {
+        None
+    };
     core.edit(&child, |t| {
         t.effort = Some(effort.into());
         t.tier = Some(tier.into());
+        t.cwd = worktree;
     });
+    core.log_event("delegate", parent, json!({"child": child, "provider": prov.name(), "tier": tier, "isolate": isolate}));
     core.edit(parent, |t| {
         let mut i = Item::new(Kind::Child { thread: child.clone() }, task.lines().next().unwrap_or(task));
         i.detail = format!("{} · {tier}", prov.name());
@@ -348,7 +369,14 @@ fn worker_excerpt(text: &str, cap: usize) -> String {
     format!("{}{}", &text[..end], &marker[..marker.len().min(cap)])
 }
 
-fn result_of(st: &State, id: &str, cap: usize) -> Value {
+/// The final text parsed as JSON, tolerating a surrounding code fence.
+fn parse_json(text: &str) -> Option<Value> {
+    let text = text.trim();
+    let inner = text.strip_prefix("```").and_then(|t| t.strip_suffix("```")).map(|t| t.strip_prefix("json").unwrap_or(t));
+    serde_json::from_str(inner.unwrap_or(text)).ok()
+}
+
+fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
     let Some(t) = st.thread(id) else { return json!({"id": id, "status": "failed", "final": "no such worker", "retryable": false}) };
     let status = match t.status {
         Status::Running => "running",
@@ -365,7 +393,15 @@ fn result_of(st: &State, id: &str, cap: usize) -> Value {
             || reason.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "429")
     });
     let fin = t.final_text.as_deref().or(failure.map(|i| i.text.as_str())).map(|text| worker_excerpt(text, cap));
-    json!({"id": id, "name": t.name, "status": status, "final": fin, "retryable": retryable})
+    let mut out = json!({"id": id, "name": t.name, "status": status, "final": fin, "retryable": retryable});
+    // An isolated worker's worktree directory is named after its branch.
+    if let Some(name) = t.cwd.as_deref().and_then(|c| std::path::Path::new(c).file_name()) {
+        out["branch"] = format!("leo/{}", name.to_string_lossy()).into();
+    }
+    if let Some(v) = json.then(|| t.final_text.as_deref().and_then(parse_json)).flatten() {
+        out["json"] = v;
+    }
+    out
 }
 
 fn owned_child(core: &Core, parent: &str, id: &str) -> Result<(), String> {
@@ -405,6 +441,7 @@ fn wait_ids(
     ids: &[String],
     seconds: f64,
     deadline: Instant,
+    json: bool,
 ) -> Result<Vec<Value>, String> {
     for id in ids {
         owned_child(core, parent, id)?;
@@ -412,7 +449,7 @@ fn wait_ids(
     }
     // Leave room for newlines when the results are joined.
     let cap = ((RETURN_CAP + 1) / ids.len().max(1)).saturating_sub(1);
-    let results = |st: &State| ids.iter().map(|id| result_of(st, id, cap)).collect();
+    let results = |st: &State| ids.iter().map(|id| result_of(st, id, cap, json)).collect();
     let mut ready = None;
     core.wait_until(wait_timeout(seconds, deadline.saturating_duration_since(Instant::now())), |st| {
         if ready.is_none() && (ids.iter().all(|id| st.thread(id).is_none_or(|t| !t.busy())) || new_approval(st, coordination, ids)) {
@@ -480,7 +517,9 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
                     Some(p) => return Err(format!("unknown provider {p:?}").into()),
                 };
                 let tier = v.get("tier").map_or(Some(DEFAULT_TIER), Value::as_str).ok_or_else(|| "tier must be a string".to_string())?;
-                let (id, redirect) = delegate(&c, &shared, &t, v["task"].as_str().unwrap_or_default(), tier, provider, v["key"].as_str())?;
+                let isolate = v["isolate"].as_bool().unwrap_or(false);
+                let (id, redirect) =
+                    delegate(&c, &shared, &t, v["task"].as_str().unwrap_or_default(), tier, provider, v["key"].as_str(), isolate)?;
                 if let Some(text) = redirect {
                     push_log(&l, &text);
                 }
@@ -495,7 +534,7 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
                     .as_array()
                     .and_then(|ids| ids.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
                     .ok_or_else(|| "worker ids must be strings".to_string())?;
-                Ok(Value::from(wait_ids(&c, &coordination, &t, &ids, v["seconds"].as_f64().unwrap_or(0.0), deadline)?))
+                Ok(Value::from(wait_ids(&c, &coordination, &t, &ids, v["seconds"].as_f64().unwrap_or(0.0), deadline, v["format"] == "json")?))
             })),
         )?;
         let (c, t) = (core.clone(), thread.to_string());
@@ -505,7 +544,7 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
                 let id = v.as_str().unwrap_or_default();
                 owned_child(&c, &t, id)?;
                 c.ensure_loaded(id);
-                Ok(result_of(&c.lock(), id, FINAL_CAP))
+                Ok(result_of(&c.lock(), id, FINAL_CAP, false))
             })),
         )?;
         let (c, t) = (core.clone(), thread.to_string());
@@ -549,10 +588,11 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
 
 const PRELUDE: &str = r#"
 const __call = (f, a) => { const r = JSON.parse(f(JSON.stringify(a === undefined ? null : a))); if ('err' in r) throw Object.assign(new Error(r.err), { retryable: r.retryable }); return r.ok; };
+const __opts = (s, o) => (s !== null && typeof s === 'object' ? { seconds: s.seconds, format: s.format } : { seconds: s, format: o && o.format });
 const leo = Object.freeze({
   delegate: (o) => __call(__delegate, o),
-  wait: (id, seconds) => __call(__wait, { ids: [id], seconds })[0],
-  waitAll: (ids, seconds) => __call(__wait, { ids, seconds }),
+  wait: (id, seconds, o) => __call(__wait, { ids: [id], ...__opts(seconds, o) })[0],
+  waitAll: (ids, seconds, o) => __call(__wait, { ids, ...__opts(seconds, o) }),
   status: (id) => __call(__status, id),
   cancel: (id) => { __call(__cancel, id); },
 });
@@ -581,6 +621,13 @@ mod tests {
     fn core() -> (Arc<Core>, TestDir) {
         let dir = TestDir::new();
         (Core::new(Store::open(dir.0.clone()), || {}), dir)
+    }
+
+    const TASK: &str = "Rename the helper in src/lib.rs to build_index and update its callers; check with cargo test.";
+
+    /// `run` with `T` bound to a task long enough to pass the lint.
+    fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String> {
+        super::run(core, thread, &format!("const T = '{TASK}';\n{code}"))
     }
 
     fn parent(core: &Arc<Core>, depth: u8) -> String {
@@ -706,7 +753,7 @@ mod tests {
         let project = c.lock().thread(&t).unwrap().project.clone();
         let worker = c.new_thread(&project, Provider::Claude, "default", Some(&t));
         assert_eq!(c.lock().thread(&worker).unwrap().depth, 1);
-        let e = run(&c, &worker, "return leo.delegate({task: 'x'})").unwrap_err();
+        let e = run(&c, &worker, "return leo.delegate({task: T})").unwrap_err();
         assert!(e.contains("depth limit"), "{e}");
         assert!(run(&c, &t, "return leo.status('someone-else')").unwrap_err().contains("not one of your workers"));
         for _ in 0..Settings::default().max_workers {
@@ -714,8 +761,8 @@ mod tests {
             c.edit(&child, |x| x.status = Status::Running);
         }
         for (code, message, retryable) in [
-            ("leo.delegate({task: 'x', tier: 'huge'})", "unknown tier", false),
-            ("leo.delegate({task: 'x'})", "at most", true),
+            ("leo.delegate({task: T, tier: 'huge'})", "unknown tier", false),
+            ("leo.delegate({task: T})", "at most", true),
             ("leo.status('someone-else')", "not one of your workers", false),
         ] {
             let script = format!("try {{ {code} }} catch (e) {{ return [e.message, e.retryable] }}");
@@ -731,6 +778,50 @@ mod tests {
     }
 
     #[test]
+    fn short_tasks_are_rejected_without_retry() {
+        let (c, _dir) = core();
+        let t = parent(&c, 0);
+        let script = "try { leo.delegate({task: 'fix the bug'}) } catch (e) { return [e.message, e.retryable] }";
+        let err: Value = serde_json::from_str(&run(&c, &t, script).unwrap()).unwrap();
+        assert_eq!(err, json!(["Task too short to run unattended: say what to change, where, and how to check it.", false]));
+        assert_eq!(c.lock().threads.len(), 1, "no worker was created");
+    }
+
+    #[test]
+    fn isolate_outside_a_git_repo_fails_without_leaving_a_worker() {
+        let (c, dir) = core();
+        let plain = dir.0.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let lead = c.new_thread(&c.open_project(plain.to_str().unwrap()), Provider::Claude, "default", None);
+        let script = "try { leo.delegate({task: T, isolate: true}) } catch (e) { return [e.message, e.retryable] }";
+        let err: Value = serde_json::from_str(&run(&c, &lead, script).unwrap()).unwrap();
+        assert!(err[0].as_str().unwrap().starts_with("could not create a worktree for this worker"), "{err}");
+        assert_eq!(err[1], false);
+        assert_eq!(c.lock().threads.len(), 1);
+    }
+
+    #[test]
+    fn json_format_parses_final_text_and_branch_follows_the_worktree() {
+        let (c, _dir) = core();
+        let t = parent(&c, 0);
+        let project = c.lock().thread(&t).unwrap().project.clone();
+        let child = c.new_thread(&project, Provider::Codex, "default", Some(&t));
+        c.turn_done(&child, Some("```json\n{\"files\": [\"a.rs\"]}\n```".into()));
+        let plain = run(&c, &t, &format!("const r = leo.wait('{child}'); return [typeof r.json, r.branch === undefined, r.final.length > 0]")).unwrap();
+        assert_eq!(plain, "[\"undefined\",true,true]");
+        let parsed = run(&c, &t, &format!("return leo.waitAll(['{child}'], {{format: 'json'}})[0].json.files[0]")).unwrap();
+        assert_eq!(parsed, "a.rs");
+        c.edit(&child, |x| {
+            x.final_text = Some("not json".into());
+            x.cwd = Some("/p/.leo/worktrees/fox-abc123".into());
+        });
+        let r = run(&c, &t, &format!("const r = leo.wait('{child}', 1, {{format: 'json'}}); return [typeof r.json, r.branch]")).unwrap();
+        assert_eq!(r, "[\"undefined\",\"leo/fox-abc123\"]");
+        assert_eq!(parse_json("{\"a\":1}"), Some(json!({"a": 1})));
+        assert_eq!(parse_json("```\n[1]\n```"), Some(json!([1])));
+    }
+
+    #[test]
     fn delegation_respects_app_wide_limit() {
         let (c, _dir) = core();
         let lead = parent(&c, 0);
@@ -740,7 +831,7 @@ mod tests {
             st.thread_mut(&lead).unwrap().status = Status::WaitingApproval;
             st.thread_mut(&other).unwrap().status = Status::Stopping;
         });
-        let result = run(&c, &lead, "try { leo.delegate({task: 'x'}) } catch (e) { return [e.message, e.retryable] }").unwrap();
+        let result = run(&c, &lead, "try { leo.delegate({task: T}) } catch (e) { return [e.message, e.retryable] }").unwrap();
         let err: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(err, json!(["leo is already running 2 agents (limit 2); wait for one to finish", true]));
     }
@@ -761,11 +852,11 @@ mod tests {
         let coordination = Arc::<Coordination>::default();
         coordination.keys.lock().unwrap().insert((lead.clone(), "same".into()), child.clone());
         assert!(c.mcp.set(Endpoint { port: 0, tokens: Mutex::default(), coordination, dir: dir.0.join("mcp") }).is_ok());
-        let script = "return leo.delegate({task: 'x', key: 'same'})";
+        let script = "return leo.delegate({task: T, key: 'same'})";
         assert_eq!(run(&c, &lead, script).unwrap(), child);
         assert!(run(&c, &other, script).unwrap_err().contains("at most"));
         c.update(|st| st.settings.codex.enabled = false);
-        let redirect = run(&c, &lead, "return leo.delegate({task: 'x', key: 'same', provider: 'codex'})").unwrap();
+        let redirect = run(&c, &lead, "return leo.delegate({task: T, key: 'same', provider: 'codex'})").unwrap();
         assert_eq!(redirect, format!("codex is disabled. Reusing the existing worker on claude.\n{child}"));
         c.turn_done(&child, None);
         let replacement = c.new_thread(&project, Provider::Claude, "default", Some(&lead));
@@ -793,7 +884,7 @@ mod tests {
         let coordination = Coordination::default();
         let started = Instant::now();
         let deadline = started + RUN_LIMIT;
-        let r = wait_ids(&c, &coordination, &t, std::slice::from_ref(&child), 0.2, deadline).unwrap();
+        let r = wait_ids(&c, &coordination, &t, std::slice::from_ref(&child), 0.2, deadline, false).unwrap();
         assert!(started.elapsed() >= Duration::from_millis(200));
         assert_eq!(r[0]["status"], "running");
         let c2 = c.clone();
@@ -802,7 +893,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             c2.turn_done(&ch, Some("all done".into()));
         });
-        let r = wait_ids(&c, &coordination, &t, &[child], 5.0, deadline).unwrap();
+        let r = wait_ids(&c, &coordination, &t, &[child], 5.0, deadline, false).unwrap();
         finish.join().unwrap();
         assert_eq!(r[0]["status"], "done");
         assert_eq!(r[0]["final"], "all done");

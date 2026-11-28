@@ -98,7 +98,10 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
             *p.turn.lock().unwrap() = ProcTurn { number: turn, ..ProcTurn::default() };
             return Ok(Some(p.clone()));
         }
-        let cwd = st.project(&t.project).map(|p| p.path.clone()).ok_or("project is gone")?;
+        let cwd = thread_dir(&st, t);
+        if cwd.is_empty() {
+            return Err("project is gone".into());
+        }
         (t.summary(), cwd, st.settings.clone())
     };
     // Workers cannot delegate, so they get no leo tools.
@@ -291,7 +294,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     if t.status == Status::Stopping {
                         continue;
                     }
-                    st.project(&t.project).map(|p| p.path.clone()).unwrap_or_default()
+                    thread_dir(&st, t)
                 };
                 if name == "AskUserQuestion" {
                     let msg = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
@@ -663,6 +666,7 @@ mod tests {
             provider: Provider::Claude,
             model: "haiku".into(),
             effort: Some("medium".into()),
+            cwd: None,
             tier: None,
             status: Status::Idle,
             session: Some("s".into()),

@@ -126,6 +126,28 @@ pub fn commit(cwd: &str, message: &str, paths: &[String]) -> Result<String, Stri
     git(cwd, &["log", "-1", "--format=%h %s"]).map(|s| s.trim().to_string())
 }
 
+/// A new worktree on branch `leo/<name>` under `<repo>/.leo/worktrees/`; returns (path, branch).
+pub fn add_worktree(repo: &str, name: &str) -> Result<(String, String), String> {
+    // Keep `.leo/` out of status without touching the tracked .gitignore.
+    let exclude = git(repo, &["rev-parse", "--git-path", "info/exclude"]).map(|p| std::path::Path::new(repo).join(p.trim()))?;
+    let old = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if !old.lines().any(|l| l == ".leo/") {
+        if let Some(dir) = exclude.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let sep = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
+        std::fs::write(&exclude, format!("{old}{sep}.leo/\n")).map_err(|e| format!("could not update .git/info/exclude: {e}"))?;
+    }
+    let path = format!("{}/.leo/worktrees/{name}", repo.trim_end_matches('/'));
+    let branch = format!("leo/{name}");
+    git(repo, &["worktree", "add", &path, "-b", &branch])?;
+    Ok((path, branch))
+}
+
+pub fn remove_worktree(repo: &str, path: &str) -> Result<(), String> {
+    git(repo, &["worktree", "remove", "--force", path]).map(drop)
+}
+
 pub fn create_pr(cwd: &str) -> Result<String, String> {
     git(cwd, &["push", "-u", "origin", "HEAD"])?;
     let out = Command::new("gh")
@@ -179,6 +201,28 @@ mod tests {
         let c = changes(d).unwrap();
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].status, c[0].added), ('A', 2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worktree_add_and_remove() {
+        let dir = std::env::temp_dir().join(format!("leo-wt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let run = |a: &[&str]| assert!(Command::new("git").args(a).current_dir(d).output().unwrap().status.success(), "{a:?}");
+        run(&["init", "-q"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+        let (path, branch) = add_worktree(d, "fox-1").unwrap();
+        assert_eq!(branch, "leo/fox-1");
+        assert!(std::path::Path::new(&path).join(".git").exists());
+        std::fs::write(std::path::Path::new(&path).join("w.txt"), "x").unwrap();
+        assert!(changes(d).unwrap().is_empty(), ".leo/ must not show in status");
+        add_worktree(d, "fox-2").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(".git/info/exclude")).unwrap().matches(".leo/").count(), 1);
+        assert!(add_worktree(d, "fox-1").is_err(), "branch already exists");
+        remove_worktree(d, &path).unwrap();
+        assert!(!std::path::Path::new(&path).exists());
+        assert!(add_worktree(std::env::temp_dir().join(format!("leo-nope-{}", uuid::Uuid::new_v4())).to_str().unwrap(), "x").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -43,6 +43,8 @@ mod imp {
         let Some(win) = (unsafe { NSApplication::sharedApplication(mtm).windows().firstObject() }) else { return };
         unsafe {
             win.setCollectionBehavior(B::CanJoinAllSpaces | B::FullScreenAuxiliary);
+            // NSFloatingWindowLevel: stays above other apps' windows, so it keeps painting.
+            win.setLevel(3);
             win.orderFrontRegardless();
         }
     }

@@ -84,10 +84,12 @@ pub struct App {
     quitting: bool,
     first_frame: bool,
     shot: Option<String>,
-    shot_sent: bool,
+    /// Frame the last screenshot request went out; resent if no image comes back.
+    shot_sent: Option<u64>,
     driver: Option<crate::driver::Driver>,
     /// Screen rects of buttons the scripted driver can click, refreshed every frame.
     hot: std::collections::HashMap<&'static str, egui::Rect>,
+    diag: Diag,
 }
 
 impl App {
@@ -140,9 +142,10 @@ impl App {
             quitting: false,
             first_frame: true,
             shot: std::env::var("LEO_SHOT").ok(),
-            shot_sent: false,
+            shot_sent: None,
             driver: crate::driver::Driver::from_env(),
             hot: Default::default(),
+            diag: Default::default(),
         }
     }
 
@@ -413,7 +416,7 @@ impl crate::driver::Host for App {
     }
     fn screenshot(&mut self, path: String) {
         self.shot = Some(path);
-        self.shot_sent = false;
+        self.shot_sent = None;
     }
     fn quit(&mut self) {
         self.quitting = true;
@@ -468,6 +471,7 @@ impl eframe::App for App {
             .filter(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))
             .count();
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        self.diag.frame(ctx.input(|i| i.unstable_dt));
         self.watch_agents(focused);
         crate::mac::set_badge(if pending > 0 && !focused { Some(pending.to_string()) } else { None }.as_deref());
     }
@@ -535,9 +539,11 @@ impl App {
             let _ = std::fs::write(&path, ppm);
             eprintln!("leo: screenshot saved to {path}");
             self.shot = None;
-        } else if !self.shot_sent && ctx.cumulative_frame_nr() >= 30 {
+        } else if ctx.cumulative_frame_nr() >= 30 && self.shot_sent.is_none_or(|at| ctx.cumulative_frame_nr() > at + 60) {
+            // A request made in a discarded pass can be lost, so ask again after a second of frames.
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-            self.shot_sent = true;
+            self.shot_sent = Some(ctx.cumulative_frame_nr());
+            ctx.request_repaint();
         } else {
             ctx.request_repaint();
         }
@@ -582,6 +588,16 @@ impl App {
                 self.toast(format!("Stopped “{title}”"));
             } else if !focused || self.thread.as_ref() != Some(id) || self.show_settings {
                 self.toast_with_action(format!("“{title}” finished"), "Open", ToastAction::OpenThread(id.clone()));
+            }
+        }
+        if focused && !self.first_frame {
+            let asks: Vec<_> = waiting
+                .difference(&self.seen_waiting)
+                .filter(|id| self.thread.as_ref() != Some(*id) || self.show_settings)
+                .filter_map(|id| names.get(id).map(|(_, title, ..)| (id.clone(), title.clone())))
+                .collect();
+            for (id, title) in asks {
+                self.toast_with_action(format!("“{title}” needs you"), "Open", ToastAction::OpenThread(id));
             }
         }
         if settings.notify && !focused && !self.first_frame {

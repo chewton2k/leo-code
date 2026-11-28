@@ -119,12 +119,30 @@ impl App {
         if matches!(changes, Some(Ok(_))) {
             ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<DiffNote>>(store).retain(|c| c.still_in(files)));
         }
+        let mut groups: Vec<(&str, Vec<&FileChange>)> = vec![];
+        for f in files {
+            let dir = f.path.rfind('/').map_or("", |i| &f.path[..i]);
+            match groups.iter_mut().find(|g| g.0 == dir) {
+                Some(g) => g.1.push(f),
+                None => groups.push((dir, vec![f])),
+            }
+        }
         Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let refresh = egui::Button::new("Refresh").frame(false);
                 if ui.add_enabled(self.changes_job.is_none() && self.git_job.is_none(), refresh).clicked() {
                     self.refresh_changes(ui.ctx());
+                }
+                let folders = || groups.iter().map(|g| g.0).filter(|dir| !dir.is_empty());
+                if folders().next().is_some() {
+                    let all = folders().all(|dir| folded(ui, store, dir));
+                    let (glyph, tip) = if all { (icon::ARROWS_OUT_LINE_VERTICAL, "Expand all") } else { (icon::ARROWS_IN_LINE_VERTICAL, "Collapse all") };
+                    if ui.add(egui::Button::new(ico(glyph).color(p().muted)).frame(false)).on_hover_text(tip).clicked() {
+                        folders().for_each(|dir| {
+                            ui.data_mut(|d| d.insert_temp(store.with(("folder", dir)), !all));
+                        });
+                    }
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.label(RichText::new("Changes").font(medium(14.0)).color(p().text));
@@ -152,39 +170,57 @@ impl App {
                 };
                 Frame::new().inner_margin(16).show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).color(color)).wrap()));
             }
-            for f in files {
-                let key = format!("diff:{}", f.path);
-                let resp = row(ui, false, 8.0, |ui| {
-                    ui.style_mut().interaction.selectable_labels = false;
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if f.removed > 0 {
-                            ui.label(tag(&format!("−{}", f.removed)));
-                        }
-                        if f.added > 0 {
-                            ui.label(tag(&format!("+{}", f.added)));
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let color = match f.status {
-                                'A' => p().good,
-                                'D' => p().bad,
-                                _ => p().muted,
-                            };
-                            ui.label(RichText::new(f.status.to_string()).font(mono(12.0)).color(color));
-                            let mut path = egui::text::LayoutJob::default();
-                            let end = f.path.rfind('/').map_or(0, |i| i + 1);
-                            let (folder, filename) = f.path.split_at(end);
-                            let font = egui::FontSelection::Default;
-                            RichText::new(folder).color(p().faint).append_to(&mut path, ui.style(), font.clone(), Align::Center);
-                            RichText::new(filename).color(p().text).append_to(&mut path, ui.style(), font, Align::Center);
-                            ui.add(egui::Label::new(path).truncate().show_tooltip_when_elided(false)).on_hover_text(&f.path);
+            for (dir, group) in &groups {
+                let open = dir.is_empty() || !folded(ui, store, dir);
+                if !dir.is_empty() {
+                    let resp = row(ui, false, 8.0, |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(tag(&group.len().to_string()));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().faint));
+                                ui.add(egui::Label::new(RichText::new(*dir).color(p().muted)).truncate().show_tooltip_when_elided(false))
+                                    .on_hover_text(*dir);
+                            });
                         });
                     });
-                });
-                if resp.clicked() && !self.expanded.remove(&key) {
-                    self.expanded.insert(key.clone());
+                    if resp.clicked() {
+                        ui.data_mut(|d| d.insert_temp(store.with(("folder", *dir)), open));
+                    }
                 }
-                if self.expanded.contains(&key) {
-                    file_diff(ui, f, store);
+                if !open {
+                    continue;
+                }
+                for f in group {
+                    let key = format!("diff:{}", f.path);
+                    let resp = row(ui, false, if dir.is_empty() { 8.0 } else { 24.0 }, |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if f.removed > 0 {
+                                ui.label(tag(&format!("−{}", f.removed)));
+                            }
+                            if f.added > 0 {
+                                ui.label(tag(&format!("+{}", f.added)));
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let color = match f.status {
+                                    'A' => p().good,
+                                    'D' => p().bad,
+                                    _ => p().muted,
+                                };
+                                ui.label(RichText::new(f.status.to_string()).font(mono(12.0)).color(color));
+                                let filename = &f.path[f.path.rfind('/').map_or(0, |i| i + 1)..];
+                                ui.add(egui::Label::new(RichText::new(filename).color(p().text)).truncate().show_tooltip_when_elided(false))
+                                    .on_hover_text(&f.path);
+                            });
+                        });
+                    });
+                    if resp.clicked() && !self.expanded.remove(&key) {
+                        self.expanded.insert(key.clone());
+                    }
+                    if self.expanded.contains(&key) {
+                        file_diff(ui, f, store);
+                    }
                 }
             }
         });
@@ -209,9 +245,17 @@ impl App {
                 );
                 let store = notes_id(&self.git_project);
                 let notes = ui.data(|d| d.get_temp::<Vec<DiffNote>>(store)).unwrap_or_default();
-                let other = match self.thread.as_ref().and_then(|id| self.core.lock().thread(id).map(|t| t.provider)) {
-                    Some(Provider::Codex) => Provider::Claude,
-                    _ => Provider::Codex,
+                let other = {
+                    let st = self.core.lock();
+                    let other = match self.thread.as_ref().and_then(|id| st.thread(id).map(|t| t.provider)) {
+                        Some(Provider::Codex) => Provider::Claude,
+                        _ => Provider::Codex,
+                    };
+                    // Same rule as delegation: a nearly spent or disabled Codex hands the review to Claude.
+                    let spent = st.codex_limits.as_ref().is_some_and(|l| {
+                        st.settings.codex_fallback > 0 && l.used_percent >= f64::from(st.settings.codex_fallback)
+                    });
+                    if other == Provider::Codex && (spent || !st.settings.codex.enabled) { Provider::Claude } else { other }
                 };
                 if !notes.is_empty() {
                     let label = format!("Send {} comment{}", notes.len(), if notes.len() == 1 { "" } else { "s" });
@@ -356,6 +400,10 @@ struct DiffDraft {
     idx: usize,
     note: String,
     fresh: bool,
+}
+
+fn folded(ui: &Ui, store: egui::Id, dir: &str) -> bool {
+    ui.data(|d| d.get_temp(store.with(("folder", dir)))).unwrap_or(false)
 }
 
 fn notes_id(project: &Option<String>) -> egui::Id {

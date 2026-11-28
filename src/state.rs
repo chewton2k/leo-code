@@ -139,6 +139,9 @@ pub struct Thread {
     pub model: String,
     #[serde(default)]
     pub effort: Option<String>,
+    /// Working directory override (an isolated worker's git worktree); the project path when unset.
+    #[serde(default)]
+    pub cwd: Option<String>,
     /// Delegation tier this worker was started at, if any.
     #[serde(default)]
     pub tier: Option<String>,
@@ -201,6 +204,7 @@ impl Thread {
             provider: self.provider,
             model: self.model.clone(),
             effort: self.effort.clone(),
+            cwd: self.cwd.clone(),
             tier: self.tier.clone(),
             status: self.status,
             session: self.session.clone(),
@@ -335,6 +339,11 @@ pub struct Limits {
 /// Longest `final_text` kept in memory and in `state.json`.
 pub const FINAL_CAP: usize = 16_000;
 
+/// Where a thread's agent runs: its own cwd (a worktree) or else the project path; empty when the project is gone.
+pub fn thread_dir(st: &State, t: &Thread) -> String {
+    t.cwd.clone().or_else(|| st.project(&t.project).map(|p| p.path.clone())).unwrap_or_default()
+}
+
 impl State {
     /// A thread's usage plus every worker below it.
     pub fn usage_with_workers(&self, thread: &str) -> Usage {
@@ -449,6 +458,7 @@ mod tests {
                 provider: Provider::Codex,
                 model: "default".into(),
                 effort: None,
+                cwd: None,
                 tier: None,
                 status: Status::Idle,
                 session: None,
@@ -482,6 +492,7 @@ mod tests {
                 provider: Provider::Codex,
                 model: "default".into(),
                 effort: None,
+                cwd: None,
                 tier: None,
                 status: Status::Idle,
                 session: None,

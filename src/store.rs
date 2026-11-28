@@ -337,6 +337,7 @@ mod tests {
             queue: vec![],
             last_active: 0,
             context_tokens: 0,
+            cwd: None,
             rev: 0,
             items: vec![Item::new(Kind::User, "hi"), Item::new(Kind::Approval { request: "7".into(), answer: Some(true) }, "Run")],
             loaded: true,

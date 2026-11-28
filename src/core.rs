@@ -273,6 +273,7 @@ impl Core {
                 provider,
                 model: model.to_string(),
                 effort: None,
+                cwd: None,
                 tier: None,
                 status: Status::Idle,
                 session: None,
@@ -371,8 +372,24 @@ impl Core {
 
     /// Ask a thread and its busy workers to stop; each is confirmed by its provider or timed out.
     pub fn stop(self: &Arc<Self>, thread: &str) {
+        self.stop_threads(thread, true);
+    }
+
+    /// Like `stop`, but leaves the thread's workers running.
+    pub fn stop_only(self: &Arc<Self>, thread: &str) {
+        self.stop_threads(thread, false);
+    }
+
+    /// `(done, total)` over a lead's direct workers, where done means not busy; `None` without workers.
+    pub fn workers_settled(&self, lead: &str) -> Option<(usize, usize)> {
+        let st = self.lock();
+        let total = st.children(lead).count();
+        (total > 0).then(|| (st.children(lead).filter(|c| !c.busy()).count(), total))
+    }
+
+    fn stop_threads(self: &Arc<Self>, thread: &str, cascade: bool) {
         let stopping = self.update(|st| {
-            let mut ids = st.descendants(thread);
+            let mut ids = if cascade { st.descendants(thread) } else { vec![] };
             ids.push(thread.to_string());
             let stopping: Vec<_> = ids
                 .into_iter()
@@ -473,18 +490,33 @@ impl Core {
     /// Stop and permanently remove a thread, its workers and their transcripts.
     pub fn delete(self: &Arc<Self>, thread: &str) {
         self.cancel(thread);
-        self.update(|st| {
+        let worktrees = self.update(|st| {
             let mut ids = st.descendants(thread);
             ids.push(thread.to_string());
             if let Some(endpoint) = self.mcp.get() {
                 endpoint.revoke(thread, &ids);
             }
+            let worktrees: Vec<_> = st
+                .threads
+                .iter()
+                .filter(|t| ids.contains(&t.id))
+                .filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?)))
+                .collect();
             st.threads.retain(|t| !ids.contains(&t.id));
             for id in &ids {
                 self.store.remove_items(id);
             }
             self.store.save_meta(st);
+            worktrees
         });
+        // Removing a large worktree takes a while; the UI calls this, so do it off its thread.
+        if !worktrees.is_empty() {
+            std::thread::spawn(move || {
+                for (repo, path) in worktrees {
+                    let _ = crate::git::remove_worktree(&repo, &path);
+                }
+            });
+        }
     }
 
     /// Stop a thread and all its descendants, marking them cancelled.
@@ -1139,6 +1171,74 @@ pub(crate) mod tests {
         for id in [&lead, &busy] {
             core.edit(id, |t| t.status = Status::Idle);
         }
+    }
+
+    #[test]
+    fn stop_only_leaves_workers_running_and_workers_settled_counts() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        assert_eq!(core.workers_settled(&lead), None);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let busy = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+        let idle = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+        for id in [&lead, &busy] {
+            core.edit(id, |t| {
+                t.turn = 1;
+                t.status = Status::Running;
+            });
+        }
+        assert_eq!(core.workers_settled(&lead), Some((1, 2)));
+        core.stop_only(&lead);
+        {
+            let st = core.lock();
+            assert_eq!(st.thread(&lead).unwrap().status, Status::Stopping);
+            assert_eq!(st.thread(&busy).unwrap().status, Status::Running);
+            assert_eq!(st.thread(&idle).unwrap().status, Status::Idle);
+        }
+        core.stop_only(&busy);
+        assert_eq!(core.lock().thread(&busy).unwrap().status, Status::Stopping);
+        assert_eq!(core.workers_settled(&lead), Some((1, 2)), "stopping still counts as busy");
+        for id in [&lead, &busy] {
+            core.edit(id, |t| t.status = Status::Idle);
+        }
+        assert_eq!(core.workers_settled(&lead), Some((2, 2)));
+        assert_eq!(core.workers_settled(&busy), None);
+    }
+
+    #[test]
+    fn thread_dir_prefers_the_cwd_override() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let dir_of = |core: &Core| {
+            let st = core.lock();
+            thread_dir(&st, st.thread(&id).unwrap())
+        };
+        assert_eq!(dir_of(&core), "/tmp");
+        core.edit(&id, |t| t.cwd = Some("/tmp/wt".into()));
+        assert_eq!(dir_of(&core), "/tmp/wt");
+    }
+
+    #[test]
+    fn delete_removes_the_worktree() {
+        let dir = TestDir::new();
+        let repo = std::env::temp_dir().join(format!("leo-core-repo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&repo).unwrap();
+        let r = repo.to_str().unwrap();
+        for a in [&["init", "-q"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"]] {
+            assert!(Command::new("git").args(a).current_dir(r).output().unwrap().status.success());
+        }
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let project = core.open_project(r);
+        let id = core.new_thread(&project, Provider::Codex, "default", None);
+        let (path, _) = crate::git::add_worktree(r, "t-1").unwrap();
+        core.edit(&id, |t| t.cwd = Some(path.clone()));
+        core.delete(&id);
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            !std::path::Path::new(&path).exists()
+        });
+        assert!(gone);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]

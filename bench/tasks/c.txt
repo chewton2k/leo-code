@@ -1,0 +1,1 @@
+Call the ping tool of the MCP issue tracker and reply with its result.

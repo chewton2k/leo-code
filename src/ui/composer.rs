@@ -10,6 +10,9 @@ impl App {
                 self.queued_messages(ui, t, rows_height);
             }
         }
+        if let Some(t) = t {
+            self.continue_chip(ui, t);
+        }
         Frame::new()
             .fill(p().raised)
             .shadow(lift())
@@ -91,7 +94,7 @@ impl App {
             });
     }
 
-    /// Stop on a lead with busy workers asks first; `Core::stop` always cascades, so there is no lead-only choice.
+    /// Stop on a lead with busy workers asks first: stop everything, or only this thread.
     fn stop_prompt(&self, _ui: &mut Ui, t: &Thread, stop: &egui::Response) {
         let workers = |core: &Core| {
             let st = core.lock();
@@ -114,8 +117,34 @@ impl App {
                     self.core.stop(&t.id);
                     egui::Popup::close_id(ui.ctx(), id);
                 }
+                if ui.button("Only this thread").clicked() {
+                    self.core.stop_only(&t.id);
+                    egui::Popup::close_id(ui.ctx(), id);
+                }
                 if ui.button("Cancel").clicked() {
                     egui::Popup::close_id(ui.ctx(), id);
+                }
+            });
+        });
+    }
+
+    /// An idle lead whose workers all finished after its last word offers to carry on.
+    fn continue_chip(&self, ui: &mut Ui, t: &Thread) {
+        let dismissed = ui.make_persistent_id(("dismissed-continue", &t.id));
+        let settled = self.core.workers_settled(&t.id).is_some_and(|(done, total)| total > 0 && done == total);
+        // shortcut: item order cannot say if a worker finished after the lead's last item, so a trailing Child or Tool row stands in.
+        let waiting = matches!(t.items.last().map(|i| &i.kind), Some(Kind::Child { .. } | Kind::Tool));
+        if t.status != Status::Idle || !settled || !waiting || ui.data(|d| d.get_temp::<u64>(dismissed)) == Some(t.turn) {
+            return;
+        }
+        Frame::new().fill(p().tint).corner_radius(12).inner_margin(Margin::symmetric(7, 2)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Workers finished ·").color(p().muted));
+                if ui.add(egui::Button::new(RichText::new("Continue").color(p().text)).frame(false)).clicked() {
+                    self.core.send(&t.id, "Your workers have finished. Check their results with leo.status, then continue the task.");
+                }
+                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                    ui.data_mut(|d| d.insert_temp(dismissed, t.turn));
                 }
             });
         });

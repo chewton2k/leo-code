@@ -1,0 +1,1 @@
+Using the MCP issue tracker, get issues 1 to 20 one by one with get_issue and report which of them have priority high. Reply with their ids.

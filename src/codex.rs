@@ -236,7 +236,10 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     let (t, cwd) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(number)) else { return Ok(None) };
-        let cwd = st.project(&t.project).map(|p| p.path.clone()).ok_or("project is gone")?;
+        let cwd = thread_dir(&st, t);
+        if cwd.is_empty() {
+            return Err("project is gone".into());
+        }
         (t.summary(), cwd)
     };
     let srv = ensure(core)?;
@@ -757,7 +760,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             // Codex asks only to leave its sandbox; the gate still refuses the catastrophic ones outright.
             let project = {
                 let st = core.lock();
-                st.thread(id).and_then(|t| st.project(&t.project)).map(|p| p.path.clone()).unwrap_or_default()
+                st.thread(id).map(|t| thread_dir(&st, t)).unwrap_or_default()
             };
             let verdict = if title == "Run a command" { crate::gate::judge_command(&detail, &project) } else { crate::gate::Verdict::Allow };
             if let crate::gate::Verdict::Block(why) = verdict {
@@ -1059,6 +1062,7 @@ mod tests {
             provider: Provider::Codex,
             model: "default".into(),
             effort: None,
+            cwd: None,
             tier: None,
             status: Status::Idle,
             session: None,
