@@ -52,7 +52,7 @@ impl App {
             Cmd::OpenProject => self.open_project(),
             Cmd::Settings => self.toggle_settings(),
             Cmd::Changes => self.toggle_changes(),
-            Cmd::Terminal => self.show_terminal = !self.show_terminal,
+            Cmd::Terminal => self.toggle_terminal(),
             Cmd::Waiting => self.jump_waiting(),
         }
     }
@@ -93,7 +93,7 @@ impl App {
                     let mut pick = enter.then_some(sel);
                     egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
                         for (i, (_, label, project)) in items.iter().enumerate() {
-                            let r = row(ui, i == sel, 0.0, |ui| {
+                            let r = row(ui, label, i == sel, 0.0, |ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.add(egui::Label::new(RichText::new(project).size(12.0).color(p().faint)).truncate());
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

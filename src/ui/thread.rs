@@ -1,7 +1,48 @@
 use super::*;
 
+#[derive(Default)]
+pub(super) struct ChildLine {
+    line: String,
+    rev: Option<u64>,
+    last_request: Option<Instant>,
+    job: Option<(u64, Job<String>)>,
+}
+
 impl App {
-    pub(super) fn main(&mut self, ui: &mut Ui) {
+    pub(super) fn transcript_unloaded(&self, id: &str) -> bool {
+        self.core.lock().thread(id).is_some_and(|t| !t.loaded)
+    }
+
+    fn load_transcript(&mut self, ctx: &egui::Context, id: &str) {
+        if self.transcript_unloaded(id) && !self.transcript_loads.contains_key(id) {
+            let core = self.core.clone();
+            let thread = id.to_owned();
+            self.transcript_loads.insert(id.to_owned(), spawn_job(ctx, move || core.ensure_loaded(&thread)));
+        }
+    }
+
+    fn cached_child_line(&mut self, ctx: &egui::Context, child: &str, rev: u64) -> &str {
+        let entry = self.child_lines.entry(child.to_owned()).or_default();
+        if let Some((loaded_rev, line)) = entry.job.as_ref().and_then(|(rev, slot)| slot.lock().unwrap().take().map(|line| (*rev, line))) {
+            entry.rev = Some(loaded_rev);
+            entry.line = line;
+            entry.job = None;
+        }
+        if entry.rev != Some(rev) && entry.job.is_none() {
+            let delay = entry.last_request.map_or(Duration::ZERO, |at| Duration::from_millis(200).saturating_sub(at.elapsed()));
+            if delay.is_zero() {
+                let core = self.core.clone();
+                let child = child.to_owned();
+                entry.last_request = Some(Instant::now());
+                entry.job = Some((rev, spawn_job(ctx, move || core.child_line(&child))));
+            } else {
+                ctx.request_repaint_after(delay);
+            }
+        }
+        &entry.line
+    }
+
+    pub(super) fn main(&mut self, ui: &mut Ui, stop_shortcut: bool) {
         let notice = self.core.lock().notice.clone();
         if let Some(text) = notice {
             card(p().raised).shadow(lift()).outer_margin(12).show(
@@ -43,19 +84,21 @@ impl App {
             // A different transcript: drop caches that belonged to the old one.
             self.md = Default::default();
             self.expanded.clear();
+            self.child_lines.clear();
             self.shown = self.thread.clone();
             // Items already on screen when a thread opens do not fade in.
             let now = ui.input(|i| i.time);
             ui.data_mut(|d| d.insert_temp(egui::Id::new("arrive-open"), now));
             self.core.set_focus(self.thread.as_deref());
         }
-        if let Some(id) = &self.thread {
-            self.core.ensure_loaded(id);
+        self.transcript_loads.retain(|_, slot| slot.lock().unwrap().is_none());
+        if let Some(id) = self.thread.clone() {
+            self.load_transcript(ui.ctx(), &id);
         }
         {
             let st = self.core.lock();
             match self.thread.as_ref().and_then(|id| st.thread(id)) {
-                Some(t) if !matches!(&self.focused, Some((rev, f)) if f.id == t.id && *rev == t.rev) => {
+                Some(t) if !matches!(&self.focused, Some((rev, f)) if f.id == t.id && *rev == t.rev && f.loaded == t.loaded) => {
                     self.focused = Some((t.rev, t.clone()))
                 }
                 None => self.focused = None,
@@ -70,7 +113,7 @@ impl App {
         let available = ui.available_rect_before_wrap();
         let composer = egui::Panel::bottom("composer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {
             ui.set_max_height(available.height());
-            column(ui, |ui| self.composer(ui, thread));
+            column(ui, |ui| self.composer(ui, thread, stop_shortcut));
         });
         if (composer.response.rect.bottom() - available.bottom()).abs() > 0.5 {
             ui.ctx().request_discard("composer height changed");
@@ -87,6 +130,7 @@ impl App {
                 column(ui, |ui| {
                     ui.add_space(24.0);
                     match thread {
+                        Some(t) if !t.loaded => { ui.label(RichText::new("Loading transcript…").color(p().muted)); }
                         Some(t) if !t.items.is_empty() || t.busy() => self.transcript(ui, t),
                         _ => self.empty_state(ui),
                     }
@@ -123,11 +167,7 @@ impl App {
             home_summary(running, needs)
         });
         let path = self.project.as_ref().and_then(|id| self.core.lock().project(id).map(|pr| pr.path.clone())).unwrap_or_default();
-        let home = std::env::var("HOME").unwrap_or_default();
-        let shown = match path.strip_prefix(&home) {
-            Some(rest) if !home.is_empty() => format!("~{rest}"),
-            _ => path.clone(),
-        };
+        let shown = tilde(&path, &std::env::var("HOME").unwrap_or_default());
         ui.add_space((ui.available_height() * 0.25).max(24.0));
         ui.vertical_centered(|ui| {
             // ⌘N (or an empty open thread) asks the question; plain "nothing selected" is home and shows the swarm.
@@ -160,10 +200,10 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let terminal = if compact_actions { "" } else { "Terminal" };
                     if toggle_button(ui, icon::TERMINAL_WINDOW, terminal, self.show_terminal).on_hover_text("Terminal").clicked() {
-                        self.show_terminal = !self.show_terminal;
+                        self.toggle_terminal();
                     }
                     let counts = match &self.changes {
-                        Some(Ok(c)) if !c.is_empty() => {
+                        Some(Ok(c)) if self.show_changes && !c.is_empty() => {
                             format!("  +{} −{}", c.iter().map(|f| f.added).sum::<usize>(), c.iter().map(|f| f.removed).sum::<usize>())
                         }
                         _ => String::new(),
@@ -303,7 +343,7 @@ impl App {
                     let galley = ui.painter().layout(item.text.clone(), writing(15.0), arrive(ui, item, p().text, old), width);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                            let steered = item.detail == "steer";
+                            let steered = item.detail == crate::core::STEER_DETAIL;
                             let label = RichText::new("sent mid-turn").font(mono(11.0)).color(p().faint);
                             let label_width = if steered { ui.painter().layout_no_wrap("sent mid-turn".into(), mono(11.0), p().faint).size().x } else { 0.0 };
                             ui.set_width(galley.size().x.max(label_width).min(width));
@@ -576,8 +616,8 @@ impl App {
     }
 
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
-        let latest = self.core.child_line(child);
-        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone()));
+        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev));
+        let latest = c.as_ref().map_or_else(String::new, |c| self.cached_child_line(ui.ctx(), child, c.5).to_owned());
         let shared: Vec<(&str, &[String])> = self.overlaps.iter().filter_map(|o| o.other(child).map(|n| (short(n), o.paths.as_slice()))).collect();
         let overlap = shared.first().map(|(name, paths)| {
             let hover: Vec<String> = shared.iter().map(|(n, ps)| format!("{n}: {}", ps.join(", "))).collect();
@@ -587,9 +627,9 @@ impl App {
         let mut overlap_rect = None;
         // A worker asking for approval is answered right here, without leaving the lead.
         let pending = if c.as_ref().is_some_and(|c| c.1 == Status::WaitingApproval) {
-            self.core.ensure_loaded(child);
+            self.load_transcript(ui.ctx(), child);
             self.core.lock().thread(child).and_then(|w| {
-                w.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| (i.id.clone(), i.text.clone()))
+                w.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| (i.id.clone(), i.text.clone(), i.detail.clone()))
             })
         } else {
             None
@@ -627,12 +667,16 @@ impl App {
                     });
                 });
             });
-            if let Some((_, text)) = &pending {
+            if let Some((_, text, detail)) = &pending {
                 ui.add(egui::Label::new(RichText::new(text).color(p().text)).truncate());
+                // The person approves what will run, so the full command or paths show here too.
+                if !detail.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(detail).font(mono(12.0)).color(p().text)).wrap());
+                }
                 ui.horizontal(|ui| {
                     let allow = ui.add(primary_button("Allow"));
                     let deny = ui.button("Deny");
-                    buttons = Some((allow.rect, deny.rect));
+                    buttons = Some((allow, deny));
                 });
             } else if !latest.is_empty() {
                 ui.add(egui::Label::new(tag(&latest)).truncate());
@@ -649,8 +693,8 @@ impl App {
                 });
             }
         });
-        if let Some((allow, _)) = buttons {
-            self.hot.entry("allow").or_insert(allow);
+        if let Some((allow, _)) = &buttons {
+            self.hot.entry("allow").or_insert(allow.rect);
         }
         // The card is the top click target, so route clicks on its buttons by position.
         let card = resp.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -661,13 +705,19 @@ impl App {
         {
             card.show_tooltip_text(hover.clone());
         }
-        if card.clicked() {
-            let at = card.interact_pointer_pos();
-            match (buttons, &pending, at) {
-                (Some((allow, _)), Some((id, _)), Some(at)) if allow.contains(at) => self.core.answer(child, id, true),
-                (Some((_, deny)), Some((id, _)), Some(at)) if deny.contains(at) => self.core.answer(child, id, false),
-                _ => self.thread = Some(child.to_string()),
+        if let (Some((allow, deny)), Some((id, ..))) = (buttons, &pending) {
+            let at = card.clicked().then(|| card.interact_pointer_pos()).flatten();
+            if allow.clicked() || at.is_some_and(|at| allow.rect.contains(at)) {
+                self.core.answer(child, id, true);
+                return;
             }
+            if deny.clicked() || at.is_some_and(|at| deny.rect.contains(at)) {
+                self.core.answer(child, id, false);
+                return;
+            }
+        }
+        if card.clicked() {
+            self.thread = Some(child.to_string());
         }
     }
 }
@@ -695,11 +745,15 @@ fn short(name: &str) -> &str {
 }
 
 fn overlaps(st: &State, lead: &str) -> Vec<Overlap> {
-    let kids: Vec<&Thread> = st.children(lead).filter(|c| !c.touched_paths.is_empty()).collect();
+    let recent = crate::core::unix_now() - 600;
+    let kids: Vec<_> = st.children(lead)
+        .filter(|c| !c.touched_paths.is_empty() && (c.busy() || c.last_active >= recent))
+        .map(|c| (c, c.touched_paths.iter().map(String::as_str).collect::<HashSet<_>>()))
+        .collect();
     let mut out = vec![];
-    for (i, a) in kids.iter().enumerate() {
-        for b in &kids[i + 1..] {
-            let paths: Vec<String> = a.touched_paths.iter().filter(|x| b.touched_paths.contains(x)).cloned().collect();
+    for (i, (a, _)) in kids.iter().enumerate() {
+        for (b, paths_b) in &kids[i + 1..] {
+            let paths: Vec<String> = a.touched_paths.iter().filter(|x| paths_b.contains(x.as_str())).cloned().collect();
             if !paths.is_empty() {
                 out.push(Overlap { a: (a.id.clone(), a.name.clone()), b: (b.id.clone(), b.name.clone()), paths });
             }
@@ -726,7 +780,7 @@ fn copy_button(ui: &mut Ui, item: &Item, area: egui::Rect) {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         glyph,
-        egui::FontId::new(15.0, egui::FontFamily::Name("icons".into())),
+        icon_font(15.0),
         color,
     );
     if resp.clicked() {
@@ -748,7 +802,7 @@ struct RowHeights {
     by_id: std::collections::HashMap<String, f32>,
 }
 
-/// Fades a new item from the agent blue to its resting colour over 600 ms.
+/// Fades a new item from muted ink to its resting colour over 600 ms.
 fn arrive(ui: &Ui, item: &Item, to: Color32, old: bool) -> Color32 {
     let now = ui.input(|i| i.time);
     let open = ui.data(|d| d.get_temp::<f64>(egui::Id::new("arrive-open"))).unwrap_or(f64::MAX);
@@ -759,7 +813,7 @@ fn arrive(ui: &Ui, item: &Item, to: Color32, old: bool) -> Color32 {
         return to;
     }
     ui.ctx().request_repaint();
-    p().agent.lerp_to_gamma(to, t)
+    p().faint.lerp_to_gamma(to, t)
 }
 
 /// The file a Read, Edit or Write row names, if its summary holds one.
@@ -801,17 +855,19 @@ fn working_step(summary: &str) -> String {
 }
 
 fn tool_failed(provider: Provider, item: &Item) -> bool {
-    // shortcut: only command exit codes survive parsing, use explicit status when adapters expose it.
-    provider == Provider::Codex
-        && item.done
-        && item.text.starts_with("$ ")
-        && item
+    if !item.done {
+        return false;
+    }
+    match provider {
+        Provider::Claude => item.detail.starts_with("[tool failed]\n"),
+        Provider::Codex => item.text.starts_with("$ ") && item
             .detail
             .lines()
             .next_back()
             .and_then(|line| line.strip_prefix("exit "))
             .and_then(|code| code.parse::<i64>().ok())
-            .is_some_and(|code| code != 0)
+            .is_some_and(|code| code != 0),
+    }
 }
 
 #[cfg(test)]
@@ -830,10 +886,36 @@ mod tests {
     #[test]
     fn tool_failure_uses_the_final_command_exit_code() {
         let mut item = Item::new(Kind::Tool, "$ command");
+        item.done = true;
         item.detail = "exit 1\nexit 0".into();
         assert!(!tool_failed(Provider::Codex, &item));
         item.detail = "command output\nexit 1".into();
         assert!(tool_failed(Provider::Codex, &item));
         assert!(!tool_failed(Provider::Claude, &item));
+        item.detail.insert_str(0, "[tool failed]\n");
+        assert!(tool_failed(Provider::Claude, &item));
+    }
+
+    #[test]
+    fn overlap_includes_recent_and_busy_workers() {
+        let worker = |id, status, last_active| -> Thread {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "project": "p", "parent": "lead", "title": id,
+                "provider": "codex", "model": "default", "status": status,
+                "last_active": last_active, "touched_paths": ["a.rs"]
+            })).unwrap()
+        };
+        let st = State {
+            threads: vec![
+                worker("busy", "Running", 0),
+                worker("recent", "Idle", crate::core::unix_now()),
+                worker("stale", "Idle", 0),
+            ],
+            ..Default::default()
+        };
+        let hits = overlaps(&st, "lead");
+        assert_eq!(hits.len(), 1);
+        assert_eq!((&*hits[0].a.0, &*hits[0].b.0), ("busy", "recent"));
+        assert_eq!(hits[0].paths, ["a.rs"]);
     }
 }

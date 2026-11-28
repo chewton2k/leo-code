@@ -4,7 +4,7 @@ use crate::state::*;
 use crate::theme::*;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as icon;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,19 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
     ("⌃O", "Details: show thinking and tool output"),
 ];
 
-type GitSlot<T> = Arc<Mutex<Option<Result<T, String>>>>;
+type Job<T> = Arc<Mutex<Option<T>>>;
+
+fn spawn_job<T: Send + 'static>(ctx: &egui::Context, run: impl FnOnce() -> T + Send + 'static) -> Job<T> {
+    let slot = Job::default();
+    let worker_slot = slot.clone();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let result = run();
+        *worker_slot.lock().unwrap() = Some(result);
+        ctx.request_repaint();
+    });
+    slot
+}
 
 pub struct App {
     core: Arc<Core>,
@@ -66,15 +78,17 @@ pub struct App {
     seen_busy: std::collections::HashSet<String>,
     seen_stopping: HashSet<String>,
     seen_waiting: std::collections::HashSet<String>,
-    awake: Option<std::process::Child>,
+    awake: Option<std::sync::mpsc::Sender<()>>,
     shown: Option<String>,
     git_project: Option<String>,
     changes_at: Option<Instant>,
-    changes_job: Option<(String, GitSlot<Vec<FileChange>>)>,
-    git_job: Option<(String, Option<String>, GitSlot<String>)>,
+    changes_job: Option<(String, Job<Result<Vec<FileChange>, String>>)>,
+    git_job: Option<(String, Option<String>, Job<Result<String, String>>)>,
     providers: Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>,
+    codegraph_installed: Option<Job<bool>>,
     terminal_cmd: Option<String>,
     focus_composer: bool,
+    escape_text_edit: Option<egui::Id>,
     models_requested: bool,
     show_changes: bool,
     show_terminal: bool,
@@ -82,13 +96,17 @@ pub struct App {
     md: egui_commonmark::CommonMarkCache,
     /// The focused thread as of `rev`, re-cloned only when it changes.
     focused: Option<(u64, Thread)>,
-    /// Workers of the focused lead that edited the same files, recomputed each frame.
+    transcript_loads: HashMap<String, Job<()>>,
+    child_lines: HashMap<String, thread::ChildLine>,
+    /// Active or recently finished workers of the focused lead that edited the same files.
     overlaps: Vec<thread::Overlap>,
     shot_image: Option<Arc<egui::ColorImage>>,
+    shot_write: Option<Job<std::io::Result<()>>>,
     changes: Option<Result<Vec<FileChange>, String>>,
     commit_msg: String,
     git_note: Option<(String, Result<String, String>)>,
     terminal: Option<crate::terminal::Terminal>,
+    terminal_job: Option<(String, Job<crate::terminal::Terminal>)>,
     quitting: bool,
     first_frame: bool,
     shot: Option<String>,
@@ -138,20 +156,26 @@ impl App {
             changes_job: None,
             git_job: None,
             providers: Default::default(),
+            codegraph_installed: None,
             terminal_cmd: None,
             focus_composer: true,
+            escape_text_edit: None,
             models_requested: false,
             show_changes: false,
             show_terminal: false,
             expanded: HashSet::new(),
             md: Default::default(),
             focused: None,
+            transcript_loads: HashMap::new(),
+            child_lines: HashMap::new(),
             overlaps: Vec::new(),
             shot_image: None,
+            shot_write: None,
             changes: None,
             commit_msg: String::new(),
             git_note: None,
             terminal: None,
+            terminal_job: None,
             quitting: false,
             first_frame: true,
             shot: std::env::var("LEO_SHOT").ok(),
@@ -194,10 +218,13 @@ impl App {
 
     fn send(&mut self) {
         let text = self.draft.trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && !composer::has_images() {
             return;
         }
         let Some(project) = self.project.clone() else { return };
+        if self.thread.as_deref().is_some_and(|id| self.transcript_unloaded(id)) {
+            return;
+        }
         let id = match &self.thread {
             Some(t) => t.clone(),
             None => {
@@ -208,34 +235,39 @@ impl App {
                 t
             }
         };
-        match composer::take_images() {
-            images if images.is_empty() => self.core.send(&id, &text),
-            images => self.core.send_with(&id, &text, images),
-        }
+        self.core.send_with(&id, &text, composer::take_images());
         self.draft.clear();
+        self.focus_composer = true;
     }
 
     /// Deliver the draft into the running turn now; the draft stays if that fails.
     fn steer(&mut self) {
+        if composer::has_images() {
+            self.send();
+            return;
+        }
         let text = self.draft.trim().to_string();
         let Some(id) = self.thread.clone().filter(|_| !text.is_empty()) else { return };
         match self.core.steer(&id, &text) {
-            Ok(()) => self.draft.clear(),
+            Ok(()) => {
+                self.draft.clear();
+                self.focus_composer = true;
+            }
             Err(e) => self.toast(e),
         }
     }
 
-    fn shortcuts(&mut self, ui: &Ui) {
+    fn shortcuts(&mut self, ui: &Ui) -> bool {
         use egui::{KeyboardShortcut as K, Modifiers as M};
         let ctx = ui.ctx();
         if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::Slash))) {
             self.show_shortcuts = !self.show_shortcuts;
-            return;
+            return false;
         }
         if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::K))) {
             self.show_shortcuts = false;
             self.palette = if self.palette.is_some() { None } else { Some(Default::default()) };
-            return;
+            return false;
         }
         if self.show_shortcuts || self.palette.is_some() {
             if ctx.input_mut(|i| {
@@ -250,7 +282,7 @@ impl App {
                 self.show_shortcuts = false;
                 self.palette = None;
             }
-            return;
+            return false;
         }
         if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::B))) {
             self.sidebar_hidden = !self.sidebar_hidden;
@@ -270,7 +302,12 @@ impl App {
             self.toggle_settings();
         }
         // Outside the input lock: reading the frame number takes the context lock again.
-        let escape_taken = !self.show_settings && !self.sidebar_hidden && self.sidebar_wants_escape(ctx) || composer::menu_open(ctx);
+        let escape_taken = egui::Popup::is_any_open(ctx)
+            || ctx.memory(|m| m.top_modal_layer().is_some())
+            || self.cancel_diff_draft(ctx)
+            || composer::menu_open(ctx)
+            || (!self.show_settings && !self.sidebar_hidden && self.sidebar_wants_escape(ctx))
+            || self.escape_text_edit.is_some();
         let (n, o, d, j, tick, enter, esc) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&K::new(M::COMMAND, Key::N)),
@@ -279,7 +316,8 @@ impl App {
                 i.consume_shortcut(&K::new(M::COMMAND, Key::J)),
                 i.consume_shortcut(&K::new(M::CTRL, Key::Backtick)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::Enter)),
-                !escape_taken && (self.show_settings || !terminal_focused) && i.consume_key(M::NONE, Key::Escape),
+                !escape_taken && (self.show_settings || !terminal_focused)
+                    && i.events.iter().any(first_escape) && i.consume_key(M::NONE, Key::Escape),
             )
         });
         if n {
@@ -295,7 +333,7 @@ impl App {
             self.jump_waiting();
         }
         if tick {
-            self.show_terminal = !self.show_terminal;
+            self.toggle_terminal();
         }
         // The terminal gets its own ⌃O.
         if !terminal_focused && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::CTRL, Key::O))) {
@@ -311,11 +349,13 @@ impl App {
         }
         if esc && self.show_settings {
             self.show_settings = false;
-        } else if esc && let Some(t) = &self.thread {
-            if self.core.lock().thread(t).is_some_and(|t| t.busy()) {
-                self.core.stop(t);
-            }
+            return false;
         }
+        if esc && self.show_changes && ctx.viewport_rect().width() < 900.0 {
+            self.show_changes = false;
+            return false;
+        }
+        esc
     }
 
     fn cycle_thread(&mut self, ui: &Ui, previous: bool) {
@@ -323,24 +363,10 @@ impl App {
             return;
         }
         let Some(project) = &self.project else { return };
-        let query = ui.data(|d| d.get_temp::<String>(egui::Id::new("sidebar-filter"))).unwrap_or_default().to_lowercase();
-        let filtering = !query.is_empty();
-        // Match the sidebar panel, frame, and scroll content IDs to read its archive header.
-        let archive_id = ui
-            .id()
-            .with(egui::IdSalt::new(egui::Id::new("sidebar")))
-            .with(egui::IdSalt::new("child"))
-            .with(egui::IdSalt::new("child"))
-            .with(egui::IdSalt::new((project, "archived", filtering)));
-        let show_archived = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), archive_id, filtering).is_open();
+        let query = ui.data(|d| d.get_temp::<String>(egui::Id::new(sidebar::FILTER))).unwrap_or_default();
+        let show_archived = ui.data(|d| d.get_temp::<bool>(sidebar::archive_open_id(project, !query.is_empty()))).unwrap_or(!query.is_empty());
         let st = self.core.lock();
-        let mut visible = HashSet::new();
-        for t in st.threads.iter().filter(|t| &t.project == project && (query.is_empty() || t.title.to_lowercase().contains(&query))) {
-            let mut ancestor = Some(t);
-            while let Some(thread) = ancestor.filter(|thread| visible.insert(thread.id.as_str())) {
-                ancestor = thread.parent.as_deref().and_then(|id| st.thread(id));
-            }
-        }
+        let visible = sidebar::matching_threads(&st.threads, &st.projects, &query);
         let (mut threads, archived): (Vec<_>, Vec<_>) = st
             .threads
             .iter()
@@ -474,6 +500,7 @@ impl crate::driver::Host for App {
     fn screenshot(&mut self, path: String) {
         self.shot = Some(path);
         self.shot_sent = None;
+        self.shot_write = None;
     }
     fn quit(&mut self) {
         self.quitting = true;
@@ -499,6 +526,12 @@ impl eframe::App for App {
             }
             self.driver = Some(d);
         }
+        // egui may surrender text focus while processing Escape, before shortcuts run.
+        self.escape_text_edit = if raw.events.iter().any(first_escape) {
+            focused_text_edit(ctx)
+        } else {
+            None
+        };
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -539,7 +572,7 @@ impl eframe::App for App {
         let theme = self.core.lock().settings.theme.clone();
         crate::theme::follow_system(&ctx, &theme);
         let was_settings = self.show_settings;
-        self.shortcuts(ui);
+        let stop_shortcut = self.shortcuts(ui);
         self.palette_ui(&ctx);
         self.track_seen();
         self.sidebar(ui);
@@ -558,7 +591,12 @@ impl eframe::App for App {
         }
         if self.show_settings && !was_settings {
             self.providers = Default::default();
+            self.codegraph_installed = None;
             check_providers(&self.providers, &ctx);
+        }
+        if let Some(text) = self.diag.take_copy() {
+            ctx.copy_text(text);
+            self.toast("Diagnostics copied");
         }
         self.update_git(&ctx);
         let overlay = ctx.viewport_rect().width() < 900.0;
@@ -570,7 +608,7 @@ impl eframe::App for App {
             self.terminal_drawer(ui);
         }
         let changes_bottom = ui.available_rect_before_wrap().bottom();
-        egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| self.main(ui));
+        egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| self.main(ui, stop_shortcut));
         if self.show_changes && !self.show_settings && overlay {
             self.changes_overlay(&ctx, changes_bottom);
         }
@@ -601,15 +639,25 @@ impl eframe::App for App {
 impl App {
     fn screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.shot.clone() else { return };
-        if let Some(img) = self.shot_image.take() {
-            let [w, h] = img.size;
-            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-            for p in &img.pixels {
-                ppm.extend_from_slice(&[p.r(), p.g(), p.b()]);
+        if let Some(write) = &self.shot_write {
+            if let Some(result) = write.lock().unwrap().take() {
+                match result {
+                    Ok(()) => {
+                        eprintln!("leo: screenshot saved to {path}");
+                        self.shot = None;
+                    }
+                    Err(e) => eprintln!("leo: could not save screenshot to {path}: {e}"),
+                }
             }
-            let _ = std::fs::write(&path, ppm);
-            eprintln!("leo: screenshot saved to {path}");
-            self.shot = None;
+        } else if let Some(img) = self.shot_image.take() {
+            self.shot_write = Some(spawn_job(ctx, move || {
+                let [w, h] = img.size;
+                let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                for p in &img.pixels {
+                    ppm.extend_from_slice(&[p.r(), p.g(), p.b()]);
+                }
+                std::fs::write(path, ppm)
+            }));
         } else if self.ui_passes >= 3 && ctx.cumulative_frame_nr() >= 30 && self.shot_sent.is_none_or(|at| ctx.cumulative_frame_nr() > at + 60) {
             // A request made in a discarded pass can be lost, so ask again after a second of frames.
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
@@ -621,14 +669,20 @@ impl App {
     }
 }
 
+fn first_escape(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers, .. } if !modifiers.any())
+}
+
+fn focused_text_edit(ctx: &egui::Context) -> Option<egui::Id> {
+    ctx.memory(|m| m.focused()).filter(|id| egui::TextEdit::load_state(ctx, *id).is_some())
+}
+
 fn notify(title: &str, body: &str) {
     let esc = |t: &str| t.replace('\\', "").replace('"', "'");
     let script = format!("display notification \"{}\" with title \"leo\" subtitle \"{}\"", esc(body), esc(title));
-    if let Ok(mut child) = std::process::Command::new("osascript").args(["-e", &script]).spawn() {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("osascript").args(["-e", &script]).status();
+    });
 }
 
 impl App {
@@ -692,10 +746,19 @@ impl App {
         let want_awake = settings.keep_awake && !busy.is_empty();
         if want_awake && self.awake.is_none() {
             // caffeinate exits by itself if leo dies (-w), so it can never outlive us.
-            self.awake = std::process::Command::new("caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn().ok();
-        } else if !want_awake && let Some(mut c) = self.awake.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            let (stop, until_stopped) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if let Ok(mut child) =
+                    std::process::Command::new("caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn()
+                {
+                    let _ = until_stopped.recv();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            });
+            self.awake = Some(stop);
+        } else if !want_awake {
+            self.awake = None;
         }
         self.seen_busy = busy;
         self.seen_stopping = stopping;
@@ -713,5 +776,27 @@ mod tests {
         for &(chord, _) in SHORTCUTS {
             assert!(chords.insert(chord), "duplicate shortcut: {chord}");
         }
+    }
+
+    #[test]
+    fn escape_has_to_check_text_focus_before_egui_processes_input() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("focused-text");
+        let mut text = String::new();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text).id(id)).request_focus();
+        });
+        let escape = |repeat| egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(first_escape(&escape(false)));
+        assert!(!first_escape(&escape(true)));
+        assert_eq!(focused_text_edit(&ctx), Some(id));
+        let _ = ctx.run_ui(egui::RawInput { events: vec![escape(false)], ..Default::default() }, |_| {});
+        assert_eq!(focused_text_edit(&ctx), None);
     }
 }

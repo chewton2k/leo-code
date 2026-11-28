@@ -17,7 +17,7 @@ Arm 1 is the default (tool search on). Arm 2 sets `ENABLE_TOOL_SEARCH=false`, wh
 | c, ping control | 1 tool search on | 102,114 | 131 | 0.0030 | 3 | 1 | 4 | 2/2 |
 | c, ping control | 2 tool search off | 116,628 | 49 | 0.0029 | 2 | 1 | 4 | 2/2 |
 
-Breakdown for the same medians (cache read / cache creation, in tokens): a1 144,392 / 61,674; a2 107,881 / 25,779; b1 93,042 / 12,779; b2 107,886 / 12,298; c1 92,912 / 9,197; c2 107,861 / 8,763. The one failed correctness check (b, arm 1, rep 2) was scored by a strict id match and I did not keep the reply text, so I do not know if the answer was wrong or only worded oddly.
+Breakdown for the same medians (cache read / cache creation, in tokens): a1 144,392 / 61,674; a2 107,881 / 25,779; b1 93,042 / 12,779; b2 107,886 / 12,298; c1 92,912 / 9,197; c2 107,861 / 8,763. The original task b scorer counted integers anywhere in the reply. The only failure (arm 1, rep 2) could be a scoring artifact because that run did not retain replies. Future runs save the replies and score the final ID list.
 
 ## Share of input tokens that are tool results
 
@@ -27,11 +27,22 @@ I estimate this as total input on the task minus total input on the ping control
 - Task a, arm 1: about 50%. The model called `search_issues` three times (the fixture ignores the query, so each call returned the same 42.5 KB), and every earlier result is re-read from cache on each later turn. Part of that is wasted repeat calls, and part is tool-search overhead, so treat 50% as an upper bound.
 - Task b, both arms: about 3%. Twenty `get_issue` results total 4.3 KB, about 1,600 tokens. Haiku issued the 20 calls together in one turn, so the chain added almost no model calls and almost no re-reading.
 
-A wrapper can only remove the tool-result part of these numbers. So the headroom is roughly 13% to 50% of input tokens on a large-result task and about 3% on a chained task of small records.
+## Cost above the ping control
+
+Subtracting the median ping cost in each arm estimates the extra cost of each task, including output and cached and uncached input across turns. The share divides that difference by the task's median cost.
+
+| Task | Arm | Median cost above ping (USD) | Share of task cost |
+|---|---|---|---|
+| a | 1 | 0.01194 | 80% |
+| a | 2 | 0.00455 | 61% |
+| b | 1 | 0.00133 | 31% |
+| b | 2 | 0.00135 | 32% |
+
+Task a arm 2's mean cost was $0.06614, or $0.06322 (96%) above the control mean, driven by a $0.18352 outlier. The other three mean cost differences were $0.00960 (a1), $0.00134 (b1) and $0.00136 (b2). Task b already batched the 20 calls in one model turn. A wrapper could still reduce the per-call tool-use output and CLI turns. Relative to ping, task b added about 1,150–1,225 output tokens and 19 CLI-reported turns.
 
 ## Verdict
 
-Not yet. The gate in docs/code-mode-2.md is that a wrapped arm cuts cost by 25% or more against native on tasks A and B at equal pass rate, and costs at most 15% extra on C. I cannot test the wrapped arm, but the headroom already rules out half of it. On the chain task the result bytes are about 3% of input and the whole run costs under half a cent, so a wrapper cannot reach 25% there, and the model already batches the calls. On the large-result task there is real headroom, from about 13% in the clean one-call case up to about 50% when the model repeats the call, and that is the only place the gate could pass. Even there, the absolute saving on Haiku is under one cent per task, and the wrapper adds its own tool-search turn, which hurts the single-call control (about 100,000 tokens of fixed context dominate every run). I would not build the 400-line wrapper from this. The cheaper step is the `alwaysLoad` and `instructions` change to the `leo` server, which the doc already lists. Revisit the wrapper only if traffic shows leads regularly pulling results above about 10,000 tokens, or repeating large calls, and re-measure with an Opus or Sonnet lead, because Haiku's parallel calling may flatter the chain case.
+The wrapper remains deferred. The gate requires a 25% cost cut against native on tasks A and B at equal pass rate and at most 15% extra cost on C. Task b's cost above ping exceeds 25% in both arms, so these observations leave the gate open. The ping subtraction measures the full difference between tasks. A wrapped run is needed to learn what fraction the wrapper can remove, its own overhead, and its effect on correctness. [Wrapper experiment design](../docs/code-mode-2.md)
 
 ## Caveats
 

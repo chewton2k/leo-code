@@ -3,7 +3,7 @@
 //! the program's return value goes back into the agent's context.
 
 use crate::codex::codex_model;
-use crate::core::Core;
+use crate::core::{Core, TurnStart, usage_spent};
 use crate::graph;
 use crate::state::*;
 use rquickjs::{Context, Function, Runtime};
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub const MAX_DEPTH: u8 = 1;
-const DEFAULT_TIER: &str = "medium";
+pub(crate) const DEFAULT_TIER: &str = "medium";
 const RETURN_CAP: usize = 4000;
 const MIN_TASK: usize = 80;
 const TOUCHED_CAP: usize = 30;
@@ -22,9 +22,17 @@ const WAIT_RESERVE: Duration = Duration::from_secs(30);
 const PACK_CAP: usize = 6000;
 const GIT_TIMEOUT: Duration = Duration::from_secs(3);
 
+pub(crate) const CODEX_TIERS: [(&str, &str, &[&str]); 3] =
+    [("small", "small", &["luna", "terra"]), ("medium", "mid", &["sol"]), ("large", "top", &["astra"])];
+
+pub(crate) fn codex_tier_index(tier: &str) -> Option<usize> {
+    CODEX_TIERS.iter().position(|(name, _, _)| *name == tier)
+}
+
 #[derive(Default)]
 struct Coordination {
     keys: Mutex<HashMap<(String, String), String>>,
+    checkouts: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     approvals: Mutex<HashMap<String, HashSet<String>>>,
     /// Pack files of each running worker, for overlap prediction; dropped once the worker is final.
     packs: Mutex<HashMap<String, Vec<String>>>,
@@ -215,7 +223,8 @@ const API: &str = r#"declare const leo: {
   outline(path: string): Symbol[];
   /** Symbols whose name matches the query (exact, prefix, substring, then subsequence). limit defaults to 20. */
   symbols(query: string, limit?: number): Symbol[];
-  /** Whole-word occurrences of a name outside its definition lines. limit defaults to 20. */
+  /** Whole-word occurrences of a name outside its definition lines. limit defaults to 20.
+   *  Prints a warning if the scan runs out of its byte budget. */
   refs(name: string, limit?: number): { path: string; line: number; text: string }[];
   /** A compact map of the project: folders with file counts, then top-level symbols of central files. budget is characters (default 4000). */
   map(budget?: number): string;
@@ -271,25 +280,15 @@ fn use_claude_fallback(routed: Provider, forced: Option<Provider>, used_percent:
 
 /// The Codex model for a tier: the server's live pick, else the first listed id naming the tier.
 pub(crate) fn tier_model(tier: &str, live: String, listed: &[(String, String)]) -> String {
-    let names = match tier {
-        "small" => &["luna", "terra"][..],
-        "medium" => &["sol"][..],
-        "large" => &["astra"][..],
-        _ => unreachable!("tier validated by route"),
-    };
+    let (_, _, names) = CODEX_TIERS[codex_tier_index(tier).expect("tier validated by route")];
     if live != "default" {
         return live;
     }
     listed.iter().find(|(id, _)| names.iter().any(|name| id.contains(*name))).map(|(id, _)| id.clone()).unwrap_or(live)
 }
 
-fn codex_tier_model(core: &Core, tier: &str) -> String {
-    let class = match tier {
-        "small" => "small",
-        "medium" => "mid",
-        "large" => "top",
-        _ => unreachable!("tier validated by route"),
-    };
+pub(crate) fn codex_tier_model(core: &Core, tier: &str) -> String {
+    let (_, class, _) = CODEX_TIERS[codex_tier_index(tier).expect("tier validated by route")];
     let live = codex_model(core, class);
     tier_model(tier, live, &core.lock().codex_models)
 }
@@ -321,7 +320,11 @@ fn git_out(dir: &str, args: &[&str]) -> String {
     use std::io::Read;
     use std::process::{Command, Stdio};
     // No optional locks: a read-only digest must not take index.lock while a worker runs git itself.
-    let Ok(mut child) = Command::new("git").arg("--no-optional-locks").args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+    let Ok(mut child) = Command::new("git")
+        .arg("--no-optional-locks")
+        // A worker can write its worktree's git config; leo's own git must not run what it names.
+        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+        .args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
     else {
         return String::new();
     };
@@ -450,7 +453,7 @@ fn delegate(
     isolate: bool,
     scout: bool,
     pack: bool,
-) -> Result<(String, Vec<String>), HostError> {
+) -> Result<(String, Vec<String>, Option<TurnStart>), HostError> {
     if task.trim().is_empty() {
         return Err("task is empty".to_string().into());
     }
@@ -461,7 +464,6 @@ fn delegate(
     let tier = tier.as_str();
     route(tier, provider, "default")?;
     let key = key.map(|key| (parent.to_string(), key.to_string()));
-    // The index build and git run before the delegation lock, so slow work never serializes other leads.
     let repo = {
         let st = core.lock();
         st.thread(parent).and_then(|p| st.project(&p.project)).map(|p| p.path.clone()).unwrap_or_default()
@@ -469,94 +471,119 @@ fn delegate(
     let found = if pack && !repo.is_empty() { graph::relevant(&repo, task, 8) } else { vec![] };
     let stat = if found.is_empty() || isolate { String::new() } else { diff_stat(&repo, &[]) };
     let hints = if found.is_empty() { String::new() } else { context_pack(&repo, &found, &stat) };
-    let mut keys = coordination.keys.lock().unwrap();
-    let (project, repo, siblings) = {
-        let st = core.lock();
-        let p = st.thread(parent).ok_or_else(|| "parent thread is gone".to_string())?;
-        if p.is_worker() || p.depth >= MAX_DEPTH {
-            return Err(format!("workers cannot delegate further (depth limit {MAX_DEPTH})").into());
-        }
-        keys.retain(|_, id| st.thread(id).is_some_and(Thread::busy));
-        coordination.packs.lock().unwrap().retain(|id, _| st.thread(id).is_some_and(Thread::busy));
-        coordination.meta.lock().unwrap().retain(|id, _| st.thread(id).is_some());
-        // A read-only request never reuses a worker that can write, nor the reverse.
-        if let Some(worker) = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).filter(|w| w.scout == scout) {
-            let notice = provider
-                .filter(|p| !st.settings.prefs(*p).enabled)
-                .map(|p| format!("{} is disabled. Reusing the existing worker on {}.", p.name(), worker.provider.name()));
-            return Ok((worker.id.clone(), notice.into_iter().collect()));
-        }
-        let max_workers = st.settings.max_workers.max(1);
-        if st.children(parent).filter(|c| c.busy()).count() >= max_workers {
-            return Err(HostError {
-                message: format!("at most {max_workers} workers can run at once; wait for one first"),
-                retryable: true,
-            });
-        }
-        let busy = st.threads.iter().filter(|t| t.busy()).count();
-        let max_procs = st.settings.max_procs;
-        if busy >= max_procs {
-            return Err(HostError {
-                message: format!("leo is already running {busy} agents (limit {max_procs}); wait for one to finish"),
-                retryable: true,
-            });
-        }
-        // Isolated workers cannot collide with a shared-tree one, so only shared-tree siblings count.
-        let siblings: Vec<(String, String)> =
-            st.children(parent).filter(|c| c.busy() && c.cwd.is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
-        (p.project.clone(), st.project(&p.project).map(|p| p.path.clone()).unwrap_or_default(), siblings)
-    };
-    let (prov, model, effort, redirect) = worker_route(core, tier, provider)?;
-    let others: Vec<_> = {
-        let packs = coordination.packs.lock().unwrap();
-        siblings.into_iter().filter_map(|(id, name)| Some((name, packs.get(&id)?.clone()))).collect()
-    };
-    let overlap = if isolate || found.is_empty() { vec![] } else { predict_overlap(&graph::named_files(&repo, task), &found, &others) };
-    let child = core.new_thread(&project, prov, &model, Some(parent));
-    let worktree = if isolate {
-        let slug: String = core.lock().thread(&child).map(|t| t.name.chars().filter(char::is_ascii_alphanumeric).collect()).unwrap_or_default();
-        match crate::git::add_worktree(&repo, &format!("{slug}-{}", &child[..6])) {
-            Ok((path, _)) => Some(path),
-            Err(e) => {
-                core.delete_anyway(&child);
-                return Err(format!("could not create a worktree for this worker: {e}").into());
+    let named = if isolate || found.is_empty() { vec![] } else { graph::named_files(&repo, task) };
+    let mut worktree = None;
+    let result: Result<_, HostError> = (|| loop {
+        let mut keys = coordination.keys.lock().unwrap();
+        let (project, siblings) = {
+            let st = core.lock();
+            let p = st.thread(parent).ok_or_else(|| "parent thread is gone".to_string())?;
+            if p.is_worker() || p.depth >= MAX_DEPTH {
+                return Err(format!("workers cannot delegate further (depth limit {MAX_DEPTH})").into());
             }
+            keys.retain(|_, id| st.thread(id).is_some_and(Thread::busy));
+            coordination.packs.lock().unwrap().retain(|id, _| st.thread(id).is_some_and(Thread::busy));
+            coordination.meta.lock().unwrap().retain(|id, _| st.thread(id).is_some());
+            // A read-only request never reuses a worker that can write, nor the reverse.
+            if let Some(worker) = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).filter(|w| w.scout == scout) {
+                let notice = provider
+                    .filter(|p| !st.settings.prefs(*p).enabled)
+                    .map(|p| format!("{} is disabled. Reusing the existing worker on {}.", p.name(), worker.provider.name()));
+                return Ok((worker.id.clone(), notice.into_iter().collect(), None));
+            }
+            let max_workers = st.settings.max_workers.max(1);
+            if st.children(parent).filter(|c| c.busy()).count() >= max_workers {
+                return Err(HostError {
+                    message: format!("at most {max_workers} workers can run at once; wait for one first"),
+                    retryable: true,
+                });
+            }
+            let busy = st.threads.iter().filter(|t| t.busy()).count();
+            let max_procs = st.settings.max_procs;
+            if busy >= max_procs {
+                return Err(HostError {
+                    message: format!("leo is already running {busy} agents (limit {max_procs}); wait for one to finish"),
+                    retryable: true,
+                });
+            }
+            // Isolated workers cannot collide with a shared-tree one, so only shared-tree siblings count.
+            let siblings: Vec<(String, String)> =
+                st.children(parent).filter(|c| c.busy() && c.cwd.is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
+            (p.project.clone(), siblings)
+        };
+        let (prov, model, effort, redirect) = worker_route(core, tier, provider)?;
+        if isolate && worktree.is_none() {
+            // A checkout can run hooks. Check the key and limits again when it returns.
+            drop(keys);
+            // Checkouts in the same repo share .git/info/exclude.
+            let checkout = {
+                let mut checkouts = coordination.checkouts.lock().unwrap();
+                checkouts.retain(|_, lock| lock.strong_count() > 0);
+                let slot = checkouts.entry(repo.clone()).or_default();
+                slot.upgrade().unwrap_or_else(|| {
+                    let lock = Arc::new(Mutex::new(()));
+                    *slot = Arc::downgrade(&lock);
+                    lock
+                })
+            };
+            let _checkout = checkout.lock().unwrap();
+            let name = format!("worker-{}", uuid::Uuid::new_v4());
+            worktree = Some(crate::git::add_worktree(&repo, &name).map_err(|e| format!("could not create a worktree for this worker: {e}"))?);
+            continue;
         }
-    } else {
-        None
-    };
-    core.edit(&child, |t| {
-        t.effort = Some(effort.into());
-        t.tier = Some(tier.into());
-        t.cwd = worktree;
-        t.scout = scout;
-    });
-    core.log_event("delegate", parent, json!({"child": child, "provider": prov.name(), "tier": tier, "isolate": isolate}));
-    core.edit(parent, |t| {
-        let mut i = Item::new(Kind::Child { thread: child.clone() }, task.lines().next().unwrap_or(task));
-        i.detail = format!("{} · {tier}", prov.name());
-        t.items.push(i);
-    });
-    let mut meta = json!({"tier_source": tier_source});
-    let mut notices: Vec<String> = redirect.into_iter().collect();
-    if !found.is_empty() {
-        meta["pack_files"] = json!(found.iter().map(|f| &f.0).collect::<Vec<_>>());
-        coordination.packs.lock().unwrap().insert(child.clone(), found.iter().map(|f| f.0.clone()).collect());
+        let others: Vec<_> = {
+            let packs = coordination.packs.lock().unwrap();
+            siblings.into_iter().filter_map(|(id, name)| Some((name, packs.get(&id)?.clone()))).collect()
+        };
+        let overlap = if isolate || found.is_empty() { vec![] } else { predict_overlap(&named, &found, &others) };
+        let child = core.new_thread(&project, prov, &model, Some(parent));
+        core.edit(&child, |t| {
+            t.effort = Some(effort.into());
+            t.tier = Some(tier.into());
+            t.cwd = worktree.take().map(|(path, _)| path);
+            t.scout = scout;
+        });
+        core.log_event("delegate", parent, json!({"child": child, "provider": prov.name(), "tier": tier, "isolate": isolate}));
+        core.edit(parent, |t| {
+            let mut i = Item::new(Kind::Child { thread: child.clone() }, task.lines().next().unwrap_or(task));
+            i.detail = format!("{} · {tier}", prov.name());
+            t.items.push(i);
+        });
+        let mut meta = json!({"tier_source": tier_source});
+        let mut notices: Vec<String> = redirect.into_iter().collect();
+        if !found.is_empty() {
+            meta["pack_files"] = json!(found.iter().map(|f| &f.0).collect::<Vec<_>>());
+            coordination.packs.lock().unwrap().insert(child.clone(), found.iter().map(|f| f.0.clone()).collect());
+        }
+        if !overlap.is_empty() {
+            notices.push(format!("Predicted overlap with a running worker: {}. Consider isolate: true.", json!(overlap)));
+            meta["predicted_overlap"] = json!(overlap);
+            meta["suggestion"] = "isolate: true".into();
+        }
+        coordination.meta.lock().unwrap().insert(child.clone(), meta);
+        if let Some(note) = pack_note(&hints) {
+            core.edit(&child, |t| t.handoff = Some(note));
+        }
+        let start = core.prepare_send(&child, task, vec![]);
+        if let Some(key) = &key {
+            keys.insert(key.clone(), child.clone());
+        }
+        return Ok((child, notices, start));
+    })();
+    if let Some((path, branch)) = worktree {
+        let cleanup = crate::git::worktree_counts(&repo, &path).and_then(|counts| {
+            if counts != (0, 0) {
+                return Err("unlanded work in unused delegation worktree".into());
+            }
+            crate::git::remove_worktree(&repo, &path)
+        });
+        if let Err(error) = cleanup {
+            core.log_event("worktree_remove", parent, json!({"path": path, "error": error}));
+        } else {
+            git_out(&repo, &["branch", "--delete", "--", &branch]);
+        }
     }
-    if !overlap.is_empty() {
-        notices.push(format!("Predicted overlap with a running worker: {}. Consider isolate: true.", json!(overlap)));
-        meta["predicted_overlap"] = json!(overlap);
-        meta["suggestion"] = "isolate: true".into();
-    }
-    coordination.meta.lock().unwrap().insert(child.clone(), meta);
-    if let Some(note) = pack_note(&hints) {
-        core.edit(&child, |t| t.handoff = Some(note));
-    }
-    core.send(&child, task);
-    if let Some(key) = key {
-        keys.insert(key, child.clone());
-    }
-    Ok((child, notices))
+    result
 }
 
 fn worker_excerpt(text: &str, cap: usize) -> String {
@@ -589,11 +616,7 @@ fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
         Status::Cancelled => "cancelled",
     };
     let failure = (t.status == Status::Failed).then(|| t.items.iter().rev().find(|i| i.kind == Kind::Notice)).flatten();
-    let retryable = failure.is_some_and(|i| {
-        let reason = i.text.to_ascii_lowercase();
-        ["rate limit", "rate_limit", "usage limit", "usage_limit", "too many requests"].iter().any(|s| reason.contains(*s))
-            || reason.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "429")
-    });
+    let retryable = failure.is_some_and(|i| usage_spent(&i.text));
     let fin = t.final_text.as_deref().or(failure.map(|i| i.text.as_str())).map(|text| worker_excerpt(text, cap));
     let mut out = json!({"id": id, "name": t.name, "status": status, "final": fin, "retryable": retryable});
     let mut touched: Vec<String> = t.touched_paths.iter().take(TOUCHED_CAP).cloned().collect();
@@ -758,9 +781,19 @@ fn cap_return(mut text: String) -> String {
 
 /// Execute agent-written JavaScript with the `leo` API bound to the calling thread.
 pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String> {
+    run_with(core, thread, code, RUN_LIMIT, Core::launch_turn)
+}
+
+fn run_with(
+    core: &Arc<Core>,
+    thread: &str,
+    code: &str,
+    limit: Duration,
+    launch: impl Fn(&Arc<Core>, &str, TurnStart) + 'static,
+) -> Result<String, String> {
     let rt = Runtime::new().map_err(|e| e.to_string())?;
     rt.set_memory_limit(64 << 20);
-    let deadline = Instant::now() + RUN_LIMIT;
+    let deadline = Instant::now() + limit;
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
     let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
     let logs: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -797,7 +830,10 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
                 // LEO_NO_PACK turns default packs off for the bench/eval A/B.
                 let pack = v["pack"].as_bool().unwrap_or(std::env::var_os("LEO_NO_PACK").is_none());
                 let task = v["task"].as_str().unwrap_or_default();
-                let (id, notices) = delegate(&c, &shared, &t, task, tier, provider, v["key"].as_str(), isolate, scout, pack)?;
+                let (id, notices, start) = delegate(&c, &shared, &t, task, tier, provider, v["key"].as_str(), isolate, scout, pack)?;
+                if let Some(start) = start {
+                    launch(&c, &id, start);
+                }
                 for text in notices {
                     push_log(&l, &text);
                 }
@@ -866,10 +902,14 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
         )?;
         let r = root.clone();
         g.set("__map", host(Box::new(move |v| Ok(json!(graph::repo_map(&r()?, v.as_u64().map_or(4000, |b| b.clamp(500, 12000) as usize)))))))?;
+        let l = logs.clone();
         g.set(
             "__refs",
             host(Box::new(move |v| {
-                let hits = graph::refs(&root()?, v["name"].as_str().unwrap_or_default(), graph_limit(&v));
+                let (hits, cut) = graph::refs_truncated(&root()?, v["name"].as_str().unwrap_or_default(), graph_limit(&v));
+                if cut {
+                    push_log(&l, "leo.refs reached the scan byte limit. Some files were skipped.");
+                }
                 Ok(json!(hits.iter().map(|h| json!({"path": h.path, "line": h.line, "text": h.text})).collect::<Vec<_>>()))
             })),
         )?;
@@ -1043,17 +1083,105 @@ mod tests {
     #[test]
     fn first_message_carries_the_pack_for_both_providers() {
         let (c, _dir) = core();
-        let lead = parent(&c, 0);
-        let project = c.lock().thread(&lead).unwrap().project.clone();
+        let repo = repo(&[("src/lib.rs", "pub fn build_index() {}\n")]);
         for provider in [Provider::Claude, Provider::Codex] {
-            let worker = c.new_thread(&project, provider, "default", Some(&lead));
-            assert!(c.lock().thread(&worker).unwrap().is_worker());
-            let note = pack_note("- src/lib.rs (fn build_index)").unwrap();
-            c.edit(&worker, |t| t.handoff = Some(note.clone()));
-            assert_eq!(c.lock().thread(&worker).unwrap().handoff.as_deref(), Some(note.as_str()));
-            assert!(note.starts_with("Hints from leo") && note.ends_with("(fn build_index)"));
+            let lead = lead_in(&c, &repo);
+            let started = Arc::new(Mutex::new(None));
+            let captured = started.clone();
+            let code = format!("return leo.delegate({{task: '{TASK}', provider: '{}', pack: true}})", provider.name());
+            let id = run_with(&c, &lead, &code, RUN_LIMIT, move |_, id, start| {
+                *captured.lock().unwrap() = Some((id.to_string(), start));
+            })
+            .unwrap();
+            let (worker, (picked, _, prompt, _)) = started.lock().unwrap().take().unwrap();
+            assert_eq!((worker.as_str(), picked), (id.as_str(), provider));
+            assert!(prompt.starts_with("Hints from leo") && prompt.contains("src/lib.rs") && prompt.ends_with(TASK), "{prompt}");
+            let st = c.lock();
+            assert_eq!(st.thread(&id).unwrap().items.last().unwrap().text, TASK);
         }
         assert_eq!(pack_note(""), None);
+    }
+
+    #[test]
+    fn delegation_creates_and_reuses_an_isolated_worker_with_status_metadata() {
+        let (c, dir) = core();
+        let repo = repo(&[("src/lib.rs", "pub fn build_index() {}\n")]);
+        let lead = lead_in(&c, &repo);
+        assert!(c.mcp.set(Endpoint { port: 0, tokens: Mutex::default(), coordination: Arc::default(), dir: dir.0.join("mcp") }).is_ok());
+        let code = format!("return leo.delegate({{task: '{TASK}', tier: 'small', key: 'test', isolate: true, pack: true}})");
+        let launches = Arc::new(Mutex::new(0));
+        let dispatch = || {
+            let launches = launches.clone();
+            move |_: &Arc<Core>, _: &str, _: TurnStart| *launches.lock().unwrap() += 1
+        };
+        let id = run_with(&c, &lead, &code, RUN_LIMIT, dispatch()).unwrap();
+        assert_eq!(run_with(&c, &lead, &code, RUN_LIMIT, dispatch()).unwrap(), id);
+        assert_eq!(*launches.lock().unwrap(), 1);
+        let out: Value = serde_json::from_str(&run(&c, &lead, &format!("return leo.status('{id}')")).unwrap()).unwrap();
+        assert_eq!(out["status"], "running");
+        assert_eq!(out["tier_source"], "explicit");
+        assert_eq!(out["pack_files"], json!(["src/lib.rs"]));
+        assert!(out["branch"].as_str().unwrap().starts_with("leo/"));
+        let st = c.lock();
+        let child = st.thread(&id).unwrap();
+        assert_eq!(child.parent.as_deref(), Some(lead.as_str()));
+        assert!(std::path::Path::new(child.cwd.as_ref().unwrap()).join("src/lib.rs").is_file());
+    }
+
+    #[test]
+    fn checkout_hook_does_not_hold_the_global_delegation_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (c, _dir) = core();
+        let repo = repo(&[("src/lib.rs", "pub fn build_index() {}\n")]);
+        let hooks = repo.0.join(".git/hooks");
+        assert!(std::process::Command::new("git").args(["config", "core.hooksPath"]).arg(&hooks).current_dir(&repo.0).status().unwrap().success());
+        let hook = hooks.join("post-checkout");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let ready = repo.0.join(".git/delegate-ready");
+        let release = repo.0.join(".git/delegate-release");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\ncd ../../.. || exit 1\ntouch .git/delegate-ready\ni=0\nwhile [ ! -f .git/delegate-release ] && [ \"$i\" -lt 100 ]; do\n  sleep 0.05\n  i=$((i + 1))\ndone\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lead = lead_in(&c, &repo);
+        let coordination = Coordination::default();
+        std::thread::scope(|scope| {
+            let isolated = scope.spawn(|| delegate(&c, &coordination, &lead, TASK, None, None, None, true, false, false));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() {
+                assert!(Instant::now() < deadline, "checkout hook did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let unlocked = coordination.keys.try_lock().is_ok();
+            std::fs::write(&release, []).unwrap();
+            assert!(unlocked, "the post-checkout hook ran under the delegation lock");
+            assert!(isolated.join().unwrap().unwrap().2.is_some());
+        });
+    }
+
+    #[test]
+    fn sandbox_limits_memory_execution_time_and_print_output() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let alloc = run(&c, &lead, "return Array.from({length: 80}, () => new ArrayBuffer(1048576)).length").unwrap_err();
+        assert!(alloc.contains("out of memory"), "{alloc}");
+        let timeout = run_with(
+            &c,
+            &lead,
+            "const until = Date.now() + 1000; while (Date.now() < until) {} return 'finished';",
+            Duration::from_millis(100),
+            |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(timeout.contains("interrupted"), "{timeout}");
+        let printed = run(&c, &lead, "for (let i = 0; i < 100; i++) print('é'.repeat(1000)); return 'tail'").unwrap();
+        assert!(printed.starts_with('é') && printed.len() <= RETURN_CAP && printed.contains("truncated"));
+        let logs = Mutex::new(vec![]);
+        push_log(&logs, &"x".repeat(RETURN_CAP + 1));
+        assert_eq!(logs.lock().unwrap()[0].len(), RETURN_CAP - 1);
     }
 
     #[test]
@@ -1291,7 +1419,7 @@ mod tests {
         }
         c.edit(&worker, |t| {
             t.status = Status::Failed;
-            t.items.push(Item::new(Kind::Notice, "usage_limit_reached"));
+            t.items.push(Item::new(Kind::Notice, "You've hit your limit · resets 3pm"));
         });
         assert_eq!(run(&c, &t, &format!("return leo.status('{worker}').retryable")).unwrap(), "true");
     }
@@ -1474,7 +1602,7 @@ mod tests {
     }
 
     #[test]
-    fn http_rejects_revoked_token() {
+    fn http_accepts_valid_tokens_and_rejects_revoked_tokens() {
         let (c, _dir) = core();
         let dir = TestDir::new();
         start(&c, dir.0.clone()).unwrap();
@@ -1491,11 +1619,18 @@ mod tests {
         assert_eq!(endpoint.thread_for(Some(&format!("Bearer {other_token}"))).as_deref(), Some("other"));
         let port = endpoint.port;
         use std::io::{Read, Write};
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
-        write!(s, "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
-        assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+        let request = |token: &str| {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(stream, "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut out = String::new();
+            stream.read_to_string(&mut out).unwrap();
+            out
+        };
+        let revoked = request(&token);
+        assert!(revoked.starts_with("HTTP/1.1 401"), "{revoked}");
+        let valid = request(&other_token);
+        assert!(valid.starts_with("HTTP/1.1 200") && valid.contains(r#""name":"leo_run""#), "{valid}");
     }
 }

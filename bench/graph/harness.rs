@@ -334,7 +334,7 @@ fn wilson(k: usize, n: usize) -> String {
     let d = 1.0 + z * z / nf;
     let c = (p + z * z / (2.0 * nf)) / d;
     let h = z * (p * (1.0 - p) / nf + z * z / (4.0 * nf * nf)).sqrt() / d;
-    format!("{k}/{n} = {:.0}% [{:.0}-{:.0}]", p * 100.0, (c - h) * 100.0, (c + h) * 100.0)
+    format!("{k}/{n} = {:.0}% [{:.0}-{:.0}]", p * 100.0, ((c - h) * 100.0).max(0.0), ((c + h) * 100.0).min(100.0))
 }
 
 fn summarize(out: &str) {
@@ -407,6 +407,7 @@ fn summarize(out: &str) {
     }
     println!("\nQueries returning no result (timing of an empty result is not comparable):\n\n{}", if bad.is_empty() { "none\n".to_string() } else { bad });
     println!("### 3. relevant() accuracy (rank of the defining file; hit rates with Wilson 95% CI)\n");
+    println!("Name tasks quote the indexed symbol name. Doc tasks draw words from its comments or docstring, which can overlap the first documentation line indexed by graph.rs.\n");
     println!("| corpus | candidates | name tasks top-1 | name tasks top-5 | name tasks top-20 | doc tasks top-1 | doc tasks top-5 | doc tasks top-20 |");
     println!("|---|---|---|---|---|---|---|---|");
     let (mut tot, mut totd) = ([0usize; 4], [0usize; 4]);

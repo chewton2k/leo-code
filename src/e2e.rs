@@ -41,7 +41,7 @@ fn run(e: &Env, provider: Provider, model: &str, prompt: &str) -> (String, Threa
     let done = e.core.wait_until(Duration::from_secs(400), |st| st.thread(&t).is_some_and(|x| !x.busy()));
     let (th, kids) = {
         let st = e.core.lock();
-        let kids: Vec<_> = st.children(&t).map(|c| (c.status, c.provider, c.items.iter().rev().take(4).map(|i| format!("{:?}: {}", i.kind, i.text)).collect::<Vec<_>>())).collect();
+        let kids: Vec<_> = st.children(&t).map(|c| (c.status, c.provider, c.items.iter().rev().take(4).map(|i| format!("{:?}: {} | {}", i.kind, i.text, i.detail.chars().take(300).collect::<String>())).collect::<Vec<_>>())).collect();
         (st.thread(&t).unwrap().clone(), kids)
     };
     assert!(done, "turn did not finish: {:?}\nworkers: {kids:#?}", th.items.iter().map(|i| &i.text).collect::<Vec<_>>());

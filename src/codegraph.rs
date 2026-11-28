@@ -16,8 +16,7 @@ pub fn installed() -> bool {
     binary().is_some()
 }
 
-/// The server serves the agent's working directory, so it needs no project argument.
-pub fn mcp_server(settings: &crate::state::Settings, _project_dir: &str, worker: bool) -> Option<serde_json::Value> {
+pub fn mcp_server(settings: &crate::state::Settings, worker: bool) -> Option<serde_json::Value> {
     decide(&settings.code_graph, worker, binary())
 }
 

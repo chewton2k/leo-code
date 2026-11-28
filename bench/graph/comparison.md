@@ -1,6 +1,8 @@
 # graph.rs benchmark: before vs after the refactor
 
-Before: `bench_before/results.md` (graph.rs sha256 8060a0a736e86136, run 2026-11-28T13:18Z). After: `results.md` in this directory (graph.rs sha256 43a5b1a5743b28f1, run 2026-11-28T13:27Z, from `bash bench/graph/run.sh`). Same machine (Apple M3 Pro), same rustc, same harness metrics (5 fresh processes per corpus, 3 for scale, 20 fixed queries per op per run). "Before" is the previous run's numbers, which are not stored in the repo.
+**Historical comparison from 2026-11-28.** The two runs compared here used graph.rs snapshots 8060a0a736e86136 at 13:18Z and 43a5b1a5743b28f1 at 13:27Z. The 13:32:48Z run (5a1df3370c4e62c1) superseded both and reports different accuracy and timings. [Current results](results.md)
+
+Both runs used the same Apple M3 Pro, rustc and harness metrics (5 fresh processes per corpus, 3 for scale, and 20 fixed queries per operation per run). The original before and after reports are unavailable in this directory.
 
 ## Corpora and commits
 
@@ -43,17 +45,17 @@ Format: before -> after (change). Lower is better.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | leo-code | 28/30 = 93% [79-98] | 17/30 = 57% [39-73] | -37 | 30/30 = 100% [89-100] | 28/30 = 93% [79-98] | -7 | 6/10 = 60% [31-83] | 3/10 = 30% [11-60] | -30 | 7/10 = 70% [40-89] | 6/10 = 60% [31-83] | -10 |
 | egui | 25/30 = 83% [66-93] | 16/30 = 53% [36-70] | -30 | 30/30 = 100% [89-100] | 26/30 = 87% [70-95] | -13 | 2/10 = 20% [6-51] | 3/10 = 30% [11-60] | +10 | 4/10 = 40% [17-69] | 4/10 = 40% [17-69] | +0 |
-| t3code | 15/30 = 50% [33-67] | 6/30 = 20% [10-37] | -30 | 23/30 = 77% [59-88] | 12/30 = 40% [25-58] | -37 | 0/10 = 0% [-0-28] | 0/10 = 0% [-0-28] | +0 | 2/10 = 20% [6-51] | 0/10 = 0% [-0-28] | -20 |
+| t3code | 15/30 = 50% [33-67] | 6/30 = 20% [10-37] | -30 | 23/30 = 77% [59-88] | 12/30 = 40% [25-58] | -37 | 0/10 = 0% [0-28] | 0/10 = 0% [0-28] | +0 | 2/10 = 20% [6-51] | 0/10 = 0% [0-28] | -20 |
 | django | 8/30 = 27% [14-44] | 9/30 = 30% [17-48] | +3 | 23/30 = 77% [59-88] | 14/30 = 47% [30-64] | -30 | 1/10 = 10% [2-40] | 1/10 = 10% [2-40] | +0 | 3/10 = 30% [11-60] | 2/10 = 20% [6-51] | -10 |
-| cobra | 22/30 = 73% [56-86] | 15/30 = 50% [33-67] | -23 | 30/30 = 100% [89-100] | 28/30 = 93% [79-98] | -7 | 4/10 = 40% [17-69] | 0/10 = 0% [-0-28] | -40 | 8/10 = 80% [49-94] | 2/10 = 20% [6-51] | -60 |
-| hugo | 18/30 = 60% [42-75] | 10/30 = 33% [19-51] | -27 | 27/30 = 90% [74-97] | 16/30 = 53% [36-70] | -37 | 2/10 = 20% [6-51] | 0/10 = 0% [-0-28] | -20 | 2/10 = 20% [6-51] | 2/10 = 20% [6-51] | +0 |
-| redis | 16/30 = 53% [36-70] | 12/30 = 40% [25-58] | -13 | 22/30 = 73% [56-86] | 14/30 = 47% [30-64] | -27 | 1/10 = 10% [2-40] | 0/10 = 0% [-0-28] | -10 | 3/10 = 30% [11-60] | 1/10 = 10% [2-40] | -20 |
+| cobra | 22/30 = 73% [56-86] | 15/30 = 50% [33-67] | -23 | 30/30 = 100% [89-100] | 28/30 = 93% [79-98] | -7 | 4/10 = 40% [17-69] | 0/10 = 0% [0-28] | -40 | 8/10 = 80% [49-94] | 2/10 = 20% [6-51] | -60 |
+| hugo | 18/30 = 60% [42-75] | 10/30 = 33% [19-51] | -27 | 27/30 = 90% [74-97] | 16/30 = 53% [36-70] | -37 | 2/10 = 20% [6-51] | 0/10 = 0% [0-28] | -20 | 2/10 = 20% [6-51] | 2/10 = 20% [6-51] | +0 |
+| redis | 16/30 = 53% [36-70] | 12/30 = 40% [25-58] | -13 | 22/30 = 73% [56-86] | 14/30 = 47% [30-64] | -27 | 1/10 = 10% [2-40] | 0/10 = 0% [0-28] | -10 | 3/10 = 30% [11-60] | 1/10 = 10% [2-40] | -20 |
 | **all** | 132/210 = 63% [56-69] | 85/210 = 40% [34-47] | -22 | 185/210 = 88% [83-92] | 138/210 = 66% [59-72] | -22 | 16/70 = 23% [15-34] | 7/70 = 10% [5-19] | -13 | 29/70 = 41% [31-53] | 17/70 = 24% [16-35] | -17 |
 
 
 ## Paired check of relevant() (same tasks, new code)
 
-The task generator picks tasks by shuffling the candidate list. Because the new index yields different candidates, the new run's 280 tasks barely overlap the old run's (2 of 210 name tasks match). So the table above compares different task samples. To remove that doubt I replayed the old run's exact tasks (from the committed relevant_tasks.tsv, whose ranks reproduce the old totals 132/185/16/29) against the new `relevant()` on the same pinned corpora. leo-code is excluded (old snapshot not recoverable), so n = 180 name and 60 doc tasks; "before" is taken from the old per-corpus table over the same six corpora.
+The task generator picks tasks by shuffling the candidate list. Because the new index yields different candidates, the new run's 280 tasks barely overlap the old run's (2 of 210 name tasks match). So the table above compares different task samples. To remove that doubt I replayed the old run's exact tasks (from the then-current relevant_tasks.tsv, whose ranks reproduce the old totals 132/185/16/29) against the new `relevant()` on the same pinned corpora. leo-code is excluded (old snapshot not recoverable), so n = 180 name and 60 doc tasks; "before" is taken from the old per-corpus table over the same six corpora.
 
 | metric | before | after (same tasks) | pp |
 |---|---|---|---|
@@ -62,21 +64,4 @@ The task generator picks tasks by shuffling the candidate list. Because the new 
 | doc top-1 | 10/60 = 17% [9-28] | 3/60 = 5% [2-14] | -12 |
 | doc top-5 | 22/60 = 37% [26-49] | 10/60 = 17% [9-28] | -20 |
 
-The drop is real and not a sampling artifact. Replay was a throwaway harness copy; it is not in the repo.
-
-## Summary
-
-Improved:
-- Warm latency is 77 to 100% lower on every op and corpus. `outline` is now O(1) (0.03 to 0.06 ms, -99/-100%). `symbols`, `repo_map`, `touch_symbols` are down 88 to 99% (t3code `symbols` 252 -> 13 ms; scale 466 -> 19 ms). `refs` (reads file contents) is down 77 to 95% but still the slowest op: t3code 236 ms, scale 274 ms. `relevant` is down 88 to 96% (t3code 393 -> 35 ms). Cause: queries no longer re-run `git ls-files` plus a stat of every file (`list()` alone is unchanged at about 7 / 71 / 142 / 327 ms for small / django / t3code / scale).
-- Peak RSS after cold build is 12 to 39% lower on the large corpora (t3code 114 -> 69 MB, scale 138 -> 84 MB, django 19 -> 13 MB). Part of this is the 20 to 25% fewer symbols; per symbol it is also smaller (t3code 0.35 -> 0.29 KB/symbol).
-
-Regressed:
-- **Cold index build is slower** on most corpora: t3code 717 -> 1004 ms (+40%), scale 1071 -> 1533 ms (+43%, p95 1708 -> 2503 ms), redis 54 -> 77 ms (+41%), cobra +22%, egui +15%, django +3%, hugo flat. The "under 2 s for 20k files" target still passes (scale extrapolates to 687 ms for 20k files, measured 1533 ms for 44.6k files), but the scale p95 (2.5 s from 3 runs) is now above 2 s. Run-to-run noise is visible (load averages 3.1 before, 4.0 after at start), but a 40% shift on the two largest corpora with 5 runs and tight after-spread (t3code 1004 / 1072) is larger than noise.
-- **`relevant()` accuracy dropped.** Overall name tasks top-1 63% -> 40% (-22 pp), top-5 88% -> 66% (-22 pp), top-20 100% -> 80%; doc tasks top-1 23% -> 10%, top-5 41% -> 24%. Paired on identical tasks: name top-1 -24 pp, top-5 -32 pp, doc top-5 -20 pp. The worst hits are top-5 on t3code (77% -> 40%), django (77% -> 47%), hugo (90% -> 53%) and redis (73% -> 47%), and top-20 on t3code and django now misses 43 to 50% of name tasks. Only django name top-1 (+3 pp) and egui doc top-1 (+10 pp) did not fall; all other cells fell or stayed flat.
-
-Anomalies:
-- The accuracy loss is the main one: a refactor meant to cut latency and memory made the ranking materially worse. Name tasks are the case where the query contains the symbol's exact name, so a drop to 53% top-5 on hugo means the defining file often fails to surface at all. Likely suspects are the fewer indexed symbols (nested or non-top-level symbols dropped) and the ranking change, but this was not investigated here (src/ is out of scope).
-- repo_map line counts moved (leo-code 159 -> 196, django 201 -> 160, hugo 207 -> 176) while chars stay 5.9 to 6.0k, i.e. the budget is spent on different content.
-- The share of `refs` queries with no result shifted (leo-code 50 -> 35%, cobra 75 -> 40%, django 50 -> 45%, hugo 35 -> 30%, egui 5 -> 15%) because the sampled names come from a different symbol set; `refs` latency on those queries is not strictly comparable.
-- bench/graph/notes.md was not regenerated: its "Findings" text (warm calls not O(1), `relevant` costs 393 ms) and pass/fail numbers (717 ms, 114 MB) describe the old run and are now stale; they are appended to results.md as-is.
-- run.sh overwrote commits.tsv with the new leo-code snapshot hash; pinned third-party commits are unchanged.
+The one-off replay harness is unavailable in this directory.

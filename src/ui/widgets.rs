@@ -101,7 +101,13 @@ pub(super) fn compact(n: u64) -> String {
     } else {
         (n as f64 / 1e6, "M")
     };
-    if v >= 100.0 { format!("{v:.0}{u}") } else { format!("{v:.1}{u}") }
+    if (v * 10.0).round() >= 1000.0 { format!("{v:.0}{u}") } else { format!("{v:.1}{u}") }
+}
+
+pub(super) fn tilde(path: &str, home: &str) -> String {
+    path.strip_prefix(home.trim_end_matches('/'))
+        .filter(|rest| !home.is_empty() && (rest.is_empty() || rest.starts_with('/')))
+        .map_or_else(|| path.to_owned(), |rest| format!("~{rest}"))
 }
 
 /// Local clock time of a unix timestamp, e.g. "3:10 pm", with a weekday when it is over 18 hours away.
@@ -125,9 +131,10 @@ pub(super) fn tag(s: &str) -> RichText {
 }
 
 /// A full-width 32px row; returns the click response.
-pub(super) fn row(ui: &mut Ui, selected: bool, indent: f32, content: impl FnOnce(&mut Ui)) -> egui::Response {
+pub(super) fn row(ui: &mut Ui, label: &str, selected: bool, indent: f32, content: impl FnOnce(&mut Ui)) -> egui::Response {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, resp.enabled(), selected, label));
     let bg = if selected {
         p().soft()
     } else if resp.hovered() {
@@ -137,7 +144,7 @@ pub(super) fn row(ui: &mut Ui, selected: bool, indent: f32, content: impl FnOnce
     };
     ui.painter().rect_filled(rect, 8, bg);
     if resp.has_focus() {
-        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().agent), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
     }
     let inner = rect.shrink2(egui::vec2(8.0, 0.0)).with_min_x(rect.min.x + 8.0 + indent);
     let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
@@ -147,18 +154,19 @@ pub(super) fn row(ui: &mut Ui, selected: bool, indent: f32, content: impl FnOnce
 }
 
 /// An on/off switch: a small track and knob, ink when on.
-pub(super) fn switch(ui: &mut Ui, on: &mut bool) -> bool {
+pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 22.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
     }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, resp.enabled(), *on, label));
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.24);
     let track = if *on { p().text } else { p().tint };
     ui.painter().rect_filled(rect, 11, track);
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
     ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, if *on { p().page } else { p().muted });
     if resp.has_focus() {
-        ui.painter().rect_stroke(rect.expand(2.0), 13, Stroke::new(2.0, p().agent), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(rect.expand(2.0), 13, Stroke::new(2.0, p().text), egui::StrokeKind::Outside);
     }
     resp.clicked()
 }
@@ -188,13 +196,35 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
         ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, 26.0)), 8, p().raised);
     }
     for (i, (v, label)) in options.iter().enumerate() {
+        hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, *label));
         let color = if *v == *value || hits[i].hovered() { p().text } else { p().muted };
         ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
         if hits[i].has_focus() {
-            ui.painter().rect_stroke(segs[i], 8, Stroke::new(2.0, p().agent), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(segs[i], 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_switches_precision_at_the_rounded_boundary() {
+        assert_eq!(compact(99_949), "99.9k");
+        assert_eq!(compact(99_950), "100k");
+        assert_eq!(compact(99_950_000), "100M");
+        assert_eq!(compact(100_500), "100k");
+    }
+
+    #[test]
+    fn tilde_requires_a_home_directory_boundary() {
+        assert_eq!(tilde("/Users/bob", "/Users/bob"), "~");
+        assert_eq!(tilde("/Users/bob/src", "/Users/bob/"), "~/src");
+        assert_eq!(tilde("/Users/bob2/src", "/Users/bob"), "/Users/bob2/src");
+        assert_eq!(tilde("/Users/bob/src", ""), "/Users/bob/src");
+    }
 }
 
 /// A titled group of settings: one lifted panel, rows split by hairlines.

@@ -1,11 +1,12 @@
 use crate::state::{Item, Kind, State};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LOG_DAYS: u64 = 7;
@@ -20,7 +21,7 @@ enum Job {
     Flush(mpsc::Sender<()>),
 }
 
-/// Keep only the last queued write of each file; a flush ends the batch so it still covers every write before it.
+/// A full write supersedes earlier writes and splices for its file within the batch.
 fn coalesce(batch: Vec<Job>) -> Vec<Job> {
     let mut last = HashMap::new();
     for (i, job) in batch.iter().enumerate() {
@@ -28,7 +29,25 @@ fn coalesce(batch: Vec<Job>) -> Vec<Job> {
             last.insert(path.clone(), i);
         }
     }
-    batch.into_iter().enumerate().filter(|(i, job)| !matches!(job, Job::Write(path, _) if last[path] != *i)).map(|(_, job)| job).collect()
+    batch
+        .into_iter()
+        .enumerate()
+        .filter(|(i, job)| !matches!(job, Job::Write(path, _) | Job::Splice(path, _, _) if last.get(path).is_some_and(|end| i < end)))
+        .map(|(_, job)| job)
+        .collect()
+}
+
+fn splice(path: &Path, keep: u64, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = fs::OpenOptions::new().write(true).open(path)?;
+    let len = f.metadata()?.len();
+    if len < keep {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "transcript prefix is missing"));
+    }
+    if len > keep {
+        f.set_len(keep)?;
+    }
+    f.seek(SeekFrom::Start(keep))?;
+    f.write_all(bytes)
 }
 
 fn now_ms() -> u64 {
@@ -95,8 +114,9 @@ fn feed(h: &mut DefaultHasher, i: &Item) {
 pub struct Store {
     dir: PathBuf,
     tx: mpsc::Sender<Job>,
-    /// Thread -> its finished prefix on disk. Locked innermost.
-    disk: Mutex<HashMap<String, Disk>>,
+    /// Transcript path -> its finished prefix after queued writes. Locked innermost.
+    disk: Arc<Mutex<HashMap<PathBuf, Disk>>>,
+    meta_blocked: AtomicBool,
 }
 
 impl Store {
@@ -113,7 +133,10 @@ impl Store {
         }
         let (tx, rx) = mpsc::channel();
         let root = dir.clone();
+        let disk = Arc::new(Mutex::new(HashMap::new()));
+        let writer_disk = Arc::clone(&disk);
         std::thread::spawn(move || {
+            let mut failed = HashSet::new();
             while let Ok(first) = rx.recv() {
                 let mut batch = vec![first];
                 while !matches!(batch.last(), Some(Job::Flush(_))) {
@@ -121,35 +144,46 @@ impl Store {
                     batch.push(job);
                 }
                 for job in coalesce(batch) {
-                    match job {
+                    let (path, result) = match job {
                         Job::Write(path, bytes) => {
-                            if let Err(e) = atomic_write(&path, &bytes) {
-                                eprintln!("leo: could not save {}: {e}", path.display());
-                                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-                                let ms = now_ms();
-                                append(&log_path(&root, ms), &log_line(ms, "store_error", "", json!({"file": name, "error": e})));
-                            }
+                            failed.remove(&path);
+                            let result = atomic_write(&path, &bytes);
+                            (path, result)
                         }
-                        Job::Append(path, bytes) => append(&path, &bytes),
                         Job::Splice(path, keep, bytes) => {
-                            if let Ok(mut f) = fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path) {
-                                if f.metadata().is_ok_and(|m| m.len() > keep) {
-                                    let _ = f.set_len(keep);
-                                }
-                                let _ = f.seek(SeekFrom::End(0)).and_then(|_| f.write_all(&bytes));
+                            // Already queued splices still depend on the failed write.
+                            if failed.contains(&path) {
+                                continue;
                             }
+                            let result = splice(&path, keep, &bytes).map_err(|e| e.to_string());
+                            (path, result)
+                        }
+                        Job::Append(path, bytes) => {
+                            append(&path, &bytes);
+                            continue;
                         }
                         Job::Remove(path) => {
                             let _ = fs::remove_file(&path);
+                            failed.remove(&path);
+                            continue;
                         }
                         Job::Flush(done) => {
                             let _ = done.send(());
+                            continue;
                         }
+                    };
+                    if let Err(e) = result {
+                        writer_disk.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+                        eprintln!("leo: could not save {}: {e}", path.display());
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                        let ms = now_ms();
+                        append(&log_path(&root, ms), &log_line(ms, "store_error", "", json!({"file": name, "error": e})));
+                        failed.insert(path);
                     }
                 }
             }
         });
-        Store { dir, tx, disk: Mutex::new(HashMap::new()) }
+        Store { dir, tx, disk, meta_blocked: AtomicBool::new(false) }
     }
 
     /// One event line in today's `logs/leo-YYYYMMDD.jsonl`. Never pass prompt text or tokens.
@@ -195,25 +229,35 @@ impl Store {
         }
     }
 
-    /// Thread metadata only; transcripts load on demand with `read_items`. A damaged state.json
-    /// is never silently replaced: it is set aside and the last good copy is used instead.
+    /// Thread metadata only; transcripts load on demand with `read_items`. If state.json fails
+    /// to load, preserve it and try the last good copy.
     pub fn load(&self) -> State {
         let path = self.dir.join("state.json");
-        let Ok(bytes) = fs::read(&path) else { return State::default() };
-        if let Ok(st) = serde_json::from_slice(&bytes) {
-            return st;
-        }
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        self.log("store_error", "", json!({"file": "state.json", "error": "damaged"}));
-        let kept = self.dir.join(format!("state.damaged-{stamp}.json"));
-        let _ = fs::rename(&path, &kept);
+        let (problem, error) = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(st) => return st,
+                Err(e) => ("damaged", e.to_string()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return State::default(),
+            Err(e) => ("unreadable", e.to_string()),
+        };
+        let kept = self.dir.join(format!("state.{problem}-{}-{}.json", now_ms() / 1000, uuid::Uuid::new_v4()));
+        self.log("store_error", "", json!({"file": "state.json", "error": error}));
+        let notice = match fs::rename(&path, &kept) {
+            Ok(()) => {
+                eprintln!("leo: {} was {problem} ({error}) and was set aside as {}", path.display(), kept.display());
+                format!("Your saved state was {problem} and was set aside as {}.", kept.display())
+            }
+            Err(e) => {
+                self.meta_blocked.store(true, Ordering::Relaxed);
+                eprintln!("leo: {} was {problem} ({error}) and could not be moved: {e}", path.display());
+                format!("Your saved state was {problem} and could not be moved. Saving state is disabled for this session.")
+            }
+        };
         let backup = fs::read(self.dir.join("state.json.bak")).ok().and_then(|b| serde_json::from_slice::<State>(&b).ok());
+        let recovery = if backup.is_some() { "leo restored the last good copy." } else { "leo started fresh." };
         let mut st = backup.unwrap_or_default();
-        st.notice = Some(format!(
-            "Your saved state was damaged and was set aside as {}. leo {}",
-            kept.display(),
-            if st.projects.is_empty() { "started fresh." } else { "restored the last good copy." }
-        ));
+        st.notice = Some(format!("{notice} {recovery}"));
         st
     }
 
@@ -247,7 +291,9 @@ impl Store {
     }
 
     pub fn save_meta(&self, st: &State) {
-        if let Ok(bytes) = serde_json::to_vec(st) {
+        if !self.meta_blocked.load(Ordering::Relaxed)
+            && let Ok(bytes) = serde_json::to_vec(st)
+        {
             let _ = self.tx.send(Job::Write(self.dir.join("state.json"), bytes));
         }
     }
@@ -255,11 +301,12 @@ impl Store {
     /// Rewrites the file only when a finished item changed; otherwise keeps the finished prefix and
     /// replaces just the in-flight tail after it, so a long transcript is not rewritten every checkpoint.
     pub fn save_items(&self, thread: &str, items: &[Item]) {
+        let path = self.thread_path(thread);
         let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         let done = items.iter().take_while(|i| settled(i)).count();
         let mut h = DefaultHasher::new();
         let keep = disk
-            .get(thread)
+            .get(&path)
             .filter(|d| {
                 d.count <= done && {
                     items[..d.count].iter().for_each(|i| feed(&mut h, i));
@@ -282,14 +329,13 @@ impl Store {
                 bytes += line.len() as u64 + 1;
             }
         }
-        disk.insert(thread.to_string(), Disk { count: done, bytes, hash: h.finish() });
-        let path = self.thread_path(thread);
+        disk.insert(path.clone(), Disk { count: done, bytes, hash: h.finish() });
         let _ = self.tx.send(if keep.is_some() { Job::Splice(path, offset, out) } else { Job::Write(path, out) });
     }
 
     /// The next save of this thread rewrites its file (its transcript was dropped from memory and reloaded).
     pub fn forget(&self, thread: &str) {
-        self.disk.lock().unwrap_or_else(|e| e.into_inner()).remove(thread);
+        self.disk.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.thread_path(thread));
     }
 
     /// Queued behind any pending write of the same file, so the delete wins.
@@ -321,47 +367,124 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::tests::TestDir;
     use crate::state::*;
+
+    fn open(dir: &TestDir) -> Store {
+        Store::open(PathBuf::from(dir.file("scratch", b"")).with_file_name("data"))
+    }
 
     #[test]
     fn damaged_state_is_kept_and_backup_restored() {
-        let dir = std::env::temp_dir().join(format!("leo-damaged-{}", uuid::Uuid::new_v4()));
-        let store = Store::open(dir.clone());
+        let dir = TestDir::new();
+        let store = open(&dir);
         let mut st = State::default();
         st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false });
         store.save_meta(&st);
         store.flush();
         store.save_meta(&st); // second write leaves a .bak of the first
         store.flush();
-        fs::write(dir.join("state.json"), b"{ not json").unwrap();
+        fs::write(store.dir.join("state.json"), b"{ not json").unwrap();
         let back = store.load();
+        store.flush();
         assert_eq!(back.projects.len(), 1, "restored from backup");
         assert!(back.notice.as_deref().unwrap_or("").contains("damaged"));
-        assert!(fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("state.damaged-")));
-        fs::remove_dir_all(dir).unwrap();
+        assert!(fs::read_dir(&store.dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("state.damaged-")));
+    }
+
+    #[test]
+    fn unreadable_state_is_set_aside_before_saving() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let path = store.dir.join("state.json");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("original"), b"preserved").unwrap();
+        let state = store.load();
+        assert!(state.notice.as_deref().unwrap().contains("unreadable"));
+        store.save_meta(&state);
+        store.flush();
+        assert!(path.is_file());
+        let kept = fs::read_dir(&store.dir)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|e| e.file_name().to_string_lossy().starts_with("state.unreadable-"))
+            .unwrap();
+        assert_eq!(fs::read(kept.path().join("original")).unwrap().as_slice(), b"preserved");
+    }
+
+    #[test]
+    fn failed_state_recovery_blocks_later_metadata_writes() {
+        let dir = TestDir::new();
+        let file = PathBuf::from(dir.file("parent", b""));
+        let store = Store::open(file.join("data"));
+        let state = store.load();
+        store.flush();
+        assert!(state.notice.as_deref().unwrap().contains("Saving state is disabled"));
+
+        fs::remove_file(file).unwrap();
+        fs::create_dir_all(&store.dir).unwrap();
+        let original = store.dir.join("state.json");
+        fs::write(&original, b"preserved").unwrap();
+        store.save_meta(&state);
+        store.flush();
+        assert_eq!(fs::read(original).unwrap().as_slice(), b"preserved");
+    }
+
+    #[test]
+    fn a_second_instance_cannot_lock_the_same_data_dir() {
+        let dir = TestDir::new();
+        let first = open(&dir);
+        let second = Store::open(first.dir.clone());
+        let lock = first.lock().unwrap();
+        assert!(second.lock().is_err());
+        drop(lock);
+        assert!(second.lock().is_ok());
+    }
+
+    #[test]
+    fn only_old_event_logs_are_pruned() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let logs = store.dir.join("logs");
+        let old = logs.join("leo-20000101.jsonl");
+        let recent = log_path(&store.dir, now_ms());
+        let unrelated = logs.join("other.jsonl");
+        for path in [&old, &unrelated] {
+            fs::File::create(path).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        }
+        fs::File::create(&recent).unwrap();
+        let _reopened = Store::open(store.dir.clone());
+        assert!(!old.exists());
+        assert!(recent.exists() && unrelated.exists());
     }
 
     #[test]
     fn queued_writes_to_one_file_keep_only_the_last() {
         let (a, b) = (PathBuf::from("a"), PathBuf::from("b"));
-        let batch = vec![Job::Write(a.clone(), b"1".to_vec()), Job::Write(b.clone(), b"x".to_vec()), Job::Write(a.clone(), b"2".to_vec())];
-        let kept: Vec<_> = coalesce(batch).into_iter().filter_map(|j| if let Job::Write(p, v) = j { Some((p, v)) } else { None }).collect();
+        let batch = vec![
+            Job::Write(a.clone(), b"1".to_vec()),
+            Job::Splice(a.clone(), 1, b"a".to_vec()),
+            Job::Write(b.clone(), b"x".to_vec()),
+            Job::Write(a.clone(), b"2".to_vec()),
+        ];
+        let jobs = coalesce(batch);
+        assert_eq!(jobs.len(), 2);
+        let kept: Vec<_> = jobs.into_iter().filter_map(|j| if let Job::Write(p, v) = j { Some((p, v)) } else { None }).collect();
         assert_eq!(kept, [(b, b"x".to_vec()), (a, b"2".to_vec())]);
 
-        let dir = std::env::temp_dir().join(format!("leo-coalesce-{}", uuid::Uuid::new_v4()));
-        let store = Store::open(dir.clone());
+        let dir = TestDir::new();
+        let store = open(&dir);
         for i in 0..20 {
             store.save_items("t", &[Item::new(Kind::User, format!("v{i}"))]);
         }
         store.flush();
         assert_eq!(store.read_items("t")[0].text, "v19");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn tail_skips_the_cut_line_and_dates_are_utc() {
-        let dir = std::env::temp_dir().join(format!("leo-tail-{}", uuid::Uuid::new_v4()));
-        let store = Store::open(dir.clone());
+        let dir = TestDir::new();
+        let store = open(&dir);
         let items: Vec<Item> = (0..2000).map(|i| Item::new(Kind::Assistant, format!("line {i} {}", "x".repeat(100)))).collect();
         store.save_items("t", &items);
         store.flush();
@@ -369,23 +492,21 @@ mod tests {
         assert!(!tail.is_empty() && tail.len() < items.len());
         assert!(tail.last().unwrap().text.starts_with("line 1999 "));
         assert_eq!((ymd(0), ymd(1_700_000_000)), ("19700101".to_string(), "20231114".to_string()));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn stale_approvals_expire_on_load() {
-        let dir = std::env::temp_dir().join(format!("leo-stale-{}", uuid::Uuid::new_v4()));
-        let store = Store::open(dir.clone());
+        let dir = TestDir::new();
+        let store = open(&dir);
         store.save_items("t", &[Item::new(Kind::Approval { request: "9".into(), answer: None }, "Run a command")]);
         store.flush();
         assert_eq!(store.read_items("t")[0].kind, Kind::Approval { request: "9".into(), answer: Some(false) });
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn round_trip() {
-        let dir = std::env::temp_dir().join(format!("leo-store-{}", uuid::Uuid::new_v4()));
-        let store = Store::open(dir.clone());
+        let dir = TestDir::new();
+        let store = open(&dir);
         let mut st = State::default();
         st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false });
         st.threads.push(Thread {
@@ -432,7 +553,6 @@ mod tests {
         let items = store.read_items("t");
         assert_eq!(items.len(), 2);
         assert_eq!(items[1].kind, Kind::Approval { request: "7".into(), answer: Some(true) });
-        fs::remove_dir_all(dir).unwrap();
     }
 
     fn ino(store: &Store, id: &str) -> u64 {
@@ -442,8 +562,8 @@ mod tests {
 
     #[test]
     fn finished_items_are_appended_not_rewritten() {
-        let dir = std::env::temp_dir().join(format!("leo-append-{}", uuid::Uuid::new_v4()));
-        let store = Store::open(dir.clone());
+        let dir = TestDir::new();
+        let store = open(&dir);
         let mut items: Vec<Item> = vec![Item::new(Kind::User, "go")];
         store.save_items("t", &items);
         store.flush();
@@ -464,13 +584,38 @@ mod tests {
         let back = store.read_items("t");
         assert_eq!(back.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>());
         assert_eq!((back.len(), back[30].text.as_str()), (31, "reply 29"));
-        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_rewrite_skips_dependent_splices_and_retries_the_full_transcript() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let mut items = vec![Item::new(Kind::User, "original")];
+        store.save_items("t", &items);
+        store.flush();
+
+        let path = store.thread_path("t");
+        let tmp = path.with_extension("tmp");
+        fs::create_dir(&tmp).unwrap();
+        items[0].text = "changed".into();
+        store.save_items("t", &items);
+        store.tx.send(Job::Splice(path, 0, b"bad tail\n".to_vec())).unwrap();
+        store.flush();
+        assert_eq!(store.read_items("t")[0].text, "original");
+        assert!(store.read_logs(1).contains("store_error"));
+
+        fs::remove_dir(tmp).unwrap();
+        items.push(Item::new(Kind::Assistant, "reply"));
+        store.save_items("t", &items);
+        store.flush();
+        let saved = store.read_items("t");
+        assert_eq!((saved[0].text.as_str(), saved[1].text.as_str()), ("changed", "reply"));
     }
 
     #[test]
     fn a_changed_finished_item_rewrites_the_file() {
-        let dir = std::env::temp_dir().join(format!("leo-rewrite-{}", uuid::Uuid::new_v4()));
-        let store = Store::open(dir.clone());
+        let dir = TestDir::new();
+        let store = open(&dir);
         let mut items = vec![Item::new(Kind::User, "go"), Item::new(Kind::Approval { request: "1".into(), answer: None }, "Run")];
         store.save_items("t", &items);
         items[1].kind = Kind::Approval { request: "1".into(), answer: Some(true) };
@@ -489,11 +634,13 @@ mod tests {
         store.flush();
         assert_ne!(ino(&store, "t"), first, "an edit to a persisted item rewrites");
         let back = store.read_items("t");
-        assert_eq!((back.len(), back[0].text.as_str(), &back[1].kind), (4, "edited", &Kind::Approval { request: "1".into(), answer: Some(false) }));
+        assert_eq!(
+            (back.len(), back[0].text.as_str(), &back[1].kind),
+            (4, "edited", &Kind::Approval { request: "1".into(), answer: Some(false) })
+        );
         store.forget("t");
         store.save_items("t", &items);
         store.flush();
         assert_eq!(store.read_items("t").len(), 4);
-        fs::remove_dir_all(dir).unwrap();
     }
 }

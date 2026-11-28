@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -46,6 +47,7 @@ pub fn login_path() -> &'static str {
         })();
         from_shell.unwrap_or_else(|| {
             let mut paths: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+            let home = std::env::var_os("HOME");
             for dir in [
                 "/opt/homebrew/bin",
                 "/usr/local/bin",
@@ -56,7 +58,7 @@ pub fn login_path() -> &'static str {
                 "/usr/bin",
                 "/bin",
             ] {
-                let path = expand_home(dir);
+                let path = expand_home(dir, home.as_deref());
                 if path.is_dir() && !paths.contains(&path) {
                     paths.push(path);
                 }
@@ -66,9 +68,9 @@ pub fn login_path() -> &'static str {
     })
 }
 
-fn expand_home(path: &str) -> PathBuf {
+fn expand_home(path: &str, home: Option<&OsStr>) -> PathBuf {
     if path == "~" || path.starts_with("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = home {
             return PathBuf::from(home).join(path.strip_prefix("~/").unwrap_or(""));
         }
     }
@@ -81,16 +83,12 @@ fn executable(path: &Path) -> bool {
 
 pub fn resolve(program: &str, override_path: &str) -> Option<PathBuf> {
     if !override_path.is_empty() {
-        let path = expand_home(override_path);
+        let path = expand_home(override_path, std::env::var_os("HOME").as_deref());
         if executable(&path) {
             return Some(path);
         }
     }
     std::env::split_paths(login_path()).map(|dir| dir.join(program)).find(|path| executable(path))
-}
-
-pub fn which(program: &str) -> bool {
-    login_path().split(':').any(|d| std::path::Path::new(d).join(program).is_file())
 }
 
 #[cfg(test)]
@@ -117,12 +115,9 @@ mod tests {
 
     #[test]
     fn expands_home_override() {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let name = format!(".leo-env-test-{}", std::process::id());
-        let path = home.join(&name);
-        std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
-        let file = TestFile(path);
-        std::fs::set_permissions(&file.0, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(resolve("missing-leo-program", &format!("~/{name}")), Some(file.0.clone()));
+        let home = Some(OsStr::new("/test/home"));
+        assert_eq!(expand_home("~/bin/sh", home), Path::new("/test/home/bin/sh"));
+        assert_eq!(expand_home("~", home), Path::new("/test/home"));
+        assert_eq!(expand_home("~/bin/sh", None), Path::new("~/bin/sh"));
     }
 }

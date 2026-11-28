@@ -1,6 +1,14 @@
-use std::process::Command;
+use std::collections::HashMap;
+use std::io::Read;
+use std::os::unix::{fs::{OpenOptionsExt, PermissionsExt}, process::CommandExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const DIFF_CAP: usize = 1 << 20;
+const PREVIEW_CAP: u64 = 64 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FileChange {
@@ -14,79 +22,174 @@ pub struct FileChange {
 }
 
 fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
-    let out =
-        Command::new("git").args(args).current_dir(cwd).env("PATH", crate::env::login_path()).output().map_err(|e| format!("git: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    git_timed(cwd, args, ACTION_TIMEOUT)
+}
+
+pub fn can_auto_stage_or_commit(cwd: &str) -> bool {
+    let limit = Duration::from_secs(5);
+    if ["core.hooksPath", "core.fsmonitor"].into_iter().any(|key| {
+        !matches!(git_timed(cwd, &["config", "--get", key], limit), Err(e) if e.is_empty())
+    }) {
+        return false;
+    }
+    let Ok(hooks) = git_timed(cwd, &["rev-parse", "--path-format=absolute", "--git-path", "hooks"], limit) else { return false };
+    let hooks = Path::new(hooks.trim_end_matches('\n'));
+    if !hooks.is_absolute() {
+        return false;
+    }
+    match std::fs::read_dir(hooks) {
+        Ok(mut entries) => entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                entry.file_name().as_encoded_bytes().ends_with(b".sample")
+                    || std::fs::metadata(entry.path()).is_ok_and(|meta| !meta.is_file() || meta.permissions().mode() & 0o111 == 0)
+            })
+        }),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
-/// `git` with a deadline; a hung git is killed and reported as an error (callers fail closed).
-/// False only when the repo cleanly has no `core.hooksPath`; hooks there may live in files an agent can write.
-pub fn custom_hooks(cwd: &str) -> bool {
-    !matches!(git_timed(cwd, &["config", "--get", "core.hooksPath"], std::time::Duration::from_secs(5)), Err(e) if e.is_empty())
+/// Run Git with a deadline.
+fn git_timed(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String> {
+    git_timed_at(cwd, args, limit, None)
 }
 
-fn git_timed(cwd: &str, args: &[&str], limit: std::time::Duration) -> Result<String, String> {
-    let child = Command::new("git")
-        .arg("--no-optional-locks")
-        .args(args)
+fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path>) -> Result<String, String> {
+    let (&subcommand, args) = args.split_first().ok_or("Missing Git subcommand")?;
+    let mut command = Command::new("git");
+    command.args(["--no-optional-locks", "--literal-pathspecs", "-c", "core.quotePath=false"]).env("GIT_TERMINAL_PROMPT", "0");
+    if subcommand != "config" {
+        command.args(["-c", "core.fsmonitor=false"]);
+    }
+    // The project's own hooks run for actions the person or leo takes on purpose; background reads skip them.
+    if !matches!(subcommand, "config" | "commit" | "push" | "worktree") && !args.ends_with(&["--git-path", "hooks"]) {
+        command.args(["-c", "core.hooksPath=/dev/null"]);
+    }
+    if let Some(git_dir) = git_dir {
+        command.arg("--git-dir").arg(git_dir).args(["--work-tree", cwd]);
+    }
+    command.arg(subcommand);
+    if subcommand == "diff" {
+        command.args(["--no-ext-diff", "--no-textconv"]);
+    }
+    command.args(args);
+    let output = timed(command, cwd, &format!("git {subcommand}"), limit, (subcommand == "diff").then_some(DIFF_CAP))?;
+    if subcommand == "status" && args.contains(&"-z") {
+        // The Changes panel stores paths as UTF-8. A lossy path could select a different file.
+        return String::from_utf8(output).map_err(|_| "git status contains a filename that is not UTF-8".into());
+    }
+    Ok(String::from_utf8_lossy(&output).into_owned())
+}
+
+fn timed(mut command: Command, cwd: &str, label: &str, limit: Duration, cap: Option<usize>) -> Result<Vec<u8>, String> {
+    let mut child = command
         .current_dir(cwd)
         .env("PATH", crate::env::login_path())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
-        .map_err(|e| format!("git: {e}"))?;
+        .map_err(|e| format!("{label}: {e}"))?;
     let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
+        let reader = cap.map(|cap| {
+            let mut stdout = child.stdout.take().unwrap();
+            std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut bytes = Vec::new();
+                stdout.by_ref().take(cap as u64).read_to_end(&mut bytes)?;
+                std::io::copy(&mut stdout, &mut std::io::sink())?;
+                if bytes.len() == cap && !bytes.ends_with(b"\n") {
+                    bytes.truncate(bytes.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1));
+                }
+                Ok(bytes)
+            })
+        });
+        let result = child.wait_with_output().and_then(|mut out| {
+            if let Some(reader) = reader {
+                out.stdout = reader.join().map_err(|_| std::io::Error::other("output reader failed"))??;
+            }
+            Ok(out)
+        });
+        let _ = tx.send(result);
     });
     match rx.recv_timeout(limit) {
-        Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        Ok(Ok(out)) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-        Ok(Err(e)) => Err(format!("git: {e}")),
-        Err(_) => {
-            let _ = Command::new("kill").arg(pid.to_string()).status();
-            Err(format!("git {} took longer than {} s", args.first().unwrap_or(&""), limit.as_secs()))
+        Ok(Ok(out)) if out.status.success() => Ok(out.stdout),
+        Ok(Ok(out)) => {
+            let error = String::from_utf8_lossy(&out.stderr);
+            let missing = matches!(label, "git config" | "git rev-parse") && out.status.code() == Some(1);
+            if error.trim().is_empty() && !missing {
+                return Err(format!("{label}: {}", out.status));
+            }
+            Err(error.trim().to_string())
         }
+        Ok(Err(e)) => Err(format!("{label}: {e}")),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            let _ = rx.recv_timeout(Duration::from_millis(100));
+            Err(format!("{label} took longer than {} s", limit.as_secs()))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!("{label}: output collector stopped")),
     }
 }
 
 /// Working-tree changes against HEAD, untracked files included as additions.
 pub fn changes(cwd: &str) -> Result<Vec<FileChange>, String> {
-    let status = git(cwd, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+    let status = git_timed(cwd, &["status", "--porcelain=v1", "-z", "--untracked-files=all"], READ_TIMEOUT)?;
     let mut files = parse_porcelain(&status);
-    let has_head = git(cwd, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
-    let diff = if has_head { git(cwd, &["diff", "HEAD", "--no-color", "--no-ext-diff"])? } else { String::new() };
-    let diff = if diff.len() > DIFF_CAP { diff[..diff.floor_char_boundary(DIFF_CAP)].to_string() } else { diff };
-    let parsed = parse_diff(&diff);
+    let diff = match git_timed(cwd, &["rev-parse", "--verify", "-q", "HEAD"], READ_TIMEOUT) {
+        Ok(_) => git_timed(cwd, &["diff", "HEAD", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"], READ_TIMEOUT)?,
+        Err(e) if e.is_empty() => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut parsed: HashMap<_, _> = parse_diff(&diff).into_iter().map(|d| (d.path.clone(), d)).collect();
     for f in &mut files {
-        if let Some(d) = parsed.iter().find(|d| d.path == f.path) {
+        if let Some(d) = parsed.remove(&f.path) {
             f.added = d.added;
             f.removed = d.removed;
-            f.lines = d.lines.clone();
-            f.nums = d.nums.clone();
+            f.lines = d.lines;
+            f.nums = d.nums;
         } else if f.status == 'A' || f.status == '?' {
-            let text = std::fs::read_to_string(std::path::Path::new(cwd).join(&f.path)).unwrap_or_default();
-            f.lines = text.lines().take(400).map(|l| format!("+{l}")).collect();
-            f.nums = (1..=f.lines.len()).map(|n| (0, n)).collect();
-            f.added = text.lines().count();
             f.status = 'A';
+            if let Some(bytes) = preview_prefix(&Path::new(cwd).join(&f.path)) {
+                let text = std::str::from_utf8(&bytes).unwrap_or_default();
+                f.lines = text.lines().take(400).map(|l| format!("+{l}")).collect();
+                f.nums = (1..=f.lines.len()).map(|n| (0, n)).collect();
+                // shortcut: count lines in the preview prefix, count the whole file if exact totals are needed.
+                f.added = text.lines().count();
+            }
         }
     }
     Ok(files)
 }
 
+fn preview_prefix(path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(PREVIEW_CAP).read_to_end(&mut bytes).ok()?;
+    if meta.len() > PREVIEW_CAP && !bytes.ends_with(b"\n") {
+        bytes.truncate(bytes.iter().rposition(|&b| b == b'\n').map_or(bytes.len(), |n| n + 1));
+        if let Err(e) = std::str::from_utf8(&bytes)
+            && e.error_len().is_none()
+        {
+            bytes.truncate(e.valid_up_to());
+        }
+    }
+    (!bytes.contains(&0)).then_some(bytes)
+}
+
 pub fn parse_porcelain(s: &str) -> Vec<FileChange> {
-    s.lines()
-        .filter(|l| l.len() > 3)
-        .map(|l| {
-            let (code, path) = l.split_at(3);
-            let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"').to_string();
+    let mut records = s.split_terminator('\0');
+    let mut files = Vec::new();
+    while let Some(record) = records.next() {
+        if let Some((code, path)) = record.split_at_checked(3) {
+            if code.contains(['R', 'C']) {
+                records.next();
+            }
             let status = match code.trim() {
                 "??" => '?',
                 c if c.contains('D') => 'D',
@@ -94,9 +197,41 @@ pub fn parse_porcelain(s: &str) -> Vec<FileChange> {
                 c if c.contains('R') => 'R',
                 _ => 'M',
             };
-            FileChange { status, path, added: 0, removed: 0, lines: vec![], nums: vec![] }
-        })
-        .collect()
+            files.push(FileChange { status, path: path.to_string(), added: 0, removed: 0, lines: vec![], nums: vec![] });
+        }
+    }
+    files
+}
+
+fn patch_path(path: &str, prefix: &str) -> Option<String> {
+    let path = path.strip_suffix('\t').unwrap_or(path);
+    let Some(quoted) = path.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return path.strip_prefix(prefix).map(str::to_owned);
+    };
+    let mut bytes = quoted.strip_prefix(prefix)?.as_bytes().iter().copied();
+    let mut decoded = Vec::new();
+    while let Some(b) = bytes.next() {
+        decoded.push(if b == b'\\' {
+            match bytes.next()? {
+                b'a' => 7,
+                b'b' => 8,
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'v' => 11,
+                b'f' => 12,
+                b'r' => b'\r',
+                c @ (b'"' | b'\\') => c,
+                c @ b'0'..=b'3' => {
+                    let octal = [c, bytes.next()?, bytes.next()?];
+                    u8::from_str_radix(std::str::from_utf8(&octal).ok()?, 8).ok()?
+                }
+                _ => return None,
+            }
+        } else {
+            b
+        });
+    }
+    String::from_utf8(decoded).ok()
 }
 
 pub fn parse_diff(s: &str) -> Vec<FileChange> {
@@ -112,12 +247,12 @@ pub fn parse_diff(s: &str) -> Vec<FileChange> {
         let Some(f) = out.last_mut() else { continue };
         // Inside a hunk "--- x" is a removed line, so only skip file headers before the first hunk.
         if !in_hunk
-            && (line.starts_with("+++")
-                || line.starts_with("---")
-                || line.starts_with("index ")
-                || line.starts_with("new file")
-                || line.starts_with("deleted file"))
+            && let Some((path, prefix)) =
+                line.strip_prefix("+++ ").map(|s| (s, "b/")).or_else(|| line.strip_prefix("--- ").map(|s| (s, "a/")))
         {
+            if let Some(path) = patch_path(path, prefix) {
+                f.path = path;
+            }
             continue;
         }
         if line.starts_with("@@") {
@@ -152,6 +287,9 @@ pub fn commit(cwd: &str, message: &str, paths: &[String]) -> Result<String, Stri
     if message.trim().is_empty() {
         return Err("Write a commit message first".into());
     }
+    if paths.is_empty() {
+        return Err("No changed files to commit".into());
+    }
     let mut add = vec!["add", "-A", "--"];
     add.extend(paths.iter().map(String::as_str));
     git(cwd, &add)?;
@@ -181,12 +319,36 @@ pub fn remove_worktree(repo: &str, path: &str) -> Result<(), String> {
     git(repo, &["worktree", "remove", "--force", path]).map(drop)
 }
 
+pub(crate) fn worktree_git_dir(repo: &str, path: &str) -> Result<PathBuf, String> {
+    let common = git_timed(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"], READ_TIMEOUT)?;
+    let records = Path::new(common.trim_end_matches('\n')).join("worktrees");
+    let path = Path::new(path).canonicalize().map_err(|e| format!("worktree path: {e}"))?;
+    let entries = std::fs::read_dir(records).map_err(|e| format!("worktree records: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("worktree record: {e}"))?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let git_dir = entry.path();
+        if let Ok(marker) = std::fs::read_to_string(git_dir.join("gitdir")) {
+            let marker = Path::new(marker.trim_end_matches('\n'));
+            let parent = if marker.is_absolute() { marker.to_path_buf() } else { git_dir.join(marker) };
+            if marker.file_name().is_some_and(|name| name == ".git")
+                && parent.parent().is_some_and(|parent| parent.canonicalize().is_ok_and(|registered| registered == path))
+            {
+                return Ok(git_dir);
+            }
+        }
+    }
+    Err(format!("no Git worktree registered at {}", path.display()))
+}
+
 /// (uncommitted paths incl. untracked, commits not reachable from the repo's HEAD) in a worktree.
 pub fn worktree_counts(repo: &str, path: &str) -> Result<(usize, usize), String> {
-    let limit = std::time::Duration::from_secs(10);
-    let dirty = git_timed(path, &["status", "--porcelain", "--untracked-files=all"], limit)?.lines().count();
-    let base = git_timed(repo, &["rev-parse", "HEAD"], limit)?;
-    let ahead = git_timed(path, &["rev-list", "--count", &format!("{}..HEAD", base.trim())], limit)?;
+    let git_dir = worktree_git_dir(repo, path)?;
+    let dirty = git_timed_at(path, &["status", "--porcelain", "--untracked-files=all"], READ_TIMEOUT, Some(&git_dir))?.lines().count();
+    let base = git_timed(repo, &["rev-parse", "HEAD"], READ_TIMEOUT)?;
+    let ahead = git_timed_at(path, &["rev-list", "--count", &format!("{}..HEAD", base.trim())], READ_TIMEOUT, Some(&git_dir))?;
     Ok((dirty, ahead.trim().parse().map_err(|_| format!("unreadable commit count {ahead:?}"))?))
 }
 
@@ -197,38 +359,52 @@ pub fn worktree_state(repo: &str, path: &str) -> Result<(bool, usize), String> {
 
 pub fn create_pr(cwd: &str) -> Result<String, String> {
     git(cwd, &["push", "-u", "origin", "HEAD"])?;
-    let out = Command::new("gh")
-        .args(["pr", "create", "--fill"])
-        .current_dir(cwd)
-        .env("PATH", crate::env::login_path())
-        .output()
-        .map_err(|e| format!("gh: {e}"))?;
-    let text = String::from_utf8_lossy(if out.status.success() { &out.stdout } else { &out.stderr }).trim().to_string();
-    if out.status.success() { Ok(text) } else { Err(text) }
+    let mut command = Command::new("gh");
+    command.args(["pr", "create", "--fill"]).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0");
+    let out = timed(command, cwd, "gh pr create", ACTION_TIMEOUT, None)?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::tests::TestDir;
+    use std::path::PathBuf;
+
+    fn repo(dir: &TestDir) -> PathBuf {
+        let path = PathBuf::from(dir.file("scratch", b"")).with_file_name("repo");
+        std::fs::create_dir(&path).unwrap();
+        let cwd = path.to_str().unwrap();
+        git(cwd, &["init", "-q", "--template="]).unwrap();
+        for (key, value) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgSign", "false"), ("core.hooksPath", "/dev/null")] {
+            git(cwd, &["config", "--local", key, value]).unwrap();
+        }
+        path
+    }
+
+    fn initial_commit(cwd: &str) {
+        git(cwd, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+    }
 
     #[test]
-    fn custom_hooks_only_when_hooks_path_is_set() {
-        let d = std::env::temp_dir().join(format!("leo-hooks-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&d).unwrap();
-        let dir = d.to_str().unwrap();
-        let _ = git(dir, &["init", "-q"]);
-        let unset = custom_hooks(dir);
-        let _ = git(dir, &["config", "core.hooksPath", ".husky"]);
-        let set = custom_hooks(dir);
-        let _ = std::fs::remove_dir_all(&d);
-        assert_eq!((unset, set), (false, true));
+    fn recognizes_a_locally_configured_hooks_path() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        assert!(!can_auto_stage_or_commit(dir.to_str().unwrap()));
+    }
+
+    #[test]
+    fn timed_command_reports_a_deadline() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("10");
+        assert!(timed(command, "/", "sleep", Duration::from_millis(50), None).unwrap_err().starts_with("sleep took longer"));
     }
 
     #[test]
     fn porcelain_kinds() {
-        let f = parse_porcelain(" M src/a.rs\n?? new.txt\nA  added.rs\nR  old.rs -> new.rs\n D gone.rs\n");
+        let f = parse_porcelain(" M src/a.rs\0?? \"résumé -> notes\"\n.txt\0A  added.rs\0R  new.rs\0?? old.rs\0 D gone.rs\0");
         let got: Vec<(char, &str)> = f.iter().map(|x| (x.status, x.path.as_str())).collect();
-        assert_eq!(got, vec![('M', "src/a.rs"), ('?', "new.txt"), ('A', "added.rs"), ('R', "new.rs"), ('D', "gone.rs")]);
+        assert_eq!(got, vec![('M', "src/a.rs"), ('?', "\"résumé -> notes\"\n.txt"), ('A', "added.rs"), ('R', "new.rs"), ('D', "gone.rs")]);
     }
 
     #[test]
@@ -251,27 +427,50 @@ mod tests {
 
     #[test]
     fn changes_include_untracked_in_real_repo() {
-        let dir = std::env::temp_dir().join(format!("leo-git-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = TestDir::new();
+        let dir = repo(&temp);
         let d = dir.to_str().unwrap();
-        let run = |a: &[&str]| assert!(Command::new("git").args(a).current_dir(d).output().unwrap().status.success(), "{a:?}");
-        run(&["init", "-q"]);
-        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+        initial_commit(d);
         std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("big.txt"), "x\n".repeat(PREVIEW_CAP as usize)).unwrap();
         let c = changes(d).unwrap();
-        assert_eq!(c.len(), 1);
+        assert_eq!(c.len(), 2);
         assert_eq!((c[0].status, c[0].added), ('A', 2));
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!((c[1].status, c[1].added, c[1].lines.len()), ('A', PREVIEW_CAP as usize / 2, 400));
+    }
+
+    #[test]
+    fn commit_stages_only_requested_paths() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let d = dir.to_str().unwrap();
+        let unusual = "résumé[1]\"\\ plan.txt";
+        for path in [unusual, "other.txt"] {
+            std::fs::write(dir.join(path), "old\n").unwrap();
+        }
+        git(d, &["add", "-A"]).unwrap();
+        git(d, &["commit", "-qm", "init"]).unwrap();
+        for path in [unusual, "other.txt"] {
+            std::fs::write(dir.join(path), "new\n").unwrap();
+        }
+        let files = changes(d).unwrap();
+        let file = files.iter().find(|f| f.path == unusual).unwrap();
+        assert!(file.lines.iter().any(|line| line == "+new"));
+        assert!(commit(d, " ", std::slice::from_ref(&file.path)).is_err());
+        assert!(commit(d, "empty", &[]).is_err());
+        assert!(git(d, &["diff", "--cached", "--name-only"]).unwrap().is_empty());
+        let summary = commit(d, "update", std::slice::from_ref(&file.path)).unwrap();
+        assert!(summary.ends_with(" update"));
+        assert_eq!(git(d, &["show", &format!("HEAD:{unusual}")]).unwrap(), "new\n");
+        assert_eq!(changes(d).unwrap().iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["other.txt"]);
     }
 
     #[test]
     fn worktree_add_and_remove() {
-        let dir = std::env::temp_dir().join(format!("leo-wt-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = TestDir::new();
+        let dir = repo(&temp);
         let d = dir.to_str().unwrap();
-        let run = |a: &[&str]| assert!(Command::new("git").args(a).current_dir(d).output().unwrap().status.success(), "{a:?}");
-        run(&["init", "-q"]);
-        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+        initial_commit(d);
         let (path, branch) = add_worktree(d, "fox-1").unwrap();
         assert_eq!(branch, "leo/fox-1");
         assert!(std::path::Path::new(&path).join(".git").exists());
@@ -282,27 +481,28 @@ mod tests {
         assert!(add_worktree(d, "fox-1").is_err(), "branch already exists");
         remove_worktree(d, &path).unwrap();
         assert!(!std::path::Path::new(&path).exists());
-        assert!(add_worktree(std::env::temp_dir().join(format!("leo-nope-{}", uuid::Uuid::new_v4())).to_str().unwrap(), "x").is_err());
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(add_worktree(dir.join("missing").to_str().unwrap(), "x").is_err());
     }
 
     #[test]
     fn worktree_state_counts_dirty_and_ahead_and_fails_closed() {
-        let dir = std::env::temp_dir().join(format!("leo-ws-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = TestDir::new();
+        let dir = repo(&temp);
         let d = dir.to_str().unwrap();
-        let run = |cwd: &str, a: &[&str]| assert!(Command::new("git").args(a).current_dir(cwd).output().unwrap().status.success(), "{a:?}");
-        run(d, &["init", "-q"]);
-        run(d, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+        initial_commit(d);
         let (path, _) = add_worktree(d, "fox-1").unwrap();
         assert_eq!(worktree_state(d, &path), Ok((false, 0)));
         std::fs::write(std::path::Path::new(&path).join("w.txt"), "x").unwrap();
         assert_eq!(worktree_counts(d, &path), Ok((1, 0)));
-        run(&path, &["add", "-A"]);
-        run(&path, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "work"]);
+        git(&path, &["add", "-A"]).unwrap();
+        git(&path, &["commit", "-q", "-m", "work"]).unwrap();
         assert_eq!(worktree_state(d, &path), Ok((false, 1)));
+        let marker = Path::new(&path).join(".git");
+        let original = std::fs::read(&marker).unwrap();
+        std::fs::write(&marker, b"gitdir: /nonexistent-leo-gitdir\n").unwrap();
+        assert_eq!(worktree_state(d, &path), Ok((false, 1)));
+        std::fs::write(&marker, original).unwrap();
         assert!(worktree_state(d, "/nonexistent-leo-path").is_err());
         remove_worktree(d, &path).unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

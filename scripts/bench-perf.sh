@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-median() { sort -n | awk '{a[NR]=$1} END{if(NR==0)print "n/a"; else print (NR%2)?a[(NR+1)/2]:(a[NR/2]+a[NR/2+1])/2}'; }
+median() { sort -n | awk 'NF{a[++n]=$1} END{if(n==0)print "n/a"; else print (n%2)?a[(n+1)/2]:(a[n/2]+a[n/2+1])/2}'; }
 now_ns() { perl -MTime::HiRes=time -e 'printf "%d", time*1e9'; }
 footprint_mb() { footprint "$1" 2>/dev/null | sed -n 's/.*Footprint: \([0-9.]*\) \([KMG]B\).*/\1 \2/p' | head -1 | awk '{v=$1; if ($2=="KB") v/=1024; if ($2=="GB") v*=1024; printf "%.1f", v}'; }
 rss_mb() { ps -o rss= -p "$1" | awk '{printf "%.1f", $1/1024}'; }
@@ -41,20 +41,21 @@ echo "Binary: $(stat -f %z "$BIN" | awk '{printf "%.1f MB", $1/1048576}')"
 echo
 
 # First frame: the first run after a fresh build is the cold-ish one; the rest are warm.
-FF=(); IDLE_RSS=(); IDLE_FP=()
+WARM_FF=(); IDLE_RSS=(); IDLE_FP=()
 for i in $(seq "$RUNS"); do
   launch "$DIR/empty$i" "$DIR/err$i"; ff=$FFMS
   sleep 3
   IDLE_RSS+=("$(rss_mb "$PID")"); IDLE_FP+=("$(footprint_mb "$PID")")
   if [ "$i" -eq 1 ]; then
+    echo "first run (cold-ish) first frame: ${ff:-n/a} ms"
     # Idle cost over 10 s with nothing happening: CPU % and idle wakeups per second.
     top -l 11 -s 1 -pid "$PID" -stats pid,cpu,idlew 2>/dev/null | awk -v p="$PID" '$1==p {n++; if (n>1) {c+=$2; w+=$3}} END{printf "idle CPU %.2f%%, idle wakeups %.1f/s (10 s)\n", c/(n-1), w/(n-1)}'
+  elif [ -n "$ff" ]; then
+    WARM_FF+=("$ff")
   fi
   stop
-  [ -n "$ff" ] && FF+=("$ff")
-  [ "$i" -eq 1 ] && echo "first run (cold-ish) first frame: ${ff:-n/a} ms"
 done
-echo "warm first frame median of $((RUNS-1)): $(printf '%s\n' "${FF[@]:1}" | median) ms"
+echo "warm first frame median of ${#WARM_FF[@]}: $(printf '%s\n' ${WARM_FF[@]+"${WARM_FF[@]}"} | median) ms"
 echo "idle RSS median: $(printf '%s\n' "${IDLE_RSS[@]}" | median) MB, phys_footprint median: $(printf '%s\n' "${IDLE_FP[@]}" | median) MB"
 
 # A long thread open: 3,000 messages with markdown and code blocks.
@@ -78,7 +79,7 @@ stop
 
 # Another app's whole process tree (Electron helpers included), if it is running.
 if [ -n "${1:-}" ]; then
-  pids=$(ps -axo pid=,comm= | grep -F "$1" | awk '{print $1}')
+  pids=$(ps -axo pid=,comm= | { grep -F -- "$1" || [ "$?" -eq 1 ]; } | awk '{print $1}')
   if [ -n "$pids" ]; then
     rss=0; fp=0; n=0
     for p in $pids; do

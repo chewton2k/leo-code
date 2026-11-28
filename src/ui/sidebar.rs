@@ -1,6 +1,6 @@
 use super::*;
 
-const FILTER: &str = "sidebar-filter";
+pub(super) const FILTER: &str = "sidebar-filter";
 const RENAME: &str = "sidebar-rename";
 const DELETE: &str = "sidebar-delete";
 const COLLAPSED: &str = "sidebar-collapsed";
@@ -16,6 +16,20 @@ enum Phase {
     Ask,
     Working(Slot, bool),
     Refused(String),
+}
+
+fn dismiss_guarded_modal(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data_mut(|data| {
+        if data.get_temp::<String>(id).is_none() {
+            return false;
+        }
+        let phase = id.with("phase");
+        if !matches!(data.get_temp::<Phase>(phase), Some(Phase::Working(..))) {
+            data.remove::<Phase>(phase);
+            data.remove::<String>(id);
+        }
+        true
+    })
 }
 
 /// Confirm, run the git-backed check off the UI thread, and offer "Delete anyway" if it refuses.
@@ -87,7 +101,11 @@ impl App {
     }
 }
 
-fn matching_threads<'a>(threads: &'a [Thread], projects: &[Project], query: &str) -> HashSet<&'a str> {
+pub(super) fn archive_open_id(project: &str, filtering: bool) -> egui::Id {
+    egui::Id::new(("sidebar-archive-open", project, filtering))
+}
+
+pub(super) fn matching_threads<'a>(threads: &'a [Thread], projects: &[Project], query: &str) -> HashSet<&'a str> {
     let query = query.to_lowercase();
     let named: HashSet<&str> = projects.iter().filter(|p| p.name.to_lowercase().contains(&query)).map(|p| p.id.as_str()).collect();
     let mut visible = HashSet::new();
@@ -172,7 +190,7 @@ impl App {
                 ui.add_space(4.0);
                 if self.show_settings {
                     // Settings take over the sidebar, as in T3 and leo notes.
-                    if row(ui, false, 0.0, |ui| {
+                    if row(ui, "Back to threads", false, 0.0, |ui| {
                         ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::ARROW_LEFT).color(p().faint)));
                         ui.label(RichText::new("Back to threads").color(p().muted));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "esc"));
@@ -184,7 +202,7 @@ impl App {
                     ui.add_space(12.0);
                     for (i, (glyph, name, _)) in SETTINGS_TABS.iter().enumerate() {
                         let on = self.settings_tab == i;
-                        let r = row(ui, on, 0.0, |ui| {
+                        let r = row(ui, name, on, 0.0, |ui| {
                             ui.add_sized([16.0, 16.0], egui::Label::new(ico(glyph).color(if on { p().text } else { p().faint })));
                             ui.label(RichText::new(*name).color(if on { p().text } else { p().muted }));
                         });
@@ -195,7 +213,7 @@ impl App {
                     }
                     return;
                 }
-                if row(ui, false, 0.0, |ui| {
+                if row(ui, "New thread", false, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
                     ui.label(RichText::new("New thread").color(p().muted));
                 })
@@ -203,7 +221,7 @@ impl App {
                 {
                     self.new_thread();
                 }
-                if row(ui, false, 0.0, |ui| {
+                if row(ui, "Open project", false, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().faint)));
                     ui.label(RichText::new("Open project").color(p().muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⌘O"));
@@ -216,24 +234,16 @@ impl App {
                 let rename_id = egui::Id::new(RENAME);
                 let delete_id = egui::Id::new(DELETE);
                 let mut filter = ui.data(|data| data.get_temp::<String>(filter_id)).unwrap_or_default();
-                // The app shortcut can consume Escape before the sidebar draws.
-                let escape = ui.input(|input| {
-                    input.raw.events.iter().any(|event| match event {
-                        egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers, .. } => !modifiers.any(),
-                        _ => false,
-                    })
-                });
-                if escape && self.sidebar_wants_escape(ui.ctx()) {
+                let escape = ui.input(|input| input.events.iter().any(first_escape));
+                if escape && !egui::Popup::is_any_open(ui.ctx()) && self.sidebar_wants_escape(ui.ctx()) {
                     ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
-                    ui.data_mut(|data| {
-                        data.remove::<Phase>(delete_id.with("phase"));
-                        data.remove::<Phase>(egui::Id::new(REMOVE).with("phase"));
-                    });
-                    if ui.data_mut(|data| data.remove_temp::<String>(delete_id)).is_none()
-                        && ui.data_mut(|data| data.remove_temp::<String>(egui::Id::new(REMOVE))).is_none()
-                        && ui.data_mut(|data| data.remove_temp::<(String, String)>(rename_id)).is_none()
-                        && ui.data_mut(|data| data.remove_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME))).is_none()
-                    {
+                    let handled = dismiss_guarded_modal(ui.ctx(), delete_id)
+                        || dismiss_guarded_modal(ui.ctx(), egui::Id::new(REMOVE))
+                        || ui.data_mut(|data| {
+                            data.remove_temp::<(String, String)>(rename_id).is_some()
+                                || data.remove_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
+                        });
+                    if !handled {
                         filter.clear();
                         ui.memory_mut(|memory| memory.surrender_focus(egui::Id::new(FILTER_EDIT)));
                     }
@@ -325,10 +335,8 @@ impl App {
                         let count = threads.iter().filter(|t| t.project == id).count();
                         let (core, pid) = (self.core.clone(), id.clone());
                         let run: Run = Arc::new(move |anyway| if anyway { core.remove_project_anyway(&pid); Ok(()) } else { core.remove_project(&pid) });
-                        let text = format!(
-                            "Remove “{}” from leo? Its {count} threads and their history are deleted from leo. The folder on disk is not touched.",
-                            proj.name
-                        );
+                        let history = if count == 1 { "Its thread and history".into() } else { format!("Its {count} threads and their history") };
+                        let text = format!("Remove “{}” from leo? {history} will be deleted from leo. The folder on disk is not touched.", proj.name);
                         if let Some(done) = guarded_modal(ui.ctx(), remove_id, &text, "Remove", run) {
                             ui.data_mut(|data| data.remove::<String>(remove_id));
                             if done {
@@ -363,7 +371,7 @@ impl App {
                 ui.add_space(4.0);
                 let (divider, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
                 ui.painter().hline(divider.x_range(), divider.center().y, Stroke::new(1.0, p().line));
-                if row(ui, self.show_settings, 0.0, |ui| {
+                if row(ui, "Settings", self.show_settings, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::GEAR_SIX).color(p().faint)));
                     ui.label(RichText::new("Settings").color(p().muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⌘,"));
@@ -472,10 +480,10 @@ impl App {
                     ui.close();
                 }
                 if ui.button("Show in Finder").clicked() {
-                    let _ = std::process::Command::new("open")
-                        .arg(&proj.path)
-                        .spawn()
-                        .map(|mut c| std::thread::spawn(move || c.wait()));
+                    let path = proj.path.clone();
+                    std::thread::spawn(move || {
+                        let _ = std::process::Command::new("open").arg(path).status();
+                    });
                     ui.close();
                 }
             });
@@ -491,7 +499,8 @@ impl App {
             ui.multiply_opacity(0.6);
         }
         if project_threads.is_empty() {
-            row(ui, false, 0.0, |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.add_space(8.0);
                 ui.label(RichText::new("No threads yet").color(p().faint));
             });
         }
@@ -499,10 +508,11 @@ impl App {
             project_threads.into_iter().filter(|t| visible.contains(t.id.as_str())).partition(|t| t.archived);
         self.thread_group(ui, &active);
         if !archived.is_empty() {
-            egui::CollapsingHeader::new(RichText::new(format!("Archived ({})", archived.len())).color(p().faint))
+            let archive = egui::CollapsingHeader::new(RichText::new(format!("Archived ({})", archived.len())).color(p().faint))
                 .id_salt((&proj.id, "archived", filtering))
                 .default_open(filtering)
                 .show(ui, |ui| self.thread_group(ui, &archived));
+            ui.data_mut(|d| d.insert_temp(archive_open_id(&proj.id, filtering), !archive.fully_closed()));
         }
     }
 
@@ -540,7 +550,7 @@ impl App {
         };
         // The word is for wide rows only; narrower rows keep the dot and a tooltip.
         let wide = ui.available_width() - indent >= 240.0;
-        let resp = row(ui, selected, indent, |ui| {
+        let resp = row(ui, &t.title, selected, indent, |ui| {
             let mark = if t.busy() {
                 blot(ui, 10.0, if t.archived { p().faint } else { p().agent })
             } else {
@@ -557,14 +567,15 @@ impl App {
             let emoji = t.name.split(' ').next().unwrap_or("");
             ui.label(RichText::new(emoji).size(16.0).color(if t.archived { p().faint } else { p().muted })).on_hover_text(&t.name);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(provider_logo(t.provider, 13.0).tint(if t.archived {
-                    p().faint
+                let logo = provider_logo(t.provider, 13.0);
+                let logo = if t.archived {
+                    logo.tint(p().faint)
                 } else if t.provider == Provider::Codex {
-                    if selected { p().muted } else { p().faint }
+                    logo.tint(if selected { p().muted } else { p().faint })
                 } else {
-                    Color32::WHITE
-                }))
-                .on_hover_text(t.provider.name());
+                    logo
+                };
+                ui.add(logo).on_hover_text(t.provider.name());
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if let Some(title) = &mut draft {
                         edit = Some(ui.add(egui::TextEdit::singleline(title).id(edit_id).desired_width(f32::INFINITY).text_color(color)));
@@ -624,6 +635,23 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn working_modal_survives_escape() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new(DELETE);
+        let phase = id.with("phase");
+        ctx.data_mut(|d| {
+            d.insert_temp(id, "thread".to_owned());
+            d.insert_temp(phase, Phase::Working(Slot::default(), false));
+        });
+        assert!(dismiss_guarded_modal(&ctx, id));
+        assert!(ctx.data(|d| d.get_temp::<String>(id)).is_some());
+        assert!(matches!(ctx.data(|d| d.get_temp::<Phase>(phase)), Some(Phase::Working(..))));
+        ctx.data_mut(|d| d.insert_temp(phase, Phase::Ask));
+        assert!(dismiss_guarded_modal(&ctx, id));
+        assert!(ctx.data(|d| d.get_temp::<String>(id)).is_none());
+    }
 
     #[test]
     fn filter_keeps_ancestors_of_case_insensitive_worker_match() {

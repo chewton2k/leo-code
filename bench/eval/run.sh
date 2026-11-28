@@ -5,17 +5,21 @@
 #        LEO_NO_PACK=1 bench/eval/run.sh   writes results-nopack.md with default context packs off
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-work=$(mktemp -d)
+work=$(mktemp -d "$here/.eval.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 cd "$here/../.."
 
 status=0
 cargo test -- --ignored --test-threads=1 --nocapture eval_ >"$work/cargo.log" 2>&1 || status=$?
+if [ "$status" -ne 0 ]; then
+  echo "cargo test exited $status; tail of its log:" >&2
+  tail -n 40 "$work/cargo.log" >&2
+  exit "$status"
+fi
 # With --nocapture libtest prefixes the first print with "test name ... ", so cut from "EVAL ".
 grep -o 'EVAL {.*' "$work/cargo.log" | sed 's/^EVAL //' >"$work/evals.jsonl" || true
-[ "$status" -eq 0 ] || { echo "cargo test exited $status; tail of its log:" >&2; tail -n 40 "$work/cargo.log" >&2; }
 
-python3 -I - "$work/evals.jsonl" "$here/results${LEO_NO_PACK:+-nopack}.md" <<'PY'
+python3 -I - "$work/evals.jsonl" "$work/results.md" <<'PY'
 import datetime, json, sys
 
 src, dst = sys.argv[1:3]
@@ -39,8 +43,7 @@ rows, passed, routed = [], 0, 0
 for name, exp in order:
     e = got.get(name)
     if not e:
-        rows.append(f"| {name} | {exp} | - | - | - | - | no result |")
-        continue
+        sys.exit(f"missing eval result for {name}")
     runs = e["runs"]
     used = ", ".join(f'{r.get("tier") or "?"}/{r["provider"]}' for r in runs) or "none"
     ok_route = exp in {r.get("tier") for r in runs}
@@ -65,5 +68,6 @@ out = [
 ]
 open(dst, "w").write("\n".join(out))
 PY
-cat "$here/results${LEO_NO_PACK:+-nopack}.md"
-exit "$status"
+report="$here/results${LEO_NO_PACK+-nopack}.md"
+mv "$work/results.md" "$report"
+cat "$report"

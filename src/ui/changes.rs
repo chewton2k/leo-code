@@ -1,17 +1,5 @@
 use super::*;
 
-fn spawn_git<T: Send + 'static>(ctx: &egui::Context, run: impl FnOnce() -> Result<T, String> + Send + 'static) -> GitSlot<T> {
-    let slot = GitSlot::default();
-    let worker_slot = slot.clone();
-    let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        let result = run();
-        *worker_slot.lock().unwrap() = Some(result);
-        ctx.request_repaint();
-    });
-    slot
-}
-
 impl App {
     /// The focused thread's own directory (an isolated worker's worktree), else the project path.
     fn git_dir(&self) -> Option<String> {
@@ -66,7 +54,7 @@ impl App {
         {
             self.changes_at = Some(Instant::now());
             let cwd = path.clone();
-            self.changes_job = Some((path, spawn_git(ctx, move || crate::git::changes(&cwd))));
+            self.changes_job = Some((path, spawn_job(ctx, move || crate::git::changes(&cwd))));
         }
     }
 
@@ -81,7 +69,7 @@ impl App {
             self.git_job = Some((
                 path,
                 message,
-                spawn_git(ctx, move || match commit {
+                spawn_job(ctx, move || match commit {
                     Some(message) => crate::git::commit(&cwd, &message, &paths),
                     None => crate::git::create_pr(&cwd),
                 }),
@@ -156,7 +144,8 @@ impl App {
                     let branch = self.focused.as_ref().and_then(|(_, t)| t.cwd.as_deref()).and_then(|c| std::path::Path::new(c).file_name());
                     let counts = matches!(changes, Some(Ok(_))).then(|| {
                         let (added, removed) = (files.iter().map(|f| f.added).sum::<usize>(), files.iter().map(|f| f.removed).sum::<usize>());
-                        (format!("{} files · +{added} −{removed}", files.len()), format!("+{added} −{removed}"))
+                        let count = files.len();
+                        (format!("{count} file{} · +{added} −{removed}", if count == 1 { "" } else { "s" }), format!("+{added} −{removed}"))
                     });
                     // The counts outrank the branch, and a short form replaces them before they could elide.
                     let (gap, room) = (ui.spacing().item_spacing.x, ui.available_width());
@@ -188,7 +177,7 @@ impl App {
             for (dir, group) in &groups {
                 let open = dir.is_empty() || !folded(ui, store, dir);
                 if !dir.is_empty() {
-                    let resp = row(ui, false, 8.0, |ui| {
+                    let resp = row(ui, dir, false, 8.0, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(tag(&group.len().to_string()));
@@ -208,7 +197,7 @@ impl App {
                 }
                 for f in group {
                     let key = format!("diff:{}", f.path);
-                    let resp = row(ui, false, if dir.is_empty() { 8.0 } else { 24.0 }, |ui| {
+                    let resp = row(ui, &f.path, false, if dir.is_empty() { 8.0 } else { 24.0 }, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if f.removed > 0 {
@@ -332,24 +321,63 @@ impl App {
     /// Sends to the focused thread when `reuse`, otherwise (or with no focus) starts a new one on `provider`.
     fn send_to_focused_or_new(&mut self, text: &str, provider: Provider, reuse: bool) -> bool {
         if reuse && let Some(id) = self.thread.clone() {
+            if self.transcript_unloaded(&id) {
+                self.toast("Wait for the transcript to finish loading");
+                return false;
+            }
             self.core.send(&id, text);
             return true;
         }
         let Some(project) = self.project.clone() else { return false };
         let model = match provider {
-            Provider::Claude => "claude-sonnet-5-5".to_string(),
+            Provider::Claude => crate::mcp::route("medium", Some(Provider::Claude), "").expect("known tier").1.to_string(),
             Provider::Codex => crate::codex::codex_model(&self.core, "mid"),
         };
         let id = self.core.new_thread(&project, provider, &model, None);
         self.core.edit(&id, |t| t.effort = Some("medium".into()));
-        self.core.send(&id, text);
+        // An explicit cwd makes the thread own the worktree and delete it with the thread.
+        let project_path = self.project_path();
+        let prompt = match self.git_project.as_deref().filter(|path| Some(*path) != project_path.as_deref()) {
+            Some(path) => format!("The Changes panel shows the worktree at {path:?}. Use this directory for every file read and run git with `-C` set to that exact path.\n\n{text}"),
+            None => text.to_owned(),
+        };
+        self.core.send(&id, &prompt);
         self.thread = Some(id);
         true
     }
 
+    pub(super) fn cancel_diff_draft(&self, ctx: &egui::Context) -> bool {
+        if self.show_changes && !self.show_settings && ctx.input(|i| i.events.iter().any(first_escape))
+            && ctx.data_mut(|d| d.remove_temp::<DiffDraft>(notes_id(&self.git_project).with("draft"))).is_some()
+        {
+            return ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        }
+        false
+    }
+
+    pub(super) fn toggle_terminal(&mut self) {
+        self.show_terminal = !self.show_terminal;
+        if self.show_terminal && self.terminal.as_mut().is_some_and(|terminal| terminal.is_dead()) {
+            self.terminal = None;
+        }
+    }
+
     pub(super) fn terminal_drawer(&mut self, ui: &mut Ui) {
-        let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
-        let path = self.project_path().unwrap_or_else(|| home.clone().unwrap_or_else(|| "/".into()));
+        let path = self.project_path().unwrap_or_else(|| std::env::var("HOME").ok().filter(|home| !home.is_empty()).unwrap_or_else(|| "/".into()));
+        if self.terminal.as_ref().is_none_or(|t| t.cwd != path) {
+            if self.terminal_job.as_ref().is_none_or(|(cwd, _)| cwd != &path) {
+                let ctx = ui.ctx().clone();
+                let cwd = path.clone();
+                self.terminal_job = Some((path.clone(), spawn_job(ui.ctx(), move || crate::terminal::Terminal::new(&ctx, &cwd))));
+            }
+            let terminal = self.terminal_job.as_ref().and_then(|(_, slot)| slot.lock().unwrap().take());
+            if let Some(terminal) = terminal {
+                self.terminal = Some(terminal);
+                self.terminal_job = None;
+            }
+        } else {
+            self.terminal_job = None;
+        }
         let height = (ui.available_height() * 0.36).clamp(140.0, 300.0);
         egui::Panel::bottom("terminal")
             .show_separator_line(false)
@@ -357,17 +385,7 @@ impl App {
             .resizable(false)
             .frame(Frame::new().fill(p().ground).stroke(Stroke::new(1.0, p().line)).inner_margin(Margin::symmetric(16, 8)))
             .show(ui, |ui| {
-                if self.terminal.as_ref().is_none_or(|t| t.cwd != path) {
-                    self.terminal = Some(crate::terminal::Terminal::new(ui.ctx(), &path));
-                }
-                if let (Some(cmd), Some(t)) = (self.terminal_cmd.take(), &mut self.terminal) {
-                    t.run(&cmd);
-                }
-                let short_path = home
-                    .as_deref()
-                    .and_then(|home| path.strip_prefix(home))
-                    .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-                    .map_or_else(|| path.clone(), |rest| format!("~{rest}"));
+                let short_path = tilde(&path, &std::env::var("HOME").unwrap_or_default());
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         keycap(ui, "⌃`");
@@ -382,8 +400,13 @@ impl App {
                         });
                     });
                 });
-                if let Some(t) = &mut self.terminal {
+                if let Some(t) = self.terminal.as_mut().filter(|t| t.cwd == path) {
+                    if let Some(cmd) = self.terminal_cmd.take() {
+                        t.run(&cmd);
+                    }
                     t.show(ui);
+                } else {
+                    ui.label(RichText::new("Starting shell…").color(p().faint));
                 }
             });
     }
@@ -409,7 +432,7 @@ impl DiffNote {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct DiffDraft {
     path: String,
     idx: usize,
@@ -494,9 +517,7 @@ fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
                         if std::mem::take(&mut d.fresh) {
                             edit.request_focus();
                         }
-                        if ui.input(|i| i.key_pressed(Key::Escape)) && (edit.has_focus() || edit.lost_focus()) {
-                            done = Some(false);
-                        } else if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             done = Some(true);
                         }
                     });
@@ -514,7 +535,9 @@ fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
         let total = if file.status == 'A' { file.lines.len().max(file.added) } else { file.lines.len() };
         let more = total - shown;
         if more > 0 {
-            Frame::new().inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| ui.label(tag(&format!("{more} more lines"))));
+            Frame::new().inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
+                ui.label(tag(&format!("{more} more line{}", if more == 1 { "" } else { "s" })))
+            });
         }
     });
     ui.data_mut(|d| {
@@ -535,15 +558,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn git_worker_publishes_before_repainting() {
+    fn worker_publishes_before_repainting() {
         let ctx = egui::Context::default();
         let (signal, repaint) = std::sync::mpsc::channel();
         ctx.set_request_repaint_callback(move |_| {
             let _ = signal.send(());
         });
-        let slot = spawn_git(&ctx, || Ok(std::thread::current().id()));
+        let slot = spawn_job(&ctx, || std::thread::current().id());
         repaint.recv_timeout(Duration::from_secs(2)).unwrap();
-        let worker = slot.lock().unwrap().take().unwrap().unwrap();
+        let worker = slot.lock().unwrap().take().unwrap();
         assert_ne!(worker, std::thread::current().id());
     }
 }

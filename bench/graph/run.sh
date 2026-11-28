@@ -55,7 +55,7 @@ if [ "${1:-}" = "--commits" ]; then
     echo
     cat "$OUT/commits_body.md"
     echo
-    if [ -f "$HERE/commits_notes.md" ]; then cat "$HERE/commits_notes.md"; else echo "(no commits_notes.md)"; fi
+    echo 'Run-specific analysis is kept in [commits_notes.md](commits_notes.md).'
   } > "$OUT/commits.md"
   cp "$OUT/commits.md" "$OUT/commit_tasks.tsv" "$HERE/"
   log "done (${SECONDS}s total)"
@@ -136,7 +136,7 @@ log "write results"
   echo
   echo "## Setup"
   echo
-  echo "- graph.rs sha256 (first 16): $GRAPH_SHA (copy of src/graph.rs at run time; src/ was being edited concurrently by another agent)"
+  echo "- graph.rs sha256 (first 16): $GRAPH_SHA (copy of src/graph.rs at run time)"
   echo "- hardware: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) logical cores ($(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo '?') performance), $(( $(sysctl -n hw.memsize) / 1073741824 )) GiB RAM, macOS $(sw_vers -productVersion), $(rustc -V)"
   echo "- build: rustc -O --edition 2024 (opt-level 2, no LTO), graph.rs include!d into the harness"
   echo "- $(cat "$WORK/load.txt" | tr '\n' ';')"
@@ -147,7 +147,7 @@ log "write results"
   echo
   "$GB" summarize "$OUT"
   echo
-  if [ -f "$HERE/notes.md" ]; then cat "$HERE/notes.md"; else echo "(no notes.md)"; fi
+  echo 'Run-specific analysis is kept in [notes.md](notes.md).'
 } > "$OUT/results.md"
 
 rm -rf "$HERE/samples"; mkdir -p "$HERE/samples"
@@ -155,4 +155,4 @@ cp "$OUT/samples/"* "$HERE/samples/"
 cp "$OUT/results.csv" "$OUT/relevant_tasks.tsv" "$OUT/repo_maps.md" "$OUT/results.md" "$HERE/"
 cp "$OUT/commits.tsv" "$HERE/commits.tsv"
 log "done"
-sed -n '/^### /,/^## Notes/p' "$HERE/results.md" | head -80
+awk '/^### / {show=1} show {print; if (++lines == 80) exit}' "$HERE/results.md"

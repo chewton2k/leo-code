@@ -664,9 +664,6 @@ pub fn refs_truncated(root: &str, name: &str, limit: usize) -> (Vec<Hit>, bool) 
     })
 }
 
-pub fn refs(root: &str, name: &str, limit: usize) -> Vec<Hit> {
-    refs_truncated(root, name, limit).0
-}
 
 pub fn touch(root: &str, paths: &[String]) {
     let Some(key) = canon(root) else { return };
@@ -1110,10 +1107,10 @@ mod tests {
     #[test]
     fn refs_match_whole_words_and_skip_definitions() {
         let t = Tmp::new(&[("a.rs", "fn foo() {}\nfoo_bar(); xfoo();\nfoo();\nimpl T for foo {}\n"), ("notes.txt", "call foo here\n"), ("node_modules/x.txt", "foo\n"), ("b.bin", "foo\0")]);
-        let mut hits: Vec<_> = refs(t.root(), "foo", 10).iter().map(|h| format!("{}:{}:{}", h.path, h.line, h.text)).collect();
+        let mut hits: Vec<_> = refs_truncated(t.root(), "foo", 10).0.iter().map(|h| format!("{}:{}:{}", h.path, h.line, h.text)).collect();
         hits.sort();
         assert_eq!(hits, ["a.rs:3:foo();", "a.rs:4:impl T for foo {}", "notes.txt:1:call foo here"]);
-        assert_eq!(refs(t.root(), "foo", 1).len(), 1);
+        assert_eq!(refs_truncated(t.root(), "foo", 1).0.len(), 1);
         assert!(!refs_truncated(t.root(), "foo", 5).1);
     }
 
@@ -1150,7 +1147,7 @@ mod tests {
         drop(held);
         let (u, v) = (Tmp::new(&[("a.rs", "fn other() {}\n")]), Tmp::new(&[]));
         assert_eq!(symbols(u.root(), "other", 5).len(), 1);
-        assert!(symbols("/no/such/root", "x", 5).is_empty() && refs(v.root(), "x", 5).is_empty());
+        assert!(symbols("/no/such/root", "x", 5).is_empty() && refs_truncated(v.root(), "x", 5).0.is_empty());
     }
 
     #[test]
@@ -1173,7 +1170,7 @@ mod tests {
         std::os::unix::fs::symlink(out.0.join("secret.txt"), t.0.join("link.rs")).unwrap();
         std::os::unix::fs::symlink(out.0.join("dir"), t.0.join("ld")).unwrap();
         assert!(outline(t.root(), "link.rs").is_err());
-        assert!(refs(t.root(), "TOKEN", 5).is_empty() && symbols(t.root(), "leaked", 5).is_empty());
+        assert!(refs_truncated(t.root(), "TOKEN", 5).0.is_empty() && symbols(t.root(), "leaked", 5).is_empty());
         touch(t.root(), &["link.rs".into(), "ld/in.rs".into()]);
         assert!(outline(t.root(), "ld/in.rs").is_err() && symbols(t.root(), "leaked", 5).is_empty());
         assert_eq!(outline(t.root(), "a.rs").unwrap().len(), 1);

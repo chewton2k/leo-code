@@ -3,6 +3,7 @@ use crate::state::*;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -81,9 +82,21 @@ fn write_line(w: &mut ChildStdin, v: &Value) -> Result<(), String> {
 
 fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
     let _starting = core.codex_starting.lock().unwrap();
-    if let Some(s) = core.codex.lock().unwrap().clone() {
-        return Ok(s);
+    let existing = core.codex.lock().unwrap().clone();
+    let server = match existing {
+        Some(server) => server,
+        None => start_server(core)?,
+    };
+    if server.models.get().is_none() {
+        refresh_models(core, &server);
     }
+    if server.closed.load(Ordering::Relaxed) {
+        return Err("Codex stopped while starting up. Send again to continue".into());
+    }
+    Ok(server)
+}
+
+fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     let (mut child, stderr) = spawn(core, "codex", &["app-server".into()], &home, &[])?;
     let pid = child.id();
@@ -123,7 +136,22 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         crate::core::kill_group(pid);
         return Err(e);
     }
-    let models = server.request("model/list", json!({}), Duration::from_secs(10)).unwrap_or_default();
+    let mut slot = core.codex.lock().unwrap();
+    if server.closed.load(Ordering::Relaxed) {
+        return Err("Codex stopped while starting up. Send again to continue".into());
+    }
+    *slot = Some(server.clone());
+    Ok(server)
+}
+
+fn refresh_models(core: &Core, server: &Server) {
+    let models = match server.request("model/list", json!({}), Duration::from_secs(10)) {
+        Ok(models) => models,
+        Err(error) => {
+            core.log_event("codex_model_list_failed", "", json!({"error": error}));
+            return;
+        }
+    };
     server.models.get_or_init(|| model_picks(&models));
     let listed: Vec<(String, String)> = models["data"]
         .as_array()
@@ -135,12 +163,6 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
     if !listed.is_empty() {
         core.update(|st| st.codex_models = listed);
     }
-    let mut slot = core.codex.lock().unwrap();
-    if server.closed.load(Ordering::Relaxed) {
-        return Err("Codex stopped while starting up. Send again to continue".into());
-    }
-    *slot = Some(server.clone());
-    Ok(server)
 }
 
 fn server_exited(core: &Arc<Core>, srv: &Arc<Server>, stderr: &Mutex<String>) {
@@ -164,9 +186,9 @@ fn server_exited(core: &Arc<Core>, srv: &Arc<Server>, stderr: &Mutex<String>) {
 
 fn model_picks(result: &Value) -> HashMap<&'static str, String> {
     let ids = result["data"].as_array().into_iter().flatten().filter_map(|model| model["id"].as_str());
-    [("small", &["luna", "terra"][..]), ("mid", &["sol"][..]), ("top", &["astra"][..])]
+    crate::mcp::CODEX_TIERS
         .into_iter()
-        .filter_map(|(class, names)| {
+        .filter_map(|(_, class, names)| {
             let id = ids.clone().find(|id| names.iter().any(|name| id.contains(*name)))?;
             Some((class, id.to_string()))
         })
@@ -210,14 +232,14 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
     config
 }
 
-fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, graph: Option<Value>, compact_at: Option<u64>) -> Value {
+fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, graph: Option<Value>, compact_at: Option<u64>, user_servers: &[String]) -> Value {
     let mut p = json!({
         "cwd": cwd,
         // Commands run in Codex's workspace-write OS sandbox without asking; Codex asks only to
         // leave the sandbox, and leo always shows that to the user.
         "approvalPolicy": "on-request",
         "sandbox": if t.scout { "read-only" } else { "workspace-write" },
-        "config": thread_config(t, mcp, &user_mcp_servers(), graph),
+        "config": thread_config(t, mcp, user_servers, graph),
     });
     if t.model != "default" {
         p["model"] = json!(t.model);
@@ -228,20 +250,14 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, grap
     p
 }
 
-/// Names of `[mcp_servers.<name>]` tables in ~/.codex/config.toml.
-fn user_mcp_servers() -> Vec<String> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let text = std::fs::read_to_string(format!("{home}/.codex/config.toml")).unwrap_or_default();
-    parse_server_names(&text)
-}
-
-pub fn parse_server_names(toml: &str) -> Vec<String> {
-    let mut names: Vec<String> = toml
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("[mcp_servers.")?.split(['.', ']']).next().map(|n| n.trim_matches('"').to_string()))
-        .collect();
-    names.dedup();
-    names
+fn user_mcp_servers(srv: &Server, cwd: &str) -> Result<Vec<String>, String> {
+    let config = srv.request("config/read", json!({"cwd": cwd}), Duration::from_secs(10))?;
+    let config = config["config"].as_object().ok_or("Codex did not return its effective config")?;
+    match config.get("mcp_servers") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Object(servers)) => Ok(servers.keys().cloned().collect()),
+        _ => Err("Codex returned an invalid MCP server configuration".into()),
+    }
 }
 
 /// Start the shared server if needed and open the thread's Codex session in it.
@@ -253,16 +269,18 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         if cwd.is_empty() {
             return Err("project is gone".into());
         }
-        let graph = crate::codegraph::mcp_server(&st.settings, &cwd, t.is_worker());
+        let graph = crate::codegraph::mcp_server(&st.settings, t.is_worker());
         (t.summary(), cwd, graph, st.settings.compact_at(t))
     };
     let srv = ensure(core)?;
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
         return Ok(None);
     }
-    let mut params = thread_params(&t, &cwd, core.mcp.get(), graph, compact_at);
+    let loaded = t.session.as_ref().is_some_and(|sid| srv.loaded.lock().unwrap().contains(sid));
+    let user_servers = if t.is_worker() && !loaded { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
+    let mut params = thread_params(&t, &cwd, core.mcp.get(), graph, compact_at, &user_servers);
     let codex_id = match &t.session {
-        Some(sid) if srv.loaded.lock().unwrap().contains(sid) => sid.clone(),
+        Some(sid) if loaded => sid.clone(),
         Some(sid) => {
             params["threadId"] = json!(sid);
             match srv.request("thread/resume", params.clone(), Duration::from_secs(60)) {
@@ -517,8 +535,16 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         return;
     }
     if v["method"] == "account/rateLimits/updated" {
-        if let Some(limits) = primary_limits(&v["params"]["rateLimits"]["primary"]) {
-            core.usage_warn("Codex", "primary", limits.used_percent, limits.resets_at);
+        let snapshot = &v["params"]["rateLimits"];
+        let binding = ["primary", "secondary"]
+            .into_iter()
+            .filter_map(|name| rate_window(&snapshot[name]).map(|limits| (name, limits)))
+            .map(|(name, limits)| {
+                core.usage_warn("Codex", name, limits.used_percent, limits.resets_at);
+                limits
+            })
+            .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent));
+        if let Some(limits) = binding {
             core.update(|st| st.codex_limits = Some(limits));
         }
         return;
@@ -567,15 +593,19 @@ fn note_files(srv: &Server, id: &str, number: u64, v: &Value) {
     }
 }
 
-/// The gate's verdict on a file-change approval; paths leo never saw or a session-wide grant need a person.
-// Codex's sandbox keeps every `.git` read-only, so a plain stage or commit always asks to leave it;
-// Claude runs the same command through the gate alone, so these pass when the gate allows them
-// and no `core.hooksPath` could point the commit at a hook the agent wrote.
+// Codex's sandbox keeps `.git` read-only, so a plain stage or commit asks to leave it.
 fn git_stage_or_commit(cmd: &str) -> bool {
+    // Codex wraps each command as `/bin/zsh -lc '<cmd>'`; one plain wrapper around a plain command is the same command.
+    let cmd = ["/bin/zsh -lc ", "/bin/bash -lc ", "/bin/sh -c ", "zsh -lc ", "bash -lc ", "sh -c "]
+        .iter()
+        .find_map(|shell| cmd.strip_prefix(shell))
+        .and_then(|rest| rest.strip_prefix('\'')?.strip_suffix('\'').filter(|inner| !inner.contains('\'')))
+        .unwrap_or(cmd);
     let mut w = cmd.split_whitespace();
     w.next() == Some("git") && matches!(w.next(), Some("add" | "commit")) && !cmd.contains([';', '|', '&', '$', '`', '<', '>', '(', ')', '\n'])
 }
 
+/// The gate's verdict on a file-change approval; paths leo never saw or a session-wide grant need a person.
 fn file_verdict(paths: Option<&[String]>, grant_root: bool, project: &str) -> crate::gate::Verdict {
     match paths {
         Some(p) if !p.is_empty() && !grant_root => {
@@ -703,12 +733,18 @@ fn reject_request(srv: &Server, v: &Value) {
     }
 }
 
-fn primary_limits(primary: &Value) -> Option<Limits> {
+fn rate_window(window: &Value) -> Option<Limits> {
     Some(Limits {
-        used_percent: primary["usedPercent"].as_f64()?,
-        window_mins: primary["windowDurationMins"].as_i64(),
-        resets_at: primary["resetsAt"].as_i64(),
+        used_percent: window["usedPercent"].as_f64()?,
+        window_mins: window["windowDurationMins"].as_i64(),
+        resets_at: window["resetsAt"].as_i64(),
     })
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ApprovalKind {
+    Command { cwd: Option<String>, actions: Vec<String> },
+    FileChange { item: String, root: bool },
 }
 
 #[derive(Debug, PartialEq)]
@@ -720,7 +756,7 @@ pub enum Ev {
     Edited(Vec<String>),
     Usage { input: u64, cached: u64, output: u64, context: Option<u64>, window: Option<u64> },
     TurnDone { status: String, error: Option<String>, final_text: Option<String> },
-    Approval { request: String, title: String, detail: String, item: String, root: bool },
+    Approval { request: String, kind: ApprovalKind, detail: String },
     Unsupported { request: Value },
     Error(String),
     Retry(String),
@@ -799,15 +835,15 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 final_text,
             }]
         }
-        "item/commandExecution/requestApproval" => {
-            vec![Ev::Approval { request: v["id"].to_string(), title: "Run a command".into(), detail: command_of(p), item: id, root: false }]
-        }
+        "item/commandExecution/requestApproval" => vec![Ev::Approval {
+            request: v["id"].to_string(),
+            kind: ApprovalKind::Command { cwd: p["cwd"].as_str().map(str::to_string), actions: command_actions(p).map(str::to_string).collect() },
+            detail: p["command"].as_str().unwrap_or_default().into(),
+        }],
         "item/fileChange/requestApproval" => vec![Ev::Approval {
             request: v["id"].to_string(),
-            title: "Edit files".into(),
+            kind: ApprovalKind::FileChange { item: p["itemId"].as_str().unwrap_or_default().into(), root: !p["grantRoot"].is_null() },
             detail: p["reason"].as_str().unwrap_or("").into(),
-            item: p["itemId"].as_str().unwrap_or_default().into(),
-            root: !p["grantRoot"].is_null(),
         }],
         "serverRequest/resolved" => vec![Ev::Resolved(p["requestId"].to_string())],
         "error" if p["willRetry"] == true => vec![Ev::Retry(p["error"]["message"].as_str().unwrap_or("Codex reported an error").into())],
@@ -823,9 +859,12 @@ pub(crate) fn transient(why: &str) -> bool {
     low.contains("overloaded") || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| ["500", "502", "503", "504", "529"].contains(&w))
 }
 
-/// Every action of a command, so nothing hides behind the first one in an approval card.
+fn command_actions(item: &Value) -> impl Iterator<Item = &str> {
+    item["commandActions"].as_array().into_iter().flatten().filter_map(|a| a["command"].as_str())
+}
+
 fn command_of(item: &Value) -> String {
-    let actions: Vec<&str> = item["commandActions"].as_array().into_iter().flatten().filter_map(|a| a["command"].as_str()).collect();
+    let actions: Vec<_> = command_actions(item).collect();
     if actions.is_empty() { item["command"].as_str().unwrap_or("").to_string() } else { actions.join("\n") }
 }
 
@@ -893,7 +932,8 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             core.end_turn(id, number, end);
             return;
         }
-        Ev::Approval { request, title, detail, item, root } => {
+        Ev::Approval { request, kind, detail } => {
+            use crate::gate::{Verdict, judge_command};
             // Codex asks only to leave its sandbox; the gate still refuses the catastrophic ones outright.
             let (project, scout, stopping) = {
                 let st = core.lock();
@@ -906,18 +946,40 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 answer(srv, &request, false);
                 return;
             }
-            let verdict = if title == "Run a command" {
-                crate::gate::judge_command(&detail, &project)
-            } else {
-                let files = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.files.get(&item).cloned());
-                file_verdict(files.as_deref(), root, &project)
+            let (title, detail, verdict, auto_rule) = match kind {
+                ApprovalKind::Command { cwd, actions } => {
+                    let cwd = cwd.as_deref().filter(|cwd| !cwd.is_empty());
+                    let base = Path::new(&project).join(cwd.unwrap_or(""));
+                    let base = base.to_string_lossy();
+                    let verdict = actions.iter().fold(judge_command(&detail, &base), |verdict, action| verdict.max(judge_command(action, &base)));
+                    let safe_git = verdict == Verdict::Allow
+                        && git_stage_or_commit(&detail)
+                        && cwd.is_some_and(|cwd| {
+                            let cwd = Path::new(cwd);
+                            cwd.is_absolute()
+                                && cwd.canonicalize().is_ok_and(|cwd| Path::new(&project).canonicalize().is_ok_and(|project| cwd == project))
+                        })
+                        && crate::git::can_auto_stage_or_commit(&base);
+                    let detail = if detail.is_empty() { actions.join("\n") } else { detail };
+                    let mut detail = truncate(&detail, 8192);
+                    if let Some(cwd) = cwd.filter(|cwd| *cwd != project) {
+                        detail.push_str(&format!("\nWorking directory: {}", truncate(cwd, 1024)));
+                    }
+                    ("Run a command", detail, verdict, safe_git.then_some("git stage or commit"))
+                }
+                ApprovalKind::FileChange { item, root } => {
+                    let files = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.files.get(&item).cloned());
+                    let verdict = file_verdict(files.as_deref(), root, &project);
+                    let detail = files.into_iter().flatten().chain((!detail.is_empty()).then_some(detail)).collect::<Vec<_>>().join("\n");
+                    ("Edit files", truncate(&detail, 8192), verdict, Some("file edit"))
+                }
             };
-            if verdict == crate::gate::Verdict::Allow && (title != "Run a command" || (git_stage_or_commit(&detail) && !crate::git::custom_hooks(&project))) {
-                core.log_event("approval", id, json!({"how": "auto", "rule": if title == "Run a command" { "git commit" } else { "file edit" }}));
+            if verdict == Verdict::Allow && let Some(rule) = auto_rule {
+                core.log_event("approval", id, json!({"how": "auto", "rule": rule}));
                 answer(srv, &request, !stopping);
                 return;
             }
-            if let crate::gate::Verdict::Block(why) = verdict {
+            if let Verdict::Block(why) = verdict {
                 core.log_event("approval", id, json!({"how": "block", "rule": why}));
                 core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, format!("Blocked a command that {why}"))));
                 answer(srv, &request, false);
@@ -1144,13 +1206,55 @@ mod tests {
     }
 
     #[test]
-    fn primary_rate_limit_window() {
-        assert_eq!(
-            primary_limits(&json!({"usedPercent": 90, "windowDurationMins": 300, "resetsAt": 1_800_000_000})),
-            Some(Limits { used_percent: 90.0, window_mins: Some(300), resets_at: Some(1_800_000_000) })
-        );
-        assert_eq!(primary_limits(&json!({"usedPercent": 42})), Some(Limits { used_percent: 42.0, ..Limits::default() }));
-        assert_eq!(primary_limits(&Value::Null), None);
+    fn model_list_failure_leaves_default_and_the_next_ensure_retries() {
+        let dir = TestDir::new();
+        let (core, _) = thread(&dir);
+        let (srv, reader) = fake_server();
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        let weak = Arc::downgrade(&srv);
+        std::thread::scope(|scope| {
+            let replies = scope.spawn(|| {
+                BufReader::new(reader).lines().enumerate().for_each(|(i, line)| {
+                    let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    assert_eq!(req["method"], "model/list");
+                    let reply = if i == 0 {
+                        json!({"id": req["id"], "error": {"message": "try again"}})
+                    } else {
+                        json!({"id": req["id"], "result": {"data": [{"id": "top-astra", "displayName": "Astra"}]}})
+                    };
+                    dispatch(&core, &weak.upgrade().unwrap(), &reply);
+                });
+            });
+            let first = ensure(&core).map(|_| codex_model(&core, "top"));
+            let second = ensure(&core).map(|_| codex_model(&core, "top"));
+            core.codex.lock().unwrap().take();
+            drop(srv);
+            replies.join().unwrap();
+            assert_eq!(first.as_deref(), Ok("default"));
+            assert_eq!(second.as_deref(), Ok("top-astra"));
+            assert_eq!(core.lock().codex_models, [("top-astra".to_string(), "Astra".to_string())]);
+        });
+    }
+
+    #[test]
+    fn dispatch_warns_for_both_rate_windows_and_stores_the_binding_one() {
+        let dir = TestDir::new();
+        let (core, _) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        core.update(|st| st.settings.usage_warn = 80);
+        let primary = json!({"usedPercent": 90, "windowDurationMins": 300, "resetsAt": 1_800_000_000});
+        let secondary = json!({"usedPercent": 97, "windowDurationMins": 10_080, "resetsAt": 1_800_600_000});
+        let notice = |primary: Value, secondary: Value| {
+            json!({"method": "account/rateLimits/updated", "params": {"rateLimits": {"primary": primary, "secondary": secondary}}})
+        };
+        dispatch(&core, &srv, &notice(primary.clone(), secondary));
+        assert_eq!(core.lock().codex_limits, Some(Limits { used_percent: 97.0, window_mins: Some(10_080), resets_at: Some(1_800_600_000) }));
+        let warnings = core.take_usage_warnings();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].starts_with("Codex plan at 90%") && warnings[1].starts_with("Codex plan at 97%"));
+        dispatch(&core, &srv, &notice(primary, Value::Null));
+        assert_eq!(core.lock().codex_limits, Some(Limits { used_percent: 90.0, window_mins: Some(300), resets_at: Some(1_800_000_000) }));
+        assert!(core.take_usage_warnings().is_empty());
     }
 
     #[test]
@@ -1163,7 +1267,7 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, Ev::Started { kind: Kind::Tool, text, .. } if text == "$ echo leo-fixture > out.txt")));
         assert!(
             evs.iter()
-                .any(|e| matches!(e, Ev::Approval { request, detail, .. } if request == "0" && detail == "echo leo-fixture > out.txt"))
+                .any(|e| matches!(e, Ev::Approval { request, detail, .. } if request == "0" && detail == "/bin/zsh -lc 'echo leo-fixture > out.txt'"))
         );
         assert!(evs.iter().any(|e| matches!(e, Ev::Started { kind: Kind::Tool, text, .. } if text == "leo.ping")));
         assert!(evs.iter().any(|e| matches!(e, Ev::Delta { .. })));
@@ -1221,21 +1325,46 @@ mod tests {
     }
 
     #[test]
-    fn parses_total_usage() {
+    fn dispatch_updates_total_usage_and_context_window() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        bound_turn(&core, &srv, &id);
         let v = json!({
             "method": "thread/tokenUsage/updated",
-            "params": {"tokenUsage": {
+            "params": {"threadId": "s", "turnId": "r", "tokenUsage": {
                 "total": {"totalTokens": 150, "inputTokens": 120, "cachedInputTokens": 20, "outputTokens": 30},
                 "last": {"totalTokens": 33, "inputTokens": 30, "cachedInputTokens": 10, "outputTokens": 3},
+                "modelContextWindow": 128_000,
             }},
         });
-        assert_eq!(events(&v), vec![Ev::Usage { input: 100, cached: 20, output: 30, context: Some(33), window: None }]);
+        dispatch(&core, &srv, &v);
+        dispatch(&core, &srv, &v);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!((t.usage.input, t.usage.cached, t.usage.output), (100, 20, 30));
+        assert_eq!((t.context_tokens, t.context_window), (33, 128_000));
     }
 
     #[test]
-    fn server_names_from_toml() {
-        let toml = "model = \"x\"\n[mcp_servers.rea]\ncommand = \"npx\"\n[mcp_servers.rea.env]\nA=1\n[mcp_servers.\"context7\"]\nurl = \"u\"\n[profiles.a]\n";
-        assert_eq!(parse_server_names(toml), vec!["rea", "context7"]);
+    fn server_names_come_from_the_effective_project_config() {
+        let dir = TestDir::new();
+        let (core, _) = thread(&dir);
+        let (srv, reader) = fake_server();
+        let weak = Arc::downgrade(&srv);
+        let mut reader = BufReader::new(reader);
+        std::thread::scope(|scope| {
+            let names = scope.spawn(move || user_mcp_servers(&srv, "/tmp/project"));
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "config/read");
+            assert_eq!(req["params"]["cwd"], "/tmp/project");
+            dispatch(&core, &weak.upgrade().unwrap(), &json!({"id": req["id"], "result": {"config": {"mcp_servers": {"acme.tools": {}, "gmail": {}}}}}));
+            let mut names = names.join().unwrap().unwrap();
+            names.sort();
+            assert_eq!(names, ["acme.tools", "gmail"]);
+        });
     }
 
     #[test]
@@ -1315,6 +1444,73 @@ mod tests {
     }
 
     #[test]
+    fn command_approvals_use_the_raw_command_cwd_and_git_configuration() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let repo = Path::new(&dir.file("marker", b"")).with_file_name("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let cwd = repo.to_str().unwrap();
+        core.edit(&id, |t| t.cwd = Some(cwd.into()));
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "--template="]);
+        let run = |command: &str, cwd: Option<&str>, action: &str| {
+            let (srv, reader) = fake_server();
+            core.edit(&id, |t| t.items.clear());
+            bound_turn(&core, &srv, &id);
+            let request = json!({"id": 8, "method": "item/commandExecution/requestApproval", "params": {
+                "threadId": "s", "turnId": "r", "cwd": cwd, "command": command, "commandActions": [{"command": action}]
+            }});
+            let written = replies(&core, srv, reader, &[request]);
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            let card = t.items.iter().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| i.detail.clone());
+            let blocked = t.items.iter().any(|i| i.kind == Kind::Notice && i.text.starts_with("Blocked a command"));
+            (written.trim().to_string(), t.status, card, blocked)
+        };
+        let git_commit = "git commit -m x";
+        let accept = r#"{"id":8,"result":{"decision":"accept"}}"#;
+        let decline = r#"{"id":8,"result":{"decision":"decline"}}"#;
+        let (written, status, card, blocked) = run(git_commit, Some(cwd), git_commit);
+        assert_eq!((written.as_str(), status, card, blocked), (accept, Status::Running, None, false));
+
+        for (key, value) in [("core.hooksPath", ".hooks"), ("core.fsmonitor", "false")] {
+            git(&["config", "--local", key, value]);
+            let (written, status, card, _) = run(git_commit, Some(cwd), git_commit);
+            assert_eq!((written.as_str(), status, card.as_deref()), ("", Status::WaitingApproval, Some(git_commit)));
+            git(&["config", "--local", "--unset", key]);
+        }
+        let hooks = repo.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (written, status, card, _) = run(git_commit, Some(cwd), git_commit);
+        assert_eq!((written.as_str(), status, card.as_deref()), ("", Status::WaitingApproval, Some(git_commit)));
+        std::fs::rename(&hook, hooks.join("pre-commit.sample")).unwrap();
+        assert_eq!(run(git_commit, Some(cwd), git_commit).0, accept);
+        assert_eq!(run(git_commit, None, git_commit).1, Status::WaitingApproval);
+
+        let sub = repo.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let other_cwd = sub.to_str().unwrap();
+        let (written, status, card, _) = run(git_commit, Some(other_cwd), git_commit);
+        assert_eq!((written.as_str(), status), ("", Status::WaitingApproval));
+        assert_eq!(card.unwrap(), format!("{git_commit}\nWorking directory: {other_cwd}"));
+        let (written, status, card, _) = run("rm -rf target", Some(cwd), "rm -rf target");
+        assert_eq!((written.as_str(), status, card.as_deref()), ("", Status::WaitingApproval, Some("rm -rf target")));
+
+        symlink(&repo, sub.join("alias")).unwrap();
+        for (command, cwd, action) in [("sudo ls", cwd, "ls"), ("ls", cwd, "sudo ls"), ("rm -rf alias", other_cwd, "ls")] {
+            let (written, status, card, blocked) = run(command, Some(cwd), action);
+            assert_eq!((written.as_str(), status, card, blocked), (decline, Status::Running, None, true));
+        }
+    }
+
+    #[test]
     fn file_approvals_are_judged_by_path() {
         let home = std::env::var("HOME").unwrap();
         let (inside, rc, git) = ("/tmp/src/a.rs", format!("{home}/.zshrc"), "/tmp/.git/hooks/pre-commit");
@@ -1343,12 +1539,14 @@ mod tests {
             bound_turn(&core, &srv, &id);
             let sent: Vec<Value> = started.into_iter().chain([ask]).collect();
             let written = replies(&core, srv, reader, &sent);
-            let status = core.lock().thread(&id).unwrap().status;
-            (written, status)
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            let card = t.items.iter().find(|i| matches!(i.kind, Kind::Approval { .. })).map(|i| i.detail.clone());
+            (written, t.status, card)
         };
-        let (w, status) = run(Some(edit_started(&["/tmp/src/a.rs"])), edit_ask("f1", Value::Null));
+        let (w, status, _) = run(Some(edit_started(&["/tmp/src/a.rs"])), edit_ask("f1", Value::Null));
         assert_eq!((w.trim(), status), (r#"{"id":7,"result":{"decision":"accept"}}"#, Status::Running));
-        let (w, _) = run(Some(edit_started(&[&format!("{home}/.zshrc")])), edit_ask("f1", Value::Null));
+        let (w, _, _) = run(Some(edit_started(&[&format!("{home}/.zshrc")])), edit_ask("f1", Value::Null));
         assert_eq!(w.trim(), r#"{"id":7,"result":{"decision":"decline"}}"#);
         for (started, ask) in [
             (Some(edit_started(&["/tmp/.git/config"])), edit_ask("f1", Value::Null)),
@@ -1356,9 +1554,13 @@ mod tests {
             (Some(edit_started(&["/tmp/src/a.rs"])), edit_ask("other", Value::Null)),
             (Some(edit_started(&["/tmp/src/a.rs"])), edit_ask("f1", json!("/tmp"))),
         ] {
-            let (w, status) = run(started, ask);
+            let (w, status, _) = run(started, ask);
             assert_eq!((w.as_str(), status), ("", Status::WaitingApproval));
         }
+        let mut ask = edit_ask("f1", json!("/tmp"));
+        ask["params"]["reason"] = json!("Update both files");
+        let (_, _, card) = run(Some(edit_started(&["/tmp/src/a.rs", "/tmp/src/b.rs"])), ask);
+        assert_eq!(card.as_deref(), Some("/tmp/src/a.rs\n/tmp/src/b.rs\nUpdate both files"));
     }
 
     #[test]
@@ -1371,7 +1573,8 @@ mod tests {
     #[test]
     fn git_stage_or_commit_matches_only_plain_commands() {
         assert!(git_stage_or_commit("git commit -am edit") && git_stage_or_commit("git add a.py"));
-        for c in ["git push", "git commit -m x && rm -rf ~", "git commit -m \"$(id)\"", "gitx commit", "sh -c 'git commit'", "git add . ; curl x"] {
+        assert!(git_stage_or_commit("/bin/zsh -lc 'git commit -am edit'") && git_stage_or_commit("bash -lc 'git add a.py'"));
+        for c in ["git push", "git commit -m x && rm -rf ~", "git commit -m \"$(id)\"", "gitx commit", "/bin/zsh -lc 'git commit -m x' ; rm -rf ~", "/bin/zsh -lc 'git commit -m 'x'; id'", "/bin/zsh -lc 'git push'", "git add . ; curl x"] {
             assert!(!git_stage_or_commit(c), "{c}");
         }
     }
@@ -1390,10 +1593,10 @@ mod tests {
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(t.status == Status::Running && t.items.iter().any(|i| i.text.contains("read-only")));
-        assert_eq!(thread_params(t, "/tmp", None, None, None)["sandbox"], "read-only");
+        assert_eq!(thread_params(t, "/tmp", None, None, None, &[])["sandbox"], "read-only");
         let mut plain = t.clone();
         plain.scout = false;
-        assert_eq!(thread_params(&plain, "/tmp", None, None, None)["sandbox"], "workspace-write");
+        assert_eq!(thread_params(&plain, "/tmp", None, None, None, &[])["sandbox"], "workspace-write");
     }
 
     #[test]
@@ -1401,8 +1604,8 @@ mod tests {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let t = core.lock().thread(&id).unwrap().clone();
-        assert!(thread_params(&t, "/tmp", None, None, None)["config"].get("model_auto_compact_token_limit").is_none());
-        assert_eq!(thread_params(&t, "/tmp", None, None, Some(136_000))["config"]["model_auto_compact_token_limit"], 136_000);
+        assert!(thread_params(&t, "/tmp", None, None, None, &[])["config"].get("model_auto_compact_token_limit").is_none());
+        assert_eq!(thread_params(&t, "/tmp", None, None, Some(136_000), &[])["config"]["model_auto_compact_token_limit"], 136_000);
     }
 
     #[test]

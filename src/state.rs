@@ -219,7 +219,7 @@ pub struct Thread {
     /// Local summary of the earlier conversation, prefixed to the next prompt after a provider or session change.
     #[serde(default)]
     pub handoff: Option<String>,
-    /// Bumped on every mutable access, so the UI re-clones a transcript only when it changed.
+    /// Bumped before edits so the UI can reuse its cached transcript between changes.
     #[serde(skip)]
     pub rev: u64,
     #[serde(skip)]
@@ -232,6 +232,10 @@ pub struct Thread {
 }
 
 impl Thread {
+    pub(crate) fn effective_context_window(&self) -> u64 {
+        if self.context_window > 0 { self.context_window } else { context_window(self.provider, &self.model) }
+    }
+
     /// Queue a message with its images, keeping `queue_images` aligned with `queue`.
     pub fn queue_insert(&mut self, at: usize, text: String, images: Vec<String>) {
         self.queue_images.resize(self.queue.len(), vec![]);
@@ -412,7 +416,7 @@ pub fn context_window(provider: Provider, model: &str) -> u64 {
 impl Settings {
     /// Token count at which `t` should auto-compact; `None` when off, or for a worker with workers excluded.
     pub fn compact_at(&self, t: &Thread) -> Option<u64> {
-        let window = if t.context_window > 0 { t.context_window } else { context_window(t.provider, &t.model) };
+        let window = t.effective_context_window();
         // After a compaction, wait for another tenth of the window before compacting again.
         (self.auto_compact_pct > 0 && (self.auto_compact_workers || !t.is_worker()))
             .then(|| (window * u64::from(self.auto_compact_pct) / 100).max(t.compact_floor + window / 10))
@@ -461,7 +465,10 @@ impl State {
         self.threads.iter().find(|t| t.id == id)
     }
     pub fn thread_mut(&mut self, id: &str) -> Option<&mut Thread> {
-        let t = self.threads.iter_mut().find(|t| t.id == id)?;
+        self.thread_mut_if(id, |_| true)
+    }
+    pub(crate) fn thread_mut_if(&mut self, id: &str, edit: impl FnOnce(&Thread) -> bool) -> Option<&mut Thread> {
+        let t = self.threads.iter_mut().find(|t| t.id == id).filter(|t| edit(t))?;
         t.rev += 1;
         Some(t)
     }

@@ -79,9 +79,19 @@ impl Verdict {
     }
 }
 
+/// A download piped into a shell: the command after some `|` is itself a shell or sudo.
 fn shell_pipe(cmd: &str) -> bool {
-    let c = cmd.replace(' ', "");
-    ["|sh", "|bash", "|zsh", "|sudo"].iter().any(|p| c.contains(p)) && (c.contains("curl") || c.contains("wget"))
+    let c = cmd.to_lowercase();
+    (c.contains("curl") || c.contains("wget"))
+        && shell_split(&c, |ch| ch == '|').skip(1).any(|part| {
+            let words: Vec<String> = shell_split(part, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
+            matches!(executable(&mut words.iter().map(String::as_str).peekable()), "sh" | "bash" | "zsh" | "dash" | "ksh" | "sudo")
+        })
+}
+
+/// The shell drops quotes and backslashes anywhere in a word, so `r"m"` and `\rm` are `rm`.
+fn clean(word: &str) -> String {
+    word.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect()
 }
 
 fn basename(word: &str) -> &str {
@@ -120,7 +130,11 @@ fn executable<'a>(words: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>
             continue;
         }
         let name = basename(word);
-        if !matches!(name, "env" | "command" | "nohup" | "time" | "xargs") {
+        // Shell keywords and grouping put the real command one word later.
+        if matches!(name, "!" | "{" | "}" | "if" | "then" | "else" | "elif" | "do" | "while" | "until") {
+            continue;
+        }
+        if !matches!(name, "env" | "command" | "builtin" | "nohup" | "time" | "xargs" | "timeout" | "nice" | "exec" | "stdbuf" | "caffeinate" | "rtk") {
             return name;
         }
         while let Some(option) = words.next_if(|w| w.starts_with('-')) {
@@ -129,8 +143,14 @@ fn executable<'a>(words: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>
             }
             match (name, option) {
                 ("command", "-v" | "-V" | "-vV" | "-Vv") => return "",
+                // The next word is a whole command line; `eval` judges it.
+                ("env", "-S" | "--split-string") => return "eval",
                 ("env", "-u" | "--unset" | "-C" | "--chdir")
                 | ("time", "-f" | "--format" | "-o" | "--output")
+                | ("timeout", "-s" | "--signal" | "-k" | "--kill-after")
+                | ("nice", "-n" | "--adjustment")
+                | ("exec", "-a")
+                | ("caffeinate", "-t" | "-w")
                 | (
                     "xargs",
                     "-a" | "--arg-file" | "-d" | "--delimiter" | "-E" | "-I" | "-L" | "-n" | "--max-args" | "-P" | "--max-procs" | "-s"
@@ -141,6 +161,9 @@ fn executable<'a>(words: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>
                 _ => {}
             }
         }
+        if name == "timeout" {
+            words.next(); // the duration
+        }
     }
     ""
 }
@@ -149,12 +172,16 @@ fn executable<'a>(words: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>
 /// that waits for a person; in the home folder it is blocked.
 fn protected(word: &str) -> Verdict {
     let mut verdict = Verdict::Allow;
-    for path in word.split(['=', '<', '>', '\'', '"']) {
-        let home = path.starts_with('~') || path.starts_with("$HOME") || home_dir().is_some_and(|h| path.starts_with(&h));
-        let mut git = false;
+    // macOS paths are case-insensitive, so `~/.SSH` is `~/.ssh`.
+    let word = clean(word).to_lowercase();
+    let home_dir = home_dir().map(|h| h.to_lowercase());
+    for path in word.split(['=', '<', '>']) {
+        let home = path.starts_with('~') || path.starts_with("$home") || home_dir.as_ref().is_some_and(|h| path.starts_with(h.as_str()));
+        let (mut git, mut config) = (false, false);
         let mut hit = false;
         for part in path.split('/').filter(|p| !matches!(*p, "" | ".")) {
-            if (git && matches!(part, "hooks" | "config"))
+            if (git && ["hooks", "config"].iter().any(|n| glob_matches(part.as_bytes(), n.as_bytes())))
+                || (config && part == "gh")
                 || (part != ".git" && PROTECTED.contains(&part))
                 || matches!(
                     part,
@@ -164,6 +191,7 @@ fn protected(word: &str) -> Verdict {
                 hit = true;
             }
             git = part == ".git";
+            config = part == ".config";
         }
         let rc = path.strip_prefix("~/.").is_some_and(|name| name.ends_with("rc") && !name.contains('/'));
         if (hit && home) || rc {
@@ -173,6 +201,37 @@ fn protected(word: &str) -> Verdict {
         }
     }
     verdict
+}
+
+/// Shell glob match of one path component (`*`, `?`, `[...]`); a literal name matches only itself.
+fn glob_matches(pat: &[u8], name: &[u8]) -> bool {
+    match pat.split_first() {
+        None => name.is_empty(),
+        Some((b'*', rest)) => (0..=name.len()).any(|i| glob_matches(rest, &name[i..])),
+        Some((b'?', rest)) => !name.is_empty() && glob_matches(rest, &name[1..]),
+        Some((b'[', rest)) => {
+            let Some(end) = rest.iter().skip(1).position(|&c| c == b']').map(|i| i + 1) else { return name.first() == Some(&b'[') && glob_matches(rest, &name[1..]) };
+            let (set, after) = (&rest[..end], &rest[end + 1..]);
+            let (negate, set) = match set.split_first() {
+                Some((b'!' | b'^', s)) => (true, s),
+                _ => (false, set),
+            };
+            let Some(&c) = name.first() else { return false };
+            let mut hit = false;
+            let mut i = 0;
+            while i < set.len() {
+                if i + 2 < set.len() && set[i + 1] == b'-' {
+                    hit |= (set[i]..=set[i + 2]).contains(&c);
+                    i += 3;
+                } else {
+                    hit |= set[i] == c;
+                    i += 1;
+                }
+            }
+            hit != negate && glob_matches(after, &name[1..])
+        }
+        Some((&p, rest)) => name.first() == Some(&p) && glob_matches(rest, &name[1..]),
+    }
 }
 
 fn home_dir() -> Option<String> {
@@ -270,14 +329,23 @@ fn segment(segment: &str, project: &str) -> Verdict {
         verdict = verdict.max(Verdict::Ask("deletes files"));
     }
 
-    let mut words = shell_split(&segment, char::is_whitespace).filter(|w| !w.is_empty()).map(|w| w.trim_matches(['\'', '"'])).peekable();
-    let name = executable(&mut words);
-    let args: Vec<_> = words.collect();
-    let own = match name {
+    let cleaned: Vec<String> = shell_split(&segment, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
+    let mut words = cleaned.iter().map(String::as_str).peekable();
+    let name = executable(&mut words).to_lowercase();
+    let mut args: Vec<_> = words.collect();
+    if name == "git" {
+        // Global options come before the subcommand: `git -C dir reset --hard` is `git reset --hard`.
+        let mut i = 0;
+        while args.get(i).is_some_and(|w| w.starts_with('-')) {
+            i += if matches!(args[i], "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env") { 2 } else { 1 };
+        }
+        args.drain(..i.min(args.len()));
+    }
+    let own = match name.as_str() {
         "sh" | "bash" | "zsh" | "dash" | "ksh" => args
             .iter()
             .position(|w| w.strip_prefix('-').is_some_and(|f| !f.starts_with('-') && f.contains('c')))
-            .and_then(|i| args.get(i + 1))
+            .and_then(|i| args[i + 1..].iter().find(|w| **w != "--"))
             .map_or(Verdict::Allow, |script| judge_command(script, project)),
         "eval" => judge_command(&args.join(" "), project),
         "rm" => {
@@ -294,19 +362,26 @@ fn segment(segment: &str, project: &str) -> Verdict {
         }
         "git" if args.first() == Some(&"push")
             && args[1..].iter().any(|w| {
-                matches!(*w, "-f" | "--force" | "--force-with-lease" | "--force-if-includes" | "--delete")
+                matches!(*w, "--force" | "--force-with-lease" | "--force-if-includes" | "--delete")
+                    || w.strip_prefix('-').is_some_and(|f| !f.starts_with('-') && f.contains(['f', 'd']))
                     || w.starts_with(['+', ':'])
                     || w.starts_with("--force-with-lease=")
             }) =>
         {
             Verdict::Ask("rewrites or deletes remote history")
         }
+        "dd" if args.iter().any(|a| a.strip_prefix("of=/dev/").is_some_and(|d| !matches!(d, "null" | "stdout" | "stderr" | "tty") && !d.starts_with("fd/"))) => {
+            Verdict::Block("writes raw disk data")
+        }
         _ => {
             let command = format!("{} {} ", name, args.join(" ")).to_lowercase();
             let hit = |table: &[(&str, &'static str)]| table.iter().find(|(p, _)| command.starts_with(p)).map(|(_, why)| *why);
+            let sql = matches!(name.as_str(), "psql" | "mysql" | "mariadb" | "sqlite3" | "duckdb" | "clickhouse")
+                && ["drop table", "drop database", "truncate table", "delete from"].iter().any(|p| command.contains(p));
             match (hit(BLOCK), hit(ASK)) {
                 (Some(why), _) => Verdict::Block(why),
                 (None, Some(why)) => Verdict::Ask(why),
+                _ if sql => Verdict::Ask("deletes database data"),
                 _ => Verdict::Allow,
             }
         }
@@ -316,15 +391,35 @@ fn segment(segment: &str, project: &str) -> Verdict {
 
 /// The gate's verdict on one shell command line, judged segment by segment.
 pub fn judge_command(cmd: &str, project: &str) -> Verdict {
-    let mut verdict = shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n')).map(|s| segment(s, project)).fold(Verdict::Allow, Verdict::max);
-    if shell_pipe(&cmd.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")) {
+    // Subshells, `$(...)` and backticks hold commands of their own, so they split segments too.
+    let mut verdict =
+        shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')' | '`')).map(|s| segment(s, project)).fold(Verdict::Allow, Verdict::max);
+    if shell_pipe(cmd) {
         verdict = verdict.max(Verdict::Block("runs a script downloaded from the internet"));
+    }
+    if cmd.replace(char::is_whitespace, "").contains(":(){") {
+        verdict = verdict.max(Verdict::Block("is a fork bomb"));
     }
     verdict
 }
 
 /// Resolve symlinks and `..` for an existing path, or for the nearest existing ancestor of a new one.
 fn resolve(path: &Path) -> PathBuf {
+    // Fold `..` first, resolving what exists before it, so `new/../../x` cannot hide where it lands.
+    let mut folded = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if let Ok(real) = std::fs::canonicalize(&folded) {
+                    folded = real;
+                }
+                folded.pop();
+            }
+            other => folded.push(other),
+        }
+    }
+    let path = folded.as_path();
     let mut tail = vec![];
     let mut cur = path.to_path_buf();
     loop {
@@ -341,7 +436,10 @@ fn resolve(path: &Path) -> PathBuf {
     }
 }
 
-const PROTECTED: &[&str] = &[".git", ".claude", ".codex", ".ssh", ".zshrc", ".bashrc", ".bash_profile", ".profile", ".zprofile", ".env"];
+const PROTECTED: &[&str] = &[
+    ".git", ".claude", ".codex", ".agents", ".mcp.json", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".npmrc", ".zshrc", ".bashrc",
+    ".bash_profile", ".profile", ".zprofile", ".env",
+];
 
 /// Where an edit lands: outside the project or into protected config it needs a person; into your
 /// SSH keys, shell startup files or agent config in the home folder it is blocked.
@@ -371,6 +469,10 @@ pub fn judge(tool: &str, input: &Value, project: &str) -> Verdict {
             Some(p) => edit_verdict(p, project),
             None => Verdict::Ask("edits an unnamed file"),
         },
+        // Reading a secret puts it in the model's context, one web request from leaving the Mac.
+        "Read" | "Grep" | "Glob" | "LS" | "NotebookRead" => {
+            [&input["file_path"], &input["path"], &input["notebook_path"]].iter().filter_map(|v| v.as_str()).map(protected).fold(Verdict::Allow, Verdict::max)
+        }
         _ => Verdict::Allow,
     }
 }
@@ -378,15 +480,13 @@ pub fn judge(tool: &str, input: &Value, project: &str) -> Verdict {
 /// One command segment of a scout worker: a bare reader name, no flag that executes or writes.
 fn reader(segment: &str) -> bool {
     // The shell drops quotes and backslashes anywhere in a word, so `-"exec"` is `-exec`: strip them all before matching.
-    let words: Vec<String> = shell_split(segment, char::is_whitespace)
-        .filter(|w| !w.is_empty())
-        .map(|w| w.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect())
-        .collect();
+    let words: Vec<String> = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let Some((name, args)) = words.split_first() else { return true };
     match *name {
         "ls" | "cat" | "head" | "tail" | "wc" | "grep" => true,
-        "rg" => !args.iter().any(|a| a.starts_with("--pre")),
+        // `--hostname-bin` runs a program when hyperlinks are on.
+        "rg" => !args.iter().any(|a| a.starts_with("--pre") || a.starts_with("--hostname-bin")),
         "find" => !args.iter().any(|a| matches!(*a, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprint" | "-fprint0" | "-fprintf" | "-fls")),
         "git" => {
             matches!(args.first(), Some(&("status" | "log" | "diff" | "show"))) && !args.iter().any(|a| a.starts_with("--ou") || a.starts_with("--ext"))
@@ -447,7 +547,7 @@ mod tests {
         for bad in [
             "sed -i s/a/b/ f", "tee out.txt", "cp a b", "python -c 'print(1)'", "npm i left-pad", "echo hi > f", "ls; rm x", "ls | xargs rm", "cat <(rm x)",
             "ls $(touch x)", "ls `touch x`", "find . -exec rm {} +", "find . -delete", "git commit -m x", "git -C . status", "git diff --output=f", "git show --ext-diff",
-            "rg --pre sh x", "/tmp/ls", "FOO=1 ls", "bash -c ls",
+            "rg --pre sh x", "/tmp/ls", "FOO=1 ls", "bash -c ls", "rg --hostname-bin=make --hyperlink-format=default x",
             "find . -\"exec\" touch x {} +", "find . -\\exec touch x {} +", "rg --p\"re\"=sh x", "git diff --o\"utput=f\"", "find . -'delete'",
         ] {
             assert_eq!(bash(bad), "block", "{bad}");
@@ -510,6 +610,14 @@ mod tests {
             ("cat ~/.ssh/id_ed25519", "block"),
             ("echo 'alias x=y' >> ~/.zshrc", "block"),
             ("sh -c 'sudo rm -rf /'", "block"),
+            ("\\sudo make install", "block"),
+            ("echo $(sudo ls)", "block"),
+            ("dd bs=4m if=/dev/zero of=/dev/rdisk3", "block"),
+            ("cat ~/.SSH/id_ed25519", "block"),
+            ("cat ~/.s''sh/id_ed25519", "block"),
+            ("cat ~/.aws/credentials", "block"),
+            ("cat ~/.config/gh/hosts.yml", "block"),
+            ("rtk gh repo delete me/repo --yes", "block"),
             // A person decides.
             ("rm -rf target", "ask"),
             ("rm -rf *", "ask"),
@@ -535,6 +643,25 @@ mod tests {
             ("cat .envrc", "ask"),
             ("ls .codex/", "ask"),
             ("npm publish", "ask"),
+            ("\\rm -rf src", "ask"),
+            ("r\"m\" -rf src", "ask"),
+            ("RM -rf src", "ask"),
+            ("timeout 600 rm -rf src", "ask"),
+            ("nice -n 5 rm -rf src", "ask"),
+            ("if true; then rm -rf src; fi", "ask"),
+            ("(rm -rf src)", "ask"),
+            ("echo `rm -rf src`", "ask"),
+            ("bash -c -- 'rm -rf src'", "ask"),
+            ("env -S 'rm -rf src'", "ask"),
+            ("git -C . reset --hard", "ask"),
+            ("git -c x=y clean -fdx", "ask"),
+            ("git --no-pager push --force", "ask"),
+            ("git push -uf origin main", "ask"),
+            ("rtk git push --force origin main", "ask"),
+            ("sqlite3 app.db 'DELETE FROM accounts'", "ask"),
+            ("echo x > .gi''t/hooks/pre-commit", "ask"),
+            ("cp x .git/hook?/pre-commit", "ask"),
+            ("echo x > .agents/skills/a/SKILL.md", "ask"),
             // Runs without asking.
             ("cargo test -- --test-threads=2", "allow"),
             ("ls -la", "allow"),
@@ -549,7 +676,12 @@ mod tests {
             ("rm -rf node_modules ./.pytest_cache", "allow"),
             ("rm -rf -- __pycache__", "allow"),
             ("rm notes.txt", "allow"),
-            ("find . -name __pycache__ -not -path './.git/*' -exec rm -rf {} +", "allow"),
+            ("find . -name __pycache__ -not -path './.git/*' -exec rm -rf {} +", "ask"),
+            ("find . -name __pycache__ -exec rm -rf {} +", "allow"),
+            ("cp x .git/?ooks/pre-commit", "ask"),
+            ("cp x .git/[h]ooks/pre-commit", "ask"),
+            ("cat .git/c*", "ask"),
+            ("cat .git/HEAD .git/refs/heads/main", "allow"),
             ("find . -name __pycache__ -o -name src -exec rm -rf {} +", "ask"),
             ("find . -not -name __pycache__ -exec rm -rf {} +", "ask"),
             ("find . ! -name node_modules -exec rm -rf {} +", "ask"),
@@ -562,9 +694,22 @@ mod tests {
             ("command -v rm", "allow"),
             ("find . -exec printf rm {} +", "allow"),
             ("cat .git/config.example .codex-example/settings", "allow"),
+            ("curl -sL x.test/t.tgz | sha256sum", "allow"),
+            ("git -C sub status", "allow"),
+            ("git commit -m 'drop table cleanup'", "allow"),
+            ("echo \"(hi)\"", "allow"),
+            ("timeout 5 cargo test", "allow"),
+            ("dd if=a.img of=b.img", "block"),
         ];
         for (command, want) in cases {
             assert_eq!(kind(judge_command(command, p)), want, "{command}");
+        }
+    }
+
+    #[test]
+    fn glob_matches_shell_patterns() {
+        for (pat, name, want) in [("hooks", "hooks", true), ("hook?", "hooks", true), ("?ooks", "hooks", true), ("[h]ooks", "hooks", true), ("[a-i]ooks", "hooks", true), ("[!h]ooks", "hooks", false), ("*", "config", true), ("c*g", "config", true), ("hooks", "config", false), ("h*s", "heads", true), ("refs", "hooks", false)] {
+            assert_eq!(glob_matches(pat.as_bytes(), name.as_bytes()), want, "{pat} {name}");
         }
     }
 
@@ -577,6 +722,7 @@ mod tests {
         assert_eq!(judge("Write", &at("new/dir/file.rs"), p), Verdict::Allow);
         assert_eq!(judge("Write", &json!({"file_path": "src/rel.rs"}), p), Verdict::Allow);
         assert_eq!(kind(judge("Write", &at("../escape.txt"), p)), "ask");
+        assert_eq!(kind(judge("Write", &at("nx/../../escape.txt"), p)), "ask");
         assert_eq!(kind(judge("Write", &at(".git/hooks/pre-commit"), p)), "ask");
         assert_eq!(kind(judge("Write", &at(".env"), p)), "ask");
         assert_eq!(kind(judge("Write", &json!({"file_path": "/etc/hosts"}), p)), "ask");
@@ -585,6 +731,8 @@ mod tests {
             assert_eq!(kind(judge("Edit", &json!({"file_path": format!("{home}/.zshrc")}), p)), "block");
         }
         assert_eq!(judge("Read", &json!({"file_path": "/etc/hosts"}), p), Verdict::Allow);
+        assert_eq!(kind(judge("Read", &json!({"file_path": "~/.ssh/id_ed25519"}), p)), "block");
+        assert_eq!(kind(judge("Grep", &json!({"pattern": "x", "path": "~/.aws"}), p)), "block");
         assert_eq!(kind(judge("Bash", &json!({"command": "rm -rf /"}), p)), "block");
         assert_eq!(kind(judge("Bash", &json!({"command": "ls", "dangerouslyDisableSandbox": true}), p)), "ask");
         std::os::unix::fs::symlink("/tmp", project.0.join("link")).unwrap();

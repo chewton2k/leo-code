@@ -1,5 +1,7 @@
 use super::*;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 pub(super) const SETTINGS_TABS: [(&str, &str, &str); 5] = [
     (icon::SLIDERS_HORIZONTAL, "General", "How new threads start and how leo looks"),
@@ -27,9 +29,12 @@ pub(super) struct Diag {
     rss_kb: Arc<Mutex<Option<u64>>>,
     at: Option<Instant>,
     dts: std::collections::VecDeque<f32>,
+    copy: Option<Job<String>>,
 }
 
 static MACOS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static INDEXED: crate::skills::Slots<bool> = crate::skills::Slots::new();
+const CLI_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn run_text(program: &str, args: &[&str]) -> String {
     let out = std::process::Command::new(program).args(args).output().ok();
@@ -37,6 +42,12 @@ fn run_text(program: &str, args: &[&str]) -> String {
 }
 
 impl Diag {
+    pub(super) fn take_copy(&mut self) -> Option<String> {
+        let result = self.copy.as_ref()?.lock().unwrap().take()?;
+        self.copy = None;
+        Some(result)
+    }
+
     pub(super) fn frame(&mut self, dt: f32) {
         // A long gap is the app idling between repaints, not a slow frame.
         if dt < 0.25 {
@@ -74,8 +85,30 @@ fn log_tail(dir: &Path) -> Option<(String, String)> {
     Some((name, lines[lines.len().saturating_sub(30)..].join("\n")))
 }
 
-fn cli(program: &Path, args: &[&str]) -> Option<(bool, String)> {
-    let out = std::process::Command::new(program).args(args).env("PATH", crate::env::login_path()).output().ok()?;
+fn cli(program: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
+    let child = Command::new(program)
+        .args(args)
+        .env("PATH", crate::env::login_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(timeout) {
+        Ok(out) => out.ok()?,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            let _ = rx.recv_timeout(Duration::from_millis(200));
+            return None;
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+    };
     let text = String::from_utf8_lossy(if out.stdout.is_empty() { &out.stderr } else { &out.stdout }).trim().to_string();
     Some((out.status.success(), text))
 }
@@ -109,12 +142,12 @@ fn provider_info(provider: Provider, path: String) -> ProviderInfo {
     let binary = if path.is_empty() { found.and_then(|p| std::path::absolute(p).ok()) } else { override_binary(&path) };
     let mut info = ProviderInfo { path, path_hint, ..Default::default() };
     let Some(binary) = binary else { return info };
-    let Some((true, version)) = cli(&binary, &["--version"]) else { return info };
+    let Some((true, version)) = cli(&binary, &["--version"], CLI_TIMEOUT) else { return info };
     info.installed = true;
     match provider {
         Provider::Claude => {
             info.version = version.split_whitespace().next().unwrap_or("").into();
-            if let Some((_, json)) = cli(&binary, &["auth", "status"]) {
+            if let Some((_, json)) = cli(&binary, &["auth", "status"], CLI_TIMEOUT) {
                 let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
                 info.signed_in = v["loggedIn"] == true;
                 info.how = match v["authMethod"].as_str() {
@@ -126,7 +159,7 @@ fn provider_info(provider: Provider, path: String) -> ProviderInfo {
         }
         Provider::Codex => {
             info.version = version.split_whitespace().last().unwrap_or("").into();
-            if let Some((ok, status)) = cli(&binary, &["login", "status"]) {
+            if let Some((ok, status)) = cli(&binary, &["login", "status"], CLI_TIMEOUT) {
                 info.signed_in = ok && status.to_lowercase().contains("logged in");
                 if info.signed_in {
                     info.how = if status.contains("ChatGPT") { "with ChatGPT" } else { "with an API key" }.into();
@@ -171,7 +204,7 @@ fn finish_cli_path_edits(ctx: &egui::Context, core: &Core) {
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
                     let binary = if path.is_empty() { crate::env::resolve(provider.name(), "") } else { override_binary(&path) };
-                    let ok = binary.is_some_and(|p| cli(&p, &["--version"]).is_some_and(|(ok, _)| ok));
+                    let ok = binary.is_some_and(|p| cli(&p, &["--version"], CLI_TIMEOUT).is_some_and(|(ok, _)| ok));
                     *result.lock().unwrap() = Some(ok);
                     ctx.request_repaint();
                 });
@@ -321,7 +354,11 @@ impl App {
                             if let Some(args) = args {
                                 let binary = if status.path.is_empty() { Path::new(provider.name()) } else { binary };
                                 self.terminal_cmd = Some(auth_command(binary, args));
-                                self.show_terminal = true;
+                                if !self.show_terminal {
+                                    self.toggle_terminal();
+                                } else if self.terminal.as_mut().is_some_and(|t| t.is_dead()) {
+                                    self.terminal = None;
+                                }
                             }
                         }
                     },
@@ -331,7 +368,7 @@ impl App {
                     false,
                     |ui| label_with_note(ui, "Enabled", ""),
                     |ui| {
-                        ui.add_enabled_ui(other_enabled || !prefs.enabled, |ui| switch(ui, &mut prefs.enabled))
+                        ui.add_enabled_ui(other_enabled || !prefs.enabled, |ui| switch(ui, &format!("Enable {name}"), &mut prefs.enabled))
                             .response
                             .on_disabled_hover_text("At least one provider must stay enabled");
                     },
@@ -479,7 +516,7 @@ impl App {
                 });
             }
             setting(ui, false, |ui| label_with_note(ui, "Copy diagnostics", "Versions, counts and recent log lines; never prompts or tokens"), |ui| {
-                copy = ui.button("Copy").clicked();
+                copy = ui.add_enabled(self.diag.copy.is_none(), egui::Button::new("Copy")).clicked();
             });
         });
         if copy {
@@ -497,11 +534,13 @@ impl App {
                 };
                 text += &format!("{name}: {note}\n");
             }
-            if let Some((name, tail)) = log_tail(dir) {
-                text += &format!("\nLast 30 lines of logs/{name}\n{tail}\n");
-            }
-            ui.ctx().copy_text(text);
-            self.toast("Diagnostics copied");
+            let dir = dir.to_owned();
+            self.diag.copy = Some(spawn_job(ui.ctx(), move || {
+                if let Some((name, tail)) = log_tail(&dir) {
+                    text += &format!("\nLast 30 lines of logs/{name}\n{tail}\n");
+                }
+                text
+            }));
         }
     }
 
@@ -571,10 +610,10 @@ impl App {
                 let mut next = self.core.lock().settings.clone();
                 section(ui, "While agents work", |ui| {
                     setting(ui, true, |ui| label_with_note(ui, "Notify me", "When an agent finishes or needs you while leo is in the background"), |ui| {
-                        switch(ui, &mut next.notify);
+                        switch(ui, "Notify me", &mut next.notify);
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Keep the Mac awake", "Only while an agent is working, so long runs aren't cut off by sleep"), |ui| {
-                        switch(ui, &mut next.keep_awake);
+                        switch(ui, "Keep the Mac awake", &mut next.keep_awake);
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Close idle agents after", "Frees their memory; the next message picks up where they left off"), |ui| {
                         choice(ui, &mut next.idle_minutes, &[(5, "5 min"), (10, "10 min"), (30, "30 min")]);
@@ -585,10 +624,10 @@ impl App {
                 });
                 section(ui, "Prompt cache", |ui| {
                     setting(ui, true, |ui| label_with_note(ui, "Keep lead cache warm for 1 hour", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
-                        switch(ui, &mut next.lead_cache_1h);
+                        switch(ui, "Keep lead cache warm for 1 hour", &mut next.lead_cache_1h);
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Compact long threads when the cache goes cold", "Summarizes the conversation before your next message so a cold cache doesn't re-bill the whole history."), |ui| {
-                        switch(ui, &mut next.compact_cold);
+                        switch(ui, "Compact long threads when the cache goes cold", &mut next.compact_cold);
                         ui.add_enabled_ui(next.compact_cold, |ui| {
                             choice(ui, &mut next.compact_tokens, &[(50_000, "50k"), (100_000, "100k"), (200_000, "200k")]);
                         });
@@ -597,7 +636,7 @@ impl App {
                         choice(ui, &mut next.auto_compact_pct, &[(0, "Off"), (50, "50%"), (60, "60%"), (70, "70%"), (80, "80%"), (90, "90%")]);
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Include workers", "Workers auto-compact at the same share"), |ui| {
-                        ui.add_enabled_ui(next.auto_compact_pct > 0, |ui| switch(ui, &mut next.auto_compact_workers));
+                        ui.add_enabled_ui(next.auto_compact_pct > 0, |ui| switch(ui, "Include workers", &mut next.auto_compact_workers));
                     });
                 });
                 section(ui, "Delegation", |ui| {
@@ -611,30 +650,47 @@ impl App {
                         choice(ui, &mut next.max_procs, &[(4, "4"), (10, "10"), (20, "20")]);
                     });
                 });
+                let graph_installed = *self.codegraph_installed.get_or_insert_with(|| spawn_job(ui.ctx(), || {
+                    let installed = crate::codegraph::installed();
+                    if installed {
+                        let _ = crate::codegraph::status();
+                    }
+                    installed
+                })).lock().unwrap();
                 section(ui, "Code graph", |ui| {
                     setting(ui, true, |ui| label_with_note(ui, "Index code with codegraph", "Indexes your project with codegraph so agents find code with fewer tool calls. Off by default: in tests it cut tool calls a lot but cost about the same."), |ui| {
                         choice(ui, &mut next.code_graph, &[("off".to_string(), "Off"), ("leads".to_string(), "Leads"), ("all".to_string(), "All agents")]);
                     });
                     setting(ui, false, |ui| {
-                        if !crate::codegraph::installed() {
-                            label_with_note(ui, "codegraph not installed", &format!("Install it yourself: {}", crate::codegraph::INSTALL));
-                        } else {
-                            let version = crate::codegraph::status();
-                            if version.is_none() {
-                                ui.ctx().request_repaint_after(Duration::from_millis(300));
+                        match graph_installed {
+                            None => label_with_note(ui, "Checking for codegraph…", ""),
+                            Some(false) => label_with_note(ui, "codegraph not installed", &format!("Install it yourself: {}", crate::codegraph::INSTALL)),
+                            Some(true) => {
+                                let version = crate::codegraph::status();
+                                if version.is_none() {
+                                    ui.ctx().request_repaint_after(Duration::from_millis(300));
+                                }
+                                label_with_note(ui, "codegraph installed", version.as_deref().unwrap_or("Reading version"));
                             }
-                            label_with_note(ui, "codegraph installed", version.as_deref().unwrap_or("Reading version"));
                         }
                     }, |ui| {
-                        if !crate::codegraph::installed() {
+                        if graph_installed == Some(false) {
                             if ui.button("Copy").clicked() {
                                 ui.ctx().copy_text(crate::codegraph::INSTALL.to_string());
                             }
-                        } else if let Some(dir) = self.project_path() {
-                            if crate::codegraph::indexed(&dir) {
-                                ui.label(RichText::new("Indexed").color(p().faint));
-                            } else if ui.button("Index this project now").clicked() {
-                                crate::codegraph::ensure_index(&dir);
+                        } else if graph_installed == Some(true) && let Some(dir) = self.project_path() {
+                            let cwd = dir.clone();
+                            let ctx = ui.ctx().clone();
+                            let indexed = INDEXED.get(&dir, move || vec![crate::codegraph::indexed(&cwd)], move || ctx.request_repaint());
+                            match indexed.first() {
+                                Some(true) => { ui.label(RichText::new("Indexed").color(p().faint)); }
+                                Some(false) => {
+                                    ui.request_repaint_after(Duration::from_secs(2));
+                                    if ui.button("Index this project now").clicked() {
+                                        std::thread::spawn(move || crate::codegraph::ensure_index(&dir));
+                                    }
+                                }
+                                None => {}
                             }
                         }
                     });
@@ -644,26 +700,20 @@ impl App {
                 }
 
                 section(ui, "Tiers", |ui| {
-                    let small = crate::codex::codex_model(&self.core, "small");
-                    let st = self.core.lock();
-                    let small = if small != "default" {
-                        model_label(&st, &small)
-                    } else {
-                        st.codex_models
-                            .iter()
-                            .find(|(id, _)| id.contains("luna") || id.contains("terra"))
-                            .map_or_else(|| "A cheap Codex model".to_string(), |(_, name)| name.clone())
-                    };
-                    drop(st);
-                    for (i, (tier, provider, model, use_for)) in [
-                        ("Small", Provider::Codex, format!("{small} · High"), "Search, renames, running tests"),
-                        ("Medium", Provider::Claude, "Sonnet 5.5 · Medium".to_string(), "Normal multi-file work, the default"),
-                        ("Large", Provider::Claude, "Opus 5.5 · High".to_string(), "Design, hard bugs, anything that failed"),
+                    for (i, (tier, label, use_for)) in [
+                        ("small", "Small", "Search, renames, running tests"),
+                        ("medium", "Medium", "Normal multi-file work, the default"),
+                        ("large", "Large", "Design, hard bugs, anything that failed"),
                     ]
                     .into_iter()
                     .enumerate()
                     {
-                        setting(ui, i == 0, |ui| label_with_note(ui, tier, use_for), |ui| {
+                        let picked = crate::mcp::codex_tier_model(&self.core, tier);
+                        let st = self.core.lock();
+                        let (provider, model, effort) = crate::mcp::route(tier, None, &picked).expect("known tier");
+                        let model = format!("{} · {}", model_label(&st, model), effort_label(effort));
+                        drop(st);
+                        setting(ui, i == 0, |ui| label_with_note(ui, label, use_for), |ui| {
                             ui.add(provider_logo(provider, 14.0));
                             ui.add(egui::Label::new(RichText::new(model).color(p().muted)).truncate());
                         });
@@ -708,7 +758,10 @@ impl App {
                         },
                         |ui| {
                             if ui.button("Show in Finder").clicked() {
-                                let _ = std::process::Command::new("open").arg(&dir).spawn().map(|mut c| std::thread::spawn(move || c.wait()));
+                                let dir = dir.clone();
+                                std::thread::spawn(move || {
+                                    let _ = Command::new("open").arg(dir).status();
+                                });
                             }
                         },
                     );
@@ -729,5 +782,11 @@ mod tests {
     #[test]
     fn auth_command_quotes_the_executable() {
         assert_eq!(auth_command(Path::new("/custom path/cli'copy"), "auth logout"), "'/custom path/cli'\\''copy' auth logout");
+    }
+
+    #[test]
+    fn cli_terminates_a_process_that_exceeds_its_deadline() {
+        assert!(cli(Path::new("/bin/sleep"), &["10"], Duration::from_millis(100)).is_none());
+        assert_eq!(cli(Path::new("/bin/echo"), &["ready"], Duration::from_secs(2)), Some((true, "ready".into())));
     }
 }

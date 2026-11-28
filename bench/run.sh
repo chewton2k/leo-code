@@ -8,7 +8,7 @@ REPS=${REPS:-3}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 csv="$here/results.csv"
-echo "task,arm,rep,input_tokens,cache_read_input_tokens,cache_creation_input_tokens,output_tokens,total_cost_usd,num_turns,mcp_calls,mcp_result_bytes,ok,is_error" > "$csv"
+echo "task,arm,rep,input_tokens,cache_read_input_tokens,cache_creation_input_tokens,output_tokens,total_cost_usd,num_turns,mcp_calls,mcp_result_bytes,ok,is_error,reply" > "$csv"
 
 # ground truth from the fixture itself (python -I: no ambient imports)
 truth=$(python3 -I - "$here/fake_mcp.py" <<'PY'
@@ -31,7 +31,11 @@ JSON
   touch "$d/calls.log"
   # arm 1 = default (tool search on); arm 2 = ENABLE_TOOL_SEARCH=false (all MCP tools loaded upfront)
   envs=(); [ "$arm" = 2 ] && envs=(ENABLE_TOOL_SEARCH=false)
-  if (cd "$d" && env ${envs[@]+"${envs[@]}"} claude -p "$(cat "$here/tasks/$task.txt")" --model "$MODEL" \
+  prompt=$(cat "$here/tasks/$task.txt")
+  if [ "$task" = b ]; then
+    prompt+=$'\nEnd your reply with a line starting with "IDs:" followed by the matching IDs as comma-separated integers.'
+  fi
+  if (cd "$d" && env ${envs[@]+"${envs[@]}"} claude -p "$prompt" --model "$MODEL" \
         --output-format json --strict-mcp-config --mcp-config "$d/mcp.json" --setting-sources project \
         --permission-mode bypassPermissions --max-budget-usd 0.50 > "$d/out.json" 2> "$d/err.txt"); then
     fails=0
@@ -41,18 +45,24 @@ JSON
     continue
   fi
   python3 -I - "$d" "$task" "$arm" "$rep" "$truth" >> "$csv" <<'PY'
-import sys, json, re
+import csv, json, re, sys
 d, task, arm, rep, truth = sys.argv[1:6]
 o = json.load(open(d + "/out.json")); u = o.get("usage", {}); t = json.loads(truth)
 calls = [l.split() for l in open(d + "/calls.log") if l.strip()]
 res = o.get("result") or ""
-nums = set(map(int, re.findall(r"\d+", res)))
-ok = {"a": set(t["a"]) <= nums and len(t["a"]) in nums,
-      "b": set(t["b"]) <= nums and not (nums & set(range(1, 21))) - set(t["b"]),
-      "c": "pong" in res.lower()}[task]
-print(",".join(map(str, [task, arm, rep, u.get("input_tokens"), u.get("cache_read_input_tokens"),
-      u.get("cache_creation_input_tokens"), u.get("output_tokens"), o.get("total_cost_usd"), o.get("num_turns"),
-      len(calls), sum(int(c[1]) for c in calls), int(ok), int(bool(o.get("is_error")))])))
+if task == "a":
+    nums = set(map(int, re.findall(r"\d+", res)))
+    ok = set(t["a"]) <= nums and len(t["a"]) in nums
+elif task == "b":
+    last_line = res.strip().split("\n")[-1].strip()
+    ids = re.fullmatch(r"IDs:\s*(\d+(?:\s*,\s*\d+)*)", last_line, re.IGNORECASE)
+    ok = ids is not None and set(map(int, ids[1].split(","))) == set(t["b"])
+else:
+    ok = "pong" in res.lower()
+row = [task, arm, rep, u.get("input_tokens"), u.get("cache_read_input_tokens"),
+       u.get("cache_creation_input_tokens"), u.get("output_tokens"), o.get("total_cost_usd"), o.get("num_turns"),
+       len(calls), sum(int(c[1]) for c in calls), int(ok), int(bool(o.get("is_error")))]
+print(",".join(map(str, row)), file=sys.stderr)
+csv.writer(sys.stdout).writerow([*row, res])
 PY
-  tail -1 "$csv" >&2
 done; done; done

@@ -263,7 +263,7 @@ mod cb {
         let d = 1.0 + z * z / nf;
         let c = (p + z * z / (2.0 * nf)) / d;
         let h = z * (p * (1.0 - p) / nf + z * z / (4.0 * nf * nf)).sqrt() / d;
-        (c - h, c + h)
+        ((c - h).max(0.0), (c + h).min(1.0))
     }
 
     fn mean(v: &[f64]) -> f64 {

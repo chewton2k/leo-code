@@ -17,6 +17,7 @@ pub struct Palette {
     /// Hover wash for rows and menu items.
     pub wash: Color32,
     pub code_bg: Color32,
+    pub terminal_bg: Color32,
     /// Ink: body text and the accent.
     pub text: Color32,
     pub muted: Color32,
@@ -38,6 +39,7 @@ const DARK: Palette = Palette {
     tint: Color32::from_rgb(0x25, 0x24, 0x21),
     wash: Color32::from_rgba_unmultiplied_const(233, 231, 226, 15),
     code_bg: Color32::from_rgb(0x26, 0x25, 0x22),
+    terminal_bg: Color32::from_rgb(0x14, 0x13, 0x11),
     text: Color32::from_rgb(0xe9, 0xe7, 0xe2),
     muted: Color32::from_rgb(0xaa, 0xa6, 0x9e),
     faint: Color32::from_rgb(0x9c, 0x98, 0x8f),
@@ -57,6 +59,7 @@ const LIGHT: Palette = Palette {
     tint: Color32::from_rgb(0xec, 0xe9, 0xe2),
     wash: Color32::from_rgba_unmultiplied_const(28, 28, 26, 13),
     code_bg: Color32::from_rgb(0xf1, 0xef, 0xea),
+    terminal_bg: Color32::from_rgb(0xf4, 0xf2, 0xec),
     text: Color32::from_rgb(0x1c, 0x1c, 0x1a),
     muted: Color32::from_rgb(0x5c, 0x5b, 0x56),
     faint: Color32::from_rgb(0x69, 0x68, 0x63),
@@ -137,8 +140,12 @@ pub fn provider_logo(provider: crate::state::Provider, size: f32) -> egui::Image
     img.fit_to_exact_size(egui::vec2(size, size))
 }
 
+pub fn icon_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("icons".into()))
+}
+
 pub fn ico(glyph: &str) -> egui::RichText {
-    egui::RichText::new(glyph).font(FontId::new(15.0, FontFamily::Name("icons".into())))
+    egui::RichText::new(glyph).font(icon_font(15.0))
 }
 
 pub fn install(ctx: &egui::Context) {
@@ -234,8 +241,8 @@ fn apply(ctx: &egui::Context, light: bool) {
         v.widgets.hovered.weak_bg_fill = c.wash;
         v.widgets.active.bg_fill = c.soft();
         v.widgets.active.weak_bg_fill = c.soft();
+        v.widgets.active.bg_stroke = Stroke::new(2.0, c.text);
         v.widgets.open.weak_bg_fill = c.raised;
-        // egui styles pressed and focused widgets alike, so there is no ring here; custom widgets draw their own focus ring.
         v.text_cursor.stroke = Stroke::new(2.0, c.text);
         // A blinking caret repaints every 0.5 s, which keeps macOS from reclaiming ~157 MB of GPU memory it frees once the GPU idles.
         v.text_cursor.blink = false;

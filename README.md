@@ -52,7 +52,7 @@ The gate is a lexical scan, not a shell parser. Treat it as a backstop, not a gu
 - **1-hour lead cache.** Lead Claude threads ask for the 1-hour prompt cache instead of 5 minutes. Workers keep the default. Model and effort stay fixed per thread so the cache keeps working.
 - **Compact on a cold cache.** Past a size threshold (50k, 100k or 200k tokens), a cold lead thread is compacted before your next message so the whole history is not re-billed. While the Claude process is alive, Claude's `idleCompaction` does this. After the process was closed and the cache went cold, leo sends `/compact` to Claude or `thread/compact/start` to Codex first, then your message. Both are on by default and can be turned off in Settings > Agents.
 - **RTK.** If `rtk` is installed, workers run its Claude `PreToolUse` hook to condense command output.
-- **MCP-server wrapper: not built.** `bench/results.md` measured Claude Code with and without tool search on a fake MCP server, on Haiku. Tool results are about 3% of input on a chain of small calls and 13% to 50% on a large-result task, so a wrapper could not reach the 25% cost cut it needs on chained work, and the absolute saving on the large-result case was under one cent per task. The benchmark could not test the wrapped arm itself. The verdict was "not yet": revisit only if real traffic shows leads pulling results above about 10,000 tokens, ideally re-measured with a Sonnet or Opus lead. The cheaper change from that work, keeping `leo_run` loaded instead of deferred behind tool search, is in.
+- **MCP-server wrapper deferred.** In the Haiku benchmark, the 20-call chain cost about $0.0013 more than ping in either arm, around 31% to 32% of the median chain cost. This difference includes extra output and input processed on additional turns. Testing the 25% cost target requires a wrapped arm. The benchmark led to keeping `leo_run` loaded. [Benchmark results](bench/results.md)
 
 ## Keyboard shortcuts
 
@@ -68,24 +68,26 @@ The gate is a lexical scan, not a shell parser. Treat it as a backstop, not a gu
 | Cmd+, | Settings |
 | Cmd+K | Command palette |
 | Cmd+B | Toggle sidebar |
+| Cmd+F | Filter threads and projects |
 | Ctrl+Tab | Next thread |
 | Ctrl+Shift+Tab | Previous thread |
 | Cmd+/ | Toggle shortcuts |
+| Ctrl+O | Show thinking and tool output |
 
 Closing the window hides leo and lets agents keep working. Cmd+Q stops them.
 
 ## Settings
 
-- **General**: model and effort for new threads, theme, notifications, and keeping the Mac awake while agents work.
+- **General**: model and effort for new threads, and theme.
 - **Providers**: enable or disable Claude and Codex, set a CLI path, default model and effort, check install and sign-in state.
-- **Agents**: idle close time, the 1-hour cache and cold-cache compaction, workers per thread, the Codex fallback threshold, the process cap, and the tier table.
+- **Agents**: idle close time, the 1-hour cache and cold-cache compaction, workers per thread, the Codex fallback threshold, the process cap, the tier table, notifications, and keeping the Mac awake while agents work.
 - **Shortcuts**: the table above.
 - **About**: version, where leo keeps your threads, and Copy diagnostics.
 
 ## Testing
 
 ```sh
-cargo test -- --test-threads=2                 # unit tests; no test spawns claude or codex
+cargo test -- --test-threads=2                 # tests without live providers
 cargo test e2e -- --ignored --test-threads=1   # real Claude and Codex; spends a few cheap tokens
 cargo build --release
 usertest/run.sh <out-dir>                      # a scripted user builds a todo app through the UI, then relaunches
@@ -94,7 +96,7 @@ LEO_BIN=/path/to/leo-code usertest/run.sh <out-dir>   # test another binary
 bench/run.sh                                   # MCP result-share benchmark; writes bench/results.csv
 ```
 
-The user tests launch the release build with `LEO_SCRIPT`, which feeds real keyboard and pointer events into the window, and each scenario gets a fresh repository and data folder. They use real providers and write a per-step report with screenshots. They fail if an agent process outlives a quit. `bench/run.sh` also calls the real `claude` CLI.
+The user tests launch the release build with `LEO_SCRIPT`, which feeds real keyboard and pointer events into the window, and each scenario gets a fresh repository and data folder. They use real providers and write a per-step report with screenshots. The todo-app test checks for surviving agent processes after each quit. `bench/run.sh` also calls the real `claude` CLI.
 
 ## Measurements
 
@@ -108,7 +110,7 @@ Release build, Apple M3 Pro, 18 GB, macOS 27.3, 2026-11-28. Reproduce with `scri
 | Idle memory, Activity Monitor "Memory" (phys_footprint) | 71–73 MB (103 MB RSS) |
 | A 3,000-message thread open | about the same as idle; only visible messages are drawn |
 
-Each running agent is a `claude` process (one per active Claude thread) or a thread on one shared `codex app-server`; those processes cost what the CLIs cost, typically 170–270 MB each for Claude Code, and leo closes idle ones after the time set in Settings. While an agent is working, leo repaints for the activity indicator, so its own footprint rises (macOS keeps recent GPU memory counted while an app draws). `scripts/bench-perf.sh` prints the hardware it ran on, so results can be compared across machines.
+Each active Claude thread uses its own `claude` process and Codex threads share one `codex app-server` process. leo closes idle Claude processes after the time set in Settings. While an agent is working, leo repaints for the activity indicator, so its own footprint rises (macOS keeps recent GPU memory counted while an app draws). `scripts/bench-perf.sh` prints the hardware it ran on, so results can be compared across machines.
 
 ## Data and privacy
 

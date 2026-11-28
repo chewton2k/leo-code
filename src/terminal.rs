@@ -33,10 +33,17 @@ impl Terminal {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui) {
-        if let Ok((_, PtyEvent::Exit)) = self.events.try_recv() {
+    pub fn is_dead(&mut self) -> bool {
+        if self.events.try_iter().any(|(_, event)| matches!(event, PtyEvent::Exit)) {
             self.backend = None;
             self.error = Some("Shell exited. Toggle the terminal to start a new one".into());
+        }
+        self.backend.is_none()
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) {
+        if self.is_dead() {
+            self.focused = false;
         }
         let Some(backend) = &mut self.backend else {
             ui.label(egui::RichText::new(self.error.as_deref().unwrap_or("")).color(theme::p().faint));
@@ -49,7 +56,7 @@ impl Terminal {
             self.focused = rect.contains(p);
         }
         let palette = ColorPalette {
-            background: if ui.ctx().theme() == egui::Theme::Light { "#f4f2ec" } else { "#141311" }.into(),
+            background: egui::ecolor::HexColor::Hex6(theme::p().terminal_bg).to_string(),
             foreground: egui::ecolor::HexColor::Hex6(theme::p().text).to_string(),
             ..Default::default()
         };

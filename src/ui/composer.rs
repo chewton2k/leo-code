@@ -20,6 +20,10 @@ pub(super) fn take_images() -> Vec<PathBuf> {
     std::mem::take(&mut *images())
 }
 
+pub(super) fn has_images() -> bool {
+    !images().is_empty()
+}
+
 pub(super) fn menu_open(ctx: &egui::Context) -> bool {
     ctx.cumulative_frame_nr() <= MENU_FRAME.load(Relaxed)
 }
@@ -74,9 +78,18 @@ fn file_rows(list: &[String], q: &str) -> Vec<Hit> {
         .take(MENU_ROWS)
         .map(|(_, f)| {
             let (dir, name) = f.rsplit_once('/').unwrap_or(("", f));
-            Hit { name: name.into(), hint: dir.into(), tag: "", insert: format!("@{f} ") }
+            Hit { name: name.into(), hint: dir.into(), tag: "", insert: file_reference(f) }
         })
         .collect()
+}
+
+fn file_reference(path: &str) -> String {
+    if path.chars().any(char::is_whitespace) {
+        // Both providers receive the full path as text when an @ mention would split it.
+        format!("{} ", serde_json::Value::String(path.to_owned()))
+    } else {
+        format!("@{path} ")
+    }
 }
 
 impl App {
@@ -163,7 +176,7 @@ impl App {
             let shown = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().into_owned();
             let end = self.cursor(ui.ctx(), edit_id);
             let lead = if self.draft.chars().take(end).last().is_none_or(char::is_whitespace) { "" } else { " " };
-            self.splice(ui.ctx(), edit_id, end, end, &format!("{lead}@{shown} "));
+            self.splice(ui.ctx(), edit_id, end, end, &format!("{lead}{}", file_reference(&shown)));
         }
     }
 
@@ -230,7 +243,7 @@ impl App {
     }
 
 
-    pub(super) fn composer(&mut self, ui: &mut Ui, t: Option<&Thread>) {
+    pub(super) fn composer(&mut self, ui: &mut Ui, t: Option<&Thread>, stop_shortcut: bool) {
         let busy = t.is_some_and(|t| t.busy());
         if let Some(t) = t {
             let rows_height = (ui.available_height() * 0.25).clamp(0.0, 108.0);
@@ -253,13 +266,16 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 edit_id = ui.make_persistent_id("composer-draft");
-                // Typing should land in the composer whenever nothing else holds focus.
-                if self.focus_composer || ui.memory(|m| m.focused().is_none()) {
+                // Ordinary typing can return to an unfocused draft without taking Escape from the app.
+                let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
+                let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
+                if self.focus_composer || typing && !terminal_focused && ui.memory(|m| m.focused().is_none()) {
                     ui.memory_mut(|m| m.request_focus(edit_id));
                     self.focus_composer = false;
                 }
                 let focused = ui.memory(|m| m.has_focus(edit_id));
-                if let Some(m) = focused.then(|| self.menu(ui, t, edit_id)).flatten() {
+                let had_text_escape = self.escape_text_edit == Some(edit_id);
+                if let Some(m) = (focused || had_text_escape).then(|| self.menu(ui, t, edit_id)).flatten() {
                     let (up, down, pick, esc) = ui.input_mut(|i| {
                         (
                             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
@@ -314,6 +330,8 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.set_min_height(footer_height);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let has_images = has_images();
+                        let has_draft = !self.draft.trim().is_empty() || has_images;
                         if let Some(t) = t.filter(|t| t.busy()) {
                             let stopping = t.status == Status::Stopping;
                             let label = if stopping { "Stopping…" } else { "Stop" };
@@ -321,12 +339,12 @@ impl App {
                                 !stopping,
                                 egui::Button::new((ico(icon::STOP).color(p().muted), label)).min_size(egui::vec2(0.0, 28.0)),
                             );
-                            self.stop_prompt(ui, t, &stop);
+                            self.stop_prompt(t, &stop, !stopping && stop_shortcut);
                             keycap(ui, "esc");
-                            if self.draft.trim().is_empty() {
+                            if !has_draft {
                                 ui.add(egui::Button::new(RichText::new("Queue").color(p().muted)).fill(p().tint).sense(Sense::hover()));
                             } else {
-                                if ui.button("Send now").on_hover_text("Delivered after the agent's current step").clicked() {
+                                if !has_images && ui.button("Send now").on_hover_text("Delivered after the agent's current step").clicked() {
                                     self.steer();
                                 }
                                 if ui.add(primary_button("Queue")).clicked() {
@@ -334,7 +352,7 @@ impl App {
                                 }
                             }
                         } else {
-                            if self.draft.trim().is_empty() {
+                            if !has_draft || t.is_some_and(|t| !t.loaded) {
                                 ui.add(egui::Button::new(RichText::new("Send").color(p().muted)).fill(p().tint).sense(Sense::hover()));
                             } else if ui.add(primary_button("Send")).clicked() {
                                 self.send();
@@ -370,12 +388,12 @@ impl App {
     }
 
     /// Stop on a lead with busy workers asks first: stop everything, or only this thread.
-    fn stop_prompt(&self, _ui: &mut Ui, t: &Thread, stop: &egui::Response) {
+    fn stop_prompt(&self, t: &Thread, stop: &egui::Response, shortcut: bool) {
         let workers = |core: &Core| {
             let st = core.lock();
             st.descendants(&t.id).iter().filter(|id| st.thread(id).is_some_and(|w| w.busy())).count()
         };
-        let open = stop.clicked().then(|| workers(&self.core) > 0);
+        let open = (stop.clicked() || shortcut).then(|| workers(&self.core) > 0);
         if open == Some(false) {
             self.core.stop(&t.id);
         }
@@ -384,10 +402,13 @@ impl App {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         let id = popup.get_id();
         popup.show(|ui| {
-            ui.label(format!("Stop {} workers too?", workers(&self.core)));
+            let count = workers(&self.core);
+            ui.label(format!("Stop {count} worker{} too?", if count == 1 { "" } else { "s" }));
             ui.horizontal(|ui| {
                 let all = ui.add(primary_button("Stop all"));
-                all.request_focus();
+                if open == Some(true) {
+                    all.request_focus();
+                }
                 if all.clicked() {
                     self.core.stop(&t.id);
                     egui::Popup::close_id(ui.ctx(), id);
@@ -460,9 +481,15 @@ impl App {
                         ui.horizontal(|ui| {
                             let line: String = text.chars().take_while(|c| !matches!(c, '\n' | '\r')).take(48).collect();
                             let suffix = if line.len() < text.len() { "…" } else { "" };
+                            let label = if text.is_empty() {
+                                let count = t.queue_images.get(index).map_or(0, Vec::len);
+                                format!("Queued: {count} image{}", if count == 1 { "" } else { "s" })
+                            } else {
+                                format!("Queued: {line}{suffix}")
+                            };
                             ui.scope(|ui| {
                                 ui.set_max_width((ui.available_width() - 28.0).max(0.0));
-                                ui.add(egui::Label::new(RichText::new(format!("Queued: {line}{suffix}")).color(p().muted)).truncate());
+                                ui.add(egui::Label::new(RichText::new(label).color(p().muted)).truncate());
                             });
                             if ui.small_button("×").on_hover_text("Remove queued message").clicked()
                                 && self
@@ -504,11 +531,11 @@ impl App {
                 let st = self.core.lock();
                 (st.settings.claude.clone(), st.settings.codex.clone())
             };
-            let lower = notice.text.to_lowercase();
-            let spent = lower.contains("usage limit") || lower.contains("hit your limit");
+            let spent = crate::core::usage_spent(&notice.text);
+            let (_, sonnet, medium) = crate::mcp::route("medium", Some(Provider::Claude), "").expect("known tier");
             let other = match t.provider {
                 Provider::Claude if codex.enabled => Some((Provider::Codex, "Codex", codex.model, codex.effort, "default", None)),
-                Provider::Codex if claude.enabled => Some((Provider::Claude, "Claude", claude.model, claude.effort, "claude-sonnet-5-5", Some("medium"))),
+                Provider::Codex if claude.enabled => Some((Provider::Claude, "Claude", claude.model, claude.effort, sonnet, Some(medium))),
                 _ => None,
             };
             ui.horizontal(|ui| {
@@ -519,10 +546,11 @@ impl App {
                     let effort = if effort.is_empty() { fallback_effort } else { Some(effort.as_str()) };
                     self.core.switch_provider(&t.id, provider, model, effort);
                 }
-                if let Some(last) = t.items.iter().rev().find(|item| item.kind == Kind::User && item.detail != "steer")
+                if let Some(last) = crate::core::last_request(&t.items)
                     && ui.button("Retry").clicked()
                 {
-                    self.core.send(&t.id, &last.text);
+                    let images = last.attachments.iter().map(|path| PathBuf::from(path.as_str())).collect();
+                    self.core.send_with(&t.id, &last.text, images);
                 }
                 if t.resume_at.is_some() && ui.button("Cancel resume").on_hover_text("Do not send again after the reset").clicked() {
                     self.core.cancel_resume(&t.id);
@@ -622,5 +650,12 @@ mod tests {
         assert_eq!(token("a/b", 3), None);
         assert_eq!(token("/compact next", 13), None);
         assert_eq!(token("héy @é", 6), Some(('@', 4, "é".into())));
+    }
+
+    #[test]
+    fn file_reference_keeps_paths_with_spaces_together() {
+        assert_eq!(file_reference("src/main.rs"), "@src/main.rs ");
+        assert_eq!(file_reference("notes/current draft.md"), "\"notes/current draft.md\" ");
+        assert_eq!(file_reference("dir/quoted \"name\".md"), "\"dir/quoted \\\"name\\\".md\" ");
     }
 }

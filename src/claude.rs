@@ -71,7 +71,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         a.extend(["--mcp-config".into(), path.to_string_lossy().into_owned()]);
     }
     // Bash runs in Claude's OS sandbox (writes confined to the project); every command still
-    // reaches leo, which answers in Auto mode unless crate::safety flags it.
+    // reaches leo, which answers in Auto mode unless crate::gate flags it.
     let mut settings = json!({"sandbox": {"enabled": true, "autoAllowBashIfSandboxed": false}});
     if let Some(effort) = &t.effort {
         a.extend(["--effort".into(), effort.clone()]);
@@ -79,7 +79,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if t.is_worker() {
         // Lean worker: none of the user's MCP servers or personal settings in its context.
         a.extend(["--strict-mcp-config".into(), "--setting-sources".into(), "project".into()]);
-        if rtk {
+        if rtk && !t.scout {
             settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}]});
         }
     } else {
@@ -122,12 +122,12 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         (t.summary(), cwd, st.settings.clone())
     };
     // Workers cannot delegate, so they get no leo tools; they still get the code graph when it is on.
-    let graph = crate::codegraph::mcp_server(&prefs, &cwd, t.is_worker());
+    let graph = crate::codegraph::mcp_server(&prefs, t.is_worker());
     let cfg = match core.mcp.get() {
         Some(m) if !t.is_worker() || graph.is_some() => Some(m.claude_config_file(id, !t.is_worker(), graph)?),
         _ => None,
     };
-    let a = args(&t, &prefs, cfg.as_deref(), crate::env::which("rtk"));
+    let a = args(&t, &prefs, cfg.as_deref(), crate::env::resolve("rtk", "").is_some());
     let (mut child, stderr) = spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())])?;
     core.log_event("proc_spawn", id, json!({"program": "claude", "pid": child.id()}));
     let stdout = child.stdout.take().ok_or("no stdout")?;
@@ -383,7 +383,9 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 }
                 core.edit_turn(id, turn, |t| {
                     if let Some(i) = t.item_mut(&tid) {
-                        i.detail = truncate(&format!("{}\n\n{}", i.detail, output), 8192);
+                        // The transcript marks a failed Claude tool by this prefix, as Codex's exit code does.
+                        let mark = if error && !i.detail.starts_with("[tool failed]\n") { "[tool failed]\n" } else { "" };
+                        i.detail = truncate(&format!("{mark}{}\n\n{}", i.detail, output), 8192);
                         i.done = true;
                     }
                 });
@@ -413,7 +415,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     let _ = proc.write(&deny_response(&request, &msg));
                     continue;
                 }
-                match crate::gate::judge_for(&who, &name, &input, &cwd) {
+                let why = match crate::gate::judge_for(&who, &name, &input, &cwd) {
                     crate::gate::Verdict::Allow => {
                         core.log_event("approval", id, json!({"how": "auto", "rule": name}));
                         let _ = proc.write(&permission_response(&request, true, Some(&input)));
@@ -426,15 +428,21 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                         let _ = proc.write(&deny_response(&request, &msg));
                         continue;
                     }
-                    crate::gate::Verdict::Ask(_) => {}
-                }
+                    crate::gate::Verdict::Ask(why) => why,
+                };
                 core.edit_turn(id, turn, |t| {
                     if t.status == Status::Stopping {
                         return;
                     }
                     proc.turn.lock().unwrap().inputs.insert(request.clone(), input.clone());
                     let mut i = Item::new(Kind::Approval { request, answer: None }, approval_title(&name));
-                    i.detail = tool_summary(&name, &input);
+                    i.detail = if name == "Bash" {
+                        let command = truncate(input["command"].as_str().unwrap_or_default(), 8192);
+                        let sandbox = if input["dangerouslyDisableSandbox"] == true { "\n(outside the sandbox)" } else { "" };
+                        format!("Needs approval because it {why}\n{command}{sandbox}")
+                    } else {
+                        tool_summary(&name, &input)
+                    };
                     t.items.push(i);
                     t.status = Status::WaitingApproval;
                 });
@@ -612,9 +620,10 @@ fn failure_text(v: &Value, text: Option<&str>) -> String {
         body = format!("{body} ({sub})");
     }
     let low = body.to_lowercase();
-    if ["rate limit", "rate_limit", "usage limit", "429"].iter().any(|k| low.contains(k)) {
+    let word = |w| low.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w);
+    if crate::core::usage_spent(&body) {
         format!("Usage limit reached: {body}")
-    } else if ["authentication", "login", "401"].iter().any(|k| low.contains(k)) {
+    } else if word("401") || ["authentication", "login"].iter().any(|k| low.contains(k)) {
         format!("Claude is signed out. Sign in from Settings, then send again: {body}")
     } else {
         body
@@ -850,6 +859,10 @@ mod tests {
         assert_eq!(failure(v), "boom; bang (error_during_execution)");
         let v = json!({"type": "result", "subtype": "success", "is_error": true, "result": "API Error: 429 rate limit"});
         assert!(failure(v).starts_with("Usage limit reached: API Error: 429"));
+        assert!(failure(json!({"type": "result", "is_error": true, "result": "API Error: 429"})).starts_with("Usage limit reached:"));
+        assert!(failure(json!({"type": "result", "is_error": true, "result": "API Error: 401"})).starts_with("Claude is signed out."));
+        let unrelated = "API Error: 400 prompt is too long: 205429 tokens in request 34012";
+        assert_eq!(failure(json!({"type": "result", "is_error": true, "result": unrelated})), unrelated);
         let v = json!({"type": "result", "is_error": true, "result": "Invalid authentication credentials. Please run /login"});
         assert!(failure(v).starts_with("Claude is signed out. Sign in from Settings, then send again: "));
         let v = json!({"type": "result", "is_error": true, "errors": ["x".repeat(500)]});
@@ -952,6 +965,9 @@ mod tests {
         let mut scout = worker();
         scout.scout = true;
         assert_eq!(denied(&scout).as_deref(), Some("Write,Edit,MultiEdit,NotebookEdit"));
+        let a = args(&scout, &Settings::default(), None, true);
+        let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
+        assert!(settings.get("hooks").is_none());
     }
 
     #[test]
@@ -977,6 +993,52 @@ mod tests {
             t.turn = 1;
         });
         (proc, reader)
+    }
+
+    #[test]
+    fn permission_requests_receive_the_gate_decision_or_wait_for_an_answer() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (proc, reader) = live_proc(&core, &id, true);
+        let marker = dir.file("marker", b"");
+        core.edit(&id, |t| t.cwd = Some(std::path::Path::new(&marker).parent().unwrap().to_string_lossy().into_owned()));
+        let request = |id, name, input: Value| {
+            json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool", "tool_name": name, "input": input}})
+        };
+        let ls = json!({"command": "ls"});
+        handle(&core, &id, &proc, &request("blocked", "Bash", json!({"command": "rm -rf /"})));
+        handle(&core, &id, &proc, &request("allowed", "Bash", ls.clone()));
+        handle(&core, &id, &proc, &request("question", "AskUserQuestion", json!({})));
+        let ask = json!({"command": "echo ready\nrm -rf target", "dangerouslyDisableSandbox": true});
+        handle(&core, &id, &proc, &request("ask", "Bash", ask.clone()));
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!(t.status, Status::WaitingApproval);
+            assert!(t.items.iter().any(|i| i.kind == Kind::Notice && i.text.starts_with("Blocked a command")));
+            let approval = t.items.last().unwrap();
+            assert!(matches!(&approval.kind, Kind::Approval { request, answer: None } if request == "ask"));
+            assert_eq!(approval.detail, "Needs approval because it runs outside the sandbox\necho ready\nrm -rf target\n(outside the sandbox)");
+        }
+        answer(&core, &id, 2, "ask", true);
+        answer(&core, &id, 1, "ask", true);
+        answer(&core, &id, 1, "ask", false);
+        handle(&core, &id, &proc, &request("ask-deny", "Bash", ask.clone()));
+        answer(&core, &id, 1, "ask-deny", false);
+        core.edit(&id, |t| t.status = Status::Stopping);
+        handle(&core, &id, &proc, &request("stopped", "Bash", ls.clone()));
+
+        core.claude.lock().unwrap().remove(&id);
+        drop(proc);
+        let written: Vec<Value> = BufReader::new(reader).lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect();
+        assert_eq!(written.len(), 5);
+        let expected = [("blocked", "deny"), ("allowed", "allow"), ("question", "deny"), ("ask", "allow"), ("ask-deny", "deny")];
+        for (v, (id, behavior)) in written.iter().zip(expected) {
+            assert_eq!(v["response"]["request_id"], id);
+            assert_eq!(v["response"]["response"]["behavior"], behavior);
+        }
+        assert_eq!(written[1]["response"]["response"]["updatedInput"], ls);
+        assert_eq!(written[3]["response"]["response"]["updatedInput"], ask);
     }
 
     #[test]
