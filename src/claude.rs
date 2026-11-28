@@ -270,6 +270,9 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     None => t.items.push(Item::new(Kind::Assistant, full)),
                 });
             }
+            Ev::Thinking(text) => {
+                core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Thinking, text)));
+            }
             Ev::ToolUse { id: tid, name, input } => {
                 core.edit_turn(id, turn, |t| {
                     let mut i = Item::new(Kind::Tool, tool_summary(&name, &input));
@@ -369,6 +372,7 @@ pub enum Ev {
     Session(String),
     TextDelta(String),
     Text(String),
+    Thinking(String),
     ToolUse { id: String, name: String, input: Value },
     ToolResult { id: String, output: String },
     Permission { request: String, name: String, input: Value },
@@ -412,6 +416,8 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 .into_iter()
                 .chain(message["content"].as_array().into_iter().flatten().filter_map(|b| match b["type"].as_str()? {
                     "text" => Some(Ev::Text(b["text"].as_str()?.into())),
+                    // Redacted or empty thinking blocks carry nothing to show.
+                    "thinking" => Some(Ev::Thinking(b["thinking"].as_str().filter(|t| !t.trim().is_empty())?.into())),
                     "tool_use" => {
                         Some(Ev::ToolUse { id: b["id"].as_str()?.into(), name: b["name"].as_str()?.into(), input: b["input"].clone() })
                     }
@@ -601,6 +607,14 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, Ev::Permission { name, .. } if name == "Bash")));
         assert!(evs.iter().any(|e| matches!(e, Ev::ToolResult { .. })));
         assert!(matches!(evs.last(), Some(Ev::Result { error: None, text: Some(_) })));
+    }
+
+    #[test]
+    fn parses_thinking_blocks() {
+        let line = |thinking: &str| json!({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": thinking, "signature": "x"}]}});
+        assert_eq!(events(&line("Check the tests first.")), vec![Ev::Thinking("Check the tests first.".into())]);
+        assert!(events(&line("")).is_empty());
+        assert!(!fixture().iter().flat_map(events).any(|e| matches!(e, Ev::Thinking(_))));
     }
 
     #[test]

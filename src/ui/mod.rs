@@ -35,6 +35,7 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Tab", "Next thread"),
     ("Ctrl+Shift+Tab", "Previous thread"),
     ("⌘/", "Toggle shortcuts"),
+    ("⌃O", "Details: show thinking and tool output"),
 ];
 
 type GitSlot<T> = Arc<Mutex<Option<Result<T, String>>>>;
@@ -44,6 +45,10 @@ pub struct App {
     _lock: std::fs::File,
     project: Option<String>,
     thread: Option<String>,
+    /// ⌘N was pressed and nothing is selected yet; selecting or sending clears it.
+    composing: bool,
+    /// ⌃O: thinking rows and expanded tool output. Per session, not a setting.
+    details: bool,
     draft: String,
     provider: Provider,
     model: String,
@@ -107,6 +112,8 @@ impl App {
             _lock: lock,
             project,
             thread,
+            composing: false,
+            details: false,
             draft: String::new(),
             provider: settings.provider(),
             model: settings.model.clone(),
@@ -170,11 +177,13 @@ impl App {
         }
         self.project = Some(id);
         self.thread = None;
+        self.composing = false;
         self.focus_composer = true;
     }
 
     fn new_thread(&mut self) {
         self.thread = None;
+        self.composing = true;
         self.draft.clear();
         self.focus_composer = true;
     }
@@ -265,6 +274,10 @@ impl App {
         }
         if tick {
             self.show_terminal = !self.show_terminal;
+        }
+        // The terminal gets its own ⌃O.
+        if !terminal_focused && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::CTRL, Key::O))) {
+            self.details = !self.details;
         }
         if enter {
             self.send();

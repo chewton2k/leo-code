@@ -654,6 +654,13 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 let code = item["exitCode"].as_i64().map(|c| format!("exit {c}")).unwrap_or_default();
                 vec![Ev::Completed { id, text: None, detail: Some(format!("{out}\n{code}").trim().to_string()) }]
             }
+            "reasoning" => {
+                let summary = item["summary"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n");
+                if summary.trim().is_empty() {
+                    return vec![];
+                }
+                vec![Ev::Started { id: id.clone(), kind: Kind::Thinking, text: summary }, Ev::Completed { id, text: None, detail: None }]
+            }
             "fileChange" | "mcpToolCall" | "webSearch" => {
                 let detail = item.get("result").or(item.get("error")).filter(|r| !r.is_null()).map(|r| r.to_string());
                 vec![Ev::Completed { id, text: None, detail }]
@@ -1003,6 +1010,19 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, Ev::Started { kind: Kind::Tool, text, .. } if text == "leo.ping")));
         assert!(evs.iter().any(|e| matches!(e, Ev::Delta { .. })));
         assert!(matches!(evs.last(), Some(Ev::TurnDone { status, final_text: Some(f), .. }) if status == "completed" && f == "banana42"));
+    }
+
+    #[test]
+    fn reasoning_summary_becomes_a_thinking_item() {
+        let done = |summary: Value| json!({"method": "item/completed", "params": {"item": {"type": "reasoning", "id": "r1", "summary": summary, "content": []}}});
+        assert_eq!(
+            events(&done(json!(["Plan the edit.", "Then run tests."]))),
+            vec![
+                Ev::Started { id: "r1".into(), kind: Kind::Thinking, text: "Plan the edit.\n\nThen run tests.".into() },
+                Ev::Completed { id: "r1".into(), text: None, detail: None },
+            ]
+        );
+        assert!(events(&done(json!([]))).is_empty());
     }
 
     #[test]

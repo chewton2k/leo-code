@@ -36,6 +36,9 @@ impl App {
             });
             return;
         };
+        if self.thread.is_some() {
+            self.composing = false;
+        }
         if self.shown != self.thread {
             // A different transcript: drop caches that belonged to the old one.
             self.md = Default::default();
@@ -112,7 +115,7 @@ impl App {
     }
 
     fn empty_state(&self, ui: &mut Ui) {
-        let home_line = self.thread.is_none().then(|| {
+        let home_line = (self.thread.is_none() && !self.composing).then(|| {
             let st = self.core.lock();
             let busy = st.threads.iter().filter(|t| !t.archived && t.busy());
             let (running, needs) = busy.fold((0, 0), |(r, n), t| (r + 1, n + usize::from(t.status == Status::WaitingApproval)));
@@ -126,14 +129,11 @@ impl App {
         };
         ui.add_space((ui.available_height() * 0.25).max(24.0));
         ui.vertical_centered(|ui| {
-            // ⌘N and "nothing selected" are the same state, so the prompt leads and the swarm summary follows.
-            ui.label(RichText::new("What should we build?").font(voice(20.0)).color(p().text));
+            // ⌘N (or an empty open thread) asks the question; plain "nothing selected" is home and shows the swarm.
+            let headline = home_line.unwrap_or_else(|| "What should we build?".into());
+            ui.label(RichText::new(headline).font(voice(20.0)).color(p().text));
             ui.add_space(4.0);
             ui.add(egui::Label::new(RichText::new(shown).color(p().faint)).truncate());
-            if let Some(line) = home_line.filter(|l| l != "Nothing running.") {
-                ui.add_space(4.0);
-                ui.label(RichText::new(line).color(p().muted));
-            }
             ui.add_space(12.0);
             let word = egui::FontId::new(12.0, egui::TextStyle::Body.resolve(ui.style()).family);
             let width = |text: &str, font: egui::FontId| ui.painter().layout_no_wrap(text.into(), font, p().faint).size().x;
@@ -168,6 +168,9 @@ impl App {
                     let changes_label = if compact_actions { "" } else { changes.as_str() };
                     if toggle_button(ui, icon::GIT_DIFF, changes_label, self.show_changes).on_hover_text(changes).clicked() {
                         self.toggle_changes();
+                    }
+                    if self.details {
+                        ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text("⌃O to turn off");
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         let width = ui.available_width();
@@ -250,7 +253,7 @@ impl App {
 
     pub(super) fn transcript(&mut self, ui: &mut Ui, t: &Thread) {
         ui.spacing_mut().item_spacing.y = 16.0;
-        let cache_id = ui.make_persistent_id(("row-heights", &t.id));
+        let cache_id = ui.make_persistent_id(("row-heights", &t.id, self.details));
         let mut rows: RowHeights = ui.data_mut(|d| d.remove_temp(cache_id)).unwrap_or_default();
         let width = ui.available_width().round() as u32;
         if rows.width != width {
@@ -260,8 +263,10 @@ impl App {
         let view = ui.clip_rect();
         let known = rows.known;
         let (mut index, mut skipped, mut above) = (0, 0.0_f32, 0.0_f32);
-        for run in t.items.chunk_by(|left, right| left.kind == Kind::Tool && right.kind == Kind::Tool) {
-            let item = &run[0];
+        // Hidden thinking is dropped first so it neither leaves a gap nor splits a run of tool calls.
+        let shown: Vec<&Item> = t.items.iter().filter(|i| self.details || i.kind != Kind::Thinking).collect();
+        for run in shown.chunk_by(|left, right| left.kind == Kind::Tool && right.kind == Kind::Tool) {
+            let item = run[0];
             let first = index;
             index += run.len();
             let guess = if rows.n == 0 { 72.0 } else { rows.avg };
@@ -326,11 +331,19 @@ impl App {
                         .frame(false);
                         self.toggle_expanded(&key, ui.add(button).clicked())
                     };
-                    if open {
+                    if open || self.details {
                         for (k, item) in run.iter().enumerate() {
                             self.tool_row(ui, t.provider, item, first + k < known);
                         }
                     }
+                }
+                Kind::Thinking => {
+                    let ink = arrive(ui, item, p().faint, old);
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(tag("Thinking"));
+                        ui.add(egui::Label::new(RichText::new(&item.text).font(voice(14.0)).color(ink)).wrap());
+                    });
                 }
                 Kind::Approval { answer, .. } => self.approval(ui, t, item, *answer),
                 Kind::Notice => {
@@ -368,7 +381,7 @@ impl App {
         if above.abs() > 0.5 && ui.cursor().min.y - view.bottom() > 2.0 {
             ui.scroll_with_delta_animation(egui::vec2(0.0, -above), egui::style::ScrollAnimation::none());
         }
-        rows.known = t.items.len();
+        rows.known = shown.len();
         ui.data_mut(|d| d.insert_temp(cache_id, rows));
         if t.busy() {
             self.working_row(ui, t);
@@ -392,7 +405,8 @@ impl App {
         // A context menu needs a click sense, even on rows without detail.
         let button = if has_detail || path.is_some() { button } else { button.sense(Sense::hover()) };
         let resp = ui.add(button);
-        let open = self.toggle_expanded(&item.id, resp.clicked());
+        // Details flips the default, so a click still collapses a row.
+        let open = self.toggle_expanded(&item.id, resp.clicked()) != self.details;
         if let Some(path) = path {
             resp.context_menu(|ui| {
                 menu_rows(ui);

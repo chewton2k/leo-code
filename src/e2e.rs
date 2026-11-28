@@ -4,6 +4,8 @@
 use crate::core::Core;
 use crate::state::*;
 use crate::store::Store;
+use serde_json::json;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -79,7 +81,11 @@ fn e2e_claude_delegates_to_codex() {
     // With the Codex plan spent, leo moves the worker to Claude and says so in its transcript.
     let rerouted = child.items.iter().any(|i| i.text.contains("moved to Claude"));
     assert_eq!(child.provider, if rerouted { Provider::Claude } else { Provider::Codex });
-    assert_eq!(child.items.first().map(|i| i.text.as_str()), Some("Reply with exactly the word kiwi and nothing else. Do not run any tools or edit any files for this task."), "child sees only the task");
+    assert_eq!(
+        child.items.first().map(|i| i.text.as_str()),
+        Some("Reply with exactly the word kiwi and nothing else. Do not run any tools or edit any files for this task."),
+        "child sees only the task"
+    );
 }
 
 #[test]
@@ -108,4 +114,163 @@ fn e2e_codex_crash_is_per_thread_and_recovers() {
     e.core.send(&t, "Reply with exactly the word: back");
     assert!(e.core.wait_until(Duration::from_secs(300), |st| st.thread(&t).is_some_and(|x| !x.busy())));
     assert_ok(&e.core.lock().thread(&t).unwrap().clone(), "back");
+}
+
+// ---- Routing eval: `bench/eval/run.sh` runs these and writes bench/eval/results.md ----
+// Each test builds a tiny git repo, asks a Sonnet lead to delegate, checks the result and prints one `EVAL {json}` line.
+
+const SONNET: &str = "claude-sonnet-5-5";
+const LEAD: &str = "You are the lead. Do not edit files yourself: do the work by delegating with the leo_run tool, and choose each worker's tier by the difficulty of its task. Check the result before you reply, then reply with one short sentence.";
+
+/// A fresh env whose repo holds `files` in one commit (worktrees need a commit; workers need an identity).
+fn fixture(files: &[(&str, &str)]) -> Env {
+    let e = env();
+    let repo = &e.dirs[1];
+    for (path, text) in files {
+        let f = repo.join(path);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    }
+    let (ok, out) = sh(
+        repo,
+        "git config user.name eval && git config user.email eval@example.com && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    assert!(ok, "fixture commit: {out}");
+    e
+}
+
+fn sh(dir: &Path, cmd: &str) -> (bool, String) {
+    let o = std::process::Command::new("sh").args(["-c", cmd]).current_dir(dir).output().unwrap();
+    (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+
+fn need(ok: bool, why: &str) -> Result<(), String> {
+    if ok { Ok(()) } else { Err(why.chars().take(300).collect()) }
+}
+
+/// Run the lead on `task`, then `check` the repo. The EVAL line is printed before any assert so failures are recorded too.
+fn eval(
+    name: &str,
+    expected: &str,
+    min_workers: usize,
+    files: &[(&str, &str)],
+    task: &str,
+    check: impl FnOnce(&Path) -> Result<(), String>,
+) {
+    let e = fixture(files);
+    let (_, th) = run(&e, Provider::Claude, SONNET, &format!("{LEAD}\n\n{task}"));
+    let verdict = check(&e.dirs[1]);
+    let runs = e.core.recent_runs(100);
+    println!("EVAL {}", json!({"task": name, "expected": expected, "pass": verdict.is_ok(), "why": verdict.as_ref().err(), "runs": runs}));
+    if let Err(why) = verdict {
+        panic!("{name}: check failed: {why}; lead said {:?}", th.final_text);
+    }
+    assert!(runs.len() >= min_workers, "{name}: {} worker turn(s) logged, wanted {min_workers}; lead said {:?}", runs.len(), th.final_text);
+}
+
+const UNITTEST: &str = "python3 -m unittest 2>&1";
+
+#[test]
+#[ignore]
+fn eval_small_rename() {
+    let files = [
+        ("util.py", "def calc_total(items):\n    return sum(items)\n"),
+        ("report.py", "from util import calc_total\n\n\ndef report(items):\n    return \"total=%d\" % calc_total(items)\n"),
+        ("main.py", "from util import calc_total\nfrom report import report\n\nprint(report([1, 2, 3]), calc_total([4]))\n"),
+    ];
+    let task = "Rename the function calc_total to compute_total everywhere in util.py, report.py and main.py. Acceptance: `python3 main.py` still prints `total=6 4` and `grep -r calc_total --include=*.py .` finds nothing.";
+    eval("eval_small_rename", "small", 1, &files, task, |r| {
+        let (ok, out) = sh(r, "python3 main.py");
+        need(ok && out.trim() == "total=6 4", &format!("main.py: {out}"))?;
+        need(!sh(r, "grep -rq calc_total --include=*.py .").0, "calc_total remains")
+    });
+}
+
+#[test]
+#[ignore]
+fn eval_small_count_todos() {
+    let files = [
+        ("a.py", "# TODO: handle empty input\ndef f():\n    pass\n\n\n# TODO: add logging\n"),
+        ("b.py", "# TODO: one\n# TODO: two\n# TODO: three\n# done: no todos left here\n"),
+        ("notes.md", "Plan\n\n- TODO: write docs\n- ship it\n"),
+    ];
+    let task = "Count the lines that contain the exact uppercase string TODO across all files in this repo (case-sensitive; count.txt does not exist yet) and write just that number to count.txt. Acceptance: count.txt holds the number and nothing else.";
+    eval("eval_small_count_todos", "small", 1, &files, task, |r| {
+        let got = std::fs::read_to_string(r.join("count.txt")).unwrap_or_default();
+        need(got.trim() == "6", &format!("count.txt = {got:?}, want 6"))
+    });
+}
+
+#[test]
+#[ignore]
+fn eval_medium_add_function() {
+    let files = [
+        ("calc.py", "def add(a, b):\n    return a + b\n"),
+        (
+            "test_calc.py",
+            "import unittest\nfrom calc import add\n\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+        ),
+    ];
+    let task = "In calc.py add clamp(x, lo, hi): return lo if x < lo, hi if x > hi, else x, and raise ValueError when lo > hi. Add unittest cases for it to test_calc.py. Acceptance: `python3 -m unittest` passes and runs more than the one existing test.";
+    eval("eval_medium_add_function", "medium", 1, &files, task, |r| {
+        let (ok, out) = sh(r, UNITTEST);
+        need(ok && !out.contains("Ran 1 test"), &format!("unittest: {out}"))?;
+        let hidden = "from calc import clamp\nassert (clamp(5, 0, 3), clamp(-1, 0, 3), clamp(2, 0, 3)) == (3, 0, 2)\ntry:\n    clamp(1, 3, 0)\n    raise SystemExit('no ValueError')\nexcept ValueError:\n    pass\n";
+        let (ok, out) = sh(r, &format!("python3 -c \"{}\"", hidden.replace('"', "\\\"")));
+        need(ok, &format!("clamp check: {out}"))
+    });
+}
+
+#[test]
+#[ignore]
+fn eval_medium_fix_stated_cause() {
+    let files = [
+        (
+            "prices.py",
+            "def to_cents(text):\n    text = text.strip().lstrip(\"$\")\n    dollars, _, cents = text.partition(\".\")\n    return int(dollars) * 100 + int(cents or 0)\n",
+        ),
+        (
+            "test_prices.py",
+            "import unittest\nfrom prices import to_cents\n\n\nclass T(unittest.TestCase):\n    def test_cases(self):\n        self.assertEqual(to_cents(\"$1,234.50\"), 123450)\n        self.assertEqual(to_cents(\"$5\"), 500)\n        self.assertEqual(to_cents(\"$0.5\"), 50)\n        self.assertEqual(to_cents(\"$7.05\"), 705)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+        ),
+    ];
+    let task = "`python3 -m unittest` fails in this repo. The cause: to_cents in prices.py does not strip thousands commas, and treats a one-digit cents part like .5 as 5 cents instead of 50. Fix prices.py only. Acceptance: `python3 -m unittest` passes and test_prices.py is unchanged.";
+    eval("eval_medium_fix_stated_cause", "medium", 1, &files, task, |r| {
+        let (ok, out) = sh(r, UNITTEST);
+        need(ok, &format!("unittest: {out}"))?;
+        need(sh(r, "git diff --quiet -- test_prices.py").0, "test_prices.py was edited")
+    });
+}
+
+#[test]
+#[ignore]
+fn eval_large_unknown_off_by_one() {
+    let module = "\"\"\"Small sequence helpers.\"\"\"\n\n\ndef chunk(items, size):\n    if size <= 0:\n        raise ValueError(\"size must be positive\")\n    return [items[i:i + size] for i in range(0, len(items), size)]\n\n\ndef moving_sum(xs, k):\n    \"\"\"Sum of every window of k consecutive items.\"\"\"\n    if k <= 0:\n        raise ValueError(\"k must be positive\")\n    if len(xs) < k:\n        return []\n    total = sum(xs[:k])\n    out = []\n    for i in range(k, len(xs)):\n        out.append(total)\n        total += xs[i] - xs[i - k]\n    return out\n\n\ndef last_n(xs, n):\n    return xs[len(xs) - n:] if n < len(xs) else list(xs)\n\n\ndef running_max(xs):\n    out, best = [], None\n    for x in xs:\n        best = x if best is None or x > best else best\n        out.append(best)\n    return out\n\n\ndef pairs(xs):\n    return list(zip(xs, xs[1:]))\n";
+    let tests = "import unittest\nfrom seqs import chunk, moving_sum, last_n, running_max, pairs\n\n\nclass T(unittest.TestCase):\n    def test_chunk(self):\n        self.assertEqual(chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]])\n\n    def test_moving_sum(self):\n        self.assertEqual(moving_sum([1, 2, 3, 4, 5], 3), [6, 9, 12])\n\n    def test_last_n(self):\n        self.assertEqual(last_n([1, 2, 3], 2), [2, 3])\n\n    def test_running_max(self):\n        self.assertEqual(running_max([1, 3, 2, 5, 4]), [1, 3, 3, 5, 5])\n\n    def test_pairs(self):\n        self.assertEqual(pairs([1, 2, 3]), [(1, 2), (2, 3)])\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n";
+    let files = [("seqs.py", module), ("test_seqs.py", tests)];
+    let task = "`python3 -m unittest` fails in this repo (test_moving_sum). Have a worker find the root cause in seqs.py and fix it without editing the tests. Acceptance: `python3 -m unittest` passes and test_seqs.py is unchanged.";
+    eval("eval_large_unknown_off_by_one", "large", 1, &files, task, |r| {
+        let (ok, out) = sh(r, UNITTEST);
+        need(ok, &format!("unittest: {out}"))?;
+        need(sh(r, "git diff --quiet -- test_seqs.py").0, "test_seqs.py was edited")?;
+        let (ok, out) = sh(
+            r,
+            "python3 -c \"from seqs import moving_sum as m; assert m([1, 2, 3, 4], 4) == [10]; assert m([1], 2) == []; assert m([5], 1) == [5]\"",
+        );
+        need(ok, &format!("edge cases: {out}"))
+    });
+}
+
+#[test]
+#[ignore]
+fn eval_parallel_isolated_workers() {
+    let files = [("a.py", "def label():\n    return \"TODO\"\n"), ("b.py", "def label():\n    return \"TODO\"\n")];
+    let task = "Two independent edits, run by two workers started together, each with isolate: true: one worker changes label() in a.py to return \"alpha\", the other changes label() in b.py to return \"beta\". Each worker must commit its change on its own branch (`git commit -am edit`). Do not merge. Acceptance: two leo/ branches exist, one with each edit.";
+    eval("eval_parallel_isolated_workers", "small", 2, &files, task, |r| {
+        let (_, list) = sh(r, "git for-each-ref --format='%(refname:short)' refs/heads/leo/");
+        let branches: Vec<&str> = list.lines().collect();
+        need(branches.len() >= 2, &format!("branches: {branches:?}"))?;
+        let has = |file: &str, want: &str| branches.iter().any(|b| sh(r, &format!("git show {b}:{file}")).1.contains(want));
+        need(has("a.py", "return \"alpha\"") && has("b.py", "return \"beta\""), &format!("edits missing on {branches:?}"))
+    });
 }

@@ -76,6 +76,8 @@ pub enum Kind {
         answer: Option<bool>,
     },
     Notice,
+    /// Model reasoning, display only: never sent back to a provider.
+    Thinking,
     Child {
         thread: String,
     },
