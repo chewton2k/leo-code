@@ -133,12 +133,14 @@ fn protected_word(word: &str) -> bool {
     })
 }
 
-/// Build and tool caches inside the project that agents routinely clear; removing them loses nothing.
+/// A build or tool cache named directly in the working directory, which agents routinely clear.
+/// Strict on purpose: one plain path component, so no symlinked parent, trailing slash or shell
+/// expansion can point the delete somewhere else.
 fn cache_dir(path: &str) -> bool {
-    let path = path.trim_end_matches('/');
-    !path.starts_with('/') && !path.starts_with('~') && !path.split('/').any(|p| p == ".." || p.contains(['*', '?', '$']))
+    let name = path.strip_prefix("./").unwrap_or(path);
+    name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         && matches!(
-            basename(path),
+            name,
             "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | "node_modules" | ".next" | ".turbo" | ".parcel-cache" | "coverage" | ".coverage"
         )
 }
@@ -166,7 +168,8 @@ fn risky_segment(segment: &str) -> bool {
                 matches!(*w, "--recursive" | "--force")
                     || w.strip_prefix('-').is_some_and(|flags| !flags.starts_with('-') && flags.contains(['r', 'R', 'f']))
             });
-            let targets: Vec<_> = args.iter().filter(|w| !w.starts_with('-')).collect();
+            let dashdash = args.iter().position(|w| *w == "--").unwrap_or(args.len());
+            let targets: Vec<_> = args[..dashdash].iter().filter(|w| !w.starts_with('-')).chain(args.iter().skip(dashdash + 1)).collect();
             forceful && !(!targets.is_empty() && targets.iter().all(|w| cache_dir(w)))
         }
         "find" if args.windows(2).any(|pair| matches!(pair[0], "-exec" | "-execdir") && basename(pair[1]) == "rm") => true,
@@ -251,6 +254,11 @@ mod tests {
             "rm -rf ../__pycache__",
             "rm -rf /tmp/x/node_modules",
             "rm -rf *",
+            "rm -rf node_modules/",
+            "rm -rf src/__pycache__",
+            "rm -rf `echo /`node_modules",
+            "rm -rf {/,}node_modules",
+            "rm -rf -- -x __pycache__",
         ] {
             assert!(risky_command(c), "{c}");
         }
@@ -266,8 +274,8 @@ mod tests {
             "./perform -r 3",
             "bash -c 'cargo build'",
             "rm -rf __pycache__ && git status --short",
-            "rm -rf node_modules .pytest_cache/",
-            "rm -r src/__pycache__",
+            "rm -rf node_modules ./.pytest_cache",
+            "rm -rf -- __pycache__",
         ] {
             assert!(!risky_command(c), "{c}");
         }
