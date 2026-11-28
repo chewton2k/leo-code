@@ -1,6 +1,6 @@
-//! The gate every agent action passes in Auto mode. Catastrophic commands are blocked outright
-//! (the agent is told why), destructive or hard-to-undo ones wait for a person, everything else runs.
-//! Commands also run inside the provider's OS sandbox; this is the second layer.
+//! Auto mode blocks catastrophic commands and asks about destructive or unresolved targets.
+//! Project-local cleanup and permitted instruction reads and scripts run autonomously.
+//! A provider request to leave its sandbox follows the same command verdict.
 
 use crate::state::Thread;
 use serde_json::Value;
@@ -28,7 +28,6 @@ const BLOCK: &[(&str, &str)] = &[
 
 /// Destructive or hard to undo, but sometimes what the task needs: a person decides.
 const ASK: &[(&str, &str)] = &[
-    ("rmdir ", "deletes folders"),
     ("git reset --hard", "discards uncommitted work"),
     ("git clean -f", "deletes untracked files"),
     ("git clean -d", "deletes untracked files"),
@@ -248,92 +247,144 @@ fn writes_device(segment: &str) -> bool {
     })
 }
 
-/// Where a forced or recursive `rm` points.
-fn rm_verdict(targets: &[&&str], project: &str) -> Verdict {
-    if !targets.is_empty() && targets.iter().all(|w| cache_dir(w)) {
-        return Verdict::Allow;
+/// Resolve a deletion operand against its working directory, bounded by the thread's project.
+fn deletion_target(target: &str, project: &str, cwd: Option<&Path>) -> Result<PathBuf, Verdict> {
+    let ask = Verdict::Ask("deletes files");
+    let outside = Verdict::Block("deletes files outside the project");
+    if target.starts_with('~') || target == "$HOME" || target.starts_with("$HOME/") || matches!(target, "/" | "/*") {
+        return Err(outside);
     }
-    let root = resolve(Path::new(project));
-    let mut verdict = Verdict::Ask("deletes files");
-    for t in targets {
-        let t = t.trim_end_matches('/');
-        let outside = if t.is_empty() || matches!(t, "/*" | "~" | "~/*" | "$HOME" | "$HOME/*") || t.starts_with('~') || t.starts_with("$HOME") {
-            true
-        } else if t.contains(['$', '`', '{']) {
-            false
-        } else {
-            let abs = if t.starts_with('/') { PathBuf::from(t) } else { Path::new(project).join(t) };
-            !resolve(&abs).starts_with(&root)
-        };
-        if outside {
-            verdict = verdict.max(Verdict::Block("deletes files outside the project"));
+    if target.is_empty() || target.contains(['$', '`', '{']) || !Path::new(project).is_absolute() {
+        return Err(ask);
+    }
+    let path = Path::new(target);
+    let abs = if path.is_absolute() { path.to_owned() } else { cwd.ok_or(ask)?.join(path) };
+    let rel = resolve(&abs).strip_prefix(resolve(Path::new(project))).map(Path::to_owned).map_err(|_| outside)?;
+    // A wildcard parent may expand to a symlink.
+    if path.parent().is_some_and(|p| p.to_string_lossy().contains(['*', '?', '['])) {
+        return Err(ask);
+    }
+    Ok(rel)
+}
+
+/// A path with a component that is, or may expand to, `.git`.
+fn under_git(path: &Path) -> bool {
+    path.components().any(|c| glob_matches(&c.as_os_str().as_encoded_bytes().to_ascii_lowercase(), b".git"))
+}
+
+/// Where a forced or recursive `rm` points.
+fn rm_verdict(targets: &[&str], project: &str, cwd: Option<&Path>) -> Verdict {
+    let ask = Verdict::Ask("deletes files");
+    if targets.is_empty() {
+        return ask;
+    }
+    // `*`, `**` or `?*` at the root is the whole project.
+    let everything = |rel: &Path| rel.to_str().is_some_and(|r| r.chars().all(|c| matches!(c, '*' | '?')));
+    targets.iter().map(|target| match deletion_target(target, project, cwd) {
+        Ok(rel) if matches!(target.trim_end_matches('/'), "." | "*" | "./*") || everything(&rel)
+            || under_git(&rel) || under_git(Path::new(target)) => ask,
+        Ok(_) => Verdict::Allow,
+        Err(verdict) => verdict,
+    }).fold(Verdict::Allow, Verdict::max)
+}
+
+fn find_deletion(args: &[&str], project: &str, cwd: Option<&Path>) -> Verdict {
+    let ask = Verdict::Ask("deletes files");
+    let local = |path: &str| {
+        !path.contains(['*', '?', '[']) && !under_git(Path::new(path)) && deletion_target(path, project, cwd).is_ok_and(|rel| !under_git(&rel))
+    };
+    let mut words = args.iter().copied().peekable();
+    let mut explicit = false;
+    while let Some(&word) = words.peek() {
+        match word {
+            "-P" | "-E" | "-X" | "-d" | "-s" | "-x" | "--" => { words.next(); }
+            "-f" => {
+                words.next();
+                if !words.next().is_some_and(local) { return ask }
+                explicit = true;
+            }
+            _ => break,
+        }
+    }
+    while let Some(path) = words.next_if(|p| !p.starts_with('-') && !matches!(*p, "!" | "(")) {
+        if !local(path) { return ask }
+        explicit = true;
+    }
+    // Without a start path find searches ".". Unrecognized leading options can supply other paths.
+    if !explicit && (!local(".") || !matches!(words.peek(), Some(&("-delete" | "-exec" | "-execdir" | "-name" | "-iname" |
+        "-type" | "-path" | "-maxdepth" | "-mindepth" | "!" | "(")))) {
+        return ask;
+    }
+    let mut verdict = Verdict::Allow;
+    while let Some(word) = words.next() {
+        match word {
+            "-follow" | "-files0-from" | "-L" | "-H" | "-ok" | "-okdir" => return verdict.max(ask),
+            "-exec" | "-execdir" => {
+                if !words.next().is_some_and(|w| basename(w) == "rm") { return verdict.max(ask) }
+                // Fixed operands are independent of the paths found by find.
+                let base = if word == "-execdir" { None } else { cwd };
+                let mut options = true;
+                while let Some(arg) = words.next() {
+                    match arg {
+                        ";" => break,
+                        "{}" if words.next_if_eq(&"+").is_some() => break,
+                        "{}" => {}
+                        "--" => options = false,
+                        _ if options && arg.starts_with('-') => {}
+                        _ => verdict = verdict.max(rm_verdict(&[arg], project, base)),
+                    }
+                }
+            }
+            _ => {}
         }
     }
     verdict
 }
 
-/// A build or tool cache named directly in the working directory, which agents routinely clear.
-/// Strict on purpose: one plain path component, so no symlinked parent, trailing slash or shell
-/// expansion can point the delete somewhere else.
-fn cache_dir(path: &str) -> bool {
-    let name = path.strip_prefix("./").unwrap_or(path);
-    name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        && matches!(
-            name,
-            "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | "node_modules" | ".next" | ".turbo" | ".parcel-cache" | "coverage" | ".coverage"
-        )
-}
-
-/// Exactly `find . -name <cache> [-type d] [-prune] [-not -path <p>] -exec rm [-r|-f|-rf] {} +`,
-/// nothing else: any negation, alternative or second action could widen what gets deleted.
-fn find_clears_caches(args: &[&str]) -> bool {
-    let Some((start, rest)) = args.split_first() else { return false };
-    if !matches!(*start, "." | "./") {
-        return false;
-    }
-    let (mut i, mut named, mut exec) = (0, false, false);
-    while i < rest.len() {
-        match rest[i] {
-            "-name" | "-iname" if rest.get(i + 1).is_some_and(|n| cache_dir(n)) => {
-                named = true;
-                i += 2;
-            }
-            "-type" if rest.get(i + 1) == Some(&"d") => i += 2,
-            "-prune" => i += 1,
-            "-not" | "!" if rest.get(i + 1) == Some(&"-path") && rest.get(i + 2).is_some() => i += 3,
-            "-exec" if !exec => {
-                let tail = &rest[i + 1..];
-                let ok = matches!(tail, ["rm", flags @ .., "{}", "+" | ";" | "\\;"]
-                    if flags.iter().all(|f| matches!(*f, "-r" | "-f" | "-rf" | "-fr" | "-R" | "-Rf" | "-fR")));
-                if !ok {
-                    return false;
-                }
-                exec = true;
-                i = rest.len();
-            }
-            _ => return false,
-        }
-    }
-    named && exec
-}
-
-fn segment(segment: &str, project: &str) -> Verdict {
-    let segment = segment.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut verdict = shell_split(&segment, char::is_whitespace).map(protected).fold(Verdict::Allow, Verdict::max);
-    if writes_device(&segment) {
+fn segment(segment: &str, project: &str, cwd: &mut Option<&Path>, read_only: bool) -> Verdict {
+    let cleaned: Vec<String> = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
+    let mut words = cleaned.iter().map(String::as_str).peekable();
+    let name = executable(&mut words).to_lowercase();
+    let mut args: Vec<_> = words.collect();
+    let prefix = &cleaned[..cleaned.len() - args.len()];
+    // Only skip interpreter switches that consume no operand and still run a script file.
+    let flags = match name.as_str() {
+        "sh" | "bash" | "zsh" => Some("eux"),
+        "python3" => Some("bBEiIOPqsSuvx"),
+        "node" => Some(""),
+        _ => None,
+    };
+    let script_index = flags.map(|flags| {
+        let n = args.iter().take_while(|w| w.strip_prefix('-').is_some_and(|f| !f.is_empty() && f.chars().all(|c| flags.contains(c)))).count();
+        prefix.len() + n + usize::from(args.get(n) == Some(&"--"))
+    });
+    let shell = matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh");
+    // The `-c` script is judged word by word below, so it is not one protected word here.
+    let script_arg = shell.then(|| args.iter()
+        .position(|w| w.strip_prefix('-').is_some_and(|f| !f.starts_with('-') && f.contains('c')))
+        .and_then(|i| (i + 1..args.len()).find(|&j| args[j] != "--"))).flatten();
+    let shell_script = script_arg.map(|j| args[j]);
+    let mut verdict = cleaned.iter().enumerate()
+        .filter(|(i, word)| !((read_only || script_index == Some(*i) && !word.starts_with('-')) && instruction_path(word)))
+        .filter(|(i, _)| script_arg.is_none_or(|j| prefix.len() + j != *i))
+        .map(|(_, word)| protected(word)).fold(Verdict::Allow, Verdict::max);
+    if writes_device(segment) {
         verdict = verdict.max(Verdict::Block("writes to a device"));
     }
     if segment.contains("--no-preserve-root") {
         verdict = verdict.max(Verdict::Block("deletes the whole disk"));
     }
-    if segment.contains("-delete") {
+    if segment.contains("-delete") && name != "find" && name != "eval" && !shell_script.is_some_and(|s| s.contains("-delete")) {
         verdict = verdict.max(Verdict::Ask("deletes files"));
     }
-
-    let cleaned: Vec<String> = shell_split(&segment, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
-    let mut words = cleaned.iter().map(String::as_str).peekable();
-    let name = executable(&mut words).to_lowercase();
-    let mut args: Vec<_> = words.collect();
+    let base = *cwd;
+    // A command named by an expansion may itself change directory.
+    if matches!(name.as_str(), "cd" | "pushd" | "popd" | "eval" | "source" | ".") || name.contains(['$', '`']) {
+        *cwd = None;
+    }
+    let cwd = if prefix.iter().any(|w| w.starts_with("-C") || w.starts_with("--chdir")) { None } else { base };
+    // xargs appends operands leo cannot see.
+    let xargs = prefix.iter().any(|w| basename(w) == "xargs");
     if name == "git" {
         // Global options come before the subcommand: `git -C dir reset --hard` is `git reset --hard`.
         let mut i = 0;
@@ -343,23 +394,22 @@ fn segment(segment: &str, project: &str) -> Verdict {
         args.drain(..i.min(args.len()));
     }
     let own = match name.as_str() {
-        "sh" | "bash" | "zsh" | "dash" | "ksh" => args
-            .iter()
-            .position(|w| w.strip_prefix('-').is_some_and(|f| !f.starts_with('-') && f.contains('c')))
-            .and_then(|i| args[i + 1..].iter().find(|w| **w != "--"))
-            .map_or(Verdict::Allow, |script| judge_command(script, project)),
-        "eval" => judge_command(&args.join(" "), project),
+        _ if shell => shell_script.map_or(Verdict::Allow, |script| judge_command_in(script, project, cwd)),
+        "eval" => judge_command_in(&args.join(" "), project, cwd),
         "rm" => {
             let forceful = args.iter().take_while(|&&w| w != "--").any(|w| {
                 matches!(*w, "--recursive" | "--force")
                     || w.strip_prefix('-').is_some_and(|flags| !flags.starts_with('-') && flags.contains(['r', 'R', 'f']))
             });
             let dashdash = args.iter().position(|w| *w == "--").unwrap_or(args.len());
-            let targets: Vec<_> = args[..dashdash].iter().filter(|w| !w.starts_with('-')).chain(args.iter().skip(dashdash + 1)).collect();
-            if forceful { rm_verdict(&targets, project) } else { Verdict::Allow }
+            let targets: Vec<_> = args[..dashdash].iter().filter(|w| !w.starts_with('-')).chain(args.iter().skip(dashdash + 1)).copied().collect();
+            if forceful {
+                let verdict = rm_verdict(&targets, project, cwd);
+                if xargs { verdict.max(Verdict::Ask("deletes files")) } else { verdict }
+            } else { Verdict::Allow }
         }
-        "find" if args.windows(2).any(|pair| matches!(pair[0], "-exec" | "-execdir") && basename(pair[1]) == "rm") => {
-            if find_clears_caches(&args) { Verdict::Allow } else { Verdict::Ask("deletes files") }
+        "find" if segment.contains("-delete") || args.contains(&"-delete") || args.windows(2).any(|pair| matches!(pair[0], "-exec" | "-execdir") && basename(pair[1]) == "rm") => {
+            if xargs { Verdict::Ask("deletes files") } else { find_deletion(&args, project, cwd) }
         }
         "git" if args.first() == Some(&"push")
             && args[1..].iter().any(|w| {
@@ -392,12 +442,17 @@ fn segment(segment: &str, project: &str) -> Verdict {
 
 /// The gate's verdict on one shell command line, judged segment by segment.
 pub fn judge_command(cmd: &str, project: &str) -> Verdict {
-    // Subshells, `$(...)` and backticks hold commands of their own, so they split segments too.
-    let mut verdict =
-        shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')' | '`')).map(|s| segment(s, project)).fold(Verdict::Allow, Verdict::max);
-    // Inside double quotes the shell still runs `$(...)` and backticks, which the split above keeps whole.
+    judge_command_in(cmd, project, Some(Path::new(project)))
+}
+
+pub(crate) fn judge_command_in(cmd: &str, project: &str, mut cwd: Option<&Path>) -> Verdict {
+    let readers = read_only(cmd);
+    // Keep backticks on their operands so a deletion using substitution stays unresolved.
+    let mut verdict = shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')'))
+        .map(|s| segment(s, project, &mut cwd, readers)).fold(Verdict::Allow, Verdict::max);
+    // Substitutions hold commands of their own, including inside double quotes.
     for inner in substitutions(cmd) {
-        verdict = verdict.max(judge_command(inner, project));
+        verdict = verdict.max(judge_command_in(inner, project, cwd));
     }
     if shell_pipe(cmd) {
         verdict = verdict.max(Verdict::Block("runs a script downloaded from the internet"));
@@ -482,13 +537,20 @@ fn edit_verdict(path: &str, project: &str) -> Verdict {
     }
 }
 
+/// Only the instruction folder itself is exempt. Other protected components still count.
+fn instruction_path(path: &str) -> bool {
+    let path = clean(path).to_lowercase();
+    !path.strip_prefix("$home/").unwrap_or(&path).contains(['<', '>', '=', '$', '`', '{']) && !path.split('/').any(|c| c == "..")
+        && ["/.claude/skills/", "/.claude/commands/", "/.claude/agents/", "/.claude/plugins/", "/.codex/skills/", "/.agents/skills/"]
+            .iter().any(|folder| path.split_once(*folder).is_some_and(|(prefix, rest)| {
+                protected(&format!("{prefix}/{rest}")) == Verdict::Allow
+            }))
+}
+
 /// The gate's verdict on one tool call. `tool` is Claude's tool name.
 pub fn judge(tool: &str, input: &Value, project: &str) -> Verdict {
     match tool {
-        "Bash" => {
-            let sandbox = if input["dangerouslyDisableSandbox"] == true { Verdict::Ask("runs outside the sandbox") } else { Verdict::Allow };
-            sandbox.max(judge_command(input["command"].as_str().unwrap_or(""), project))
-        }
+        "Bash" => judge_command(input["command"].as_str().unwrap_or(""), project),
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => match input["file_path"].as_str().or(input["notebook_path"].as_str()) {
             Some(p) => edit_verdict(p, project),
             None => Verdict::Ask("edits an unnamed file"),
@@ -496,14 +558,8 @@ pub fn judge(tool: &str, input: &Value, project: &str) -> Verdict {
         // Reading a secret puts it in the model's context, one web request from leaving the Mac.
         // Only home secrets and shell startup files: threads read their own skills and config under ~/.claude.
         "Read" | "Grep" | "Glob" | "LS" | "NotebookRead" => {
-            // Only instruction folders are exempt, never credentials beside them (~/.codex/auth.json), and no `..` hop out.
-            let config = |p: &str| {
-                let p = clean(p).to_lowercase();
-                !p.split('/').any(|c| c == "..")
-                    && ["/.claude/skills/", "/.claude/commands/", "/.claude/agents/", "/.claude/plugins/", "/.codex/skills/", "/.agents/skills/"].iter().any(|d| p.contains(d))
-            };
             let paths = [&input["file_path"], &input["path"], &input["notebook_path"]];
-            paths.iter().filter_map(|v| v.as_str()).filter(|p| !config(p)).map(protected).filter(|v| matches!(v, Verdict::Block(_))).fold(Verdict::Allow, Verdict::max)
+            paths.iter().filter_map(|v| v.as_str()).filter(|p| !instruction_path(p)).map(protected).filter(|v| matches!(v, Verdict::Block(_))).fold(Verdict::Allow, Verdict::max)
         }
         _ => Verdict::Allow,
     }
@@ -621,6 +677,7 @@ mod tests {
         let project = Project::new();
         let p = project.path();
         let inside = format!("rm -rf {p}/build");
+        let root = format!("rm -rf {p}");
         let cases: Vec<(&str, &str)> = vec![
             // Blocked: catastrophic whoever is watching.
             ("sudo make install", "block"),
@@ -650,41 +707,70 @@ mod tests {
             ("cat ~/.aws/credentials", "block"),
             ("cat ~/.config/gh/hosts.yml", "block"),
             ("rtk gh repo delete me/repo --yes", "block"),
-            // A person decides.
-            ("rm -rf target", "ask"),
+            ("rm -rf src ../outside", "block"),
+            ("rm -rf '$VAR' ../outside", "block"),
+            ("find . -exec rm -rf / {} +", "block"),
+            // Project scope and destructive commands.
+            (&root, "ask"),
+            ("rm -rf . ./src", "ask"),
+            ("rm -rf ./*", "ask"),
+            ("rm -rf src/..", "ask"),
+            ("rm -rf .git", "ask"),
+            ("rm -rf .git/refs/heads", "ask"),
+            ("rm -f src ./.GiT/HEAD", "ask"),
+            ("rm -rf src $VAR", "ask"),
+            ("rm -rf build`suffix`", "ask"),
+            ("rm -rf build/{a,b}", "ask"),
+            ("find src ../outside -delete", "ask"),
+            ("find $VAR src -execdir rm {} +", "ask"),
+            ("find / -exec rm {} +", "ask"),
+            ("find -- / -delete", "ask"),
+            ("find -L . -delete", "ask"),
+            ("find -f ../outside -delete", "ask"),
+            ("find -files0-from roots -delete", "ask"),
+            ("find . -delete -exec sh {} +", "ask"),
+            ("cd .. && rm -rf src", "ask"),
+            ("$GO ..; rm -rf src", "ask"),
+            ("rm -rf **", "ask"),
+            ("rm -rf ./?*", "ask"),
+            ("find .git -delete", "ask"),
+            ("find ./.git/objects -exec rm {} +", "ask"),
+            ("xargs -I X find X -delete", "ask"),
+            ("rm -rf target", "allow"),
+            ("rm -rf src/*.o", "allow"),
             ("rm -rf *", "ask"),
-            (inside.as_str(), "ask"),
-            ("rm -rf __pycache__ src", "ask"),
-            ("rm -rf node_modules/", "ask"),
-            ("rm -rf src/__pycache__", "ask"),
-            ("rm -rf -- -x __pycache__", "ask"),
+            (inside.as_str(), "allow"),
+            ("rm -rf __pycache__ src", "allow"),
+            ("rm -rf node_modules/", "allow"),
+            ("rm -rf src/__pycache__", "allow"),
+            ("rm -rf -- -x __pycache__", "allow"),
             ("git push --force origin main", "ask"),
             ("git push origin +main", "ask"),
             ("git push --delete origin main", "ask"),
             ("git reset --hard HEAD~1", "ask"),
             ("git   clean   -fdx", "ask"),
             ("DROP TABLE users;", "ask"),
-            ("find . -name '*.o' -delete", "ask"),
-            ("find . -execdir rm {} +", "ask"),
+            ("find . -name '*.o' -delete", "allow"),
+            ("find . -execdir rm {} +", "allow"),
             ("bash -lc \"git push --force\"", "ask"),
-            ("eval 'rm -rf build'", "ask"),
-            ("env FOO=1 rm -rf x", "ask"),
+            ("eval 'rm -rf build'", "allow"),
+            ("env FOO=1 rm -rf x", "allow"),
             ("xargs -n 1 /bin/rm -rf", "ask"),
-            ("ls; rm -r x", "ask"),
+            ("ls; rm -r x", "allow"),
             ("cat .git/hooks/pre-commit", "ask"),
             ("cat .envrc", "ask"),
             ("ls .codex/", "ask"),
             ("npm publish", "ask"),
-            ("\\rm -rf src", "ask"),
-            ("r\"m\" -rf src", "ask"),
-            ("RM -rf src", "ask"),
-            ("timeout 600 rm -rf src", "ask"),
-            ("nice -n 5 rm -rf src", "ask"),
-            ("if true; then rm -rf src; fi", "ask"),
-            ("(rm -rf src)", "ask"),
-            ("echo `rm -rf src`", "ask"),
-            ("bash -c -- 'rm -rf src'", "ask"),
-            ("env -S 'rm -rf src'", "ask"),
+            ("\\rm -rf src", "allow"),
+            ("r\"m\" -rf src", "allow"),
+            ("RM -rf src", "allow"),
+            ("timeout 600 rm -rf src", "allow"),
+            ("nice -n 5 rm -rf src", "allow"),
+            ("if true; then rm -rf src; fi", "allow"),
+            ("(rm -rf src)", "allow"),
+            ("echo `rm -rf src`", "allow"),
+            ("bash -c -- 'rm -rf src'", "allow"),
+            ("env -S 'rm -rf src'", "allow"),
             ("git -C . reset --hard", "ask"),
             ("git -c x=y clean -fdx", "ask"),
             ("git --no-pager push --force", "ask"),
@@ -695,6 +781,11 @@ mod tests {
             ("cp x .git/hook?/pre-commit", "ask"),
             ("echo x > .agents/skills/a/SKILL.md", "ask"),
             // Runs without asking.
+            ("rmdir empty", "allow"),
+            ("find src build -delete", "allow"),
+            ("find -f src -delete", "allow"),
+            ("find src build -exec /bin/rm {} +", "allow"),
+            ("sh -c 'find . -delete'", "allow"),
             ("cargo test -- --test-threads=2", "allow"),
             ("ls -la", "allow"),
             ("git status", "allow"),
@@ -714,17 +805,17 @@ mod tests {
             ("cp x .git/[h]ooks/pre-commit", "ask"),
             ("cat .git/c*", "ask"),
             ("cat .git/HEAD .git/refs/heads/main", "allow"),
-            ("echo \"$(rm -rf src)\"", "ask"),
+            ("echo \"$(rm -rf src)\"", "allow"),
             ("echo \"`sudo ls`\"", "block"),
             ("cat ~/.ss?/id_ed25519", "block"),
             ("cp x .gi?/hooks/pre-commit", "ask"),
             ("ls *", "allow"),
-            ("find . -name __pycache__ -o -name src -exec rm -rf {} +", "ask"),
-            ("find . -not -name __pycache__ -exec rm -rf {} +", "ask"),
-            ("find . ! -name node_modules -exec rm -rf {} +", "ask"),
-            ("find . -name __pycache__ -exec rm -rf {} + -exec rm -rf src +", "ask"),
-            ("find . -name __pycache__ -exec rm -rf src {} +", "ask"),
-            ("find . -name __pycache__ , -name src -exec rm -rf {} +", "ask"),
+            ("find . -name __pycache__ -o -name src -exec rm -rf {} +", "allow"),
+            ("find . -not -name __pycache__ -exec rm -rf {} +", "allow"),
+            ("find . ! -name node_modules -exec rm -rf {} +", "allow"),
+            ("find . -name __pycache__ -exec rm -rf {} + -exec rm -rf src +", "allow"),
+            ("find . -name __pycache__ -exec rm -rf src {} +", "allow"),
+            ("find . -name __pycache__ , -name src -exec rm -rf {} +", "allow"),
             ("find . -type d -name __pycache__ -prune -exec rm -rf {} +", "allow"),
             ("find / -name node_modules -exec rm -rf {} +", "ask"),
             ("echo \"rm -rf is dangerous\"", "allow"),
@@ -740,6 +831,28 @@ mod tests {
         ];
         for (command, want) in cases {
             assert_eq!(kind(judge_command(command, p)), want, "{command}");
+        }
+    }
+
+    #[test]
+    fn instruction_folders_allow_readers_and_script_operands() {
+        for cmd in [
+            "cat ~/.claude/skills/x/SKILL.md | head", "ls ~/.claude/agents/x/", "rg title ~/.claude/commands/x.md",
+            "bash ~/.claude/skills/x/scripts/y.sh", "sh -- ~/.claude/plugins/x/y.sh", "/bin/zsh ~/.agents/skills/x/y.sh",
+            "python3 -I ~/.codex/skills/x/y.py", "node ~/.claude/skills/x/y.js",
+            "/bin/zsh -lc 'cat ~/.claude/skills/x/SKILL.md'", "bash -c 'bash ~/.claude/skills/x/y.sh'",
+        ] {
+            assert_eq!(judge_command(cmd, "/tmp"), Verdict::Allow, "{cmd}");
+        }
+        for cmd in [
+            "cat ~/.claude/skills/x ~/.ssh/id_rsa", "bash ~/.claude/skills/x/y.sh ~/.aws/credentials",
+            "cat ~/.codex/auth.json", "cat ~/.bashrc", "python3 ~/.claude/x.py",
+            "cat ~/.claude/skills/../settings.json", "cat ~/.ssh/.claude/skills/x", "cat ~/.claude/skills/x && touch y",
+            "cat ~/.claude/skills/x > out", "bash ~/.claude/skills/x/y.sh > ~/.claude/skills/x/y.sh",
+            "python3 -c pass ~/.claude/skills/x/y.py", "node outside.js ~/.claude/skills/x/y.js",
+            "/bin/zsh -lc 'cat ~/.ssh/id_rsa'", "zsh -lc 'cat ~/.claude/skills/x > ~/.claude/skills/y'",
+        ] {
+            assert!(matches!(judge_command(cmd, "/tmp"), Verdict::Block(_)), "{cmd}");
         }
     }
 
@@ -776,9 +889,13 @@ mod tests {
         assert_eq!(judge("Read", &json!({"file_path": format!("{p}/.env")}), p), Verdict::Allow);
         assert_eq!(judge("Read", &json!({"file_path": format!("{p}/.git/config")}), p), Verdict::Allow);
         assert_eq!(kind(judge("Bash", &json!({"command": "rm -rf /"}), p)), "block");
-        assert_eq!(kind(judge("Bash", &json!({"command": "ls", "dangerouslyDisableSandbox": true}), p)), "ask");
+        assert_eq!(kind(judge("Bash", &json!({"command": "ls", "dangerouslyDisableSandbox": true}), p)), "allow");
+        std::os::unix::fs::symlink(".git", project.0.join("git-link")).unwrap();
+        std::fs::create_dir(project.0.join(".git")).unwrap();
+        assert_eq!(kind(judge_command("rm -rf git-link/refs", p)), "ask");
         std::os::unix::fs::symlink("/tmp", project.0.join("link")).unwrap();
         assert_eq!(kind(judge("Write", &at("link/x.txt"), p)), "ask");
         assert_eq!(kind(judge_command("rm -rf link/x", p)), "block");
+        assert_eq!(kind(judge_command("find link -delete", p)), "ask");
     }
 }

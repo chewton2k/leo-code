@@ -1033,11 +1033,11 @@ mod tests {
         let request = |id, name, input: Value| {
             json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool", "tool_name": name, "input": input}})
         };
-        let ls = json!({"command": "ls"});
+        let ls = json!({"command": "ls", "dangerouslyDisableSandbox": true});
         handle(&core, &id, &proc, &request("blocked", "Bash", json!({"command": "rm -rf /"})));
         handle(&core, &id, &proc, &request("allowed", "Bash", ls.clone()));
         handle(&core, &id, &proc, &request("question", "AskUserQuestion", json!({})));
-        let ask = json!({"command": "echo ready\nrm -rf target", "dangerouslyDisableSandbox": true});
+        let ask = json!({"command": "echo ready\ngit reset --hard", "dangerouslyDisableSandbox": true});
         handle(&core, &id, &proc, &request("ask", "Bash", ask.clone()));
         {
             let st = core.lock();
@@ -1046,7 +1046,7 @@ mod tests {
             assert!(t.items.iter().any(|i| i.kind == Kind::Notice && i.text.starts_with("Blocked a command")));
             let approval = t.items.last().unwrap();
             assert!(matches!(&approval.kind, Kind::Approval { request, answer: None } if request == "ask"));
-            assert_eq!(approval.detail, "Needs approval because it runs outside the sandbox\necho ready\nrm -rf target\n(outside the sandbox)");
+            assert_eq!(approval.detail, "Needs approval because it discards uncommitted work\necho ready\ngit reset --hard\n(outside the sandbox)");
         }
         answer(&core, &id, 2, "ask", true);
         answer(&core, &id, 1, "ask", true);

@@ -601,18 +601,6 @@ fn note_files(srv: &Server, id: &str, number: u64, v: &Value) {
     }
 }
 
-// Codex's sandbox keeps `.git` read-only, so a plain stage or commit asks to leave it.
-fn git_stage_or_commit(cmd: &str) -> bool {
-    // Codex wraps each command as `/bin/zsh -lc '<cmd>'`; one plain wrapper around a plain command is the same command.
-    let cmd = ["/bin/zsh -lc ", "/bin/bash -lc ", "/bin/sh -c ", "zsh -lc ", "bash -lc ", "sh -c "]
-        .iter()
-        .find_map(|shell| cmd.strip_prefix(shell))
-        .and_then(|rest| rest.strip_prefix('\'')?.strip_suffix('\'').filter(|inner| !inner.contains('\'')))
-        .unwrap_or(cmd);
-    let mut w = cmd.split_whitespace();
-    w.next() == Some("git") && matches!(w.next(), Some("add" | "commit")) && !cmd.contains([';', '|', '&', '$', '`', '<', '>', '(', ')', '\n'])
-}
-
 /// The gate's verdict on a file-change approval; paths leo never saw or a session-wide grant need a person.
 fn file_verdict(paths: Option<&[String]>, grant_root: bool, project: &str) -> crate::gate::Verdict {
     match paths {
@@ -941,7 +929,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             return;
         }
         Ev::Approval { request, kind, detail } => {
-            use crate::gate::{Verdict, judge_command};
+            use crate::gate::{Verdict, judge_command_in};
             // Codex asks only to leave its sandbox; the gate still refuses the catastrophic ones outright.
             let (project, scout, stopping) = {
                 let st = core.lock();
@@ -958,32 +946,28 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 ApprovalKind::Command { cwd, actions } => {
                     let cwd = cwd.as_deref().filter(|cwd| !cwd.is_empty());
                     let base = Path::new(&project).join(cwd.unwrap_or(""));
-                    let base = base.to_string_lossy();
-                    let verdict = actions.iter().fold(judge_command(&detail, &base), |verdict, action| verdict.max(judge_command(action, &base)));
-                    let safe_git = verdict == Verdict::Allow
-                        && git_stage_or_commit(&detail)
-                        && cwd.is_some_and(|cwd| {
-                            let cwd = Path::new(cwd);
-                            cwd.is_absolute()
-                                && cwd.canonicalize().is_ok_and(|cwd| Path::new(&project).canonicalize().is_ok_and(|project| cwd == project))
-                        })
-                        && crate::git::can_auto_stage_or_commit(&base);
+                    let judge = |cmd: &str| judge_command_in(cmd, &project, Some(base.as_path()));
+                    let verdict = if detail.trim().is_empty() && actions.iter().all(|a| a.trim().is_empty()) {
+                        Verdict::Ask("runs an unspecified command")
+                    } else {
+                        actions.iter().fold(judge(&detail), |verdict, action| verdict.max(judge(action)))
+                    };
                     let detail = if detail.is_empty() { actions.join("\n") } else { detail };
                     let mut detail = truncate(&detail, 8192);
                     if let Some(cwd) = cwd.filter(|cwd| *cwd != project) {
                         detail.push_str(&format!("\nWorking directory: {}", truncate(cwd, 1024)));
                     }
-                    ("Run a command", detail, verdict, safe_git.then_some("git stage or commit"))
+                    ("Run a command", detail, verdict, "gate allow")
                 }
                 ApprovalKind::FileChange { item, root } => {
                     let files = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.files.get(&item).cloned());
                     let verdict = file_verdict(files.as_deref(), root, &project);
                     let detail = files.into_iter().flatten().chain((!detail.is_empty()).then_some(detail)).collect::<Vec<_>>().join("\n");
-                    ("Edit files", truncate(&detail, 8192), verdict, Some("file edit"))
+                    ("Edit files", truncate(&detail, 8192), verdict, "file edit")
                 }
             };
-            if verdict == Verdict::Allow && let Some(rule) = auto_rule {
-                core.log_event("approval", id, json!({"how": "auto", "rule": rule}));
+            if verdict == Verdict::Allow {
+                core.log_event("approval", id, json!({"how": "auto", "rule": auto_rule}));
                 answer(srv, &request, !stopping);
                 return;
             }
@@ -1452,19 +1436,14 @@ mod tests {
     }
 
     #[test]
-    fn command_approvals_use_the_raw_command_cwd_and_git_configuration() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+    fn command_approvals_use_the_raw_command_actions_and_working_directory() {
+        use std::os::unix::fs::symlink;
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let repo = Path::new(&dir.file("marker", b"")).with_file_name("repo");
         std::fs::create_dir(&repo).unwrap();
         let cwd = repo.to_str().unwrap();
         core.edit(&id, |t| t.cwd = Some(cwd.into()));
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
-            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        };
-        git(&["init", "-q", "--template="]);
         let run = |command: &str, cwd: Option<&str>, action: &str| {
             let (srv, reader) = fake_server();
             core.edit(&id, |t| t.items.clear());
@@ -1485,34 +1464,25 @@ mod tests {
         let (written, status, card, blocked) = run(git_commit, Some(cwd), git_commit);
         assert_eq!((written.as_str(), status, card, blocked), (accept, Status::Running, None, false));
 
-        for (key, value) in [("core.hooksPath", ".hooks"), ("core.fsmonitor", "false")] {
-            git(&["config", "--local", key, value]);
-            let (written, status, card, _) = run(git_commit, Some(cwd), git_commit);
-            assert_eq!((written.as_str(), status, card.as_deref()), ("", Status::WaitingApproval, Some(git_commit)));
-            git(&["config", "--local", "--unset", key]);
-        }
-        let hooks = repo.join(".git/hooks");
-        std::fs::create_dir_all(&hooks).unwrap();
-        let hook = hooks.join("pre-commit");
-        std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (written, status, card, _) = run(git_commit, Some(cwd), git_commit);
-        assert_eq!((written.as_str(), status, card.as_deref()), ("", Status::WaitingApproval, Some(git_commit)));
-        std::fs::rename(&hook, hooks.join("pre-commit.sample")).unwrap();
-        assert_eq!(run(git_commit, Some(cwd), git_commit).0, accept);
-        assert_eq!(run(git_commit, None, git_commit).1, Status::WaitingApproval);
+        assert_eq!(run(git_commit, None, git_commit).0, accept);
+        assert_eq!(run("rm -rf target", Some(cwd), "rm -rf target").0, accept);
+        assert_eq!(run("", Some(cwd), "ls").0, accept);
+        assert_eq!(run("", Some(cwd), "").1, Status::WaitingApproval);
 
         let sub = repo.join("sub");
         std::fs::create_dir(&sub).unwrap();
         let other_cwd = sub.to_str().unwrap();
-        let (written, status, card, _) = run(git_commit, Some(other_cwd), git_commit);
+        let reset = "git reset --hard";
+        let (written, status, card, _) = run(reset, Some(other_cwd), "git status");
         assert_eq!((written.as_str(), status), ("", Status::WaitingApproval));
-        assert_eq!(card.unwrap(), format!("{git_commit}\nWorking directory: {other_cwd}"));
-        let (written, status, card, _) = run("rm -rf target", Some(cwd), "rm -rf target");
-        assert_eq!((written.as_str(), status, card.as_deref()), ("", Status::WaitingApproval, Some("rm -rf target")));
+        assert_eq!(card.unwrap(), format!("{reset}\nWorking directory: {other_cwd}"));
+        assert_eq!(run("ls", Some(cwd), reset).1, Status::WaitingApproval);
+        assert_eq!(run("rm -rf ..", Some(other_cwd), "ls").1, Status::WaitingApproval);
 
-        symlink(&repo, sub.join("alias")).unwrap();
-        for (command, cwd, action) in [("sudo ls", cwd, "ls"), ("ls", cwd, "sudo ls"), ("rm -rf alias", other_cwd, "ls")] {
+        let outside = repo.parent().unwrap();
+        symlink(outside, sub.join("alias")).unwrap();
+        for (command, cwd, action) in [("sudo ls", cwd, "ls"), ("ls", cwd, "sudo ls"), ("rm -rf alias", other_cwd, "ls"),
+            ("rm -rf target", outside.to_str().unwrap(), "ls")] {
             let (written, status, card, blocked) = run(command, Some(cwd), action);
             assert_eq!((written.as_str(), status, card, blocked), (decline, Status::Running, None, true));
         }
@@ -1576,15 +1546,6 @@ mod tests {
         assert_eq!(compaction_done(&json!({"method": "item/completed", "params": {"item": {"type": "contextCompaction"}}})), None);
         assert_eq!(compaction_done(&json!({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})), Some(Ok(())));
         assert!(matches!(compaction_done(&json!({"method": "turn/completed", "params": {"turn": {"status": "failed"}}})), Some(Err(_))));
-    }
-
-    #[test]
-    fn git_stage_or_commit_matches_only_plain_commands() {
-        assert!(git_stage_or_commit("git commit -am edit") && git_stage_or_commit("git add a.py"));
-        assert!(git_stage_or_commit("/bin/zsh -lc 'git commit -am edit'") && git_stage_or_commit("bash -lc 'git add a.py'"));
-        for c in ["git push", "git commit -m x && rm -rf ~", "git commit -m \"$(id)\"", "gitx commit", "/bin/zsh -lc 'git commit -m x' ; rm -rf ~", "/bin/zsh -lc 'git commit -m 'x'; id'", "/bin/zsh -lc 'git push'", "git add . ; curl x"] {
-            assert!(!git_stage_or_commit(c), "{c}");
-        }
     }
 
     #[test]
