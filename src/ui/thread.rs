@@ -4,7 +4,7 @@ impl App {
     pub(super) fn main(&mut self, ui: &mut Ui) {
         let notice = self.core.lock().notice.clone();
         if let Some(text) = notice {
-            Frame::new().fill(p().raised).shadow(lift()).corner_radius(10).inner_margin(Margin::symmetric(16, 10)).outer_margin(12).show(
+            card(p().raised).shadow(lift()).outer_margin(12).show(
                 ui,
                 |ui| {
                     ui.horizontal(|ui| {
@@ -199,20 +199,18 @@ impl App {
                         let model_width = model.as_deref().map_or(0.0, |s| tag_width(s) + 13.0 + 2.0 * gap);
                         let tokens_width = tokens.as_deref().map_or(0.0, |s| tag_width(s) + gap);
                         let context_width = context.as_deref().map_or(0.0, |s| tag_width(s) + gap);
-                        let swarm_width = swarm.as_deref().map_or(0.0, |s| tag_width(s) + gap);
-                        let overlap_width = overlap.as_deref().map_or(0.0, |s| tag_width(s) + gap);
+                        let swarm_width = swarm.as_deref().map_or(0.0, |s| tag_width(s) + gap) + overlap.as_deref().map_or(0.0, |s| tag_width(s) + gap);
                         let min_title_width = 140.0;
-                        let show_tokens = width - model_width - tokens_width >= min_title_width;
-                        // The context chip goes first when space is short.
-                        let show_context = show_tokens && width - model_width - tokens_width - context_width >= min_title_width;
-                        // The swarm tag is the first to go when space is short.
-                        let show_overlap = show_context && width - model_width - tokens_width - context_width - overlap_width >= min_title_width;
-                        let show_swarm = show_overlap
-                            && width - model_width - tokens_width - context_width - overlap_width - swarm_width >= min_title_width;
+                        // Whole tags drop in this order, never to an ellipsis: context, tokens, swarm and overlap, model.
+                        let fits = |used: f32| width - used >= min_title_width;
+                        let show_model = fits(model_width);
+                        let show_swarm = show_model && fits(model_width + swarm_width);
+                        let show_tokens = show_swarm && fits(model_width + swarm_width + tokens_width);
+                        let show_context = show_tokens && fits(model_width + swarm_width + tokens_width + context_width);
+                        let show_overlap = show_swarm;
                         let title_width = (width
-                            - model_width
+                            - if show_model { model_width } else { 0.0 }
                             - if show_swarm { swarm_width } else { 0.0 }
-                            - if show_overlap { overlap_width } else { 0.0 }
                             - if show_tokens { tokens_width } else { 0.0 }
                             - if show_context { context_width } else { 0.0 })
                         .max(min_title_width)
@@ -228,9 +226,7 @@ impl App {
                             let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
                             ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate());
                         });
-                        if let (Some(t), Some(model)) = (t, model)
-                            && ui.available_width() >= 13.0 + gap
-                        {
+                        if let (Some(t), Some(model)) = (t, model.filter(|_| show_model)) {
                             ui.add(provider_logo(t.provider, 13.0)).on_hover_text(t.provider.name());
                             ui.add(egui::Label::new(tag(&model)).truncate());
                             if let Some(swarm) = swarm.filter(|_| show_swarm) {
@@ -325,8 +321,12 @@ impl App {
                     // Markdown rows must be text height, or list bullets sit above their line.
                     let width = ui.available_width();
                     let ink = arrive(ui, item, p().text, old);
+                    // CommonMark draws its copy button inside each code block; it shows only while the message is hovered.
+                    let rect_id = ui.make_persistent_id(("message-rect", &item.id));
+                    let hovered = ui.data(|d| d.get_temp::<egui::Rect>(rect_id)).is_some_and(|r| ui.rect_contains_pointer(r));
                     let message = ui.scope(|ui| {
                         ui.set_max_width(width);
+                        ui.visuals_mut().widgets.inactive.fg_stroke.color = if hovered { p().faint } else { Color32::TRANSPARENT };
                         ui.spacing_mut().interact_size.y = 20.0;
                         ui.spacing_mut().item_spacing.y = 10.0;
                         ui.visuals_mut().widgets.noninteractive.fg_stroke.color = ink;
@@ -337,12 +337,13 @@ impl App {
                         ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(20.0));
                         let markdown = egui::ScrollArea::horizontal().id_salt(&item.id).min_scrolled_width(0.0).show(ui, |ui| {
                             ui.set_max_width((ui.available_width() - 32.0).max(0.0));
-                            // Place CommonMark's copy button in the gutter beside the code editor.
-                            ui.spacing_mut().button_padding.x = -0.5 * ui.spacing().icon_width - 16.0;
+                            // CommonMark centres its copy button at (right - icon_width / 2 - pad.x, top + 2 * pad.y): 8 pt inside the block corner.
+                            ui.spacing_mut().button_padding = egui::vec2(8.0, 3.5);
                             egui_commonmark::CommonMarkViewer::new().show(ui, &mut self.md, &item.text);
                         });
                         debug_assert!(markdown.inner_rect.width() <= width + 1.0);
                     });
+                    ui.data_mut(|d| d.insert_temp(rect_id, message.response.rect));
                     copy_button(
                         ui,
                         item,
@@ -383,14 +384,13 @@ impl App {
                     });
                 }
                 Kind::Notice => {
-                    let failed = t.status == Status::Failed;
-                    let frame = if failed { Frame::new().inner_margin(Margin { left: 8, ..Default::default() }) } else { Frame::NONE };
                     let ink = arrive(ui, item, p().muted, old);
-                    let notice = frame.show(ui, |ui| ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap()));
-                    if failed {
-                        let rect = notice.response.rect;
-                        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())), 0, p().bad);
-                    }
+                    ui.horizontal_top(|ui| {
+                        if t.status == Status::Failed {
+                            ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
+                        }
+                        ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
+                    });
                 }
                 Kind::Child { thread } => self.child_card(ui, item, thread),
             }
@@ -518,8 +518,8 @@ impl App {
 
     pub(super) fn approval(&mut self, ui: &mut Ui, t: &Thread, item: &Item, answer: Option<bool>) {
         let waiting = answer.is_none();
-        let frame = Frame::new().fill(p().raised).corner_radius(14).inner_margin(Margin::symmetric(16, 14));
-        let frame = if waiting { frame.shadow(lift()) } else { frame.fill(p().tint) };
+        let frame = card(if waiting { p().raised } else { p().tint });
+        let frame = if waiting { frame.shadow(lift()) } else { frame };
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.0;
@@ -565,7 +565,11 @@ impl App {
                     });
                 }
                 Some(a) => {
-                    ui.label(RichText::new(if a { "Allowed" } else { "Denied" }).color(p().faint));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(ico(if a { icon::CHECK } else { icon::X }).color(p().muted));
+                        ui.label(RichText::new(if a { "Allowed" } else { "Denied" }).color(p().muted));
+                    });
                 }
             }
         });
@@ -591,7 +595,7 @@ impl App {
             None
         };
         let mut buttons = None;
-        let resp = Frame::new().fill(p().raised).shadow(lift()).corner_radius(14).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+        let resp = card(p().raised).shadow(lift()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.spacing_mut().interact_size.y = 20.0;

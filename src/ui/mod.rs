@@ -360,7 +360,7 @@ impl App {
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                Frame::new().fill(p().raised).shadow(lift()).corner_radius(14).inner_margin(16).show(ui, |ui| {
+                Frame::new().fill(p().raised).shadow(pop()).corner_radius(14).inner_margin(16).show(ui, |ui| {
                     ui.label(RichText::new("Shortcuts").font(medium(16.0)).color(p().text));
                     ui.add_space(8.0);
                     egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 90.0).max(0.0)).show(ui, |ui| {

@@ -95,6 +95,11 @@ pub fn pop() -> Shadow {
     Shadow { offset: [0, 12], blur: 32, spread: 0, color: p().shadow }
 }
 
+/// Cards, banners and chips share one padding (16 x 12) and one radius (14).
+pub fn card(fill: Color32) -> egui::Frame {
+    egui::Frame::new().fill(fill).corner_radius(14).inner_margin(egui::Margin::symmetric(16, 12))
+}
+
 /// Menu rows: min height 34, padding 10, radius 8. egui resets menu padding, so call this inside the menu.
 pub fn menu_rows(ui: &mut egui::Ui) {
     let s = ui.style_mut();

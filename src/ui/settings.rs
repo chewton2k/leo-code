@@ -506,6 +506,8 @@ impl App {
     }
 
     pub(super) fn settings_page(&mut self, ui: &mut Ui) {
+        // The header and its hairline match the thread header: 52 pt, no row gap under it.
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
@@ -514,6 +516,7 @@ impl App {
         });
         let r = ui.cursor();
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+        ui.spacing_mut().item_spacing.y = gap;
         const TABS: [(&str, &str, &str); 5] = SETTINGS_TABS;
         {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {

@@ -147,7 +147,7 @@ impl App {
         if t.status != Status::Idle || !settled || !waiting || ui.data(|d| d.get_temp::<u64>(dismissed)) == Some(t.turn) {
             return;
         }
-        Frame::new().fill(p().tint).corner_radius(12).inner_margin(Margin::symmetric(7, 2)).show(ui, |ui| {
+        card(p().tint).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Workers finished ·").color(p().muted));
                 if ui.add(egui::Button::new(RichText::new("Continue").color(p().text)).frame(false)).clicked() {
@@ -189,9 +189,16 @@ impl App {
         egui::ScrollArea::vertical().id_salt(("queued", &t.id)).max_height(height).min_scrolled_height(0.0).show(ui, |ui| {
             for (index, text) in t.queue.iter().enumerate() {
                 ui.push_id(index, |ui| {
-                    Frame::new().fill(p().tint).corner_radius(12).inner_margin(Margin::symmetric(7, 2)).show(ui, |ui| {
+                    card(p().tint).show(ui, |ui| {
                         ui.set_max_width(ui.available_width().min(300.0));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().interact_size.y = 20.0;
+                        ui.horizontal(|ui| {
+                            let line: String = text.chars().take_while(|c| !matches!(c, '\n' | '\r')).take(48).collect();
+                            let suffix = if line.len() < text.len() { "…" } else { "" };
+                            ui.scope(|ui| {
+                                ui.set_max_width((ui.available_width() - 28.0).max(0.0));
+                                ui.add(egui::Label::new(RichText::new(format!("Queued: {line}{suffix}")).color(p().muted)).truncate());
+                            });
                             if ui.small_button("×").on_hover_text("Remove queued message").clicked()
                                 && self
                                     .core
@@ -201,9 +208,6 @@ impl App {
                             {
                                 self.core.unqueue(&t.id, index);
                             }
-                            let line: String = text.chars().take_while(|c| !matches!(c, '\n' | '\r')).take(48).collect();
-                            let suffix = if line.len() < text.len() { "…" } else { "" };
-                            ui.add(egui::Label::new(RichText::new(format!("Queued: {line}{suffix}")).color(p().muted)).truncate());
                         });
                     });
                 });
@@ -220,7 +224,7 @@ impl App {
             return;
         }
         let Some(notice) = t.items.iter().rev().find(|item| item.kind == Kind::Notice) else { return };
-        Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+        card(p().raised).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));

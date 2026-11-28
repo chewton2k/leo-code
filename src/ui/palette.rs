@@ -65,7 +65,7 @@ impl App {
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 96.0))
             .show(ctx, |ui| {
-                Frame::new().fill(p().raised).shadow(lift()).corner_radius(14).inner_margin(12).show(ui, |ui| {
+                Frame::new().fill(p().raised).shadow(pop()).corner_radius(14).inner_margin(12).show(ui, |ui| {
                     ui.set_width(440.0);
                     // Taken before the text field sees them: it would otherwise move its cursor or drop focus.
                     let (down, up, enter) = ui.ctx().input_mut(|i| {

@@ -70,9 +70,10 @@ pub(super) fn tool_icon(summary: &str) -> &'static str {
     }
 }
 
-pub(super) fn dot(ui: &mut Ui, color: Color32) {
-    let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
+pub(super) fn dot(ui: &mut Ui, color: Color32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
     ui.painter().circle_filled(r.center(), 4.0, color);
+    resp
 }
 
 pub(super) fn status_color(t: &Thread) -> Color32 {

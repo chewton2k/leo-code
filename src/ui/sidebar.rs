@@ -147,7 +147,7 @@ impl App {
             .resizable(false)
             .frame(Frame::new().fill(p().ground).inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 12 }))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
                 // The leo mark is the one living mark: it breathes (opacity only) while any agent works.
                 let working = self.core.lock().threads.iter().any(|t| t.busy());
                 let ink = if working { p().text.gamma_multiply(breathe(ui.ctx())) } else { p().text };
@@ -238,7 +238,8 @@ impl App {
                 }
                 let edit_id = egui::Id::new(FILTER_EDIT);
                 // Leave room on the right for the match count.
-                let margin = Margin { left: 8, right: if filter.is_empty() { 8 } else { 76 }, top: 4, bottom: 4 };
+                let pad = ((32.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
+                let margin = Margin { left: 8, right: if filter.is_empty() { 8 } else { 76 }, top: pad, bottom: pad };
                 let edit = ui.add(egui::TextEdit::singleline(&mut filter)
                         .id(edit_id)
                         .hint_text("Filter threads and projects")
@@ -277,14 +278,13 @@ impl App {
                 let limits = self.core.lock().codex_limits.clone();
                 let footer = if limits.is_some() { 28.0 } else { 0.0 } + 46.0;
                 egui::ScrollArea::vertical().max_height(ui.available_height() - footer).auto_shrink(false).show(ui, |ui| {
-                    let mut first = true;
                     let shown = |proj: &&Project| {
                         !filtering
                             || proj.name.to_lowercase().contains(&query)
                             || threads.iter().any(|t| t.project == proj.id && visible.contains(t.id.as_str()))
                     };
                     for proj in projects.iter().filter(|proj| !proj.archived).filter(shown) {
-                        self.project_section(ui, proj, &threads, &visible, filtering, &mut collapsed, &mut first);
+                        self.project_section(ui, proj, &threads, &visible, filtering, &mut collapsed);
                     }
                     let archived_projects: Vec<_> = projects.iter().filter(|proj| proj.archived).filter(shown).collect();
                     if !archived_projects.is_empty() {
@@ -293,9 +293,8 @@ impl App {
                             .id_salt(("archived-projects", filtering))
                             .default_open(filtering)
                             .show(ui, |ui| {
-                                let mut first = true;
                                 for proj in archived_projects {
-                                    ui.scope(|ui| self.project_section(ui, proj, &threads, &visible, filtering, &mut collapsed, &mut first));
+                                    ui.scope(|ui| self.project_section(ui, proj, &threads, &visible, filtering, &mut collapsed));
                                 }
                             });
                     }
@@ -374,7 +373,6 @@ impl App {
             });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn project_section(
         &mut self,
         ui: &mut Ui,
@@ -383,12 +381,10 @@ impl App {
         visible: &HashSet<&str>,
         filtering: bool,
         collapsed: &mut HashSet<String>,
-        first: &mut bool,
     ) {
         let project_threads: Vec<_> = threads.iter().filter(|t| t.project == proj.id).collect();
-        if !std::mem::take(first) {
-            ui.add_space(8.0);
-        }
+        // 8 above the header (4 of it is the row gap), 4 below.
+        ui.add_space(4.0);
         let selected_project = self.project.as_deref() == Some(&proj.id);
         let folded = !filtering && collapsed.contains(&proj.id);
         let project_rename_id = egui::Id::new(PROJECT_RENAME);
@@ -398,35 +394,38 @@ impl App {
             .filter(|(id, _)| id == &proj.id)
             .map(|(_, name)| name);
         let (caret, label) = ui
-            .horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = 16.0;
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.add_space(4.0);
-                let caret = ui.add(
-                    egui::Label::new(
-                        ico(if folded { icon::CARET_RIGHT } else { icon::CARET_DOWN }).size(12.0).color(p().faint),
-                    )
-                    .sense(Sense::click()),
-                );
-                let label = if let Some(name) = &mut draft {
-                    ui.add(
-                        egui::TextEdit::singleline(name)
-                            .id(project_edit_id)
-                            .font(egui::TextStyle::Small)
-                            .desired_width(f32::INFINITY),
-                    )
-                } else {
-                    ui.add(
-                        egui::Label::new(RichText::new(&proj.name).size(12.0).color(if selected_project && !proj.archived {
-                            p().muted
-                        } else {
-                            p().faint
-                        }))
-                        .truncate()
+            .scope(|ui| {
+                ui.spacing_mut().interact_size.y = 20.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.add_space(4.0);
+                    let caret = ui.add(
+                        egui::Label::new(
+                            ico(if folded { icon::CARET_RIGHT } else { icon::CARET_DOWN }).size(12.0).color(p().faint),
+                        )
                         .sense(Sense::click()),
-                    )
-                };
-                (caret, label)
+                    );
+                    let label = if let Some(name) = &mut draft {
+                        ui.add(
+                            egui::TextEdit::singleline(name)
+                                .id(project_edit_id)
+                                .font(egui::TextStyle::Small)
+                                .desired_width(f32::INFINITY),
+                        )
+                    } else {
+                        ui.add(
+                            egui::Label::new(RichText::new(&proj.name).size(12.0).color(if selected_project && !proj.archived {
+                                p().muted
+                            } else {
+                                p().faint
+                            }))
+                            .truncate()
+                            .sense(Sense::click()),
+                        )
+                    };
+                    (caret, label)
+                })
+                .inner
             })
             .inner;
         if caret.clicked() && !collapsed.remove(&proj.id) {
@@ -525,9 +524,9 @@ impl App {
             && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or(t.turn);
         let word = match t.status {
             _ if t.archived => None,
-            Status::Running => Some(("Working", p().agent)),
+            Status::Running => Some(("Working", p().muted)),
             Status::WaitingApproval => Some(("Needs you", p().agent)),
-            Status::Failed => Some(("Failed", p().bad)),
+            Status::Failed => Some(("Failed", p().muted)),
             _ => None,
         };
         let color = if t.archived {
@@ -537,14 +536,21 @@ impl App {
         } else {
             p().muted
         };
+        // The word is for wide rows only; narrower rows keep the dot and a tooltip.
+        let wide = ui.available_width() - indent >= 240.0;
         let resp = row(ui, selected, indent, |ui| {
-            if t.busy() {
-                blot(ui, 10.0, if t.archived { p().faint } else { p().agent });
+            let mark = if t.busy() {
+                blot(ui, 10.0, if t.archived { p().faint } else { p().agent })
             } else {
-                dot(ui, if t.archived { p().faint } else { status_color(t) });
-            }
+                dot(ui, if t.archived { p().faint } else { status_color(t) })
+            };
             if let Some((word, color)) = word {
-                ui.label(RichText::new(word).size(12.0).color(color));
+                // "Needs you" is the one status that asks for action, so it always pairs colour with text.
+                if wide || t.status == Status::WaitingApproval {
+                    ui.label(RichText::new(word).size(12.0).color(color));
+                } else {
+                    mark.on_hover_text(word);
+                }
             }
             let emoji = t.name.split(' ').next().unwrap_or("");
             ui.label(RichText::new(emoji).size(16.0).color(if t.archived { p().faint } else { p().muted })).on_hover_text(&t.name);
@@ -570,7 +576,7 @@ impl App {
         });
         if level > 0 {
             let x = resp.rect.min.x + indent;
-            ui.painter().vline(x, resp.rect.y_range().expand(1.0), Stroke::new(1.0, p().line));
+            ui.painter().vline(x, resp.rect.y_range().expand(2.0), Stroke::new(1.0, p().line));
         }
         if resp.clicked() {
             self.project = Some(t.project.clone());

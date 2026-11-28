@@ -52,12 +52,9 @@ impl App {
                     let rise = (16.0 * progress).round() as i8;
                     ui.scope(|ui| {
                         ui.set_opacity(progress);
-                        Frame::new()
-                            .fill(p().raised)
-                            .corner_radius(14)
-                            .inner_margin(Margin::symmetric(16, 12))
+                        card(p().raised)
                             .outer_margin(Margin { top: rise, bottom: 16 - rise, ..Margin::ZERO })
-                            .shadow(lift())
+                            .shadow(pop())
                             .show(ui, |ui| {
                                 let text = egui::Label::new(RichText::new(&toast.text).color(p().text)).truncate();
                                 if let Some((label, _)) = &toast.action {

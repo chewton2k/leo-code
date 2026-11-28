@@ -154,17 +154,21 @@ impl App {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.label(RichText::new("Changes").font(medium(14.0)).color(p().text));
                     let branch = self.focused.as_ref().and_then(|(_, t)| t.cwd.as_deref()).and_then(|c| std::path::Path::new(c).file_name());
-                    if let Some(name) = branch {
-                        ui.add(egui::Label::new(tag(&format!("leo/{}", name.to_string_lossy()))).truncate());
+                    let counts = matches!(changes, Some(Ok(_))).then(|| {
+                        let (added, removed) = (files.iter().map(|f| f.added).sum::<usize>(), files.iter().map(|f| f.removed).sum::<usize>());
+                        (format!("{} files · +{added} −{removed}", files.len()), format!("+{added} −{removed}"))
+                    });
+                    // The counts outrank the branch, and a short form replaces them before they could elide.
+                    let (gap, room) = (ui.spacing().item_spacing.x, ui.available_width());
+                    let wide = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), mono(12.0), p().faint).size().x + gap;
+                    let branch = branch.map(|name| format!("leo/{}", name.to_string_lossy()));
+                    let full = counts.as_ref().map_or(0.0, |c| wide(&c.0));
+                    let branch = branch.filter(|b| wide(b) + full <= room);
+                    if let Some(name) = &branch {
+                        ui.add(egui::Label::new(tag(name)).truncate());
                     }
-                    if matches!(changes, Some(Ok(_))) {
-                        let counts = format!(
-                            "{} files · +{} −{}",
-                            files.len(),
-                            files.iter().map(|f| f.added).sum::<usize>(),
-                            files.iter().map(|f| f.removed).sum::<usize>()
-                        );
-                        ui.add(egui::Label::new(tag(&counts)).truncate());
+                    if let Some((full_text, short)) = &counts {
+                        ui.add(egui::Label::new(tag(if branch.is_none() && full > room { short } else { full_text })).truncate());
                     }
                 });
             });
