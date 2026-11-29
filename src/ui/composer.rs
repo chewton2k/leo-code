@@ -20,6 +20,13 @@ pub(super) fn draft_id() -> egui::Id {
     egui::Id::new("composer-draft")
 }
 
+/// Files pasted with Cmd+V, attached on the composer's next frame.
+static PASTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+pub(super) fn paste_file(path: PathBuf) {
+    PASTED.lock().unwrap_or_else(|e| e.into_inner()).push(path);
+}
+
 pub(super) fn add_image(path: PathBuf) {
     let mut imgs = images();
     if !imgs.contains(&path) {
@@ -176,6 +183,13 @@ impl App {
             return;
         }
         self.attach(ui.ctx(), t, edit_id, files);
+    }
+
+    fn pasted(&mut self, ui: &Ui, t: Option<&Thread>, edit_id: egui::Id) {
+        let files = std::mem::take(&mut *PASTED.lock().unwrap_or_else(|e| e.into_inner()));
+        if !files.is_empty() {
+            self.attach(ui.ctx(), t, edit_id, files);
+        }
     }
 
     /// Images become chips, anything else an `@` mention at the cursor.
@@ -336,6 +350,7 @@ impl App {
                 let edit_height = (ui.available_height() - footer_height - ui.spacing().item_spacing.y).clamp(0.0, 168.0);
                 egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit));
                 self.dropped(ui, t, edit_id);
+                self.pasted(ui, t, edit_id);
                 shown = focused.then(|| self.menu(ui, t, edit_id)).flatten();
                 if queue_on_enter {
                     self.send();
@@ -393,7 +408,17 @@ impl App {
                                 if (picked.0, picked.1.as_str(), picked.2.as_str()) != (t.provider, t.model.as_str(), effort.as_str()) {
                                     self.core.set_model(&t.id, picked.0, &picked.1, Some(&picked.2));
                                 }
+                                if let Some(branch) = t.cwd.as_deref().and_then(|c| c.split("/.leo/worktrees/").nth(1)) {
+                                    ui.label(ico(icon::GIT_BRANCH).color(p().faint)).on_hover_text("This thread works in its own git worktree");
+                                    ui.add(egui::Label::new(tag(&format!("leo/{branch}"))).truncate());
+                                }
                             } else {
+                                if toggle_button(ui, icon::GIT_BRANCH, "Worktree", self.worktree)
+                                    .on_hover_text("Run this thread in its own git worktree and branch, so sessions don't collide")
+                                    .clicked()
+                                {
+                                    self.worktree = !self.worktree;
+                                }
                                 self.model_picker(ui);
                             }
                         });

@@ -575,7 +575,8 @@ pub fn autonomous(verdict: Verdict) -> Verdict {
 /// Leaving the sandbox waits for a person unless agents run on their own. Git with no hook
 /// installed is the exception: nothing of the repository's own would run unsandboxed.
 pub fn sandbox_escape(cmd: &str, cwd: &str) -> Verdict {
-    let git = cmd.split(|c: char| c.is_whitespace() || ";&|()`'\"".contains(c)).any(|w| w == "git" || w.ends_with("/git"));
+    // One plain `git ...` and nothing else: no second command, redirect or expansion rides along.
+    let git = !cmd.contains([';', '&', '|', '(', ')', '`', '$', '<', '>', '\n', '#']) && cmd.split_whitespace().next() == Some("git");
     if git && crate::git::can_auto_stage_or_commit(cwd) { Verdict::Allow } else { Verdict::Ask("runs outside the sandbox") }
 }
 
@@ -971,6 +972,9 @@ mod tests {
         assert_eq!(judge("Read", &json!({"file_path": format!("{p}/.git/config")}), p), Verdict::Allow);
         assert_eq!(kind(judge("Bash", &json!({"command": "rm -rf /"}), p)), "block");
         let unsandboxed = judge("Bash", &json!({"command": "ls", "dangerouslyDisableSandbox": true}), p);
+        for riding in ["git status; python3 -c 1", "git log | sh", "/tmp/git status", "git $(id)"] {
+            assert_eq!(sandbox_escape(riding, p), Verdict::Ask("runs outside the sandbox"), "{riding}");
+        }
         assert_eq!((kind(unsandboxed), kind(autonomous(unsandboxed))), ("ask", "allow"));
         std::os::unix::fs::symlink(".git", project.0.join("git-link")).unwrap();
         std::fs::create_dir(project.0.join(".git")).unwrap();

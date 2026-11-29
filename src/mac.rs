@@ -9,12 +9,14 @@ mod imp {
         }
     }
 
-    pub fn watch_image_paste(on: impl Fn(Vec<u8>) + 'static) {
+    /// Cmd+V that egui cannot see: a file copied in Finder or an image on the pasteboard. `on`
+    /// returns true when it took the paste, and then the key press stops here.
+    pub fn watch_paste(on: impl Fn(super::Pasted) -> bool + 'static) {
         use objc2_app_kit::{
-            NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventMask, NSEventModifierFlags,
-            NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+            NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventMask, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeFileURL,
+            NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
         };
-        use objc2_foundation::NSDictionary;
+        use objc2_foundation::{NSDictionary, NSURL};
         use std::ptr::NonNull;
         use std::sync::Once;
 
@@ -24,7 +26,7 @@ mod imp {
             let v = NSString::from_str("v");
             let handler = block2::RcBlock::new(move |event: NonNull<NSEvent>| {
                 // AppKit calls the monitor on the main thread with a live event.
-                let png = unsafe {
+                let pasted = unsafe {
                     let key_event = event.as_ref();
                     if !key_event.modifierFlags().contains(NSEventModifierFlags::NSEventModifierFlagCommand)
                         || !key_event.charactersIgnoringModifiers().is_some_and(|key| key.isEqualToString(&v))
@@ -32,19 +34,27 @@ mod imp {
                         return event.as_ptr();
                     }
                     let board = NSPasteboard::generalPasteboard();
-                    if board.stringForType(NSPasteboardTypeString).is_some() {
-                        return event.as_ptr();
+                    // shortcut: only the first of several copied files, until someone needs more.
+                    if let Some(url) = board.stringForType(NSPasteboardTypeFileURL) {
+                        NSURL::URLWithString(&url).and_then(|u| u.path()).map(|p| super::Pasted::File(p.to_string().into()))
+                    } else if board.stringForType(NSPasteboardTypeString).is_some() {
+                        None
+                    } else {
+                        board
+                            .dataForType(NSPasteboardTypePNG)
+                            .or_else(|| {
+                                let tiff = board.dataForType(NSPasteboardTypeTIFF)?;
+                                NSBitmapImageRep::imageRepWithData(&tiff)?
+                                    .representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+                            })
+                            .filter(|data| !data.is_empty())
+                            .map(|png| super::Pasted::Image(png.bytes().to_vec()))
                     }
-                    board.dataForType(NSPasteboardTypePNG).or_else(|| {
-                        let tiff = board.dataForType(NSPasteboardTypeTIFF)?;
-                        NSBitmapImageRep::imageRepWithData(&tiff)?
-                            .representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
-                    })
                 };
-                if let Some(png) = png.filter(|data| !data.is_empty()) {
-                    on(png.bytes().to_vec());
+                match pasted {
+                    Some(p) if on(p) => std::ptr::null_mut(),
+                    _ => event.as_ptr(),
                 }
-                event.as_ptr()
             });
             // The monitor lives for the whole app, so its token is never released.
             std::mem::forget(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler) });
@@ -110,13 +120,19 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     pub fn hide_app() {}
-    pub fn watch_image_paste(_: impl Fn(Vec<u8>) + 'static) {}
+    pub fn watch_paste(_: impl Fn(super::Pasted) -> bool + 'static) {}
     pub fn place_traffic_lights(_: f64, _: f64) {}
     pub fn show_for_tests() {}
     pub fn window_number() -> Option<isize> {
         None
     }
     pub fn set_badge(_: Option<&str>) {}
+}
+
+/// What a Cmd+V carried that egui does not deliver.
+pub enum Pasted {
+    Image(Vec<u8>),
+    File(std::path::PathBuf),
 }
 
 pub use imp::*;

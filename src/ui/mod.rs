@@ -73,6 +73,8 @@ pub struct App {
     thread: Option<String>,
     /// ⌘N was pressed and nothing is selected yet; selecting or sending clears it.
     composing: bool,
+    /// The next new thread gets its own git worktree and branch.
+    worktree: bool,
     /// ⌃O: thinking rows and expanded tool output. Per session, not a setting.
     details: bool,
     draft: String,
@@ -134,6 +136,12 @@ pub struct App {
     diag: Diag,
 }
 
+/// `fox-1a2b` from the thread's animal name and id: a readable, unique branch name.
+fn worktree_name(name: &str, id: &str) -> String {
+    let word: String = name.split_whitespace().last().unwrap_or("thread").chars().filter(char::is_ascii_alphanumeric).collect();
+    format!("{}-{}", if word.is_empty() { "thread" } else { &word }, &id[..id.len().min(4)])
+}
+
 impl App {
     pub fn new(core: Arc<Core>, lock: std::fs::File, restart: Arc<Mutex<Option<PathBuf>>>) -> Self {
         let st = core.lock();
@@ -148,6 +156,7 @@ impl App {
             project,
             thread,
             composing: false,
+            worktree: false,
             details: false,
             draft: String::new(),
             provider: settings.provider(),
@@ -240,6 +249,7 @@ impl App {
         if self.thread.as_deref().is_some_and(|id| self.transcript_unloaded(id)) {
             return;
         }
+        let fresh = self.thread.is_none();
         let id = match &self.thread {
             Some(t) => t.clone(),
             None => {
@@ -250,7 +260,21 @@ impl App {
                 t
             }
         };
-        self.core.send_with(&id, &text, composer::take_images());
+        let images = composer::take_images();
+        if fresh && self.worktree {
+            // A worktree per session lets several run side by side; git runs off the UI thread.
+            let (core, repo) = (self.core.clone(), self.core.lock().project(&project).map(|p| p.path.clone()).unwrap_or_default());
+            let name = worktree_name(&self.core.lock().thread(&id).map(|t| t.name.clone()).unwrap_or_default(), &id);
+            std::thread::spawn(move || {
+                match crate::git::add_worktree(&repo, &name) {
+                    Ok((path, _)) => core.edit(&id, |t| t.cwd = Some(path)),
+                    Err(e) => core.edit(&id, |t| t.items.push(Item::new(Kind::Notice, format!("No worktree ({e}); working in the project folder")))),
+                }
+                core.send_with(&id, &text, images);
+            });
+        } else {
+            self.core.send_with(&id, &text, images);
+        }
         self.draft.clear();
         self.focus_composer = true;
     }
@@ -652,19 +676,25 @@ impl eframe::App for App {
             self.first_frame = false;
             let paste_ctx = ctx.clone();
             let data_dir = crate::store::Store::default_dir();
-            crate::mac::watch_image_paste(move |bytes| {
+            crate::mac::watch_paste(move |pasted| {
                 if !paste_ctx.memory(|m| m.has_focus(composer::draft_id())) {
-                    return;
+                    return false;
                 }
-                let ctx = paste_ctx.clone();
-                let dir = data_dir.clone();
-                std::thread::spawn(move || match crate::store::Store::save_attachment(&dir, &bytes) {
-                    Ok(path) => {
-                        composer::add_image(path);
-                        ctx.request_repaint();
+                match pasted {
+                    crate::mac::Pasted::File(path) => composer::paste_file(path),
+                    crate::mac::Pasted::Image(bytes) => {
+                        let (ctx, dir) = (paste_ctx.clone(), data_dir.clone());
+                        std::thread::spawn(move || match crate::store::Store::save_attachment(&dir, &bytes) {
+                            Ok(path) => {
+                                composer::add_image(path);
+                                ctx.request_repaint();
+                            }
+                            Err(err) => eprintln!("leo: could not save pasted image: {err}"),
+                        });
                     }
-                    Err(err) => eprintln!("leo: could not save pasted image: {err}"),
-                });
+                }
+                paste_ctx.request_repaint();
+                true
             });
             if update::enabled() {
                 ctx.request_repaint();
@@ -849,6 +879,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_names_are_branch_safe() {
+        assert_eq!(worktree_name("🦊 fox", "1a2b3c"), "fox-1a2b");
+        assert_eq!(worktree_name("🐝", "9f"), "thread-9f");
+    }
 
     #[test]
     fn shortcut_chords_are_unique() {
