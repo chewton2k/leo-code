@@ -239,6 +239,8 @@ const API: &str = r#"declare const leo: {
   send(id: string, text: string): void;
   /** Stop a worker and its own workers. */
   cancel(id: string): void;
+  /** The measured goal (/leo:goal) of this thread, or of one of your workers if you pass its id; null when none. Read-only. */
+  goal(id?: string): { cmd: string; max: boolean; target: number | null; objective: string; history: number[] } | null;
   /** Symbols defined in one project file (path relative to the project root, or this worker's worktree). */
   outline(path: string): Symbol[];
   /** Symbols whose name matches the query (exact, prefix, substring, then subsequence). limit defaults to 20. */
@@ -253,7 +255,8 @@ const API: &str = r#"declare const leo: {
   computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };
 };
 type Symbol = { name: string; kind: string; path: string; line: number; signature: string };
-type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated"; tier_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number } };
+type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated"; tier_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
+// confidence and spike: the worker's `confidence: N` trail and whether it jumped without a check; a first value under 60 adds "verify" to suggestion.
 // plan (workers that keep a todo plan): steps done of total; a finished worker with open steps may have quit early.
 // dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
 // touched lists files the worker edited (Bash writes are not seen). overlaps lists files another of your workers also edited; check it before merging and serialize or reconcile those.
@@ -769,6 +772,10 @@ fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
     if let Some((done, total)) = t.harness.progress() {
         out["plan"] = json!({"done": done, "total": total});
     }
+    if !t.harness.confidence.is_empty() {
+        out["confidence"] = json!(t.harness.confidence);
+        out["spike"] = t.harness.spiked.into();
+    }
     // An isolated worker's worktree directory is named after its branch.
     if let Some(name) = t.cwd.as_deref().and_then(|c| std::path::Path::new(c).file_name()) {
         out["branch"] = format!("leo/{}", name.to_string_lossy()).into();
@@ -869,6 +876,9 @@ fn decorate(core: &Core, coordination: &Coordination, results: &mut [Value]) {
         if let Some(Value::Object(extra)) = coordination.meta.lock().unwrap().get(&id) {
             r.as_object_mut().expect("result is an object").extend(extra.clone());
         }
+        if r["confidence"][0].as_u64().is_some_and(|c| c < 60) {
+            add_suggestion(r, "verify");
+        }
         if !matches!(r["status"].as_str(), Some("done" | "failed" | "cancelled")) {
             continue;
         }
@@ -885,6 +895,12 @@ fn decorate(core: &Core, coordination: &Coordination, results: &mut [Value]) {
         });
         r["diff_stat"] = stat.into();
     }
+}
+
+/// Append `extra` to a result's `suggestion`, joined with "; ".
+fn add_suggestion(r: &mut Value, extra: &str) {
+    let joined = r["suggestion"].as_str().map_or_else(|| extra.to_string(), |s| format!("{s}; {extra}"));
+    r["suggestion"] = joined.into();
 }
 
 /// `dirty` and `ahead` for finished isolated workers. Runs git, so never call it with the state lock held;
@@ -1126,6 +1142,21 @@ fn run_with(
         )?;
         let (c, t) = (core.clone(), thread.to_string());
         g.set(
+            "__goal",
+            host(Box::new(move |v| {
+                let id = v.as_str().unwrap_or(&t);
+                if id != t {
+                    owned_child(&c, &t, id)?;
+                }
+                c.ensure_loaded(id);
+                let st = c.lock();
+                Ok(st.thread(id).and_then(|t| t.harness.goal.as_ref()).map_or(Value::Null, |g| {
+                    json!({"cmd": g.cmd, "max": g.max, "target": g.target, "objective": g.objective, "history": g.history})
+                }))
+            })),
+        )?;
+        let (c, t) = (core.clone(), thread.to_string());
+        g.set(
             "__send",
             host(Box::new(move |v| {
                 let id = v["id"].as_str().unwrap_or_default();
@@ -1224,6 +1255,7 @@ const leo = Object.freeze({
   status: (id) => __call(__status, id),
   send: (id, text) => { __call(__send, { id, text }); },
   cancel: (id) => { __call(__cancel, id); },
+  goal: (id) => __call(__goal, id),
   outline: (path) => __call(__outline, path),
   symbols: (query, limit) => __call(__symbols, { query, limit }),
   refs: (name, limit) => __call(__refs, { name, limit }),
@@ -1551,6 +1583,35 @@ mod tests {
         assert_eq!(predict_overlap(&[], &found(&["src/a.rs", "src/b.rs"]), &others).len(), 1, "top-ranked file");
         assert!(predict_overlap(&[], &found(&["src/top.rs", "src/hub.rs"]), &others).is_empty(), "hub-only match");
         assert!(predict_overlap(&named("edit src/a.rs"), &found(&["src/a.rs"]), &[]).is_empty());
+    }
+
+    #[test]
+    fn leo_goal_reads_the_threads_and_its_workers_goals() {
+        let (c, _dir) = core();
+        let repo = repo(&[("a.rs", "fn one() {}\n")]);
+        let lead = lead_in(&c, &repo);
+        let w = worker_of(&c, &lead, &[]);
+        let other = lead_in(&c, &repo);
+        assert_eq!(run(&c, &lead, "return leo.goal()").unwrap(), "null");
+        let goal = Goal { cmd: "bench".into(), max: false, target: Some(350.0), objective: "go faster".into(), history: vec![412.0], fails: 1 };
+        c.edit(&lead, |t| t.harness.goal = Some(goal.clone()));
+        c.edit(&w, |t| t.harness.goal = Some(Goal { cmd: "w".into(), ..goal.clone() }));
+        c.edit(&other, |t| t.harness.goal = Some(goal));
+        let own: Value = serde_json::from_str(&run(&c, &lead, "return leo.goal()").unwrap()).unwrap();
+        assert_eq!(own, json!({"cmd": "bench", "max": false, "target": 350.0, "objective": "go faster", "history": [412.0]}));
+        assert_eq!(run(&c, &lead, &format!("return leo.goal('{w}').cmd")).unwrap(), "w");
+        assert!(run(&c, &lead, &format!("try {{ leo.goal('{other}') }} catch (e) {{ return e.message }}")).unwrap().contains("not one of your workers"));
+        assert!(tool_definition(&Settings::default())["description"].as_str().unwrap().contains("goal(id?: string)"));
+    }
+
+    #[test]
+    fn low_first_confidence_adds_verify_to_the_suggestion() {
+        let mut r = json!({"confidence": [40, 90], "suggestion": "add an acceptance check"});
+        add_suggestion(&mut r, "verify");
+        assert_eq!(r["suggestion"], "add an acceptance check; verify");
+        let mut bare = json!({});
+        add_suggestion(&mut bare, "verify");
+        assert_eq!(bare["suggestion"], "verify");
     }
 
     #[test]

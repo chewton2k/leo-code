@@ -250,6 +250,19 @@ fn last_number(out: &str) -> Option<f64> {
         .last()
 }
 
+/// The "Plan done" notice when `after` has every step Done and `before` did not.
+fn plan_done(before: &[Step], after: &[Step]) -> Option<String> {
+    let all = |p: &[Step]| !p.is_empty() && p.iter().all(|s| s.status == StepStatus::Done);
+    (all(after) && !all(before)).then(|| format!("Plan done · {} steps", after.len()))
+}
+
+/// Rewrite the thread's "Measuring…" notice; false when it has none.
+fn settle_measuring(t: &mut Thread, text: &str) -> bool {
+    let Some(i) = t.items.iter_mut().rev().find(|i| i.kind == Kind::Notice && i.text == MEASURING) else { return false };
+    i.text = text.into();
+    true
+}
+
 /// Record a measurement: (notice, the next iteration's prompt, or `None` when the goal stops).
 fn goal_step(g: &mut Goal, result: Result<f64, String>) -> (String, Option<String>) {
     let v = match result {
@@ -297,7 +310,7 @@ fn goal_step(g: &mut Goal, result: Result<f64, String>) -> (String, Option<Strin
 
 /// Run a metric command through the login shell in its own process group: the last number it prints,
 /// or why it failed (non-zero exit, no number, timeout).
-fn run_metric(cmd: &str, dir: &str, timeout: Duration) -> Result<f64, String> {
+fn run_metric(cmd: &str, dir: &str, timeout: Duration, on_spawn: impl FnOnce(u32)) -> Result<f64, String> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
@@ -311,6 +324,7 @@ fn run_metric(cmd: &str, dir: &str, timeout: Duration) -> Result<f64, String> {
         .process_group(0)
         .spawn()
         .map_err(|e| format!("could not start it: {e}"))?;
+    on_spawn(child.id());
     let mut stdout = child.stdout.take().ok_or("no output pipe")?;
     // Drained on its own thread so a chatty command never blocks on a full pipe.
     let reader = std::thread::spawn(move || {
@@ -399,6 +413,8 @@ pub struct Core {
     focus: Mutex<Option<String>>,
     /// Thread -> the turn that is a cold-cache compaction. Locked innermost, after `state`.
     compacting: Mutex<HashMap<String, u64>>,
+    /// Thread -> (run token, pid of its running goal metric; 0 until spawned). Locked innermost, after `state`.
+    metrics: Mutex<HashMap<String, (u64, u32)>>,
     /// Thread -> the turn already warned about silence.
     stalled: Mutex<HashMap<String, u64>>,
     /// Thread -> its latest turn's automatic retries. Locked after `state`.
@@ -459,6 +475,7 @@ impl Core {
             mcp: OnceLock::new(),
             focus: Mutex::new(None),
             compacting: Mutex::new(HashMap::new()),
+            metrics: Mutex::new(HashMap::new()),
             stalled: Mutex::new(HashMap::new()),
             retried: Mutex::new(HashMap::new()),
             saved: Mutex::new(HashMap::new()),
@@ -735,6 +752,9 @@ impl Core {
                 Some(i) => i.text = text,
                 None => t.items.push(Item::new(Kind::Notice, text)),
             }
+            if let Some(msg) = plan_done(&before, &t.harness.plan) {
+                t.items.push(Item::new(Kind::Notice, msg));
+            }
         })
     }
 
@@ -755,13 +775,14 @@ impl Core {
                     None => "No goal. Set one with /leo:goal min|max [target] <command>".into(),
                 }
             } else if arg == "off" {
-                t.harness.measuring = false;
+                self.cancel_measure(t);
                 if t.harness.goal.take().is_some() { "Goal off".into() } else { "No goal to turn off".into() }
             } else if let Some((max, target, cmd)) = parse_goal(arg) {
                 let mut objective = objective(&t.items);
                 if objective.is_empty() {
                     objective = format!("make `{cmd}` report a {} number", if max { "higher" } else { "lower" });
                 }
+                self.cancel_measure(t);
                 let shown = format!("Goal set: {} `{cmd}`{}. leo measures it after each turn", if max { "raise" } else { "lower" }, target.map(|x| format!(" to {x}")).unwrap_or_default());
                 t.harness.goal = Some(Goal { cmd, max, target, objective, history: vec![], fails: 0 });
                 t.harness.pokes = 0;
@@ -876,9 +897,30 @@ impl Core {
             st.thread(thread).and_then(|t| Some((t.harness.goal.as_ref()?.cmd.clone(), thread_dir(&st, t))))
         };
         let Some((cmd, dir)) = job else { return };
+        static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let token = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // One run per thread; the placeholder pid is filled in once it spawns.
+        {
+            let mut runs = self.metrics.lock().unwrap();
+            if runs.contains_key(thread) {
+                return;
+            }
+            runs.insert(thread.to_string(), (token, 0));
+        }
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
-            let result = run_metric(&cmd, &dir, METRIC_TIMEOUT);
+            let result = run_metric(&cmd, &dir, METRIC_TIMEOUT, |pid| match core.metrics.lock().unwrap().get_mut(&id) {
+                Some(run) if run.0 == token => run.1 = pid,
+                _ => kill_group(pid),
+            });
+            // Cancelled meanwhile (the person wrote, stopped or turned the goal off): the notice is settled already.
+            let live = {
+                let mut runs = core.metrics.lock().unwrap();
+                runs.get(&id).is_some_and(|r| r.0 == token) && runs.remove(&id).is_some()
+            };
+            if !live {
+                return;
+            }
             // An idle thread's transcript may have been dropped while the metric ran.
             core.ensure_loaded(&id);
             if let Some(start) = core.measured(&id, turn, result) {
@@ -892,16 +934,17 @@ impl Core {
         self.update(|st| {
             let t = st.thread_mut_if(thread, |t| t.turn == turn && t.harness.measuring && t.loaded)?;
             t.harness.measuring = false;
-            if t.status != Status::Idle || !t.queue.is_empty() {
+            let idle = t.status == Status::Idle && t.queue.is_empty();
+            let Some((notice, next)) = t.harness.goal.as_mut().filter(|_| idle).map(|g| goal_step(g, result)) else {
+                settle_measuring(t, "Measurement cancelled");
+                self.save_thread(t);
                 return None;
-            }
-            let (notice, next) = goal_step(t.harness.goal.as_mut()?, result);
+            };
             if next.is_none() {
                 t.harness.goal = None;
             }
-            match t.items.iter_mut().rev().find(|i| i.kind == Kind::Notice && i.text == MEASURING) {
-                Some(i) => i.text = notice,
-                None => t.items.push(Item::new(Kind::Notice, notice)),
+            if !settle_measuring(t, &notice) {
+                t.items.push(Item::new(Kind::Notice, notice));
             }
             let start = next.map(|text| self.auto_turn(t, text));
             self.save_thread(t);
@@ -929,7 +972,8 @@ impl Core {
                 return None;
             }
             // The person wrote: automatic turns count from zero and a pending metric run is dropped.
-            (t.harness.pokes, t.harness.measuring) = (0, false);
+            t.harness.pokes = 0;
+            self.cancel_measure(t);
             // A new message replaces a failed turn that is still waiting out its retry backoff.
             let waiting = self.retried.lock().unwrap().get(thread).filter(|r| r.waiting && r.turn == t.turn && t.status == Status::Running).map(|r| r.notice.clone());
             if let Some(notice) = &waiting {
@@ -1407,7 +1451,20 @@ impl Core {
     fn end_measuring(&self, thread: &str) {
         let mut st = self.lock();
         if let Some(t) = st.thread_mut_if(thread, |t| t.harness.measuring) {
-            t.harness.measuring = false;
+            self.cancel_measure(t);
+            self.save_thread(t);
+        }
+    }
+
+    /// Drop a goal metric run: kill its process group and settle the "Measuring…" notice.
+    fn cancel_measure(&self, t: &mut Thread) {
+        if let Some((_, pid)) = self.metrics.lock().unwrap().remove(&t.id)
+            && pid != 0
+        {
+            kill_group(pid);
+        }
+        if std::mem::take(&mut t.harness.measuring) {
+            settle_measuring(t, "Measurement cancelled");
         }
     }
 
@@ -4157,10 +4214,10 @@ pub(crate) mod tests {
     #[test]
     fn a_metric_command_reports_its_last_number_or_why_it_failed() {
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
-        assert_eq!(run_metric("echo warmup; echo 'took 12.5 ms'", &dir, Duration::from_secs(30)), Ok(12.5));
-        assert_eq!(run_metric("echo 7; exit 3", &dir, Duration::from_secs(30)), Err("exit 3".into()));
-        assert_eq!(run_metric("echo none", &dir, Duration::from_secs(30)), Err("no number in its last line".into()));
-        assert!(run_metric("sleep 30", &dir, Duration::from_secs(1)).unwrap_err().starts_with("timed out"));
+        assert_eq!(run_metric("echo warmup; echo 'took 12.5 ms'", &dir, Duration::from_secs(30), |_| {}), Ok(12.5));
+        assert_eq!(run_metric("echo 7; exit 3", &dir, Duration::from_secs(30), |_| {}), Err("exit 3".into()));
+        assert_eq!(run_metric("echo none", &dir, Duration::from_secs(30), |_| {}), Err("no number in its last line".into()));
+        assert!(run_metric("sleep 30", &dir, Duration::from_secs(1), |_| {}).unwrap_err().starts_with("timed out"));
     }
 
     #[test]
@@ -4203,6 +4260,44 @@ pub(crate) mod tests {
         assert!(t.items.iter().any(|i| i.text == "Metric 412 · best 412 · iteration 1/10"));
         assert!(!t.items.iter().any(|i| i.text == MEASURING));
         assert_eq!((t.harness.goal.as_ref().unwrap().history.clone(), t.harness.measuring), (vec![412.0], false));
+    }
+
+    #[test]
+    fn plan_done_fires_once_when_the_last_step_finishes() {
+        let (a, b) = (step("a", StepStatus::Done), step("b", StepStatus::Active));
+        let b_done = step("b", StepStatus::Done);
+        assert_eq!(plan_done(&[a.clone(), b], &[a.clone(), b_done.clone()]), Some("Plan done · 2 steps".into()));
+        assert_eq!(plan_done(&[a.clone(), b_done.clone()], &[a.clone(), b_done.clone()]), None, "already done");
+        assert_eq!(plan_done(&[], &[a.clone()]), Some("Plan done · 1 steps".into()));
+        assert_eq!(plan_done(&[a.clone()], &[]), None);
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "go".into()));
+        core.apply_plan(&id, 1, |p| *p = vec![step("a", StepStatus::Active)]);
+        core.apply_plan(&id, 1, |p| p[0].status = StepStatus::Done);
+        core.apply_plan(&id, 1, |p| p.push(step("b", StepStatus::Done)));
+        let notices: Vec<String> = core.lock().thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.clone()).collect();
+        assert_eq!(notices, ["Plan updated (2/2)", "Plan done · 1 steps"]);
+    }
+
+    #[test]
+    fn a_person_writing_kills_the_running_metric_and_settles_its_notice() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.harness.measuring = true;
+            t.items.push(Item::new(Kind::Notice, MEASURING));
+        });
+        use std::os::unix::process::CommandExt;
+        let mut child = Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
+        core.metrics.lock().unwrap().insert(id.clone(), (1, child.id()));
+        assert!(core.prepare_send(&id, "hold on", vec![]).is_some());
+        assert!(child.wait().is_ok(), "the metric process was killed and reaped");
+        assert!(core.metrics.lock().unwrap().is_empty());
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(!t.harness.measuring);
+        assert!(t.items.iter().any(|i| i.text == "Measurement cancelled") && !t.items.iter().any(|i| i.text == MEASURING));
     }
 
     #[test]
