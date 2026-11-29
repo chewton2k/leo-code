@@ -7,6 +7,7 @@ const COLLAPSED: &str = "sidebar-collapsed";
 const PROJECT_RENAME: &str = "sidebar-project-rename";
 const REMOVE: &str = "sidebar-remove-project";
 pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
+const WORKER_GRACE_SECS: i64 = 120;
 
 type Slot = Arc<Mutex<Option<Result<(), String>>>>;
 type Run = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
@@ -118,6 +119,15 @@ pub(super) fn matching_threads<'a>(threads: &'a [Thread], projects: &[Project], 
     visible
 }
 
+fn worker_settles_at(t: &Thread) -> Option<i64> {
+    (t.is_worker() && (t.status == Status::Cancelled || (t.status == Status::Idle && t.final_text.is_some())))
+        .then(|| if t.last_active > 0 { t.last_active.saturating_add(WORKER_GRACE_SECS) } else { 0 })
+}
+
+fn show_in_thread_group(t: &Thread, selected: bool, filtering: bool, now: i64) -> bool {
+    selected || filtering || worker_settles_at(t).is_none_or(|at| now < at)
+}
+
 impl App {
     pub(super) fn sidebar_wants_escape(&self, ctx: &egui::Context) -> bool {
         ctx.data(|data| {
@@ -183,10 +193,6 @@ impl App {
                 }
                 blot(&mut head_ui, 18.0, ink);
                 head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
-                head_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(8.0);
-                    keycap(ui, "⌘N");
-                });
                 ui.add_space(4.0);
                 if self.show_settings {
                     // Settings take over the sidebar, as in T3 and leo notes.
@@ -216,6 +222,7 @@ impl App {
                 if row(ui, "New thread", false, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
                     ui.label(RichText::new("New thread").color(p().muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⌘N"));
                 })
                 .clicked()
                 {
@@ -263,7 +270,13 @@ impl App {
                 }
                 let (projects, threads): (Vec<Project>, Vec<Thread>) = {
                     let st = self.core.lock();
-                    (st.projects.clone(), st.threads.iter().map(Thread::summary).collect())
+                    let threads = st.threads.iter().map(|t| {
+                        let mut summary = t.summary();
+                        // The sidebar needs to know whether an answer exists without copying its text.
+                        summary.final_text = t.final_text.as_ref().map(|_| String::new());
+                        summary
+                    }).collect();
+                    (st.projects.clone(), threads)
                 };
                 let filtering = !filter.is_empty();
                 let visible = matching_threads(&threads, &projects, &filter);
@@ -287,8 +300,11 @@ impl App {
                 ui.data_mut(|data| data.insert_temp(filter_id, filter));
                 let collapsed_id = egui::Id::new(COLLAPSED);
                 let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
-                let limits = self.core.lock().codex_limits.clone();
-                let footer = if limits.is_some() { 28.0 } else { 0.0 } + 46.0;
+                let limits: Vec<_> = {
+                    let st = self.core.lock();
+                    [Provider::Claude, Provider::Codex].into_iter().flat_map(|pr| plan_limits(&st, pr).into_iter().map(move |l| (pr, l))).collect()
+                };
+                let footer = limits.len() as f32 * 20.0 + if limits.is_empty() { 0.0 } else { 8.0 } + 46.0;
                 egui::ScrollArea::vertical().max_height(ui.available_height() - footer).auto_shrink(false).show(ui, |ui| {
                     let shown = |proj: &&Project| {
                         !filtering
@@ -349,24 +365,20 @@ impl App {
                         self.forget(Some(&id));
                     }
                 }
-                if let Some(l) = limits {
+                // What is left of each plan, always in view, so a spent window is never a surprise.
+                if !limits.is_empty() {
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.add_space(8.0);
-                        let faint = |s: String| RichText::new(s).size(12.0).color(p().faint);
-                        let win = match l.window_mins {
-                            Some(300) => "5h".to_string(),
-                            Some(10080) => "7d".to_string(),
-                            Some(n) => format!("{n}m"),
-                            None => "plan".to_string(),
-                        };
-                        ui.label(faint(format!("Codex {win} · ")));
-                        let pct = RichText::new(format!("{:.0}%", l.used_percent)).size(12.0);
-                        ui.label(pct.color(if l.used_percent >= 90.0 { p().bad } else { p().faint }));
-                        let reset = l.resets_at.map(|r| format!(" · resets {}", clock(r))).unwrap_or_default();
-                        ui.add(egui::Label::new(faint(format!(" used{reset}"))).truncate());
-                    });
+                }
+                for (provider, (window, used, reset)) in &limits {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
+                    let y = rect.center().y;
+                    provider_logo(*provider, 12.0).paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, y), egui::vec2(12.0, 12.0)));
+                    ui.painter().text(egui::pos2(rect.left() + 26.0, y), egui::Align2::LEFT_CENTER, window, mono(11.0), p().faint);
+                    let pct = format!("{used:.0}%");
+                    ui.painter().text(egui::pos2(rect.right() - 8.0, y), egui::Align2::RIGHT_CENTER, &pct, mono(11.0), if *used >= 90.0 { p().bad } else { p().faint });
+                    usage_bar(ui, egui::Rect::from_min_max(egui::pos2(rect.left() + 64.0, y - 2.0), egui::pos2(rect.right() - 44.0, y + 2.0)), *used);
+                    let reset = reset.map(|at| format!(", resets {}", clock(at))).unwrap_or_default();
+                    resp.on_hover_text(format!("{} {window}: {pct} used{reset}", provider.name()));
                 }
                 ui.add_space(4.0);
                 let (divider, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
@@ -504,8 +516,26 @@ impl App {
                 ui.label(RichText::new("No threads yet").color(p().faint));
             });
         }
-        let (archived, active): (Vec<_>, Vec<_>) =
-            project_threads.into_iter().filter(|t| visible.contains(t.id.as_str())).partition(|t| t.archived);
+        let now = crate::core::unix_now();
+        let (mut archived, mut active, mut finished) = (Vec::new(), Vec::new(), Vec::new());
+        for t in project_threads.into_iter().filter(|t| visible.contains(t.id.as_str())) {
+            let selected = self.thread.as_deref() == Some(t.id.as_str());
+            if !t.archived && !show_in_thread_group(t, selected, filtering, now) {
+                finished.push(t);
+                continue;
+            }
+            if !selected && !filtering
+                && let Some(at) = worker_settles_at(t)
+            {
+                ui.ctx().request_repaint_after(Duration::from_secs((at - now) as u64));
+            }
+            // Keep a settled selection visible even if it was opened from outside the archive.
+            if t.archived && !(selected && !show_in_thread_group(t, false, filtering, now)) {
+                archived.push(t);
+            } else {
+                active.push(t);
+            }
+        }
         self.thread_group(ui, &active);
         if !archived.is_empty() {
             let archive = egui::CollapsingHeader::new(RichText::new(format!("Archived ({})", archived.len())).color(p().faint))
@@ -514,15 +544,25 @@ impl App {
                 .show(ui, |ui| self.thread_group(ui, &archived));
             ui.data_mut(|d| d.insert_temp(archive_open_id(&proj.id, filtering), !archive.fully_closed()));
         }
+        if !finished.is_empty() {
+            egui::CollapsingHeader::new(RichText::new(format!("{} finished workers", finished.len())).size(12.0).color(p().faint))
+                .id_salt((&proj.id, "finished-workers"))
+                .show(ui, |ui| {
+                    finished.sort_by_key(|t| std::cmp::Reverse(t.last_active));
+                    for t in finished {
+                        self.thread_row(ui, t, &[], 0, true);
+                    }
+                });
+        }
     }
 
     fn thread_group(&mut self, ui: &mut Ui, threads: &[&Thread]) {
         for t in threads.iter().rev().filter(|t| t.parent.as_deref().is_none_or(|id| !threads.iter().any(|parent| parent.id == id))) {
-            self.thread_row(ui, t, threads, 0);
+            self.thread_row(ui, t, threads, 0, false);
         }
     }
 
-    fn thread_row(&mut self, ui: &mut Ui, t: &Thread, all: &[&Thread], level: usize) {
+    fn thread_row(&mut self, ui: &mut Ui, t: &Thread, all: &[&Thread], level: usize, finished: bool) {
         let selected = self.thread.as_deref() == Some(t.id.as_str());
         let indent = level as f32 * 16.0;
         let rename_id = egui::Id::new(RENAME);
@@ -554,7 +594,7 @@ impl App {
             let mark = if t.busy() {
                 blot(ui, 10.0, if t.archived { p().faint } else { p().agent })
             } else {
-                dot(ui, if t.archived { p().faint } else { status_color(t) })
+                dot(ui, if t.archived && !finished { p().faint } else { status_color(t) })
             };
             if let Some((word, color)) = word {
                 // "Needs you" is the one status that asks for action, so it always pairs colour with text.
@@ -564,8 +604,8 @@ impl App {
                     mark.on_hover_text(word);
                 }
             }
-            let emoji = t.name.split(' ').next().unwrap_or("");
-            ui.label(RichText::new(emoji).size(16.0).color(if t.archived { p().faint } else { p().muted })).on_hover_text(&t.name);
+            let name = if finished { t.name.as_str() } else { t.name.split(' ').next().unwrap_or("") };
+            ui.label(RichText::new(name).size(if finished { 12.0 } else { 16.0 }).color(if t.archived { p().faint } else { p().muted })).on_hover_text(&t.name);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let logo = provider_logo(t.provider, 13.0);
                 let logo = if t.archived {
@@ -576,13 +616,21 @@ impl App {
                     logo
                 };
                 ui.add(logo).on_hover_text(t.provider.name());
+                if let Some((done, total)) = t.harness.progress().filter(|(done, total)| t.busy() || done < total) {
+                    ui.label(RichText::new(format!("{done}/{total}")).size(12.0).color(p().faint)).on_hover_text("Plan steps done");
+                }
+                if finished {
+                    let time = if t.last_active > 0 { clock(t.last_active) } else { "—".into() };
+                    ui.label(RichText::new(time).size(12.0).color(p().faint)).on_hover_text("Finished time");
+                }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if let Some(title) = &mut draft {
                         edit = Some(ui.add(egui::TextEdit::singleline(title).id(edit_id).desired_width(f32::INFINITY).text_color(color)));
                     } else {
                         let title = RichText::new(&t.title).color(color);
                         let title = if unread { title.font(medium(egui::TextStyle::Body.resolve(ui.style()).size)) } else { title };
-                        title_rect = Some(ui.add(egui::Label::new(title).truncate()).rect);
+                        let label = ui.add(egui::Label::new(title).truncate());
+                        title_rect = Some(if finished { label.on_hover_text(&t.title) } else { label }.rect);
                     }
                 });
             });
@@ -627,7 +675,7 @@ impl App {
             ui.memory_mut(|memory| memory.request_focus(edit_id));
         }
         for c in all.iter().filter(|c| c.parent.as_deref() == Some(&t.id)) {
-            self.thread_row(ui, c, all, level + 1);
+            self.thread_row(ui, c, all, level + 1, false);
         }
     }
 }
@@ -654,6 +702,36 @@ mod tests {
     }
 
     #[test]
+    fn finished_workers_settle_after_grace_but_stay_visible_when_selected_or_matched() {
+        let mut worker: Thread = serde_json::from_value(serde_json::json!({
+            "id": "worker", "project": "p", "parent": "lead", "title": "Build API",
+            "provider": "codex", "model": "default", "status": "Idle", "final_text": "Done"
+        })).unwrap();
+        let now = 1_000;
+        assert_eq!(worker.last_active, 0);
+        assert!(!show_in_thread_group(&worker, false, false, now));
+        assert!(show_in_thread_group(&worker, true, false, now));
+        assert!(show_in_thread_group(&worker, false, true, now));
+
+        worker.last_active = now - WORKER_GRACE_SECS + 1;
+        assert!(show_in_thread_group(&worker, false, false, now));
+        assert!(!show_in_thread_group(&worker, false, false, now + 1));
+        for status in [Status::Running, Status::Stopping, Status::WaitingApproval, Status::Failed] {
+            worker.status = status;
+            assert!(show_in_thread_group(&worker, false, false, now + 1));
+        }
+
+        worker.final_text = None;
+        worker.status = Status::Idle;
+        assert!(show_in_thread_group(&worker, false, false, now + 1));
+        worker.status = Status::Cancelled;
+        assert!(show_in_thread_group(&worker, false, false, now));
+        assert!(!show_in_thread_group(&worker, false, false, now + 1));
+        worker.parent = None;
+        assert!(show_in_thread_group(&worker, false, false, now + 1));
+    }
+
+    #[test]
     fn filter_keeps_ancestors_of_case_insensitive_worker_match() {
         let thread = |id: &str, parent: Option<&str>, title: &str| -> Thread {
             serde_json::from_value(serde_json::json!({
@@ -662,12 +740,14 @@ mod tests {
             }))
             .unwrap()
         };
-        let threads = [
+        let mut threads = [
             thread("root", None, "Parent"),
             thread("worker", Some("root"), "Worker"),
             thread("nested", Some("worker"), "Build API"),
             thread("sibling", Some("root"), "Research"),
         ];
+        threads[2].final_text = Some("Done".into());
+        assert!(!show_in_thread_group(&threads[2], false, false, 1_000));
         assert_eq!(matching_threads(&threads, &[], "bUiLd"), HashSet::from(["root", "worker", "nested"]));
         let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false };
         assert_eq!(matching_threads(&threads, &[project], "acm").len(), 4);

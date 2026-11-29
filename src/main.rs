@@ -1,7 +1,8 @@
 mod ui;
 mod claude;
-mod codegraph;
 mod codex;
+mod compact;
+mod computer;
 mod core;
 mod driver;
 #[cfg(test)]
@@ -24,6 +25,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 fn main() -> eframe::Result {
+    // Internal modes run by the Claude Bash hook; they never open a window.
+    if let Some(code) = compact::cli(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     let size = std::env::var("LEO_SIZE").ok().and_then(|s| {
         let (w, h) = s.split_once('x')?;
         Some([w.parse().ok()?, h.parse().ok()?])
@@ -31,6 +36,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Leo Code")
+            // eframe sets the Dock icon at runtime, replacing the bundle's with its own unless given one.
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("assets/icon.png is a valid PNG"))
             .with_inner_size(size.unwrap_or([1200.0, 780.0]))
             .with_min_inner_size([760.0, 480.0])
             // Content runs under a transparent title bar, as in leo notes.

@@ -20,8 +20,9 @@ ed25519-compact = { version = "2.6.1", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5.2"
-objc2-foundation = { version = "0.2.2", features = ["NSString", "NSArray", "NSGeometry"] }
-objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSResponder", "NSDockTile", "NSWindow", "NSView", "NSControl", "NSButton"] }
+objc2-foundation = { version = "0.2.2", features = ["NSString", "NSArray", "NSGeometry", "NSData", "NSDictionary", "NSURL"] }
+objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSResponder", "NSDockTile", "NSWindow", "NSView", "NSControl", "NSButton", "NSEvent", "NSPasteboard", "NSBitmapImageRep", "NSImageRep", "block2"] }
+block2 = "0.5.1"
 
 [profile.release]
 lto = "thin"

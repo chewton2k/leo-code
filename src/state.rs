@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -99,9 +100,65 @@ pub struct Item {
     pub(crate) approval_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) promoted_turn: Option<u64>,
+    /// Git tree of the thread's folder before this user message's turn, for undo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    /// A short diff for an edit tool row, drawn instead of its raw input.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub diff: String,
+}
+
+/// Title of an `Approval` item that is an agent's question; its `detail` is the questions as JSON until answered.
+pub const QUESTION: &str = "Question";
+
+/// One question an agent asks the person, with its choices as (label, description).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    /// Codex keys its answers by this; Claude's questions are numbered.
+    pub id: String,
+    pub question: String,
+    pub options: Vec<(String, String)>,
+    pub multi: bool,
+}
+
+impl Question {
+    /// Both providers send `{question, options: [{label, description}]}`; Claude adds `multiSelect`.
+    pub fn from_json(id: String, q: &Value) -> Option<Question> {
+        let options = q["options"].as_array().into_iter().flatten();
+        let options = options.filter_map(|o| Some((o["label"].as_str()?.to_string(), o["description"].as_str().unwrap_or_default().to_string())));
+        Some(Question { id, question: q["question"].as_str()?.to_string(), options: options.collect(), multi: q["multiSelect"] == true })
+    }
+
+    /// One "- question: answers" line per answered question.
+    pub fn summary(asked: &[Question], answers: &[Vec<String>]) -> String {
+        let lines = asked.iter().zip(answers).filter(|(_, a)| !a.is_empty());
+        lines.map(|(q, a)| format!("- {}: {}", q.question, a.join(", "))).collect::<Vec<_>>().join("\n")
+    }
 }
 
 impl Item {
+    /// The open questions of a question card.
+    pub fn questions(&self) -> Option<Vec<Question>> {
+        (self.text == QUESTION).then(|| serde_json::from_str(&self.detail).ok()).flatten()
+    }
+
+    pub(crate) fn role(&self) -> &'static str {
+        match self.kind {
+            Kind::User => "user",
+            Kind::Assistant => "assistant",
+            Kind::Tool => "tool",
+            Kind::Approval { .. } => "approval",
+            Kind::Thinking => "thinking",
+            Kind::Notice => "notice",
+            Kind::Child { .. } => "child",
+        }
+    }
+
+    pub(crate) fn context_text(&self) -> impl Iterator<Item = char> + '_ {
+        let detail = (self.kind == Kind::Tool && !self.detail.is_empty()).then_some(self.detail.as_str());
+        self.text.chars().chain(detail.into_iter().flat_map(|s| std::iter::once('\n').chain(s.chars())))
+    }
+
     pub fn new(kind: Kind, text: impl Into<String>) -> Self {
         Item {
             id: uuid::Uuid::new_v4().to_string(),
@@ -112,6 +169,8 @@ impl Item {
             attachments: vec![],
             approval_generation: None,
             promoted_turn: None,
+            snapshot: None,
+            diff: String::new(),
         }
     }
 }
@@ -148,6 +207,103 @@ impl Usage {
         self.cached = self.cached.saturating_add(add(now[1], self.seen[1]));
         self.output = self.output.saturating_add(add(now[2], self.seen[2]));
         self.seen = now;
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Collapse {
+    pub from: usize,
+    pub to: usize,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentContext {
+    /// First transcript index after a provider reset. Agent rebuilds retain the same logical view.
+    pub start: usize,
+    pub collapses: Vec<Collapse>,
+    #[serde(skip)]
+    pub rebuilding: usize,
+    #[serde(skip)]
+    pub warned: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepStatus {
+    #[default]
+    Pending,
+    Active,
+    Done,
+}
+
+/// One step of the plan an agent keeps with its own todo tool (Claude) or plan updates (Codex).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    pub text: String,
+    pub status: StepStatus,
+}
+
+/// A measured goal the person set with `/leo:goal`: leo runs `cmd` after each turn and iterates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Goal {
+    pub cmd: String,
+    /// Higher is better when true.
+    pub max: bool,
+    pub target: Option<f64>,
+    pub objective: String,
+    #[serde(default)]
+    pub history: Vec<f64>,
+    /// Metric runs that failed in a row.
+    #[serde(default)]
+    pub fails: u8,
+}
+
+/// Keep working until `at` (unix seconds) on `mission`, set with `/leo:until`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Until {
+    pub at: i64,
+    pub started: i64,
+    pub mission: String,
+    /// Follow-up turns in a row that changed no file and no plan step.
+    #[serde(default)]
+    pub idle: u8,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Harness {
+    #[serde(default)]
+    pub plan: Vec<Step>,
+    #[serde(default)]
+    pub goal: Option<Goal>,
+    #[serde(default)]
+    pub until: Option<Until>,
+    /// The task a lead delegated to this worker.
+    #[serde(default)]
+    pub task: String,
+    /// The worker's `confidence: N` trail from its last turn, and whether it jumped without a check.
+    #[serde(default)]
+    pub confidence: Vec<u32>,
+    #[serde(default)]
+    pub spiked: bool,
+    /// The current turn edited a file through a provider's edit tool.
+    #[serde(skip)]
+    pub edited: bool,
+    /// Automatic follow-up turns since the person last wrote.
+    #[serde(skip)]
+    pub pokes: u32,
+    /// (fingerprint of the open plan steps, plan nudges spent on it).
+    #[serde(skip)]
+    pub nudged: (u64, u32),
+    /// A goal metric is running; the next turn waits for it.
+    #[serde(skip)]
+    pub measuring: bool,
+}
+
+impl Harness {
+    /// (done, total) plan steps; `None` without a plan.
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        (!self.plan.is_empty()).then(|| (self.plan.iter().filter(|s| s.status == StepStatus::Done).count(), self.plan.len()))
     }
 }
 
@@ -199,6 +355,8 @@ pub struct Thread {
     /// The model's context window as the provider last reported it; 0 until known.
     #[serde(default)]
     pub context_window: u64,
+    #[serde(default)]
+    pub context: AgentContext,
     /// Context left right after the last compaction, so a large base prompt doesn't compact every turn.
     #[serde(default)]
     pub compact_floor: u64,
@@ -219,6 +377,9 @@ pub struct Thread {
     /// Local summary of the earlier conversation, prefixed to the next prompt after a provider or session change.
     #[serde(default)]
     pub handoff: Option<String>,
+    /// leo's own loop state: the agent's plan, a measured goal, a deadline and worker checks.
+    #[serde(default)]
+    pub harness: Harness,
     /// Bumped before edits so the UI can reuse its cached transcript between changes.
     #[serde(skip)]
     pub rev: u64,
@@ -234,6 +395,18 @@ pub struct Thread {
 impl Thread {
     pub(crate) fn effective_context_window(&self) -> u64 {
         if self.context_window > 0 { self.context_window } else { context_window(self.provider, &self.model) }
+    }
+
+    pub(crate) fn context_percent(&self) -> u64 {
+        (u128::from(self.context_tokens) * 100 / u128::from(self.effective_context_window())).min(u128::from(u64::MAX)) as u64
+    }
+
+    pub(crate) fn reset_context(&mut self) {
+        self.context.start = self.items.len();
+        self.context.collapses.clear();
+        self.context.rebuilding = 0;
+        self.context_tokens = 0;
+        self.compact_floor = 0;
     }
 
     /// Queue a message with its images, keeping `queue_images` aligned with `queue`.
@@ -284,6 +457,7 @@ impl Thread {
             last_active: self.last_active,
             context_tokens: self.context_tokens,
             context_window: self.context_window,
+            context: Default::default(),
             compact_floor: self.compact_floor,
             touched_paths: self.touched_paths.iter().take(50).cloned().collect(),
             scout: self.scout,
@@ -291,6 +465,7 @@ impl Thread {
             resume_at: self.resume_at,
             resume_text: None,
             handoff: None,
+            harness: self.harness.clone(),
             rev: self.rev,
             items: Vec::new(),
             loaded: self.loaded,
@@ -318,10 +493,15 @@ pub struct State {
     /// Latest Codex plan window, from `account/rateLimits/updated`. Not persisted.
     #[serde(skip)]
     pub codex_limits: Option<Limits>,
+    #[serde(skip)]
+    pub claude_limits: Vec<(String, f64, Option<i64>)>,
     /// One-time message for the user, e.g. that saved state had to be recovered.
     #[serde(skip)]
     pub notice: Option<String>,
 }
+
+/// Appended to both providers' instructions while short replies are on.
+pub const TERSE_REPLIES: &str = "Reply tersely: drop filler, pleasantries and hedging; fragments and short bullets are fine; keep every technical detail, code, paths and exact errors; say only what matters for the person's next decision.";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -336,6 +516,10 @@ pub struct Settings {
     /// Keep the Mac awake while any agent works.
     pub keep_awake: bool,
     pub auto_update: bool,
+    /// Ask agents of both providers for short replies.
+    pub terse_replies: bool,
+    /// Agents keep going at turn end while their plan has open steps.
+    pub auto_continue: bool,
     /// Close idle agent processes after this many minutes; their next message resumes them.
     pub idle_minutes: u64,
     /// Most workers one thread may run at once.
@@ -350,6 +534,9 @@ pub struct Settings {
     pub lead_cache_1h: bool,
     /// Compact a long thread whose prompt cache went cold before sending to it.
     pub compact_cold: bool,
+    pub agent_context: bool,
+    /// Agents may take screenshots and post clicks and keys through leo_run.
+    pub computer_use: bool,
     /// Context size at which a cold thread is compacted first.
     pub compact_tokens: u64,
     /// Share of the model's context window at which a thread compacts; 0 never does.
@@ -358,8 +545,24 @@ pub struct Settings {
     pub auto_compact_workers: bool,
     /// Most provider processes leo runs at once; further delegations wait.
     pub max_procs: usize,
-    /// Offer the code graph MCP server: "off", "leads" or "all" (leads and workers).
-    pub code_graph: String,
+    /// Nothing waits for a person: hard checks block, every other ask runs.
+    pub autonomous: bool,
+    /// Named worker presets for `leo.delegate({profile})`.
+    pub profiles: Vec<Profile>,
+}
+
+/// A reusable worker: unset fields leave the delegation's own choice.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    pub provider: Option<Provider>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Prepended to the worker's first message.
+    pub instructions: String,
+    /// Read-only worker.
+    pub scout: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -388,6 +591,8 @@ impl Default for Settings {
             notify: true,
             keep_awake: true,
             auto_update: true,
+            terse_replies: true,
+            auto_continue: true,
             idle_minutes: 10,
             max_workers: 4,
             codex_fallback: 90,
@@ -396,11 +601,14 @@ impl Default for Settings {
             codex: ProviderPrefs::default(),
             lead_cache_1h: true,
             compact_cold: true,
+            agent_context: true,
+            computer_use: false,
             compact_tokens: 100_000,
             auto_compact_pct: 0,
             auto_compact_workers: true,
             max_procs: 10,
-            code_graph: "off".into(),
+            autonomous: true,
+            profiles: vec![],
         }
     }
 }
@@ -582,6 +790,7 @@ mod tests {
                 last_active: 0,
                 context_tokens: 0,
                 context_window: 0,
+                context: Default::default(),
                 compact_floor: 0,
                 touched_paths: vec![],
                 scout: false,
@@ -589,6 +798,7 @@ mod tests {
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
+                harness: Default::default(),
                 rev: 0,
                 items: vec![],
                 loaded: true,
@@ -625,6 +835,7 @@ mod tests {
                 last_active: 0,
                 context_tokens: 0,
                 context_window: 0,
+                context: Default::default(),
                 compact_floor: 0,
                 touched_paths: vec![],
                 scout: false,
@@ -632,6 +843,7 @@ mod tests {
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
+                harness: Default::default(),
                 rev: 0,
                 items: vec![],
                 loaded: true,

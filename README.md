@@ -61,7 +61,7 @@ A lead can pass `provider: "claude"` or `"codex"` to override. Forcing Claude gi
 
 - **Fallback to Claude.** When your Codex plan window reaches the Settings threshold (90% by default), small work routes to Claude instead. If a Codex worker hits its usage limit mid-task, leo moves that task to Claude.
 - **Worktrees.** `isolate: true` runs a worker in its own git worktree and branch, for workers that edit files in parallel. The result carries the branch name and you merge with git.
-- **Lean workers.** Workers see only their task. They start without your MCP servers or personal Claude settings, and keep the RTK hook when `rtk` is installed.
+- **Lean workers.** Workers see only their task. They start without your MCP servers or personal Claude settings, and their command output is compacted (see Token saving).
 - **Limits.** Settings caps workers per thread (2, 4 or 8) and agent processes app-wide (4, 10 or 20). Claude runs one process per active thread and closes it after 5, 10 or 30 idle minutes; the next message resumes it. All Codex threads share one `codex app-server`.
 
 ## Safety gate
@@ -81,7 +81,8 @@ The gate is a lexical scan, not a shell parser. Treat it as a backstop, not a gu
 - **Code Mode.** Delegation happens in one script, so worker output is filtered in JavaScript before it reaches the lead.
 - **1-hour lead cache.** Lead Claude threads ask for the 1-hour prompt cache instead of 5 minutes. Workers keep the default. Model and effort stay fixed per thread so the cache keeps working.
 - **Compact on a cold cache.** Past a size threshold (50k, 100k or 200k tokens), a cold lead thread is compacted before your next message so the whole history is not re-billed. While the Claude process is alive, Claude's `idleCompaction` does this. After the process was closed and the cache went cold, leo sends `/compact` to Claude or `thread/compact/start` to Codex first, then your message. Both are on by default and can be turned off in Settings > Agents.
-- **RTK.** If `rtk` is installed, workers run its Claude `PreToolUse` hook to condense command output.
+- **Command output.** Claude workers (not read-only ones) condense Bash output through a `PreToolUse` hook: `rtk` if installed, else leo's built-in compaction. Codex output is unchanged.
+- **Short replies.** Agents of both providers are asked to answer tersely. On by default; turn it off in Settings > General.
 - **MCP-server wrapper deferred.** In the Haiku benchmark, the 20-call chain cost about $0.0013 more than ping in either arm, around 31% to 32% of the median chain cost. This difference includes extra output and input processed on additional turns. Testing the 25% cost target requires a wrapped arm. The benchmark led to keeping `leo_run` loaded. [Benchmark results](bench/results.md)
 
 ## Keyboard shortcuts

@@ -1,8 +1,8 @@
 use crate::core::{Core, TurnEnd, kill_group, spawn, with_stderr};
 use crate::state::*;
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufReader, Write};
 use std::process::ChildStdin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,6 +17,52 @@ pub struct Proc {
     /// Text item currently being streamed, if any.
     streaming: Mutex<Option<String>>,
     turn: Mutex<ProcTurn>,
+    background: Mutex<BackgroundTasks>,
+}
+
+#[derive(Default)]
+struct BackgroundTasks {
+    // Tool-use ID -> task ID, once Claude reports it.
+    running: HashMap<String, Option<String>>,
+    finished: HashSet<String>,
+    // Tool-use ID -> what it runs, for the list the person can open.
+    labels: HashMap<String, String>,
+}
+
+/// A background task or terminal the person can see: its id and what it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BgTask {
+    pub id: String,
+    pub label: String,
+    pub can_stop: bool,
+    pub item_id: Option<String>,
+}
+
+impl BackgroundTasks {
+    fn end(&mut self, task: Option<&str>, tool: Option<&str>) -> bool {
+        if task.is_some_and(|id| self.finished.contains(id)) {
+            return false;
+        }
+        let key = if let Some(tool) = tool {
+            Some(tool.to_owned())
+        } else {
+            self.running.iter().find(|(key, id)| task.is_some_and(|task| key.as_str() == task || id.as_deref() == Some(task)))
+                .map(|(key, _)| key.clone())
+                // shortcut: older messages can lack correlation IDs, so infer only when one unidentified task remains.
+                .or_else(|| {
+                    let mut pending = self.running.iter().filter(|(_, id)| id.is_none());
+                    let (key, _) = pending.next()?;
+                    (pending.next().is_none()).then(|| key.clone())
+                })
+        };
+        let Some(key) = key else { return false };
+        let Some(id) = self.running.remove(&key) else { return false };
+        self.labels.remove(&key);
+        if let Some(id) = id.or_else(|| task.map(str::to_owned)) {
+            self.finished.insert(id);
+        }
+        true
+    }
 }
 
 #[derive(Default)]
@@ -32,6 +78,23 @@ struct ProcTurn {
 }
 
 impl Proc {
+    /// Running background tasks. The CLI needs its own task ID to stop one.
+    pub(crate) fn background_list(&self) -> Vec<BgTask> {
+        let background = self.background.lock().unwrap();
+        let mut list: Vec<BgTask> = background
+            .running
+            .iter()
+            .map(|(tool, task)| BgTask {
+                id: task.clone().unwrap_or_else(|| tool.clone()),
+                label: background.labels.get(tool).cloned().unwrap_or_default(),
+                can_stop: task.is_some(),
+                item_id: None,
+            })
+            .collect();
+        list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
+        list
+    }
+
     fn write(&self, v: &Value) -> Result<(), String> {
         write_line(&mut self.stdin.lock().unwrap_or_else(|e| e.into_inner()), v)
     }
@@ -81,17 +144,26 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if let Some(effort) = &t.effort {
         a.extend(["--effort".into(), effort.clone()]);
     }
+    if prefs.terse_replies {
+        a.extend(["--append-system-prompt".into(), TERSE_REPLIES.into()]);
+    }
     if t.is_worker() {
         // Lean worker: none of the user's MCP servers or personal settings in its context.
         a.extend(["--strict-mcp-config".into(), "--setting-sources".into(), "project".into()]);
-        if rtk && !t.scout {
-            settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}]});
+        // The user's rtk when installed, else leo's own output compaction.
+        let hook = if rtk { Some("rtk hook claude".to_string()) } else { crate::compact::hook_command() };
+        if !t.scout && let Some(command) = hook {
+            settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]});
         }
     } else {
         if prefs.lead_cache_1h {
             settings["promptCacheTtl"] = json!("1h");
         }
         settings["idleCompaction"] = json!(prefs.compact_cold);
+        // Leads keep the user's own settings, rtk hook included; without rtk they get leo's.
+        if !rtk && let Some(command) = crate::compact::hook_command() {
+            settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]});
+        }
     }
     // Claude refuses a window under 100k; leo's own between-turn check covers lower shares.
     if let Some(at) = prefs.compact_at(t) {
@@ -126,10 +198,9 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         }
         (t.summary(), cwd, st.settings.clone())
     };
-    // Workers cannot delegate, so they get no leo tools; they still get the code graph when it is on.
-    let graph = crate::codegraph::mcp_server(&prefs, t.is_worker());
+    // Every thread gets leo's tools: workers for leo.context, leads also to delegate.
     let cfg = match core.mcp.get() {
-        Some(m) if !t.is_worker() || graph.is_some() => Some(m.claude_config_file(id, !t.is_worker(), graph)?),
+        Some(m) => Some(m.claude_config_file(id)?),
         _ => None,
     };
     let a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), crate::env::resolve("rtk", "").is_some());
@@ -142,6 +213,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         last_used: Mutex::new(Instant::now()),
         streaming: Mutex::new(None),
         turn: Mutex::new(ProcTurn { number: turn, ..ProcTurn::default() }),
+        background: Mutex::default(),
     });
     let registered = {
         let st = core.lock();
@@ -153,8 +225,13 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
     };
     let (core2, id2, proc2, mut token_file) = (core.clone(), id.to_string(), proc.clone(), cfg);
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in crate::env::lines_lossy(BufReader::new(stdout)) {
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                // A retry frame is not progress: an endless reconnect loop must still reach the stall check.
+                if v["subtype"] != "api_retry" {
+                    let turn = proc2.turn.lock().unwrap().number;
+                    core2.alive(&id2, turn);
+                }
                 // Claude has read its MCP config by the time it reports init; the token stays only in its memory.
                 if v["type"] == "system" && v["subtype"] == "init" && let Some(path) = token_file.take() {
                     let _ = std::fs::remove_file(path);
@@ -162,6 +239,9 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
                 handle(&core2, &id2, &proc2, &v);
             }
         }
+        // Stdout closed: end the group (MCP servers, background tools) before reaping, while the unreaped
+        // leader still reserves its pid, so a reused pid can never be hit.
+        kill_group(proc2.pid);
         let code = child.wait().ok().and_then(|s| s.code());
         core2.log_event("proc_exit", &id2, json!({"program": "claude", "pid": proc2.pid, "code": code}));
         core2.remove_pid(proc2.pid);
@@ -175,7 +255,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         if let Some(turn) = turn {
             let gone = session_missing(&stderr.lock().unwrap_or_else(|e| e.into_inner()));
             let base = if gone {
-                core2.edit_turn(&id2, turn, |t| t.session = None);
+                core2.edit_turn(&id2, turn, |t| { t.reset_context(); t.session = None; });
                 "Claude could not find the earlier conversation, so the next send starts fresh"
             } else {
                 "Claude stopped during this turn. Send again to continue"
@@ -293,8 +373,40 @@ pub fn interrupt(core: &Core, id: &str, turn: u64) {
     let _ = write_line(&mut w, &json!({"type": "control_request", "request_id": request, "request": {"subtype": "interrupt"}}));
 }
 
+pub(crate) fn stop_task(core: &Core, id: &str, task: &str) {
+    let Some(proc) = core.claude.lock().unwrap().get(id).cloned() else { return };
+    if proc.background.lock().unwrap().running.values().any(|id| id.as_deref() == Some(task)) {
+        let request = uuid::Uuid::new_v4().to_string();
+        if let Err(error) = proc.write(&json!({"type": "control_request", "request_id": request, "request": {"subtype": "stop_task", "task_id": task}})) {
+            core.notice(id, format!("Could not stop Claude task: {error}"));
+        }
+    }
+}
+
 /// Approve with the original tool input echoed back, as Claude requires.
 pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool) {
+    respond(core, id, turn, request, |input| permission_response(request, allow, Some(input)));
+}
+
+/// Answer an `AskUserQuestion` by denying the tool with the person's answers as the reason, which the model reads.
+pub fn answer_question(core: &Core, id: &str, turn: u64, request: &str, asked: &[Question], answers: &[Vec<String>]) {
+    respond(core, id, turn, request, |_| deny_response(request, &question_reply(asked, answers)));
+}
+
+fn question_reply(asked: &[Question], answers: &[Vec<String>]) -> String {
+    match Question::summary(asked, answers) {
+        s if s.is_empty() => "The user chose not to answer. Decide, state your assumption in your reply, and continue.".into(),
+        s => format!("The user answered your question in leo; do not ask again. Their answers:\n{s}\nContinue with these answers."),
+    }
+}
+
+/// The questions in an `AskUserQuestion` tool input.
+fn questions_of(input: &Value) -> Vec<Question> {
+    let asked = input["questions"].as_array().into_iter().flatten();
+    asked.enumerate().filter_map(|(n, q)| Question::from_json(n.to_string(), q)).collect()
+}
+
+fn respond(core: &Core, id: &str, turn: u64, request: &str, reply: impl FnOnce(&Value) -> Value) {
     let Some(p) = core.claude.lock().unwrap().get(id).cloned() else { return };
     let mut w = p.stdin.lock().unwrap_or_else(|e| e.into_inner());
     let input = {
@@ -305,7 +417,7 @@ pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool) {
         active.inputs.remove(request)
     };
     if let Some(input) = input {
-        let _ = write_line(&mut w, &permission_response(request, allow, Some(&input)));
+        let _ = write_line(&mut w, &reply(&input));
     }
 }
 
@@ -325,24 +437,52 @@ fn control_response(request: &str, response: Value) -> Value {
     json!({"type": "control_response", "response": {"subtype": "success", "request_id": request, "response": response}})
 }
 
+fn upsert_limit(limits: &mut Vec<(String, f64, Option<i64>)>, window: String, percent: f64, resets_at: Option<i64>) {
+    if let Some(limit) = limits.iter_mut().find(|limit| limit.0 == window) {
+        *limit = (window, percent, resets_at);
+    } else {
+        limits.push((window, percent, resets_at));
+    }
+}
+
 fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
     for (window, percent, resets_at) in rate_windows(v) {
         core.usage_warn("Claude", &window, percent, resets_at);
+        core.update(|st| upsert_limit(&mut st.claude_limits, window, percent, resets_at));
     }
     let (turn, ready) = {
         let active = proc.turn.lock().unwrap();
         (active.number, active.ready)
     };
-    if !ready && v["type"] != "system" {
-        return;
-    }
-    if !core.lock().thread(id).is_some_and(|t| t.active_turn(turn)) {
+    let active = (ready || v["type"] == "system") && core.lock().thread(id).is_some_and(|t| t.active_turn(turn));
+    if !active && !matches!(v["type"].as_str(), Some("user" | "system")) {
         return;
     }
     for ev in events(v) {
         match ev {
+            Ev::BackgroundStarted { task, tool, description } => {
+                let mut background = proc.background.lock().unwrap();
+                if !background.finished.contains(&task) {
+                    background.running.insert(tool.clone(), Some(task));
+                    background.labels.entry(tool).or_insert(description);
+                    drop(background);
+                    core.update(|_| ());
+                }
+            }
+            Ev::BackgroundEnded { task, tool } => {
+                let changed = proc.background.lock().unwrap().end(task.as_deref(), tool.as_deref());
+                if changed {
+                    core.update(|_| ());
+                }
+            }
+            _ if !active => continue,
             Ev::Session(s) => {
-                if core.edit_turn(id, turn, |t| t.session = Some(s)) {
+                if core.edit_turn(id, turn, |t| {
+                    if t.session.as_ref() != Some(&s) {
+                        *proc.background.lock().unwrap() = BackgroundTasks::default();
+                    }
+                    t.session = Some(s);
+                }) {
                     core.checkpoint(id);
                 }
             }
@@ -370,22 +510,90 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     None => t.items.push(Item::new(Kind::Assistant, full)),
                 });
             }
+            Ev::ThinkingDelta(d) => {
+                core.edit_turn(id, turn, |t| match t.items.last_mut().filter(|i| i.kind == Kind::Thinking && !i.done) {
+                    Some(i) => i.text.push_str(&d),
+                    None => {
+                        let mut i = Item::new(Kind::Thinking, d);
+                        i.done = false;
+                        t.items.push(i);
+                    }
+                });
+            }
             Ev::Thinking(text) => {
-                core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Thinking, text)));
+                // The final block replaces the live one; blocks finish in the order they started.
+                core.edit_turn(id, turn, |t| match t.items.iter_mut().find(|i| i.kind == Kind::Thinking && !i.done) {
+                    Some(i) => {
+                        i.text = text;
+                        i.done = true;
+                    }
+                    None => t.items.push(Item::new(Kind::Thinking, text)),
+                });
+            }
+            Ev::Preparing { id: tid, name } => {
+                core.edit_turn(id, turn, |t| {
+                    if t.item_mut(&tid).is_none() {
+                        let mut i = Item::new(Kind::Tool, format!("Preparing {name}…"));
+                        i.id = tid;
+                        i.done = false;
+                        t.items.push(i);
+                    }
+                });
+            }
+            Ev::Plan(steps) => {
+                core.apply_plan(id, turn, |plan| *plan = steps);
+            }
+            Ev::PlanAdd(text) => {
+                core.apply_plan(id, turn, |plan| {
+                    if !plan.iter().any(|s| s.text == text) {
+                        plan.push(Step { text, status: StepStatus::Pending });
+                    }
+                });
+            }
+            // shortcut: Claude numbers tasks 1, 2, … in creation order, so the id is read as a plan index; a plan mixing TodoWrite and Task* may map wrong.
+            Ev::PlanSet(task, status) => {
+                core.apply_plan(id, turn, |plan| {
+                    if let Some(step) = task.parse::<usize>().ok().and_then(|n| plan.get_mut(n.checked_sub(1)?)) {
+                        step.status = status;
+                    }
+                });
             }
             Ev::ToolUse { id: tid, name, input } => {
+                if name == "Monitor" || (name == "Bash" && input["run_in_background"] == true) {
+                    let mut background = proc.background.lock().unwrap();
+                    background.running.entry(tid.clone()).or_default();
+                    background.labels.insert(tid.clone(), tool_summary(&name, &input));
+                } else if matches!(name.as_str(), "KillShell" | "TaskStop") {
+                    let task = input["task_id"].as_str().or(input["shell_id"].as_str());
+                    proc.background.lock().unwrap().end(task, None);
+                }
                 if let Some(path) = edited_path(&name, &input) {
                     proc.turn.lock().unwrap().edits.insert(tid.clone(), path);
                 }
-                core.edit_turn(id, turn, |t| {
-                    let mut i = Item::new(Kind::Tool, tool_summary(&name, &input));
-                    i.id = tid;
-                    i.detail = serde_json::to_string_pretty(&input).unwrap_or_default();
-                    i.done = false;
-                    t.items.push(i);
+                let mut i = Item::new(Kind::Tool, tool_summary(&name, &input));
+                i.id = tid.clone();
+                i.detail = serde_json::to_string_pretty(&input).unwrap_or_default();
+                i.diff = edit_diff(&name, &input);
+                i.done = false;
+                core.edit_turn(id, turn, |t| match t.item_mut(&tid) {
+                    Some(old) => *old = i,
+                    None => t.items.push(i),
                 });
             }
             Ev::ToolResult { id: tid, output, error } => {
+                {
+                    let mut background = proc.background.lock().unwrap();
+                    let result = &v["tool_use_result"];
+                    let task = result["backgroundTaskId"].as_str().or(result["taskId"].as_str());
+                    if error || task.is_some_and(|id| background.finished.contains(id)) {
+                        background.running.remove(&tid);
+                        background.labels.remove(&tid);
+                    } else if let Some(task) = task
+                        && let Some(id) = background.running.get_mut(&tid)
+                    {
+                        *id = Some(task.to_owned());
+                    }
+                }
                 let edited = proc.turn.lock().unwrap().edits.remove(&tid);
                 if let Some(path) = edited.filter(|_| !error) {
                     core.record_touched(id, turn, &[path]);
@@ -409,9 +617,24 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     (thread_dir(&st, t), t.summary())
                 };
                 if name == "AskUserQuestion" {
-                    let msg = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
-                    core.log_event("approval", id, json!({"how": "deny", "rule": name}));
-                    let _ = proc.write(&deny_response(&request, msg));
+                    let asked = if core.lock().settings.autonomous { vec![] } else { questions_of(&input) };
+                    if asked.is_empty() {
+                        let msg = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
+                        core.log_event("approval", id, json!({"how": "deny", "rule": name}));
+                        let _ = proc.write(&deny_response(&request, msg));
+                        continue;
+                    }
+                    core.log_event("approval", id, json!({"how": "ask", "rule": name}));
+                    core.edit_turn(id, turn, |t| {
+                        if t.status == Status::Stopping {
+                            return;
+                        }
+                        proc.turn.lock().unwrap().inputs.insert(request.clone(), input.clone());
+                        let mut i = Item::new(Kind::Approval { request, answer: None }, QUESTION);
+                        i.detail = serde_json::to_string(&asked).unwrap_or_default();
+                        t.items.push(i);
+                        t.status = Status::WaitingApproval;
+                    });
                     continue;
                 }
                 if let Some(file) = input["file_path"].as_str().filter(|f| name == "Write" && std::path::Path::new(&cwd).join(f).is_file())
@@ -424,7 +647,9 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     let _ = proc.write(&deny_response(&request, &msg));
                     continue;
                 }
-                let why = match crate::gate::judge_for(&who, &name, &input, &cwd) {
+                let verdict = crate::gate::judge_for(&who, &name, &input, &cwd);
+                let autonomous = core.lock().settings.autonomous;
+                let why = match if autonomous { crate::gate::autonomous(verdict) } else { verdict } {
                     crate::gate::Verdict::Allow => {
                         core.log_event("approval", id, json!({"how": "auto", "rule": name}));
                         let _ = proc.write(&permission_response(&request, true, Some(&input)));
@@ -446,7 +671,8 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     proc.turn.lock().unwrap().inputs.insert(request.clone(), input.clone());
                     let mut i = Item::new(Kind::Approval { request, answer: None }, approval_title(&name));
                     i.detail = if name == "Bash" {
-                        let command = truncate(input["command"].as_str().unwrap_or_default(), 8192);
+                        let raw = input["command"].as_str().unwrap_or_default();
+                        let command = truncate(&crate::compact::unwrap(raw).unwrap_or_else(|| raw.to_string()), 8192);
                         let sandbox = if input["dangerouslyDisableSandbox"] == true { "\n(outside the sandbox)" } else { "" };
                         format!("Needs approval because it {why}\n{command}{sandbox}")
                     } else {
@@ -459,10 +685,14 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             Ev::Compacted { pre, post } => {
                 core.log_event("compact", id, json!({"pre": pre, "post": post}));
                 core.edit_turn(id, turn, |t| {
+                    t.reset_context();
                     t.context_tokens = post;
                     t.compact_floor = post;
                     t.items.push(Item::new(Kind::Notice, format!("Compacted {} → {} tokens", kilo(pre), kilo(post))));
                 });
+            }
+            Ev::Retry(msg) => {
+                core.retry_notice(id, turn, "Claude is retrying: ", &msg);
             }
             Ev::Window(window) if window > 0 => {
                 core.edit_turn(id, turn, |t| t.context_window = window);
@@ -470,6 +700,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             Ev::Window(_) => {}
             Ev::ContextTokens(tokens) => {
                 core.edit_turn(id, turn, |t| t.context_tokens = tokens);
+                core.warn_context(id, turn);
             }
             Ev::Usage { input, cached, output } => {
                 core.edit_turn(id, turn, |t| {
@@ -485,7 +716,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 proc.turn.lock().unwrap().ready = false;
                 let end = match error {
                     Some(e) if session_missing(&e) => {
-                        core.edit_turn(id, turn, |t| t.session = None);
+                        core.edit_turn(id, turn, |t| { t.reset_context(); t.session = None; });
                         TurnEnd::Failed(format!("{e}. The earlier conversation is gone, so the next send starts fresh"))
                     }
                     Some(e) => TurnEnd::Failed(e),
@@ -503,15 +734,51 @@ pub enum Ev {
     TextDelta(String),
     Text(String),
     Thinking(String),
+    ThinkingDelta(String),
+    /// A tool_use block began streaming; its full `ToolUse` follows.
+    Preparing { id: String, name: String },
     ToolUse { id: String, name: String, input: Value },
     ToolResult { id: String, output: String, error: bool },
+    BackgroundStarted { task: String, tool: String, description: String },
+    BackgroundEnded { task: Option<String>, tool: Option<String> },
     Permission { request: String, name: String, input: Value },
     Usage { input: u64, cached: u64, output: u64 },
     ContextTokens(u64),
     /// The model's context window from the result's `modelUsage`; 0 when absent.
     Window(u64),
     Compacted { pre: u64, post: u64 },
+    /// The CLI is retrying a failed API call itself (`system/api_retry`).
+    Retry(String),
     Result { text: Option<String>, error: Option<String> },
+    /// TodoWrite: the agent's whole plan.
+    Plan(Vec<Step>),
+    /// TaskCreate: one new pending step.
+    PlanAdd(String),
+    /// TaskUpdate: a task id and its new status.
+    PlanSet(String, StepStatus),
+}
+
+fn step_status(s: &str) -> Option<StepStatus> {
+    match s {
+        "pending" => Some(StepStatus::Pending),
+        "in_progress" => Some(StepStatus::Active),
+        "completed" => Some(StepStatus::Done),
+        _ => None,
+    }
+}
+
+/// Claude's todo tools as plan changes instead of tool rows; `None` for any other tool or an input that does not parse.
+fn plan_event(name: &str, input: &Value) -> Option<Ev> {
+    let status = |v: &Value| v.as_str().and_then(step_status);
+    match name {
+        "TodoWrite" => {
+            let todos = input["todos"].as_array()?;
+            Some(Ev::Plan(todos.iter().filter_map(|t| Some(Step { text: t["content"].as_str()?.into(), status: status(&t["status"])? })).collect()))
+        }
+        "TaskCreate" => Some(Ev::PlanAdd(input["subject"].as_str().or(input["content"].as_str())?.into())),
+        "TaskUpdate" => Some(Ev::PlanSet(input["taskId"].as_str().or(input["id"].as_str())?.into(), status(&input["status"])?)),
+        _ => None,
+    }
 }
 
 /// (window, percent used, reset unix seconds) of a `rate_limit_event`; `utilization` is a 0..1 fraction.
@@ -524,11 +791,36 @@ fn rate_windows(v: &Value) -> Vec<(String, f64, Option<i64>)> {
     }
 }
 
+fn task_notification(text: &str) -> Option<Ev> {
+    let (_, body) = text.split_once("<task-notification>")?;
+    let (body, _) = body.split_once("</task-notification>")?;
+    let tag = |name: &str| {
+        let (_, rest) = body.split_once(format!("<{name}>").as_str())?;
+        let (value, _) = rest.split_once(format!("</{name}>").as_str())?;
+        Some(value.trim())
+    };
+    matches!(tag("status"), Some("completed" | "failed" | "killed" | "stopped")).then(|| Ev::BackgroundEnded {
+        task: tag("task-id").map(str::to_owned),
+        tool: tag("tool-use-id").map(str::to_owned),
+    })
+}
+
 /// Normalize one stream-json line into zero or more events.
 pub fn events(v: &Value) -> Vec<Ev> {
     let s = |p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_string);
     match v["type"].as_str() {
         Some("system") if v["subtype"] == "init" => s("/session_id").map(Ev::Session).into_iter().collect(),
+        Some("system") if v["subtype"] == "task_started" && v["task_type"] == "local_bash" => {
+            match (s("/task_id"), s("/tool_use_id")) {
+                (Some(task), Some(tool)) => vec![Ev::BackgroundStarted { task, tool, description: s("/description").unwrap_or_default() }],
+                _ => vec![],
+            }
+        }
+        Some("system") if (v["subtype"] == "task_notification" && matches!(v["status"].as_str(), Some("completed" | "failed" | "killed" | "stopped")))
+            || (v["subtype"] == "task_updated" && matches!(v["patch"]["status"].as_str(), Some("completed" | "failed" | "killed"))) =>
+        {
+            vec![Ev::BackgroundEnded { task: s("/task_id"), tool: s("/tool_use_id") }]
+        }
         Some("system") if v["subtype"] == "compact_boundary" => {
             let meta = &v["compact_metadata"];
             match (meta["pre_tokens"].as_u64(), meta["post_tokens"].as_u64()) {
@@ -536,12 +828,31 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 _ => vec![],
             }
         }
+        Some("system") if v["subtype"] == "api_retry" => {
+            let why = v["error"].as_str().unwrap_or("API error");
+            let status = v["error_status"].as_u64().map(|c| format!(" {c}")).unwrap_or_default();
+            let tries = match (v["attempt"].as_u64(), v["max_retries"].as_u64()) {
+                (Some(a), Some(m)) => format!(" ({a}/{m})"),
+                _ => String::new(),
+            };
+            vec![Ev::Retry(format!("{why}{status}{tries}"))]
+        }
         Some("stream_event") => {
             let e = &v["event"];
-            if e["type"] == "content_block_delta" && e["delta"]["type"] == "text_delta" {
-                e["delta"]["text"].as_str().map(|t| Ev::TextDelta(t.into())).into_iter().collect()
-            } else {
-                vec![]
+            let block = &e["content_block"];
+            match (e["type"].as_str(), e["delta"]["type"].as_str()) {
+                (Some("content_block_delta"), Some("text_delta")) => e["delta"]["text"].as_str().map(|t| Ev::TextDelta(t.into())).into_iter().collect(),
+                // Empty deltas come from redacted thinking and would only leave a blank row.
+                (Some("content_block_delta"), Some("thinking_delta")) => {
+                    e["delta"]["thinking"].as_str().filter(|t| !t.is_empty()).map(|t| Ev::ThinkingDelta(t.into())).into_iter().collect()
+                }
+                (Some("content_block_start"), _) if block["type"] == "tool_use" && !matches!(block["name"].as_str(), Some("TodoWrite" | "TaskCreate" | "TaskUpdate")) => {
+                    match (block["id"].as_str(), block["name"].as_str()) {
+                        (Some(id), Some(name)) => vec![Ev::Preparing { id: id.into(), name: name.into() }],
+                        _ => vec![],
+                    }
+                }
+                _ => vec![],
             }
         }
         Some("assistant") => {
@@ -561,17 +872,24 @@ pub fn events(v: &Value) -> Vec<Ev> {
                     // Redacted or empty thinking blocks carry nothing to show.
                     "thinking" => Some(Ev::Thinking(b["thinking"].as_str().filter(|t| !t.trim().is_empty())?.into())),
                     "tool_use" => {
-                        Some(Ev::ToolUse { id: b["id"].as_str()?.into(), name: b["name"].as_str()?.into(), input: b["input"].clone() })
+                        let (id, name, input) = (b["id"].as_str()?, b["name"].as_str()?, &b["input"]);
+                        Some(plan_event(name, input).unwrap_or_else(|| Ev::ToolUse { id: id.into(), name: name.into(), input: input.clone() }))
                     }
                     _ => None,
                 }))
                 .collect()
+        }
+        Some("user") if v["message"]["content"].is_string() => {
+            v["message"]["content"].as_str().and_then(task_notification).into_iter().collect()
         }
         Some("user") => v["message"]["content"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|b| {
+                if b["type"] == "text" {
+                    return task_notification(b["text"].as_str()?);
+                }
                 if b["type"] != "tool_result" {
                     return None;
                 }
@@ -677,21 +995,33 @@ fn clock_of(s: &str) -> Option<(i32, i32)> {
     (min < 60).then_some((hour, min))
 }
 
-/// A failure worth one automatic retry: the API is overloaded or rate limited, not out of plan usage.
-pub(crate) fn transient(why: &str) -> bool {
-    let low = why.to_lowercase();
-    let body = low.strip_prefix("usage limit reached: ").unwrap_or(&low);
-    let word = |w: &str| body.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w);
-    !["usage limit", "hit your limit", "resets"].iter().any(|k| body.contains(k))
-        && (["overloaded", "rate limit", "rate_limit"].iter().any(|k| body.contains(k)) || word("529") || word("429"))
-}
-
 /// The file one of Claude's edit tools writes.
 fn edited_path(name: &str, input: &Value) -> Option<String> {
     if !matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
         return None;
     }
     input["file_path"].as_str().or(input["notebook_path"].as_str()).map(str::to_string)
+}
+
+/// "- " old lines and "+ " new lines of an Edit, MultiEdit or Write input, for the transcript row.
+fn edit_diff(name: &str, input: &Value) -> String {
+    let mut out = String::new();
+    let mut add = |sign: &str, text: &Value| text.as_str().unwrap_or_default().lines().for_each(|l| out.push_str(&format!("{sign} {l}\n")));
+    match name {
+        "Edit" => {
+            add("-", &input["old_string"]);
+            add("+", &input["new_string"]);
+        }
+        "MultiEdit" => {
+            for e in input["edits"].as_array().into_iter().flatten() {
+                add("-", &e["old_string"]);
+                add("+", &e["new_string"]);
+            }
+        }
+        "Write" => add("+", &input["content"]),
+        _ => {}
+    }
+    truncate(out.trim_end(), 8192)
 }
 
 pub fn tool_summary(name: &str, input: &Value) -> String {
@@ -755,6 +1085,7 @@ pub fn should_reap(idle_for: Duration, limit: Duration, busy: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
     use crate::core::tests::{TestDir, thread};
 
     fn fixture() -> Vec<Value> {
@@ -789,6 +1120,7 @@ mod tests {
             last_used: Mutex::new(Instant::now()),
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, interrupt: Some("stop".into()), ..ProcTurn::default() }),
+            background: Mutex::default(),
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| {
@@ -816,6 +1148,69 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, Ev::Permission { name, .. } if name == "Bash")));
         assert!(evs.iter().any(|e| matches!(e, Ev::ToolResult { .. })));
         assert!(matches!(evs.last(), Some(Ev::Result { error: None, text: Some(_) })));
+    }
+
+    #[test]
+    fn edit_inputs_become_short_diffs() {
+        let edit = json!({"old_string": "a\nb", "new_string": "c"});
+        assert_eq!(edit_diff("Edit", &edit), "- a\n- b\n+ c");
+        let multi = json!({"edits": [edit, {"old_string": "x", "new_string": "y"}]});
+        assert_eq!(edit_diff("MultiEdit", &multi), "- a\n- b\n+ c\n- x\n+ y");
+        assert_eq!(edit_diff("Write", &json!({"content": "one\ntwo\n"})), "+ one\n+ two");
+        assert_eq!(edit_diff("Bash", &json!({"command": "ls"})), "");
+        let big = edit_diff("Write", &json!({"content": "x".repeat(20_000)}));
+        assert!(big.len() < 8300 && big.contains("\n… truncated"));
+    }
+
+    #[test]
+    fn streamed_blocks_parse_into_events() {
+        let stream = |event: Value| json!({"type": "stream_event", "event": event});
+        assert_eq!(
+            events(&stream(json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t1", "name": "Edit", "input": {}}}))),
+            vec![Ev::Preparing { id: "t1".into(), name: "Edit".into() }]
+        );
+        let todo = stream(json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t2", "name": "TodoWrite"}}));
+        assert!(events(&todo).is_empty());
+        let thought = |text: &str| stream(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": text}}));
+        assert_eq!(events(&thought("hm")), vec![Ev::ThinkingDelta("hm".into())]);
+        assert!(events(&thought("")).is_empty());
+    }
+
+    #[test]
+    fn streamed_rows_are_replaced_by_the_final_blocks() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (proc, _reader) = live_proc(&core, &id, true);
+        let stream = |event: Value| json!({"type": "stream_event", "event": event});
+        let thought = |text: &str| stream(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": text}}));
+        handle(&core, &id, &proc, &thought("let me "));
+        handle(&core, &id, &proc, &thought("think"));
+        handle(&core, &id, &proc, &stream(json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t1", "name": "Edit"}})));
+        {
+            let st = core.lock();
+            let items = &st.thread(&id).unwrap().items;
+            assert_eq!((items[0].text.as_str(), items[0].done), ("let me think", false));
+            assert_eq!((items[1].text.as_str(), items[1].done), ("Preparing Edit…", false));
+        }
+        let input = json!({"file_path": "/p/a.rs", "old_string": "a", "new_string": "b"});
+        let message = json!({"type": "assistant", "message": {"content": [
+            {"type": "thinking", "thinking": "let me think."},
+            {"type": "tool_use", "id": "t1", "name": "Edit", "input": input}]}});
+        handle(&core, &id, &proc, &message);
+        let st = core.lock();
+        let items = &st.thread(&id).unwrap().items;
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!((items[0].kind.clone(), items[0].text.as_str(), items[0].done), (Kind::Thinking, "let me think.", true));
+        assert_eq!((items[1].text.as_str(), items[1].diff.as_str(), items[1].done), ("Edit /p/a.rs", "- a\n+ b", false));
+        assert!(items[1].detail.contains("old_string"));
+    }
+
+    #[test]
+    fn upsert_limit_replaces_an_existing_window() {
+        let mut limits = Vec::new();
+        upsert_limit(&mut limits, "five_hour".into(), 32.0, None);
+        upsert_limit(&mut limits, "five_hour".into(), 77.0, Some(1_795_884_600));
+        assert_eq!(limits, vec![("five_hour".to_string(), 77.0, Some(1_795_884_600))]);
     }
 
     #[test]
@@ -880,10 +1275,10 @@ mod tests {
     }
 
     #[test]
-    fn only_overload_and_rate_limit_are_transient() {
-        assert!(transient("API Error: 529 overloaded_error") && transient("Usage limit reached: API Error: 429 rate limit"));
-        assert!(!transient("Usage limit reached: Claude usage limit reached, resets 3pm"));
-        assert!(!transient("Claude is signed out. Sign in from Settings, then send again: 401") && !transient("boom 5290"));
+    fn api_retry_becomes_a_retry_event() {
+        let v = json!({"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 10, "retry_delay_ms": 4000, "error_status": 529, "error": "overloaded_error"});
+        assert_eq!(events(&v), vec![Ev::Retry("overloaded_error 529 (2/10)".into())]);
+        assert_eq!(events(&json!({"type": "system", "subtype": "api_retry"})), vec![Ev::Retry("API error".into())]);
     }
 
     #[test]
@@ -897,6 +1292,7 @@ mod tests {
             last_used: Mutex::new(Instant::now()),
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
+            background: Mutex::default(),
         };
         core.edit(&id, |t| {
             t.provider = Provider::Claude;
@@ -936,6 +1332,7 @@ mod tests {
             last_active: 0,
             context_tokens: 0,
             context_window: 0,
+            context: Default::default(),
             compact_floor: 0,
             touched_paths: vec![],
             scout: false,
@@ -943,6 +1340,7 @@ mod tests {
             resume_at: None,
             resume_text: None,
             handoff: None,
+            harness: Default::default(),
             rev: 0,
             items: vec![],
             loaded: true,
@@ -959,9 +1357,22 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--effort", "medium"]));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         assert!(a.iter().any(|x| x.contains("rtk hook claude") && x.contains("\"sandbox\"")));
+        let built_in = args(&worker(), &Settings::default(), None, None, false);
+        let hooks: Value = serde_json::from_str(built_in.last().unwrap()).unwrap();
+        let command = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+        assert_eq!(Some(command), crate::compact::hook_command().as_deref());
+        assert!(command.starts_with("'/") && command.ends_with("' --leo-hook claude"));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert!(settings.get("promptCacheTtl").is_none());
         assert!(settings.get("idleCompaction").is_none());
+    }
+
+    #[test]
+    fn short_replies_reach_the_system_prompt_only_when_on() {
+        let on = args(&worker(), &Settings::default(), None, None, false);
+        assert!(on.windows(2).any(|w| w == ["--append-system-prompt", TERSE_REPLIES]));
+        let off = args(&worker(), &Settings { terse_replies: false, ..Settings::default() }, None, None, false);
+        assert!(!off.contains(&"--append-system-prompt".to_string()));
     }
 
     #[test]
@@ -996,6 +1407,7 @@ mod tests {
             last_used: Mutex::new(Instant::now()),
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready, ..ProcTurn::default() }),
+            background: Mutex::default(),
         });
         core.claude.lock().unwrap().insert(id.into(), proc.clone());
         core.edit(id, |t| {
@@ -1010,6 +1422,8 @@ mod tests {
     fn permission_requests_receive_the_gate_decision_or_wait_for_an_answer() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
+        // These cases are about the approval card; autonomous mode never shows one.
+        core.update(|st| st.settings.autonomous = false);
         let (proc, reader) = live_proc(&core, &id, true);
         let marker = dir.file("marker", b"");
         core.edit(&id, |t| t.cwd = Some(std::path::Path::new(&marker).parent().unwrap().to_string_lossy().into_owned()));
@@ -1020,7 +1434,7 @@ mod tests {
         handle(&core, &id, &proc, &request("blocked", "Bash", json!({"command": "rm -rf /"})));
         handle(&core, &id, &proc, &request("allowed", "Bash", ls.clone()));
         handle(&core, &id, &proc, &request("question", "AskUserQuestion", json!({})));
-        let ask = json!({"command": "echo ready\nrm -rf target", "dangerouslyDisableSandbox": true});
+        let ask = json!({"command": "echo ready\ngit reset --hard", "dangerouslyDisableSandbox": true});
         handle(&core, &id, &proc, &request("ask", "Bash", ask.clone()));
         {
             let st = core.lock();
@@ -1029,7 +1443,7 @@ mod tests {
             assert!(t.items.iter().any(|i| i.kind == Kind::Notice && i.text.starts_with("Blocked a command")));
             let approval = t.items.last().unwrap();
             assert!(matches!(&approval.kind, Kind::Approval { request, answer: None } if request == "ask"));
-            assert_eq!(approval.detail, "Needs approval because it runs outside the sandbox\necho ready\nrm -rf target\n(outside the sandbox)");
+            assert_eq!(approval.detail, "Needs approval because it discards uncommitted work\necho ready\ngit reset --hard\n(outside the sandbox)");
         }
         answer(&core, &id, 2, "ask", true);
         answer(&core, &id, 1, "ask", true);
@@ -1050,6 +1464,96 @@ mod tests {
         }
         assert_eq!(written[1]["response"]["response"]["updatedInput"], ls);
         assert_eq!(written[3]["response"]["response"]["updatedInput"], ask);
+    }
+
+    #[test]
+    fn a_question_card_is_answered_by_denying_the_tool_with_the_choices() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.autonomous = false);
+        let (proc, reader) = live_proc(&core, &id, true);
+        let input = json!({"questions": [
+            {"question": "Which db?", "header": "DB", "multiSelect": false, "options": [
+                {"label": "sqlite", "description": "embedded"}, {"label": "postgres", "description": "server"}]},
+            {"question": "Which extras?", "multiSelect": true, "options": [{"label": "tls", "description": ""}]}]});
+        let message = json!({"type": "control_request", "request_id": "q", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": input}});
+        handle(&core, &id, &proc, &message);
+        let asked = {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!(t.status, Status::WaitingApproval);
+            t.items.last().unwrap().questions().unwrap()
+        };
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0].options[1], ("postgres".to_string(), "server".to_string()));
+        assert!(!asked[0].multi && asked[1].multi);
+        answer_question(&core, &id, 1, "q", &asked, &[vec!["postgres".into()], vec!["tls".into(), "ipv6".into()]]);
+        core.claude.lock().unwrap().remove(&id);
+        drop(proc);
+        let written: Vec<Value> = BufReader::new(reader).lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect();
+        assert_eq!(written.len(), 1);
+        let reply = &written[0]["response"]["response"];
+        assert_eq!(reply["behavior"], "deny");
+        let text = reply["message"].as_str().unwrap();
+        assert!(text.contains("- Which db?: postgres\n- Which extras?: tls, ipv6"), "{text}");
+        assert!(question_reply(&asked, &[]).contains("chose not to answer"));
+    }
+
+    #[test]
+    fn background_tasks_survive_turn_completion_and_end_once() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (proc, reader) = live_proc(&core, &id, true);
+        let send = |message: Value, count| {
+            handle(&core, &id, &proc, &message);
+            assert_eq!(proc.background_list().len(), count, "{message}");
+        };
+        let tool = |id, name, input: Value| {
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}})
+        };
+        let notification = |task, status| {
+            let text = format!("<task-notification><task-id>{task}</task-id><status>{status}</status></task-notification>");
+            json!({"type": "user", "message": {"content": [{"type": "text", "text": text}]}})
+        };
+        core.set_focus(Some(&id));
+        send(json!({"type": "system", "subtype": "init", "session_id": "first"}), 0);
+        send(tool("foreground", "Bash", json!({"run_in_background": false})), 0);
+        send(tool("bash", "Bash", json!({"run_in_background": true, "command": "sleep 9\nmore"})), 1);
+        send(tool("monitor", "Monitor", json!({})), 2);
+        let listed: Vec<_> = proc.background_list().into_iter().map(|t| (t.id, t.label)).collect();
+        assert_eq!(listed, [("bash".to_string(), "Bash sleep 9".to_string()), ("monitor".to_string(), "Monitor".to_string())]);
+        send(json!({"type": "system", "subtype": "task_started", "task_type": "local_bash", "task_id": "shell", "tool_use_id": "bash"}), 2);
+        stop_task(&core, &id, "shell");
+        send(tool("denied", "Monitor", json!({})), 3);
+        send(json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "denied", "is_error": true, "content": "Denied"}
+        ]}}), 2);
+        send(json!({"type": "user", "tool_use_result": {"taskId": "watch"}, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "monitor", "content": "Monitor started"}
+        ]}}), 2);
+        send(tool("stop", "TaskStop", json!({"task_id": "watch"})), 1);
+        send(notification("watch", "killed"), 1);
+        send(json!({"type": "result", "subtype": "success"}), 1);
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Idle);
+        send(notification("shell", "running"), 1);
+        send(json!({"type": "system", "subtype": "task_updated", "task_id": "shell", "patch": {"status": "killed"}}), 0);
+        send(notification("shell", "completed"), 0);
+
+        core.edit(&id, |t| t.status = Status::Running);
+        proc.turn.lock().unwrap().ready = true;
+        send(tool("shell2", "Bash", json!({"run_in_background": true})), 1);
+        send(tool("kill", "KillShell", json!({"shell_id": "shell2"})), 0);
+        send(tool("watch2", "Monitor", json!({})), 1);
+        send(json!({"type": "system", "subtype": "task_notification", "status": "failed", "tool_use_id": "watch2"}), 0);
+        send(tool("watch3", "Monitor", json!({})), 1);
+        send(json!({"type": "system", "subtype": "init", "session_id": "second"}), 0);
+
+        core.claude.lock().unwrap().remove(&id);
+        drop(proc);
+        let mut request = String::new();
+        std::io::BufRead::read_line(&mut BufReader::new(reader), &mut request).unwrap();
+        let request: Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(request["request"], json!({"subtype": "stop_task", "task_id": "shell"}));
     }
 
     #[test]
@@ -1174,5 +1678,24 @@ mod tests {
         for none in ["Usage limit reached: x", "resets in 5 hours", "resets 13pm", "try again at 7", "resets Dec 1"] {
             assert_eq!(reset_at(none, morning), None, "{none}");
         }
+    }
+
+    #[test]
+    fn todo_tools_become_plan_events_instead_of_tool_rows() {
+        let tool = |name: &str, input: Value| json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": name, "input": input}]}});
+        let todos = json!({"todos": [
+            {"content": "Read the parser", "status": "completed", "activeForm": "Reading the parser"},
+            {"content": "Fix the bug", "status": "in_progress", "activeForm": "Fixing the bug"},
+            {"content": "Run the tests", "status": "pending", "activeForm": "Running the tests"}
+        ]});
+        let step = |text: &str, status| Step { text: text.into(), status };
+        assert_eq!(
+            events(&tool("TodoWrite", todos)),
+            vec![Ev::Plan(vec![step("Read the parser", StepStatus::Done), step("Fix the bug", StepStatus::Active), step("Run the tests", StepStatus::Pending)])]
+        );
+        assert_eq!(events(&tool("TaskCreate", json!({"subject": "Write docs", "description": "for the parser"}))), vec![Ev::PlanAdd("Write docs".into())]);
+        assert_eq!(events(&tool("TaskUpdate", json!({"taskId": "2", "status": "completed"}))), vec![Ev::PlanSet("2".into(), StepStatus::Done)]);
+        assert!(matches!(&events(&tool("TaskUpdate", json!({"taskId": "2", "status": "deleted"})))[..], [Ev::ToolUse { .. }]));
+        assert!(matches!(&events(&tool("Bash", json!({"command": "ls"})))[..], [Ev::ToolUse { name, .. }] if name == "Bash"));
     }
 }

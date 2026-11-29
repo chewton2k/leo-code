@@ -1,5 +1,6 @@
 use super::*;
 use crate::skills;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -8,12 +9,57 @@ const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 /// Image chips of the draft; the draft itself is global, so they are too.
 static IMAGES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Pasted images still being written to disk; a send waits for them so they ride this message, not the next.
+pub(super) static PASTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FILES: skills::Slots<String> = skills::Slots::new();
 /// Frame number + 1 of the last frame a popup was open, so `shortcuts` leaves Esc to it.
 static MENU_FRAME: AtomicU64 = AtomicU64::new(0);
 
 fn images() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// "[Pasted 1,234 lines]", numbered when that text is already a chip in the draft.
+fn paste_chip(text: &str, taken: &HashMap<String, String>) -> String {
+    let (count, unit) = match text.lines().count() {
+        1 => (text.chars().count(), "characters"),
+        lines => (lines, "lines"),
+    };
+    let digits = count.to_string();
+    let mut grouped = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    (1..)
+        .map(|k| if k == 1 { format!("[Pasted {grouped} {unit}]") } else { format!("[Pasted {grouped} {unit} #{k}]") })
+        .find(|chip| !taken.contains_key(chip))
+        .unwrap_or_default()
+}
+
+/// The draft as sent: every chip replaced by the text that was pasted.
+pub(super) fn expand_pastes(text: &str, pastes: &HashMap<String, String>) -> String {
+    pastes.iter().fold(text.to_string(), |text, (chip, full)| text.replace(chip.as_str(), full))
+}
+
+pub(super) fn draft_id() -> egui::Id {
+    egui::Id::new("composer-draft")
+}
+
+/// Files pasted with Cmd+V, attached on the composer's next frame.
+static PASTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+pub(super) fn paste_file(path: PathBuf) {
+    PASTED.lock().unwrap_or_else(|e| e.into_inner()).push(path);
+}
+
+pub(super) fn add_image(path: PathBuf) {
+    let mut imgs = images();
+    if !imgs.contains(&path) {
+        imgs.push(path);
+    }
 }
 
 pub(super) fn take_images() -> Vec<PathBuf> {
@@ -56,6 +102,45 @@ fn token(draft: &str, cursor: usize) -> Option<(char, usize, String)> {
     Some((trigger, start, before[start + 1..].iter().collect()))
 }
 
+fn skill_spans(text: &str, names: &HashSet<&str>, allow_leading: bool) -> Vec<(Range<usize>, bool)> {
+    let words = text.trim_start();
+    let first = text.len() - words.len();
+    let mut spans = Vec::new();
+    let mut plain_start = 0;
+    let mut start = first;
+    for part in words.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end();
+        if let Some(name) = word.strip_prefix('/')
+            && !name.is_empty()
+            && (names.contains(name)
+                || allow_leading && start == first && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':')))
+        {
+            let end = start + word.len();
+            if plain_start < start {
+                spans.push((plain_start..start, false));
+            }
+            spans.push((start..end, true));
+            plain_start = end;
+        }
+        start += part.len();
+    }
+    if plain_start < text.len() || spans.is_empty() {
+        spans.push((plain_start..text.len(), false));
+    }
+    spans
+}
+
+pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: bool, ink: Color32, width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width;
+    let font = writing(15.0);
+    for (range, is_skill) in skill_spans(text, names, allow_leading) {
+        let color = if is_skill { p().agent } else { ink };
+        job.append(&text[range], 0.0, egui::TextFormat::simple(font.clone(), color));
+    }
+    job
+}
+
 fn skill_rows(list: &[skills::Skill], q: &str) -> Vec<Hit> {
     let mut v: Vec<(u8, &skills::Skill)> = list.iter().filter_map(|s| Some((skills::rank(&s.name, q)?, s))).collect();
     v.sort_by_key(|(r, s)| (*r, s.name.len()));
@@ -94,7 +179,7 @@ fn file_reference(path: &str) -> String {
 
 impl App {
     /// Directory and provider the menus read for this thread, or for the new thread being drafted.
-    fn menu_scope(&self, t: Option<&Thread>) -> (String, Provider) {
+    pub(super) fn menu_scope(&self, t: Option<&Thread>) -> (String, Provider) {
         let st = self.core.lock();
         match t {
             Some(t) => (thread_dir(&st, t), t.provider),
@@ -107,7 +192,7 @@ impl App {
     }
 
     /// The popup for the `/` or `@` word at the cursor, unless it was dismissed or nothing matches.
-    fn menu(&self, ui: &Ui, t: Option<&Thread>, edit_id: egui::Id) -> Option<Menu> {
+    fn menu(&self, ui: &Ui, root: &str, skills: &[skills::Skill], edit_id: egui::Id) -> Option<Menu> {
         let dismissed = egui::Id::new("composer-menu-dismissed");
         let end = self.cursor(ui.ctx(), edit_id);
         let Some((trigger, start, query)) = token(&self.draft, end) else {
@@ -117,15 +202,13 @@ impl App {
         if ui.data(|d| d.get_temp::<usize>(dismissed)) == Some(start) {
             return None;
         }
-        let (root, provider) = self.menu_scope(t);
         let q = query.to_lowercase();
-        let ctx = ui.ctx().clone();
-        let wake = move || ctx.request_repaint();
         let rows = if trigger == '/' {
-            skill_rows(&skills::cached(&root, provider, wake), &q)
+            skill_rows(skills, &q)
         } else {
-            let dir = root.clone();
-            let files = FILES.get(&root, move || crate::graph::files(&dir), wake);
+            let dir = root.to_owned();
+            let ctx = ui.ctx().clone();
+            let files = FILES.get(root, move || crate::graph::files(&dir), move || ctx.request_repaint());
             // Filtering every indexed path is the costly part, so it is redone only when the query or the list changes.
             let (memo, key) = (egui::Id::new("composer-menu-memo"), format!("{q}\0{root}\0{:p}", Arc::as_ptr(&files)));
             match ui.data(|d| d.get_temp::<(String, Vec<Hit>)>(memo)).filter(|m| m.0 == key) {
@@ -164,19 +247,28 @@ impl App {
         if files.is_empty() {
             return;
         }
+        self.attach(ui.ctx(), t, edit_id, files);
+    }
+
+    fn pasted(&mut self, ui: &Ui, t: Option<&Thread>, edit_id: egui::Id) {
+        let files = std::mem::take(&mut *PASTED.lock().unwrap_or_else(|e| e.into_inner()));
+        if !files.is_empty() {
+            self.attach(ui.ctx(), t, edit_id, files);
+        }
+    }
+
+    /// Images become chips, anything else an `@` mention at the cursor.
+    fn attach(&mut self, ctx: &egui::Context, t: Option<&Thread>, edit_id: egui::Id, files: Vec<PathBuf>) {
         let root = self.menu_scope(t).0;
         for path in files {
             if is_image(&path) {
-                let mut imgs = images();
-                if !imgs.contains(&path) {
-                    imgs.push(path);
-                }
+                add_image(path);
                 continue;
             }
             let shown = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().into_owned();
-            let end = self.cursor(ui.ctx(), edit_id);
+            let end = self.cursor(ctx, edit_id);
             let lead = if self.draft.chars().take(end).last().is_none_or(char::is_whitespace) { "" } else { " " };
-            self.splice(ui.ctx(), edit_id, end, end, &format!("{lead}{}", file_reference(&shown)));
+            self.splice(ctx, edit_id, end, end, &format!("{lead}{}", file_reference(&shown)));
         }
     }
 
@@ -254,6 +346,7 @@ impl App {
         }
         if let Some(t) = t {
             self.continue_chip(ui, t);
+            self.plan_row(ui, t);
         }
         let mut edit_id = egui::Id::NULL;
         let mut shown = None;
@@ -265,7 +358,7 @@ impl App {
             .outer_margin(Margin { bottom: 16, ..Default::default() })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                edit_id = ui.make_persistent_id("composer-draft");
+                edit_id = draft_id();
                 // Ordinary typing can return to an unfocused draft without taking Escape from the app.
                 let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
                 let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
@@ -275,7 +368,10 @@ impl App {
                 }
                 let focused = ui.memory(|m| m.has_focus(edit_id));
                 let had_text_escape = self.escape_text_edit == Some(edit_id);
-                if let Some(m) = (focused || had_text_escape).then(|| self.menu(ui, t, edit_id)).flatten() {
+                let (root, provider) = self.menu_scope(t);
+                let ctx = ui.ctx().clone();
+                let skills = skills::cached(&root, provider, move || ctx.request_repaint());
+                if let Some(m) = (focused || had_text_escape).then(|| self.menu(ui, &root, &skills, edit_id)).flatten() {
                     let (up, down, pick, esc) = ui.input_mut(|i| {
                         (
                             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
@@ -312,10 +408,30 @@ impl App {
                     self.prompt_history(ui, t, edit_id);
                 }
                 self.image_chips(ui);
+                let names = skills.iter().map(|skill| skill.name.as_str()).collect();
+                let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
+                    let mut job = skill_layout(buf.as_str(), &names, false, p().text, width);
+                    job.keep_trailing_whitespace = true;
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
+                // A big paste becomes a chip in the draft; the full text comes back on send.
+                if !terminal_focused && ui.memory(|m| m.focused().is_none_or(|f| f == edit_id)) {
+                    ui.input_mut(|i| {
+                        for event in &mut i.events {
+                            if let egui::Event::Paste(text) = event
+                                && (text.chars().count() > 2000 || text.lines().count() > 40)
+                            {
+                                let chip = paste_chip(text, &self.pastes);
+                                self.pastes.insert(chip.clone(), std::mem::replace(text, chip));
+                            }
+                        }
+                    });
+                }
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
                     .hint_text(RichText::new("Describe the task").font(writing(15.0)).color(p().faint))
                     .font(writing(15.0))
+                    .layouter(&mut layouter)
                     .desired_rows(2)
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY);
@@ -323,7 +439,8 @@ impl App {
                 let edit_height = (ui.available_height() - footer_height - ui.spacing().item_spacing.y).clamp(0.0, 168.0);
                 egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit));
                 self.dropped(ui, t, edit_id);
-                shown = focused.then(|| self.menu(ui, t, edit_id)).flatten();
+                self.pasted(ui, t, edit_id);
+                shown = focused.then(|| self.menu(ui, &root, &skills, edit_id)).flatten();
                 if queue_on_enter {
                     self.send();
                 }
@@ -360,15 +477,45 @@ impl App {
                             keycap(ui, "⌘↵");
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let attach = ui.add(egui::Button::new(ico(icon::PAPERCLIP)).frame(false)).on_hover_text("Attach files or images");
+                            attach.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Attach files or images"));
+                            if attach.clicked()
+                                && let Some(paths) = rfd::FileDialog::new().set_title("Attach files or images").pick_files()
+                            {
+                                self.attach(ui.ctx(), t, edit_id, paths);
+                                self.focus_composer = true;
+                                ui.ctx().request_repaint();
+                            }
                             if let Some(t) = t {
-                                let st = self.core.lock();
-                                let label =
-                                    format!("{} · {}", model_label(&st, &t.model), effort_label(t.effort.as_deref().unwrap_or("default")));
-                                drop(st);
-                                ui.add(provider_logo(t.provider, 14.0));
-                                ui.add(egui::Label::new(tag(&label)).truncate())
-                                    .on_hover_text("Model and effort stay fixed for a thread, so its prompt cache keeps working");
+                                // The picker edits the draft's choice, so it borrows those fields for this thread and gives them back.
+                                let effort = t.effort.clone().filter(|e| t.provider.efforts().contains(&e.as_str())).unwrap_or_else(|| "high".into());
+                                let draft = (self.provider, std::mem::replace(&mut self.model, t.model.clone()), std::mem::replace(&mut self.effort, effort.clone()));
+                                self.provider = t.provider;
+                                ui.add_enabled_ui(!t.busy(), |ui| self.model_picker(ui)).response.on_disabled_hover_text("Change the model after this turn");
+                                let picked = (self.provider, std::mem::replace(&mut self.model, draft.1), std::mem::replace(&mut self.effort, draft.2));
+                                self.provider = draft.0;
+                                if (picked.0, picked.1.as_str(), picked.2.as_str()) != (t.provider, t.model.as_str(), effort.as_str()) {
+                                    // An untouched effort stays the provider's default rather than becoming the "high" shown for it.
+                                    let keep = t.effort.is_none() && picked.2 == effort;
+                                    self.core.set_model(&t.id, picked.0, &picked.1, (!keep).then_some(picked.2.as_str()));
+                                }
+                                if t.parent.is_none() {
+                                    let plan = ui.add_enabled_ui(!t.busy(), |ui| toggle_button(ui, icon::LIST_CHECKS, "Plan", t.scout));
+                                    if plan.inner.on_hover_text("Plan mode: read-only until you turn it off").clicked() {
+                                        self.core.set_plan_mode(&t.id, !t.scout);
+                                    }
+                                }
+                                if let Some(branch) = t.cwd.as_deref().and_then(|c| c.split("/.leo/worktrees/").nth(1)) {
+                                    ui.label(ico(icon::GIT_BRANCH).color(p().faint)).on_hover_text("This thread works in its own git worktree");
+                                    ui.add(egui::Label::new(tag(&format!("leo/{branch}"))).truncate());
+                                }
                             } else {
+                                if toggle_button(ui, icon::GIT_BRANCH, "Worktree", self.worktree)
+                                    .on_hover_text("Run this thread in its own git worktree and branch, so sessions don't collide")
+                                    .clicked()
+                                {
+                                    self.worktree = !self.worktree;
+                                }
                                 self.model_picker(ui);
                             }
                         });
@@ -446,10 +593,48 @@ impl App {
         });
     }
 
+    /// The agent's plan pinned above the composer: one line, a click shows every step.
+    fn plan_row(&mut self, ui: &mut Ui, t: &Thread) {
+        let Some((done, total)) = t.harness.progress() else { return };
+        let plan = &t.harness.plan;
+        let current = plan.iter().find(|s| s.status == StepStatus::Active).or_else(|| plan.iter().find(|s| s.status != StepStatus::Done));
+        let line = format!("Plan {done}/{total}{}", current.map(|s| format!(" · {}", s.text)).unwrap_or_default());
+        let key = format!("plan:{}", t.id);
+        let open = self.expanded.contains(&key);
+        let mut clicked = false;
+        card(p().tint).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let row = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().muted));
+                ui.add(egui::Label::new(RichText::new(line).color(p().muted)).truncate());
+            });
+            // The row is the top click target, so its labels never take the click.
+            clicked = row.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+            if open {
+                egui::ScrollArea::vertical().id_salt(("plan", &t.id)).max_height(160.0).min_scrolled_height(0.0).show(ui, |ui| {
+                    for step in plan {
+                        let (glyph, color) = match step.status {
+                            StepStatus::Done => (icon::CHECK, p().muted),
+                            StepStatus::Active => (icon::ARROW_RIGHT, if t.busy() { p().agent } else { p().text }),
+                            StepStatus::Pending => (icon::CIRCLE, p().text),
+                        };
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(ico(glyph).color(color));
+                            ui.add(egui::Label::new(RichText::new(&step.text).color(color)).wrap());
+                        });
+                    }
+                });
+            }
+        });
+        self.toggle_expanded(&key, clicked);
+    }
+
     /// Up in an empty composer recalls earlier prompts of this thread, Down goes forward.
     fn prompt_history(&mut self, ui: &mut Ui, t: &Thread, edit_id: egui::Id) {
         let at = ui.make_persistent_id(("prompt-history", &t.id));
-        let prompt = |back: usize| t.items.iter().rev().filter(|i| i.kind == Kind::User).nth(back - 1).map(|i| i.text.clone());
+        let prompt = |back: usize| t.items.iter().rev().filter(|i| i.kind == Kind::User && i.detail != crate::core::AUTO_DETAIL).nth(back - 1).map(|i| i.text.clone());
         let stored = ui.data(|d| d.get_temp::<usize>(at)).unwrap_or(0);
         let back = if stored > 0 && prompt(stored).is_some_and(|text| text == self.draft) { stored } else { 0 };
         let press = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
@@ -471,7 +656,7 @@ impl App {
         }
     }
 
-    fn queued_messages(&self, ui: &mut Ui, t: &Thread, height: f32) {
+    fn queued_messages(&mut self, ui: &mut Ui, t: &Thread, height: f32) {
         egui::ScrollArea::vertical().id_salt(("queued", &t.id)).max_height(height).min_scrolled_height(0.0).show(ui, |ui| {
             for (index, text) in t.queue.iter().enumerate() {
                 ui.push_id(index, |ui| {
@@ -491,14 +676,17 @@ impl App {
                                 ui.set_max_width((ui.available_width() - 28.0).max(0.0));
                                 ui.add(egui::Label::new(RichText::new(label).color(p().muted)).truncate());
                             });
-                            if ui.small_button("×").on_hover_text("Remove queued message").clicked()
-                                && self
-                                    .core
-                                    .lock()
-                                    .thread(&t.id)
-                                    .is_some_and(|current| current.turn == t.turn && current.queue.get(index) == Some(text))
-                            {
-                                self.core.unqueue(&t.id, index);
+                            let clicked = ui.small_button("×").on_hover_text("Back to the composer").clicked();
+                            if let Some((text, imgs)) = clicked.then(|| self.core.unqueue(&t.id, index, text)).flatten() {
+                                // An accidental Enter queues; × brings the message back so it can go out with Send now.
+                                self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
+                                let mut held = images();
+                                for path in imgs.into_iter().map(PathBuf::from) {
+                                    if !held.contains(&path) {
+                                        held.push(path);
+                                    }
+                                }
+                                self.focus_composer = true;
                             }
                         });
                     });
@@ -644,12 +832,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn big_pastes_become_chips_and_expand_on_send() {
+        let big = "line\n".repeat(1234);
+        let mut pastes = HashMap::new();
+        let first = paste_chip(&big, &pastes);
+        assert_eq!(first, "[Pasted 1,234 lines]");
+        pastes.insert(first.clone(), big.clone());
+        let second = paste_chip(&"x".repeat(2500), &pastes);
+        assert_eq!(second, "[Pasted 2,500 characters]");
+        pastes.insert(second.clone(), "x".repeat(2500));
+        assert_eq!(paste_chip(&big, &pastes), "[Pasted 1,234 lines #2]");
+        let draft = format!("see {first} and {second}");
+        assert_eq!(expand_pastes(&draft, &pastes), format!("see {big} and {}", "x".repeat(2500)));
+        assert_eq!(expand_pastes("[Pasted 1,234 line", &pastes), "[Pasted 1,234 line");
+    }
+
+    #[test]
     fn token_is_the_trigger_word_at_the_cursor() {
         assert_eq!(token("/co", 3), Some(('/', 0, "co".into())));
         assert_eq!(token("fix @src/ma", 11), Some(('@', 4, "src/ma".into())));
         assert_eq!(token("a/b", 3), None);
         assert_eq!(token("/compact next", 13), None);
         assert_eq!(token("héy @é", 6), Some(('@', 4, "é".into())));
+    }
+
+    #[test]
+    fn skill_spans_matches_whole_words_at_the_start_and_later() {
+        let names = HashSet::from(["compact", "plugin:review"]);
+        assert_eq!(skill_spans("/compact go", &names, false), vec![(0..8, true), (8..11, false)]);
+        assert_eq!(
+            skill_spans("é /plugin:review\n/compact", &names, false),
+            vec![(0..3, false), (3..17, true), (17..18, false), (18..26, true)]
+        );
+        assert_eq!(skill_spans("/retired /other", &names, true), vec![(0..8, true), (8..15, false)]);
+        assert_eq!(skill_spans("/retired /other", &names, false), vec![(0..15, false)]);
+    }
+
+    #[test]
+    fn skill_spans_keeps_paths_and_urls_plain() {
+        let names = HashSet::from(["usr", "compact"]);
+        for text in ["/usr/bin", "/compact/file", "https://example.com/compact", "//example.com/compact"] {
+            assert_eq!(skill_spans(text, &names, true), vec![(0..text.len(), false)]);
+        }
     }
 
     #[test]

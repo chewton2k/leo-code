@@ -1,9 +1,9 @@
 // Blocking file scans: never call from the UI thread.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -419,28 +419,9 @@ fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
-// Stdout of `cmd`, or None if it fails or outlives `wait` (then it is killed and its reader thread left to end on its own).
+// Stdout of `cmd`, or None if it fails or outlives `wait` (then its process group is killed).
 fn capped(mut cmd: Command, wait: Duration) -> Option<Vec<u8>> {
-    let mut c = cmd.stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
-    let mut out = c.stdout.take()?;
-    let rd = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        b
-    });
-    let end = Instant::now() + wait;
-    loop {
-        match c.try_wait() {
-            Ok(Some(s)) if s.success() => return rd.join().ok(),
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(2)),
-            Ok(None) => {
-                let _ = c.kill();
-                let _ = c.wait();
-                return None;
-            }
-            _ => return None,
-        }
-    }
+    crate::env::run_capped(&mut cmd, wait, usize::MAX).ok().filter(|r| r.0.success()).map(|r| r.1)
 }
 
 fn list(base: &Path) -> (Vec<String>, bool) {
@@ -581,7 +562,7 @@ pub fn files(root: &str) -> Vec<String> {
     with_index(root, |ix, _| ix.files.keys().cloned().collect())
 }
 
-pub fn outline(root: &str, path: &str) -> Result<Vec<Symbol>, String> {
+fn norm(path: &str) -> Result<String, String> {
     let mut parts: Vec<String> = Vec::new();
     for c in Path::new(path).components() {
         match c {
@@ -591,7 +572,11 @@ pub fn outline(root: &str, path: &str) -> Result<Vec<Symbol>, String> {
             _ => return Err(format!("{path}: must be a relative path inside the project")),
         }
     }
-    let rel = parts.join("/");
+    Ok(parts.join("/"))
+}
+
+pub fn outline(root: &str, path: &str) -> Result<Vec<Symbol>, String> {
+    let rel = norm(path)?;
     with_index(root, |ix, base| {
         let e = ix.files.get(&rel).ok_or_else(|| format!("{path}: not an indexed file (missing, ignored, symlink, binary or over 1 MB)"))?;
         Ok(make(base, e.syms.iter().map(|s| (rel.as_str(), s)).collect()))
@@ -868,6 +853,289 @@ pub fn relevant(root: &str, task: &str, limit: usize) -> Vec<(String, f32, Vec<S
             })
             .collect()
     })
+}
+
+pub struct Helper {
+    pub kind: &'static str,
+    pub name: String,
+    pub path: String,
+    pub line: usize,
+    pub files: usize,
+    pub doc: String,
+}
+
+/// Up to 5 non-test functions in `found` (from `relevant`) whose name or doc shares a word with `task` and that at least
+/// 3 other files mention, best first. The count is by name, so a common name inflates it: a hint, not a fact.
+pub fn helpers(root: &str, task: &str, found: &[(String, f32, Vec<Symbol>)]) -> Vec<Helper> {
+    let mut tw = words(task);
+    tw.sort();
+    tw.dedup();
+    with_index(root, |ix, base| {
+        let mut cands: Vec<(usize, Helper)> = Vec::new();
+        for s in found.iter().flat_map(|f| &f.2).filter(|s| matches!(s.kind, "fn" | "method") && s.name.len() >= 4 && !s.name.to_lowercase().contains("test") && !is_aside(&s.path)) {
+            if cands.iter().any(|(_, c)| c.name == s.name) {
+                continue;
+            }
+            let Some(y) = ix.files.get(&s.path).and_then(|e| e.syms.iter().find(|y| y.line as usize == s.line && &*y.name == s.name.as_str())) else { continue };
+            let doc = y.doc.as_deref().unwrap_or("");
+            let k = words(&s.name).into_iter().chain(words(doc)).filter(|w| tw.contains(w)).collect::<HashSet<_>>().len();
+            if k > 0 {
+                cands.push((k, Helper { kind: s.kind, name: s.name.clone(), path: s.path.clone(), line: s.line, files: 0, doc: doc.to_string() }));
+            }
+        }
+        cands.sort_by_key(|c| std::cmp::Reverse(c.0));
+        cands.truncate(5);
+        if cands.is_empty() {
+            return vec![];
+        }
+        let mut left = SCAN_BYTES;
+        for (p, e) in ix.files.iter().filter(|(_, e)| e.text && e.len > 0) {
+            if e.len > left {
+                continue;
+            }
+            left -= e.len;
+            let Ok(text) = fs::read_to_string(base.join(p)) else { continue };
+            for (_, c) in cands.iter_mut() {
+                if c.path != *p && text.contains(&c.name) && text.lines().any(|l| has_word(l, &c.name)) {
+                    c.files += 1;
+                }
+            }
+        }
+        cands.retain(|(_, c)| c.files >= 3);
+        let score = |c: &(usize, Helper)| c.0 as f32 * (c.1.files as f32).ln();
+        cands.sort_by(|a, b| score(b).total_cmp(&score(a)));
+        cands.into_iter().map(|c| c.1).collect()
+    })
+}
+
+const BODY_LINES: usize = 200;
+const MIN_BODY: usize = 30;
+const MIN_DUPE: usize = 40;
+
+/// A function and the sorted hashes of its body's identifiers, so two bodies compare by one merge.
+struct Func<'a> {
+    name: &'a str,
+    doc: &'a str,
+    kind: &'static str,
+    path: &'a str,
+    line: usize,
+    end: usize,
+    sig: String,
+    toks: Vec<u64>,
+}
+
+pub struct Match {
+    pub sym: Symbol,
+    pub score: f32,
+    pub why: Vec<String>,
+}
+
+pub struct Dupe {
+    pub a: Symbol,
+    pub b: Symbol,
+    pub score: f32,
+    pub tokens: usize,
+}
+
+fn sym_of(f: &Func) -> Symbol {
+    Symbol { name: f.name.into(), kind: f.kind, path: f.path.into(), line: f.line, signature: f.sig.clone() }
+}
+
+// Identifiers of 3+ characters outside comment lines and double-quoted strings; `dict` keeps their text for `why`.
+fn toks<'a>(lines: impl Iterator<Item = &'a str>, dict: &mut HashMap<u64, String>) -> Vec<u64> {
+    let mut v = Vec::new();
+    for l in lines.map(str::trim_start).filter(|l| !["//", "#", "* ", "*/", "/*", "--"].iter().any(|p| l.starts_with(p))) {
+        for code in l.split('"').step_by(2) {
+            for w in code.split(|c| !is_id(c)).filter(|w| w.len() >= 3 && !w.starts_with(|c: char| c.is_ascii_digit())) {
+                let mut h = DefaultHasher::new();
+                w.hash(&mut h);
+                let h = h.finish();
+                dict.entry(h).or_insert_with(|| w.to_string());
+                v.push(h);
+            }
+        }
+    }
+    v.sort_unstable();
+    v
+}
+
+// Calls `f` on each hash two sorted lists share, repeats counted: the multiset intersection.
+fn common(a: &[u64], b: &[u64], mut f: impl FnMut(u64)) {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                f(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+}
+
+fn jaccard(a: &[u64], b: &[u64]) -> f32 {
+    let mut n = 0;
+    common(a, b, |_| n += 1);
+    n as f32 / (a.len() + b.len() - n).max(1) as f32
+}
+
+// Functions of one file. A body runs to the next symbol at the same or lower indent (at most BODY_LINES);
+// a trailing `#[cfg(test)] mod` is left out.
+fn file_funcs<'a>(base: &Path, path: &'a str, e: &'a Entry, dict: &mut HashMap<u64, String>) -> Vec<Func<'a>> {
+    if !e.text || !e.syms.iter().any(|s| matches!(s.kind, "fn" | "method")) {
+        return vec![];
+    }
+    let Ok(text) = fs::read_to_string(base.join(path)) else { return vec![] };
+    let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+    let tests = lines.windows(2).position(|w| w[0].trim() == "#[cfg(test)]" && w[1].trim_start().starts_with("mod ")).map_or(usize::MAX, |i| i + 1);
+    let mut out = Vec::new();
+    for (i, s) in e.syms.iter().enumerate().filter(|(_, s)| matches!(s.kind, "fn" | "method")) {
+        let l = s.line as usize;
+        // The file may have moved on since it was indexed; a line that no longer holds the name is skipped.
+        let Some(head) = lines.get(l - 1).filter(|h| h.contains(&*s.name)) else { continue };
+        if l > tests {
+            continue;
+        }
+        let ind = indent_of(head);
+        let next = e.syms[i + 1..].iter().find(|n| lines.get(n.line as usize - 1).is_some_and(|h| indent_of(h) <= ind));
+        let end = next.map_or(lines.len(), |n| n.line as usize - 1).clamp(l, l - 1 + BODY_LINES);
+        out.push(Func { name: &s.name, doc: s.doc.as_deref().unwrap_or(""), kind: s.kind, path, line: l, end, sig: head.trim().chars().take(160).collect(), toks: toks(lines[l - 1..end].iter().copied(), dict) });
+    }
+    out
+}
+
+// Every non-test function in the index.
+// shortcut: tokens are rebuilt on each call (one read of the source), so a call costs like `refs`; cache them per file if that gets slow.
+fn bodies<'a>(ix: &'a Index, base: &Path, dict: &mut HashMap<u64, String>) -> Vec<Func<'a>> {
+    let (mut left, mut out) = (SCAN_BYTES, Vec::new());
+    for (p, e) in ix.files.iter().filter(|(p, e)| e.text && !is_aside(p)) {
+        if e.len <= left {
+            left -= e.len;
+            out.extend(file_funcs(base, p, e, dict));
+        }
+    }
+    out
+}
+
+fn intent_words(f: &Func) -> Vec<String> {
+    words(&format!("{} {} {}", f.name, f.doc, f.sig))
+}
+
+/// Functions that resemble `text` (a body, a signature or a description) or the function defined at `at`, best first.
+/// Intent is Jaccard over the words of name, doc line and signature. Body is Jaccard over identifier tokens, used when both sides have 30+.
+/// Tests and the query's own location are left out. `why` lists up to 5 shared words.
+pub fn similar(root: &str, text: &str, at: Option<(&str, usize)>, limit: usize) -> Result<Vec<Match>, String> {
+    let at = at.map(|(p, l)| norm(p).map(|p| (p, l))).transpose()?;
+    if at.is_none() && text.trim().is_empty() {
+        return Err("pass text or at".into());
+    }
+    with_index(root, |ix, base| -> Result<Vec<Match>, String> {
+        let mut dict = HashMap::new();
+        let (qt, qw, skip) = match &at {
+            Some((p, l)) => {
+                let (k, e) = ix.files.get_key_value(p).ok_or_else(|| format!("{p}: not an indexed file"))?;
+                let f = file_funcs(base, k, e, &mut dict).into_iter().find(|f| f.line == *l).ok_or_else(|| format!("{p}:{l}: no function is defined on that line"))?;
+                let w = intent_words(&f);
+                (f.toks, w, Some((p.as_str(), *l)))
+            }
+            None => (if text.contains(['(', '{', ';', '=']) { toks(text.lines(), &mut dict) } else { vec![] }, words(text), None),
+        };
+        let qw: HashSet<String> = qw.into_iter().collect();
+        let mut scored: Vec<(f32, Func)> = bodies(ix, base, &mut dict)
+            .into_iter()
+            .filter(|f| skip != Some((f.path, f.line)))
+            .map(|f| {
+                let fw: HashSet<String> = intent_words(&f).into_iter().collect();
+                let n = qw.intersection(&fw).count();
+                let intent = n as f32 / (qw.len() + fw.len() - n).max(1) as f32;
+                let body = if qt.len() >= MIN_BODY && f.toks.len() >= MIN_BODY { jaccard(&qt, &f.toks) } else { 0.0 };
+                (intent.max(body), f)
+            })
+            .filter(|s| s.0 >= 0.1)
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| (a.1.path, a.1.line).cmp(&(b.1.path, b.1.line))));
+        scored.truncate(limit);
+        Ok(scored
+            .into_iter()
+            .map(|(score, f)| {
+                let mut why = Vec::new();
+                common(&qt, &f.toks, |h| why.push(dict[&h].clone()));
+                why.extend(intent_words(&f).into_iter().filter(|w| qw.contains(w)));
+                why.sort();
+                why.dedup();
+                why.sort_by_key(|w| std::cmp::Reverse(w.len()));
+                why.truncate(5);
+                Match { sym: sym_of(&f), score, why }
+            })
+            .collect())
+    })
+}
+
+/// Pairs of non-test functions with 40+ tokens whose bodies score `min` or more, by size x score, at most 50.
+/// shortcut: all pairs with a size prune over the 5000 largest functions; index the tokens if that is too slow or too small.
+pub fn dupes(root: &str, min: f32) -> Vec<Dupe> {
+    with_index(root, |ix, base| {
+        let mut funcs: Vec<Func> = bodies(ix, base, &mut HashMap::new()).into_iter().filter(|f| f.toks.len() >= MIN_DUPE).collect();
+        funcs.sort_by_key(|f| f.toks.len());
+        funcs.drain(..funcs.len().saturating_sub(5000));
+        let mut out: Vec<(f32, Dupe)> = Vec::new();
+        for (i, a) in funcs.iter().enumerate() {
+            for b in &funcs[i + 1..] {
+                // Jaccard cannot beat the length ratio, and `b` only grows.
+                if (a.toks.len() as f32) < min * b.toks.len() as f32 {
+                    break;
+                }
+                if a.path == b.path && a.line <= b.end && b.line <= a.end {
+                    continue;
+                }
+                let score = jaccard(&a.toks, &b.toks);
+                if score >= min {
+                    out.push((a.toks.len() as f32 * score, Dupe { a: sym_of(a), b: sym_of(b), score, tokens: a.toks.len() }));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.0.total_cmp(&a.0));
+        out.into_iter().take(50).map(|d| d.1).collect()
+    })
+}
+
+/// For each new function `(path, line)` with 40+ tokens: its closest body outside the `skip` paths, when it scores `min` or more.
+/// The index of the function in `new` comes first.
+pub fn clones_of(root: &str, new: &[(String, usize)], min: f32, skip: &[String]) -> Vec<(usize, Match)> {
+    with_index(root, |ix, base| {
+        let mut dict = HashMap::new();
+        let mut qs = Vec::new();
+        for (i, (p, l)) in new.iter().enumerate().filter(|(_, (p, _))| !is_aside(p)) {
+            let Some((k, e)) = ix.files.get_key_value(p) else { continue };
+            qs.extend(file_funcs(base, k, e, &mut dict).into_iter().filter(|f| f.line == *l && f.toks.len() >= MIN_DUPE).map(|f| (i, f)));
+        }
+        if qs.is_empty() {
+            return vec![];
+        }
+        let all = bodies(ix, base, &mut dict);
+        qs.into_iter()
+            .filter_map(|(i, q)| {
+                let (score, g) = all.iter().filter(|g| !skip.iter().any(|p| p.as_str() == g.path)).map(|g| (jaccard(&q.toks, &g.toks), g)).max_by(|a, b| a.0.total_cmp(&b.0))?;
+                (score >= min).then(|| (i, Match { sym: sym_of(g), score, why: vec![] }))
+            })
+            .collect()
+    })
+}
+
+/// Symbols `new` (the text of `path`) defines that `old` does not, by name. Docs and data files give none.
+pub fn added(path: &str, old: &str, new: &str) -> Vec<Symbol> {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let ext = name.rsplit_once('.').map_or("", |x| x.1);
+    let (old, new) = (old.trim_start_matches('\u{feff}'), new.trim_start_matches('\u{feff}'));
+    let had: HashSet<Box<str>> = extract(ext, old).into_iter().map(|s| s.name).collect();
+    let lines: Vec<&str> = new.lines().collect();
+    extract(ext, new)
+        .into_iter()
+        .filter(|s| !matches!(s.kind, "key" | "heading") && !had.contains(&s.name))
+        .map(|s| Symbol { name: s.name.to_string(), kind: s.kind, path: path.into(), line: s.line as usize, signature: lines.get(s.line as usize - 1).map_or(String::new(), |l| l.trim().chars().take(160).collect()) })
+        .collect()
 }
 
 pub fn repo_map(root: &str, budget_chars: usize) -> String {
@@ -1262,6 +1530,60 @@ mod tests {
     }
 
     #[test]
+    fn reuse_eval_finds_the_existing_helper() {
+        // (helper, its file, its doc line, a renamed clone nobody calls, a task that needs the helper without naming it)
+        const CASES: [(&str, &str, &str, &str, &str); 12] = [
+            ("run_with_timeout", "proc_timeout", "Run a command and kill it when the time limit passes.", "kill_child", "Kill a stuck command after a time limit and report what it printed"),
+            ("clip", "text_clip", "Truncate a string to a byte budget without splitting a character.", "shorten_title", "Shorten the title to a byte budget so a character is never cut in half"),
+            ("split_words", "word_split", "Break an identifier into lowercase words on camel case and underscores.", "lowercase_parts", "Turn a camel case name into lowercase pieces for matching"),
+            ("atomic_write", "atomic_write", "Write a file through a temporary sibling and rename it into place.", "save_settings", "Save the settings file safely through a temporary copy that is renamed afterwards"),
+            ("backoff_delay", "retry_backoff", "Delay in milliseconds before retry attempt n, doubling each round up to a cap.", "retry_later", "Wait longer before every retry attempt, doubling the pause up to a ceiling"),
+            ("parse_version", "version_parse", "Read a dotted release number into major, minor and patch parts.", "release_notes", "Split the release number into major and minor and patch pieces"),
+            ("path_inside", "path_inside", "True when a path stays within a root directory once dots are resolved.", "root_of", "Reject a path that escapes the project root directory using parent dots"),
+            ("human_bytes", "byte_format", "Format a size in bytes as KB, MB or GB for display.", "status_label", "Display a size in bytes as a short label for the status bar"),
+            ("sort_dedup", "list_dedup", "Sort a list and drop repeated entries in place.", "sort_keys", "Remove repeated entries from the list after sorting it"),
+            ("now_ms", "clock_ms", "Milliseconds since the unix epoch, read from the system clock.", "stamp_record", "Stamp every record with the milliseconds since epoch from the system clock"),
+            ("escape_shell", "shell_quote", "Quote a word so a POSIX shell reads it as one argument.", "wrap_text", "Wrap user text in quotes so the shell treats it as a single argument"),
+            ("read_json_lines", "json_lines", "Read a JSON lines log, skipping blank and corrupt lines.", "load_transcript", "Load the json transcript from disk, skipping blank or corrupt lines"),
+        ];
+        let mut files: Vec<(String, String)> = Vec::new();
+        for (i, (name, file, doc, decoy, _)) in CASES.iter().enumerate() {
+            files.push((format!("src/util/{file}.rs"), format!("/// {doc}\npub fn {name}(x: &str) -> usize {{ x.len() }}\n")));
+            files.push((format!("src/legacy/old{i}.rs"), format!("fn {decoy}(x: &str) -> usize {{ x.len() }}\n")));
+            for k in 0..4 {
+                files.push((format!("src/app/c{i}_{k}.rs"), format!("fn go_{i}_{k}() {{ {name}(\"x\"); }}\n")));
+            }
+        }
+        let t = Tmp::new(&files.iter().map(|f| (f.0.as_str(), f.1.as_str())).collect::<Vec<_>>());
+        let (mut top5, mut hinted, mut mrr) = (0, 0, 0.0);
+        for (name, file, _, decoy, task) in CASES {
+            let found = relevant(t.root(), task, 8);
+            let rank = found.iter().position(|f| f.0 == format!("src/util/{file}.rs"));
+            top5 += rank.is_some_and(|r| r < 5) as usize;
+            mrr += rank.map_or(0.0, |r| 1.0 / (r + 1) as f64);
+            let hint = helpers(t.root(), task, &found);
+            hinted += hint.iter().any(|h| h.name == name) as usize;
+            assert!(hint.len() <= 5 && hint.iter().all(|h| h.files >= 3 && h.name != decoy), "{task}: only a helper other files use is a hint, never a clone nobody calls");
+        }
+        let (n, mrr) = (CASES.len(), mrr / CASES.len() as f64);
+        println!("reuse eval: recall@5 {top5}/{n}, MRR {mrr:.2}, helper hint {hinted}/{n}");
+        assert!(top5 >= 11 && hinted >= 10 && mrr >= 0.7, "recall@5 {top5}/{n}, MRR {mrr:.2}, helper hint {hinted}/{n}");
+    }
+
+    #[test]
+    fn helper_hints_need_fan_in_and_skip_tests() {
+        let t = Tmp::new(&[
+            ("src/a.rs", "/// Clip a label to a width.\npub fn clip_label() {}\n/// Clip a title to a width.\npub fn clip_title() {}\npub fn clip_test_case() {}\n"),
+            ("src/b.rs", "fn one() { clip_label(); clip_test_case(); }\n"),
+            ("src/c.rs", "fn two() { clip_label(); clip_test_case(); }\n"),
+            ("src/d.rs", "fn three() { clip_label(); clip_title(); clip_test_case(); }\n"),
+        ]);
+        let found = relevant(t.root(), "clip a label to a width", 8);
+        let got: Vec<_> = helpers(t.root(), "clip a label to a width", &found).iter().map(|h| (h.name.clone(), h.files, h.doc.clone())).collect();
+        assert_eq!(got, [("clip_label".to_string(), 3, "Clip a label to a width.".to_string())], "clip_title has one user and clip_test_case is a test");
+    }
+
+    #[test]
     fn repo_map_respects_budget() {
         let files: Vec<(String, String)> = (0..30).map(|i| (format!("src/m{i}.rs"), format!("fn item_{i}() {{}}\nstruct S{i};\n"))).collect();
         let t = Tmp::new(&files.iter().map(|f| (f.0.as_str(), f.1.as_str())).collect::<Vec<_>>());
@@ -1277,5 +1599,50 @@ mod tests {
         let t = Tmp::new(&files.iter().map(|f| (f.0.as_str(), f.1.as_str())).collect::<Vec<_>>());
         let m = repo_map(t.root(), 4000);
         assert!(m.len() <= 4000 && m.contains(" fn f") && m.contains("more files"), "{m}");
+    }
+
+    const CAPPED: &str = "fn capped(mut cmd: Command, wait: Duration) -> Option<Vec<u8>> {\n    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;\n    let mut out = child.stdout.take()?;\n    let reader = std::thread::spawn(move || {\n        let mut buf = Vec::new();\n        let _ = out.read_to_end(&mut buf);\n        buf\n    });\n    let end = Instant::now() + wait;\n    loop {\n        match child.try_wait() {\n            Ok(Some(s)) if s.success() => return reader.join().ok(),\n            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(2)),\n            Ok(None) => {\n                let _ = child.kill();\n                let _ = child.wait();\n                return None;\n            }\n            _ => return None,\n        }\n    }\n}\n";
+    const CLIP: &str = "fn clip(s: &str, n: usize) -> &str {\n    let mut cut = n.min(s.len());\n    while cut > 0 && !s.is_char_boundary(cut) {\n        cut -= 1;\n    }\n    &s[..cut]\n}\n";
+
+    // `capped` in a.rs, a renamed clone in c.rs, a short unrelated fn, and a copy under tests/.
+    fn clone_fixture() -> Tmp {
+        let renamed = CAPPED.replace("buf", "bytes").replace("capped", "kill_after");
+        let in_tests = CAPPED.replace("capped", "in_tests");
+        Tmp::new(&[("a.rs", CAPPED), ("b.rs", CLIP), ("c.rs", renamed.as_str()), ("tests/e.rs", in_tests.as_str())])
+    }
+
+    #[test]
+    fn similar_ranks_a_renamed_clone_first_and_skips_the_query_and_tests() {
+        let t = clone_fixture();
+        let r = similar(t.root(), "", Some(("a.rs", 1)), 5).unwrap();
+        assert_eq!(r[0].sym.name, "kill_after");
+        assert!(r[0].score > 0.8 && r[0].why.iter().any(|w| w == "read_to_end"), "{} {:?}", r[0].score, r[0].why);
+        assert!(r.iter().all(|m| m.sym.name != "capped" && m.sym.name != "in_tests"));
+        let r = similar(t.root(), CAPPED, None, 5).unwrap();
+        assert_eq!((r[0].sym.name.as_str(), r[1].sym.name.as_str()), ("capped", "kill_after"));
+        assert!(r[0].score > 0.99);
+        assert!(similar(t.root(), "", None, 5).is_err() && similar(t.root(), "", Some(("a.rs", 2)), 5).is_err());
+    }
+
+    #[test]
+    fn dupes_finds_a_planted_pair_and_clones_of_honours_the_skip_list() {
+        let t = clone_fixture();
+        let d = dupes(t.root(), 0.8);
+        assert_eq!(d.len(), 1);
+        let mut names = [d[0].a.name.as_str(), d[0].b.name.as_str()];
+        names.sort();
+        assert_eq!(names, ["capped", "kill_after"]);
+        assert!(dupes(t.root(), 1.0).is_empty());
+        let new = [("c.rs".to_string(), 1)];
+        let hit = clones_of(t.root(), &new, 0.8, &["c.rs".to_string()]);
+        assert_eq!((hit.len(), hit[0].0, hit[0].1.sym.name.as_str()), (1, 0, "capped"));
+        assert!(clones_of(t.root(), &new, 0.8, &["c.rs".to_string(), "a.rs".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn added_lists_names_the_old_text_lacked() {
+        let a = added("src/x.rs", "fn one() {}\nfn two() {}\n", "fn one() {}\nfn three() {}\n");
+        assert_eq!(a.iter().map(|s| (s.name.as_str(), s.line)).collect::<Vec<_>>(), [("three", 2)]);
+        assert!(added("x.md", "", "# Title\n").is_empty());
     }
 }

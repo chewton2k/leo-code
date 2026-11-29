@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::unix::{fs::{OpenOptionsExt, PermissionsExt}, process::CommandExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 const DIFF_CAP: usize = 1 << 20;
 const PREVIEW_CAP: u64 = 64 * 1024;
@@ -50,10 +50,11 @@ pub fn can_auto_stage_or_commit(cwd: &str) -> bool {
 
 /// Run Git with a deadline.
 fn git_timed(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String> {
-    git_timed_at(cwd, args, limit, None)
+    git_timed_at(cwd, args, limit, None, None)
 }
 
-fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path>) -> Result<String, String> {
+/// `index` replaces the repository's index file, so the person's staging area is never read or written.
+fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path>, index: Option<&Path>) -> Result<String, String> {
     let (&subcommand, args) = args.split_first().ok_or("Missing Git subcommand")?;
     let mut command = Command::new("git");
     command.args(["--no-optional-locks", "--literal-pathspecs", "-c", "core.quotePath=false"]).env("GIT_TERMINAL_PROMPT", "0");
@@ -67,70 +68,40 @@ fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path
     if let Some(git_dir) = git_dir {
         command.arg("--git-dir").arg(git_dir).args(["--work-tree", cwd]);
     }
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
     command.arg(subcommand);
     if subcommand == "diff" {
         command.args(["--no-ext-diff", "--no-textconv"]);
     }
     command.args(args);
     let output = timed(command, cwd, &format!("git {subcommand}"), limit, (subcommand == "diff").then_some(DIFF_CAP))?;
-    if subcommand == "status" && args.contains(&"-z") {
-        // The Changes panel stores paths as UTF-8. A lossy path could select a different file.
-        return String::from_utf8(output).map_err(|_| "git status contains a filename that is not UTF-8".into());
+    if matches!(subcommand, "status" | "diff-tree") && args.contains(&"-z") {
+        // A lossy path could select a different file.
+        return String::from_utf8(output).map_err(|_| format!("git {subcommand} contains a filename that is not UTF-8"));
     }
     Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
 fn timed(mut command: Command, cwd: &str, label: &str, limit: Duration, cap: Option<usize>) -> Result<Vec<u8>, String> {
-    let mut child = command
-        .current_dir(cwd)
-        .env("PATH", crate::env::login_path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("{label}: {e}"))?;
-    let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let reader = cap.map(|cap| {
-            let mut stdout = child.stdout.take().unwrap();
-            std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
-                let mut bytes = Vec::new();
-                stdout.by_ref().take(cap as u64).read_to_end(&mut bytes)?;
-                std::io::copy(&mut stdout, &mut std::io::sink())?;
-                if bytes.len() == cap && !bytes.ends_with(b"\n") {
-                    bytes.truncate(bytes.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1));
-                }
-                Ok(bytes)
-            })
-        });
-        let result = child.wait_with_output().and_then(|mut out| {
-            if let Some(reader) = reader {
-                out.stdout = reader.join().map_err(|_| std::io::Error::other("output reader failed"))??;
-            }
-            Ok(out)
-        });
-        let _ = tx.send(result);
-    });
-    match rx.recv_timeout(limit) {
-        Ok(Ok(out)) if out.status.success() => Ok(out.stdout),
-        Ok(Ok(out)) => {
-            let error = String::from_utf8_lossy(&out.stderr);
-            let missing = matches!(label, "git config" | "git rev-parse") && out.status.code() == Some(1);
-            if error.trim().is_empty() && !missing {
-                return Err(format!("{label}: {}", out.status));
-            }
-            Err(error.trim().to_string())
+    command.current_dir(cwd).env("PATH", crate::env::login_path());
+    let (status, mut stdout, stderr) = crate::env::run_capped(&mut command, limit, cap.unwrap_or(usize::MAX)).map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => format!("{label} took longer than {} s", limit.as_secs()),
+        _ => format!("{label}: {e}"),
+    })?;
+    if status.success() {
+        if cap == Some(stdout.len()) && !stdout.ends_with(b"\n") {
+            stdout.truncate(stdout.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1));
         }
-        Ok(Err(e)) => Err(format!("{label}: {e}")),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            let _ = rx.recv_timeout(Duration::from_millis(100));
-            Err(format!("{label} took longer than {} s", limit.as_secs()))
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!("{label}: output collector stopped")),
+        return Ok(stdout);
     }
+    let error = String::from_utf8_lossy(&stderr);
+    let missing = matches!(label, "git config" | "git rev-parse") && status.code() == Some(1);
+    if error.trim().is_empty() && !missing {
+        return Err(format!("{label}: {status}"));
+    }
+    Err(error.trim().to_string())
 }
 
 /// Working-tree changes against HEAD, untracked files included as additions.
@@ -346,9 +317,9 @@ pub(crate) fn worktree_git_dir(repo: &str, path: &str) -> Result<PathBuf, String
 /// (uncommitted paths incl. untracked, commits not reachable from the repo's HEAD) in a worktree.
 pub fn worktree_counts(repo: &str, path: &str) -> Result<(usize, usize), String> {
     let git_dir = worktree_git_dir(repo, path)?;
-    let dirty = git_timed_at(path, &["status", "--porcelain", "--untracked-files=all"], READ_TIMEOUT, Some(&git_dir))?.lines().count();
+    let dirty = git_timed_at(path, &["status", "--porcelain", "--untracked-files=all"], READ_TIMEOUT, Some(&git_dir), None)?.lines().count();
     let base = git_timed(repo, &["rev-parse", "HEAD"], READ_TIMEOUT)?;
-    let ahead = git_timed_at(path, &["rev-list", "--count", &format!("{}..HEAD", base.trim())], READ_TIMEOUT, Some(&git_dir))?;
+    let ahead = git_timed_at(path, &["rev-list", "--count", &format!("{}..HEAD", base.trim())], READ_TIMEOUT, Some(&git_dir), None)?;
     Ok((dirty, ahead.trim().parse().map_err(|_| format!("unreadable commit count {ahead:?}"))?))
 }
 
@@ -363,6 +334,185 @@ pub fn create_pr(cwd: &str) -> Result<String, String> {
     command.args(["pr", "create", "--fill"]).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0");
     let out = timed(command, cwd, "gh pr create", ACTION_TIMEOUT, None)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// The merge base of HEAD with the default branch: origin/HEAD, else main, else master.
+pub fn merge_base(cwd: &str) -> Result<String, String> {
+    let base = ["origin/HEAD", "main", "master"]
+        .into_iter()
+        .find(|b| git_timed(cwd, &["rev-parse", "--verify", "-q", &format!("{b}^{{commit}}")], READ_TIMEOUT).is_ok())
+        .ok_or("no origin/HEAD, main or master branch")?;
+    git_timed(cwd, &["merge-base", "HEAD", base], READ_TIMEOUT).map(|s| s.trim().to_string())
+}
+
+/// A private index file in a temporary directory that is removed on drop.
+struct TempIndex(PathBuf);
+
+impl TempIndex {
+    fn new() -> Result<Self, String> {
+        let dir = std::env::temp_dir().join(format!("leo-index-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).map_err(|e| format!("temporary index: {e}"))?;
+        Ok(Self(dir))
+    }
+
+    fn file(&self) -> PathBuf {
+        self.0.join("index")
+    }
+}
+
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+/// `cwd` when it is the top folder of a Git work tree; Git names paths relative to it.
+/// shortcut: a folder inside a larger repository gets no undo, since a restore would reach files outside it
+/// and threads elsewhere in that repository; limit snapshots to a pathspec if such projects need undo.
+fn toplevel(cwd: &str, deadline: Instant) -> Result<String, String> {
+    let prefix = git_timed(cwd, &["rev-parse", "--show-prefix"], left(deadline))?;
+    if !prefix.trim().is_empty() {
+        return Err("undo needs the folder to be the top of its Git repository".into());
+    }
+    Ok(cwd.to_string())
+}
+
+/// A tree of every tracked and every unignored file in `root`, built in `index`.
+fn write_tree(root: &str, index: &Path, deadline: Instant) -> Result<String, String> {
+    let run = |args: &[&str]| git_timed_at(root, args, left(deadline), None, Some(index));
+    // A copy of the person's index keeps tracked files that .gitignore matches and its stat cache, so
+    // unchanged files are not hashed again; HEAD is the fallback.
+    let real = git_timed(root, &["rev-parse", "--git-path", "index"], left(deadline))?;
+    if std::fs::copy(Path::new(root).join(real.trim()), index).is_err() {
+        match git_timed(root, &["rev-parse", "--verify", "-q", "HEAD"], left(deadline)) {
+            Ok(_) => {
+                run(&["read-tree", "HEAD"])?;
+            }
+            Err(e) if e.is_empty() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    run(&["add", "-A"])?;
+    run(&["write-tree"]).map(|s| s.trim().to_string())
+}
+
+/// The folder's files now as a Git tree id, for undo; the person's index is untouched.
+pub fn snapshot(cwd: &str, limit: Duration) -> Result<String, String> {
+    let deadline = Instant::now() + limit;
+    let root = toplevel(cwd, deadline)?;
+    write_tree(&root, &TempIndex::new()?.file(), deadline)
+}
+
+/// (tree, unix seconds it was taken) of a stored snapshot; old ones are a bare tree id.
+fn split_snap(snap: &str) -> (&str, Option<i64>) {
+    snap.split_once('@').map_or((snap, None), |(tree, at)| (tree, at.parse().ok()))
+}
+
+/// The next `refs/leo/undo/<key>/<n>` number, and the commit of the old single `refs/leo/undo/<key>` ref
+/// (it blocks a directory of that name), from `for-each-ref --format='%(refname) %(objectname)'` lines.
+fn next_undo(listing: &str, key: &str) -> (u32, Option<String>) {
+    let base = format!("refs/leo/undo/{key}");
+    let n = listing.lines().filter_map(|l| l.strip_prefix(&base)?.strip_prefix('/')?.split(' ').next()?.parse::<u32>().ok()).max();
+    let legacy = listing.lines().find_map(|l| l.strip_prefix(&base)?.strip_prefix(' ')).map(str::to_owned);
+    (n.unwrap_or(0) + 1, legacy)
+}
+
+/// The tree of the newest `refs/leo/undo/<key>/<n>`, from the same listing.
+fn latest_undo(listing: &str, key: &str) -> Option<String> {
+    let base = format!("refs/leo/undo/{key}/");
+    let numbered = listing.lines().filter_map(|l| {
+        let (n, tree) = l.strip_prefix(&base)?.split_once(' ')?;
+        Some((n.parse::<u32>().ok()?, tree))
+    });
+    numbered.max_by_key(|(n, _)| *n).map(|(_, tree)| tree.to_owned())
+}
+
+/// Paths that differ between two trees; `added` keeps only those missing from `old`.
+fn tree_changes(root: &str, old: &str, new: &str, added: bool, deadline: Instant) -> Result<Vec<String>, String> {
+    // diff-tree, not diff: no rename pairing (a renamed file must count as added) and no output cap.
+    let mut args = vec!["diff-tree", "-r", "--no-renames", "--name-only", "-z"];
+    if added {
+        args.push("--diff-filter=A");
+    }
+    args.extend([old, new]);
+    Ok(git_timed(root, &args, left(deadline))?.split_terminator('\0').map(str::to_owned).collect())
+}
+
+/// (root, index holding the current files, their tree), once `snap` is known to still exist.
+fn current(cwd: &str, snap: &str, deadline: Instant) -> Result<(String, TempIndex, String), String> {
+    let root = toplevel(cwd, deadline)?;
+    let snap = split_snap(snap).0;
+    let gone = || "the snapshot for this message is gone from Git".to_string();
+    if snap.is_empty() || !snap.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(gone());
+    }
+    git_timed(&root, &["cat-file", "-e", &format!("{snap}^{{tree}}")], left(deadline)).map_err(|_| gone())?;
+    let index = TempIndex::new()?;
+    let now = write_tree(&root, &index.file(), deadline)?;
+    Ok((root, index, now))
+}
+
+/// How many files putting the folder back to `snap` would change.
+pub fn undo_count(cwd: &str, snap: &str) -> Result<usize, String> {
+    let deadline = Instant::now() + ACTION_TIMEOUT;
+    let (root, _index, now) = current(cwd, snap, deadline)?;
+    Ok(tree_changes(&root, split_snap(snap).0, &now, false, deadline)?.len())
+}
+
+/// Put the folder's files back to tree `snap`: files added since are deleted, changed or deleted ones
+/// rewritten, ignored files left alone. The files before are kept at a new `refs/leo/undo/<key>/<n>`.
+/// shortcut: an added file older than the snapshot is kept (it was ignored then), so a file the agent only renamed is kept too.
+/// Returns (files changed, work tree root, ref of the files before).
+pub fn restore(cwd: &str, snap: &str, key: &str) -> Result<(usize, String, String), String> {
+    restore_checked(cwd, snap, key, None)
+}
+
+fn restore_checked(cwd: &str, snap: &str, key: &str, expected: Option<&str>) -> Result<(usize, String, String), String> {
+    let deadline = Instant::now() + ACTION_TIMEOUT;
+    let (root, index, now) = current(cwd, snap, deadline)?;
+    if expected.is_some_and(|tree| tree != now) {
+        return Err("the folder changed after the undo; use the saved Git ref to recover specific files".into());
+    }
+    let (snap, at) = split_snap(snap);
+    let changed = tree_changes(&root, snap, &now, false, deadline)?;
+    let added = tree_changes(&root, snap, &now, true, deadline)?;
+    let listing = git_timed(&root, &["for-each-ref", "--format=%(refname) %(objectname)", &format!("refs/leo/undo/{key}")], left(deadline))?;
+    let (mut n, legacy) = next_undo(&listing, key);
+    if let Some(old) = legacy {
+        git_timed(&root, &["update-ref", "-d", &format!("refs/leo/undo/{key}")], left(deadline))?;
+        git_timed(&root, &["update-ref", &format!("refs/leo/undo/{key}/{n}"), &old], left(deadline))?;
+        n += 1;
+    }
+    let saved = format!("refs/leo/undo/{key}/{n}");
+    git_timed(&root, &["update-ref", &saved, &now], left(deadline))?;
+    // One-way merge onto the index of the current files keeps their stat data, so unchanged files are not rewritten.
+    git_timed_at(&root, &["read-tree", "-m", snap], left(deadline), None, Some(&index.file()))?;
+    for path in &added {
+        let path = Path::new(&root).join(path);
+        let older = |at: i64| {
+            let m = std::fs::symlink_metadata(&path).and_then(|m| m.modified()).ok();
+            m.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).is_some_and(|d| (d.as_secs() as i64) < at)
+        };
+        if at.is_some_and(older) {
+            continue;
+        }
+        // remove_file only: an added path can be a nested repository's directory.
+        let _ = std::fs::remove_file(path);
+    }
+    git_timed_at(&root, &["checkout-index", "-a", "-f"], left(deadline), None, Some(&index.file()))?;
+    Ok((changed.len(), root, saved))
+}
+
+/// Put the folder back to the files the newest undo replaced; the files before are kept at a new ref.
+/// Same return as `restore`.
+pub fn redo(cwd: &str, key: &str, expected: &str) -> Result<(usize, String, String), String> {
+    let root = toplevel(cwd, Instant::now() + ACTION_TIMEOUT)?;
+    let listing = git_timed(&root, &["for-each-ref", "--format=%(refname) %(objectname)", &format!("refs/leo/undo/{key}")], ACTION_TIMEOUT)?;
+    restore_checked(cwd, &latest_undo(&listing, key).ok_or("nothing to redo")?, key, Some(expected))
 }
 
 #[cfg(test)]
@@ -463,6 +613,97 @@ mod tests {
         assert!(summary.ends_with(" update"));
         assert_eq!(git(d, &["show", &format!("HEAD:{unusual}")]).unwrap(), "new\n");
         assert_eq!(changes(d).unwrap().iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["other.txt"]);
+    }
+
+    #[test]
+    fn undo_restores_files_and_leaves_ignored_files_and_the_index_alone() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let d = dir.to_str().unwrap();
+        let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).unwrap();
+        let read = |path: &str| std::fs::read_to_string(dir.join(path)).unwrap();
+        for (path, text) in [(".gitignore", "*.log\n"), ("keep.txt", "keep\n"), ("gone.txt", "gone\n"), ("old.txt", "old\n"), ("forced.log", "tracked\n")] {
+            write(path, text);
+        }
+        git(d, &["add", "-A"]).unwrap();
+        git(d, &["add", "-f", "forced.log"]).unwrap();
+        git(d, &["commit", "-qm", "init"]).unwrap();
+        write("untracked.txt", "before\n");
+        write("debug.log", "before\n");
+        write("staged.txt", "staged\n");
+        git(d, &["add", "staged.txt"]).unwrap();
+        let index = std::fs::read(dir.join(".git/index")).unwrap();
+        let snap = snapshot(d, READ_TIMEOUT).unwrap();
+        write("keep.txt", "changed\n");
+        std::fs::remove_file(dir.join("gone.txt")).unwrap();
+        std::fs::rename(dir.join("old.txt"), dir.join("renamed.txt")).unwrap();
+        std::fs::create_dir(dir.join("new")).unwrap();
+        write("new/file.txt", "new\n");
+        write("debug.log", "after\n");
+        write("forced.log", "agent\n");
+        // keep.txt, gone.txt, old.txt, renamed.txt, new/file.txt, forced.log
+        assert_eq!(undo_count(d, &snap), Ok(6));
+        assert_eq!(restore(d, &snap, "t1").map(|(n, _, r)| (n, r)), Ok((6, "refs/leo/undo/t1/1".into())));
+        for (path, text) in [("keep.txt", "keep\n"), ("gone.txt", "gone\n"), ("old.txt", "old\n"), ("forced.log", "tracked\n"), ("untracked.txt", "before\n"), ("staged.txt", "staged\n")] {
+            assert_eq!(read(path), text, "{path}");
+        }
+        assert!(!dir.join("new/file.txt").exists() && !dir.join("renamed.txt").exists());
+        assert_eq!(read("debug.log"), "after\n", "ignored files are not restored");
+        assert_eq!(std::fs::read(dir.join(".git/index")).unwrap(), index, "the person's index is untouched");
+        assert_eq!(undo_count(d, &snap), Ok(0));
+        let saved = git(d, &["rev-parse", "refs/leo/undo/t1/1"]).unwrap();
+        assert_eq!(git(d, &["show", &format!("{}:keep.txt", saved.trim())]).unwrap(), "changed\n");
+        assert!(restore(d, &"0".repeat(40), "t1").is_err());
+        // A file ignored at the snapshot, older than it and un-ignored since, survives; the second undo keeps a second ref.
+        write(".gitignore", "*.log\n*.dat\n");
+        write("late.dat", "before\n");
+        let old = std::time::SystemTime::now() - Duration::from_secs(100);
+        std::fs::File::options().write(true).open(dir.join("late.dat")).unwrap().set_modified(old).unwrap();
+        let snap2 = format!("{}@{}", snapshot(d, READ_TIMEOUT).unwrap(), crate::core::unix_now());
+        write(".gitignore", "*.log\n");
+        write("agent.txt", "new\n");
+        assert_eq!(restore(d, &snap2, "t1").map(|(n, _, r)| (n, r)), Ok((3, "refs/leo/undo/t1/2".into())));
+        assert_eq!((read("late.dat"), read(".gitignore")), ("before\n".into(), "*.log\n*.dat\n".into()));
+        assert!(!dir.join("agent.txt").exists());
+        assert_eq!(git(d, &["for-each-ref", "--format=%(refname)", "refs/leo/undo/t1"]).unwrap().lines().count(), 2);
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        assert!(snapshot(dir.join("sub").to_str().unwrap(), READ_TIMEOUT).is_err(), "a subfolder would restore files outside it");
+    }
+
+    #[test]
+    fn redo_returns_the_files_an_undo_replaced() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let d = dir.to_str().unwrap();
+        let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).unwrap();
+        let read = |path: &str| std::fs::read_to_string(dir.join(path)).unwrap();
+        write("a.txt", "one\n");
+        git(d, &["add", "-A"]).unwrap();
+        git(d, &["commit", "-qm", "init"]).unwrap();
+        assert!(redo(d, "t1", "unused").is_err(), "nothing was undone yet");
+        let snap = snapshot(d, READ_TIMEOUT).unwrap();
+        write("a.txt", "two\n");
+        write("b.txt", "new\n");
+        restore(d, &snap, "t1").unwrap();
+        assert_eq!((read("a.txt"), dir.join("b.txt").exists()), ("one\n".into(), false));
+        let after_undo = snapshot(d, READ_TIMEOUT).unwrap();
+        write("later.txt", "keep this\n");
+        assert!(redo(d, "t1", &after_undo).unwrap_err().contains("changed after the undo"));
+        assert_eq!(read("later.txt"), "keep this\n");
+        std::fs::remove_file(dir.join("later.txt")).unwrap();
+        assert_eq!(redo(d, "t1", &after_undo).map(|(n, _, r)| (n, r)), Ok((2, "refs/leo/undo/t1/2".into())));
+        assert_eq!((read("a.txt"), read("b.txt")), ("two\n".into(), "new\n".into()));
+    }
+
+    #[test]
+    fn undo_refs_count_up_and_replace_the_old_single_ref() {
+        assert_eq!(next_undo("", "t1"), (1, None));
+        assert_eq!(next_undo("refs/leo/undo/t1/1 aa\nrefs/leo/undo/t1/3 bb\n", "t1"), (4, None));
+        assert_eq!(next_undo("refs/leo/undo/t1 cc\nrefs/leo/undo/t10/7 dd\n", "t1"), (1, Some("cc".into())));
+        assert_eq!(latest_undo("refs/leo/undo/t1/2 bb\nrefs/leo/undo/t1/10 cc\nrefs/leo/undo/t10/11 dd\nrefs/leo/undo/t1 ee\n", "t1"), Some("cc".into()));
+        assert_eq!(latest_undo("", "t1"), None);
+        assert_eq!(split_snap("abc@12"), ("abc", Some(12)));
+        assert_eq!(split_snap("abc"), ("abc", None));
     }
 
     #[test]

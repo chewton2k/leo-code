@@ -22,6 +22,32 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - run: cargo test --locked -- --test-threads=2
 
+  # An unsigned-for-release app per pull request, so UI changes can be clicked before merge.
+  app:
+    needs: test
+    if: github.event_name == 'pull_request'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: pr-app
+      - run: |
+          cargo build --release --locked
+          scripts/bundle-macos.sh target/release/leo-code
+          codesign --force --deep --sign - "target/Leo Code.app"
+          ditto -c -k --keepParent "target/Leo Code.app" "target/Leo-Code-pr.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Leo-Code-pr-${{ github.event.pull_request.number }}
+          path: target/Leo-Code-pr.zip
+          retention-days: 7
+
   release:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

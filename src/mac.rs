@@ -9,6 +9,55 @@ mod imp {
         }
     }
 
+    /// Cmd+V that egui cannot see: a file copied in Finder or an image on the pasteboard. `on`
+    /// returns true when it took the paste, and then the key press stops here.
+    pub fn watch_paste(on: impl Fn(super::Pasted) -> bool + 'static) {
+        use objc2_app_kit::{
+            NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventMask, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeFileURL,
+            NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+        };
+        use objc2_foundation::{NSDictionary, NSURL};
+        use std::ptr::NonNull;
+        use std::sync::Once;
+
+        static INSTALL: Once = Once::new();
+        let Some(_mtm) = MainThreadMarker::new() else { return };
+        INSTALL.call_once(|| {
+            let v = NSString::from_str("v");
+            let handler = block2::RcBlock::new(move |event: NonNull<NSEvent>| {
+                // AppKit calls the monitor on the main thread with a live event.
+                let pasted = unsafe {
+                    let key_event = event.as_ref();
+                    if !key_event.modifierFlags().contains(NSEventModifierFlags::NSEventModifierFlagCommand)
+                        || !key_event.charactersIgnoringModifiers().is_some_and(|key| key.isEqualToString(&v))
+                    {
+                        return event.as_ptr();
+                    }
+                    let board = NSPasteboard::generalPasteboard();
+                    // shortcut: only the first of several copied files, until someone needs more.
+                    if let Some(url) = board.stringForType(NSPasteboardTypeFileURL) {
+                        NSURL::URLWithString(&url).and_then(|u| u.path()).map(|p| super::Pasted::File(p.to_string().into()))
+                    } else if board.stringForType(NSPasteboardTypeString).is_some() {
+                        None
+                    } else {
+                        board
+                            .dataForType(NSPasteboardTypePNG)
+                            .or_else(|| {
+                                let tiff = board.dataForType(NSPasteboardTypeTIFF)?;
+                                NSBitmapImageRep::imageRepWithData(&tiff)?
+                                    .representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+                            })
+                            .filter(|data| !data.is_empty())
+                            .map(|png| super::Pasted::Image(png.bytes().to_vec()))
+                    }
+                };
+                if pasted.is_some_and(&on) { std::ptr::null_mut() } else { event.as_ptr() }
+            });
+            // The monitor lives for the whole app, so its token is never released.
+            std::mem::forget(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler) });
+        });
+    }
+
     /// Move the traffic lights into leo's 52px top bar, as leo notes does (Tauri's
     /// traffic_light_position): grow the title bar container, then place the three buttons.
     pub fn place_traffic_lights(x: f64, y: f64) {
@@ -20,17 +69,26 @@ mod imp {
             .map(|b| win.standardWindowButton(b));
         let [Some(close), Some(mini), Some(zoom)] = buttons else { return };
         unsafe {
-            let Some(container) = close.superview().and_then(|v| v.superview()) else { return };
+            // Only the classic layout (button in NSTitlebarView in NSTitlebarContainerView) can be moved
+            // safely; elsewhere the buttons would draw outside the area macOS hit-tests and stop responding.
+            let named = |v: &objc2_app_kit::NSView, name: &str| v.class().name() == name;
+            let Some(titlebar) = close.superview().filter(|v| named(v, "NSTitlebarView")) else { return };
+            let Some(container) = titlebar.superview().filter(|v| named(v, "NSTitlebarContainerView")) else { return };
             let height = close.frame().size.height + y;
             let mut bar = container.frame();
-            bar.size.height = height;
-            bar.origin.y = win.frame().size.height - height;
-            container.setFrame(bar);
+            let top = win.frame().size.height - height;
+            if (bar.size.height - height).abs() > 0.5 || (bar.origin.y - top).abs() > 0.5 {
+                bar.size.height = height;
+                bar.origin.y = top;
+                container.setFrame(bar);
+            }
             let gap = mini.frame().origin.x - close.frame().origin.x;
             for (i, b) in [close, mini, zoom].iter().enumerate() {
                 let mut origin = b.frame().origin;
-                origin.x = x + i as f64 * gap;
-                b.setFrameOrigin(origin);
+                if (origin.x - (x + i as f64 * gap)).abs() > 0.5 {
+                    origin.x = x + i as f64 * gap;
+                    b.setFrameOrigin(origin);
+                }
             }
         }
     }
@@ -63,17 +121,73 @@ mod imp {
             unsafe { tile.setBadgeLabel(s.as_deref()) };
         }
     }
+
+    #[link(name = "UserNotifications", kind = "framework")]
+    unsafe extern "C" {}
+
+    /// A notification posted by Leo Code itself, so clicking it opens Leo. False outside the app
+    /// bundle (`cargo run`), and until the person has allowed notifications, so the caller falls back.
+    pub fn notify(title: &str, body: &str) -> bool {
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject, Bool};
+        use objc2::{class, msg_send, msg_send_id};
+        use std::sync::Once;
+
+        static ASK: Once = Once::new();
+        static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        unsafe {
+            let bundle: Retained<AnyObject> = msg_send_id![class!(NSBundle), mainBundle];
+            let bundled: Option<Retained<NSString>> = msg_send_id![&*bundle, bundleIdentifier];
+            let (Some(_), Some(center), Some(content), Some(request)) = (
+                bundled,
+                AnyClass::get("UNUserNotificationCenter"),
+                AnyClass::get("UNMutableNotificationContent"),
+                AnyClass::get("UNNotificationRequest"),
+            ) else {
+                return false;
+            };
+            let center: Retained<AnyObject> = msg_send_id![center, currentNotificationCenter];
+            ASK.call_once(|| {
+                let done = block2::RcBlock::new(|granted: Bool, _: *mut AnyObject| ALLOWED.store(granted.as_bool(), std::sync::atomic::Ordering::SeqCst));
+                // UNAuthorizationOptionSound | UNAuthorizationOptionAlert
+                let _: () = msg_send![&*center, requestAuthorizationWithOptions: 6usize, completionHandler: &*done];
+            });
+            // The answer arrives asynchronously; until it says yes, the caller's fallback shows the notification.
+            if !ALLOWED.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            let content: Retained<AnyObject> = msg_send_id![content, new];
+            let _: () = msg_send![&*content, setTitle: &*NSString::from_str(title)];
+            let _: () = msg_send![&*content, setBody: &*NSString::from_str(body)];
+            let id = NSString::from_str(&uuid::Uuid::new_v4().to_string());
+            let request: Retained<AnyObject> =
+                msg_send_id![request, requestWithIdentifier: &*id, content: &*content, trigger: std::ptr::null::<AnyObject>()];
+            let none = std::ptr::null::<block2::Block<dyn Fn(*mut AnyObject)>>();
+            let _: () = msg_send![&*center, addNotificationRequest: &*request, withCompletionHandler: none];
+        }
+        true
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
     pub fn hide_app() {}
+    pub fn watch_paste(_: impl Fn(super::Pasted) -> bool + 'static) {}
     pub fn place_traffic_lights(_: f64, _: f64) {}
     pub fn show_for_tests() {}
     pub fn window_number() -> Option<isize> {
         None
     }
     pub fn set_badge(_: Option<&str>) {}
+    pub fn notify(_: &str, _: &str) -> bool {
+        false
+    }
+}
+
+/// What a Cmd+V carried that egui does not deliver.
+pub enum Pasted {
+    Image(Vec<u8>),
+    File(std::path::PathBuf),
 }
 
 pub use imp::*;

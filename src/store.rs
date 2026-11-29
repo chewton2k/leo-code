@@ -101,7 +101,7 @@ fn settled(i: &Item) -> bool {
 }
 
 fn feed(h: &mut DefaultHasher, i: &Item) {
-    (&i.id, &i.text, &i.detail, i.done, i.promoted_turn, std::mem::discriminant(&i.kind)).hash(h);
+    (&i.id, &i.text, &i.detail, i.done, i.promoted_turn, &i.snapshot, &i.diff, std::mem::discriminant(&i.kind)).hash(h);
     match &i.kind {
         Kind::Approval { answer, .. } => answer.hash(h),
         Kind::Child { thread } => thread.hash(h),
@@ -229,6 +229,17 @@ impl Store {
         }
     }
 
+    pub fn save_attachment(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+        let dir = dir.join("attachments");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
+        if let Err(err) = atomic_write(&path, bytes) {
+            let _ = fs::remove_file(path.with_extension("tmp"));
+            return Err(err);
+        }
+        Ok(path)
+    }
+
     /// Thread metadata only; transcripts load on demand with `read_items`. If state.json fails
     /// to load, preserve it and try the last good copy.
     pub fn load(&self) -> State {
@@ -340,6 +351,11 @@ impl Store {
 
     /// Queued behind any pending write of the same file, so the delete wins.
     pub fn remove_items(&self, thread: &str) {
+        // Pasted images live in leo's own attachments folder; files people picked elsewhere stay.
+        let pasted = self.dir.join("attachments");
+        for path in self.read_items(thread).iter().flat_map(|i| &i.attachments).filter(|p| Path::new(p).parent() == Some(pasted.as_path())) {
+            let _ = fs::remove_file(path);
+        }
         self.forget(thread);
         let _ = self.tx.send(Job::Remove(self.thread_path(thread)));
     }
@@ -372,6 +388,18 @@ mod tests {
 
     fn open(dir: &TestDir) -> Store {
         Store::open(PathBuf::from(dir.file("scratch", b"")).with_file_name("data"))
+    }
+
+    #[test]
+    fn pasted_attachments_use_distinct_paths() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let first = Store::save_attachment(&store.dir, b"first image").unwrap();
+        let second = Store::save_attachment(&store.dir, b"second image").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), Some(store.dir.join("attachments").as_path()));
+        assert_eq!(fs::read(first).unwrap().as_slice(), b"first image");
+        assert_eq!(fs::read(second).unwrap().as_slice(), b"second image");
     }
 
     #[test]
@@ -504,6 +532,20 @@ mod tests {
     }
 
     #[test]
+    fn old_state_loads_with_agent_context_enabled_and_no_collapses() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        fs::write(store.dir.join("state.json"), br#"{"projects":[],"settings":{"compact_cold":false},"threads":[{
+            "id":"old","project":"p","title":"old","provider":"codex","model":"default","status":"Idle"
+        }]}"#).unwrap();
+        let st = store.load();
+        assert!(st.notice.is_none() && st.settings.agent_context && !st.settings.compact_cold);
+        assert_eq!(st.threads[0].last_active, 0);
+        assert_eq!(st.threads[0].context.start, 0);
+        assert!(st.threads[0].context.collapses.is_empty());
+    }
+
+    #[test]
     fn round_trip() {
         let dir = TestDir::new();
         let store = open(&dir);
@@ -531,6 +573,7 @@ mod tests {
             last_active: 0,
             context_tokens: 0,
             context_window: 0,
+            context: Default::default(),
             compact_floor: 0,
             touched_paths: vec![],
             scout: false,
@@ -538,6 +581,7 @@ mod tests {
             resume_at: None,
             resume_text: None,
             handoff: None,
+            harness: Default::default(),
             cwd: None,
             rev: 0,
             items: vec![Item::new(Kind::User, "hi"), Item::new(Kind::Approval { request: "7".into(), answer: Some(true) }, "Run")],

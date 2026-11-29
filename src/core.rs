@@ -36,6 +36,11 @@ const STALL: Duration = Duration::from_secs(600);
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(2);
 const CHECKPOINT_ITEMS: usize = 50;
 const PEER_NOTICE_EVERY: Duration = Duration::from_secs(120);
+const DUPE_NOTES: usize = 3;
+const DUPE_MIN: f32 = 0.8;
+const ALIVE_EVERY: Duration = Duration::from_secs(5);
+/// Backoff before each automatic retry of a transiently failed turn, in seconds.
+const RETRY_DELAYS: [u64; 3] = [5, 20, 60];
 
 /// How long a running thread may stay silent before it gets a notice (`LEO_STALL_SECS` overrides).
 pub(crate) fn stall_limit() -> Duration {
@@ -50,11 +55,370 @@ fn cache_ttl(t: &Thread, s: &Settings) -> i64 {
     }
 }
 
+/// A turn's cache-read share (percent) and, when it fell under 20% from over 60% on a prompt over 20k tokens, the input re-read at full price.
+fn cache_share(prev: Option<u64>, input: u64, cached: u64) -> (Option<u64>, Option<u64>) {
+    let total = input + cached;
+    if total == 0 {
+        return (None, None);
+    }
+    let pct = cached * 100 / total;
+    (Some(pct), (total > 20_000 && pct < 20 && prev.is_some_and(|p| p > 60)).then_some(input))
+}
+
 pub(crate) const STEER_DETAIL: &str = "steer";
+/// Marks a user item leo wrote itself (a nudge, goal iteration or check), drawn as a muted row.
+pub(crate) const AUTO_DETAIL: &str = "auto";
+/// Start of the notice an undo leaves; the last such notice carries the Redo button.
+pub(crate) const UNDONE: &str = "Files restored to before this message";
 
 /// The latest complete user request for retry or resume.
 pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
-    items.iter().rev().find(|i| i.kind == Kind::User && i.detail != STEER_DETAIL)
+    items.iter().rev().find(|i| i.kind == Kind::User && i.detail != STEER_DETAIL && i.detail != AUTO_DETAIL)
+}
+
+/// Sent after leo closed mid-turn; also the guard against resuming the same cut twice.
+const CUT_OFF: &str = "Continue where you left off. Your last turn was cut short when leo closed, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, check whether it already took effect.";
+
+/// Index of the user message that opened the latest turn; a steer lands mid-turn.
+fn turn_opening(items: &[Item]) -> Option<usize> {
+    items.iter().rposition(|i| i.kind == Kind::User && i.detail != STEER_DETAIL)
+}
+
+const PLAN_NOTICE: &str = "Plan updated (";
+const MEASURING: &str = "Measuring…";
+/// A `Goal` whose check is a read-only reviewer's PASS or FAIL instead of a command's number.
+const REVIEW: &str = "review";
+const RECHECK: &str = "Your confidence went";
+const REPLY: &str = "[leo] Reply to the person with a short summary now; do no more work.";
+/// Automatic turns allowed since the person last wrote.
+const MAX_POKES: u32 = 10;
+/// Plan nudges per unchanged set of open steps.
+const NUDGES: u32 = 3;
+pub(crate) const GOAL_ITERATIONS: usize = 10;
+/// Measurements without a new best before a goal stops.
+const GOAL_PATIENCE: usize = 3;
+const METRIC_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// What leo does when a turn completes cleanly with nothing queued.
+#[derive(Debug, PartialEq)]
+pub(crate) enum FollowUp {
+    None,
+    /// A worker's confidence jumped without a check: one automatic turn asking it to verify.
+    Recheck(String),
+    /// Run the goal's metric command, then iterate or stop.
+    Measure,
+    /// Keep working until the deadline; `idle` counts follow-ups in a row that changed nothing.
+    Until { text: String, idle: u8 },
+    /// Stop working until a time, with this notice.
+    EndUntil(String),
+    /// Plan steps are still open; `nudged` is the new (fingerprint, nudges) budget.
+    Nudge { text: String, nudged: (u64, u32) },
+    /// The nudge budget for this fingerprint is spent.
+    NudgeSpent(u64),
+    /// A follow-up turn ended on a tool call with no reply: one automatic turn asking for the summary.
+    Reply,
+    /// The automatic-turn cap: a notice and no turn.
+    Stop(String),
+}
+
+/// The `confidence: N` trail of a turn's replies, outside code fences and quotes, and its unchecked jump if any:
+/// a rise of 15 or more with no tool call between the two lines, or a lone 100.
+pub(crate) fn confidence(items: &[Item]) -> (Vec<u32>, Option<String>) {
+    let (mut trail, mut spike, mut checked) = (Vec::<u32>::new(), None, false);
+    for i in items {
+        match i.kind {
+            Kind::Tool => checked = true,
+            Kind::Assistant => {
+                let mut fenced = false;
+                for line in i.text.lines().map(str::trim_start) {
+                    if line.starts_with("```") {
+                        fenced = !fenced;
+                        continue;
+                    }
+                    let Some(n) = confidence_in(line).filter(|_| !fenced && !line.starts_with('>')) else { continue };
+                    if let Some(&last) = trail.last()
+                        && !checked
+                        && n >= last + 15
+                    {
+                        spike = Some(format!("{last} -> {n}"));
+                    }
+                    trail.push(n);
+                    checked = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if trail == [100] && !items.iter().any(|i| i.kind == Kind::Tool) {
+        spike = Some("straight to 100".into());
+    }
+    (trail, spike)
+}
+
+fn confidence_in(line: &str) -> Option<u32> {
+    let at = line.to_ascii_lowercase().find("confidence:")? + "confidence:".len();
+    let digits: String = line[at..].trim_start().chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().filter(|n| *n <= 100)
+}
+
+/// Decide the follow-up for a thread whose turn just completed. Pure: the caller applies it.
+pub(crate) fn follow_up(t: &Thread, children_busy: bool, auto_continue: bool, now: i64) -> FollowUp {
+    let h = &t.harness;
+    let opening = turn_opening(&t.items).map(|n| &t.items[n]);
+    let rest = &t.items[turn_opening(&t.items).map_or(0, |n| n + 1)..];
+    let auto = opening.is_some_and(|i| i.detail == AUTO_DETAIL);
+    let asks = rest.iter().rev().find(|i| i.kind == Kind::Assistant).is_some_and(|i| i.text.trim_end().ends_with('?'));
+    if children_busy || asks {
+        return FollowUp::None;
+    }
+    let rechecked = auto && opening.is_some_and(|i| i.text.starts_with(RECHECK));
+    let open: Vec<&str> = h.plan.iter().filter(|s| s.status != StepStatus::Done).map(|s| s.text.as_str()).collect();
+    let next = if let Some(jump) = confidence(rest).1.filter(|_| auto_continue && t.is_worker() && !rechecked) {
+        FollowUp::Recheck(format!(
+            "{RECHECK} {jump} with no check in between. Re-run the acceptance check and report, ending with confidence: N."
+        ))
+    } else if h.goal.is_some() {
+        FollowUp::Measure
+    } else if let Some(u) = &h.until {
+        let changed = h.edited || rest.iter().any(|i| i.kind == Kind::Notice && i.text.starts_with(PLAN_NOTICE));
+        let idle = if auto && !changed { u.idle + 1 } else { 0 };
+        let hours = (now - u.started).max(0) / 3600 + 1;
+        if now >= u.at {
+            FollowUp::EndUntil(format!("Time is up: stopped working until {}", clock(u.at)))
+        } else if idle >= 2 {
+            FollowUp::EndUntil("Stopped working until a time: the last 2 follow-ups changed no file and no plan step".into())
+        } else if i64::from(h.pokes) >= 6 * hours {
+            FollowUp::EndUntil("Stopped working until a time: 6 follow-ups an hour is the most leo sends".into())
+        } else {
+            FollowUp::Until { text: until_text(u, &objective(&t.items), now), idle }
+        }
+    } else if auto_continue && !open.is_empty() {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        open.hash(&mut hasher);
+        let fp = hasher.finish();
+        let spent = if h.nudged.0 == fp { h.nudged.1 } else { 0 };
+        match spent {
+            n if n < NUDGES => {
+                let list: String = open.iter().map(|s| format!("\n- {s}")).collect();
+                let (count, are) = (open.len(), if open.len() == 1 { "step is" } else { "steps are" });
+                let text = format!(
+                    "[leo] {count} plan {are} still open:{list}\nContinue, or update the plan if they are done or no longer needed. If only the person can unblock you, say so and stop."
+                );
+                FollowUp::Nudge { text, nudged: (fp, n + 1) }
+            }
+            NUDGES => FollowUp::NudgeSpent(fp),
+            _ => FollowUp::None,
+        }
+    } else {
+        FollowUp::None
+    };
+    // Until has its own hourly cap and idle stop, so a long run is not cut at the general cap.
+    let silent = rest.iter().rposition(|i| i.kind == Kind::Tool).is_some_and(|n| !rest[n + 1..].iter().any(|i| i.kind == Kind::Assistant));
+    let replied = t.items.iter().rev().take_while(|i| i.kind != Kind::User || i.detail == STEER_DETAIL || i.detail == AUTO_DETAIL).any(|i| i.text == REPLY);
+    let next = if next == FollowUp::None && auto_continue && auto && silent && !replied { FollowUp::Reply } else { next };
+    let starts = matches!(next, FollowUp::Recheck(_) | FollowUp::Measure | FollowUp::Nudge { .. } | FollowUp::Reply);
+    if starts && h.pokes >= MAX_POKES {
+        return FollowUp::Stop(format!("Stopped following up: {MAX_POKES} automatic turns since your last message"));
+    }
+    next
+}
+
+/// What the person asked for most recently, in their own words, shortened for automatic prompts.
+fn objective(items: &[Item]) -> String {
+    last_request(items).map(|i| i.text.chars().take(400).collect()).unwrap_or_default()
+}
+
+fn until_text(u: &Until, objective: &str, now: i64) -> String {
+    let what = if u.mission.is_empty() { objective } else { u.mission.as_str() };
+    let left = (u.at - now).max(0);
+    let mut text = format!("[leo] Keep working on: {what}. Time left: {} min.", (left + 59) / 60);
+    if left <= ((u.at - u.started) / 4).max(600) {
+        text.push_str(" Finish the current step, then reply with what changed, how it was checked and what remains.");
+    }
+    text
+}
+
+/// `min|max [target] <command>` as (higher is better, target, command).
+fn parse_goal(arg: &str) -> Option<(bool, Option<f64>, String)> {
+    let (dir, rest) = arg.trim().split_once(char::is_whitespace)?;
+    let max = match dir {
+        "min" => false,
+        "max" => true,
+        _ => return None,
+    };
+    let rest = rest.trim();
+    let (first, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let (target, cmd) = match first.parse::<f64>() {
+        Ok(v) if v.is_finite() && !tail.trim().is_empty() => (Some(v), tail.trim()),
+        _ => (None, rest),
+    };
+    (!cmd.is_empty()).then(|| (max, target, cmd.to_string()))
+}
+
+/// `HH:MM [mission]` as (unix deadline, mission); a time already past today means tomorrow.
+fn parse_until(arg: &str, now: i64) -> Option<(i64, String)> {
+    let arg = arg.trim();
+    let (time, mission) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+    let (hour, min) = time.split_once(':')?;
+    let (hour, min): (i32, i32) = (hour.parse().ok()?, min.parse().ok()?);
+    ((0..24).contains(&hour) && (0..60).contains(&min) && time.len() <= 5).then(|| (next_local(now, hour, min), mission.trim().to_string()))
+}
+
+/// The last number on the last non-empty line of a metric command's output.
+// shortcut: a thousands separator or exponent splits the number; add a regex override if a metric prints those.
+fn last_number(out: &str) -> Option<f64> {
+    let line = out.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    line.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .filter_map(|w| w.trim_matches('.').parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .last()
+}
+
+/// The "Plan done" notice when `after` has every step Done and `before` did not.
+fn plan_done(before: &[Step], after: &[Step]) -> Option<String> {
+    let all = |p: &[Step]| !p.is_empty() && p.iter().all(|s| s.status == StepStatus::Done);
+    (all(after) && !all(before)).then(|| format!("Plan done · {} steps", after.len()))
+}
+
+/// Rewrite the thread's "Measuring…" notice; false when it has none.
+fn settle_measuring(t: &mut Thread, text: &str) -> bool {
+    let Some(i) = t.items.iter_mut().rev().find(|i| i.kind == Kind::Notice && i.text == MEASURING) else { return false };
+    i.text = text.into();
+    true
+}
+
+/// Record a measurement: (notice, the next iteration's prompt, or `None` when the goal stops).
+fn goal_step(g: &mut Goal, result: Result<f64, String>) -> (String, Option<String>) {
+    let v = match result {
+        Ok(v) => v,
+        Err(why) => {
+            g.fails += 1;
+            if g.fails >= 2 {
+                return (format!("Metric failed: {why}. Stopped the goal after 2 failures in a row"), None);
+            }
+            let next = format!(
+                "[leo] Goal: {}. `{}` failed: {why}. Fix what broke the measurement without editing the measuring command or its inputs, then stop; leo measures again.",
+                g.objective, g.cmd
+            );
+            return (format!("Metric failed: {why}"), Some(next));
+        }
+    };
+    g.fails = 0;
+    let prev = g.history.last().copied();
+    g.history.push(v);
+    let max = g.max;
+    let best_at = (1..g.history.len()).fold(0, |at, i| if (max && g.history[i] > g.history[at]) || (!max && g.history[i] < g.history[at]) { i } else { at });
+    let (best, n) = (g.history[best_at], g.history.len());
+    let from = prev.map(|p| format!("{p} -> ")).unwrap_or_default();
+    let notice = format!("Metric {from}{v} · best {best} · iteration {n}/{GOAL_ITERATIONS}");
+    let op = if max { ">=" } else { "<=" };
+    let stop = if g.target.is_some_and(|x| if max { v >= x } else { v <= x }) {
+        Some("target reached".to_string())
+    } else if n >= GOAL_ITERATIONS {
+        Some(format!("{GOAL_ITERATIONS} iterations"))
+    } else if n - 1 - best_at >= GOAL_PATIENCE {
+        Some(format!("no new best in {GOAL_PATIENCE} iterations"))
+    } else {
+        None
+    };
+    if let Some(why) = stop {
+        return (format!("{notice}. Stopped: {why}"), None);
+    }
+    let target = g.target.map(|x| format!("; target {op} {x}")).unwrap_or_default();
+    let next = format!(
+        "[leo] Goal: {}. `{}` now reports {v} (best {best}{target}). Make one focused change and stop; leo measures again. Revert changes that made it worse. Do not edit the measuring command or its inputs.",
+        g.objective, g.cmd
+    );
+    (notice, Some(next))
+}
+
+/// What a goal check produced: a metric's number, or a reviewer's (passed, reasons).
+enum Check {
+    Metric(Result<f64, String>),
+    Review(Result<(bool, String), String>),
+}
+
+/// A reviewer's verdict: PASS or FAIL as the first word, then the reasons (the rest of that line and the lines after it).
+fn parse_review(text: &str) -> Option<(bool, String)> {
+    let text = text.trim();
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let first = first.trim_matches(|c: char| !c.is_alphanumeric());
+    let word = first.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
+    let pass = match word.to_ascii_uppercase().as_str() {
+        "PASS" | "PASSED" => true,
+        "FAIL" | "FAILED" => false,
+        _ => return None,
+    };
+    let same_line = first[word.len()..].trim_start_matches(|c: char| !c.is_alphanumeric());
+    Some((pass, [same_line, rest.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n")))
+}
+
+/// Record a review like `goal_step` records a measurement: PASS ends the goal, FAIL quotes the reasons into the next turn.
+fn review_step(g: &mut Goal, verdict: Result<(bool, String), String>) -> (String, Option<String>) {
+    let (pass, why) = match verdict {
+        Ok(v) => v,
+        Err(why) => return (format!("Review failed: {why}. Stopped the goal"), None),
+    };
+    g.history.push(f64::from(pass));
+    let n = g.history.len();
+    let notice = format!("Review {} · iteration {n}/{GOAL_ITERATIONS}", if pass { "passed" } else { "failed" });
+    let shown = truncate(&why, 600);
+    if pass {
+        return (format!("{notice}. Stopped: goal met\n{shown}").trim_end().to_string(), None);
+    }
+    if n >= GOAL_ITERATIONS {
+        return (format!("{notice}. Stopped: {GOAL_ITERATIONS} iterations\n{shown}").trim_end().to_string(), None);
+    }
+    let next = format!("[leo] Goal: {}. A read-only reviewer says it is not met yet:\n{why}\nFix these, then stop; leo has it reviewed again.", g.objective);
+    (format!("{notice}\n{shown}").trim_end().to_string(), Some(next))
+}
+
+/// Run a metric command through the login shell in its own process group: the last number it prints,
+/// or why it failed (non-zero exit, no number, timeout).
+fn run_metric(cmd: &str, dir: &str, timeout: Duration, on_spawn: impl FnOnce(u32)) -> Result<f64, String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let mut child = Command::new(shell)
+        .args(["-lc", cmd])
+        .current_dir(dir)
+        .env("PATH", crate::env::login_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("could not start it: {e}"))?;
+    on_spawn(child.id());
+    let mut stdout = child.stdout.take().ok_or("no output pipe")?;
+    // Drained on its own thread so a chatty command never blocks on a full pipe.
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
+            Ok(None) => {
+                kill_group(child.id());
+                let _ = child.wait();
+                return Err(format!("timed out after {} min", timeout.as_secs() / 60));
+            }
+            Err(e) => {
+                kill_group(child.id());
+                return Err(e.to_string());
+            }
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(status.code().map_or_else(|| "it was killed".to_string(), |c| format!("exit {c}")));
+    }
+    last_number(&out).ok_or_else(|| "no number in its last line".to_string())
 }
 
 pub(crate) fn usage_spent(why: &str) -> bool {
@@ -63,6 +427,33 @@ pub(crate) fn usage_spent(why: &str) -> bool {
         .into_iter()
         .any(|phrase| why.contains(phrase))
         || why.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "429")
+}
+
+/// Whether a failed turn may succeed if sent again soon: overload, a 5xx, a rate limit without a long
+/// reset, a dropped connection or a provider that exited mid-turn. `reset_in`: seconds to a known reset.
+pub(crate) fn transient(why: &str, reset_in: Option<i64>) -> bool {
+    let low = why.to_lowercase();
+    let body = low.strip_prefix("usage limit reached: ").unwrap_or(&low);
+    let word = |w: &str| body.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w);
+    let has = |keys: &[&str]| keys.iter().any(|k| body.contains(k));
+    let fatal = ["signed out", "sign in", "log in", "login", "authentication", "unauthorized", "api key", "invalid_request", "invalid request"];
+    if has(&fatal) || has(&["starts fresh", "no such file", "not installed"]) || ["400", "401", "403", "404"].into_iter().any(word) {
+        return false;
+    }
+    if usage_spent(body) {
+        let plan = has(&["usage limit", "usage_limit", "hit your limit", "hit your usage"]);
+        return !plan && reset_in.map_or(!body.contains("resets"), |s| s <= 60);
+    }
+    has(&["overloaded", "internal server error", "service unavailable", "bad gateway", "connection", "econn", "network", "timed out", "disconnected", "stopped during this turn"])
+        || ["500", "502", "503", "504", "529"].into_iter().any(word)
+}
+
+/// A turn's automatic retries: how many it has had, their one notice, and whether one is waiting out its backoff.
+struct Retry {
+    turn: u64,
+    tries: usize,
+    notice: String,
+    waiting: bool,
 }
 
 /// Whether the prompt cache went cold on a big idle thread, so compacting first is cheaper.
@@ -88,18 +479,24 @@ pub struct Core {
     focus: Mutex<Option<String>>,
     /// Thread -> the turn that is a cold-cache compaction. Locked innermost, after `state`.
     compacting: Mutex<HashMap<String, u64>>,
+    /// Thread -> (run token, pid of its running goal metric; 0 until spawned). Locked innermost, after `state`.
+    metrics: Mutex<HashMap<String, (u64, u32)>>,
     /// Thread -> the turn already warned about silence.
     stalled: Mutex<HashMap<String, u64>>,
-    /// Thread -> the turn that already got its one automatic retry.
-    retried: Mutex<HashMap<String, u64>>,
+    /// Thread -> its latest turn's automatic retries. Locked after `state`.
+    retried: Mutex<HashMap<String, Retry>>,
     /// Thread -> (when its in-flight transcript was last saved, item count then). Locked innermost.
     saved: Mutex<HashMap<String, (Instant, usize)>>,
     /// Thread -> (rev, last line) for threads whose transcript is not in memory.
     lines: Mutex<HashMap<String, (u64, String)>>,
     /// Thread -> (turn, start time, usage at its start) for the run ledger. Locked innermost.
     started: Mutex<HashMap<String, (u64, Instant, Usage)>>,
+    /// Thread -> its latest turn's cache-read share of the prompt, in percent. Locked innermost.
+    cache_hit: Mutex<HashMap<String, u64>>,
     /// (receiver, path) -> when a peer notice about it was last steered in. Locked innermost.
     peer_notes: Mutex<HashMap<(String, String), Instant>>,
+    /// Thread -> (turn, duplicate notes sent that turn, symbols already noted); see `take_dupe_note`. Locked innermost.
+    dupe_notes: Mutex<HashMap<String, (u64, usize, HashSet<String>)>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
     usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
 }
@@ -131,8 +528,17 @@ impl Core {
                     t.turn = promoted;
                 }
                 t.loaded = true;
+                let stopped = t.status == Status::Stopping;
                 t.status = Status::Failed;
                 t.items.push(Item::new(Kind::Notice, "leo closed during this turn. Send again to continue"));
+                if t.parent.is_none()
+                    && t.session.is_some()
+                    && !stopped
+                    && !t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))
+                    && last_request(&t.items).is_some_and(|i| i.text != CUT_OFF)
+                {
+                    (t.resume_at, t.resume_text) = (Some(now), Some(CUT_OFF.into()));
+                }
                 store.save_items(&t.id, &t.items);
             }
         }
@@ -148,12 +554,15 @@ impl Core {
             mcp: OnceLock::new(),
             focus: Mutex::new(None),
             compacting: Mutex::new(HashMap::new()),
+            metrics: Mutex::new(HashMap::new()),
             stalled: Mutex::new(HashMap::new()),
             retried: Mutex::new(HashMap::new()),
             saved: Mutex::new(HashMap::new()),
             lines: Mutex::new(HashMap::new()),
             started: Mutex::new(HashMap::new()),
+            cache_hit: Mutex::new(HashMap::new()),
             peer_notes: Mutex::new(HashMap::new()),
+            dupe_notes: Mutex::new(HashMap::new()),
             usage_warned: Mutex::default(),
         });
         claude::start_reaper(&core);
@@ -211,6 +620,33 @@ impl Core {
         })
     }
 
+    /// A provider retrying on its own shows in one notice per turn. Not progress, so `touched` stays and an
+    /// endless reconnect loop still reaches `check_stalls`.
+    pub(crate) fn retry_notice(&self, thread: &str, turn: u64, prefix: &str, msg: &str) -> bool {
+        self.update(|st| {
+            let Some(t) = st.thread_mut_if(thread, |t| t.active_turn(turn)) else { return false };
+            let text = format!("{prefix}{msg}");
+            let start = t.items.iter().rposition(|i| i.kind == Kind::User).map_or(0, |n| n + 1);
+            match t.items[start..].iter_mut().find(|i| i.kind == Kind::Notice && i.text.starts_with(prefix)) {
+                Some(i) => i.text = text,
+                None => t.items.push(Item::new(Kind::Notice, text)),
+            }
+            self.autosave(t);
+            true
+        })
+    }
+
+    /// Provider output that makes no item (thinking, tool input, command output) still shows the turn is
+    /// alive to `check_stalls`; noted at most every 5 s, with no rev bump or repaint.
+    pub(crate) fn alive(&self, thread: &str, turn: u64) {
+        let mut st = self.lock();
+        if let Some(t) = st.threads.iter_mut().find(|t| t.id == thread && t.active_turn(turn))
+            && t.touched.is_none_or(|at| at.elapsed() >= ALIVE_EVERY)
+        {
+            t.touched = Some(Instant::now());
+        }
+    }
+
     /// Save an in-flight transcript every 2 s or 50 new items, so a crash mid-turn keeps it.
     fn autosave(&self, t: &Thread) {
         let mut saved = self.saved.lock().unwrap();
@@ -224,6 +660,11 @@ impl Core {
     /// One line in the event log: `thread` may be empty; never pass prompt text or tokens.
     pub fn log_event(&self, event: &str, thread: &str, extra: Value) {
         self.store.log(event, thread, extra);
+    }
+
+    /// The share of the thread's latest turn's prompt that was read from cache, in percent.
+    pub fn last_cache_pct(&self, thread: &str) -> Option<u64> {
+        self.cache_hit.lock().unwrap().get(thread).copied()
     }
 
     fn log_turn_start(&self, t: &Thread, compact: bool) {
@@ -241,6 +682,13 @@ impl Core {
         runs.reverse();
         runs.truncate(limit);
         runs
+    }
+
+    /// How many `event` lines today's and yesterday's logs hold.
+    pub fn event_count(&self, event: &str) -> usize {
+        self.store.flush();
+        let text = self.store.read_logs(2);
+        text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|e| e["event"] == event).count()
     }
 
     /// Last non-empty line of a worker's latest assistant, tool or notice text; an unloaded transcript is read from its file tail once per rev.
@@ -348,6 +796,7 @@ impl Core {
                 last_active: 0,
                 context_tokens: 0,
                 context_window: 0,
+                context: Default::default(),
                 compact_floor: 0,
                 touched_paths: vec![],
                 scout: false,
@@ -355,6 +804,7 @@ impl Core {
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
+                harness: Default::default(),
                 rev: 0,
                 items: vec![],
                 loaded: true,
@@ -377,6 +827,284 @@ impl Core {
         }
     }
 
+    /// A notice on a thread, outside any turn.
+    pub(crate) fn notice(&self, thread: &str, text: impl Into<String>) {
+        let text = text.into();
+        self.edit(thread, |t| t.items.push(Item::new(Kind::Notice, text)));
+    }
+
+    /// A provider's plan change; one "Plan updated" notice per turn shows the latest count.
+    pub(crate) fn apply_plan(&self, thread: &str, turn: u64, f: impl FnOnce(&mut Vec<Step>)) -> bool {
+        self.edit_turn(thread, turn, |t| {
+            let before = t.harness.plan.clone();
+            f(&mut t.harness.plan);
+            let Some((done, total)) = t.harness.progress().filter(|_| t.harness.plan != before) else { return };
+            let text = format!("{PLAN_NOTICE}{done}/{total})");
+            let start = turn_opening(&t.items).map_or(0, |n| n + 1);
+            match t.items[start..].iter_mut().find(|i| i.kind == Kind::Notice && i.text.starts_with(PLAN_NOTICE)) {
+                Some(i) => i.text = text,
+                None => t.items.push(Item::new(Kind::Notice, text)),
+            }
+            if let Some(msg) = plan_done(&before, &t.harness.plan) {
+                t.items.push(Item::new(Kind::Notice, msg));
+            }
+        })
+    }
+
+    /// `/leo:goal min|max [target] <command>`, `off`, or nothing to show the goal. An idle thread measures at once.
+    pub fn set_goal(self: &Arc<Self>, thread: &str, arg: &str) {
+        self.ensure_loaded(thread);
+        let arg = arg.trim();
+        let goal = if arg == REVIEW { Some((true, None, REVIEW.to_string())) } else { parse_goal(arg) };
+        let measure = self.update(|st| {
+            let t = st.thread_mut(thread)?;
+            let mut measure = None;
+            let text = if arg.is_empty() {
+                match &t.harness.goal {
+                    Some(g) if g.cmd == REVIEW => format!("Goal: a read-only reviewer must pass the changes · {} reviews so far", g.history.len()),
+                    Some(g) => {
+                        let target = g.target.map(|x| format!(" to {x}")).unwrap_or_default();
+                        let last = g.history.last().map(|v| format!(" · now {v} after {} runs", g.history.len())).unwrap_or_default();
+                        format!("Goal: {} `{}`{target}{last}", if g.max { "raise" } else { "lower" }, g.cmd)
+                    }
+                    None => "No goal. Set one with /leo:goal min|max [target] <command>, or /leo:goal review".into(),
+                }
+            } else if arg == "off" {
+                self.cancel_measure(t);
+                if t.harness.goal.take().is_some() { "Goal off".into() } else { "No goal to turn off".into() }
+            } else if let Some((max, target, cmd)) = goal {
+                let review = cmd == REVIEW;
+                let mut objective = objective(&t.items);
+                if objective.is_empty() {
+                    objective = if review { "what the person asked for".into() } else { format!("make `{cmd}` report a {} number", if max { "higher" } else { "lower" }) };
+                }
+                self.cancel_measure(t);
+                let shown = if review {
+                    "Goal set: a read-only reviewer must pass the changes. leo has them reviewed after each turn".to_string()
+                } else {
+                    format!("Goal set: {} `{cmd}`{}. leo measures it after each turn", if max { "raise" } else { "lower" }, target.map(|x| format!(" to {x}")).unwrap_or_default())
+                };
+                t.harness.goal = Some(Goal { cmd, max, target, objective, history: vec![], fails: 0 });
+                t.harness.pokes = 0;
+                if !t.busy() && t.loaded {
+                    t.harness.measuring = true;
+                    measure = Some(t.turn);
+                }
+                shown
+            } else {
+                "Usage: /leo:goal min|max [target] <command>, /leo:goal review, or /leo:goal off".into()
+            };
+            t.items.push(Item::new(Kind::Notice, text));
+            if measure.is_some() {
+                t.items.push(Item::new(Kind::Notice, MEASURING));
+            }
+            self.save_thread(t);
+            self.store.save_meta(st);
+            measure
+        });
+        if let Some(turn) = measure {
+            self.measure(thread, turn);
+        }
+    }
+
+    /// `/leo:until HH:MM [mission]`, `off`, or nothing to show it. An idle thread starts working at once.
+    pub fn set_until(self: &Arc<Self>, thread: &str, arg: &str) {
+        self.ensure_loaded(thread);
+        let (arg, now) = (arg.trim(), unix_now());
+        let start = self.update(|st| {
+            let t = st.thread_mut(thread)?;
+            let mut start = None;
+            let text = if arg.is_empty() {
+                match &t.harness.until {
+                    Some(u) => format!("Working until {}{}", clock(u.at), if u.mission.is_empty() { String::new() } else { format!(" on: {}", u.mission) }),
+                    None => "Not working until a time. Set it with /leo:until HH:MM [mission]".into(),
+                }
+            } else if arg == "off" {
+                if t.harness.until.take().is_some() { "Stopped working until a time".into() } else { "Not working until a time".into() }
+            } else if let Some((at, mission)) = parse_until(arg, now) {
+                let until = Until { at, started: now, mission, idle: 0 };
+                t.harness.pokes = 0;
+                if !t.busy() && t.loaded {
+                    start = Some(until_text(&until, &objective(&t.items), now));
+                }
+                t.harness.until = Some(until);
+                format!("Working until {}: leo keeps the agent going after each turn", clock(at))
+            } else {
+                "Usage: /leo:until HH:MM [mission], or /leo:until off".into()
+            };
+            t.items.push(Item::new(Kind::Notice, text));
+            let start = start.map(|text| self.auto_turn(t, text));
+            self.save_thread(t);
+            self.store.save_meta(st);
+            start
+        });
+        if let Some(start) = start {
+            self.launch_turn(thread, start);
+        }
+    }
+
+    /// Start an automatic turn leo writes itself; the person's next message resets the count.
+    fn auto_turn(&self, t: &mut Thread, text: String) -> TurnStart {
+        t.harness.pokes += 1;
+        let start = begin_turn_with(t, text, vec![]);
+        t.items.last_mut().unwrap().detail = AUTO_DETAIL.into();
+        self.log_turn_start(t, false);
+        start
+    }
+
+    /// Apply a turn-end follow-up under the state lock. `Measure` only sets `measuring`; `end_turn` starts the run.
+    fn follow(&self, t: &mut Thread, next: FollowUp) -> Option<TurnStart> {
+        let text = match next {
+            FollowUp::None => return None,
+            FollowUp::Measure => {
+                t.harness.measuring = true;
+                t.items.push(Item::new(Kind::Notice, MEASURING));
+                return None;
+            }
+            FollowUp::Stop(notice) => {
+                t.items.push(Item::new(Kind::Notice, notice));
+                return None;
+            }
+            FollowUp::EndUntil(notice) => {
+                t.harness.until = None;
+                t.items.push(Item::new(Kind::Notice, notice));
+                return None;
+            }
+            FollowUp::NudgeSpent(fp) => {
+                t.harness.nudged = (fp, NUDGES + 1);
+                t.items.push(Item::new(Kind::Notice, format!("Stopped nudging: the plan did not change after {NUDGES} nudges")));
+                return None;
+            }
+            FollowUp::Recheck(text) => text,
+            FollowUp::Reply => REPLY.into(),
+            FollowUp::Until { text, idle } => {
+                if let Some(u) = &mut t.harness.until {
+                    u.idle = idle;
+                }
+                text
+            }
+            FollowUp::Nudge { text, nudged } => {
+                t.harness.nudged = nudged;
+                text
+            }
+        };
+        Some(self.auto_turn(t, text))
+    }
+
+    fn register_measure(&self, thread: &str, turn: u64) -> Option<(u64, String, String)> {
+        let st = self.lock();
+        let t = st.thread(thread).filter(|t| t.turn == turn && t.harness.measuring)?;
+        let cmd = t.harness.goal.as_ref()?.cmd.clone();
+        let dir = thread_dir(&st, t);
+        static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut runs = self.metrics.lock().unwrap();
+        if runs.contains_key(thread) {
+            return None;
+        }
+        let token = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        runs.insert(thread.to_string(), (token, 0));
+        Some((token, cmd, dir))
+    }
+
+    /// Run the goal's metric off the caller's thread, then record it and maybe start the next iteration.
+    fn measure(self: &Arc<Self>, thread: &str, turn: u64) {
+        let Some((token, cmd, dir)) = self.register_measure(thread, turn) else { return };
+        let (core, id) = (self.clone(), thread.to_string());
+        std::thread::spawn(move || {
+            let result = if cmd == REVIEW {
+                Check::Review(core.review_goal(&id, token))
+            } else {
+                Check::Metric(run_metric(&cmd, &dir, METRIC_TIMEOUT, |pid| match core.metrics.lock().unwrap().get_mut(&id) {
+                    Some(run) if run.0 == token => run.1 = pid,
+                    _ => kill_group(pid),
+                }))
+            };
+            // An idle thread's transcript may have been dropped while the metric ran.
+            core.ensure_loaded(&id);
+            if let Some(start) = core.measured(&id, turn, token, result) {
+                core.launch_turn(&id, start);
+            }
+        });
+    }
+
+    /// A read-only reviewer worker judges the thread's changes: (passed, reasons), or why it could not.
+    fn review_goal(self: &Arc<Self>, thread: &str, token: u64) -> Result<(bool, String), String> {
+        let (project, provider, model, effort, cwd, base, objective) = {
+            let st = self.lock();
+            let t = st.thread(thread).ok_or("the thread is gone")?;
+            // The person's last message was snapshotted before its turn; HEAD when there is none.
+            let base = t.items.iter().rev().find_map(|i| i.snapshot.as_deref()).and_then(|s| s.split('@').next()).unwrap_or("HEAD").to_string();
+            let objective = t.harness.goal.as_ref().map(|g| g.objective.clone()).unwrap_or_default();
+            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), base, objective)
+        };
+        let prompt = format!(
+            "Review the changes since the goal started (git diff {base}). Reply with PASS or FAIL on the first line, then the reasons.\n\nThe goal: {objective}"
+        );
+        let child = self.new_thread(&project, provider, &model, Some(thread));
+        self.edit(&child, |t| {
+            (t.effort, t.cwd, t.scout) = (effort, cwd, true);
+        });
+        self.edit(thread, |t| {
+            let mut i = Item::new(Kind::Child { thread: child.clone() }, "Review the goal");
+            i.detail = format!("{} · review", provider.name());
+            t.items.push(i);
+        });
+        let start = self.prepare_send(&child, &prompt, vec![]).ok_or("could not start the reviewer")?;
+        self.launch_turn(&child, start);
+        // Ends when the reviewer finishes, or the person cancels the goal's check.
+        self.wait_until(METRIC_TIMEOUT, |st| {
+            st.thread(&child).is_none_or(|t| !t.busy()) || self.metrics.lock().unwrap().get(thread).is_none_or(|r| r.0 != token)
+        });
+        let (busy, status, text) = {
+            let st = self.lock();
+            let t = st.thread(&child).ok_or("the reviewer is gone")?;
+            (t.busy(), t.status, t.final_text.clone())
+        };
+        if busy {
+            self.stop(&child);
+            return Err("the review was cancelled or timed out".into());
+        }
+        match (status, text) {
+            (Status::Idle, Some(text)) => parse_review(&text).ok_or_else(|| "the reviewer did not reply PASS or FAIL".to_string()),
+            _ => Err("the reviewer did not finish".into()),
+        }
+    }
+
+    /// A check result for `turn`; dropped when the person wrote, stopped or turned the goal off meanwhile.
+    fn measured(&self, thread: &str, turn: u64, token: u64, result: Check) -> Option<TurnStart> {
+        self.update(|st| {
+            let t = st.thread_mut_if(thread, |t| t.turn == turn && t.harness.measuring && t.loaded)?;
+            {
+                let mut runs = self.metrics.lock().unwrap();
+                if runs.get(thread)?.0 != token {
+                    return None;
+                }
+                runs.remove(thread);
+            }
+            t.harness.measuring = false;
+            let idle = t.status == Status::Idle && t.queue.is_empty();
+            let step = |g: &mut Goal| match result {
+                Check::Metric(r) => goal_step(g, r),
+                Check::Review(v) => review_step(g, v),
+            };
+            let Some((notice, next)) = t.harness.goal.as_mut().filter(|_| idle).map(step) else {
+                settle_measuring(t, "Measurement cancelled");
+                self.save_thread(t);
+                return None;
+            };
+            if next.is_none() {
+                t.harness.goal = None;
+            }
+            if !settle_measuring(t, &notice) {
+                t.items.push(Item::new(Kind::Notice, notice));
+            }
+            let start = next.map(|text| self.auto_turn(t, text));
+            self.save_thread(t);
+            self.store.save_meta(st);
+            start
+        })
+    }
+
     pub(crate) fn prepare_send(&self, thread: &str, text: &str, images: Vec<String>) -> Option<TurnStart> {
         let text = text.trim().to_string();
         if text.is_empty() && images.is_empty() {
@@ -395,7 +1123,21 @@ impl Core {
                 self.save_thread(t);
                 return None;
             }
-            let start = if t.busy() {
+            // The person wrote: automatic turns count from zero and a pending metric run is dropped.
+            t.harness.pokes = 0;
+            self.cancel_measure(t);
+            // A new message replaces a failed turn that is still waiting out its retry backoff.
+            let waiting = self.retried.lock().unwrap().get(thread).filter(|r| r.waiting && r.turn == t.turn && t.status == Status::Running).map(|r| r.notice.clone());
+            if let Some(notice) = &waiting {
+                finish_thread(t);
+                if let Some(i) = t.item_mut(notice)
+                    && let Some(at) = i.text.find(". Retrying in ")
+                {
+                    i.text.truncate(at);
+                    i.text.push_str(". Retry cancelled by a new message");
+                }
+            }
+            let start = if t.busy() && waiting.is_none() {
                 t.queue_insert(t.queue.len(), text, images);
                 None
             } else if compact {
@@ -470,31 +1212,75 @@ impl Core {
 
     fn deliver_steer(self: &Arc<Self>, thread: &str, provider: Provider, turn: u64, item: &str, text: &str) {
         if self.deliver(provider, thread, turn, text).is_err() {
-            self.edit(thread, |t| t.items.retain(|i| i.id != item));
-            self.send(thread, text);
+            let mut queued = false;
+            self.edit(thread, |t| {
+                // Transcript indices are archive tags, including indices exposed while delivery was pending.
+                if let Some(i) = t.item_mut(item) {
+                    i.kind = Kind::Notice;
+                    i.text = format!("Steer queued for delivery: {}", i.text);
+                }
+                // A turn waiting out a retry backoff is still busy: queue behind it, since a send would replace it.
+                if t.busy() {
+                    t.queue_insert(t.queue.len(), text.to_string(), vec![]);
+                    queued = true;
+                }
+            });
+            if !queued {
+                self.send(thread, text);
+            }
+        }
+    }
+
+    fn take_context_warning(&self, thread: &str, turn: u64) -> Option<(Provider, u64)> {
+        let mut st = self.lock();
+        if !st.settings.agent_context {
+            return None;
+        }
+        let t = st.thread_mut_if(thread, |t| t.turn == turn && t.status == Status::Running
+            && !t.context.warned && t.context.rebuilding == 0 && t.context_percent() >= 85)?;
+        t.context.warned = true;
+        Some((t.provider, t.context_percent()))
+    }
+
+    pub(crate) fn warn_context(self: &Arc<Self>, thread: &str, turn: u64) {
+        if let Some((provider, percent)) = self.take_context_warning(thread, turn) {
+            let (core, id) = (self.clone(), thread.to_string());
+            std::thread::spawn(move || {
+                let text = format!("Context at {percent}% of the window. If earlier events are no longer needed verbatim, collapse them with leo.context.collapse(from, to, summary); leo.context.events() lists them.");
+                // A pressure warning expires with this turn. Never queue it as a new user request.
+                if core.deliver(provider, &id, turn, &text).is_ok() {
+                    core.edit_turn(&id, turn, |t| t.items.push(Item::new(Kind::Notice, text)));
+                }
+            });
         }
     }
 
     /// Note files `thread` just edited and steer a notice to each running peer worker that already touched one.
     pub(crate) fn record_touched(self: &Arc<Self>, thread: &str, turn: u64, paths: &[String]) {
-        let (editor, notes, root) = self.update(|st| {
-            let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return (String::new(), vec![], String::new()) };
+        let (editor, notes, root, dupes) = self.update(|st| {
+            let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return (String::new(), vec![], String::new(), None) };
             let root = st.project(&t.project).map(|p| p.path.clone()).unwrap_or_default();
             let cwd = thread_dir(st, t);
             let mut new = vec![];
-            for p in paths.iter().map(|p| rel_path(&cwd, &root, p)) {
+            let rels: Vec<String> = paths.iter().map(|p| rel_path(&cwd, &root, p)).collect();
+            for p in rels.iter().cloned() {
                 if !t.touched_paths.contains(&p) && !new.contains(&p) {
                     new.push(p);
                 }
             }
-            if !new.is_empty() {
-                st.thread_mut(thread).unwrap().touched_paths.extend(new.iter().cloned());
-            }
+            let t = st.thread_mut(thread).unwrap();
+            t.harness.edited = true;
+            t.touched_paths.extend(new.iter().cloned());
             let editor = st.thread(thread).unwrap();
             let notes = peer_targets(st, &mut self.peer_notes.lock().unwrap(), editor, &new, Instant::now());
-            (editor.name.clone(), notes, root)
+            let dupes = (!editor.scout).then(|| (editor.provider, cwd, rels, editor.touched_paths.clone()));
+            (editor.name.clone(), notes, root, dupes)
         });
         crate::graph::touch(&root, paths);
+        if let Some((provider, cwd, rels, touched)) = dupes {
+            let (core, id) = (self.clone(), thread.to_string());
+            std::thread::spawn(move || core.nudge_dupes(&id, provider, turn, &cwd, &rels, &touched));
+        }
         for (receiver, name, provider, receiver_turn, path) in notes {
             let (core, editor_id, editor) = (self.clone(), thread.to_string(), editor.clone());
             std::thread::spawn(move || {
@@ -504,6 +1290,34 @@ impl Core {
                     core.edit(&editor_id, |t| t.items.push(Item::new(Kind::Notice, format!("Told {name} that you edited {path}"))));
                 }
             });
+        }
+    }
+
+    /// Steer one line when a function `thread` just added closely matches older code elsewhere: names and paths only.
+    /// shortcut: "older than this turn" is approximated by skipping every file this thread touched, so a clone of a helper from a file it also edited is missed; compare against HEAD if that matters.
+    fn nudge_dupes(&self, thread: &str, provider: Provider, turn: u64, cwd: &str, rels: &[String], touched: &[String]) {
+        let spent = |seen: &HashMap<String, (u64, usize, HashSet<String>)>| seen.get(thread).is_some_and(|s| s.0 == turn && s.1 >= DUPE_NOTES);
+        if cwd.is_empty() || spent(&*self.dupe_notes.lock().unwrap()) {
+            return;
+        }
+        let new: Vec<_> = crate::mcp::added_symbols(cwd, rels).into_iter().filter(|s| matches!(s.kind, "fn" | "method")).collect();
+        if new.is_empty() {
+            return;
+        }
+        crate::graph::touch(cwd, rels);
+        let at: Vec<(String, usize)> = new.iter().map(|s| (s.path.clone(), s.line)).collect();
+        for (i, m) in crate::graph::clones_of(cwd, &at, DUPE_MIN, touched) {
+            let s = &new[i];
+            if !take_dupe_note(self.dupe_notes.lock().unwrap().entry(thread.to_string()).or_default(), turn, &format!("{}:{}", s.path, s.name)) {
+                continue;
+            }
+            let text = format!(
+                "Note: new fn {} at {}:{} is ~{}% similar to {} at {}:{}. Reuse it if it fits.",
+                s.name, s.path, s.line, (m.score * 100.0).round() as u32, m.sym.name, m.sym.path, m.sym.line
+            );
+            if self.deliver(provider, thread, turn, &text).is_ok() {
+                self.edit_turn(thread, turn, |t| t.items.push(Item::new(Kind::Notice, text)));
+            }
         }
     }
 
@@ -525,6 +1339,44 @@ impl Core {
         }
     }
 
+    /// Change an idle thread's model or effort. The same provider keeps its session (Claude restarts
+    /// its process with the new flags on the next send); another provider starts over with a handoff.
+    pub fn set_model(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) {
+        if !self.lock().thread(thread).is_some_and(|t| t.provider == provider) {
+            return self.switch_provider(thread, provider, model, effort);
+        }
+        self.update(|st| {
+            let Some(t) = st.thread_mut_if(thread, |t| !t.busy()) else { return };
+            (t.model, t.effort, t.context_window) = (model.into(), effort.map(str::to_string), 0);
+            t.items.push(Item::new(Kind::Notice, format!("Next turn uses {model} · {}", effort.unwrap_or("default effort"))));
+            if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
+                kill_group(proc.pid);
+            }
+            self.save_thread(t);
+            self.store.save_meta(st);
+        });
+    }
+
+    /// Plan mode: an idle lead turns read-only (its `scout` flag) or back. Claude restarts its process with the
+    /// new flags on the next send; Codex reopens its session so the read-only profile applies.
+    pub fn set_plan_mode(self: &Arc<Self>, thread: &str, on: bool) {
+        let reopen = self.update(|st| {
+            let t = st.thread_mut_if(thread, |t| !t.busy() && t.parent.is_none() && t.scout != on)?;
+            t.scout = on;
+            t.items.push(Item::new(Kind::Notice, if on { "Plan mode on: read-only until you turn it off" } else { "Plan mode off" }));
+            if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
+                kill_group(proc.pid);
+            }
+            let session = t.session.clone().filter(|_| t.provider == Provider::Codex);
+            self.save_thread(t);
+            self.store.save_meta(st);
+            Some(session)
+        });
+        if let Some(Some(session)) = reopen {
+            codex::reopen(self, &session);
+        }
+    }
+
     /// The state change of `switch_provider`; returns the request to resend.
     fn apply_switch(&self, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> Option<(String, Vec<String>)> {
         self.update(|st| {
@@ -538,6 +1390,8 @@ impl Core {
             }
             let resend = (t.status == Status::Failed).then(|| last_request(&t.items).map(|i| (i.text.clone(), i.attachments.clone()))).flatten();
             t.handoff = Some(handoff(t, resend.as_ref().map(|(text, _)| text.as_str())));
+            t.reset_context();
+            t.context_window = 0;
             (t.resume_at, t.resume_text) = (None, None);
             (t.provider, t.model, t.effort, t.session) = (provider, model.into(), effort.map(str::to_string), None);
             t.items.push(Item::new(Kind::Notice, format!("Continuing with {name}")));
@@ -604,19 +1458,23 @@ impl Core {
         })
     }
 
-    pub fn unqueue(&self, thread: &str, index: usize) {
+    /// Take a queued message out, returning its text and images so the composer can hold them again.
+    /// Take queued message `index` back, only if it is still `text`: the queue may have drained meanwhile.
+    pub fn unqueue(&self, thread: &str, index: usize, text: &str) -> Option<(String, Vec<String>)> {
         self.update(|st| {
-            if let Some(t) = st.thread_mut_if(thread, |t| index < t.queue.len()) {
-                t.queue_take(index);
-                self.store.save_meta(st);
-            }
-        });
+            let taken = st.thread_mut_if(thread, |t| t.queue.get(index).is_some_and(|q| q == text))?.queue_take(index);
+            self.store.save_meta(st);
+            Some(taken)
+        })
     }
 
     pub(crate) fn launch_turn(self: &Arc<Self>, thread: &str, (provider, turn, text, images): TurnStart) {
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
             let compact = core.compacting.lock().unwrap().get(&id) == Some(&turn);
+            if !compact {
+                core.snapshot_turn(&id, turn);
+            }
             let res = match provider {
                 Provider::Claude => claude::send(&core, &id, turn, &text, &images),
                 Provider::Codex if compact => codex::compact(&core, &id, turn),
@@ -628,14 +1486,219 @@ impl Core {
         });
     }
 
+    /// Store the folder's Git tree on the person's message that starts `turn`, before the provider sees it.
+    /// Retries, compactions and leo's own turns end on another item, so they never stamp an old message.
+    fn snapshot_turn(&self, thread: &str, turn: u64) {
+        let target = {
+            let st = self.lock();
+            st.thread(thread).filter(|t| t.active_turn(turn) && !t.is_worker() && !t.scout).and_then(|t| {
+                let i = t.items.last().filter(|i| {
+                    i.kind == Kind::User && i.detail != STEER_DETAIL && i.detail != AUTO_DETAIL && i.snapshot.is_none()
+                })?;
+                Some((i.id.clone(), thread_dir(&st, t)))
+            })
+        };
+        let Some((item, dir)) = target else { return };
+        let at = unix_now();
+        if let Ok(tree) = crate::git::snapshot(&dir, Duration::from_secs(10)) {
+            self.edit(thread, |t| {
+                if let Some(i) = t.item_mut(&item) {
+                    i.snapshot = Some(format!("{tree}@{at}"));
+                }
+            });
+        }
+    }
+
+    /// Whether files may be put back for `thread`: it, its workers and every thread in its folder are idle.
+    pub fn can_undo(&self, thread: &str) -> bool {
+        let st = self.lock();
+        let Some(t) = st.thread(thread) else { return false };
+        let dir = thread_dir(&st, t);
+        !t.busy()
+            && !st.descendants(thread).iter().filter_map(|id| st.thread(id)).any(|c| c.busy())
+            && !st.threads.iter().any(|o| !o.archived && o.busy() && thread_dir(&st, o) == dir)
+    }
+
+    /// (folder, snapshot) of person's message `item`, when nothing is running there.
+    fn undo_target(&self, thread: &str, item: &str) -> Result<(String, String), String> {
+        if !self.can_undo(thread) {
+            return Err("Wait until nothing is running in this folder".into());
+        }
+        let st = self.lock();
+        let t = st.thread(thread).ok_or("The thread is gone")?;
+        let snap = t.items.iter().find(|i| i.id == item).and_then(|i| i.snapshot.clone()).ok_or("No snapshot for this message")?;
+        Ok((thread_dir(&st, t), snap))
+    }
+
+    /// How many files undoing to message `item` would change. Runs git: call it off the UI thread.
+    pub fn undo_count(&self, thread: &str, item: &str) -> Result<usize, String> {
+        self.undo_target(thread, item)
+            .and_then(|(dir, snap)| crate::git::undo_count(&dir, &snap))
+            .inspect_err(|e| self.notice(thread, format!("Could not undo: {e}")))
+    }
+
+    /// Put the folder's files back to how they were before message `item`; a notice says how it went.
+    /// Runs git: call it off the UI thread.
+    pub fn undo(&self, thread: &str, item: &str) {
+        match self.undo_target(thread, item).and_then(|(dir, snap)| crate::git::restore(&dir, &snap, thread)) {
+            Ok((n, root, saved)) => {
+                let mut notice = Item::new(Kind::Notice, format!(
+                    "{UNDONE} ({n} files). The agent still remembers later turns. To recover the previous files: git -C \"{root}\" restore --source={saved} -- ."
+                ));
+                if let Ok(expected) = crate::git::snapshot(&root, Duration::from_secs(10)) {
+                    notice.detail = expected;
+                }
+                self.edit(thread, |t| {
+                    t.items.push(notice);
+                    self.save_thread(t);
+                });
+            }
+            Err(e) => self.notice(thread, format!("Could not undo: {e}")),
+        }
+    }
+
+    /// Put the files back as the last undo found them, once nothing is running in the folder. Runs git: call it off the UI thread.
+    pub fn redo(&self, thread: &str, notice: &str) {
+        let dir = if self.can_undo(thread) {
+            let st = self.lock();
+            st.thread(thread).and_then(|t| {
+                let item = t.items.last().filter(|i| i.id == notice && !i.detail.is_empty() && i.text.starts_with(UNDONE))?;
+                Some((thread_dir(&st, t), item.detail.clone()))
+            }).ok_or("No current undo to redo".to_string())
+        } else {
+            Err("Wait until nothing is running in this folder".to_string())
+        };
+        let text = match dir.and_then(|(dir, expected)| crate::git::redo(&dir, thread, &expected)) {
+            Ok((n, root, saved)) => format!("Redone: files are back as before the undo ({n} files). Undo again: git -C \"{root}\" restore --source={saved} -- ."),
+            Err(e) => format!("Could not redo: {e}"),
+        };
+        self.notice(thread, text);
+    }
+
+    /// Review uncommitted changes, the last user turn, or the whole branch.
+    pub fn review(self: &Arc<Self>, thread: &str, arg: &str) {
+        let scope = arg.trim();
+        if !matches!(scope, "" | "last" | "branch") {
+            return self.notice(thread, "Use /leo:review, /leo:review last, or /leo:review branch");
+        }
+        if scope == "last" {
+            self.ensure_loaded(thread);
+        }
+        let st = self.lock();
+        let Some(t) = st.thread(thread) else { return };
+        let dir = thread_dir(&st, t);
+        let base = last_request(&t.items).and_then(|i| i.snapshot.as_deref()).and_then(|s| s.split('@').next()).map(str::to_owned);
+        drop(st);
+        if scope.is_empty() {
+            return self.send(thread, &review_request(&dir, None));
+        }
+        let (core, id) = (self.clone(), thread.to_string());
+        let last = scope == "last";
+        std::thread::spawn(move || {
+            let prompt = if last {
+                base.filter(|base| !base.is_empty() && base.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(|| "the last turn has no Git snapshot".to_string())
+                    .and_then(|base| crate::git::snapshot(&dir, Duration::from_secs(10)).map(|now| review_last_request(&dir, &base, &now)))
+            } else {
+                crate::git::merge_base(&dir).map(|base| review_request(&dir, Some(&base)))
+            };
+            match prompt {
+                Ok(prompt) => core.send(&id, &prompt),
+                Err(e) => core.notice(&id, format!("Could not prepare the review: {e}")),
+            }
+        });
+    }
+
+    /// A new top-level thread like `thread` (project, provider, model, effort, folder) whose handoff carries
+    /// its conversation before item `upto`, or all of it; `setup` adjusts it before it is saved.
+    fn branch(&self, thread: &str, upto: Option<&str>, setup: impl FnOnce(&mut Thread)) -> Option<String> {
+        self.ensure_loaded(thread);
+        let (project, provider, model, effort, cwd, carried) = {
+            let st = self.lock();
+            let t = st.thread(thread)?;
+            let mut before = t.clone();
+            if let Some(item) = upto {
+                before.items.truncate(t.items.iter().position(|i| i.id == item)?);
+                // Later messages and edits are not part of the conversation up to here.
+                (before.queue, before.touched_paths) = (vec![], vec![]);
+            }
+            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), handoff(&before, None))
+        };
+        let id = self.new_thread(&project, provider, &model, None);
+        self.update(|st| {
+            if let Some(t) = st.thread_mut(&id) {
+                (t.effort, t.cwd, t.handoff) = (effort, cwd, Some(carried));
+                setup(t);
+            }
+            self.store.save_meta(st);
+        });
+        Some(id)
+    }
+
+    /// A new thread that continues from before person's message `item`; returns its id.
+    pub fn fork(&self, thread: &str, item: &str) -> Option<String> {
+        self.branch(thread, Some(item), |_| {})
+    }
+
+    /// `/leo:btw <question>`: a read-only top-level thread with this thread's context; returns its id.
+    pub fn side_question(self: &Arc<Self>, thread: &str, question: &str) -> Option<String> {
+        let question = question.trim();
+        if question.is_empty() {
+            self.notice(thread, "Ask a question after /leo:btw");
+            return None;
+        }
+        let id = self.side_thread(thread, question)?;
+        if let Some(start) = self.prepare_send(&id, question, vec![]) {
+            self.launch_turn(&id, start);
+        }
+        Some(id)
+    }
+
+    fn side_thread(&self, thread: &str, question: &str) -> Option<String> {
+        self.branch(thread, None, |t| {
+            t.scout = true;
+            t.title = format!("btw: {}", title_from(question));
+        })
+    }
+
     /// Ask a thread and its busy workers to stop; each is confirmed by its provider or timed out.
     pub fn stop(self: &Arc<Self>, thread: &str) {
-        self.stop_threads(thread, true);
+        self.end_measuring(thread);
+        self.stop_threads(thread, true, false);
     }
 
     /// Like `stop`, but leaves the thread's workers running.
     pub fn stop_only(self: &Arc<Self>, thread: &str) {
-        self.stop_threads(thread, false);
+        self.end_measuring(thread);
+        self.stop_threads(thread, false, false);
+    }
+
+    /// Stop also ends a goal loop waiting on its metric; the thread is idle then, so `stop_threads` skips it.
+    fn end_measuring(&self, thread: &str) {
+        let mut st = self.lock();
+        if let Some(t) = st.thread_mut_if(thread, |t| t.harness.measuring) {
+            self.cancel_measure(t);
+            self.save_thread(t);
+        }
+    }
+
+    /// Drop a goal metric run: kill its process group and settle the "Measuring…" notice.
+    fn cancel_measure(&self, t: &mut Thread) {
+        if let Some((_, pid)) = self.metrics.lock().unwrap().remove(&t.id)
+            && pid != 0
+        {
+            kill_group(pid);
+        }
+        if std::mem::take(&mut t.harness.measuring) {
+            settle_measuring(t, "Measurement cancelled");
+        }
+    }
+
+    /// Stop a turn whose agent collapsed part of its context; `finish_turn` then starts it over in a fresh session.
+    pub(crate) fn stop_for_rebuild(self: &Arc<Self>, thread: &str) {
+        if self.lock().thread(thread).is_some_and(|t| t.context.rebuilding > 0) {
+            self.stop_threads(thread, false, true);
+        }
     }
 
     /// `(done, total)` over a lead's direct workers, where done means not busy; `None` without workers.
@@ -645,14 +1708,22 @@ impl Core {
         (total > 0).then(|| (st.children(lead).filter(|c| !c.busy()).count(), total))
     }
 
-    fn stop_threads(self: &Arc<Self>, thread: &str, cascade: bool) {
+    fn stop_threads(self: &Arc<Self>, thread: &str, cascade: bool, rebuild: bool) {
         let stopping = self.update(|st| {
             let mut ids = if cascade { st.descendants(thread) } else { vec![] };
             ids.push(thread.to_string());
             let stopping: Vec<_> = ids
                 .into_iter()
                 .filter_map(|id| {
-                    let t = st.thread_mut_if(&id, |t| matches!(t.status, Status::Running | Status::WaitingApproval))?;
+                    let t = st.thread_mut_if(&id, Thread::busy)?;
+                    if rebuild && t.context.rebuilding == 0 {
+                        return None;
+                    } else if !rebuild {
+                        t.context.rebuilding = 0;
+                    }
+                    if t.status == Status::Stopping {
+                        return None;
+                    }
                     t.status = Status::Stopping;
                     Some((id, t.provider, t.turn))
                 })
@@ -675,8 +1746,9 @@ impl Core {
         }
     }
 
-    /// Warn once per turn about a running thread with no output for `limit`. A worker is stopped only
-    /// after three times that, since a long build or test run is silent but healthy.
+    /// Warn once per turn about a running thread with no provider output for `limit` and no tool step in
+    /// flight (the working row shows that step and its time). A worker is stopped only after three times
+    /// that, since a long build or test run is silent but healthy.
     pub(crate) fn check_stalls(self: &Arc<Self>, limit: Duration) {
         let workers: Vec<String> = self.update(|st| {
             let mut stalled = self.stalled.lock().unwrap();
@@ -697,9 +1769,14 @@ impl Core {
                 }
                 let silence = t.touched.map(|at| at.elapsed()).filter(|_| t.status == Status::Running);
                 let Some(silence) = silence.filter(|s| *s >= limit) else { continue };
-                if stalled.get(&t.id) != Some(&t.turn) {
+                // Only this turn's steps: an older one left unfinished by a crash must not silence the check.
+                let asked = t.items.iter().rposition(|i| i.kind == Kind::User && i.detail != STEER_DETAIL).map_or(0, |n| n + 1);
+                let step_running = t.items[asked..].iter().any(|i| i.kind == Kind::Tool && !i.done);
+                if !step_running && stalled.get(&t.id) != Some(&t.turn) {
                     stalled.insert(t.id.clone(), t.turn);
-                    t.items.push(Item::new(Kind::Notice, format!("No output for {} minutes", limit.as_secs().div_ceil(60))));
+                    let minutes = limit.as_secs().div_ceil(60);
+                    let name = if t.provider == Provider::Claude { "Claude" } else { "Codex" };
+                    t.items.push(Item::new(Kind::Notice, format!("No response from {name} for {minutes} min")));
                     t.rev += 1;
                     self.log_event("watchdog", &t.id, json!({"turn": t.turn, "silent_s": silence.as_secs(), "action": "notice"}));
                 }
@@ -868,7 +1945,8 @@ impl Core {
                 self.store.remove_items(id);
             }
             self.store.save_meta(st);
-            worktrees
+            // A fork or side question may still work in the same worktree.
+            worktrees.into_iter().filter(|(_, path)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect::<Vec<_>>()
         });
         // Removing a large worktree takes a while; the UI calls this, so do it off its thread.
         if !worktrees.is_empty() {
@@ -915,30 +1993,46 @@ impl Core {
 
     pub fn answer(self: &Arc<Self>, thread: &str, item: &str, allow: bool) {
         let (core, thread, item) = (self.clone(), thread.to_string(), item.to_string());
-        std::thread::spawn(move || core.answer_approval(&thread, &item, allow));
+        std::thread::spawn(move || core.answer_approval(&thread, &item, allow, None));
     }
 
-    fn answer_approval(&self, thread: &str, item: &str, allow: bool) {
+    /// Answer a question card with each question's chosen options or typed text.
+    pub fn answer_question(self: &Arc<Self>, thread: &str, item: &str, answers: Vec<Vec<String>>) {
+        let (core, thread, item) = (self.clone(), thread.to_string(), item.to_string());
+        std::thread::spawn(move || core.answer_approval(&thread, &item, false, Some(answers)));
+    }
+
+    fn answer_approval(&self, thread: &str, item: &str, allow: bool, reply: Option<Vec<Vec<String>>>) {
         let provider = self.lock().thread(thread).map(|t| t.provider);
         let server = if provider == Some(Provider::Codex) { self.codex.lock().unwrap().clone() } else { None };
         let mut target = None;
         let mut logged = None;
+        let mut asked = None;
         self.edit(thread, |t| {
             if t.status != Status::WaitingApproval {
                 return;
             }
             let (provider, turn) = (t.provider, t.turn);
-            if let Some(i) = t.item_mut(item)
-                && let Kind::Approval { request, answer } = &mut i.kind
-                && answer.is_none()
-            {
-                let valid = provider == Provider::Claude || server.as_ref().is_some_and(|s| i.approval_generation == Some(s.generation));
-                *answer = Some(valid && allow);
-                logged = Some((if !valid { "expired" } else if allow { "user" } else { "deny" }, i.text.clone()));
-                if valid {
-                    target = Some((provider, turn, request.clone()));
-                } else {
-                    t.items.push(Item::new(Kind::Notice, "Approval expired"));
+            if let Some(i) = t.item_mut(item) {
+                // A question is answered or skipped, never allowed.
+                let questions = i.questions();
+                let allow = if questions.is_some() { reply.is_some() } else { allow };
+                if let Kind::Approval { request, answer } = &mut i.kind
+                    && answer.is_none()
+                {
+                    let valid = provider == Provider::Claude || server.as_ref().is_some_and(|s| i.approval_generation == Some(s.generation));
+                    *answer = Some(valid && allow);
+                    logged = Some((if !valid { "expired" } else if allow { "user" } else { "deny" }, i.text.clone()));
+                    if valid {
+                        target = Some((provider, turn, request.clone()));
+                        if let Some(questions) = questions {
+                            let answers = reply.unwrap_or_default();
+                            i.detail = Question::summary(&questions, &answers);
+                            asked = Some((questions, answers));
+                        }
+                    } else {
+                        t.items.push(Item::new(Kind::Notice, "Approval expired"));
+                    }
                 }
             }
             if !t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. })) {
@@ -948,10 +2042,12 @@ impl Core {
         if let Some((how, rule)) = logged {
             self.log_event("approval", thread, json!({"how": how, "rule": rule}));
         }
-        match target {
-            Some((Provider::Claude, turn, req)) => claude::answer(self, thread, turn, &req, allow),
-            Some((Provider::Codex, _, req)) => codex::answer(&server.unwrap(), &req, allow),
-            None => {}
+        match (target, asked) {
+            (Some((Provider::Claude, turn, req)), Some((qs, answers))) => claude::answer_question(self, thread, turn, &req, &qs, &answers),
+            (Some((Provider::Codex, _, req)), Some((qs, answers))) => codex::answer_question(&server.unwrap(), &req, &qs, &answers),
+            (Some((Provider::Claude, turn, req)), None) => claude::answer(self, thread, turn, &req, allow),
+            (Some((Provider::Codex, _, req)), None) => codex::answer(&server.unwrap(), &req, allow),
+            (None, _) => {}
         }
     }
 
@@ -965,7 +2061,7 @@ impl Core {
     }
 
     pub(crate) fn end_turn(self: &Arc<Self>, thread: &str, turn: u64, end: TurnEnd) {
-        if let TurnEnd::Failed(why) = &end
+        if let TurnEnd::Failed(why) | TurnEnd::SendFailed(why) = &end
             && let Some((text, images, delay)) = self.schedule_retry(thread, turn, why)
         {
             let (core, id) = (self.clone(), thread.to_string());
@@ -976,49 +2072,91 @@ impl Core {
             });
             return;
         }
+        // The turn's retries are over: its one notice says how they ended instead of a countdown.
+        let retried = self.retried.lock().unwrap().remove(thread).filter(|r| r.turn == turn);
+        if let Some(r) = retried {
+            let outcome = match &end {
+                TurnEnd::Completed(_) => format!(". Recovered on retry {}", r.tries),
+                TurnEnd::Failed(_) | TurnEnd::SendFailed(_) => format!(". Gave up after {} retries", r.tries),
+                _ => ". Retry stopped".to_string(),
+            };
+            self.edit(thread, |t| {
+                if let Some(i) = t.item_mut(&r.notice)
+                    && let Some(at) = i.text.find(". Retrying in ")
+                {
+                    i.text.truncate(at);
+                    i.text.push_str(&outcome);
+                }
+            });
+        }
         if let Some(start) = self.finish_turn(thread, turn, end) {
             self.launch_turn(thread, start);
+        } else if self.lock().thread(thread).is_some_and(|t| t.turn == turn && t.harness.measuring) {
+            self.measure(thread, turn);
         }
     }
 
-    /// An overloaded or rate-limited turn stays Running and is sent again once, after a backoff
-    /// (20 s for a lead, 10 s for a worker). Returns the request to resend and the wait.
+    /// A transiently failed turn stays Running and is sent again after 5, 20, then 60 s, resuming its
+    /// session; the next failure ends it as usual. Returns the request to resend and the wait.
     fn schedule_retry(&self, thread: &str, turn: u64, why: &str) -> Option<(String, Vec<String>, Duration)> {
+        let now = unix_now();
         self.update(|st| {
-            let t = st.thread(thread).filter(|t| t.active_turn(turn) && t.status != Status::Stopping)?;
-            let transient = if t.provider == Provider::Claude { claude::transient(why) } else { codex::transient(why) };
+            let codex_reset = st.codex_limits.as_ref().filter(|l| l.used_percent >= 100.0).and_then(|l| l.resets_at);
+            let t = st.thread(thread).filter(|t| t.active_turn(turn) && t.status != Status::Stopping && t.context.rebuilding == 0)?;
+            let reset = if t.provider == Provider::Claude { claude::reset_at(why, now) } else { codex_reset };
             let mut retried = self.retried.lock().unwrap();
-            if !transient || retried.get(thread) == Some(&turn) || self.compacting.lock().unwrap().get(thread) == Some(&turn) {
+            let (tries, old) = retried.get(thread).filter(|r| r.turn == turn).map_or((0, String::new()), |r| (r.tries, r.notice.clone()));
+            if !transient(why, reset.map(|at| at - now)) || tries >= RETRY_DELAYS.len() || self.compacting.lock().unwrap().get(thread) == Some(&turn) {
                 return None;
             }
-            let last = last_request(&t.items)?;
-            let (text, images) = (turn_prompt(t, &last.text), last.attachments.clone());
+            let asked = t.items.iter().rposition(|i| i.kind == Kind::User && i.detail != STEER_DETAIL)?;
+            let produced = t.session.is_some() && t.items[asked..].iter().any(|i| matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Thinking));
+            let (text, images) = if produced {
+                ("Continue where you left off.".to_string(), vec![])
+            } else {
+                (turn_prompt(t, &t.items[asked].text), t.items[asked].attachments.clone())
+            };
             let t = st.thread_mut(thread).unwrap();
-            retried.insert(thread.to_string(), turn);
+            // The failed attempt's steps and approvals are over; the retry starts its own.
+            finish_thread(t);
+            t.status = Status::Running;
             if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
                 kill_group(proc.pid);
             }
-            let delay = Duration::from_secs(if t.is_worker() { 10 } else { 20 });
-            let low = why.to_lowercase();
-            let what = if low.contains("overloaded") || low.contains("529") {
-                "overloaded"
-            } else if low.contains("rate") || low.contains("429") {
-                "rate limited"
-            } else {
-                "unavailable"
-            };
+            let delay = RETRY_DELAYS[tries];
             let name = if t.provider == Provider::Claude { "Claude" } else { "Codex" };
-            t.items.push(Item::new(Kind::Notice, format!("{name} is {what}; retrying in {} s", delay.as_secs())));
+            let short = truncate(why.lines().next().unwrap_or_default(), 160).replace(". Send again to continue", "");
+            let note = format!("{name} error: {short}. Retrying in {delay} s ({}/{})", tries + 1, RETRY_DELAYS.len());
+            let notice = match t.item_mut(&old) {
+                Some(i) => {
+                    i.text = note;
+                    old
+                }
+                None => {
+                    let i = Item::new(Kind::Notice, note);
+                    let id = i.id.clone();
+                    t.items.push(i);
+                    id
+                }
+            };
+            retried.insert(thread.to_string(), Retry { turn, tries: tries + 1, notice, waiting: true });
             self.save_thread(t);
-            self.log_event("retry", thread, json!({"turn": turn, "delay_s": delay.as_secs()}));
-            Some((text, images, delay))
+            self.log_event("retry", thread, json!({"turn": turn, "try": tries + 1, "delay_s": delay}));
+            Some((text, images, Duration::from_secs(delay)))
         })
     }
 
-    /// Sleep out the backoff; a Stop or cancel in the meantime wakes this at once and ends or drops the retry.
+    /// Sleep out the backoff; a Stop, cancel or new message in the meantime wakes this at once and ends or drops the retry.
     fn await_retry(self: &Arc<Self>, thread: &str, turn: u64, text: String, images: Vec<String>, delay: Duration) -> Option<TurnStart> {
         self.wait_until(delay, |st| !st.thread(thread).is_some_and(|t| t.active_turn(turn) && t.status == Status::Running));
-        let (provider, status) = self.lock().thread(thread).filter(|t| t.active_turn(turn)).map(|t| (t.provider, t.status))?;
+        let (provider, status) = {
+            let st = self.lock();
+            // Under the state lock, so a send after this queues behind the retry instead of replacing it.
+            if let Some(r) = self.retried.lock().unwrap().get_mut(thread).filter(|r| r.turn == turn) {
+                r.waiting = false;
+            }
+            st.thread(thread).filter(|t| t.active_turn(turn)).map(|t| (t.provider, t.status))?
+        };
         match status {
             Status::Running => Some((provider, turn, text, images)),
             Status::Stopping => {
@@ -1042,7 +2180,13 @@ impl Core {
             let listed = if codex_on { st.codex_models.clone() } else { vec![] };
             let mut codex_spent = false;
             let compact_at = st.thread(thread).and_then(|t| st.settings.compact_at(t));
+            let (children_busy, auto_continue) = (st.children(thread).any(Thread::busy), st.settings.auto_continue);
             let t = st.thread_mut(thread).unwrap();
+            // A provider may report completion while the MCP response is still being written.
+            // Its stop acknowledgement or the existing stop timeout finishes the rebuild after the reply.
+            if t.context.rebuilding > 0 && t.status != Status::Stopping {
+                return None;
+            }
             let end = if t.status == Status::Stopping {
                 match end {
                     TurnEnd::Completed(text) => TurnEnd::Stopped(text),
@@ -1065,23 +2209,57 @@ impl Core {
                 }
                 other => other,
             };
-            let (ms, tin, tout) = match self.started.lock().unwrap().remove(thread).filter(|(n, ..)| *n == turn) {
-                Some((_, at, u)) => (at.elapsed().as_millis() as u64, t.usage.input.saturating_sub(u.input), t.usage.output.saturating_sub(u.output)),
-                None => (0, 0, 0),
+            let (ms, tin, tout, tcached) = match self.started.lock().unwrap().remove(thread).filter(|(n, ..)| *n == turn) {
+                Some((_, at, u)) => (at.elapsed().as_millis() as u64, t.usage.input.saturating_sub(u.input), t.usage.output.saturating_sub(u.output), t.usage.cached.saturating_sub(u.cached)),
+                None => (0, 0, 0, 0),
             };
+            // A compaction rebuilds the prompt on purpose, so its turn neither warns nor sets the baseline.
+            if !compacted {
+                let mut hits = self.cache_hit.lock().unwrap();
+                let (pct, missed) = cache_share(hits.get(thread).copied(), tin, tcached);
+                if let Some(missed) = missed {
+                    t.items.push(Item::new(Kind::Notice, format!("Prompt cache missed: {}k tokens re-read at full price", missed / 1000)));
+                    self.log_event("cache_miss", thread, json!({"turn": turn, "tokens": missed, "pct": pct, "prev_pct": hits.get(thread)}));
+                }
+                if let Some(pct) = pct {
+                    hits.insert(thread.to_string(), pct);
+                }
+            }
+            let (trail, spike) = if compacted { Default::default() } else { confidence(&t.items[turn_opening(&t.items).map_or(0, |n| n + 1)..]) };
             let run = json!({
                 "turn": turn, "end": end.kind(), "worker": t.is_worker(), "provider": t.provider.name(), "model": t.model,
-                "effort": t.effort, "tier": t.tier, "tokens_in": tin, "tokens_out": tout, "duration_ms": ms,
+                "effort": t.effort, "tier": t.tier, "tokens_in": tin, "tokens_cached": tcached, "tokens_out": tout, "duration_ms": ms,
+                "confidence_first": trail.first(), "confidence_last": trail.last(), "spiked": spike.is_some(),
             });
             self.log_event("turn_end", thread, run);
+            // A compaction turn has no replies of its own, so the trail stays the last real turn's.
+            if !compacted {
+                (t.harness.confidence, t.harness.spiked) = (trail, spike.is_some());
+            }
             self.saved.lock().unwrap().remove(thread);
+            let asking = t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. }));
             finish_thread(t);
             if t.provider == Provider::Claude && matches!(end, TurnEnd::Failed(_) | TurnEnd::SendFailed(_) | TurnEnd::StopTimedOut) {
                 if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
                     kill_group(proc.pid);
                 }
             }
+            let rebuilding = std::mem::take(&mut t.context.rebuilding);
             let start = match end {
+                TurnEnd::Stopped(_) | TurnEnd::StopTimedOut if rebuilding > 0 && t.status == Status::Stopping => {
+                    if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
+                        kill_group(proc.pid);
+                    }
+                    t.handoff = Some(rebuilt_context(t));
+                    t.session = None;
+                    t.context_tokens = 0;
+                    t.compact_floor = 0;
+                    t.items.push(Item::new(Kind::Notice, format!("Context rebuilt by the agent: {rebuilding} events collapsed")));
+                    let prompt = turn_prompt(t, "Continue the task from where you left off.");
+                    let start = start_turn(t, prompt);
+                    self.log_turn_start(t, false);
+                    Some(start)
+                }
                 TurnEnd::Completed(text) => {
                     t.handoff = None;
                     t.status = Status::Idle;
@@ -1099,15 +2277,19 @@ impl Core {
                         self.compacting.lock().unwrap().insert(thread.to_string(), t.turn);
                         Some(start)
                     } else if t.queue.is_empty() {
+                        // A compaction that just finished still owes the turn before it its follow-up.
+                        let next = if asking || rebuilding > 0 { FollowUp::None } else { follow_up(t, children_busy, auto_continue, unix_now()) };
+                        let start = self.follow(t, next);
                         // A worker nobody is watching frees its process; the next send resumes it.
-                        if t.is_worker()
+                        if start.is_none()
+                            && t.is_worker()
                             && t.provider == Provider::Claude
                             && focus.as_deref() != Some(thread)
                             && let Some(proc) = self.claude.lock().unwrap().remove(thread)
                         {
                             kill_group(proc.pid);
                         }
-                        None
+                        start
                     } else {
                         let (text, images) = t.queue_take(0);
                         let start = begin_turn_with(t, text, images);
@@ -1129,6 +2311,8 @@ impl Core {
                     let (model, effort) = claude_for_tier(t.tier.as_deref().unwrap_or(crate::mcp::DEFAULT_TIER));
                     let (task, images) = last_request(&t.items).map(|i| (i.text.clone(), i.attachments.clone())).unwrap_or_default();
                     t.handoff = Some(handoff(t, Some(&task)));
+                    t.reset_context();
+                    t.context_window = 0;
                     t.items.push(Item::new(Kind::Notice, "Codex hit its usage limit, so this task moved to Claude"));
                     t.routed_note = Some("Codex hit its usage limit; moved to Claude".into());
                     t.provider = Provider::Claude;
@@ -1150,6 +2334,8 @@ impl Core {
                     let (model, effort) = codex_for_tier(t.tier.as_deref().unwrap_or(crate::mcp::DEFAULT_TIER), &live, &listed);
                     let (task, images) = last_request(&t.items).map(|i| (i.text.clone(), i.attachments.clone())).unwrap_or_default();
                     t.handoff = Some(handoff(t, Some(&task)));
+                    t.reset_context();
+                    t.context_window = 0;
                     t.items.push(Item::new(Kind::Notice, "Claude hit its usage limit, so this task moved to Codex"));
                     t.routed_note = Some("Claude hit its usage limit; moved to Codex".into());
                     t.provider = Provider::Codex;
@@ -1288,6 +2474,18 @@ fn overwrite_clash(st: &State, editor: &Thread, path: &str, now: i64) -> Option<
         .map(|r| r.name.clone())
 }
 
+/// One duplicate note per symbol, and at most DUPE_NOTES per turn; `seen` is (turn, notes this turn, symbols noted).
+fn take_dupe_note(seen: &mut (u64, usize, HashSet<String>), turn: u64, symbol: &str) -> bool {
+    if seen.0 != turn {
+        (seen.0, seen.1) = (turn, 0);
+    }
+    if seen.1 >= DUPE_NOTES || !seen.2.insert(symbol.to_string()) {
+        return false;
+    }
+    seen.1 += 1;
+    true
+}
+
 fn peer_targets(
     st: &State,
     sent: &mut HashMap<(String, String), Instant>,
@@ -1331,8 +2529,69 @@ fn begin_turn_with(t: &mut Thread, text: String, images: Vec<String>) -> TurnSta
     start
 }
 
+/// What `/leo:review` asks the agent: the changes since the last commit, or since `base` on this branch.
+fn review_request(dir: &str, base: Option<&str>) -> String {
+    let (what, diff) = match base {
+        None => ("the changes since the last commit", "HEAD".to_string()),
+        Some(base) => ("this branch's changes", base.to_string()),
+    };
+    format!(
+        "Review {what}: run `git diff {diff}` and `git ls-files --others --exclude-standard` in {dir}, then report bugs, risks and missing tests, most severe first, with file:line."
+    )
+}
+
+fn review_last_request(dir: &str, base: &str, now: &str) -> String {
+    format!("Review the changes since the last user turn: run `git diff {base} {now} --` in {dir}, then report bugs, risks and missing tests, most severe first, with file:line.")
+}
+
 fn turn_prompt(t: &Thread, text: &str) -> String {
     t.handoff.as_deref().map_or_else(|| text.to_string(), |h| format!("{h}\n\n{text}"))
+}
+
+fn rebuilt_context(t: &Thread) -> String {
+    let cap = (t.effective_context_window().saturating_mul(8) / 5) as usize;
+    let first = t.items.iter().position(|i| i.kind == Kind::User && i.detail != STEER_DETAIL);
+    let mut rows = Vec::new();
+    let row = |i: &Item| {
+        let limit = if matches!(i.kind, Kind::User | Kind::Assistant) { 2000 } else { 400 };
+        format!("[{}] {}\n", i.role(), i.context_text().take(limit).collect::<String>())
+    };
+    if let Some(index) = first {
+        rows.push((true, row(&t.items[index])));
+    }
+    let mut index = t.context.start;
+    let mut collapses = t.context.collapses.iter().peekable();
+    while let Some(item) = t.items.get(index) {
+        if let Some(c) = collapses.next_if(|c| c.from == index) {
+            rows.push((true, format!("[collapsed {}..{}] {}\n", c.from, c.to, c.summary)));
+            index = c.to.saturating_add(1);
+        } else {
+            if Some(index) != first && item.kind != Kind::Thinking {
+                rows.push((false, row(item)));
+            }
+            index += 1;
+        }
+    }
+    let note = "[Older events omitted to fit the context window.]\n";
+    let total: usize = rows.iter().map(|(_, line)| line.chars().count()).sum();
+    let mut excess = total.saturating_sub(cap);
+    let omitted = excess > 0;
+    if omitted {
+        excess += note.len();
+    }
+    let mut view = String::new();
+    for (pinned, line) in rows {
+        if excess > 0 && !pinned {
+            excess = excess.saturating_sub(line.chars().count());
+        } else {
+            view.push_str(&line);
+        }
+    }
+    if omitted {
+        view = view.chars().take(cap.saturating_sub(note.len())).collect();
+        view.extend(note.chars().take(cap));
+    }
+    view
 }
 
 /// Longest handoff, in characters (about 3k tokens).
@@ -1423,6 +2682,9 @@ fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.final_text = None;
     (t.resume_at, t.resume_text) = (None, None);
     t.turn += 1;
+    t.context.warned = false;
+    t.context.rebuilding = 0;
+    t.harness.edited = false;
     t.touched = Some(Instant::now());
     (t.provider, t.turn, text, vec![])
 }
@@ -1509,19 +2771,47 @@ fn push_tail(tail: &mut String, chunk: &str) {
     }
 }
 
-/// `base`, plus the last non-empty stderr line (max 200 chars) when the child printed one.
+/// `base`, plus the telling part of the child's stderr (see `stderr_excerpt`) when it printed any.
 pub fn with_stderr(base: &str, tail: &Mutex<String>) -> String {
     let t = tail.lock().unwrap_or_else(|e| e.into_inner());
-    match t.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
-        Some(l) => format!("{base} ({})", l.chars().take(200).collect::<String>()),
+    match stderr_excerpt(&t) {
+        Some(e) => format!("{base} ({e})"),
         None => base.to_string(),
     }
+}
+
+/// The last line naming a panic, error or fatal (else the last line) plus the line after it, without
+/// ANSI escapes or trailing `note:` lines, at most 512 chars.
+fn stderr_excerpt(raw: &str) -> Option<String> {
+    let mut clean = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            clean.push(c);
+        } else if chars.next() == Some('[') {
+            chars.by_ref().find(|c| ('@'..='~').contains(c));
+        }
+    }
+    let lines: Vec<&str> = clean.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let end = lines.iter().rposition(|l| !l.starts_with("note:")).map_or(lines.len(), |i| i + 1);
+    let lines = &lines[..end];
+    let named = lines.iter().rposition(|l| {
+        let l = l.to_lowercase();
+        ["panicked", "error", "fatal"].iter().any(|k| l.contains(k))
+    });
+    let at = named.or(lines.len().checked_sub(1))?;
+    Some(lines[at..lines.len().min(at + 2)].join(" ").chars().take(512).collect())
 }
 
 pub fn kill_group(pid: u32) {
     unsafe {
         libc::kill(-(pid as i32), libc::SIGTERM);
     }
+    // Whatever ignored SIGTERM is killed; harmless if the group is gone.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    });
 }
 
 /// Mark every item finished and expire approvals nobody answered, so a stale card can never
@@ -1529,6 +2819,8 @@ pub fn kill_group(pid: u32) {
 fn finish_thread(t: &mut Thread) {
     t.last_active = unix_now();
     t.touched = Some(Instant::now());
+    // A tool that never got its real tool_use would otherwise stay as a finished "Preparing" row.
+    t.items.retain(|i| !(i.kind == Kind::Tool && !i.done && i.text.starts_with("Preparing ")));
     for i in &mut t.items {
         i.done = true;
         if let Kind::Approval { answer: answer @ None, .. } = &mut i.kind {
@@ -1577,11 +2869,11 @@ pub(crate) mod tests {
         let (core, id) = thread(&dir);
         let revision = || core.lock().thread(&id).unwrap().rev;
         let before = revision();
-        core.unqueue(&id, 0);
+        core.unqueue(&id, 0, "");
         assert_eq!(revision(), before);
         core.edit(&id, |t| t.queue.push("next".into()));
         let ready = revision();
-        core.unqueue(&id, 0);
+        core.unqueue(&id, 0, "next");
         assert_eq!(revision(), ready + 1);
     }
 
@@ -1692,6 +2984,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dupe_notes_are_once_per_symbol_and_three_per_turn() {
+        let mut seen = Default::default();
+        assert!(take_dupe_note(&mut seen, 1, "a.rs:f"));
+        assert!(!take_dupe_note(&mut seen, 1, "a.rs:f"), "once per symbol");
+        assert!(take_dupe_note(&mut seen, 1, "a.rs:g") && take_dupe_note(&mut seen, 1, "a.rs:h"));
+        assert!(!take_dupe_note(&mut seen, 1, "a.rs:i"), "three per turn");
+        assert!(take_dupe_note(&mut seen, 2, "a.rs:i"), "the budget resets with the turn");
+        assert!(!take_dupe_note(&mut seen, 2, "a.rs:f"), "a noted symbol stays noted");
+    }
+
+    #[test]
     fn peer_notices_go_to_running_non_isolated_peers_once_per_two_minutes() {
         let mut st = State::default();
         let mut isolated = peer("iso", Some("lead"), Status::Running, &["x"]);
@@ -1770,7 +3073,7 @@ pub(crate) mod tests {
         core.deliver_steer(&id, provider, turn, &item, "use the cache");
         let st = core.lock();
         let t = st.thread(&id).unwrap();
-        assert!(t.items.is_empty(), "the undelivered steer is not shown as sent");
+        assert_eq!(t.items[0].kind, Kind::Notice, "a failed steer keeps its transcript index");
         assert_eq!(t.queue, ["use the cache"]);
     }
 
@@ -2020,8 +3323,9 @@ pub(crate) mod tests {
         core.send(&id, "first");
         core.send(&id, "remove me");
         core.send(&id, "second");
-        core.unqueue(&id, 1);
-        core.unqueue(&id, 5);
+        assert_eq!(core.unqueue(&id, 0, "remove me"), None, "index 0 holds another message");
+        core.unqueue(&id, 1, "remove me");
+        core.unqueue(&id, 5, "second");
         assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), Some((Provider::Codex, 2, "first".into(), vec![])));
         assert_eq!(core.finish_turn(&id, 2, TurnEnd::Completed(None)), Some((Provider::Codex, 3, "second".into(), vec![])));
         core.edit(&id, |t| t.status = Status::Stopping);
@@ -2054,6 +3358,64 @@ pub(crate) mod tests {
         assert_eq!(t.status, Status::Cancelled);
         assert_eq!(t.turn, 2);
         assert_eq!(t.queue, ["third"]);
+    }
+
+    #[test]
+    fn finishing_a_thread_drops_unfinished_preparing_rows_only() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let mut stale = Item::new(Kind::Tool, "Preparing Edit…");
+        stale.done = false;
+        let mut running = Item::new(Kind::Tool, "Edit a.rs");
+        running.done = false;
+        let mut done = Item::new(Kind::Tool, "Preparing Bash…");
+        done.done = true;
+        let mut t = core.lock().thread(&id).unwrap().clone();
+        t.items = vec![stale, running, done];
+        finish_thread(&mut t);
+        assert_eq!(t.items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["Edit a.rs", "Preparing Bash…"]);
+        assert!(t.items.iter().all(|i| i.done));
+    }
+
+    #[test]
+    fn stderr_excerpt_strips_ansi_skips_notes_and_prefers_the_error_line() {
+        let panic = "thread 'main' panicked at src/x.rs:1:1:\nboom\nnote: run with `RUST_BACKTRACE=1`\nnote: more\n";
+        assert_eq!(stderr_excerpt(panic).unwrap(), "thread 'main' panicked at src/x.rs:1:1: boom");
+        assert_eq!(stderr_excerpt("\x1b[31mError: bad\x1b[0m\ndetail\nlater\nlast line\n").unwrap(), "Error: bad detail");
+        assert_eq!(stderr_excerpt("warn\nFatal: x\nlate error\nlast\n").unwrap(), "late error last");
+        assert_eq!(stderr_excerpt("first\nlast\n\n").unwrap(), "last");
+        assert_eq!(stderr_excerpt("note: only\n").unwrap(), "note: only");
+        assert_eq!(stderr_excerpt(" \n"), None);
+        assert_eq!(stderr_excerpt(&format!("error {}", "x".repeat(600))).unwrap().chars().count(), 512);
+    }
+
+    /// A busy thread saved as `edit` leaves it, reopened the way a restart does.
+    fn reopened(edit: impl FnOnce(&mut Thread)) -> Thread {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            begin_turn(t, "first".into());
+            t.session = Some("s".into());
+            edit(t);
+        });
+        core.checkpoint(&id);
+        core.update(|st| core.store.save_meta(st));
+        core.store.flush();
+        drop(core);
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let t = core.lock().thread(&id).unwrap().clone();
+        t
+    }
+
+    #[test]
+    fn leo_closing_mid_turn_resumes_a_lead_once_unless_stopped_or_asking() {
+        let t = reopened(|_| {});
+        assert_eq!((t.status, t.resume_text.as_deref()), (Status::Failed, Some(CUT_OFF)));
+        assert!(t.resume_at.is_some_and(|at| at <= unix_now()));
+        assert!(reopened(|t| t.status = Status::Stopping).resume_at.is_none());
+        assert!(reopened(|t| t.items.push(Item::new(Kind::User, CUT_OFF))).resume_at.is_none());
+        assert!(reopened(|t| t.session = None).resume_at.is_none());
+        assert!(reopened(|t| t.parent = Some("p".into())).resume_at.is_none());
     }
 
     #[test]
@@ -2093,11 +3455,72 @@ pub(crate) mod tests {
             t.status = Status::WaitingApproval;
             t.items.push(approval);
         });
-        core.answer_approval(&id, &item_id, true);
+        core.answer_approval(&id, &item_id, true, None);
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(matches!(t.items[0].kind, Kind::Approval { answer: Some(false), .. }));
         assert_eq!(t.items[1].text, "Approval expired");
+    }
+
+    #[test]
+    fn pressure_warns_once_per_running_turn_at_85_percent() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            start_turn(t, "first".into());
+            t.context_window = 1000;
+            t.context_tokens = 849;
+        });
+        assert_eq!(core.take_context_warning(&id, 1), None);
+        core.edit(&id, |t| t.context_tokens = 850);
+        assert_eq!(core.take_context_warning(&id, 1), Some((Provider::Codex, 85)));
+        assert_eq!(core.take_context_warning(&id, 1), None);
+        core.edit(&id, |t| { start_turn(t, "next".into()); });
+        core.update(|st| st.settings.agent_context = false);
+        assert_eq!(core.take_context_warning(&id, 2), None);
+        core.update(|st| st.settings.agent_context = true);
+        core.edit(&id, |t| t.context.rebuilding = 1);
+        assert_eq!(core.take_context_warning(&id, 2), None);
+        core.edit(&id, |t| t.context.rebuilding = 0);
+        assert_eq!(core.take_context_warning(&id, 1), None);
+        assert_eq!(core.take_context_warning(&id, 2), Some((Provider::Codex, 85)));
+    }
+
+    #[test]
+    fn rebuild_starts_a_fresh_turn_with_summaries_and_preserves_archives_and_queue() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        for provider in [Provider::Claude, Provider::Codex] {
+            core.edit(&id, |t| {
+                t.provider = provider;
+                t.status = Status::Running;
+                t.session = Some("old".into());
+                t.context_window = 100;
+                t.context_tokens = 95;
+                t.items = vec![Item::new(Kind::User, "task"), Item::new(Kind::Assistant, "old".repeat(500)),
+                    Item::new(Kind::Tool, "original"), Item::new(Kind::Assistant, "recent")];
+                t.context.collapses = vec![Collapse { from: 2, to: 2, summary: "answer".into() }];
+                t.context.rebuilding = 1;
+                t.queue = vec!["follow-up".into()];
+            });
+            let turn = core.lock().thread(&id).unwrap().turn;
+            core.stop_for_rebuild(&id);
+            let (p, next, prompt, _) = core.finish_turn(&id, turn, TurnEnd::Stopped(None)).unwrap();
+            assert_eq!((p, next), (provider, turn + 1));
+            assert!(prompt.starts_with("[user] task\n") && prompt.contains("[collapsed 2..2] answer"));
+            assert!(prompt.contains("[assistant] recent") && prompt.contains("omitted"));
+            assert!(!prompt.contains("original") && !prompt.contains("oldold"));
+            assert!(prompt.ends_with("Continue the task from where you left off."));
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert!(t.handoff.as_ref().unwrap().chars().count() <= 160);
+            assert_eq!((t.session.as_ref(), t.context_tokens), (None, 0));
+            assert_eq!(t.queue, ["follow-up"]);
+            assert_eq!(t.items[2].text, "original");
+            assert_eq!(t.items.len(), 5);
+            assert_eq!(t.items[4].kind, Kind::Notice);
+            assert_eq!(t.items[4].text, "Context rebuilt by the agent: 1 events collapsed");
+        }
     }
 
     #[test]
@@ -2187,7 +3610,39 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn overloaded_turn_retries_once_and_stop_cancels_the_backoff() {
+    fn only_passing_provider_failures_are_transient() {
+        for why in [
+            "API Error: 529 overloaded_error (success)",
+            "Usage limit reached: API Error: 429 rate limit",
+            "API Error: 500 broke",
+            "API Error: Connection error.",
+            "stream disconnected before completion: error sending request",
+            "unexpected status 503 Service Unavailable",
+            "Claude stopped during this turn. Send again to continue",
+            "Codex stopped during this turn. Send again to continue (panicked at src/main.rs)",
+        ] {
+            assert!(transient(why, None), "{why}");
+        }
+        for why in [
+            "Usage limit reached: Claude usage limit reached, resets 3pm",
+            "Usage limit reached: You've hit your limit, resets 3pm",
+            "You've hit your usage limit. Try again at 6:02 AM.",
+            "Claude is signed out. Sign in from Settings, then send again: 401",
+            "Invalid authentication credentials. Please run /login",
+            "API Error: 400 invalid_request_error: prompt is too long",
+            "Claude could not find the earlier conversation, so the next send starts fresh",
+            "No such file or directory (os error 2)",
+            "Claude ended the turn with an error (error_during_execution)",
+            "boom 5290",
+        ] {
+            assert!(!transient(why, None), "{why}");
+        }
+        assert!(transient("API Error: 429 rate limit, resets 3:01pm", Some(30)));
+        assert!(!transient("API Error: 429 rate limit, resets 9pm", Some(3600)));
+    }
+
+    #[test]
+    fn transient_failures_retry_three_times_and_stop_cancels_the_backoff() {
         let dir = TestDir::new();
         let (core, lead) = thread(&dir);
         let project = core.lock().thread(&lead).unwrap().project.clone();
@@ -2203,13 +3658,21 @@ pub(crate) mod tests {
         core.update(|st| begin_turn(st.thread_mut(&worker).unwrap(), "go".into()));
         let why = "API Error: 529 overloaded_error (success)";
         assert_eq!(core.schedule_retry(&lead, 1, "Usage limit reached: You've hit your limit, resets 3pm"), None);
-        assert_eq!(core.schedule_retry(&lead, 1, why), Some((prompt, images, Duration::from_secs(20))));
-        assert_eq!(core.schedule_retry(&lead, 1, why), None, "only one retry per turn");
-        assert_eq!(core.schedule_retry(&worker, 1, why).map(|r| r.2), Some(Duration::from_secs(10)));
+        assert_eq!(core.schedule_retry(&lead, 1, why), Some((prompt, images, Duration::from_secs(5))));
+        core.edit(&lead, |t| {
+            t.session = Some("s".into());
+            t.items.push(Item::new(Kind::Assistant, "half done"));
+        });
+        let resume = Some(("Continue where you left off.".to_string(), vec![], Duration::from_secs(20)));
+        assert_eq!(core.schedule_retry(&lead, 1, why), resume, "output so far is kept; the session resumes");
+        assert_eq!(core.schedule_retry(&lead, 1, why).map(|r| r.2), Some(Duration::from_secs(60)));
+        assert_eq!(core.schedule_retry(&lead, 1, why), None, "three retries per turn");
+        assert_eq!(core.schedule_retry(&worker, 1, why).map(|r| r.2), Some(Duration::from_secs(5)));
         let st = core.lock();
         let t = st.thread(&lead).unwrap();
         assert_eq!(t.status, Status::Running);
-        assert_eq!(t.items.last().unwrap().text, "Claude is overloaded; retrying in 20 s");
+        let notices: Vec<&str> = t.items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.as_str()).collect();
+        assert_eq!(notices, ["Claude error: API Error: 529 overloaded_error (success). Retrying in 60 s (3/3)"]);
         drop(st);
 
         let waiting = core.clone();
@@ -2222,6 +3685,18 @@ pub(crate) mod tests {
         assert_eq!((t.status, t.items.last().unwrap().text.as_str()), (Status::Idle, "Stopped"));
         drop(st);
         assert_eq!(core.await_retry(&worker, 1, "go".into(), vec![], Duration::ZERO), Some((Provider::Claude, 1, "go".into(), vec![])));
+    }
+
+    #[test]
+    fn a_finished_retry_rewrites_its_countdown() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "go".into()));
+        assert!(core.schedule_retry(&id, 1, "API Error: 529 overloaded").is_some());
+        core.end_turn(&id, 1, TurnEnd::Completed(None));
+        let st = core.lock();
+        let notices: Vec<&str> = st.thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.as_str()).collect();
+        assert_eq!(notices, ["Codex error: API Error: 529 overloaded. Recovered on retry 1"]);
     }
 
     #[test]
@@ -2257,12 +3732,83 @@ pub(crate) mod tests {
             let st = core.lock();
             assert!(st.thread(&lead).unwrap().items.is_empty(), "the lead has a busy worker");
             let worker = st.thread(&worker).unwrap();
-            assert_eq!(worker.items.iter().filter(|i| i.text == "No output for 0 minutes").count(), 1);
+            assert_eq!(worker.items.iter().filter(|i| i.text == "No response from Codex for 0 min").count(), 1);
             assert_eq!(worker.status, Status::Stopping);
         }
         core.edit(&worker, |t| t.status = Status::Idle);
         core.check_stalls(Duration::ZERO);
-        assert_eq!(core.lock().thread(&lead).unwrap().items[0].text, "No output for 0 minutes");
+        assert_eq!(core.lock().thread(&lead).unwrap().items[0].text, "No response from Codex for 0 min");
+    }
+
+    #[test]
+    fn a_running_tool_step_gets_no_silence_notice_but_a_silent_worker_still_stops() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+        for id in [&lead, &worker] {
+            core.edit(id, |t| {
+                t.turn = 1;
+                t.status = Status::Running;
+                let mut step = Item::new(Kind::Tool, "$ cargo build");
+                step.done = false;
+                t.items.push(step);
+            });
+        }
+        core.check_stalls(Duration::ZERO);
+        {
+            let st = core.lock();
+            let worker = st.thread(&worker).unwrap();
+            assert!(worker.items.iter().all(|i| i.kind != Kind::Notice));
+            assert_eq!(worker.status, Status::Stopping);
+        }
+        core.edit(&worker, |t| t.status = Status::Idle);
+        core.check_stalls(Duration::ZERO);
+        assert!(core.lock().thread(&lead).unwrap().items.iter().all(|i| i.kind != Kind::Notice), "the lead's step is still running");
+        core.edit(&lead, |t| t.items[0].done = true);
+        core.check_stalls(Duration::ZERO);
+        assert_eq!(core.lock().thread(&lead).unwrap().items.last().unwrap().text, "No response from Codex for 0 min");
+    }
+
+    #[test]
+    fn stream_output_counts_as_liveness_at_most_every_five_seconds() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let quiet = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        core.edit(&id, |t| {
+            t.turn = 1;
+            t.status = Status::Running;
+            t.touched = Some(quiet);
+        });
+        core.alive(&id, 2);
+        assert_eq!(core.lock().thread(&id).unwrap().touched, Some(quiet), "another turn's output");
+        let rev = core.lock().thread(&id).unwrap().rev;
+        core.alive(&id, 1);
+        let first = core.lock().thread(&id).unwrap().touched.unwrap();
+        assert!(first > quiet);
+        core.alive(&id, 1);
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.touched, t.rev), (Some(first), rev));
+        }
+        core.check_stalls(Duration::from_secs(30));
+        assert!(core.lock().thread(&id).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn a_new_message_replaces_a_turn_waiting_to_retry() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "go".into()));
+        assert!(core.schedule_retry(&id, 1, "Codex stopped during this turn. Send again to continue").is_some());
+        let start = core.prepare_send(&id, "try this instead", vec![]).expect("a new turn, not a queued message");
+        assert_eq!((start.1, start.2.as_str()), (2, "try this instead"));
+        assert_eq!(core.await_retry(&id, 1, "go".into(), vec![], Duration::ZERO), None);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.queue.is_empty());
+        assert_eq!(t.items[1].text, "Codex error: Codex stopped during this turn. Retry cancelled by a new message");
     }
 
     #[test]
@@ -2812,6 +4358,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn set_model_keeps_the_session_within_a_provider_and_hands_off_across() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.session = Some("s".into()));
+        core.set_model(&id, Provider::Codex, "gpt-x", Some("low"));
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.model.as_str(), t.effort.as_deref(), t.session.as_deref()), ("gpt-x", Some("low"), Some("s")));
+            assert!(t.items.last().unwrap().text.starts_with("Next turn uses gpt-x"));
+        }
+        core.edit(&id, |t| t.status = Status::Running);
+        core.set_model(&id, Provider::Codex, "gpt-y", None);
+        assert_eq!(core.lock().thread(&id).unwrap().model, "gpt-x", "a busy thread keeps its model");
+        core.edit(&id, |t| t.status = Status::Idle);
+        core.set_model(&id, Provider::Claude, "default", None);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!((t.provider, t.session.as_deref()), (Provider::Claude, None));
+        assert!(t.handoff.is_some());
+    }
+
+    #[test]
+    fn plan_mode_flips_scout_only_on_an_idle_lead() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.set_plan_mode(&id, true);
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert!(t.scout);
+            assert_eq!(t.items.last().unwrap().text, "Plan mode on: read-only until you turn it off");
+        }
+        core.edit(&id, |t| t.status = Status::Running);
+        core.set_plan_mode(&id, false);
+        assert!(core.lock().thread(&id).unwrap().scout, "a busy thread keeps its mode");
+        core.edit(&id, |t| t.status = Status::Idle);
+        core.set_plan_mode(&id, false);
+        assert!(!core.lock().thread(&id).unwrap().scout);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&id));
+        core.set_plan_mode(&worker, true);
+        assert!(!core.lock().thread(&worker).unwrap().scout, "workers have no plan mode");
+    }
+
+    #[test]
+    fn unqueue_hands_back_text_and_images_once() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.queue_insert(0, "oops".into(), vec!["/tmp/a.png".into()]));
+        assert_eq!(core.unqueue(&id, 0, "oops"), Some(("oops".into(), vec!["/tmp/a.png".into()])));
+        assert_eq!(core.unqueue(&id, 0, "oops"), None);
+        assert!(core.lock().thread(&id).unwrap().queue.is_empty());
+    }
+
+    #[test]
     fn handoff_is_capped() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -2857,5 +4459,390 @@ pub(crate) mod tests {
         // Earlier handoffs never feed a later one: the transcript holds only the user's own words.
         let st = core.lock();
         assert!(st.thread(&id).unwrap().items.iter().all(|i| !i.text.contains("Carried over by leo")));
+    }
+
+    fn said(text: &str) -> Item {
+        Item::new(Kind::Assistant, text)
+    }
+
+    fn auto(text: &str) -> Item {
+        let mut i = Item::new(Kind::User, text);
+        i.detail = AUTO_DETAIL.into();
+        i
+    }
+
+    fn step(text: &str, status: StepStatus) -> Step {
+        Step { text: text.into(), status }
+    }
+
+    #[test]
+    fn confidence_trail_flags_unchecked_jumps_outside_code_and_quotes() {
+        let tool = Item::new(Kind::Tool, "$ cargo test");
+        let (trail, spike) = confidence(&[said("confidence: 60"), tool.clone(), said("confidence: 80 — tests pass"), said("Done.\nconfidence: 100")]);
+        assert_eq!((trail, spike.as_deref()), (vec![60, 80, 100], Some("80 -> 100")));
+        assert_eq!(confidence(&[said("confidence: 60"), tool, said("Confidence: 90")]), (vec![60, 90], None), "a check between the lines");
+        assert_eq!(confidence(&[said("```\nconfidence: 10\n```\n> confidence: 20\nconfidence: 100")]), (vec![100], Some("straight to 100".into())));
+        assert_eq!(confidence(&[said("confidence: 101, confidence: N")]).0, Vec::<u32>::new());
+    }
+
+    #[test]
+    fn follow_up_nudges_open_plan_steps_three_times_per_unchanged_plan() {
+        let mut t = peer("l", None, Status::Idle, &[]);
+        t.items = vec![Item::new(Kind::User, "fix it"), said("Working on it.")];
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "no plan");
+        t.harness.plan = vec![step("a", StepStatus::Done), step("b", StepStatus::Pending)];
+        let FollowUp::Nudge { text, nudged } = follow_up(&t, false, true, 0) else { panic!("expected a nudge") };
+        assert!(text.starts_with("[leo] 1 plan step is still open:\n- b\nContinue, or update the plan"), "{text}");
+        assert_eq!(nudged.1, 1);
+        t.harness.nudged = (nudged.0, NUDGES);
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::NudgeSpent(nudged.0));
+        t.harness.nudged.1 = NUDGES + 1;
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "the spent notice shows once");
+        t.harness.plan[1].text = "c".into();
+        assert!(matches!(follow_up(&t, false, true, 0), FollowUp::Nudge { nudged: (_, 1), .. }), "a changed plan resets the budget");
+        assert_eq!(follow_up(&t, false, false, 0), FollowUp::None, "auto_continue off");
+        assert_eq!(follow_up(&t, true, true, 0), FollowUp::None, "its workers are still running");
+        t.items.push(said("Which file should I edit?"));
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "a question waits for the person");
+        t.items.pop();
+        t.harness.pokes = MAX_POKES;
+        assert!(matches!(follow_up(&t, false, true, 0), FollowUp::Stop(_)));
+    }
+
+    #[test]
+    fn cache_share_flags_a_drop_from_a_warm_big_prompt() {
+        assert_eq!(cache_share(Some(90), 85_000, 5_000), (Some(5), Some(85_000)));
+        assert_eq!(cache_share(Some(90), 10_000, 5_000).1, None, "a small prompt");
+        assert_eq!(cache_share(Some(50), 85_000, 5_000).1, None, "it was not warm before");
+        assert_eq!(cache_share(None, 85_000, 5_000).1, None, "no turn before");
+        assert_eq!(cache_share(Some(90), 60_000, 40_000), (Some(40), None), "still above 20%");
+        assert_eq!(cache_share(Some(90), 0, 0), (None, None), "a turn with no usage keeps the last share");
+    }
+
+    #[test]
+    fn follow_up_asks_for_a_reply_once_when_a_cycle_ends_on_a_tool_call() {
+        let mut t = peer("l", None, Status::Idle, &[]);
+        t.items = vec![Item::new(Kind::User, "fix it"), Item::new(Kind::Tool, "$ cargo test")];
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "the person's own turn is not followed up");
+        t.items.extend([auto("[leo] keep going"), said("Looking."), Item::new(Kind::Tool, "$ cargo test")]);
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::Reply);
+        assert_eq!(follow_up(&t, false, false, 0), FollowUp::None, "auto_continue off");
+        t.items.push(said("Tests pass."));
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "it already replied");
+        t.items.pop();
+        t.items.extend([auto(REPLY), Item::new(Kind::Tool, "$ git status")]);
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "once per person message");
+        t.items.push(Item::new(Kind::User, "again"));
+        t.items.extend([auto("[leo] keep going"), Item::new(Kind::Tool, "$ ls")]);
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::Reply, "a new message resets it");
+        t.harness.pokes = MAX_POKES;
+        assert!(matches!(follow_up(&t, false, true, 0), FollowUp::Stop(_)), "the automatic-turn cap applies");
+    }
+
+    #[test]
+    fn follow_up_rechecks_a_worker_spike_once_before_a_goal() {
+        let mut t = peer("w", Some("l"), Status::Idle, &[]);
+        t.items = vec![Item::new(Kind::User, "task"), said("confidence: 70"), said("All done. confidence: 100")];
+        t.harness.goal = Some(Goal { cmd: "bench".into(), max: false, target: None, objective: "x".into(), history: vec![], fails: 0 });
+        let FollowUp::Recheck(text) = follow_up(&t, false, true, 0) else { panic!("expected a recheck") };
+        assert_eq!(text, "Your confidence went 70 -> 100 with no check in between. Re-run the acceptance check and report, ending with confidence: N.");
+        assert_eq!(follow_up(&t, false, false, 0), FollowUp::Measure, "auto_continue off still measures the goal");
+        let mut lead = t.clone();
+        lead.parent = None;
+        assert_eq!(follow_up(&lead, false, true, 0), FollowUp::Measure, "leads are not rechecked");
+        t.items.extend([auto(&text), said("confidence: 100")]);
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::Measure, "a recheck is not rechecked");
+    }
+
+    #[test]
+    fn follow_up_keeps_working_until_the_deadline_and_stops_when_idle() {
+        let mut t = peer("l", None, Status::Idle, &[]);
+        t.items = vec![Item::new(Kind::User, "refactor the parser"), said("Did a part.")];
+        t.harness.until = Some(Until { at: 10_000, started: 0, mission: String::new(), idle: 0 });
+        let FollowUp::Until { text, idle } = follow_up(&t, false, false, 4_000) else { panic!("expected a follow-up") };
+        assert_eq!((text.as_str(), idle), ("[leo] Keep working on: refactor the parser. Time left: 100 min.", 0));
+        let FollowUp::Until { text, .. } = follow_up(&t, false, false, 8_000) else { panic!("expected a follow-up") };
+        assert!(text.ends_with("Finish the current step, then reply with what changed, how it was checked and what remains."));
+        t.items.extend([auto("[leo] Keep working on: x"), said("Looked around.")]);
+        assert!(matches!(follow_up(&t, false, true, 4_000), FollowUp::Until { idle: 1, .. }));
+        t.harness.until.as_mut().unwrap().idle = 1;
+        assert!(matches!(follow_up(&t, false, true, 4_000), FollowUp::EndUntil(_)), "two idle follow-ups in a row");
+        t.harness.edited = true;
+        assert!(matches!(follow_up(&t, false, true, 4_000), FollowUp::Until { idle: 0, .. }), "an edit resets the count");
+        t.harness.pokes = 6;
+        assert!(matches!(follow_up(&t, false, true, 3_000), FollowUp::EndUntil(_)), "six follow-ups in the first hour");
+        t.harness.pokes = 0;
+        assert!(matches!(follow_up(&t, false, true, 10_000), FollowUp::EndUntil(_)), "time is up");
+    }
+
+    #[test]
+    fn goal_steps_stop_on_target_plateau_iterations_or_two_failures() {
+        let goal = Goal { cmd: "bench".into(), max: false, target: Some(350.0), objective: "speed".into(), history: vec![], fails: 0 };
+        let mut g = goal.clone();
+        let (notice, next) = goal_step(&mut g, Ok(412.0));
+        assert_eq!(notice, "Metric 412 · best 412 · iteration 1/10");
+        assert!(next.unwrap().contains("`bench` now reports 412 (best 412; target <= 350)"));
+        assert_eq!(goal_step(&mut g, Ok(398.0)).0, "Metric 412 -> 398 · best 398 · iteration 2/10");
+        assert!(goal_step(&mut g, Err("exit 1".into())).1.is_some() && g.fails == 1);
+        let (notice, next) = goal_step(&mut g, Err("exit 1".into()));
+        assert!(next.is_none() && notice.ends_with("2 failures in a row"), "{notice}");
+        let mut g = goal.clone();
+        assert!(goal_step(&mut g, Ok(340.0)).0.ends_with("Stopped: target reached"));
+        let mut g = Goal { max: true, target: None, history: vec![5.0, 4.0, 5.0], ..goal.clone() };
+        assert!(goal_step(&mut g, Ok(3.0)).0.ends_with("Stopped: no new best in 3 iterations"), "a tie is not a new best");
+        let mut g = Goal { target: None, history: (0..9).map(|i| 100.0 - f64::from(i)).collect(), ..goal };
+        assert!(goal_step(&mut g, Ok(1.0)).0.ends_with("Stopped: 10 iterations"));
+    }
+
+    #[test]
+    fn metric_output_and_command_arguments_parse() {
+        assert_eq!(last_number("warmup 3\nmean: 398.5 ms\n\n"), Some(398.5));
+        assert_eq!(last_number("ran 3 tests."), Some(3.0));
+        assert_eq!(last_number("score -2"), Some(-2.0));
+        assert_eq!(last_number("42\nno number here"), None);
+        assert_eq!(parse_goal("min 350 cargo bench"), Some((false, Some(350.0), "cargo bench".into())));
+        assert_eq!(parse_goal("max ./score.sh --fast"), Some((true, None, "./score.sh --fast".into())));
+        assert_eq!(parse_goal("min"), None);
+        assert_eq!(parse_goal("up 3 make"), None);
+        let now = unix_now();
+        let (at, mission) = parse_until("18:30 ship the parser", now).unwrap();
+        assert!(at > now && at - now <= 86_400 + 3_600 && mission == "ship the parser");
+        assert_eq!(parse_until("9:05", now).unwrap().1, "");
+        assert_eq!(parse_until("25:00", now), None);
+        assert_eq!(parse_until("soon", now), None);
+    }
+
+    #[test]
+    fn a_review_verdict_is_pass_or_fail_on_the_first_line() {
+        assert_eq!(parse_review("PASS\nTests cover it.\nNo regressions."), Some((true, "Tests cover it.\nNo regressions.".into())));
+        assert_eq!(parse_review("  **FAIL**: parse_goal ignores review\n\n- no test"), Some((false, "parse_goal ignores review\n- no test".into())));
+        assert_eq!(parse_review("fail"), Some((false, String::new())));
+        assert_eq!(parse_review("Passed - looks right"), Some((true, "looks right".into())));
+        assert_eq!(parse_review("Looks good to me\nPASS"), None, "the verdict leads");
+        assert_eq!(parse_review(""), None);
+
+        let mut g = Goal { cmd: REVIEW.into(), max: true, target: None, objective: "add retries".into(), history: vec![], fails: 0 };
+        let (notice, next) = review_step(&mut g, Ok((false, "no backoff".into())));
+        assert_eq!(notice, "Review failed · iteration 1/10\nno backoff");
+        assert!(next.unwrap().ends_with("not met yet:\nno backoff\nFix these, then stop; leo has it reviewed again."));
+        let (notice, next) = review_step(&mut g, Ok((true, "fixed".into())));
+        assert_eq!((notice.as_str(), next), ("Review passed · iteration 2/10. Stopped: goal met\nfixed", None));
+        let mut g = Goal { history: vec![0.0; 9], ..g };
+        let (notice, next) = review_step(&mut g, Ok((false, "still wrong".into())));
+        assert!(notice.contains("Stopped: 10 iterations") && next.is_none());
+        assert_eq!(review_step(&mut g, Err("timed out".into())), ("Review failed: timed out. Stopped the goal".into(), None));
+    }
+
+    #[test]
+    fn a_review_goal_is_set_and_its_verdict_drives_the_next_turn() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "add retries".into()));
+        core.set_goal(&id, "review");
+        let g = core.lock().thread(&id).unwrap().harness.goal.clone().unwrap();
+        assert_eq!((g.cmd.as_str(), g.objective.as_str()), (REVIEW, "add retries"));
+        assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), None);
+        let (token, _, _) = core.register_measure(&id, 1).unwrap();
+        let start = core.measured(&id, 1, token, Check::Review(Ok((false, "no backoff".into())))).expect("the next iteration");
+        assert!(start.2.starts_with("[leo] Goal: add retries. A read-only reviewer says it is not met yet:\nno backoff"));
+        core.finish_turn(&id, 2, TurnEnd::Completed(None));
+        let (token, _, _) = core.register_measure(&id, 2).unwrap();
+        assert_eq!(core.measured(&id, 2, token, Check::Review(Ok((true, "ok".into())))), None);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.harness.goal.is_none());
+        assert!(t.items.iter().any(|i| i.text.starts_with("Review passed · iteration 2/10. Stopped: goal met")));
+    }
+
+    #[test]
+    fn a_metric_command_reports_its_last_number_or_why_it_failed() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        assert_eq!(run_metric("echo warmup; echo 'took 12.5 ms'", &dir, Duration::from_secs(30), |_| {}), Ok(12.5));
+        assert_eq!(run_metric("echo 7; exit 3", &dir, Duration::from_secs(30), |_| {}), Err("exit 3".into()));
+        assert_eq!(run_metric("echo none", &dir, Duration::from_secs(30), |_| {}), Err("no number in its last line".into()));
+        assert!(run_metric("sleep 30", &dir, Duration::from_secs(1), |_| {}).unwrap_err().starts_with("timed out"));
+    }
+
+    #[test]
+    fn plan_updates_keep_one_notice_and_an_open_plan_nudges_at_turn_end() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "fix it".into()));
+        assert!(core.apply_plan(&id, 1, |p| *p = vec![step("a", StepStatus::Active), step("b", StepStatus::Pending)]));
+        core.apply_plan(&id, 1, |p| p[0].status = StepStatus::Done);
+        core.apply_plan(&id, 1, |p| p[0].status = StepStatus::Done);
+        assert!(!core.apply_plan(&id, 7, |p| p.clear()), "another turn");
+        let notices: Vec<String> = core.lock().thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.clone()).collect();
+        assert_eq!(notices, ["Plan updated (1/2)"]);
+        let start = core.finish_turn(&id, 1, TurnEnd::Completed(None)).expect("a nudge");
+        assert!(start.2.starts_with("[leo] 1 plan step is still open:\n- b"));
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.items.last().unwrap().detail.as_str(), t.harness.pokes, t.status), (AUTO_DETAIL, 1, Status::Running));
+            assert_eq!(last_request(&t.items).unwrap().text, "fix it", "retries and reroutes resend the person's request");
+        }
+        assert!(core.finish_turn(&id, 2, TurnEnd::Stopped(None)).is_none(), "never after a stop");
+        assert!(core.prepare_send(&id, "next", vec![]).is_some());
+        assert_eq!(core.lock().thread(&id).unwrap().harness.pokes, 0, "the person wrote");
+    }
+
+    #[test]
+    fn a_metric_result_starts_the_next_iteration_only_for_the_turn_it_measured() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "make it faster".into()));
+        core.edit(&id, |t| t.harness.goal = Some(Goal { cmd: "bench".into(), max: false, target: None, objective: "make it faster".into(), history: vec![], fails: 0 }));
+        assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), None);
+        assert!(core.lock().thread(&id).unwrap().harness.measuring);
+        let (old_token, _, _) = core.register_measure(&id, 1).unwrap();
+        core.end_measuring(&id);
+        core.edit(&id, |t| {
+            t.harness.measuring = true;
+            t.items.push(Item::new(Kind::Notice, MEASURING));
+        });
+        let (token, _, _) = core.register_measure(&id, 1).unwrap();
+        assert_eq!(core.measured(&id, 0, token, Check::Metric(Ok(1.0))), None, "another turn's result");
+        assert_eq!(core.measured(&id, 1, old_token, Check::Metric(Ok(1.0))), None, "a replaced run on the same turn");
+        let start = core.measured(&id, 1, token, Check::Metric(Ok(412.0))).expect("the next iteration");
+        assert!(start.2.starts_with("[leo] Goal: make it faster. `bench` now reports 412 (best 412)."));
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.items.iter().any(|i| i.text == "Metric 412 · best 412 · iteration 1/10"));
+        assert!(!t.items.iter().any(|i| i.text == MEASURING));
+        assert_eq!((t.harness.goal.as_ref().unwrap().history.clone(), t.harness.measuring), (vec![412.0], false));
+    }
+
+    #[test]
+    fn plan_done_fires_once_when_the_last_step_finishes() {
+        let (a, b) = (step("a", StepStatus::Done), step("b", StepStatus::Active));
+        let b_done = step("b", StepStatus::Done);
+        assert_eq!(plan_done(&[a.clone(), b], &[a.clone(), b_done.clone()]), Some("Plan done · 2 steps".into()));
+        assert_eq!(plan_done(&[a.clone(), b_done.clone()], &[a.clone(), b_done.clone()]), None, "already done");
+        assert_eq!(plan_done(&[], &[a.clone()]), Some("Plan done · 1 steps".into()));
+        assert_eq!(plan_done(&[a.clone()], &[]), None);
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "go".into()));
+        core.apply_plan(&id, 1, |p| *p = vec![step("a", StepStatus::Active)]);
+        core.apply_plan(&id, 1, |p| p[0].status = StepStatus::Done);
+        core.apply_plan(&id, 1, |p| p.push(step("b", StepStatus::Done)));
+        let notices: Vec<String> = core.lock().thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.clone()).collect();
+        assert_eq!(notices, ["Plan updated (2/2)", "Plan done · 1 steps"]);
+    }
+
+    #[test]
+    fn a_person_writing_kills_the_running_metric_and_settles_its_notice() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.harness.measuring = true;
+            t.items.push(Item::new(Kind::Notice, MEASURING));
+        });
+        use std::os::unix::process::CommandExt;
+        let mut child = Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
+        core.metrics.lock().unwrap().insert(id.clone(), (1, child.id()));
+        assert!(core.prepare_send(&id, "hold on", vec![]).is_some());
+        assert!(child.wait().is_ok(), "the metric process was killed and reaped");
+        assert!(core.metrics.lock().unwrap().is_empty());
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(!t.harness.measuring);
+        assert!(t.items.iter().any(|i| i.text == "Measurement cancelled") && !t.items.iter().any(|i| i.text == MEASURING));
+    }
+
+    #[test]
+    fn goal_and_until_commands_set_and_clear_without_starting_a_busy_thread() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "speed up the parser".into()));
+        core.set_goal(&id, "min 350 cargo bench");
+        core.set_until(&id, "23:59 ship it");
+        core.set_goal(&id, "sideways");
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            let g = t.harness.goal.as_ref().unwrap();
+            assert_eq!((g.cmd.as_str(), g.max, g.target, g.objective.as_str()), ("cargo bench", false, Some(350.0), "speed up the parser"));
+            assert_eq!((t.harness.until.as_ref().unwrap().mission.as_str(), t.harness.measuring, t.turn), ("ship it", false, 1));
+            assert!(t.items.last().unwrap().text.starts_with("Usage: /leo:goal"));
+        }
+        core.set_goal(&id, "off");
+        core.set_until(&id, "off");
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.harness.goal.is_none() && t.harness.until.is_none());
+    }
+
+    #[test]
+    fn turn_end_logs_and_keeps_the_confidence_trail() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "go".into()));
+        core.edit(&id, |t| t.items.extend([said("confidence: 40"), said("confidence: 90")]));
+        assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), None, "a lead is not rechecked");
+        core.store.flush();
+        let text = core.store.read_logs(1);
+        let end: Value = text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|e| e["event"] == "turn_end").unwrap();
+        assert_eq!((end["confidence_first"].as_u64(), end["confidence_last"].as_u64(), end["spiked"].as_bool()), (Some(40), Some(90), Some(true)));
+        let st = core.lock();
+        let h = &st.thread(&id).unwrap().harness;
+        assert_eq!((h.confidence.clone(), h.spiked), (vec![40, 90], true));
+    }
+
+    #[test]
+    fn review_requests_name_the_scope_and_folder() {
+        let working = review_request("/repo", None);
+        assert!(working.contains("`git diff HEAD`") && working.contains("`git ls-files --others --exclude-standard` in /repo"));
+        assert!(working.starts_with("Review the changes since the last commit"));
+        assert!(review_request("/repo", Some("abc123")).contains("`git diff abc123`"));
+        assert!(review_last_request("/repo", "abc123", "def456").contains("`git diff abc123 def456 --` in /repo"));
+    }
+
+    #[test]
+    fn a_fork_carries_only_the_conversation_before_its_message() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let later = Item::new(Kind::User, "second request");
+        let at = later.id.clone();
+        core.edit(&id, |t| {
+            t.items.extend([Item::new(Kind::User, "first request"), Item::new(Kind::Assistant, "first reply"), later, Item::new(Kind::Assistant, "second reply")]);
+            t.effort = Some("high".into());
+        });
+        let fork = core.fork(&id, &at).unwrap();
+        let st = core.lock();
+        let (f, t) = (st.thread(&fork).unwrap(), st.thread(&id).unwrap());
+        let carried = f.handoff.as_deref().unwrap();
+        assert!(carried.contains("first request") && carried.contains("first reply") && !carried.contains("second"));
+        assert_eq!((f.project.as_str(), f.provider, f.model.as_str(), f.effort.as_deref()), (t.project.as_str(), t.provider, t.model.as_str(), Some("high")));
+        assert!(f.parent.is_none() && f.items.is_empty() && !f.scout);
+    }
+
+    #[test]
+    fn a_side_question_is_a_read_only_thread_with_the_context() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.items.extend([Item::new(Kind::User, "fix the parser"), Item::new(Kind::Assistant, "done in lib.rs")]));
+        let side = core.side_thread(&id, "why step 2?").unwrap();
+        assert!(core.prepare_send(&side, "why step 2?", vec![]).is_some());
+        let st = core.lock();
+        let t = st.thread(&side).unwrap();
+        assert!(t.scout && t.parent.is_none() && t.title == "btw: why step 2?");
+        assert!(t.handoff.as_deref().unwrap().contains("fix the parser"));
+        assert_eq!(t.items.last().map(|i| (i.kind == Kind::User, i.text.as_str())), Some((true, "why step 2?")));
+    }
+
+    #[test]
+    fn undo_waits_for_every_thread_in_the_folder() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let other = core.new_thread(&project, Provider::Codex, "default", None);
+        assert!(core.can_undo(&id));
+        core.edit(&other, |t| t.status = Status::Running);
+        assert!(!core.can_undo(&id));
+        assert!(core.undo_count(&id, "missing").is_err());
+        core.edit(&other, |t| t.archived = true);
+        assert!(core.can_undo(&id));
     }
 }

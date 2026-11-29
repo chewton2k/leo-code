@@ -33,7 +33,6 @@ pub(super) struct Diag {
 }
 
 static MACOS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-static INDEXED: crate::skills::Slots<bool> = crate::skills::Slots::new();
 const CLI_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn run_text(program: &str, args: &[&str]) -> String {
@@ -604,6 +603,23 @@ impl App {
                     );
                 });
 
+                section(ui, "Replies", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Short replies", "Agents answer in tight bullets, no filler"), |ui| {
+                        let mut terse_replies = saved.terse_replies;
+                        if switch(ui, "Short replies", &mut terse_replies) {
+                            let current = self.core.lock().settings.clone();
+                            self.core.save_settings(crate::state::Settings { terse_replies, ..current });
+                        }
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Keep agents going while their plan has open steps", "leo nudges an agent that stops early, up to 3 times per unchanged plan"), |ui| {
+                        let mut auto_continue = saved.auto_continue;
+                        if switch(ui, "Keep agents going while their plan has open steps", &mut auto_continue) {
+                            let current = self.core.lock().settings.clone();
+                            self.core.save_settings(crate::state::Settings { auto_continue, ..current });
+                        }
+                    });
+                });
+
                         }
                         1 => self.providers_page(ui),
                         2 => {
@@ -632,6 +648,15 @@ impl App {
                             choice(ui, &mut next.compact_tokens, &[(50_000, "50k"), (100_000, "100k"), (200_000, "200k")]);
                         });
                     });
+                    setting(ui, false, |ui| label_with_note(ui, "Let agents manage their context", "Agents can summarize earlier events and retrieve the originals by tag."), |ui| {
+                        switch(ui, "Let agents manage their context", &mut next.agent_context);
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Let agents use this Mac", "Screenshots, clicks and typing through leo_run. Leo Code needs Screen Recording and Accessibility permission."), |ui| {
+                        switch(ui, "Let agents use this Mac", &mut next.computer_use);
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Run without asking", "Catastrophic or work-losing commands are refused and the agent is told why; everything else runs. Off: those wait for you."), |ui| {
+                        switch(ui, "Run without asking", &mut next.autonomous);
+                    });
                     setting(ui, false, |ui| label_with_note(ui, "Auto-compact at", "Compacts a thread once its context passes this share of the model's window. Claude can't compact below 100k tokens on its own; leo compacts between turns either way."), |ui| {
                         choice(ui, &mut next.auto_compact_pct, &[(0, "Off"), (50, "50%"), (60, "60%"), (70, "70%"), (80, "80%"), (90, "90%")]);
                     });
@@ -650,50 +675,43 @@ impl App {
                         choice(ui, &mut next.max_procs, &[(4, "4"), (10, "10"), (20, "20")]);
                     });
                 });
-                let graph_installed = *self.codegraph_installed.get_or_insert_with(|| spawn_job(ui.ctx(), || {
-                    let installed = crate::codegraph::installed();
-                    if installed {
-                        let _ = crate::codegraph::status();
+                section(ui, "Worker profiles", |ui| {
+                    let mut add = false;
+                    setting(ui, true, |ui| label_with_note(ui, "Profiles", "Presets agents pick by name: leo.delegate({ profile })"), |ui| add = ui.button("Add profile").clicked());
+                    if add {
+                        next.profiles.push(crate::state::Profile { name: format!("profile-{}", next.profiles.len() + 1), ..Default::default() });
                     }
-                    installed
-                })).lock().unwrap();
-                section(ui, "Code graph", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Index code with codegraph", "Indexes your project with codegraph so agents find code with fewer tool calls. Off by default: in tests it cut tool calls a lot but cost about the same."), |ui| {
-                        choice(ui, &mut next.code_graph, &[("off".to_string(), "Off"), ("leads".to_string(), "Leads"), ("all".to_string(), "All agents")]);
-                    });
-                    setting(ui, false, |ui| {
-                        match graph_installed {
-                            None => label_with_note(ui, "Checking for codegraph…", ""),
-                            Some(false) => label_with_note(ui, "codegraph not installed", &format!("Install it yourself: {}", crate::codegraph::INSTALL)),
-                            Some(true) => {
-                                let version = crate::codegraph::status();
-                                if version.is_none() {
-                                    ui.ctx().request_repaint_after(Duration::from_millis(300));
-                                }
-                                label_with_note(ui, "codegraph installed", version.as_deref().unwrap_or("Reading version"));
+                    let mut remove = None;
+                    for (i, prof) in next.profiles.iter_mut().enumerate() {
+                        let efforts = prof.provider.unwrap_or(Provider::Claude).efforts();
+                        let (name, provider, model, effort, scout) = (&mut prof.name, &mut prof.provider, &mut prof.model, &mut prof.effort, &mut prof.scout);
+                        setting(ui, false, |ui| { ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(180.0)); }, |ui| {
+                            if ui.button("Remove").clicked() {
+                                remove = Some(i);
                             }
-                        }
-                    }, |ui| {
-                        if graph_installed == Some(false) {
-                            if ui.button("Copy").clicked() {
-                                ui.ctx().copy_text(crate::codegraph::INSTALL.to_string());
-                            }
-                        } else if graph_installed == Some(true) && let Some(dir) = self.project_path() {
-                            let cwd = dir.clone();
-                            let ctx = ui.ctx().clone();
-                            let indexed = INDEXED.get(&dir, move || vec![crate::codegraph::indexed(&cwd)], move || ctx.request_repaint());
-                            match indexed.first() {
-                                Some(true) => { ui.label(RichText::new("Indexed").color(p().faint)); }
-                                Some(false) => {
-                                    ui.request_repaint_after(Duration::from_secs(2));
-                                    if ui.button("Index this project now").clicked() {
-                                        std::thread::spawn(move || crate::codegraph::ensure_index(&dir));
-                                    }
-                                }
-                                None => {}
-                            }
-                        }
-                    });
+                        });
+                        setting(ui, false, |ui| label_with_note(ui, "Provider", ""), |ui| {
+                            choice(ui, provider, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex")]);
+                        });
+                        let mut text = model.clone().unwrap_or_default();
+                        setting(ui, false, |ui| label_with_note(ui, "Model", "Blank: leo picks by tier"), |ui| {
+                            ui.add(egui::TextEdit::singleline(&mut text).hint_text("Default").desired_width(160.0));
+                        });
+                        *model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
+                        let mut options: Vec<(Option<String>, &str)> = vec![(None, "Auto")];
+                        options.extend(efforts.iter().map(|e| (Some(e.to_string()), *e)));
+                        setting(ui, false, |ui| label_with_note(ui, "Effort", ""), |ui| {
+                            choice(ui, effort, &options);
+                        });
+                        setting(ui, false, |ui| label_with_note(ui, "Read-only", "No edits; shell limited to reading"), |ui| {
+                            switch(ui, "Read-only", scout);
+                        });
+                        ui.add(egui::TextEdit::multiline(&mut prof.instructions).hint_text("Instructions for this worker").desired_rows(3).desired_width(f32::INFINITY));
+                        ui.add_space(10.0);
+                    }
+                    if let Some(i) = remove {
+                        next.profiles.remove(i);
+                    }
                 });
                 if next != self.core.lock().settings {
                     self.core.save_settings(next);

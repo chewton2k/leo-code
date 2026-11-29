@@ -448,6 +448,16 @@ fn notes_id(project: &Option<String>) -> egui::Id {
     egui::Id::new(("diff-notes", project))
 }
 
+/// Text and background colours of a unified-diff line.
+pub(super) fn diff_colors(line: &str) -> (Color32, Color32) {
+    match line.as_bytes().first() {
+        Some(b'+') => (p().text, p().good.gamma_multiply(0.16)),
+        Some(b'-') => (p().text, p().bad.gamma_multiply(0.16)),
+        Some(b'@') => (p().faint, Color32::TRANSPARENT),
+        _ => (p().muted, Color32::TRANSPARENT),
+    }
+}
+
 fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
     const LINE_LIMIT: usize = 600;
     let draft_id = store.with("draft");
@@ -457,12 +467,7 @@ fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
     Frame::new().fill(p().page).inner_margin(Margin::symmetric(0, 8)).show(ui, |ui| {
         egui::ScrollArea::horizontal().id_salt(&file.path).auto_shrink([false, true]).show(ui, |ui| {
             for (idx, line) in file.lines.iter().enumerate().take(LINE_LIMIT) {
-                let (fg, bg) = match line.as_bytes().first() {
-                    Some(b'+') => (p().text, p().good.gamma_multiply(0.16)),
-                    Some(b'-') => (p().text, p().bad.gamma_multiply(0.16)),
-                    Some(b'@') => (p().faint, Color32::TRANSPARENT),
-                    _ => (p().muted, Color32::TRANSPARENT),
-                };
+                let (fg, bg) = diff_colors(line);
                 let rect = Frame::new()
                     .fill(bg)
                     .inner_margin(Margin::symmetric(16, 0))

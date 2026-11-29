@@ -18,12 +18,12 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/update.rs` | verifies and installs signed macOS app updates |
 | `src/state.rs` | `State`, `Thread`, `Item`, `Kind` — the UI/core contract |
 | `src/core.rs` | `Core`: state mutex + condvar, send/stop/cancel/answer, process spawn and sweep |
+| `src/compact.rs` | built-in Bash output compaction and the hidden hook modes that run it |
 | `src/claude.rs` | `claude -p` stream-json adapter, one process per active thread, idle reap, `--resume` |
 | `src/codex.rs` | one shared `codex app-server` (JSON-RPC stdio) for all Codex threads |
 | `src/mcp.rs` | loopback MCP endpoint with one Code Mode tool `leo_run` (QuickJS sandbox), tier routing, delegation limits |
 | `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow |
 | `src/graph.rs` | built-in repository index, symbol queries, relevance ranking, repo maps |
-| `src/codegraph.rs` | opt-in CodeGraph CLI detection, indexing and MCP config |
 | `src/env.rs` | login-shell PATH and executable resolution |
 | `src/driver.rs` | scripted UI input, checks, reports and screenshots for user tests |
 | `src/mac.rs` | macOS application hiding and window controls |
@@ -51,6 +51,6 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 - Provider failures become a per-thread `Notice` item and `Status::Failed`; there is no global error banner.
 - Persist with `store` only; never write state files directly.
 - UI colors and fonts come from `theme.rs` tokens; one agent-blue accent (`p().agent`) for running agents and approvals only.
-- Workers (threads with a parent) run lean: no user MCP servers; the RTK hook is kept when `rtk` is installed.
+- Workers (threads with a parent) run lean: no user MCP servers; their Bash output is compacted by the RTK hook when `rtk` is installed, else by leo's own.
 - Tests use temp dirs they delete. Regular tests never spawn `claude` or `codex`. The ignored tests in `src/e2e.rs` exercise real providers.
 - Commit messages: imperative summary, no `Co-Authored-By` or AI attribution trailers.

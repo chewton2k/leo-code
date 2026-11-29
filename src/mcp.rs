@@ -3,12 +3,15 @@
 //! the program's return value goes back into the agent's context.
 
 use crate::codex::codex_model;
-use crate::core::{Core, TurnStart, usage_spent};
+use crate::core::{Core, TurnStart, transient, usage_spent};
+use crate::computer;
 use crate::graph;
 use crate::state::*;
 use rquickjs::{Context, Function, Runtime};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -38,8 +41,8 @@ struct Coordination {
     packs: Mutex<HashMap<String, Vec<String>>>,
     /// Dispatch-time fields (pack_files, tier_source, predicted_overlap) merged into a worker's Result.
     meta: Mutex<HashMap<String, Value>>,
-    /// `diff_stat` per (worker, turn), so a finished worker's git diff runs once.
-    digests: Mutex<HashMap<(String, u64), String>>,
+    /// `diff_stat` and the bloat fields per (worker, turn), so a finished worker's git diff runs once.
+    digests: Mutex<HashMap<(String, u64), Value>>,
 }
 
 pub struct Endpoint {
@@ -74,14 +77,14 @@ impl Endpoint {
         format!("http://127.0.0.1:{}/mcp", self.port)
     }
 
-    /// Write this thread's Claude MCP config (leo for leads, plus the code graph server if given) to a 0600 file and return its path.
-    pub fn claude_config_file(&self, thread: &str, leo: bool, graph: Option<Value>) -> Result<std::path::PathBuf, String> {
+    /// Write this thread's Claude MCP config (leo) to a 0600 file and return its path.
+    pub fn claude_config_file(&self, thread: &str) -> Result<std::path::PathBuf, String> {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
         // A fresh token per spawn, so one read during an earlier spawn's short file lifetime is useless now.
         self.tokens.lock().unwrap().retain(|_, id| id != thread);
-        let leo = leo.then(|| json!({"type": "http", "url": self.url(), "headers": {"Authorization": format!("Bearer {}", self.token_for(thread))}}));
-        let cfg = claude_mcp_json(leo, graph);
+        let leo = json!({"type": "http", "url": self.url(), "headers": {"Authorization": format!("Bearer {}", self.token_for(thread))}});
+        let cfg = claude_mcp_json(leo);
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -110,11 +113,8 @@ impl Endpoint {
     }
 }
 
-fn claude_mcp_json(leo: Option<Value>, graph: Option<Value>) -> Value {
-    let mut servers = serde_json::Map::new();
-    servers.extend(leo.map(|v| ("leo".to_string(), v)));
-    servers.extend(graph.map(|v| ("codegraph".to_string(), v)));
-    json!({"mcpServers": servers})
+fn claude_mcp_json(leo: Value) -> Value {
+    json!({"mcpServers": {"leo": leo}})
 }
 
 pub fn start(core: &Arc<Core>, dir: std::path::PathBuf) -> Result<(), String> {
@@ -163,6 +163,8 @@ fn serve(core: Weak<Core>, thread: String, mut req: tiny_http::Request) {
         Some(out) => {
             let header = Header::from_bytes("Content-Type", "application/json").unwrap();
             let _ = req.respond(Response::from_string(out.to_string()).with_header(header));
+            // A collapse restarts the turn only once its tool call has returned.
+            core.stop_for_rebuild(&thread);
         }
     }
 }
@@ -178,7 +180,10 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
             "instructions": "Use leo_run to hand self-contained subtasks to worker agents in parallel; one script can delegate, wait and summarize.",
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": [tool_definition(&core.lock().settings)]})),
+        "tools/list" => {
+            let st = core.lock();
+            Ok(json!({"tools": [tool_definition(&st.settings, st.thread(thread).is_some_and(Thread::is_worker))]}))
+        }
         "tools/call" if msg["params"]["name"] == "leo_run" => {
             let code = msg["params"]["arguments"]["code"].as_str().unwrap_or_default();
             Ok(match run(core, thread, code) {
@@ -195,73 +200,108 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
 }
 
 const API: &str = r#"declare const leo: {
+  /** Consider collapsing only once usage reaches 85%; originals stay retrievable with leo.context.get(tag). */
+  context: {
+    usage(): { tokens: number; window: number; percent: number };
+    events(from?: number | string, to?: number | string): { tag: string; kind: string; chars: number; preview: string }[]; // inclusive, up to 200 events
+    collapse(from: number | string, to: number | string, summary: string): string; // returns "from..to"; after this call returns, leo restarts the turn with your summary
+    get(tag: string): string; // original event or inclusive range, up to 20,000 characters
+  };
+  status(id: string): Result;
   /** Start a worker on this project and return its id. Only leads can delegate.
    *  The worker sees only `task`. State the objective, scope, output and acceptance check.
    *  Use small only for checkable mechanical work (searches, renames, test runs).
    *  Medium is for normal multi-file work. Use large for design, unknown-cause
    *  debugging, security-sensitive work, or work a smaller tier already failed.
    *  Omit tier and leo picks one from the task text (tier_source: "suggested" on the Result).
+   *  Put an `Acceptance:` or `Check:` line in the task; without one the Result carries suggestion: "add an acceptance check".
    *  Unless pack: false, leo appends hints (likely files, outlines, git diff --stat) to the worker's
    *  first message and lists the files as pack_files on the Result; verify them before relying on them.
+   *  Workers should look for an existing helper (leo.symbols, leo.similar) before adding one; the hints list likely ones.
    *  If the task names a file another running worker's pack also holds, the Result carries
-   *  predicted_overlap and suggestion: "isolate: true".
+   *  predicted_overlap and a suggestion that includes "isolate: true".
    *  The lead runs the acceptance check after the worker returns. On failure, retry once with
-   *  a fresh worker one tier up (large is the ceiling). Replace the transcript with a short
-   *  verified summary of files touched, the error and what was tried.
+   *  a fresh worker and omit tier: leo then runs it one tier up when the task is mostly the same as
+   *  the failed or low-confidence worker's (tier_source: "escalated"). Workers never run above your own model (tier_capped on the Result
+   *  says when leo lowered one); one scout at a time may go one tier higher, as an advisor for review or research.
+   *  Replace the transcript with a short verified summary of files touched, the error and what was tried.
    *  A key reuses a still-active worker under this lead. isolate: true runs the worker in its
    *  own git worktree and branch (see branch on its Result), for workers that edit files in
    *  parallel; you merge their branches afterwards with git. scout: true makes a read-only
    *  worker (no edits, shell limited to ls, cat, rg, grep, head, tail, wc, find, git status/log/diff/show).
+   *  profile: "name" applies a preset from Settings > Agents (provider, model, effort, read-only, instructions); options you pass win.
    *  {provider_hint} */
-  delegate(o: { task: string; tier?: "small" | "medium" | "large"; key?: string; isolate?: boolean; scout?: boolean; pack?: boolean{provider_option} }): string;
+  delegate(o: { task: string; tier?: "small" | "medium" | "large"; key?: string; isolate?: boolean; scout?: boolean; pack?: boolean; profile?: string{provider_option} }): string;
   /** Block until the worker finishes, needs a newly reported approval, or `seconds` pass.
    *  The default is 600 seconds, limited by the remaining tool deadline.
    *  With {format: "json"}, json holds the worker's final text parsed as JSON when it parses. */
   wait(id: string, seconds?: number, o?: { format?: "json" }): Result;
   /** Same as wait, returning every worker's status on completion, approval, or timeout. */
   waitAll(ids: string[], seconds?: number, o?: { format?: "json" }): Result[];
-  status(id: string): Result;
   /** Steer a worker's running turn with extra instructions (it reads them after its current tool calls);
    *  an idle worker gets them as a new message. Only your own workers. */
   send(id: string, text: string): void;
   /** Stop a worker and its own workers. */
   cancel(id: string): void;
+  /** The measured goal (/leo:goal) of this thread, or of one of your workers if you pass its id; null when none. Read-only. */
+  goal(id?: string): { cmd: string; max: boolean; target: number | null; objective: string; history: number[] } | null;
   /** Symbols defined in one project file (path relative to the project root, or this worker's worktree). */
   outline(path: string): Symbol[];
   /** Symbols whose name matches the query (exact, prefix, substring, then subsequence). limit defaults to 20. */
   symbols(query: string, limit?: number): Symbol[];
+  /** Functions that resemble `text` (a body, a signature or a description) or the function defined at `at` (a line leo.symbols returned), best first.
+   *  score is 0 to 1; why lists up to 5 shared words. Tests and the query itself are left out. limit defaults to 20. Use it before writing a helper. */
+  similar(o: { text?: string; at?: { path: string; line: number }; limit?: number }): (Symbol & { score: number; why: string[] })[];
+  /** Pairs of non-test functions (40+ tokens each) whose bodies are alike, largest first, at most 50. min is the token Jaccard, default 0.8. A cleanup tool. */
+  dupes(o?: { min?: number }): { a: Symbol; b: Symbol; score: number; tokens: number }[];
   /** Whole-word occurrences of a name outside its definition lines. limit defaults to 20.
    *  Prints a warning if the scan runs out of its byte budget. */
   refs(name: string, limit?: number): { path: string; line: number; text: string }[];
   /** A compact map of the project: folders with file counts, then top-level symbols of central files. budget is characters (default 4000). */
   map(budget?: number): string;
+  /** Use this Mac (Settings > Agents > Let agents use this Mac). screenshot() saves a PNG of the main display; look at it with your image tool (Read or view_image).
+   *  x, y are screen points from the top-left: screenshot pixels / scale. scroll is in lines, positive dy scrolls down. key takes "cmd+shift+t", "return", "escape", "tab", "up", "a". */
+  computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };
 };
 type Symbol = { name: string; kind: string; path: string; line: number; signature: string };
-type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; pack_files?: string[]; tier_source?: "explicit" | "suggested"; predicted_overlap?: { path: string; with: string }[]; suggestion?: string };
+type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
+// confidence and spike: the worker's `confidence: N` trail and whether it jumped without a check; a first value under 60 adds "verify" to suggestion.
+// plan (workers that keep a todo plan): steps done of total; a finished worker with open steps may have quit early.
 // dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
 // touched lists files the worker edited (Bash writes are not seen). overlaps lists files another of your workers also edited; check it before merging and serialize or reconcile those.
 // diff_stat (finished workers that edited files): git diff --stat of the touched paths in the worker's directory.
+// added_lines, removed_lines, added_symbols (same workers): lines changed since HEAD in the touched paths (new files count whole) and the symbol names they gained. Committed work no longer shows.
 // Errors thrown by leo methods have a boolean retryable property.
 declare function print(...values: unknown[]): void;"#;
 
-fn tool_definition(settings: &Settings) -> Value {
+/// `worker` threads cannot delegate, so their text leaves out the API from `delegate` through `cancel`.
+fn tool_definition(settings: &Settings, worker: bool) -> Value {
     let (option, hint) = match (settings.claude.enabled, settings.codex.enabled) {
         (true, true) => ("; provider?: \"claude\" | \"codex\"", "If Codex hits a usage or rate limit, pass provider: \"claude\" on retry."),
         (true, false) => ("; provider?: \"claude\"", ""),
         (false, true) => ("; provider?: \"codex\"", ""),
         (false, false) => ("", "Delegation is disabled in settings."),
     };
-    let api = API.replace("{provider_option}", option).replace("{provider_hint}", hint);
+    let mut api = API.replace("{provider_option}", option).replace("{provider_hint}", hint);
+    if worker && let (Some(from), Some(to)) = (api.find("  /** Start a worker"), api.find("  /** The measured goal")) {
+        api.replace_range(from..to, "");
+    }
+    let (lead, example) = if worker {
+        ("", "")
+    } else {
+        (
+            "Skip delegation for trivial or single-step tasks. Favor read-heavy delegation over parallel writes. For long jobs, delegate \
+             and return the ids, then wait in a later call. Filter and merge results in JavaScript. Check each result's overlaps \
+             before merging workers that edited files. ",
+            "\n\nExample:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({ task: `List TODOs in ${f} as file:line. Read only that file. The lead will compare the list to rg -n TODO.`, tier: \"small\" }));\n\
+             const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${r.id}: ${r.status}`).join(\"\\n\");",
+        )
+    };
     json!({
         "name": "leo_run",
         "description": format!(
-            "Run a short JavaScript program to coordinate workers. Skip leo_run and delegation for trivial \
-             or single-step tasks. Favor read-heavy delegation over parallel writes. For long jobs, delegate \
-             and return the ids, then wait in a later call. Filter and merge results in JavaScript. Check each result's overlaps \
-             before merging workers that edited files. Returned \
-             text and print() output share a {RETURN_CAP}-byte cap. JavaScript has no filesystem or network access.\n\n{api}\n\n\
-             Example:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({{ task: `List TODOs in ${{f}} as file:line. Read only that file. The lead will compare the list to rg -n TODO.`, tier: \"small\" }}));\n\
-             const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${{r.id}}: ${{r.status}}`).join(\"\\n\");"
+            "Run a short JavaScript program to manage your context or coordinate workers. {lead}Returned \
+             text and print() output share a {RETURN_CAP}-byte cap, extended for context reads. JavaScript has no filesystem or network access.\n\n{api}{example}"
         ),
         "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "description": "JavaScript function body; use `return` for the result"}}, "required": ["code"]},
         // Claude Code defers MCP tools behind tool search; delegation is leo's core move, so keep it loaded.
@@ -324,28 +364,14 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>) -> Result<(
 
 /// Output of `git args` in `dir` (empty on failure), killed after GIT_TIMEOUT. Output past 64 KB is dropped.
 fn git_out(dir: &str, args: &[&str]) -> String {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
+    let mut git = std::process::Command::new("git");
     // No optional locks: a read-only digest must not take index.lock while a worker runs git itself.
-    let Ok(mut child) = Command::new("git")
-        .arg("--no-optional-locks")
+    git.arg("--no-optional-locks")
         // A worker can write its worktree's git config; leo's own git must not run what it names.
         .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
-        .args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
-    else {
-        return String::new();
-    };
-    let mut pipe = child.stdout.take().expect("stdout is piped");
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut pipe).take(1 << 16).read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
-    let out = rx.recv_timeout(GIT_TIMEOUT).unwrap_or_default();
-    let _ = child.kill();
-    let _ = child.wait();
-    String::from_utf8_lossy(&out).into_owned()
+        .args(args)
+        .current_dir(dir);
+    crate::env::run_capped(&mut git, GIT_TIMEOUT, 1 << 16).map_or_else(|_| String::new(), |(_, out, _)| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// `git diff --stat` of the given paths in `dir`. Takes owned data so callers run it with no lock held.
@@ -362,18 +388,84 @@ fn diff_stat(dir: &str, paths: &[String]) -> String {
     out[..out.floor_char_boundary(800)].trim_end().to_string()
 }
 
+/// The paths that are safe to hand to git and to read under `dir`: relative, no `..`.
+fn inside_paths(paths: &[String]) -> Vec<&str> {
+    paths.iter().map(String::as_str).filter(|p| !p.starts_with('/') && !p.contains("..")).collect()
+}
+
+fn in_repo(dir: &str) -> bool {
+    !git_out(dir, &["rev-parse", "--git-dir"]).is_empty()
+}
+
+/// Symbols that `paths` (relative to `dir`) define now and `HEAD` did not, by name. Empty outside a git repo.
+/// A file over 64 KB at HEAD is skipped: `git_out` would cut its old text and make every later symbol look new.
+pub(crate) fn added_symbols(dir: &str, paths: &[String]) -> Vec<graph::Symbol> {
+    if !in_repo(dir) {
+        return vec![];
+    }
+    let mut out = vec![];
+    for p in inside_paths(paths) {
+        let Ok(new) = std::fs::read_to_string(std::path::Path::new(dir).join(p)) else { continue };
+        let old = git_out(dir, &["show", &format!("HEAD:./{p}")]);
+        if old.len() < 1 << 16 {
+            out.extend(graph::added(p, &old, &new));
+        }
+    }
+    out
+}
+
+/// `added_lines`, `removed_lines` (`git diff --numstat` against HEAD, untracked files counted whole) and `added_symbols`
+/// for the touched `paths`. Empty outside a git repo. Runs git, so call it with no lock held.
+pub(crate) fn bloat(dir: &str, paths: &[String]) -> Value {
+    let safe = inside_paths(paths);
+    if safe.is_empty() || !in_repo(dir) {
+        return json!({});
+    }
+    let mut diff = vec!["diff", "--numstat", "HEAD", "--"];
+    diff.extend(safe.iter().copied());
+    let (mut added, mut removed) = (0, 0);
+    for l in git_out(dir, &diff).lines() {
+        let mut cols = l.split('\t').map(|c| c.parse::<usize>());
+        if let (Some(Ok(a)), Some(Ok(r))) = (cols.next(), cols.next()) {
+            (added, removed) = (added + a, removed + r);
+        }
+    }
+    let mut new = vec!["ls-files", "--others", "--exclude-standard", "--"];
+    new.extend(safe.iter().copied());
+    for f in git_out(dir, &new).lines() {
+        added += std::fs::read_to_string(std::path::Path::new(dir).join(f)).map_or(0, |t| t.lines().count());
+    }
+    let mut names: Vec<String> = added_symbols(dir, paths).into_iter().map(|s| s.name).collect();
+    names.dedup();
+    names.truncate(TOUCHED_CAP);
+    json!({"added_lines": added, "removed_lines": removed, "added_symbols": names})
+}
+
 type Found = Vec<(String, f32, Vec<graph::Symbol>)>;
 
 fn clip(s: &str, n: usize) -> &str {
     &s[..s.floor_char_boundary(n)]
 }
 
-/// Hints for a worker's first message: likely files with top symbols, outlines of the top 3, uncommitted changes.
-fn context_pack(root: &str, found: &Found, stat: &str) -> String {
+/// Hints for a worker's first message: likely files with top symbols, existing helpers, outlines of the top 3, uncommitted changes.
+fn context_pack(root: &str, task: &str, found: &Found, stat: &str) -> String {
     let mut out = String::new();
     for (path, _, syms) in found {
         let names: Vec<_> = syms.iter().take(3).map(|s| format!("{} {}", s.kind, s.name)).collect();
         out.push_str(&format!("- {path}{}\n", if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) }));
+    }
+    let mut section = String::from("\nExisting helpers (reuse or extend before adding new ones):\n");
+    let head = section.len();
+    for h in graph::helpers(root, task, found) {
+        let doc = if h.doc.is_empty() { String::new() } else { format!(" — {}", clip(&h.doc, 100)) };
+        let line = format!("{} {} {}:{} — used in {} files{doc}\n", h.kind, h.name, h.path, h.line, h.files);
+        if section.len() + line.len() > 600 {
+            break;
+        }
+        section.push_str(&line);
+    }
+    if section.len() > head {
+        out.push_str(&section);
     }
     for (path, _, _) in found.iter().take(3) {
         let Ok(syms) = graph::outline(root, path) else { continue };
@@ -411,6 +503,51 @@ fn words_of(task: &str) -> Vec<String> {
     task.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
 }
 
+/// Share of the shorter task's distinct words (4+ letters) that the other task also uses.
+fn word_overlap(a: &str, b: &str) -> f32 {
+    let set = |s: &str| words_of(s).into_iter().filter(|w| w.len() >= 4).collect::<HashSet<_>>();
+    let (a, b) = (set(a), set(b));
+    a.intersection(&b).count() as f32 / a.len().min(b.len()).max(1) as f32
+}
+
+/// (tier, task) of this lead's idle workers that spiked or failed for a reason a retry will not fix.
+fn prior_workers(st: &State, parent: &str) -> Vec<(String, String)> {
+    st.children(parent)
+        .filter(|c| !c.busy())
+        .filter(|c| {
+            let why = c.items.iter().rev().find(|i| i.kind == Kind::Notice).map(|i| i.text.as_str());
+            c.harness.spiked || (c.status == Status::Failed && !why.is_some_and(|w| transient(w, None) || usage_spent(w)))
+        })
+        .filter_map(|c| Some((c.tier.clone()?, c.harness.task.clone())))
+        .collect()
+}
+
+/// One tier above the highest prior worker whose task is at least 60% the same as this one, when that beats `asked`.
+fn escalate(asked: &str, task: &str, prior: &[(String, String)]) -> Option<&'static str> {
+    let rank = |t: &str| TIERS.iter().position(|n| *n == t);
+    let up = (prior.iter().filter(|(_, old)| word_overlap(task, old) >= 0.6).filter_map(|(t, _)| rank(t)).max()? + 1).min(TIERS.len() - 1);
+    (up > rank(asked)?).then(|| TIERS[up])
+}
+
+/// The task's `Acceptance:` or `Check:` line, without a leading "- ".
+fn check_line(task: &str) -> Option<&str> {
+    task.lines().map(str::trim).map(|l| l.strip_prefix("- ").unwrap_or(l)).find(|l| {
+        ["acceptance:", "check:"].iter().any(|p| l.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p)))
+    })
+}
+
+/// What leo adds to a worker's first message besides the pack: its check, and how to report confidence.
+fn worker_note(check: Option<&str>, scout: bool) -> Option<String> {
+    let mut lines = vec![];
+    if let Some(check) = check {
+        lines.push(format!("Your acceptance check: {check}"));
+    }
+    if !scout {
+        lines.push("Report confidence as `confidence: N` (0-100): once before you start, after each check that passes, and as the last line of your final message.".to_string());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// A token that looks like a file: has a slash, or a name with a short alphabetic extension.
 fn names_file(task: &str) -> bool {
     task.split_whitespace().map(|t| t.trim_matches(|c: char| "`'\",;:()[]".contains(c)).trim_end_matches('.')).any(|t| {
@@ -418,6 +555,35 @@ fn names_file(task: &str) -> bool {
             stem.len() >= 2 && (1..=5).contains(&ext.len()) && ext.starts_with(|c: char| c.is_ascii_alphabetic()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
         })
     })
+}
+
+const TIERS: [&str; 3] = ["small", "medium", "large"];
+
+/// The tier of a lead's own model, or None when leo cannot tell ("default" or an unknown id).
+fn lead_rank(provider: Provider, model: &str) -> Option<usize> {
+    let m = model.to_lowercase();
+    match provider {
+        Provider::Claude => ["haiku", "sonnet", "opus", "fable"].iter().position(|n| m.contains(n)),
+        Provider::Codex => CODEX_TIERS.iter().position(|(_, _, names)| names.iter().any(|n| m.contains(n))),
+    }
+}
+
+fn model_rank(core: &Core, provider: Provider, model: &str) -> Option<usize> {
+    lead_rank(provider, model).or_else(|| {
+        if provider == Provider::Codex && model != "default" {
+            CODEX_TIERS.iter().position(|(_, class, _)| codex_model(core, class) == model)
+        } else {
+            None
+        }
+    })
+}
+
+/// Workers stay at or below their lead's model, so a Sonnet lead never fans out Opus workers. A read-only
+/// scout may go one tier above, as an advisor for review or research. Returns the lowered tier, if any.
+fn cap_tier(tier: &str, lead: Option<usize>, scout: bool) -> Option<&'static str> {
+    let want = TIERS.iter().position(|t| *t == tier)?;
+    let ceiling = lead? + usize::from(scout);
+    (want > ceiling).then(|| TIERS[ceiling])
 }
 
 /// An explicit tier wins; else local rules on the task text. Returns the tier and its source.
@@ -435,6 +601,23 @@ fn pick_tier(explicit: Option<&str>, task: &str) -> (String, &'static str) {
         DEFAULT_TIER
     };
     (tier.to_string(), "suggested")
+}
+
+/// The provider a profile points at: named outright, else implied by its model id.
+fn profile_provider(p: &Profile) -> Option<Provider> {
+    p.provider.or_else(|| p.model.as_deref().map(|m| if m.starts_with("claude") { Provider::Claude } else { Provider::Codex }))
+}
+
+/// Explicit delegate options win over the profile's provider and read-only flag.
+fn apply_profile(profile: Option<&Profile>, provider: Option<Provider>, scout: Option<bool>) -> (Option<Provider>, bool) {
+    (provider.or_else(|| profile.and_then(profile_provider)), scout.unwrap_or(profile.is_some_and(|p| p.scout)))
+}
+
+fn find_profile(profiles: &[Profile], name: &str) -> Result<Profile, String> {
+    profiles.iter().find(|p| p.name == name).cloned().ok_or_else(|| {
+        let names: Vec<_> = profiles.iter().map(|p| p.name.as_str()).collect();
+        format!("unknown profile {name:?}; profiles: {}", if names.is_empty() { "none defined".into() } else { names.join(", ") })
+    })
 }
 
 #[derive(Debug)]
@@ -460,6 +643,7 @@ fn delegate(
     isolate: bool,
     scout: bool,
     pack: bool,
+    profile: Option<&Profile>,
 ) -> Result<(String, Vec<String>, Option<TurnStart>), HostError> {
     if task.trim().is_empty() {
         return Err("task is empty".to_string().into());
@@ -467,9 +651,17 @@ fn delegate(
     if task.trim().chars().count() < MIN_TASK {
         return Err("Task too short to run unattended: say what to change, where, and how to check it.".to_string().into());
     }
-    let (tier, tier_source) = pick_tier(tier, task);
-    let tier = tier.as_str();
-    route(tier, provider, "default")?;
+    // A lead in plan mode is read-only, so its workers are too.
+    let scout = scout || core.lock().thread(parent).is_some_and(|p| p.scout);
+    let (mut asked, mut tier_source) = pick_tier(tier, task);
+    if tier_source == "suggested" {
+        let prior = prior_workers(&core.lock(), parent);
+        if let Some(up) = escalate(&asked, task, &prior) {
+            (asked, tier_source) = (up.to_string(), "escalated");
+        }
+    }
+    let check = check_line(task);
+    route(&asked, provider, "default")?;
     let key = key.map(|key| (parent.to_string(), key.to_string()));
     let repo = {
         let st = core.lock();
@@ -477,12 +669,12 @@ fn delegate(
     };
     let found = if pack && !repo.is_empty() { graph::relevant(&repo, task, 8) } else { vec![] };
     let stat = if found.is_empty() || isolate { String::new() } else { diff_stat(&repo, &[]) };
-    let hints = if found.is_empty() { String::new() } else { context_pack(&repo, &found, &stat) };
+    let hints = if found.is_empty() { String::new() } else { context_pack(&repo, task, &found, &stat) };
     let named = if isolate || found.is_empty() { vec![] } else { graph::named_files(&repo, task) };
     let mut worktree = None;
     let result: Result<_, HostError> = (|| loop {
         let mut keys = coordination.keys.lock().unwrap();
-        let (project, siblings) = {
+        let (project, siblings, lead_provider, lead_model, busy_models) = {
             let st = core.lock();
             let p = st.thread(parent).ok_or_else(|| "parent thread is gone".to_string())?;
             if p.is_worker() || p.depth >= MAX_DEPTH {
@@ -516,9 +708,35 @@ fn delegate(
             // Isolated workers cannot collide with a shared-tree one, so only shared-tree siblings count.
             let siblings: Vec<(String, String)> =
                 st.children(parent).filter(|c| c.busy() && c.cwd.is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
-            (p.project.clone(), siblings)
+            let busy_models: Vec<_> = st.children(parent).filter(|c| c.busy()).map(|c| (c.provider, c.model.clone())).collect();
+            (p.project.clone(), siblings, p.provider, p.model.clone(), busy_models)
         };
+        let lead = model_rank(core, lead_provider, &lead_model);
+        // Check while dispatch is serialized, including after any asynchronous worktree preparation.
+        let advising = lead.is_some_and(|lead| busy_models.iter().any(|(p, m)| model_rank(core, *p, m).is_some_and(|rank| rank > lead)));
+        let advisor = scout && !advising;
+        let capped = cap_tier(&asked, lead, advisor);
+        let tier = capped.unwrap_or(&asked);
         let (prov, model, effort, redirect) = worker_route(core, tier, provider)?;
+        // A profile's model and effort apply only on the provider it was written for.
+        let routed_profile = profile.filter(|p| profile_provider(p).is_none_or(|w| w == prov));
+        let allowed = |m: &str| {
+            lead.is_none_or(|rank| model_rank(core, prov, m).is_some_and(|worker| worker <= rank + usize::from(advisor)))
+        };
+        let profile_model = routed_profile.and_then(|p| p.model.as_deref());
+        let profile_capped = profile_model.is_some_and(|m| !allowed(m));
+        let effort = routed_profile.and_then(|p| p.effort.as_deref()).filter(|e| prov.efforts().contains(e)).unwrap_or(effort);
+        let (prov, model, effort) = if let Some(m) = profile_model.filter(|m| allowed(m)) {
+            (prov, m.to_string(), effort)
+        } else if allowed(&model) {
+            (prov, model, effort)
+        } else {
+            if !core.lock().settings.prefs(lead_provider).enabled || (prov != lead_provider && provider == Some(prov)) {
+                return Err(format!("No {} worker model could be verified within the lead's model limit", prov.name()).into());
+            }
+            let effort = if prov == lead_provider { effort } else { route(tier, Some(lead_provider), "default")?.2 };
+            (lead_provider, lead_model, effort)
+        };
         if isolate && worktree.is_none() {
             // A checkout can run hooks. Check the key and limits again when it returns.
             drop(keys);
@@ -549,8 +767,12 @@ fn delegate(
             t.tier = Some(tier.into());
             t.cwd = worktree.take().map(|(path, _)| path);
             t.scout = scout;
+            t.harness.task = task.to_string();
         });
-        core.log_event("delegate", parent, json!({"child": child, "provider": prov.name(), "tier": tier, "isolate": isolate}));
+        core.log_event("delegate", parent, json!({"child": child, "provider": prov.name(), "tier": tier, "isolate": isolate, "has_check": check.is_some()}));
+        if tier_source == "escalated" {
+            core.log_event("escalated", parent, json!({"child": child, "tier": tier}));
+        }
         core.edit(parent, |t| {
             let mut i = Item::new(Kind::Child { thread: child.clone() }, task.lines().next().unwrap_or(task));
             i.detail = format!("{} · {tier}", prov.name());
@@ -558,6 +780,18 @@ fn delegate(
         });
         let mut meta = json!({"tier_source": tier_source});
         let mut notices: Vec<String> = redirect.into_iter().collect();
+        if let Some(asked_model) = profile_model.filter(|_| profile_capped) {
+            meta["model_capped"] = json!({"asked": asked_model, "ran": model});
+        }
+        let mut suggestions = vec![];
+        if capped.is_some() {
+            notices.push(if scout && advising {
+                format!("Ran this scout at {tier}, not {asked}: another scout is already advising above your model.")
+            } else {
+                format!("Ran this worker at {tier}, not {asked}: workers stay at or below your own model (one scout at a time may go one tier higher).")
+            });
+            meta["tier_capped"] = json!({"asked": asked, "ran": tier});
+        }
         if !found.is_empty() {
             meta["pack_files"] = json!(found.iter().map(|f| &f.0).collect::<Vec<_>>());
             coordination.packs.lock().unwrap().insert(child.clone(), found.iter().map(|f| f.0.clone()).collect());
@@ -565,10 +799,18 @@ fn delegate(
         if !overlap.is_empty() {
             notices.push(format!("Predicted overlap with a running worker: {}. Consider isolate: true.", json!(overlap)));
             meta["predicted_overlap"] = json!(overlap);
-            meta["suggestion"] = "isolate: true".into();
+            suggestions.push("isolate: true");
+        }
+        if check.is_none() {
+            suggestions.push("add an acceptance check");
+        }
+        if !suggestions.is_empty() {
+            meta["suggestion"] = suggestions.join("; ").into();
         }
         coordination.meta.lock().unwrap().insert(child.clone(), meta);
-        if let Some(note) = pack_note(&hints) {
+        let note = [profile.map(|p| p.instructions.trim().to_string()).filter(|i| !i.is_empty()), pack_note(&hints), worker_note(check, scout)]
+            .into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+        if !note.is_empty() {
             core.edit(&child, |t| t.handoff = Some(note));
         }
         let start = core.prepare_send(&child, task, vec![]);
@@ -632,6 +874,13 @@ fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
     }
     out["touched"] = json!(touched);
     out["overlaps"] = json!(overlaps(st, t));
+    if let Some((done, total)) = t.harness.progress() {
+        out["plan"] = json!({"done": done, "total": total});
+    }
+    if !t.harness.confidence.is_empty() {
+        out["confidence"] = json!(t.harness.confidence);
+        out["spike"] = t.harness.spiked.into();
+    }
     // An isolated worker's worktree directory is named after its branch.
     if let Some(name) = t.cwd.as_deref().and_then(|c| std::path::Path::new(c).file_name()) {
         out["branch"] = format!("leo/{}", name.to_string_lossy()).into();
@@ -656,6 +905,10 @@ fn overlaps(st: &State, t: &Thread) -> Vec<Value> {
 
 fn symbol_json(s: &graph::Symbol) -> Value {
     json!({"name": s.name, "kind": s.kind, "path": s.path, "line": s.line, "signature": s.signature})
+}
+
+fn pct(score: f32) -> f64 {
+    (score as f64 * 100.0).round() / 100.0
 }
 
 fn graph_limit(v: &Value) -> usize {
@@ -732,6 +985,9 @@ fn decorate(core: &Core, coordination: &Coordination, results: &mut [Value]) {
         if let Some(Value::Object(extra)) = coordination.meta.lock().unwrap().get(&id) {
             r.as_object_mut().expect("result is an object").extend(extra.clone());
         }
+        if r["confidence"][0].as_u64().is_some_and(|c| c < 60) {
+            add_suggestion(r, "verify");
+        }
         if !matches!(r["status"].as_str(), Some("done" | "failed" | "cancelled")) {
             continue;
         }
@@ -741,13 +997,20 @@ fn decorate(core: &Core, coordination: &Coordination, results: &mut [Value]) {
         };
         let Some((dir, paths, turn)) = at.filter(|(dir, paths, _)| !dir.is_empty() && !paths.is_empty()) else { continue };
         let cached = coordination.digests.lock().unwrap().get(&(id.clone(), turn)).cloned();
-        let stat = cached.unwrap_or_else(|| {
-            let stat = diff_stat(&dir, &paths);
-            coordination.digests.lock().unwrap().insert((id, turn), stat.clone());
-            stat
+        let digest = cached.unwrap_or_else(|| {
+            let mut digest = bloat(&dir, &paths);
+            digest["diff_stat"] = diff_stat(&dir, &paths).into();
+            coordination.digests.lock().unwrap().insert((id, turn), digest.clone());
+            digest
         });
-        r["diff_stat"] = stat.into();
+        r.as_object_mut().expect("result is an object").extend(digest.as_object().cloned().unwrap_or_default());
     }
+}
+
+/// Append `extra` to a result's `suggestion`, joined with "; ".
+fn add_suggestion(r: &mut Value, extra: &str) {
+    let joined = r["suggestion"].as_str().map_or_else(|| extra.to_string(), |s| format!("{s}; {extra}"));
+    r["suggestion"] = joined.into();
 }
 
 /// `dirty` and `ahead` for finished isolated workers. Runs git, so never call it with the state lock held;
@@ -791,6 +1054,107 @@ pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String>
     run_with(core, thread, code, RUN_LIMIT, Core::launch_turn)
 }
 
+fn event_index(v: &Value) -> Result<usize, String> {
+    v.as_u64().and_then(|n| usize::try_from(n).ok())
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        .ok_or_else(|| "expected a non-negative event index".into())
+}
+
+fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Result<Value, String> {
+    let op = v["op"].as_str().unwrap_or_default();
+    if matches!(op, "events" | "get") {
+        core.ensure_loaded(thread);
+    }
+    let mut st = core.lock();
+    if op != "usage" && !st.settings.agent_context {
+        return Err("disabled in settings".into());
+    }
+    let t = st.thread(thread).ok_or("thread is gone")?;
+    match op {
+        "usage" => Ok(json!({"tokens": t.context_tokens, "window": t.effective_context_window(), "percent": t.context_percent()})),
+        "events" => {
+            let from = v.get("from").map(event_index).transpose()?.unwrap_or(t.context.start).max(t.context.start);
+            let to = v.get("to").map(event_index).transpose()?.unwrap_or(usize::MAX);
+            let rows: Vec<_> = t.items.iter().enumerate().skip(from).take(200).take_while(|(i, _)| *i <= to)
+                .map(|(i, item)| json!({"tag": i.to_string(), "kind": item.role(), "chars": item.context_text().count(),
+                    "preview": item.context_text().take(120).collect::<String>()})).collect();
+            Ok(json!(rows))
+        }
+        "get" => {
+            let tag = match &v["tag"] {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => return Err("expected an event tag like \"7\" or \"3..9\"".into()),
+            };
+            let tag = tag.as_str();
+            let (from, to) = tag.split_once("..").unwrap_or((tag, tag));
+            let (from, to): (usize, usize) = (from.parse().map_err(|_| "invalid tag")?, to.parse().map_err(|_| "invalid tag")?);
+            let items = t.items.get(from..=to).filter(|rows| !rows.is_empty()).ok_or("invalid event range")?;
+            let mut text = String::new();
+            let mut left = 20_000;
+            for (index, item) in items.iter().enumerate() {
+                if left == 0 { break; }
+                if index > 0 {
+                    text.push('\n');
+                    left -= 1;
+                }
+                for ch in item.context_text().take(left) {
+                    text.push(ch);
+                    left -= 1;
+                }
+            }
+            Ok(json!(text))
+        }
+        "collapse" => {
+            let (from, to) = (event_index(&v["from"])?, event_index(&v["to"])?);
+            if from > to || from < t.context.start || to >= t.items.len() {
+                return Err("range must be ordered and inside the current context".into());
+            }
+            if t.context.collapses.iter().any(|c| c.from <= to && from <= c.to) {
+                return Err("range overlaps an existing collapse".into());
+            }
+            let summary = v["summary"].as_str().unwrap_or_default();
+            if summary.trim().is_empty() || summary.chars().take(4001).count() > 4000 {
+                return Err("summary must contain 1 to 4000 characters".into());
+            }
+            if Some(t.turn) != turn || t.status != Status::Running {
+                return Err("turn is no longer running".into());
+            }
+            let t = st.thread_mut(thread).unwrap();
+            let at = t.context.collapses.partition_point(|c| c.from < from);
+            t.context.collapses.insert(at, Collapse { from, to, summary: summary.trim().into() });
+            t.context.rebuilding += to - from + 1;
+            drop(st);
+            core.checkpoint(thread);
+            Ok(json!(format!("{from}..{to}")))
+        }
+        _ => Err("unknown context operation".into()),
+    }
+}
+
+/// One leo.computer call, gated by Settings.computer_use. The log names the action only, never typed text.
+fn computer_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
+    if !core.lock().settings.computer_use {
+        return Err("Computer use is off: turn on Settings > Agents > Let agents use this Mac".into());
+    }
+    let action = v["action"].as_str().unwrap_or_default();
+    if action != "screenshot" && core.lock().thread(thread).is_none_or(|t| t.is_worker()) {
+        return Err("only the lead thread can click, move, scroll or type; workers can take screenshots".into());
+    }
+    core.log_event("computer", thread, json!({"action": action}));
+    let num = |k: &str| v[k].as_f64().ok_or_else(|| format!("{k} must be a number"));
+    let done = match action {
+        "screenshot" => return computer::screenshot(&crate::store::Store::default_dir()),
+        "click" => computer::click(num("x")?, num("y")?, v["button"].as_str().unwrap_or("left"), v["double"].as_bool().unwrap_or(false)),
+        "move" => computer::move_to(num("x")?, num("y")?),
+        "scroll" => computer::scroll(v["dx"].as_f64().unwrap_or(0.0) as i32, v["dy"].as_f64().unwrap_or(0.0) as i32),
+        "type" => computer::type_text(v["text"].as_str().ok_or("text must be a string")?),
+        "key" => computer::key(v["combo"].as_str().ok_or("combo must be a string")?),
+        _ => Err(format!("unknown computer action {action:?}")),
+    };
+    done.map(|()| Value::Null)
+}
+
 fn run_with(
     core: &Arc<Core>,
     thread: &str,
@@ -805,6 +1169,9 @@ fn run_with(
     let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
     let logs: Arc<Mutex<Vec<String>>> = Arc::default();
     let coordination = core.mcp.get().map_or_else(Arc::default, |e| e.coordination.clone());
+    let return_cap = Rc::new(Cell::new(RETURN_CAP));
+    let collapsed = Rc::new(Cell::new(false));
+    let turn = core.lock().thread(thread).map(|t| t.turn);
     ctx.with(|ctx| {
         let g = ctx.globals();
         let host = |f: Box<dyn Fn(Value) -> Result<Value, HostError>>| {
@@ -816,6 +1183,17 @@ fn run_with(
                 }
             })
         };
+        let (c, t) = (core.clone(), thread.to_string());
+        let (cap, done) = (return_cap.clone(), collapsed.clone());
+        g.set("__context", host(Box::new(move |v| {
+            let value = context_call(&c, &t, turn, &v)?;
+            match v["op"].as_str() {
+                Some("events" | "get") => cap.set(cap.get().max(value.to_string().len())),
+                Some("collapse") => done.set(true),
+                _ => {}
+            }
+            Ok(value)
+        })))?;
         let (c, t) = (core.clone(), thread.to_string());
         let shared = coordination.clone();
         let l = logs.clone();
@@ -833,11 +1211,15 @@ fn run_with(
                     Some(t) => Some(t.as_str().ok_or_else(|| "tier must be a string".to_string())?),
                 };
                 let isolate = v["isolate"].as_bool().unwrap_or(false);
-                let scout = v["scout"].as_bool().unwrap_or(false);
+                let profile = match v["profile"].as_str() {
+                    Some(name) => Some(find_profile(&c.lock().settings.profiles, name)?),
+                    None => None,
+                };
+                let (provider, scout) = apply_profile(profile.as_ref(), provider, v["scout"].as_bool());
                 // LEO_NO_PACK turns default packs off for the bench/eval A/B.
                 let pack = v["pack"].as_bool().unwrap_or(std::env::var_os("LEO_NO_PACK").is_none());
                 let task = v["task"].as_str().unwrap_or_default();
-                let (id, notices, start) = delegate(&c, &shared, &t, task, tier, provider, v["key"].as_str(), isolate, scout, pack)?;
+                let (id, notices, start) = delegate(&c, &shared, &t, task, tier, provider, v["key"].as_str(), isolate, scout, pack, profile.as_ref())?;
                 if let Some(start) = start {
                     launch(&c, &id, start);
                 }
@@ -870,6 +1252,21 @@ fn run_with(
                 decorate(&c, &status_coordination, &mut out);
                 let [out] = out;
                 Ok(out)
+            })),
+        )?;
+        let (c, t) = (core.clone(), thread.to_string());
+        g.set(
+            "__goal",
+            host(Box::new(move |v| {
+                let id = v.as_str().unwrap_or(&t);
+                if id != t {
+                    owned_child(&c, &t, id)?;
+                }
+                c.ensure_loaded(id);
+                let st = c.lock();
+                Ok(st.thread(id).and_then(|t| t.harness.goal.as_ref()).map_or(Value::Null, |g| {
+                    json!({"cmd": g.cmd, "max": g.max, "target": g.target, "objective": g.objective, "history": g.history})
+                }))
             })),
         )?;
         let (c, t) = (core.clone(), thread.to_string());
@@ -908,6 +1305,29 @@ fn run_with(
             host(Box::new(move |v| Ok(json!(graph::symbols(&r()?, v["query"].as_str().unwrap_or_default(), graph_limit(&v)).iter().map(symbol_json).collect::<Vec<_>>())))),
         )?;
         let r = root.clone();
+        g.set(
+            "__similar",
+            host(Box::new(move |v| {
+                let at = v["at"]["path"].as_str().zip(v["at"]["line"].as_u64()).map(|(p, l)| (p, l as usize));
+                let found = graph::similar(&r()?, v["text"].as_str().unwrap_or_default(), at, graph_limit(&v))?;
+                let rows = found.iter().map(|m| {
+                    let mut row = symbol_json(&m.sym);
+                    row["score"] = pct(m.score).into();
+                    row["why"] = json!(m.why);
+                    row
+                });
+                Ok(json!(rows.collect::<Vec<_>>()))
+            })),
+        )?;
+        let r = root.clone();
+        g.set(
+            "__dupes",
+            host(Box::new(move |v| {
+                let min = v["min"].as_f64().map_or(0.8, |m| m.clamp(0.5, 1.0)) as f32;
+                Ok(json!(graph::dupes(&r()?, min).iter().map(|d| json!({"a": symbol_json(&d.a), "b": symbol_json(&d.b), "score": pct(d.score), "tokens": d.tokens})).collect::<Vec<_>>()))
+            })),
+        )?;
+        let r = root.clone();
         g.set("__map", host(Box::new(move |v| Ok(json!(graph::repo_map(&r()?, v.as_u64().map_or(4000, |b| b.clamp(500, 12000) as usize)))))))?;
         let l = logs.clone();
         g.set(
@@ -920,6 +1340,8 @@ fn run_with(
                 Ok(json!(hits.iter().map(|h| json!({"path": h.path, "line": h.line, "text": h.text})).collect::<Vec<_>>()))
             })),
         )?;
+        let (c, t) = (core.clone(), thread.to_string());
+        g.set("__computer", host(Box::new(move |v| Ok(computer_call(&c, &t, &v)?))))?;
         let l = logs.clone();
         g.set("__print", Function::new(ctx.clone(), move |s: String| push_log(&l, &s)))?;
         ctx.eval::<(), _>(PRELUDE)
@@ -939,30 +1361,52 @@ fn run_with(
         Err(e) => Err(format!("Error: {e}")),
     });
     let printed = logs.lock().unwrap().join("\n");
+    let note = if collapsed.get() {
+        "\n\nleo now stops this turn and continues it in a fresh session that holds your summaries; leo.context.get(tag) returns the originals."
+    } else {
+        ""
+    };
     let text = match out {
         Ok(v) => {
             let v = serde_json::from_str::<Value>(&v).ok().and_then(|x| x.as_str().map(str::to_string)).unwrap_or(v);
             if printed.is_empty() { v } else { format!("{printed}\n{v}") }
         }
-        Err(e) => return Err(cap_return(if printed.is_empty() { e } else { format!("{printed}\n{e}") })),
+        Err(e) => return Err(cap_return(if printed.is_empty() { e } else { format!("{printed}\n{e}") }) + note),
     };
-    Ok(cap_return(text))
+    Ok((if text.len() <= return_cap.get() { text } else { cap_return(text) }) + note)
 }
 
 const PRELUDE: &str = r#"
 const __call = (f, a) => { const r = JSON.parse(f(JSON.stringify(a === undefined ? null : a))); if ('err' in r) throw Object.assign(new Error(r.err), { retryable: r.retryable }); return r.ok; };
 const __opts = (s, o) => (s !== null && typeof s === 'object' ? { seconds: s.seconds, format: s.format } : { seconds: s, format: o && o.format });
 const leo = Object.freeze({
+  context: Object.freeze({
+    usage: () => __call(__context, { op: 'usage' }),
+    events: (from, to) => __call(__context, { op: 'events', from, to }),
+    collapse: (from, to, summary) => __call(__context, { op: 'collapse', from, to, summary }),
+    get: (tag) => __call(__context, { op: 'get', tag }),
+  }),
   delegate: (o) => __call(__delegate, o),
   wait: (id, seconds, o) => __call(__wait, { ids: [id], ...__opts(seconds, o) })[0],
   waitAll: (ids, seconds, o) => __call(__wait, { ids, ...__opts(seconds, o) }),
   status: (id) => __call(__status, id),
   send: (id, text) => { __call(__send, { id, text }); },
   cancel: (id) => { __call(__cancel, id); },
+  goal: (id) => __call(__goal, id),
   outline: (path) => __call(__outline, path),
   symbols: (query, limit) => __call(__symbols, { query, limit }),
+  similar: (o) => __call(__similar, o ?? {}),
+  dupes: (o) => __call(__dupes, o ?? {}),
   refs: (name, limit) => __call(__refs, { name, limit }),
   map: (budget) => __call(__map, budget ?? 4000),
+  computer: Object.freeze({
+    screenshot: () => __call(__computer, { action: 'screenshot' }),
+    click: (x, y, o) => { __call(__computer, { action: 'click', x, y, button: o && o.button, double: o && o.double }); },
+    move: (x, y) => { __call(__computer, { action: 'move', x, y }); },
+    scroll: (dx, dy) => { __call(__computer, { action: 'scroll', dx, dy }); },
+    type: (text) => { __call(__computer, { action: 'type', text }); },
+    key: (combo) => { __call(__computer, { action: 'key', combo }); },
+  }),
 });
 const print = (...xs) => __print(xs.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' '));
 "#;
@@ -1001,6 +1445,84 @@ mod tests {
     }
 
     #[test]
+    fn computer_calls_are_off_by_default() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        for call in ["click(10, 10)", "screenshot()", "type('secret')", "key('cmd+q')"] {
+            let err = run(&c, &lead, &format!("leo.computer.{call}")).unwrap_err();
+            assert!(err.contains("Computer use is off: turn on Settings > Agents > Let agents use this Mac"), "{call}: {err}");
+        }
+    }
+
+    #[test]
+    fn context_tags_are_local_bounded_and_retrievable_after_reset() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let worker = worker_of(&c, &lead, &[]);
+        c.edit(&worker, |t| {
+            t.scout = true;
+            t.items.push(Item::new(Kind::User, "archived request"));
+            t.reset_context();
+            let mut tool = Item::new(Kind::Tool, "read");
+            tool.detail = "é".repeat(20_001);
+            t.items.push(tool);
+            for _ in 0..205 {
+                t.items.push(Item::new(Kind::Assistant, "reply"));
+            }
+            t.context_tokens = 85;
+            t.context_window = 100;
+        });
+        let events: Value = serde_json::from_str(&run(&c, &worker, "return leo.context.events()").unwrap()).unwrap();
+        assert_eq!(events.as_array().unwrap().len(), 200);
+        assert_eq!(events[0]["tag"], "1");
+        assert_eq!(events[0]["kind"], "tool");
+        assert_eq!(events[0]["chars"], 20_006);
+        assert_eq!(events[0]["preview"].as_str().unwrap().chars().count(), 120);
+        assert_eq!(run(&c, &worker, "return leo.context.events('3', 4).map(e => e.tag).join()").unwrap(), "3,4");
+        assert_eq!(run(&c, &worker, "return leo.context.get('0')").unwrap(), "archived request");
+        assert_eq!(run(&c, &worker, "return leo.context.get('1')").unwrap().chars().count(), 20_000);
+        assert_eq!(run(&c, &worker, "return leo.context.get('2..3')").unwrap(), "reply\nreply");
+        assert!(run(&c, &lead, "return leo.context.get('0')").is_err());
+        for tag in ["3..2", "0..999", "x", "1..2..3"] {
+            assert!(run(&c, &worker, &format!("return leo.context.get('{tag}')")).is_err());
+        }
+        c.update(|st| st.settings.agent_context = false);
+        let usage: Value = serde_json::from_str(&run(&c, &worker, "return leo.context.usage()").unwrap()).unwrap();
+        assert_eq!(usage, json!({"tokens": 85, "window": 100, "percent": 85}));
+        for call in ["events()", "get('0')", "collapse(0, 1, 'short')"] {
+            assert!(run(&c, &worker, &format!("return leo.context.{call}")).unwrap_err().contains("disabled in settings"));
+        }
+    }
+
+    #[test]
+    fn collapse_validates_ranges_and_defers_the_stop_until_the_rpc_reply() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        c.edit(&lead, |t| {
+            t.status = Status::Running;
+            t.turn = 7;
+            t.context.start = 1;
+            t.items = ["task", "first", "second", "last"].map(|s| Item::new(Kind::User, s)).into();
+        });
+        for args in ["2, 1, 'x'", "0, 1, 'x'", "1, 4, 'x'", "-1, 2, 'x'", "1.5, 2, 'x'", "1, 2, '  '", "1, 2, 'é'.repeat(4001)"] {
+            assert!(run(&c, &lead, &format!("return leo.context.collapse({args})")).is_err(), "{args}");
+        }
+        let msg = json!({"id": 8, "method": "tools/call", "params": {"name": "leo_run", "arguments": {
+            "code": "return leo.context.collapse('1', '2', 'summary')"
+        }}});
+        let result = handle(&c, &lead, &msg).unwrap();
+        let text = result["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("1..2\n") && text.contains("fresh session"), "{text}");
+        assert!(run(&c, &lead, "return leo.context.collapse(2, 3, 'again')").unwrap_err().contains("overlap"));
+        assert_eq!(run(&c, &lead, "return leo.context.get('1..2')").unwrap(), "first\nsecond");
+        let st = c.lock();
+        let t = st.thread(&lead).unwrap();
+        assert_eq!(t.status, Status::Running);
+        assert_eq!(t.context.rebuilding, 2);
+        assert_eq!(t.context.collapses[0].summary, "summary");
+    }
+
+    #[test]
     fn status_lists_touched_paths_and_overlaps_with_sibling_workers() {
         let (c, _dir) = core();
         let lead = parent(&c, 0);
@@ -1017,7 +1539,11 @@ mod tests {
         let r: Value = serde_json::from_str(&run(&c, &lead, &format!("return leo.status('{solo}')")).unwrap()).unwrap();
         let touched = r["touched"].as_array().unwrap();
         assert_eq!((touched.len(), touched[30].as_str()), (31, Some("+5 more")));
-        assert!(tool_definition(&Settings::default())["description"].as_str().unwrap().contains("overlaps"));
+        assert!(tool_definition(&Settings::default(), false)["description"].as_str().unwrap().contains("overlaps"));
+        let lean = tool_definition(&Settings::default(), true)["description"].as_str().unwrap().to_string();
+        assert!(!lean.contains("delegate(") && !lean.contains("waitAll(") && !lean.contains("cancel(") && lean.contains("goal(id?: string)"));
+        let seen = |id: &str| handle(&c, id, &json!({"id": 1, "method": "tools/list"})).unwrap()["result"]["tools"][0]["description"].as_str().unwrap().contains("delegate(");
+        assert!(seen(&lead) && !seen(&solo));
     }
 
     /// A git repo with the given files committed, removed with the returned guard.
@@ -1045,6 +1571,31 @@ mod tests {
     }
 
     #[test]
+    fn leo_similar_and_dupes_run_in_the_sandbox() {
+        let (c, _dir) = core();
+        let repo = repo(&[("a.rs", "/// Clip a label to a width.\nfn clip_label(label: &str) -> String {\n    label.to_string()\n}\n")]);
+        let lead = lead_in(&c, &repo);
+        let found: Value = serde_json::from_str(&run(&c, &lead, "return leo.similar({ text: 'clip label' })").unwrap()).unwrap();
+        assert_eq!((&found[0]["name"], &found[0]["path"]), (&json!("clip_label"), &json!("a.rs")));
+        assert!(found[0]["score"].as_f64().unwrap() > 0.1 && found[0]["why"].is_array());
+        assert!(run(&c, &lead, "try { leo.similar({}) } catch (e) { return e.message }").unwrap().contains("pass text or at"));
+        assert_eq!(run(&c, &lead, "return leo.dupes({ min: 0.9 }).length").unwrap(), "0");
+        let api = tool_definition(&Settings::default(), false)["description"].as_str().unwrap().to_string();
+        assert!(api.contains("similar(o: {") && api.contains("dupes(o?: {") && api.contains("added_symbols?: string[]"));
+    }
+
+    #[test]
+    fn bloat_counts_lines_and_symbols_added_since_head() {
+        let repo = repo(&[("a.rs", "fn one() {}\nfn two() {}\n")]);
+        std::fs::write(repo.0.join("a.rs"), "fn one() {}\nfn three() {}\nfn four() {}\n").unwrap();
+        std::fs::write(repo.0.join("n.rs"), "fn n() {}\n").unwrap();
+        let dir = repo.0.to_str().unwrap();
+        let paths: Vec<String> = ["a.rs", "n.rs", "/etc/hosts", "../x"].iter().map(|p| p.to_string()).collect();
+        assert_eq!(bloat(dir, &paths), json!({"added_lines": 3, "removed_lines": 1, "added_symbols": ["three", "four", "n"]}));
+        assert_eq!(bloat(dir, &["/etc/hosts".to_string()]), json!({}));
+    }
+
+    #[test]
     fn leo_exposes_the_code_index() {
         let (c, _dir) = core();
         let repo = repo(&[("src/lib.rs", "pub fn build_index() {}\nfn caller() { build_index(); }\n")]);
@@ -1054,7 +1605,7 @@ mod tests {
         assert_eq!(run(&c, &lead, "return leo.refs('build_index')[0].line").unwrap(), "2");
         assert!(run(&c, &lead, "return leo.map(800)").unwrap().len() <= 820);
         assert!(run(&c, &lead, "try { leo.outline('../x') } catch (e) { return e.message }").unwrap().contains("relative path"));
-        assert!(tool_definition(&Settings::default())["description"].as_str().unwrap().contains("outline(path: string)"));
+        assert!(tool_definition(&Settings::default(), false)["description"].as_str().unwrap().contains("outline(path: string)"));
     }
 
     #[test]
@@ -1068,11 +1619,12 @@ mod tests {
         std::fs::write(repo.0.join("src/lib.rs"), "pub fn build_index() { 1; }\n").unwrap();
         let found = graph::relevant(root, TASK, 8);
         assert_eq!(found[0].0, "src/lib.rs", "the literal path ranks first");
-        let pack = context_pack(root, &found, &diff_stat(root, &[]));
+        let pack = context_pack(root, TASK, &found, &diff_stat(root, &[]));
         assert!(pack.contains("- src/lib.rs (fn build_index)") && pack.contains("Uncommitted changes:") && pack.contains("src/lib.rs |"), "{pack}");
+        assert!(pack.contains("Existing helpers (reuse or extend before adding new ones):\nfn build_index_") && pack.contains("— used in 11 files"), "{pack}");
         assert!(pack.len() <= PACK_CAP);
         assert!(pack.matches("\n  ").count() <= 3 * 20, "each outline is trimmed");
-        assert!(context_pack(root, &found, "x".repeat(10_000).as_str()).len() <= PACK_CAP);
+        assert!(context_pack(root, TASK, &found, "x".repeat(10_000).as_str()).len() <= PACK_CAP);
     }
 
     #[test]
@@ -1091,10 +1643,57 @@ mod tests {
             let (worker, (picked, _, prompt, _)) = started.lock().unwrap().take().unwrap();
             assert_eq!((worker.as_str(), picked), (id.as_str(), provider));
             assert!(prompt.starts_with("Hints from leo") && prompt.contains("src/lib.rs") && prompt.ends_with(TASK), "{prompt}");
+            assert!(prompt.contains("Report confidence as `confidence: N`") && !prompt.contains("Your acceptance check"), "{prompt}");
             let st = c.lock();
             assert_eq!(st.thread(&id).unwrap().items.last().unwrap().text, TASK);
         }
         assert_eq!(pack_note(""), None);
+    }
+
+    #[test]
+    fn a_plan_mode_lead_delegates_only_scouts() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        c.edit(&lead, |t| t.scout = true);
+        let id = run_with(&c, &lead, &format!("return leo.delegate({{task: '{TASK}', pack: false}})"), RUN_LIMIT, |_, _, _| {}).unwrap();
+        assert!(c.lock().thread(&id).unwrap().scout);
+    }
+
+    #[test]
+    fn a_profile_shapes_the_worker_and_explicit_options_win() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let reviewer = Profile {
+            name: "reviewer".into(),
+            provider: Some(Provider::Codex),
+            model: Some("gpt-x".into()),
+            effort: Some("high".into()),
+            instructions: " Review only. ".into(),
+            scout: true,
+        };
+        c.update(|st| st.settings.profiles = vec![reviewer.clone()]);
+        let go = |opts: &str| {
+            let started = Arc::new(Mutex::new(None));
+            let captured = started.clone();
+            let code = format!("return leo.delegate({{task: '{TASK}', pack: false, {opts}}})");
+            let id = run_with(&c, &lead, &code, RUN_LIMIT, move |_, _, start| *captured.lock().unwrap() = Some(start)).unwrap();
+            let (provider, _, prompt, _) = started.lock().unwrap().take().unwrap();
+            let st = c.lock();
+            let t = st.thread(&id).unwrap();
+            (provider, t.model.clone(), t.effort.clone(), t.scout, prompt)
+        };
+        let (provider, model, effort, scout, prompt) = go("profile: 'reviewer'");
+        assert_eq!((provider, model.as_str(), effort.as_deref(), scout), (Provider::Codex, "gpt-x", Some("high"), true));
+        assert!(prompt.starts_with("Review only.\n\n") && prompt.ends_with(TASK), "{prompt}");
+        let (provider, model, _, scout, prompt) = go("profile: 'reviewer', provider: 'claude', scout: false");
+        assert_eq!((provider, scout), (Provider::Claude, false));
+        assert_ne!(model, "gpt-x", "a Codex model never lands on Claude");
+        assert!(prompt.starts_with("Review only."), "instructions still apply");
+        assert_eq!(apply_profile(Some(&reviewer), None, None), (Some(Provider::Codex), true));
+        assert_eq!(apply_profile(Some(&reviewer), Some(Provider::Claude), Some(false)), (Some(Provider::Claude), false));
+        assert_eq!(apply_profile(None, None, None), (None, false));
+        let err = run(&c, &lead, "return leo.delegate({task: T, profile: 'nope'})").unwrap_err();
+        assert!(err.contains("unknown profile \"nope\"") && err.contains("reviewer"), "{err}");
     }
 
     #[test]
@@ -1144,7 +1743,7 @@ mod tests {
         let lead = lead_in(&c, &repo);
         let coordination = Coordination::default();
         std::thread::scope(|scope| {
-            let isolated = scope.spawn(|| delegate(&c, &coordination, &lead, TASK, None, None, None, true, false, false));
+            let isolated = scope.spawn(|| delegate(&c, &coordination, &lead, TASK, None, None, None, true, false, false, None));
             let deadline = Instant::now() + Duration::from_secs(5);
             while !ready.exists() {
                 assert!(Instant::now() < deadline, "checkout hook did not start");
@@ -1189,6 +1788,35 @@ mod tests {
         assert_eq!(predict_overlap(&[], &found(&["src/a.rs", "src/b.rs"]), &others).len(), 1, "top-ranked file");
         assert!(predict_overlap(&[], &found(&["src/top.rs", "src/hub.rs"]), &others).is_empty(), "hub-only match");
         assert!(predict_overlap(&named("edit src/a.rs"), &found(&["src/a.rs"]), &[]).is_empty());
+    }
+
+    #[test]
+    fn leo_goal_reads_the_threads_and_its_workers_goals() {
+        let (c, _dir) = core();
+        let repo = repo(&[("a.rs", "fn one() {}\n")]);
+        let lead = lead_in(&c, &repo);
+        let w = worker_of(&c, &lead, &[]);
+        let other = lead_in(&c, &repo);
+        assert_eq!(run(&c, &lead, "return leo.goal()").unwrap(), "null");
+        let goal = Goal { cmd: "bench".into(), max: false, target: Some(350.0), objective: "go faster".into(), history: vec![412.0], fails: 1 };
+        c.edit(&lead, |t| t.harness.goal = Some(goal.clone()));
+        c.edit(&w, |t| t.harness.goal = Some(Goal { cmd: "w".into(), ..goal.clone() }));
+        c.edit(&other, |t| t.harness.goal = Some(goal));
+        let own: Value = serde_json::from_str(&run(&c, &lead, "return leo.goal()").unwrap()).unwrap();
+        assert_eq!(own, json!({"cmd": "bench", "max": false, "target": 350, "objective": "go faster", "history": [412]}), "JS hands whole numbers back as integers");
+        assert_eq!(run(&c, &lead, &format!("return leo.goal('{w}').cmd")).unwrap(), "w");
+        assert!(run(&c, &lead, &format!("try {{ leo.goal('{other}') }} catch (e) {{ return e.message }}")).unwrap().contains("not one of your workers"));
+        assert!(tool_definition(&Settings::default(), false)["description"].as_str().unwrap().contains("goal(id?: string)"));
+    }
+
+    #[test]
+    fn low_first_confidence_adds_verify_to_the_suggestion() {
+        let mut r = json!({"confidence": [40, 90], "suggestion": "add an acceptance check"});
+        add_suggestion(&mut r, "verify");
+        assert_eq!(r["suggestion"], "add an acceptance check; verify");
+        let mut bare = json!({});
+        add_suggestion(&mut bare, "verify");
+        assert_eq!(bare["suggestion"], "verify");
     }
 
     #[test]
@@ -1243,6 +1871,101 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_of_a_failed_task_runs_one_tier_up() {
+        let retry = format!("Retry: {TASK} Then fix the failure.");
+        assert_eq!(word_overlap(&retry, TASK), 1.0);
+        assert_eq!(word_overlap("Write a changelog entry for the release notes and publish the package", TASK), 0.0);
+        let prior = |tier: &str| vec![(tier.to_string(), TASK.to_string())];
+        assert_eq!(escalate("medium", &retry, &prior("medium")), Some("large"));
+        assert_eq!(escalate("small", &retry, &prior("small")), Some("medium"));
+        assert_eq!(escalate("medium", &retry, &prior("large")), Some("large"), "large is the ceiling");
+        assert_eq!(escalate("medium", &retry, &prior("small")), None, "never below what the task text suggests");
+        assert_eq!(escalate("medium", "Write a changelog entry for the release notes and publish the package", &prior("medium")), None);
+        assert_eq!(escalate("medium", &retry, &[]), None);
+    }
+
+    #[test]
+    fn only_spiked_or_non_transient_failures_count_as_prior_workers() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let worker = |tier: &str, status: Status, notice: &str, spiked: bool| {
+            let w = worker_of(&c, &lead, &[]);
+            let (tier, notice) = (tier.to_string(), notice.to_string());
+            c.edit(&w, |t| {
+                t.tier = Some(tier);
+                t.status = status;
+                t.harness.task = TASK.into();
+                t.harness.spiked = spiked;
+                if !notice.is_empty() {
+                    t.items.push(Item::new(Kind::Notice, notice));
+                }
+            });
+        };
+        worker("small", Status::Failed, "API Error: 400 invalid request", false);
+        worker("medium", Status::Failed, "API Error: 529 overloaded", false);
+        worker("medium", Status::Idle, "", false);
+        worker("large", Status::Running, "", true);
+        worker("medium", Status::Idle, "", true);
+        let prior = prior_workers(&c.lock(), &lead);
+        let mut tiers: Vec<_> = prior.iter().map(|(tier, task)| (tier.as_str(), task.as_str())).collect();
+        tiers.sort();
+        assert_eq!(tiers, [("medium", TASK), ("small", TASK)], "a failed 400 and a spiked finish, not an overload, a clean finish or a running worker");
+    }
+
+    #[test]
+    fn the_acceptance_lint_reads_check_and_acceptance_lines() {
+        assert_eq!(check_line("Fix it.\nAcceptance: cargo test passes"), Some("Acceptance: cargo test passes"));
+        assert_eq!(check_line("Fix it.\n  - check: the build is green"), Some("check: the build is green"));
+        assert_eq!(check_line("- ACCEPTANCE: ok"), Some("ACCEPTANCE: ok"));
+        for task in ["Please check: nothing", "Checkpoint: x", "acceptance criteria are vague", "éé: x", ""] {
+            assert_eq!(check_line(task), None, "{task}");
+        }
+        let both = worker_note(Some("Check: x"), false).unwrap();
+        assert!(both.starts_with("Your acceptance check: Check: x\n") && both.contains("`confidence: N` (0-100)"));
+        assert!(!worker_note(Some("Check: x"), true).unwrap().contains("confidence"));
+        assert_eq!(worker_note(None, true), None);
+    }
+
+    #[test]
+    fn workers_stay_at_or_below_the_lead_model() {
+        use Provider::*;
+        assert_eq!(lead_rank(Claude, "claude-sonnet-5-5"), Some(1));
+        assert_eq!(lead_rank(Claude, "claude-opus-5-5[1m]"), Some(2));
+        assert_eq!((lead_rank(Claude, "claude-fable-5-2"), lead_rank(Claude, "haiku")), (Some(3), Some(0)));
+        assert_eq!((lead_rank(Claude, "default"), lead_rank(Codex, "default")), (None, None));
+        assert_eq!(lead_rank(Codex, "astra-1"), Some(2));
+        let sonnet = Some(1);
+        assert_eq!(cap_tier("large", sonnet, false), Some("medium"), "a Sonnet lead gets no Opus worker");
+        assert_eq!(cap_tier("large", sonnet, true), None, "a read-only scout may advise one tier up");
+        assert_eq!(cap_tier("medium", sonnet, false), None);
+        assert_eq!(cap_tier("large", Some(0), true), Some("medium"));
+        assert_eq!(cap_tier("large", None, false), None, "unknown lead model: no cap");
+    }
+
+    #[test]
+    fn worker_profiles_respect_the_lead_and_share_one_advisor_slot() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        c.edit(&lead, |t| t.model = "claude-sonnet-5-5".into());
+        c.update(|st| {
+            st.settings.max_workers = 5;
+            st.settings.profiles = [("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-2")]
+                .into_iter()
+                .map(|(name, model)| Profile { name: name.into(), model: Some(model.into()), ..Profile::default() })
+                .collect();
+        });
+        let model = |profile: &str, scout: bool| {
+            let code = format!("return leo.delegate({{task: '{TASK}', tier: 'medium', pack: false, profile: '{profile}', scout: {scout}}})");
+            let id = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
+            c.lock().thread(&id).unwrap().model.clone()
+        };
+        assert_eq!(model("opus", false), "claude-sonnet-5-5");
+        assert_eq!(model("fable", true), "claude-sonnet-5-5");
+        assert_eq!(model("opus", true), "claude-opus-5-5");
+        assert_eq!(model("opus", true), "claude-sonnet-5-5");
+    }
+
+    #[test]
     fn send_reaches_only_your_own_workers() {
         let (c, _dir) = core();
         let (lead, other) = (parent(&c, 0), parent(&c, 0));
@@ -1257,28 +1980,21 @@ mod tests {
     }
 
     #[test]
-    fn claude_config_carries_leo_and_the_code_graph_independently() {
+    fn claude_config_holds_leo() {
         let leo = json!({"type": "http"});
-        let graph = json!({"command": "codegraph", "args": ["serve", "--mcp"]});
-        let both = claude_mcp_json(Some(leo.clone()), Some(graph.clone()));
-        assert_eq!(both["mcpServers"], json!({"leo": leo, "codegraph": graph}));
-        assert_eq!(claude_mcp_json(None, Some(graph.clone()))["mcpServers"], json!({"codegraph": graph}));
-        assert_eq!(claude_mcp_json(Some(leo.clone()), None)["mcpServers"], json!({"leo": leo}));
+        assert_eq!(claude_mcp_json(leo.clone())["mcpServers"], json!({"leo": leo}));
     }
 
     #[test]
-    fn worker_config_file_holds_only_the_code_graph() {
+    fn lead_config_file_gets_a_fresh_token_per_spawn() {
         let (c, _dir) = core();
         let dir = TestDir::new();
         start(&c, dir.0.clone()).unwrap();
-        let graph = json!({"command": "codegraph", "args": []});
-        let text = |leo| std::fs::read_to_string(c.mcp.get().unwrap().claude_config_file("w", leo, Some(graph.clone())).unwrap()).unwrap();
-        let worker: Value = serde_json::from_str(&text(false)).unwrap();
-        assert_eq!(worker["mcpServers"], json!({"codegraph": graph}));
-        let lead: Value = serde_json::from_str(&text(true)).unwrap();
+        let text = || std::fs::read_to_string(c.mcp.get().unwrap().claude_config_file("w").unwrap()).unwrap();
+        let lead: Value = serde_json::from_str(&text()).unwrap();
         let first = lead["mcpServers"]["leo"]["headers"]["Authorization"].as_str().unwrap().to_string();
         assert!(first.starts_with("Bearer "));
-        let again: Value = serde_json::from_str(&text(true)).unwrap();
+        let again: Value = serde_json::from_str(&text()).unwrap();
         let second = again["mcpServers"]["leo"]["headers"]["Authorization"].as_str().unwrap();
         let endpoint = c.mcp.get().unwrap();
         assert!(first != second && endpoint.thread_for(Some(&first)).is_none(), "a respawn must retire the earlier token");
@@ -1607,7 +2323,7 @@ mod tests {
         let (c, _dir) = core();
         let dir = TestDir::new();
         start(&c, dir.0.clone()).unwrap();
-        let path = c.mcp.get().unwrap().claude_config_file("t1", true, None).unwrap();
+        let path = c.mcp.get().unwrap().claude_config_file("t1").unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);

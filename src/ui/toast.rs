@@ -1,6 +1,6 @@
 use super::*;
 
-const ENTRANCE: Duration = Duration::from_millis(200);
+const ENTRANCE: Duration = Duration::from_millis(180);
 
 pub(super) struct Toast {
     text: String,
@@ -44,17 +44,17 @@ impl App {
             .fade_in(false)
             .show(ctx, |ui| {
                 for (index, toast) in self.toasts.iter().enumerate() {
-                    let progress = (now.duration_since(toast.born).as_secs_f32() / ENTRANCE.as_secs_f32()).min(1.0);
+                    let progress = (toast.born.elapsed().as_secs_f32() / ENTRANCE.as_secs_f32()).min(1.0);
                     if progress < 1.0 {
                         ctx.request_repaint();
                     }
                     ctx.request_repaint_after(toast.expires() - now);
 
-                    let rise = (16.0 * progress).round() as i8;
+                    let rise = (6.0 * progress).round() as i8;
                     ui.scope(|ui| {
                         ui.set_opacity(progress);
                         card(p().raised)
-                            .outer_margin(Margin { top: rise, bottom: 16 - rise, ..Margin::ZERO })
+                            .outer_margin(Margin { top: 16 - rise, bottom: rise, ..Margin::ZERO })
                             .shadow(pop())
                             .show(ui, |ui| {
                                 let text = egui::Label::new(RichText::new(&toast.text).color(p().text)).truncate();

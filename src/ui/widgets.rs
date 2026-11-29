@@ -86,10 +86,12 @@ pub(super) fn status_color(t: &Thread) -> Color32 {
 }
 
 pub(super) fn keycap(ui: &mut Ui, s: &str) {
-    let galley = ui.painter().layout_no_wrap(s.to_string(), medium(12.0), p().muted);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(galley.size().x + 12.0, 20.0), Sense::hover());
-    ui.painter().rect_stroke(rect, 6, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p().muted);
+    let galley = ui.painter().layout_no_wrap(s.to_string(), medium(12.0), p().faint);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(12.0, 4.0), Sense::hover());
+    ui.painter().rect_stroke(rect, 5, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+    // Centre the ink, not the line box: symbols from fallback fonts sit high or low in it.
+    let pos = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.mesh_bounds.center().y);
+    ui.painter().galley(pos, galley, p().faint);
 }
 
 /// 12400 -> "12.4k", 310000 -> "310k", 1_500_000 -> "1.5M".
@@ -135,13 +137,8 @@ pub(super) fn row(ui: &mut Ui, label: &str, selected: bool, indent: f32, content
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, resp.enabled(), selected, label));
-    let bg = if selected {
-        p().soft()
-    } else if resp.hovered() {
-        p().wash
-    } else {
-        Color32::TRANSPARENT
-    };
+    let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+    let bg = if selected || resp.is_pointer_button_down_on() { p().soft() } else { p().wash.gamma_multiply(hover) };
     ui.painter().rect_filled(rect, 8, bg);
     if resp.has_focus() {
         ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
@@ -307,6 +304,50 @@ pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
     });
 }
 
+/// A 4px meter: hairline track, muted fill, the bad colour from 90%.
+pub(super) fn usage_bar(ui: &Ui, rect: egui::Rect, percent: f64) {
+    ui.painter().rect_filled(rect, 2, p().line);
+    if percent > 0.0 {
+        let fill = rect.with_max_x(rect.left() + rect.width() * (percent.min(100.0) / 100.0) as f32);
+        ui.painter().rect_filled(fill, 2, if percent >= 90.0 { p().bad } else { p().muted });
+    }
+}
+
+/// The plan windows a provider last reported: (short label, percent used, reset time).
+pub(super) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, Option<i64>)> {
+    // A window whose reset has passed is empty until the provider reports again.
+    let now = crate::core::unix_now();
+    let fresh = |used: f64, reset: Option<i64>| if reset.is_some_and(|at| at <= now) { 0.0 } else { used };
+    match provider {
+        Provider::Claude => st
+            .claude_limits
+            .iter()
+            .map(|(name, used, reset)| {
+                let label = match name.as_str() {
+                    "five_hour" => "5h".to_string(),
+                    "seven_day" => "7d".to_string(),
+                    "" => "plan".to_string(),
+                    other => other.replace('_', " "),
+                };
+                (label, fresh(*used, *reset), *reset)
+            })
+            .collect(),
+        Provider::Codex => st
+            .codex_limits
+            .iter()
+            .map(|l| {
+                let label = match l.window_mins {
+                    Some(300) => "5h".to_string(),
+                    Some(10080) => "7d".to_string(),
+                    Some(n) => format!("{n}m"),
+                    None => "plan".to_string(),
+                };
+                (label, fresh(l.used_percent, l.resets_at), l.resets_at)
+            })
+            .collect(),
+    }
+}
+
 pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).color(p().page))
         .fill(p().text)
@@ -316,7 +357,10 @@ pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
 
 pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, on: bool) -> egui::Response {
     let b = egui::Button::new((ico(glyph).color(p().muted), RichText::new(text).color(p().text)))
-        .fill(if on { p().soft() } else { Color32::TRANSPARENT })
-        .stroke(Stroke::NONE);
-    ui.add(b)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(8))
+        .min_size(egui::vec2(0.0, 28.0))
+        .frame_when_inactive(on);
+    // A fill override would also hide hover and press, so only the on state sets one.
+    ui.add(if on { b.fill(p().soft()) } else { b })
 }

@@ -35,6 +35,7 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘K", "Command palette"),
     ("⌘B", "Toggle sidebar"),
     ("⌘F", "Filter threads and projects"),
+    ("⇧⌘F", "Find in this thread"),
     ("Ctrl+Tab", "Next thread"),
     ("Ctrl+Shift+Tab", "Previous thread"),
     ("⌘/", "Toggle shortcuts"),
@@ -73,9 +74,16 @@ pub struct App {
     thread: Option<String>,
     /// ⌘N was pressed and nothing is selected yet; selecting or sending clears it.
     composing: bool,
+    /// The next new thread gets its own git worktree and branch.
+    worktree: bool,
     /// ⌃O: thinking rows and expanded tool output. Per session, not a setting.
     details: bool,
     draft: String,
+    /// Unsent drafts of the other threads (`None` is the new-thread composer); `draft` belongs to `draft_owner`.
+    drafts: HashMap<Option<String>, String>,
+    draft_owner: Option<String>,
+    /// Large pastes shown as chips in the draft, chip text to full text; expanded on send.
+    pastes: HashMap<String, String>,
     provider: Provider,
     model: String,
     effort: String,
@@ -98,7 +106,6 @@ pub struct App {
     changes_job: Option<(String, Job<Result<Vec<FileChange>, String>>)>,
     git_job: Option<(String, Option<String>, Job<Result<String, String>>)>,
     providers: Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>,
-    codegraph_installed: Option<Job<bool>>,
     terminal_cmd: Option<String>,
     focus_composer: bool,
     escape_text_edit: Option<egui::Id>,
@@ -111,6 +118,8 @@ pub struct App {
     focused: Option<(u64, Thread)>,
     transcript_loads: HashMap<String, Job<()>>,
     child_lines: HashMap<String, thread::ChildLine>,
+    /// ⇧⌘F: the open find-in-thread bar.
+    find: Option<thread::Find>,
     /// Active or recently finished workers of the focused lead that edited the same files.
     overlaps: Vec<thread::Overlap>,
     shot_image: Option<Arc<egui::ColorImage>>,
@@ -135,6 +144,12 @@ pub struct App {
     diag: Diag,
 }
 
+/// `fox-1a2b` from the thread's animal name and id: a readable, unique branch name.
+fn worktree_name(name: &str, id: &str) -> String {
+    let word: String = name.split_whitespace().last().unwrap_or("thread").chars().filter(char::is_ascii_alphanumeric).collect();
+    format!("{}-{}", if word.is_empty() { "thread" } else { &word }, &id[..id.len().min(4)])
+}
+
 impl App {
     pub fn new(core: Arc<Core>, lock: std::fs::File, restart: Arc<Mutex<Option<PathBuf>>>) -> Self {
         let st = core.lock();
@@ -147,10 +162,14 @@ impl App {
             core,
             _lock: lock,
             project,
+            draft_owner: thread.clone(),
             thread,
             composing: false,
+            worktree: false,
             details: false,
             draft: String::new(),
+            drafts: Default::default(),
+            pastes: Default::default(),
             provider: settings.provider(),
             model: settings.model.clone(),
             effort: settings.effort.clone(),
@@ -171,7 +190,6 @@ impl App {
             changes_job: None,
             git_job: None,
             providers: Default::default(),
-            codegraph_installed: None,
             terminal_cmd: None,
             focus_composer: true,
             escape_text_edit: None,
@@ -183,6 +201,7 @@ impl App {
             focused: None,
             transcript_loads: HashMap::new(),
             child_lines: HashMap::new(),
+            find: None,
             overlaps: Vec::new(),
             shot_image: None,
             shot_write: None,
@@ -229,12 +248,32 @@ impl App {
     fn new_thread(&mut self) {
         self.thread = None;
         self.composing = true;
-        self.draft.clear();
         self.focus_composer = true;
     }
 
+    /// Drafts follow their thread: the text of the thread just left is kept, the one shown now comes back.
+    fn sync_draft(&mut self) {
+        if self.thread == self.draft_owner {
+            return;
+        }
+        let text = std::mem::take(&mut self.draft);
+        if !text.is_empty() {
+            self.drafts.insert(self.draft_owner.take(), text);
+        }
+        self.draft = self.drafts.remove(&self.thread).unwrap_or_default();
+        self.draft_owner = self.thread.clone();
+    }
+
+    fn clear_draft(&mut self) {
+        let draft = std::mem::take(&mut self.draft);
+        self.pastes.retain(|chip, _| !draft.contains(chip.as_str()));
+    }
+
     fn send(&mut self) {
-        let text = self.draft.trim().to_string();
+        if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return;
+        }
+        let text = composer::expand_pastes(self.draft.trim(), &self.pastes);
         if text.is_empty() && !composer::has_images() {
             return;
         }
@@ -242,6 +281,17 @@ impl App {
         if self.thread.as_deref().is_some_and(|id| self.transcript_unloaded(id)) {
             return;
         }
+        // leo's own commands run here and never reach the agent.
+        let command = text.strip_prefix('/').map(|t| t.split_once(char::is_whitespace).unwrap_or((t, "")));
+        if let Some((name, arg)) = command.filter(|(name, _)| crate::skills::LEO_COMMANDS.iter().any(|(n, _)| n == name)) {
+            match self.thread.clone() {
+                Some(id) => self.leo_command(&id, name, arg.trim()),
+                None => self.toast("Start a thread first, then use /".to_string() + name),
+            }
+            self.clear_draft();
+            return;
+        }
+        let fresh = self.thread.is_none();
         let id = match &self.thread {
             Some(t) => t.clone(),
             None => {
@@ -252,22 +302,55 @@ impl App {
                 t
             }
         };
-        self.core.send_with(&id, &text, composer::take_images());
-        self.draft.clear();
+        let images = composer::take_images();
+        if fresh && self.worktree {
+            // A worktree per session lets several run side by side; git runs off the UI thread. The turn
+            // starts now, so the message shows and later sends queue behind it instead of racing ahead.
+            let (core, repo) = (self.core.clone(), self.core.lock().project(&project).map(|p| p.path.clone()).unwrap_or_default());
+            let name = worktree_name(&self.core.lock().thread(&id).map(|t| t.name.clone()).unwrap_or_default(), &id);
+            let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            let start = self.core.prepare_send(&id, &text, images);
+            std::thread::spawn(move || {
+                match crate::git::add_worktree(&repo, &name) {
+                    Ok((path, _)) => core.edit(&id, |t| t.cwd = Some(path)),
+                    Err(e) => core.edit(&id, |t| t.items.push(Item::new(Kind::Notice, format!("No worktree ({e}); working in the project folder")))),
+                }
+                if let Some(start) = start {
+                    core.launch_turn(&id, start);
+                }
+            });
+        } else {
+            self.core.send_with(&id, &text, images);
+        }
+        self.clear_draft();
         self.focus_composer = true;
+    }
+
+    fn leo_command(&mut self, id: &str, name: &str, arg: &str) {
+        match name {
+            "leo:goal" => self.core.set_goal(id, arg),
+            "leo:until" => self.core.set_until(id, arg),
+            "leo:review" => self.core.review(id, arg),
+            "leo:btw" => {
+                if let Some(side) = self.core.side_question(id, arg) {
+                    self.thread = Some(side);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Deliver the draft into the running turn now; the draft stays if that fails.
     fn steer(&mut self) {
-        if composer::has_images() {
+        if composer::has_images() || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             self.send();
             return;
         }
-        let text = self.draft.trim().to_string();
+        let text = composer::expand_pastes(self.draft.trim(), &self.pastes);
         let Some(id) = self.thread.clone().filter(|_| !text.is_empty()) else { return };
         match self.core.steer(&id, &text) {
             Ok(()) => {
-                self.draft.clear();
+                self.clear_draft();
                 self.focus_composer = true;
             }
             Err(e) => self.toast(e),
@@ -304,6 +387,10 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::B))) {
             self.sidebar_hidden = !self.sidebar_hidden;
         }
+        // Before ⌘F, which also matches while Shift is held.
+        if !self.show_settings && self.thread.is_some() && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::F))) {
+            self.find.get_or_insert_with(Default::default).focused = false;
+        }
         if !self.show_settings && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::F))) {
             self.sidebar_hidden = false;
             ctx.memory_mut(|m| m.request_focus(egui::Id::new(sidebar::FILTER_EDIT)));
@@ -324,6 +411,7 @@ impl App {
             || self.cancel_diff_draft(ctx)
             || composer::menu_open(ctx)
             || (!self.show_settings && !self.sidebar_hidden && self.sidebar_wants_escape(ctx))
+            || self.find.is_some()
             || self.escape_text_edit.is_some();
         let (n, o, d, j, tick, enter, esc) = ctx.input_mut(|i| {
             (
@@ -603,6 +691,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let theme = self.core.lock().settings.theme.clone();
         crate::theme::follow_system(&ctx, &theme);
+        self.sync_draft();
         let was_settings = self.show_settings;
         let stop_shortcut = self.shortcuts(ui);
         self.palette_ui(&ctx);
@@ -623,7 +712,6 @@ impl eframe::App for App {
         }
         if self.show_settings && !was_settings {
             self.providers = Default::default();
-            self.codegraph_installed = None;
             check_providers(&self.providers, &ctx);
         }
         if let Some(text) = self.diag.take_copy() {
@@ -648,11 +736,38 @@ impl eframe::App for App {
             self.shortcuts_overlay(&ctx);
         }
         self.draw_toasts(&ctx);
+        if self.thread != self.draft_owner {
+            ctx.request_repaint();
+        }
         if self.show_changes != was_changes {
             ctx.request_repaint();
         }
         if self.first_frame {
             self.first_frame = false;
+            let paste_ctx = ctx.clone();
+            let data_dir = crate::store::Store::default_dir();
+            crate::mac::watch_paste(move |pasted| {
+                if !paste_ctx.memory(|m| m.has_focus(composer::draft_id())) {
+                    return false;
+                }
+                match pasted {
+                    crate::mac::Pasted::File(path) => composer::paste_file(path),
+                    crate::mac::Pasted::Image(bytes) => {
+                        let (ctx, dir) = (paste_ctx.clone(), data_dir.clone());
+                        composer::PASTING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::spawn(move || {
+                            match crate::store::Store::save_attachment(&dir, &bytes) {
+                                Ok(path) => composer::add_image(path),
+                                Err(err) => eprintln!("leo: could not save pasted image: {err}"),
+                            }
+                            composer::PASTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            ctx.request_repaint();
+                        });
+                    }
+                }
+                paste_ctx.request_repaint();
+                true
+            });
             if update::enabled() {
                 ctx.request_repaint();
             }
@@ -745,6 +860,9 @@ fn focused_text_edit(ctx: &egui::Context) -> Option<egui::Id> {
 }
 
 fn notify(title: &str, body: &str) {
+    if crate::mac::notify(title, body) {
+        return;
+    }
     let esc = |t: &str| t.replace('\\', "").replace('"', "'");
     let script = format!("display notification \"{}\" with title \"leo\" subtitle \"{}\"", esc(body), esc(title));
     std::thread::spawn(move || {
@@ -836,6 +954,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_names_are_branch_safe() {
+        assert_eq!(worktree_name("🦊 fox", "1a2b3c"), "fox-1a2b");
+        assert_eq!(worktree_name("🐝", "9f"), "thread-9f");
+    }
 
     #[test]
     fn shortcut_chords_are_unique() {

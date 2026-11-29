@@ -1,11 +1,48 @@
 use super::*;
 
+/// A pending undo: the file count being computed, and when it arrived (the confirm expires from then).
+type UndoAsk = (Job<Result<usize, String>>, Option<f64>);
+
 #[derive(Default)]
 pub(super) struct ChildLine {
     line: String,
     rev: Option<u64>,
     last_request: Option<Instant>,
     job: Option<(u64, Job<String>)>,
+}
+
+/// The find-in-thread bar: the query, the current match, and whether its field has taken focus yet.
+#[derive(Default)]
+pub(super) struct Find {
+    query: String,
+    at: usize,
+    pub(super) focused: bool,
+}
+
+const FIND_EDIT: &str = "thread-find-edit";
+/// Temp data: (item id, frames spent scrolling) while a match is being scrolled to.
+const FIND_JUMP: &str = "thread-find-jump";
+/// Temp data: (item id, time) of the match to flash.
+const FIND_HIT: &str = "thread-find-hit";
+const FIND_FLASH: f64 = 1.5;
+
+/// Positions in `texts` that contain `query`, ignoring case; none for an empty query.
+fn find_matches<'a>(texts: impl Iterator<Item = &'a str>, query: &str) -> Vec<usize> {
+    let query = query.to_lowercase();
+    if query.is_empty() {
+        return vec![];
+    }
+    texts.enumerate().filter(|(_, text)| text.to_lowercase().contains(&query)).map(|(i, _)| i).collect()
+}
+
+/// The match after `at` (before it when `back`) among `len`, wrapping at both ends.
+fn find_step(at: usize, len: usize, back: bool) -> usize {
+    let at = at.min(len.saturating_sub(1));
+    match (len, back) {
+        (0, _) => 0,
+        (_, true) => (at + len - 1) % len,
+        (_, false) => (at + 1) % len,
+    }
 }
 
 impl App {
@@ -85,6 +122,7 @@ impl App {
             self.md = Default::default();
             self.expanded.clear();
             self.child_lines.clear();
+            self.find = None;
             self.shown = self.thread.clone();
             // Items already on screen when a thread opens do not fade in.
             let now = ui.input(|i| i.time);
@@ -110,6 +148,7 @@ impl App {
         let thread = focused.as_ref().map(|(_, t)| t);
         self.overlaps = thread.map_or_else(Vec::new, |t| overlaps(&self.core.lock(), &t.id));
         self.header(ui, thread);
+        self.find_bar(ui, thread);
         let available = ui.available_rect_before_wrap();
         let composer = egui::Panel::bottom("composer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {
             ui.set_max_height(available.height());
@@ -121,12 +160,8 @@ impl App {
         let thread_id = thread.map(|t| t.id.as_str());
         let jump_id = ui.make_persistent_id(("jump-to-latest", thread_id));
         let jump = ui.data(|d| d.get_temp::<bool>(jump_id)).unwrap_or(false);
-        let scroll = egui::ScrollArea::vertical()
-            .id_salt(("transcript", thread_id))
-            .min_scrolled_height(0.0)
-            .auto_shrink(false)
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
+        let area = egui::ScrollArea::vertical().id_salt(("transcript", thread_id)).min_scrolled_height(0.0).auto_shrink(false).stick_to_bottom(true);
+        let scroll = area.show(ui, |ui| {
                 column(ui, |ui| {
                     ui.add_space(24.0);
                     match thread {
@@ -135,13 +170,28 @@ impl App {
                         _ => self.empty_state(ui),
                     }
                     ui.add_space(16.0);
+                    if jump {
+                        // Scroll to the real end of this frame's layout; rows measured on the way grow it, so the
+                        // flag stays until the bottom holds (checked below).
+                        ui.scroll_to_cursor_animation(Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
+                    }
                 });
-                if jump {
-                    ui.data_mut(|d| d.remove::<bool>(jump_id));
-                    ui.scroll_to_cursor(Some(Align::Max));
-                }
             });
         let viewport = scroll.inner_rect;
+        if jump {
+            if scroll.content_size.y - viewport.height() - scroll.state.offset.y <= 2.0 {
+                ui.data_mut(|d| d.remove::<bool>(jump_id));
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+        // Stick-to-bottom and clamping move the offset after this frame was drawn at the old one; when the content
+        // changed size, draw once more, or a shrink leaves the view blank until the next input.
+        let size_id = ui.make_persistent_id(("transcript-size", thread_id));
+        if ui.data(|d| d.get_temp::<f32>(size_id)) != Some(scroll.content_size.y) {
+            ui.data_mut(|d| d.insert_temp(size_id, scroll.content_size.y));
+            ui.ctx().request_repaint();
+        }
         if thread.is_some() && viewport.height() >= 36.0 && scroll.content_size.y - viewport.height() - scroll.state.offset.y > 2.0 {
             let size = egui::vec2(viewport.width().min(126.0), 26.0);
             let rect = egui::Rect::from_center_size(viewport.center_bottom() - egui::vec2(0.0, 22.0), size);
@@ -156,6 +206,63 @@ impl App {
         }
         if self.focused.is_none() {
             self.focused = focused;
+        }
+    }
+
+    /// The ⇧⌘F bar under the header: the match count, and Enter or ↓ / ↑ to step. A step asks `transcript` to scroll there.
+    fn find_bar(&mut self, ui: &mut Ui, t: Option<&Thread>) {
+        let details = self.details;
+        let (Some(find), Some(t)) = (self.find.as_mut(), t) else { return };
+        let shown: Vec<&Item> = t.items.iter().filter(|i| details || i.kind != Kind::Thinking).collect();
+        let (mut close, mut step) = (false, None);
+        Frame::new().inner_margin(Margin::symmetric(20, 4)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(ico(icon::MAGNIFYING_GLASS).color(p().muted));
+                let edit = ui.add(egui::TextEdit::singleline(&mut find.query).id(egui::Id::new(FIND_EDIT)).hint_text("Find in thread").desired_width(220.0));
+                if !find.focused {
+                    edit.request_focus();
+                    find.focused = true;
+                }
+                let hits = find_matches(shown.iter().map(|i| i.text.as_str()), &find.query);
+                let (enter, up, down) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
+                if edit.changed() {
+                    find.at = 0;
+                    step = Some(0);
+                } else if edit.lost_focus() && enter {
+                    edit.request_focus();
+                    step = Some(find_step(find.at, hits.len(), ui.input(|i| i.modifiers.shift)));
+                } else if edit.has_focus() && (up || down) {
+                    step = Some(find_step(find.at, hits.len(), up));
+                }
+                if let Some(at) = step {
+                    find.at = at;
+                }
+                let label = match (find.query.is_empty(), hits.len()) {
+                    (true, _) => String::new(),
+                    (false, 0) => "No matches".into(),
+                    (false, n) => format!("{}/{n}", find.at.min(n - 1) + 1),
+                };
+                ui.label(tag(&label));
+                if ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false)).on_hover_text("Close, esc").clicked() {
+                    close = true;
+                }
+                // Looked up after the edit, so a changed query is searched this frame.
+                if let (Some(_), Some(&hit)) = (step, hits.get(find.at.min(hits.len().saturating_sub(1)))) {
+                    let now = ui.input(|i| i.time);
+                    ui.data_mut(|d| {
+                        d.insert_temp(egui::Id::new(FIND_JUMP), (shown[hit].id.clone(), 0u8));
+                        d.insert_temp(egui::Id::new(FIND_HIT), (shown[hit].id.clone(), now));
+                    });
+                    ui.ctx().request_repaint();
+                }
+            });
+        });
+        let escape = ui.input(|i| i.events.iter().any(first_escape)) && !egui::Popup::is_any_open(ui.ctx());
+        if escape {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        }
+        if close || escape {
+            self.find = None;
         }
     }
 
@@ -190,6 +297,9 @@ impl App {
     pub(super) fn header(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         let item_spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
+        let bar = egui::Rect::from_min_size(ui.available_rect_before_wrap().min, egui::vec2(ui.available_width(), 52.0));
+        let resp = ui.interact(bar, ui.id().with("top-bar"), Sense::click_and_drag());
+        window_drag(ui, &resp);
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
@@ -216,6 +326,13 @@ impl App {
                     if self.details {
                         ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text("⌃O to turn off");
                     }
+                    if t.is_some_and(|t| t.scout && t.parent.is_none()) {
+                        ui.add(egui::Label::new(tag("Plan")).truncate()).on_hover_text("Plan mode: read-only until you turn it off");
+                    }
+                    if let Some((g, measuring)) = t.and_then(|t| Some((t.harness.goal.as_ref()?, t.harness.measuring))) {
+                        let target = g.target.map_or("no target".to_string(), |v| format!("target {v}"));
+                        ui.add(egui::Label::new(tag(&goal_chip(g, measuring))).truncate()).on_hover_text(format!("{} · {target}", g.cmd));
+                    }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         let width = ui.available_width();
                         let gap = ui.spacing().item_spacing.x;
@@ -224,9 +341,8 @@ impl App {
                             let model = model_label(&self.core.lock(), &t.model);
                             format!("{model} · {}", effort_label(t.effort.as_deref().unwrap_or("default")))
                         });
-                        let usage = t.map(|t| self.core.lock().usage_with_workers(&t.id)).unwrap_or_default();
-                        let total = usage.input + usage.cached + usage.output;
-                        let tokens = (total > 0).then(|| format!("· {} tokens", compact(total)));
+                        let context = t.map(|t| 100.0 * t.context_tokens as f64 / t.effective_context_window() as f64);
+                        let percent = context.map(|pct| format!("{pct:.0}%"));
                         let swarm = t
                             .and_then(|t| self.core.workers_settled(&t.id))
                             .filter(|(done, total)| done < total)
@@ -235,24 +351,20 @@ impl App {
                             1 => "1 overlap".to_string(),
                             n => format!("{n} overlaps"),
                         });
-                        let context = t.filter(|t| t.context_tokens > 0).map(|t| format!("· {} context", compact(t.context_tokens)));
                         let model_width = model.as_deref().map_or(0.0, |s| tag_width(s) + 13.0 + 2.0 * gap);
-                        let tokens_width = tokens.as_deref().map_or(0.0, |s| tag_width(s) + gap);
-                        let context_width = context.as_deref().map_or(0.0, |s| tag_width(s) + gap);
+                        let usage_width = percent.as_deref().map_or(0.0, |s| 48.0 + tag_width(s) + 2.0 * gap);
                         let swarm_width = swarm.as_deref().map_or(0.0, |s| tag_width(s) + gap) + overlap.as_deref().map_or(0.0, |s| tag_width(s) + gap);
                         let min_title_width = 140.0;
-                        // Whole tags drop in this order, never to an ellipsis: context, tokens, swarm and overlap, model.
+                        // Drop usage first, then swarm and overlap, then model.
                         let fits = |used: f32| width - used >= min_title_width;
                         let show_model = fits(model_width);
                         let show_swarm = show_model && fits(model_width + swarm_width);
-                        let show_tokens = show_swarm && fits(model_width + swarm_width + tokens_width);
-                        let show_context = show_tokens && fits(model_width + swarm_width + tokens_width + context_width);
+                        let show_usage = show_swarm && fits(model_width + swarm_width + usage_width);
                         let show_overlap = show_swarm;
                         let title_width = (width
                             - if show_model { model_width } else { 0.0 }
                             - if show_swarm { swarm_width } else { 0.0 }
-                            - if show_tokens { tokens_width } else { 0.0 }
-                            - if show_context { context_width } else { 0.0 })
+                            - if show_usage { usage_width } else { 0.0 })
                         .max(min_title_width)
                         .min(width);
                         ui.allocate_ui(egui::vec2(title_width, ui.spacing().interact_size.y), |ui| {
@@ -280,18 +392,8 @@ impl App {
                                     .collect();
                                 ui.add(egui::Label::new(tag(&overlap).color(p().bad)).truncate()).on_hover_text(pairs.join("\n"));
                             }
-                            if let Some(tokens) = tokens.filter(|_| show_tokens) {
-                                let u = &usage;
-                                ui.add(egui::Label::new(tag(&tokens)).truncate()).on_hover_text(format!(
-                                    "Billed for this thread incl. workers: {} in, {} read from cache, {} out over {} turns",
-                                    compact(u.input),
-                                    compact(u.cached),
-                                    compact(u.output),
-                                    u.turns
-                                ));
-                            }
-                            if let Some(context) = context.filter(|_| show_context) {
-                                ui.add(egui::Label::new(tag(&context)).truncate()).on_hover_text("Prompt size of the latest model call");
+                            if show_usage && let (Some(pct), Some(label)) = (context, percent) {
+                                self.usage_popover(ui, t, pct, label);
                             }
                         }
                     });
@@ -299,15 +401,62 @@ impl App {
             });
         });
         let r = ui.cursor();
-        let bar = egui::Rect::from_min_max(egui::pos2(r.min.x, r.min.y - 52.0), egui::pos2(r.max.x, r.min.y));
-        let resp = ui.interact(bar, ui.id().with("top-bar"), Sense::click_and_drag());
-        window_drag(ui, &resp);
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
         ui.add_space(8.0);
         ui.spacing_mut().item_spacing.y = item_spacing;
     }
 
+    fn usage_popover(&self, ui: &mut Ui, t: &Thread, percent: f64, label: String) {
+        let galley = ui.painter().layout_no_wrap(label.clone(), mono(12.0), p().faint);
+        let gap = ui.spacing().item_spacing.x;
+        let size = egui::vec2(48.0 + gap + galley.size().x, ui.spacing().interact_size.y);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), format!("Usage, {label} context")));
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(rect.expand(2.0), 4, p().soft());
+        }
+        let bar = egui::Rect::from_min_size(egui::pos2(rect.left(), rect.center().y - 2.0), egui::vec2(48.0, 4.0));
+        usage_bar(ui, bar, percent);
+        ui.painter().galley(egui::pos2(bar.right() + gap, rect.center().y - galley.size().y / 2.0), galley, p().faint);
+
+        egui::Popup::from_toggle_button_response(&response)
+            .id(response.id.with(&t.id))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let (usage, limits) = {
+                    let st = self.core.lock();
+                    (st.usage_with_workers(&t.id), plan_limits(&st, t.provider))
+                };
+                ui.set_width(280.0);
+                ui.label(RichText::new("Context").color(p().text));
+                ui.label(tag(&format!("{} of {} tokens", compact(t.context_tokens), compact(t.effective_context_window()))));
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
+                usage_bar(ui, bar, percent);
+                ui.separator();
+                ui.label(RichText::new("Billed").color(p().text));
+                ui.add(egui::Label::new(tag(&format!(
+                    "For this thread incl. workers: {} in, {} read from cache{}, {} out over {} turns",
+                    compact(usage.input), compact(usage.cached),
+                    self.core.last_cache_pct(&t.id).map_or_else(String::new, |n| format!(" (last turn {n}%)")), compact(usage.output), usage.turns
+                ))).wrap());
+                ui.separator();
+                ui.label(RichText::new("Limits").color(p().text));
+                if limits.is_empty() {
+                    ui.label(tag("No usage limits reported yet"));
+                }
+                for (window, used, reset) in limits {
+                    let reset = reset.map(|at| format!(" · resets {}", clock(at))).unwrap_or_default();
+                    ui.label(tag(&format!("{window} · {used:.0}%{reset}")));
+                    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
+                    usage_bar(ui, bar, used);
+                }
+            });
+    }
+
     pub(super) fn transcript(&mut self, ui: &mut Ui, t: &Thread) {
+        // Messages stay selectable for copying; everywhere else a label must not take a row's click.
+        ui.style_mut().interaction.selectable_labels = true;
         ui.spacing_mut().item_spacing.y = 16.0;
         let cache_id = ui.make_persistent_id(("row-heights", &t.id, self.details));
         let mut rows: RowHeights = ui.data_mut(|d| d.remove_temp(cache_id)).unwrap_or_default();
@@ -315,19 +464,33 @@ impl App {
         if rows.width != width {
             rows.width = width;
             rows.by_id.clear();
+            rows.guessed.clear();
         }
         let view = ui.clip_rect();
         let known = rows.known;
+        let (root, provider) = self.menu_scope(Some(t));
+        let ctx = ui.ctx().clone();
+        let skills = crate::skills::cached(&root, provider, move || ctx.request_repaint());
+        // Built only when a user message is drawn, not every frame.
+        let names = std::cell::LazyCell::new(|| skills.iter().map(|skill| skill.name.as_str()).collect::<std::collections::HashSet<_>>());
         let (mut index, mut skipped, mut above) = (0, 0.0_f32, 0.0_f32);
+        let jump = ui.data(|d| d.get_temp::<(String, u8)>(egui::Id::new(FIND_JUMP)));
+        let flash = ui.data(|d| d.get_temp::<(String, f64)>(egui::Id::new(FIND_HIT)));
+        let now = ui.input(|i| i.time);
+        let mut landed = false;
         // Hidden thinking is dropped first so it neither leaves a gap nor splits a run of tool calls.
         let shown: Vec<&Item> = t.items.iter().filter(|i| self.details || i.kind != Kind::Thinking).collect();
         for run in shown.chunk_by(|left, right| left.kind == Kind::Tool && right.kind == Kind::Tool) {
             let item = run[0];
             let first = index;
             index += run.len();
-            let guess = if rows.n == 0 { 72.0 } else { rows.avg };
-            let estimate = rows.by_id.get(&item.id).copied().unwrap_or(guess);
+            let estimate = rows.estimate(&item.id);
             let top = ui.cursor().min.y + skipped;
+            let target = jump.as_ref().is_some_and(|(id, _)| run.iter().any(|i| &i.id == id));
+            if target {
+                // Rows above may still be estimates, so this repeats each frame until the row is drawn at the top.
+                ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), top), egui::vec2(1.0, 1.0)), Some(Align::TOP));
+            }
             if top + estimate < view.top() - view.height() || top > view.bottom() + view.height() {
                 skipped += estimate;
                 continue;
@@ -337,25 +500,52 @@ impl App {
                 skipped = 0.0;
             }
             let old = first < known;
+            let backdrop = ui.painter().add(egui::Shape::Noop);
             match &item.kind {
+                Kind::User if item.detail == crate::core::AUTO_DETAIL => {
+                    let ink = arrive(ui, item, p().muted, old);
+                    let line = item.text.strip_prefix("[leo] ").unwrap_or(&item.text).lines().next().unwrap_or_default();
+                    ui.add(egui::Label::new(RichText::new(format!("leo: {line}")).color(ink)).truncate());
+                }
                 Kind::User => {
                     let width = (ui.available_width() * 0.86 - 24.0).max(0.0);
-                    let galley = ui.painter().layout(item.text.clone(), writing(15.0), arrive(ui, item, p().text, old), width);
-                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                            let steered = item.detail == crate::core::STEER_DETAIL;
-                            let label = RichText::new("sent mid-turn").font(mono(11.0)).color(p().faint);
-                            let label_width = if steered { ui.painter().layout_no_wrap("sent mid-turn".into(), mono(11.0), p().faint).size().x } else { 0.0 };
-                            ui.set_width(galley.size().x.max(label_width).min(width));
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.add(egui::Label::new(galley));
-                                if steered {
-                                    ui.add(egui::Label::new(label).truncate());
-                                }
+                    let ink = arrive(ui, item, p().text, old);
+                    let galley = ui.painter().layout_job(composer::skill_layout(&item.text, &names, true, ink, width));
+                    // The person's own messages on a lead keep a line below for fork and undo, drawn while hovered on an
+                    // idle thread; the line is always there so rows do not jump.
+                    let own = item.detail != crate::core::STEER_DETAIL && item.detail != crate::core::AUTO_DETAIL && !t.is_worker();
+                    let row_id = ui.make_persistent_id(("user-row", &item.id));
+                    let columns = ui.max_rect().x_range();
+                    let hovered = ui.data(|d| d.get_temp::<egui::Rect>(row_id)).is_some_and(|r| ui.rect_contains_pointer(egui::Rect::from_x_y_ranges(columns, r.y_range())));
+                    let row = ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                                let steered = item.detail == crate::core::STEER_DETAIL;
+                                let label = RichText::new("sent mid-turn").font(mono(11.0)).color(p().faint);
+                                let label_width = if steered { ui.painter().layout_no_wrap("sent mid-turn".into(), mono(11.0), p().faint).size().x } else { 0.0 };
+                                ui.set_width(galley.size().x.max(label_width).min(width));
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.add(egui::Label::new(galley));
+                                    if steered {
+                                        ui.add(egui::Label::new(label).truncate());
+                                    }
+                                });
                             });
                         });
+                        if own {
+                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                ui.set_min_height(18.0);
+                                if !t.busy() {
+                                    self.user_actions(ui, t, item, hovered);
+                                }
+                            });
+                        }
                     });
+                    if own {
+                        ui.data_mut(|d| d.insert_temp(row_id, row.response.rect));
+                    }
                 }
                 Kind::Assistant => {
                     // Markdown rows must be text height, or list bullets sit above their line.
@@ -396,9 +586,10 @@ impl App {
                         let caret = if self.expanded.contains(&key) { icon::CARET_DOWN } else { icon::CARET_RIGHT };
                         let button = egui::Button::new((
                             ico(caret).color(p().muted),
-                            RichText::new(format!("{} tool calls", run.len())).font(mono(12.0)).color(p().muted),
+                            RichText::new(activity_summary(t.provider, run)).font(mono(12.0)).color(p().muted),
                         ))
-                        .frame(false);
+                        .frame(false)
+                        .truncate();
                         self.toggle_expanded(&key, ui.add(button).clicked())
                     };
                     if open || self.details {
@@ -430,25 +621,30 @@ impl App {
                             ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
                         }
                         ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
+                        if item.text.starts_with(crate::core::UNDONE) && !item.detail.is_empty() && t.items.last().is_some_and(|l| l.id == item.id) && self.core.can_undo(&t.id) {
+                            self.redo_button(ui, &t.id, &item.id);
+                        }
                     });
                 }
                 Kind::Child { thread } => self.child_card(ui, item, thread),
             }
             let height = ui.cursor().min.y - top;
+            landed |= target && (top - view.top()).abs() <= 2.0;
+            if let Some((_, at)) = flash.as_ref().filter(|(id, _)| run.iter().any(|i| &i.id == id)) {
+                let fade = ((now - at) / FIND_FLASH) as f32;
+                if fade < 1.0 {
+                    let rect = egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), top - 4.0), egui::pos2(ui.max_rect().right(), top + height + 4.0));
+                    ui.painter().set(backdrop, egui::Shape::rect_filled(rect, 8, p().tint.gamma_multiply(1.0 - fade)));
+                    ui.ctx().request_repaint();
+                }
+            }
             if top + height <= view.top() {
                 above += height - estimate;
             }
             if (height - estimate).abs() > 0.5 {
                 ui.ctx().request_repaint();
             }
-            match rows.by_id.get_mut(&item.id) {
-                Some(h) => *h = height,
-                None => {
-                    rows.by_id.insert(item.id.clone(), height);
-                    rows.n += 1;
-                    rows.avg += (height - rows.avg) / rows.n as f32;
-                }
-            }
+            rows.measure(&item.id, height);
         }
         if skipped > 0.0 {
             ui.add_space(skipped);
@@ -457,14 +653,101 @@ impl App {
         if above.abs() > 0.5 && ui.cursor().min.y - view.bottom() > 2.0 {
             ui.scroll_with_delta_animation(egui::vec2(0.0, -above), egui::style::ScrollAnimation::none());
         }
+        if let Some((id, frames)) = jump {
+            // Bounded: the match may be hidden (thinking with details off) or too near the end to reach the top.
+            if landed || frames >= 12 {
+                ui.data_mut(|d| d.remove_temp::<(String, u8)>(egui::Id::new(FIND_JUMP)));
+            } else {
+                ui.data_mut(|d| d.insert_temp(egui::Id::new(FIND_JUMP), (id, frames + 1)));
+                ui.ctx().request_repaint();
+            }
+        }
         rows.known = shown.len();
         ui.data_mut(|d| d.insert_temp(cache_id, rows));
-        if t.busy() {
-            self.working_row(ui, t);
+        self.working_row(ui, t);
+    }
+
+    /// Fork and undo for a person's message. Undo counts the files first and runs on a second click.
+    fn user_actions(&mut self, ui: &mut Ui, t: &Thread, item: &Item, hovered: bool) {
+        let ask_id = egui::Id::new(("undo-ask", &item.id));
+        let now = ui.input(|i| i.time);
+        let mut ask = ui.data(|d| d.get_temp::<UndoAsk>(ask_id)).filter(|(_, at)| at.is_none_or(|at| now - at < 8.0));
+        if !hovered && ask.is_none() {
+            return;
+        }
+        let button = |text: &str| egui::Button::new(RichText::new(text).font(mono(12.0)).color(p().muted)).frame(false);
+        if item.snapshot.is_some() && self.core.can_undo(&t.id) {
+            let counted = ask.as_ref().and_then(|(job, _)| job.lock().unwrap().clone());
+            // Core already put the reason on the thread as a notice.
+            if let Some(Err(_)) = counted {
+                ui.data_mut(|d| d.remove_temp::<UndoAsk>(ask_id));
+                ask = None;
+            }
+            if let Some((job, at)) = &mut ask
+                && at.is_none()
+                && counted.is_some()
+            {
+                *at = Some(now);
+                let started = (job.clone(), *at);
+                ui.data_mut(|d| d.insert_temp(ask_id, started));
+            }
+            let label = match (&ask, &counted) {
+                (Some(_), Some(Ok(n))) => format!("Undo {n} files? Click again"),
+                (Some(_), _) => "Counting files…".to_string(),
+                (None, _) => "Undo to here".to_string(),
+            };
+            if ui.add(button(&label)).clicked() {
+                let (core, thread, id) = (self.core.clone(), t.id.clone(), item.id.clone());
+                match (&ask, &counted) {
+                    (Some(_), Some(Ok(_))) => {
+                        ui.data_mut(|d| d.remove_temp::<UndoAsk>(ask_id));
+                        self.recall(&item.text);
+                        std::thread::spawn(move || core.undo(&thread, &id));
+                    }
+                    (Some(_), _) => {}
+                    (None, _) => {
+                        let job = spawn_job(ui.ctx(), move || core.undo_count(&thread, &id));
+                        ui.data_mut(|d| d.insert_temp::<UndoAsk>(ask_id, (job, None)));
+                    }
+                }
+            }
+            if let Some((_, Some(at))) = &ask {
+                ui.ctx().request_repaint_after(Duration::from_secs_f64((8.0 - (now - at)).max(0.0)));
+            }
+        }
+        if ui.add(button("Fork")).clicked()
+            && let Some(id) = self.core.fork(&t.id, &item.id)
+        {
+            self.thread = Some(id);
+            self.recall(&item.text);
         }
     }
 
-    fn toggle_expanded(&mut self, key: &str, clicked: bool) -> bool {
+    /// Redo on the last undo notice; the second click within 8 seconds runs it.
+    fn redo_button(&self, ui: &mut Ui, thread: &str, item: &str) {
+        let ask = egui::Id::new(("redo-ask", item));
+        let now = ui.input(|i| i.time);
+        let armed = ui.data(|d| d.get_temp::<f64>(ask)).filter(|at| now - at < 8.0);
+        let label = if armed.is_some() { "Redo? Click again" } else { "Redo" };
+        if ui.add(egui::Button::new(RichText::new(label).font(mono(12.0)).color(p().muted)).frame(false)).clicked() {
+            if armed.is_some() {
+                ui.data_mut(|d| d.remove_temp::<f64>(ask));
+                let (core, thread, item) = (self.core.clone(), thread.to_string(), item.to_string());
+                std::thread::spawn(move || core.redo(&thread, &item));
+            } else {
+                ui.data_mut(|d| d.insert_temp(ask, now));
+                ui.ctx().request_repaint_after(Duration::from_secs(8));
+            }
+        }
+    }
+
+    /// Put a message back in the composer, ahead of anything the person is already typing.
+    fn recall(&mut self, text: &str) {
+        self.draft = if self.draft.trim().is_empty() { text.to_string() } else { format!("{text}\n\n{}", self.draft) };
+        self.focus_composer = true;
+    }
+
+    pub(super) fn toggle_expanded(&mut self, key: &str, clicked: bool) -> bool {
         if clicked && !self.expanded.remove(key) {
             self.expanded.insert(key.to_string());
         }
@@ -476,7 +759,9 @@ impl App {
         let color = if tool_failed(provider, item) { p().bad } else { ink };
         let title = RichText::new(item.text.lines().next().unwrap_or("")).font(mono(12.0)).color(ink);
         let button = egui::Button::new((ico(tool_icon(&item.text)).color(color), title)).frame(false).truncate();
-        let has_detail = !item.detail.is_empty();
+        let has_detail = !item.detail.is_empty() || !item.diff.is_empty();
+        // With a diff the input JSON is redundant; the output follows it after a blank line.
+        let output = if item.diff.is_empty() { item.detail.as_str() } else { item.detail.split_once("\n\n").map_or("", |(_, out)| out) };
         let path = tool_path(&item.text);
         // A context menu needs a click sense, even on rows without detail.
         let button = if has_detail || path.is_some() { button } else { button.sense(Sense::hover()) };
@@ -503,9 +788,26 @@ impl App {
         }
         if open && has_detail {
             Frame::new().fill(p().code_bg).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                const DIFF_ROWS: usize = 120;
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for line in item.diff.lines().take(DIFF_ROWS) {
+                        let (fg, bg) = super::changes::diff_colors(line);
+                        Frame::new().fill(bg).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(RichText::new(line).font(mono(12.0)).color(fg)).wrap());
+                        });
+                    }
+                });
+                if let Some(more) = item.diff.lines().count().checked_sub(DIFF_ROWS).filter(|m| *m > 0) {
+                    ui.label(tag(&format!("{more} more lines")));
+                }
+                if output.is_empty() {
+                    return;
+                }
                 let key = format!("tool-output:{}", item.id);
                 let show_all = self.expanded.contains(&key);
-                let mut job = egui::text::LayoutJob::simple(item.detail.clone(), mono(12.0), p().muted, ui.available_width());
+                let mut job = egui::text::LayoutJob::simple(output.to_string(), mono(12.0), p().muted, ui.available_width());
                 if !show_all {
                     job.wrap.max_rows = 12;
                 }
@@ -521,6 +823,16 @@ impl App {
     }
 
     fn working_row(&self, ui: &mut Ui, t: &Thread) {
+        let shells = if t.provider == Provider::Claude {
+            self.core.claude.lock().unwrap().get(&t.id).map_or_else(Vec::new, |proc| proc.background_list())
+        } else {
+            crate::codex::shells(&self.core, &t.id)
+        };
+        let tasks = shells.len();
+        if !t.busy() && tasks == 0 {
+            return;
+        }
+        let background = || format!("{tasks} background task{}", if tasks == 1 { "" } else { "s" });
         let tool = t.items.iter().rev().take_while(|i| i.kind != Kind::User).find(|i| i.kind == Kind::Tool && !i.done);
         let tool_id = tool.map(|i| i.id.as_str());
         let timer = ui.make_persistent_id(("working-timer", &t.id));
@@ -535,7 +847,9 @@ impl App {
             d.insert_temp(timer, (t.turn, tool_id.map(str::to_owned), start));
             start
         });
-        let step = if let Some(tool) = tool {
+        let step = if !t.busy() {
+            "Waiting".into()
+        } else if let Some(tool) = tool {
             working_step(tool.text.lines().next().unwrap_or(""))
         } else {
             match t.status {
@@ -548,15 +862,136 @@ impl App {
         let row = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             blot(ui, 12.0, p().agent);
-            let label = format!("{step} · {} s", start.elapsed().as_secs());
+            let secs = start.elapsed().as_secs();
+            let mut parts = vec![step.clone(), if secs < 60 { format!("{secs}s") } else { format!("{}m {:02}s", secs / 60, secs % 60) }];
+            // What else the turn is waiting on, so a long quiet step never reads as a hang.
+            let workers = {
+                let st = self.core.lock();
+                st.descendants(&t.id).iter().filter(|id| st.thread(id).is_some_and(|w| w.busy())).count()
+            };
+            if workers > 0 {
+                parts.push(format!("waiting on {workers} worker{}", if workers == 1 { "" } else { "s" }));
+            }
+            if !t.queue.is_empty() {
+                parts.push(format!("{} queued", t.queue.len()));
+            }
+            let label = parts.join(" · ");
             ui.add(egui::Label::new(RichText::new(label).color(p().faint)).wrap());
+            if tasks > 0 || t.provider == Provider::Codex {
+                ui.label(RichText::new("·").color(p().faint));
+                let label = if tasks > 0 { background() } else { "Background tasks".into() };
+                self.shells_popover(ui, t, &label, &shells);
+            }
         });
         if ui.is_rect_visible(row.response.rect) {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
     }
 
+    /// An agent's question: its options as buttons (one or several per question) plus a line for another answer.
+    fn question_card(&mut self, ui: &mut Ui, t: &Thread, item: &Item, answer: Option<bool>) {
+        let asked = item.questions().filter(|_| answer.is_none());
+        let frame = card(if asked.is_some() { p().raised } else { p().tint });
+        let frame = if asked.is_some() { frame.shadow(lift()) } else { frame };
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.horizontal(|ui| {
+                ui.label(ico(icon::QUESTION).color(p().muted));
+                ui.label(RichText::new("Question from the agent").color(p().text));
+            });
+            let Some(asked) = asked else {
+                let text = if answer == Some(true) { item.detail.as_str() } else { "Not answered" };
+                ui.add(egui::Label::new(RichText::new(text).color(p().muted)).wrap());
+                return;
+            };
+            let key = egui::Id::new(("answers", &item.id));
+            let mut chosen: Vec<(Vec<String>, String)> = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| vec![Default::default(); asked.len()]);
+            for (q, (picked, typed)) in asked.iter().zip(&mut chosen) {
+                ui.add(egui::Label::new(RichText::new(&q.question).color(p().text)).wrap());
+                ui.horizontal_wrapped(|ui| {
+                    for (label, note) in &q.options {
+                        let on = picked.contains(label);
+                        let button = egui::Button::new(RichText::new(label).color(if on { p().text } else { p().muted }))
+                            .fill(if on { p().soft() } else { Color32::TRANSPARENT });
+                        let response = ui.add(button);
+                        let response = if note.is_empty() { response } else { response.on_hover_text(note.as_str()) };
+                        if response.clicked() {
+                            match (on, q.multi) {
+                                (true, _) => picked.retain(|l| l != label),
+                                (false, true) => picked.push(label.clone()),
+                                (false, false) => *picked = vec![label.clone()],
+                            }
+                        }
+                    }
+                });
+                ui.add(egui::TextEdit::singleline(typed).hint_text("Or type an answer").desired_width(f32::INFINITY));
+            }
+            let ready = chosen.iter().all(|(picked, typed)| !picked.is_empty() || !typed.trim().is_empty());
+            ui.horizontal(|ui| {
+                if ui.add_enabled(ready, primary_button("Send")).clicked() {
+                    let join = |(picked, typed): &(Vec<String>, String)| {
+                        picked.iter().cloned().chain((!typed.trim().is_empty()).then(|| typed.trim().to_string())).collect::<Vec<_>>()
+                    };
+                    self.core.answer_question(&t.id, &item.id, chosen.iter().map(join).collect());
+                }
+                if ui.button("Skip").clicked() {
+                    self.core.answer(&t.id, &item.id, false);
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(key, chosen));
+        });
+    }
+
+    /// List background tasks and stop them through their provider.
+    fn shells_popover(&self, ui: &mut Ui, t: &Thread, label: &str, shells: &[crate::claude::BgTask]) {
+        let opener = ui.add(egui::Label::new(RichText::new(label).color(p().faint)).selectable(false).sense(Sense::click()));
+        let opener = opener.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let codex = t.provider == Provider::Codex;
+        if codex && opener.clicked() {
+            let (core, thread) = (self.core.clone(), t.id.clone());
+            std::thread::spawn(move || crate::codex::refresh_shells(&core, &thread));
+        }
+        egui::Popup::from_toggle_button_response(&opener)
+            .id(opener.id.with(&t.id))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(320.0);
+                ui.label(RichText::new("Background tasks").color(p().text));
+                if shells.is_empty() {
+                    ui.label(tag("No background tasks reported"));
+                }
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    for task in shells {
+                        ui.horizontal(|ui| {
+                            if task.can_stop && ui.small_button("Stop").clicked() {
+                                let (core, thread, process) = (self.core.clone(), t.id.clone(), task.id.clone());
+                                std::thread::spawn(move || if codex {
+                                    crate::codex::stop_shell(&core, &thread, &process);
+                                } else {
+                                    crate::claude::stop_task(&core, &thread, &process);
+                                });
+                            }
+                            ui.vertical(|ui| {
+                                ui.add(egui::Label::new(RichText::new(&task.label).font(mono(12.0)).color(p().muted)).truncate());
+                                ui.label(tag(&task.id));
+                            });
+                        });
+                        if let Some(output) = task.item_id.as_ref().and_then(|id| t.items.iter().find(|item| &item.id == id))
+                            .map(|item| item.detail.as_str()).filter(|output| !output.is_empty())
+                        {
+                            let tail = output.ceil_char_boundary(output.len().saturating_sub(2048));
+                            ui.add(egui::Label::new(RichText::new(&output[tail..]).font(mono(12.0)).color(p().muted)).wrap());
+                        }
+                    }
+                });
+            });
+    }
+
     pub(super) fn approval(&mut self, ui: &mut Ui, t: &Thread, item: &Item, answer: Option<bool>) {
+        if item.text == QUESTION {
+            return self.question_card(ui, t, item, answer);
+        }
         let waiting = answer.is_none();
         let frame = card(if waiting { p().raised } else { p().tint });
         let frame = if waiting { frame.shadow(lift()) } else { frame };
@@ -616,7 +1051,7 @@ impl App {
     }
 
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
-        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev));
+        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress()));
         let latest = c.as_ref().map_or_else(String::new, |c| self.cached_child_line(ui.ctx(), child, c.5).to_owned());
         let shared: Vec<(&str, &[String])> = self.overlaps.iter().filter_map(|o| o.other(child).map(|n| (short(n), o.paths.as_slice()))).collect();
         let overlap = shared.first().map(|(name, paths)| {
@@ -629,7 +1064,7 @@ impl App {
         let pending = if c.as_ref().is_some_and(|c| c.1 == Status::WaitingApproval) {
             self.load_transcript(ui.ctx(), child);
             self.core.lock().thread(child).and_then(|w| {
-                w.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| (i.id.clone(), i.text.clone(), i.detail.clone()))
+                w.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. }) && i.text != QUESTION).map(|i| (i.id.clone(), i.text.clone(), i.detail.clone()))
             })
         } else {
             None
@@ -654,6 +1089,9 @@ impl App {
                         };
                         ui.label(tag(word));
                         dot(ui, *color);
+                    }
+                    if let Some((done, total)) = c.as_ref().and_then(|c| c.6) {
+                        ui.label(tag(&format!("{done}/{total}")));
                     }
                     let (emoji, name) = c.as_ref().map_or(("", ""), |(_, _, name, ..)| name.split_once(' ').unwrap_or(("", name)));
                     ui.add_space(8.0);
@@ -800,6 +1238,31 @@ struct RowHeights {
     n: u32,
     avg: f32,
     by_id: std::collections::HashMap<String, f32>,
+    /// An unmeasured row keeps its first guess. Following the moving mean, every new row would resize all the
+    /// skipped space above the viewport at once and push the transcript off screen.
+    guessed: std::collections::HashMap<String, f32>,
+}
+
+impl RowHeights {
+    fn estimate(&mut self, id: &str) -> f32 {
+        if let Some(&h) = self.by_id.get(id).or_else(|| self.guessed.get(id)) {
+            return h;
+        }
+        let guess = if self.n == 0 { 72.0 } else { self.avg };
+        self.guessed.insert(id.to_owned(), guess);
+        guess
+    }
+
+    fn measure(&mut self, id: &str, height: f32) {
+        match self.by_id.get_mut(id) {
+            Some(h) => *h = height,
+            None => {
+                self.by_id.insert(id.to_owned(), height);
+                self.n += 1;
+                self.avg += (height - self.avg) / self.n as f32;
+            }
+        }
+    }
 }
 
 /// Fades a new item from muted ink to its resting colour over 600 ms.
@@ -849,9 +1312,36 @@ fn working_step(summary: &str) -> String {
         "WebFetch" => "Fetching",
         "$" | "Bash" => "Running",
         "" => return "Working".into(),
+        "Preparing" => return summary.into(),
         _ => return format!("Calling {summary}"),
     };
     if argument.is_empty() { verb.into() } else { format!("{verb} {argument}") }
+}
+
+/// One line for a folded run of tool rows, e.g. "Read 4 files, edited 2, ran 3 commands, 1 failed".
+fn activity_summary(provider: Provider, run: &[&Item]) -> String {
+    let (mut read, mut searched, mut edited, mut ran, mut other, mut failed) = (0, 0, 0, 0, 0, 0);
+    for item in run {
+        match item.text.split(' ').next().unwrap_or("") {
+            "Read" | "NotebookRead" => read += 1,
+            "Grep" | "Glob" | "Search" | "ToolSearch" | "WebSearch" => searched += 1,
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => edited += 1,
+            "$" | "Bash" => ran += 1,
+            _ => other += 1,
+        }
+        failed += usize::from(tool_failed(provider, item));
+    }
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let parts = [
+        (read, format!("read {read} file{}", s(read))),
+        (searched, format!("searched {searched}")),
+        (edited, format!("edited {edited}")),
+        (ran, format!("ran {ran} command{}", s(ran))),
+        (other, format!("used {other} other tool{}", s(other))),
+        (failed, format!("{failed} failed")),
+    ];
+    let line = parts.into_iter().filter(|(n, _)| *n > 0).map(|(_, text)| text).collect::<Vec<_>>().join(", ");
+    line[..1].to_uppercase() + &line[1..]
 }
 
 fn tool_failed(provider: Provider, item: &Item) -> bool {
@@ -870,9 +1360,44 @@ fn tool_failed(provider: Provider, item: &Item) -> bool {
     }
 }
 
+/// The header chip for a measured goal: last value, best value and iteration count.
+fn goal_chip(g: &crate::state::Goal, measuring: bool) -> String {
+    let best = g.history.iter().copied().reduce(|a, b| if (b > a) == g.max { b } else { a });
+    match (g.history.last(), best) {
+        _ if measuring => "◎ measuring…".into(),
+        (Some(last), Some(best)) => format!("◎ {last} · best {best} · {}/{}", g.history.len(), crate::core::GOAL_ITERATIONS),
+        _ => "◎ goal set".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_summary_counts() {
+        let tool = |text: &str, detail: &str| {
+            let mut item = Item::new(Kind::Tool, text);
+            (item.done, item.detail) = (true, detail.into());
+            item
+        };
+        let items = [tool("Read a", ""), tool("Read b", ""), tool("Edit c", ""), tool("$ ls", "[tool failed]\nno"), tool("leo.ping", "")];
+        let run: Vec<&Item> = items.iter().collect();
+        assert_eq!(activity_summary(Provider::Claude, &run), "Read 2 files, edited 1, ran 1 command, used 1 other tool, 1 failed");
+        assert_eq!(activity_summary(Provider::Claude, &run[2..3]), "Edited 1");
+    }
+
+    #[test]
+    fn goal_chip_text() {
+        let mut g = crate::state::Goal { cmd: "bench".into(), max: false, target: None, objective: "x".into(), history: vec![], fails: 0 };
+        assert_eq!(goal_chip(&g, false), "◎ goal set");
+        assert_eq!(goal_chip(&g, true), "◎ measuring…");
+        g.history = vec![5.0, 3.5, 4.0];
+        assert_eq!(goal_chip(&g, false), "◎ 4 · best 3.5 · 3/10");
+        g.max = true;
+        assert_eq!(goal_chip(&g, false), "◎ 4 · best 5 · 3/10");
+        assert_eq!(goal_chip(&g, true), "◎ measuring…");
+    }
 
     #[test]
     fn home_summary_uses_number_words() {
@@ -881,6 +1406,34 @@ mod tests {
         assert_eq!(home_summary(12, 3), "12 agents running. Three need you.");
         assert_eq!(tool_path("Read /a/b.rs").as_deref(), Some("/a/b.rs"));
         assert_eq!(tool_path("$ ls /a"), None);
+    }
+
+    #[test]
+    fn find_ignores_case_and_steps_with_wrap() {
+        let texts = ["Fix the BUG", "all good", "a bug again", ""];
+        assert_eq!(find_matches(texts.into_iter(), "bug"), [0, 2]);
+        assert_eq!(find_matches(texts.into_iter(), "BUG AG"), [2]);
+        assert!(find_matches(texts.into_iter(), "").is_empty());
+        assert!(find_matches(texts.into_iter(), "zzz").is_empty());
+        assert_eq!((find_step(0, 3, false), find_step(2, 3, false)), (1, 0));
+        assert_eq!((find_step(0, 3, true), find_step(2, 3, true)), (2, 1));
+        assert_eq!((find_step(5, 3, false), find_step(0, 0, false), find_step(0, 1, true)), (0, 0, 0));
+    }
+
+    #[test]
+    fn skipped_rows_keep_their_height_when_new_rows_are_measured() {
+        let mut rows = RowHeights::default();
+        let skipped = |rows: &mut RowHeights| (0..300).map(|i| rows.estimate(&format!("old{i}"))).sum::<f32>();
+        rows.measure("reply", 400.0);
+        let before = skipped(&mut rows);
+        // A short sent message and a long reply move the mean; the 300 rows skipped above the viewport must not move.
+        rows.measure("sent", 40.0);
+        rows.measure("reply2", 900.0);
+        assert_eq!(skipped(&mut rows), before);
+        assert_eq!(rows.estimate("reply"), 400.0);
+        rows.measure("old7", 50.0);
+        assert_eq!(rows.estimate("old7"), 50.0);
+        assert!((rows.estimate("new") - 347.5).abs() < 0.01);
     }
 
     #[test]
