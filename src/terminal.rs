@@ -43,8 +43,9 @@ impl Terminal {
     pub fn exited(&mut self) -> bool {
         for (_, event) in self.events.try_iter() {
             match event {
+                // shortcut: use observation time until PTY events carry an exit timestamp.
                 PtyEvent::ChildExit(status) if !status.success() && self.started_at.elapsed() < Duration::from_secs(2) => {
-                    self.error = Some(format!("Shell exited during startup ({status}). Check your shell startup files and reopen Terminal."));
+                    self.error = Some(format!("Shell startup failed ({status}). Check startup files."));
                 }
                 PtyEvent::Exit => return true,
                 _ => {}

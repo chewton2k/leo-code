@@ -356,8 +356,9 @@ impl App {
     }
 
     pub(super) fn toggle_terminal(&mut self) {
+        let was_hidden = self.show_agents && !self.show_settings;
         self.show_agents = false;
-        self.show_terminal = !self.show_terminal;
+        self.show_terminal = was_hidden || !self.show_terminal;
         if self.show_terminal && self.terminal.as_ref().is_some_and(|terminal| terminal.failed_to_start()) {
             self.terminal = None;
         }

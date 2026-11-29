@@ -380,7 +380,13 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let tmp = path.with_extension("tmp");
+    // Reclaim an interrupted stage without following a link or touching the published file.
+    if let Err(error) = fs::remove_file(&tmp)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
     let mut staged = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     if let Err(error) = staged.write_all(bytes).and_then(|_| staged.sync_all()).and_then(|_| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
@@ -468,6 +474,19 @@ mod tests {
         store.flush();
         assert_eq!(fs::read(primary).unwrap(), bytes);
         assert_eq!(fs::read(backup).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_later_write_reclaims_an_interrupted_stage() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let path = store.dir.join("state.json");
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, b"interrupted write").unwrap();
+        store.save_meta(&State::default());
+        store.flush();
+        assert!(serde_json::from_slice::<State>(&fs::read(path).unwrap()).is_ok());
+        assert!(!tmp.exists());
     }
 
     #[test]

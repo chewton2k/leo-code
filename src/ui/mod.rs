@@ -279,9 +279,12 @@ impl App {
     }
 
     fn open_thread(&mut self, project: String, thread: String) {
-        self.select_project(project);
-        self.thread = Some(thread);
+        self.show_agents = false;
         self.show_settings = false;
+        self.project = Some(project);
+        self.thread = Some(thread);
+        self.composing = false;
+        self.focus_composer = true;
     }
 
     fn new_thread(&mut self) {
@@ -616,8 +619,9 @@ impl App {
     }
 
     fn toggle_changes(&mut self) {
+        let was_hidden = self.show_agents && !self.show_settings;
         self.show_agents = false;
-        self.show_changes = !self.show_changes;
+        self.show_changes = was_hidden || !self.show_changes;
         if self.show_changes && self.changes_job.is_none() {
             self.changes_at = None;
         }
@@ -1029,6 +1033,28 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_shortcuts_reveal_panels_hidden_by_agents_overview() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.show_terminal = true;
+        app.show_changes = true;
+
+        app.show_agents = true;
+        app.toggle_terminal();
+        assert!(!app.show_agents && app.show_terminal);
+        app.toggle_terminal();
+        assert!(!app.show_terminal);
+
+        app.show_agents = true;
+        app.toggle_changes();
+        assert!(!app.show_agents && app.show_changes);
+        app.toggle_changes();
+        assert!(!app.show_changes);
+    }
 
     #[test]
     fn worktree_names_are_branch_safe() {
