@@ -252,6 +252,16 @@ impl App {
         if self.thread.as_deref().is_some_and(|id| self.transcript_unloaded(id)) {
             return;
         }
+        // leo's own commands run here and never reach the agent.
+        let command = text.strip_prefix('/').map(|t| t.split_once(char::is_whitespace).unwrap_or((t, "")));
+        if let Some((name, arg)) = command.filter(|(name, _)| crate::skills::LEO_COMMANDS.iter().any(|(n, _)| n == name)) {
+            match self.thread.clone() {
+                Some(id) => self.leo_command(&id, name, arg.trim()),
+                None => self.toast("Start a thread first, then use /".to_string() + name),
+            }
+            self.draft.clear();
+            return;
+        }
         let fresh = self.thread.is_none();
         let id = match &self.thread {
             Some(t) => t.clone(),
@@ -285,6 +295,20 @@ impl App {
         }
         self.draft.clear();
         self.focus_composer = true;
+    }
+
+    fn leo_command(&mut self, id: &str, name: &str, arg: &str) {
+        match name {
+            "leo:goal" => self.core.set_goal(id, arg),
+            "leo:until" => self.core.set_until(id, arg),
+            "leo:review" => self.core.review(id, arg),
+            "leo:btw" => {
+                if let Some(side) = self.core.side_question(id, arg) {
+                    self.thread = Some(side);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Deliver the draft into the running turn now; the draft stays if that fails.

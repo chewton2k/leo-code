@@ -101,7 +101,7 @@ fn settled(i: &Item) -> bool {
 }
 
 fn feed(h: &mut DefaultHasher, i: &Item) {
-    (&i.id, &i.text, &i.detail, i.done, i.promoted_turn, std::mem::discriminant(&i.kind)).hash(h);
+    (&i.id, &i.text, &i.detail, i.done, i.promoted_turn, &i.snapshot, &i.diff, std::mem::discriminant(&i.kind)).hash(h);
     match &i.kind {
         Kind::Approval { answer, .. } => answer.hash(h),
         Kind::Child { thread } => thread.hash(h),
@@ -581,6 +581,7 @@ mod tests {
             resume_at: None,
             resume_text: None,
             handoff: None,
+            harness: Default::default(),
             cwd: None,
             rev: 0,
             items: vec![Item::new(Kind::User, "hi"), Item::new(Kind::Approval { request: "7".into(), answer: Some(true) }, "Run")],

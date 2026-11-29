@@ -69,6 +69,14 @@ pub fn list(project_dir: &str, provider: Provider) -> Vec<Skill> {
     load(Path::new(project_dir), std::env::var_os("HOME").map(PathBuf::from).as_deref(), provider)
 }
 
+/// leo's own commands: leo runs them instead of sending them to the agent, for both providers.
+pub const LEO_COMMANDS: &[(&str, &str)] = &[
+    ("leo:goal", "Iterate until a measured number improves: min|max [target] <command>, or off"),
+    ("leo:until", "Keep working until a time: HH:MM [mission], or off"),
+    ("leo:review", "Review the last turn's changes, or the whole branch with: branch"),
+    ("leo:btw", "Ask a side question in a new read-only thread"),
+];
+
 fn built_in(name: &str, description: &str) -> Skill {
     Skill { name: name.into(), description: description.into(), source: "built-in" }
 }
@@ -105,6 +113,7 @@ fn load(project: &Path, home: Option<&Path>, provider: Provider) -> Vec<Skill> {
             }
         }
     }
+    out.extend(LEO_COMMANDS.iter().map(|(name, description)| Skill { name: name.to_string(), description: description.to_string(), source: "leo" }));
     let mut seen = HashSet::new();
     out.retain(|s| seen.insert(s.name.clone()));
     out
@@ -241,7 +250,8 @@ mod tests {
         let v = load(&proj.0, Some(&home.0), Provider::Claude);
         assert_eq!(
             names(&v),
-            [("compact", "built-in"), ("clear", "built-in"), ("review", "project"), ("ship", "project"), ("pdf", "user"), ("fancy:plan", "plugin")]
+            [("compact", "built-in"), ("clear", "built-in"), ("review", "project"), ("ship", "project"), ("pdf", "user"), ("fancy:plan", "plugin"),
+             ("leo:goal", "leo"), ("leo:until", "leo"), ("leo:review", "leo"), ("leo:btw", "leo")]
         );
         assert_eq!(v[2].description, "Review a diff");
         assert_eq!(v[4].description, "Read PDFs");
@@ -254,8 +264,11 @@ mod tests {
         home.put(".agents/skills/humanizer/SKILL.md", "no frontmatter");
         proj.put(".claude/skills/ignored/SKILL.md", "---\nname: ignored\n---\n");
         let v = load(&proj.0, Some(&home.0), Provider::Codex);
-        assert_eq!(names(&v), [("compact", "built-in"), ("statusline", "codex"), ("humanizer", "codex")]);
-        assert_eq!(load(Path::new("/nonexistent-leo"), None, Provider::Claude).len(), 2);
+        assert_eq!(
+            names(&v),
+            [("compact", "built-in"), ("statusline", "codex"), ("humanizer", "codex"), ("leo:goal", "leo"), ("leo:until", "leo"), ("leo:review", "leo"), ("leo:btw", "leo")]
+        );
+        assert_eq!(load(Path::new("/nonexistent-leo"), None, Provider::Claude).len(), 2 + LEO_COMMANDS.len());
     }
 
     #[test]

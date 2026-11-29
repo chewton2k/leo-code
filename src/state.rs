@@ -99,6 +99,12 @@ pub struct Item {
     pub(crate) approval_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) promoted_turn: Option<u64>,
+    /// Git tree of the thread's folder before this user message's turn, for undo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    /// A short diff for an edit tool row, drawn instead of its raw input.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub diff: String,
 }
 
 impl Item {
@@ -129,6 +135,8 @@ impl Item {
             attachments: vec![],
             approval_generation: None,
             promoted_turn: None,
+            snapshot: None,
+            diff: String::new(),
         }
     }
 }
@@ -185,6 +193,77 @@ pub struct AgentContext {
     pub rebuilding: usize,
     #[serde(skip)]
     pub warned: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepStatus {
+    #[default]
+    Pending,
+    Active,
+    Done,
+}
+
+/// One step of the plan an agent keeps with its own todo tool (Claude) or plan updates (Codex).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    pub text: String,
+    pub status: StepStatus,
+}
+
+/// A measured goal the person set with `/leo:goal`: leo runs `cmd` after each turn and iterates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Goal {
+    pub cmd: String,
+    /// Higher is better when true.
+    pub max: bool,
+    pub target: Option<f64>,
+    pub objective: String,
+    #[serde(default)]
+    pub history: Vec<f64>,
+    /// Metric runs that failed in a row.
+    #[serde(default)]
+    pub fails: u8,
+}
+
+/// Keep working until `at` (unix seconds) on `mission`, set with `/leo:until`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Until {
+    pub at: i64,
+    pub started: i64,
+    pub mission: String,
+    /// Follow-up turns in a row that changed no file and no plan step.
+    #[serde(default)]
+    pub idle: u8,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Harness {
+    #[serde(default)]
+    pub plan: Vec<Step>,
+    #[serde(default)]
+    pub goal: Option<Goal>,
+    #[serde(default)]
+    pub until: Option<Until>,
+    /// The task a lead delegated to this worker.
+    #[serde(default)]
+    pub task: String,
+    /// The worker's `confidence: N` trail from its last turn, and whether it jumped without a check.
+    #[serde(default)]
+    pub confidence: Vec<u32>,
+    #[serde(default)]
+    pub spiked: bool,
+    /// The current turn edited a file through a provider's edit tool.
+    #[serde(skip)]
+    pub edited: bool,
+    /// Automatic follow-up turns since the person last wrote.
+    #[serde(skip)]
+    pub pokes: u32,
+    /// (fingerprint of the open plan steps, plan nudges spent on it).
+    #[serde(skip)]
+    pub nudged: (u64, u32),
+    /// A goal metric is running; the next turn waits for it.
+    #[serde(skip)]
+    pub measuring: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -257,6 +336,9 @@ pub struct Thread {
     /// Local summary of the earlier conversation, prefixed to the next prompt after a provider or session change.
     #[serde(default)]
     pub handoff: Option<String>,
+    /// leo's own loop state: the agent's plan, a measured goal, a deadline and worker checks.
+    #[serde(default)]
+    pub harness: Harness,
     /// Bumped before edits so the UI can reuse its cached transcript between changes.
     #[serde(skip)]
     pub rev: u64,
@@ -342,6 +424,7 @@ impl Thread {
             resume_at: self.resume_at,
             resume_text: None,
             handoff: None,
+            harness: self.harness.clone(),
             rev: self.rev,
             items: Vec::new(),
             loaded: self.loaded,
@@ -394,6 +477,8 @@ pub struct Settings {
     pub auto_update: bool,
     /// Ask agents of both providers for short replies.
     pub terse_replies: bool,
+    /// Agents keep going at turn end while their plan has open steps.
+    pub auto_continue: bool,
     /// Close idle agent processes after this many minutes; their next message resumes them.
     pub idle_minutes: u64,
     /// Most workers one thread may run at once.
@@ -450,6 +535,7 @@ impl Default for Settings {
             keep_awake: true,
             auto_update: true,
             terse_replies: true,
+            auto_continue: true,
             idle_minutes: 10,
             max_workers: 4,
             codex_fallback: 90,
@@ -654,6 +740,7 @@ mod tests {
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
+                harness: Default::default(),
                 rev: 0,
                 items: vec![],
                 loaded: true,
@@ -698,6 +785,7 @@ mod tests {
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
+                harness: Default::default(),
                 rev: 0,
                 items: vec![],
                 loaded: true,

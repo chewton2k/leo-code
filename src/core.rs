@@ -54,6 +54,8 @@ fn cache_ttl(t: &Thread, s: &Settings) -> i64 {
 }
 
 pub(crate) const STEER_DETAIL: &str = "steer";
+/// Marks a user item leo wrote itself (a nudge, goal iteration or check), drawn as a muted row.
+pub(crate) const AUTO_DETAIL: &str = "auto";
 
 /// The latest complete user request for retry or resume.
 pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
@@ -413,6 +415,7 @@ impl Core {
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
+                harness: Default::default(),
                 rev: 0,
                 items: vec![],
                 loaded: true,
@@ -433,6 +436,22 @@ impl Core {
         if let Some(start) = self.prepare_send(thread, text, images) {
             self.launch_turn(thread, start);
         }
+    }
+
+    /// A notice on a thread, outside any turn.
+    pub(crate) fn notice(&self, thread: &str, text: impl Into<String>) {
+        let text = text.into();
+        self.edit(thread, |t| t.items.push(Item::new(Kind::Notice, text)));
+    }
+
+    /// `/leo:goal min|max [target] <command>` or `off`.
+    pub fn set_goal(self: &Arc<Self>, thread: &str, _arg: &str) {
+        self.notice(thread, "Goals are not available yet");
+    }
+
+    /// `/leo:until HH:MM [mission]` or `off`.
+    pub fn set_until(self: &Arc<Self>, thread: &str, _arg: &str) {
+        self.notice(thread, "Working until a time is not available yet");
     }
 
     pub(crate) fn prepare_send(&self, thread: &str, text: &str, images: Vec<String>) -> Option<TurnStart> {
@@ -754,6 +773,17 @@ impl Core {
                 core.end_turn(&id, turn, TurnEnd::SendFailed(e));
             }
         });
+    }
+
+    /// `/leo:review` (the last turn's changes) or `/leo:review branch`.
+    pub fn review(self: &Arc<Self>, thread: &str, _arg: &str) {
+        self.notice(thread, "Review is not available yet");
+    }
+
+    /// `/leo:btw <question>`: a read-only side thread; returns its id.
+    pub fn side_question(self: &Arc<Self>, thread: &str, _question: &str) -> Option<String> {
+        self.notice(thread, "Side questions are not available yet");
+        None
     }
 
     /// Ask a thread and its busy workers to stop; each is confirmed by its provider or timed out.
