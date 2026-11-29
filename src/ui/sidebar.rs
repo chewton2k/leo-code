@@ -157,7 +157,7 @@ impl App {
     /// A turn is seen after viewing its result.
     pub(super) fn track_seen(&mut self) {
         if let Some(id) = self.thread.as_ref().filter(|_| !self.show_settings)
-            && let Some(turn) = self.core.lock().thread(id).filter(|t| !t.busy()).map(|t| t.turn)
+            && let Some(turn) = self.core.lock().thread(id).filter(|t| t.loaded && !t.busy()).map(|t| t.turn)
         {
             self.seen_turn.insert(id.clone(), turn);
         }
@@ -580,7 +580,7 @@ impl App {
         let mut edit = None;
         let unread = !t.archived && !selected && self.thread_unread(t);
         let worker_result = (!t.archived && worker_settles_at(t).is_some()).then(|| {
-            if t.status == Status::Cancelled { (icon::MINUS, "Stopped") } else { (icon::CHECK, "Completed") }
+            if t.status == Status::Cancelled { (icon::MINUS, "Stopped") } else { (icon::FILE_TEXT, "Result ready") }
         });
         let word = match t.status {
             _ if t.archived => None,
@@ -605,7 +605,7 @@ impl App {
         };
         let resp = row(ui, &row_label, selected, indent, |ui| {
             let mark = if let Some((glyph, status)) = worker_result {
-                ui.label(ico(glyph).size(12.0).color(if unread { p().good } else { p().muted }))
+                ui.label(ico(glyph).size(12.0).color(if unread { p().text } else { p().muted }))
                     .on_hover_text(format!("{status} · {}", t.name))
             } else if t.busy() {
                 blot(ui, 10.0, if t.archived { p().faint } else { p().agent })

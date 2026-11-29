@@ -363,22 +363,27 @@ impl App {
     }
 
     pub(super) fn reap_terminal(&mut self) -> bool {
-        if !self.terminal.as_ref().is_some_and(|terminal| terminal.exited()) {
+        let Some(terminal) = self.terminal.as_ref().filter(|terminal| terminal.exited()) else {
             return false;
-        }
+        };
+        let close = self.show_terminal && terminal.cwd == self.terminal_path();
         self.terminal = None;
-        if self.terminal_cmd.take().is_some() {
-            self.toast("The shell exited before running the command. Try again.");
-        }
-        if self.show_terminal {
+        if close {
+            if self.terminal_cmd.take().is_some() {
+                self.toast("The shell exited before running the command. Try again.");
+            }
             self.show_terminal = false;
             self.focus_composer = true;
         }
-        true
+        close
+    }
+
+    fn terminal_path(&self) -> String {
+        self.project_path().unwrap_or_else(|| std::env::var("HOME").ok().filter(|home| !home.is_empty()).unwrap_or_else(|| "/".into()))
     }
 
     pub(super) fn terminal_drawer(&mut self, ui: &mut Ui) {
-        let path = self.project_path().unwrap_or_else(|| std::env::var("HOME").ok().filter(|home| !home.is_empty()).unwrap_or_else(|| "/".into()));
+        let path = self.terminal_path();
         if self.terminal.as_ref().is_none_or(|t| t.cwd != path) {
             if self.terminal_job.as_ref().is_none_or(|(cwd, _)| cwd != &path) {
                 let ctx = ui.ctx().clone();
@@ -419,10 +424,18 @@ impl App {
                     });
                 });
                 if let Some(t) = self.terminal.as_mut().filter(|t| t.cwd == path) {
+                    let mut command_failed = false;
                     if let Some(cmd) = self.terminal_cmd.take() {
-                        t.run(&cmd);
+                        if t.failed_to_start() {
+                            command_failed = true;
+                        } else {
+                            t.run(&cmd);
+                        }
                     }
                     t.show(ui);
+                    if command_failed {
+                        self.toast("The shell could not start. Try the command again after reopening Terminal.");
+                    }
                 } else {
                     ui.label(RichText::new("Starting shell…").color(p().faint));
                 }
