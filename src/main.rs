@@ -73,6 +73,7 @@ fn main() -> eframe::Result {
         "Leo Code",
         options,
         Box::new(|cc| {
+            mac::clear_native_quit_shortcut();
             theme::install(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let dir = store::Store::default_dir();

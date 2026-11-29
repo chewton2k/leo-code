@@ -357,9 +357,24 @@ impl App {
 
     pub(super) fn toggle_terminal(&mut self) {
         self.show_terminal = !self.show_terminal;
-        if self.show_terminal && self.terminal.as_mut().is_some_and(|terminal| terminal.is_dead()) {
+        if self.show_terminal && self.terminal.as_ref().is_some_and(|terminal| terminal.failed_to_start()) {
             self.terminal = None;
         }
+    }
+
+    pub(super) fn reap_terminal(&mut self) -> bool {
+        if !self.terminal.as_ref().is_some_and(|terminal| terminal.exited()) {
+            return false;
+        }
+        self.terminal = None;
+        if self.terminal_cmd.take().is_some() {
+            self.toast("The shell exited before running the command. Try again.");
+        }
+        if self.show_terminal {
+            self.show_terminal = false;
+            self.focus_composer = true;
+        }
+        true
     }
 
     pub(super) fn terminal_drawer(&mut self, ui: &mut Ui) {
@@ -374,6 +389,9 @@ impl App {
             if let Some(terminal) = terminal {
                 self.terminal = Some(terminal);
                 self.terminal_job = None;
+                if self.reap_terminal() {
+                    return;
+                }
             }
         } else {
             self.terminal_job = None;

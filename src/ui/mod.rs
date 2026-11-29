@@ -33,6 +33,7 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
     ("⌃`", "Terminal"),
     ("⌘,", "Settings"),
     ("⌘K", "Command palette"),
+    ("⌘Q", "Hold or press twice to quit"),
     ("⌘B", "Toggle sidebar"),
     ("⌘F", "Filter threads and projects"),
     ("⇧⌘F", "Find in this thread"),
@@ -53,6 +54,27 @@ struct UpdateWatch {
     check: mpsc::SyncSender<()>,
     results: mpsc::Receiver<UpdateState>,
     state: UpdateState,
+}
+
+#[derive(Default)]
+struct QuitShortcut {
+    last_press: Option<Instant>,
+    hold_since: Option<Instant>,
+}
+
+impl QuitShortcut {
+    fn press(&mut self, now: Instant) -> bool {
+        self.hold_since = Some(now);
+        self.last_press.replace(now).is_some_and(|at| now - at <= Duration::from_millis(500))
+    }
+
+    fn hold_remaining(&mut self, now: Instant, held: bool) -> Option<Duration> {
+        if !held {
+            self.hold_since = None;
+        }
+        let elapsed = now - self.hold_since?;
+        Some(Duration::from_millis(1_200).saturating_sub(elapsed))
+    }
 }
 
 fn spawn_job<T: Send + 'static>(ctx: &egui::Context, run: impl FnOnce() -> T + Send + 'static) -> Job<T> {
@@ -130,6 +152,7 @@ pub struct App {
     terminal: Option<crate::terminal::Terminal>,
     terminal_job: Option<(String, Job<crate::terminal::Terminal>)>,
     quitting: bool,
+    quit_shortcut: QuitShortcut,
     first_frame: bool,
     updates: Option<UpdateWatch>,
     restart: Arc<Mutex<Option<PathBuf>>>,
@@ -157,6 +180,7 @@ impl App {
         let thread = st.threads.iter().rev().find(|t| t.parent.is_none()).map(|t| t.id.clone());
         let project =
             thread.as_ref().and_then(|t| st.thread(t)).map(|t| t.project.clone()).or_else(|| st.projects.first().map(|p| p.id.clone()));
+        let seen_turn = st.threads.iter().map(|t| (t.id.clone(), t.turn)).collect();
         drop(st);
         App {
             core,
@@ -178,7 +202,7 @@ impl App {
             show_shortcuts: false,
             palette: None,
             sidebar_hidden: false,
-            seen_turn: Default::default(),
+            seen_turn,
             toasts: Vec::new(),
             seen_busy: Default::default(),
             seen_stopping: HashSet::new(),
@@ -211,6 +235,7 @@ impl App {
             terminal: None,
             terminal_job: None,
             quitting: false,
+            quit_shortcut: QuitShortcut::default(),
             first_frame: true,
             updates: None,
             restart,
@@ -463,6 +488,35 @@ impl App {
         esc
     }
 
+    fn check_quit_shortcut(&mut self, ctx: &egui::Context) {
+        let (focused, pressed, held) = ctx.input(|i| {
+            let command = egui::Modifiers::COMMAND;
+            let pressed = i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key: Key::Q, pressed: true, repeat: false, modifiers, .. } if modifiers.matches_exact(command))
+            });
+            (i.focused, pressed, i.key_down(Key::Q) && i.modifiers.matches_exact(command))
+        });
+        if !focused {
+            self.quit_shortcut = QuitShortcut::default();
+            return;
+        }
+        let now = Instant::now();
+        let double_press = pressed && self.quit_shortcut.press(now);
+        let remaining = self.quit_shortcut.hold_remaining(now, held);
+        if double_press || remaining == Some(Duration::ZERO) {
+            self.quit_shortcut = QuitShortcut::default();
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            if pressed {
+                self.toast_quit_shortcut();
+            }
+            if let Some(delay) = remaining {
+                ctx.request_repaint_after(delay);
+            }
+        }
+    }
+
     fn cycle_thread(&mut self, ui: &Ui, previous: bool) {
         if self.show_settings {
             return;
@@ -668,6 +722,8 @@ impl eframe::App for App {
         if self.driver.as_ref().is_some_and(|d| !d.done) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        self.check_quit_shortcut(ctx);
+        self.reap_terminal();
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::mac::hide_app();
@@ -695,7 +751,9 @@ impl eframe::App for App {
         let was_settings = self.show_settings;
         let stop_shortcut = self.shortcuts(ui);
         self.palette_ui(&ctx);
-        self.track_seen();
+        if ctx.input(|i| i.focused) {
+            self.track_seen();
+        }
         self.sidebar(ui);
         // Without the sidebar the header would sit under the macOS traffic lights.
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -967,6 +1025,24 @@ mod tests {
         for &(chord, _) in SHORTCUTS {
             assert!(chords.insert(chord), "duplicate shortcut: {chord}");
         }
+    }
+
+    #[test]
+    fn quit_shortcut_requires_a_quick_second_press_or_a_continuous_hold() {
+        let now = Instant::now();
+        let mut quit = QuitShortcut::default();
+        assert!(!quit.press(now));
+        assert_eq!(quit.hold_remaining(now, true), Some(Duration::from_millis(1_200)));
+        assert_eq!(quit.hold_remaining(now + Duration::from_millis(200), false), None);
+        assert_eq!(quit.hold_remaining(now + Duration::from_secs(2), true), None);
+        assert!(quit.press(now + Duration::from_millis(500)));
+
+        let mut quit = QuitShortcut::default();
+        assert!(!quit.press(now));
+        let later = now + Duration::from_millis(501);
+        assert!(!quit.press(later));
+        assert_eq!(quit.hold_remaining(later + Duration::from_millis(1_199), true), Some(Duration::from_millis(1)));
+        assert_eq!(quit.hold_remaining(later + Duration::from_millis(1_200), true), Some(Duration::ZERO));
     }
 
     #[test]

@@ -154,19 +154,17 @@ impl App {
         }
     }
 
-    /// Viewing a thread marks its latest turn as seen; a new thread starts seen unless it is mid-turn.
+    /// A turn is seen after viewing its result.
     pub(super) fn track_seen(&mut self) {
-        let st = self.core.lock();
-        for t in &st.threads {
-            let viewing = !self.show_settings && self.thread.as_deref() == Some(t.id.as_str());
-            match self.seen_turn.get_mut(&t.id) {
-                Some(seen) if viewing => *seen = t.turn,
-                Some(_) => {}
-                None => {
-                    self.seen_turn.insert(t.id.clone(), if t.busy() { t.turn.saturating_sub(1) } else { t.turn });
-                }
-            }
+        if let Some(id) = self.thread.as_ref().filter(|_| !self.show_settings)
+            && let Some(turn) = self.core.lock().thread(id).filter(|t| !t.busy()).map(|t| t.turn)
+        {
+            self.seen_turn.insert(id.clone(), turn);
         }
+    }
+
+    fn thread_unread(&self, t: &Thread) -> bool {
+        !t.busy() && t.status != Status::Cancelled && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or_default()
     }
 
     pub(super) fn sidebar(&mut self, ui: &mut Ui) {
@@ -529,7 +527,7 @@ impl App {
                 finished.push(t);
                 continue;
             }
-            if !selected && !filtering
+            if !t.archived && !selected && !filtering
                 && let Some(delay) = worker_grace_remaining(t, now)
             {
                 ui.ctx().request_repaint_after(delay);
@@ -550,7 +548,12 @@ impl App {
             ui.data_mut(|d| d.insert_temp(archive_open_id(&proj.id, filtering), !archive.fully_closed()));
         }
         if !finished.is_empty() {
-            egui::CollapsingHeader::new(RichText::new(format!("{} finished workers", finished.len())).size(12.0).color(p().faint))
+            let unread = finished.iter().filter(|t| self.thread_unread(t)).count();
+            let mut label = format!("Finished agents ({})", finished.len());
+            if unread > 0 {
+                label.push_str(&format!(" · {unread} unread"));
+            }
+            egui::CollapsingHeader::new(RichText::new(label).size(12.0).color(if unread > 0 { p().text } else { p().muted }))
                 .id_salt((&proj.id, "finished-workers"))
                 .show(ui, |ui| {
                     finished.sort_by_key(|t| std::cmp::Reverse(t.last_active));
@@ -575,10 +578,10 @@ impl App {
         let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &t.id).map(|(_, title)| title);
         let mut title_rect = None;
         let mut edit = None;
-        let unread = !t.busy()
-            && t.status != Status::Cancelled
-            && !selected
-            && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or(t.turn);
+        let unread = !t.archived && !selected && self.thread_unread(t);
+        let worker_result = (!t.archived && worker_settles_at(t).is_some()).then(|| {
+            if t.status == Status::Cancelled { (icon::MINUS, "Stopped") } else { (icon::CHECK, "Completed") }
+        });
         let word = match t.status {
             _ if t.archived => None,
             Status::Running => Some(("Working", p().muted)),
@@ -595,8 +598,16 @@ impl App {
         };
         // The word is for wide rows only; narrower rows keep the dot and a tooltip.
         let wide = ui.available_width() - indent >= 240.0;
-        let resp = row(ui, &t.title, selected, indent, |ui| {
-            let mark = if t.busy() {
+        let row_label = match worker_result {
+            Some((_, status)) if unread => format!("{}, {status}, unread", t.title),
+            Some((_, status)) => format!("{}, {status}", t.title),
+            None => t.title.clone(),
+        };
+        let resp = row(ui, &row_label, selected, indent, |ui| {
+            let mark = if let Some((glyph, status)) = worker_result {
+                ui.label(ico(glyph).size(12.0).color(if unread { p().good } else { p().muted }))
+                    .on_hover_text(format!("{status} · {}", t.name))
+            } else if t.busy() {
                 blot(ui, 10.0, if t.archived { p().faint } else { p().agent })
             } else {
                 dot(ui, if t.archived && !finished { p().faint } else { status_color(t) })
@@ -609,8 +620,10 @@ impl App {
                     mark.on_hover_text(word);
                 }
             }
-            let name = if finished { t.name.as_str() } else { t.name.split(' ').next().unwrap_or("") };
-            ui.label(RichText::new(name).size(if finished { 12.0 } else { 16.0 }).color(if t.archived { p().faint } else { p().muted })).on_hover_text(&t.name);
+            if !finished {
+                let name = t.name.split(' ').next().unwrap_or("");
+                ui.label(RichText::new(name).size(16.0).color(if t.archived { p().faint } else { p().muted })).on_hover_text(&t.name);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let logo = provider_logo(t.provider, 13.0);
                 let logo = if t.archived {

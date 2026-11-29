@@ -9,6 +9,18 @@ mod imp {
         }
     }
 
+    pub fn clear_native_quit_shortcut() {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        // Leave the native Quit action in the menu and let egui handle its keyboard shortcut.
+        unsafe {
+            let app = NSApplication::sharedApplication(mtm);
+            let Some(menu) = app.mainMenu().and_then(|menu| menu.itemArray().firstObject()).and_then(|item| item.submenu()) else { return };
+            if let Some(quit) = menu.itemArray().iter().find(|item| item.action() == Some(objc2::sel!(terminate:))) {
+                quit.setKeyEquivalent(&NSString::from_str(""));
+            }
+        }
+    }
+
     /// Cmd+V that egui cannot see: a file copied in Finder or an image on the pasteboard. `on`
     /// returns true when it took the paste, and then the key press stops here.
     pub fn watch_paste(on: impl Fn(super::Pasted) -> bool + 'static) {
@@ -172,6 +184,7 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     pub fn hide_app() {}
+    pub fn clear_native_quit_shortcut() {}
     pub fn watch_paste(_: impl Fn(super::Pasted) -> bool + 'static) {}
     pub fn place_traffic_lights(_: f64, _: f64) {}
     pub fn show_for_tests() {}

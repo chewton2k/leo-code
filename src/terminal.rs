@@ -33,18 +33,15 @@ impl Terminal {
         }
     }
 
-    pub fn is_dead(&mut self) -> bool {
-        if self.events.try_iter().any(|(_, event)| matches!(event, PtyEvent::Exit)) {
-            self.backend = None;
-            self.error = Some("Shell exited. Toggle the terminal to start a new one".into());
-        }
+    pub fn failed_to_start(&self) -> bool {
         self.backend.is_none()
     }
 
+    pub fn exited(&self) -> bool {
+        self.events.try_iter().any(|(_, event)| matches!(event, PtyEvent::Exit))
+    }
+
     pub fn show(&mut self, ui: &mut Ui) {
-        if self.is_dead() {
-            self.focused = false;
-        }
         let Some(backend) = &mut self.backend else {
             ui.label(egui::RichText::new(self.error.as_deref().unwrap_or("")).color(theme::p().faint));
             return;
@@ -66,5 +63,21 @@ impl Terminal {
             .set_theme(TerminalTheme::new(Box::new(palette)))
             .set_font(TerminalFont::new(FontSettings { font_type: theme::mono(12.0) }));
         ui.add(view);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_shell_exit_dismisses_the_terminal() {
+        let (tx, events) = channel();
+        let terminal = Terminal { cwd: "/".into(), focused: false, backend: None, events, error: Some("Shell failed to start".into()) };
+        assert!(terminal.failed_to_start());
+        tx.send((0, PtyEvent::Wakeup)).unwrap();
+        assert!(!terminal.exited());
+        tx.send((0, PtyEvent::Exit)).unwrap();
+        assert!(terminal.exited());
     }
 }
