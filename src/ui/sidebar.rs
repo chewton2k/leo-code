@@ -120,8 +120,13 @@ pub(super) fn matching_threads<'a>(threads: &'a [Thread], projects: &[Project], 
 }
 
 fn worker_settles_at(t: &Thread) -> Option<i64> {
-    (t.is_worker() && (t.status == Status::Cancelled || (t.status == Status::Idle && t.final_text.is_some())))
+    (t.is_worker() && (t.status == Status::Cancelled || (t.status == Status::Idle && (t.final_text.is_some() || t.last_turn_stopped))))
         .then(|| if t.last_active > 0 { t.last_active.saturating_add(WORKER_GRACE_SECS) } else { 0 })
+}
+
+fn worker_grace_remaining(t: &Thread, now: i64) -> Option<Duration> {
+    let seconds = worker_settles_at(t)?.saturating_sub(now);
+    (seconds > 0).then(|| Duration::from_secs(seconds.min(WORKER_GRACE_SECS) as u64))
 }
 
 fn show_in_thread_group(t: &Thread, selected: bool, filtering: bool, now: i64) -> bool {
@@ -149,19 +154,8 @@ impl App {
         }
     }
 
-    /// Viewing a thread marks its latest turn as seen; a new thread starts seen unless it is mid-turn.
-    pub(super) fn track_seen(&mut self) {
-        let st = self.core.lock();
-        for t in &st.threads {
-            let viewing = !self.show_settings && self.thread.as_deref() == Some(t.id.as_str());
-            match self.seen_turn.get_mut(&t.id) {
-                Some(seen) if viewing => *seen = t.turn,
-                Some(_) => {}
-                None => {
-                    self.seen_turn.insert(t.id.clone(), if t.busy() { t.turn.saturating_sub(1) } else { t.turn });
-                }
-            }
-        }
+    fn thread_unread(&self, t: &Thread) -> bool {
+        !t.busy() && t.status != Status::Cancelled && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or_default()
     }
 
     pub(super) fn sidebar(&mut self, ui: &mut Ui) {
@@ -236,6 +230,14 @@ impl App {
                 .clicked()
                 {
                     self.open_project();
+                }
+                let agents = row(ui, "Agents", self.show_agents, 0.0, |ui| {
+                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(p().faint)));
+                    ui.label(RichText::new("Agents").color(if self.show_agents { p().text } else { p().muted }));
+                });
+                self.hot.insert("agents", agents.rect);
+                if agents.clicked() {
+                    self.toggle_agents();
                 }
                 let filter_id = egui::Id::new(FILTER);
                 let rename_id = egui::Id::new(RENAME);
@@ -524,10 +526,10 @@ impl App {
                 finished.push(t);
                 continue;
             }
-            if !selected && !filtering
-                && let Some(at) = worker_settles_at(t)
+            if !t.archived && !selected && !filtering
+                && let Some(delay) = worker_grace_remaining(t, now)
             {
-                ui.ctx().request_repaint_after(Duration::from_secs((at - now) as u64));
+                ui.ctx().request_repaint_after(delay);
             }
             // Keep a settled selection visible even if it was opened from outside the archive.
             if t.archived && !(selected && !show_in_thread_group(t, false, filtering, now)) {
@@ -545,7 +547,12 @@ impl App {
             ui.data_mut(|d| d.insert_temp(archive_open_id(&proj.id, filtering), !archive.fully_closed()));
         }
         if !finished.is_empty() {
-            egui::CollapsingHeader::new(RichText::new(format!("{} finished workers", finished.len())).size(12.0).color(p().faint))
+            let unread = finished.iter().filter(|t| self.thread_unread(t)).count();
+            let mut label = format!("Finished agents ({})", finished.len());
+            if unread > 0 {
+                label.push_str(&format!(" · {unread} unread"));
+            }
+            egui::CollapsingHeader::new(RichText::new(label).size(12.0).color(if unread > 0 { p().text } else { p().muted }))
                 .id_salt((&proj.id, "finished-workers"))
                 .show(ui, |ui| {
                     finished.sort_by_key(|t| std::cmp::Reverse(t.last_active));
@@ -563,17 +570,17 @@ impl App {
     }
 
     fn thread_row(&mut self, ui: &mut Ui, t: &Thread, all: &[&Thread], level: usize, finished: bool) {
-        let selected = self.thread.as_deref() == Some(t.id.as_str());
+        let selected = !self.show_agents && self.thread.as_deref() == Some(t.id.as_str());
         let indent = level as f32 * 16.0;
         let rename_id = egui::Id::new(RENAME);
         let edit_id = rename_id.with(&t.id);
         let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &t.id).map(|(_, title)| title);
         let mut title_rect = None;
         let mut edit = None;
-        let unread = !t.busy()
-            && t.status != Status::Cancelled
-            && !selected
-            && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or(t.turn);
+        let unread = !t.archived && !selected && self.thread_unread(t);
+        let worker_result = (!t.archived && worker_settles_at(t).is_some()).then(|| {
+            if t.status == Status::Cancelled || t.last_turn_stopped { (icon::MINUS, "Stopped") } else { (icon::FILE_TEXT, "Result ready") }
+        });
         let word = match t.status {
             _ if t.archived => None,
             Status::Running => Some(("Working", p().muted)),
@@ -590,8 +597,16 @@ impl App {
         };
         // The word is for wide rows only; narrower rows keep the dot and a tooltip.
         let wide = ui.available_width() - indent >= 240.0;
-        let resp = row(ui, &t.title, selected, indent, |ui| {
-            let mark = if t.busy() {
+        let row_label = match worker_result {
+            Some((_, status)) if unread => format!("{}, {status}, unread", t.title),
+            Some((_, status)) => format!("{}, {status}", t.title),
+            None => t.title.clone(),
+        };
+        let resp = row(ui, &row_label, selected, indent, |ui| {
+            let mark = if let Some((glyph, status)) = worker_result {
+                ui.label(ico(glyph).size(12.0).color(if unread { p().text } else { p().muted }))
+                    .on_hover_text(format!("{status} · {}", t.name))
+            } else if t.busy() {
                 blot(ui, 10.0, if t.archived { p().faint } else { p().agent })
             } else {
                 dot(ui, if t.archived && !finished { p().faint } else { status_color(t) })
@@ -604,8 +619,10 @@ impl App {
                     mark.on_hover_text(word);
                 }
             }
-            let name = if finished { t.name.as_str() } else { t.name.split(' ').next().unwrap_or("") };
-            ui.label(RichText::new(name).size(if finished { 12.0 } else { 16.0 }).color(if t.archived { p().faint } else { p().muted })).on_hover_text(&t.name);
+            if !finished {
+                let name = t.name.split(' ').next().unwrap_or("");
+                ui.label(RichText::new(name).size(16.0).color(if t.archived { p().faint } else { p().muted })).on_hover_text(&t.name);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let logo = provider_logo(t.provider, 13.0);
                 let logo = if t.archived {
@@ -640,8 +657,7 @@ impl App {
             ui.painter().vline(x, resp.rect.y_range().expand(2.0), Stroke::new(1.0, p().line));
         }
         if resp.clicked() {
-            self.project = Some(t.project.clone());
-            self.thread = Some(t.id.clone());
+            self.open_thread(t.project.clone(), t.id.clone());
         }
         if let Some((edit, title)) = edit.zip(draft) {
             if edit.lost_focus() {
@@ -716,6 +732,14 @@ mod tests {
         worker.last_active = now - WORKER_GRACE_SECS + 1;
         assert!(show_in_thread_group(&worker, false, false, now));
         assert!(!show_in_thread_group(&worker, false, false, now + 1));
+        worker.archived = true;
+        assert_eq!(worker_grace_remaining(&worker, now), Some(Duration::from_secs(1)));
+        assert_eq!(worker_grace_remaining(&worker, now + 1), None);
+        assert_eq!(worker_grace_remaining(&worker, now + 2), None);
+        worker.last_active = i64::MAX;
+        assert_eq!(worker_grace_remaining(&worker, now), Some(Duration::from_secs(WORKER_GRACE_SECS as u64)));
+        worker.last_active = now - WORKER_GRACE_SECS + 1;
+        worker.archived = false;
         for status in [Status::Running, Status::Stopping, Status::WaitingApproval, Status::Failed] {
             worker.status = status;
             assert!(show_in_thread_group(&worker, false, false, now + 1));

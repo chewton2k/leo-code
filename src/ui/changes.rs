@@ -356,14 +356,42 @@ impl App {
     }
 
     pub(super) fn toggle_terminal(&mut self) {
-        self.show_terminal = !self.show_terminal;
-        if self.show_terminal && self.terminal.as_mut().is_some_and(|terminal| terminal.is_dead()) {
+        let was_hidden = self.show_agents && !self.show_settings;
+        self.show_agents = false;
+        self.show_terminal = was_hidden || !self.show_terminal;
+        if self.show_terminal && self.terminal.as_ref().is_some_and(|terminal| terminal.failed_to_start()) {
             self.terminal = None;
         }
     }
 
+    pub(super) fn reap_terminal(&mut self) -> bool {
+        let Some(terminal) = self.terminal.as_mut() else {
+            return false;
+        };
+        if !terminal.exited() {
+            return false;
+        }
+        let terminal = self.terminal.take().unwrap();
+        let close = self.show_terminal && terminal.cwd == self.terminal_path();
+        if close {
+            let pending_command = self.terminal_cmd.take().is_some();
+            if let Some(error) = terminal.startup_error() {
+                self.toast(error);
+            } else if pending_command {
+                self.toast("The shell exited before running the command. Try again.");
+            }
+            self.show_terminal = false;
+            self.focus_composer = true;
+        }
+        close
+    }
+
+    fn terminal_path(&self) -> String {
+        self.project_path().unwrap_or_else(|| std::env::var("HOME").ok().filter(|home| !home.is_empty()).unwrap_or_else(|| "/".into()))
+    }
+
     pub(super) fn terminal_drawer(&mut self, ui: &mut Ui) {
-        let path = self.project_path().unwrap_or_else(|| std::env::var("HOME").ok().filter(|home| !home.is_empty()).unwrap_or_else(|| "/".into()));
+        let path = self.terminal_path();
         if self.terminal.as_ref().is_none_or(|t| t.cwd != path) {
             if self.terminal_job.as_ref().is_none_or(|(cwd, _)| cwd != &path) {
                 let ctx = ui.ctx().clone();
@@ -374,6 +402,9 @@ impl App {
             if let Some(terminal) = terminal {
                 self.terminal = Some(terminal);
                 self.terminal_job = None;
+                if self.reap_terminal() {
+                    return;
+                }
             }
         } else {
             self.terminal_job = None;
@@ -401,10 +432,18 @@ impl App {
                     });
                 });
                 if let Some(t) = self.terminal.as_mut().filter(|t| t.cwd == path) {
+                    let mut command_failed = false;
                     if let Some(cmd) = self.terminal_cmd.take() {
-                        t.run(&cmd);
+                        if t.failed_to_start() {
+                            command_failed = true;
+                        } else {
+                            t.run(&cmd);
+                        }
                     }
                     t.show(ui);
+                    if command_failed {
+                        self.toast("The shell could not start. Try the command again after reopening Terminal.");
+                    }
                 } else {
                     ui.label(RichText::new("Starting shell…").color(p().faint));
                 }

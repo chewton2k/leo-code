@@ -107,6 +107,8 @@ The gate is a lexical scan, not a shell parser. Treat it as a backstop, not a gu
 
 Closing the window hides leo and lets agents keep working. Cmd+Q stops them.
 
+Open **Agents** in the sidebar or search for **Agents overview** in the command palette to see approvals, failures, running agents and finished results across projects. Select a row to open its thread.
+
 ## Settings
 
 - **General**: model and effort for new threads, and theme.

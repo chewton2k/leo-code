@@ -355,7 +355,7 @@ impl App {
                                 self.terminal_cmd = Some(auth_command(binary, args));
                                 if !self.show_terminal {
                                     self.toggle_terminal();
-                                } else if self.terminal.as_mut().is_some_and(|t| t.is_dead()) {
+                                } else if self.terminal.as_ref().is_some_and(|t| t.failed_to_start()) {
                                     self.terminal = None;
                                 }
                             }

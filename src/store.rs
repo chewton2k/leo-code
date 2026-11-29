@@ -233,10 +233,7 @@ impl Store {
         let dir = dir.join("attachments");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
-        if let Err(err) = atomic_write(&path, bytes) {
-            let _ = fs::remove_file(path.with_extension("tmp"));
-            return Err(err);
-        }
+        atomic_write(&path, bytes)?;
         Ok(path)
     }
 
@@ -244,12 +241,17 @@ impl Store {
     /// to load, preserve it and try the last good copy.
     pub fn load(&self) -> State {
         let path = self.dir.join("state.json");
+        let backup = || fs::read(path.with_extension("json.bak")).ok().and_then(|b| serde_json::from_slice::<State>(&b).ok());
         let (problem, error) = match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(st) => return st,
                 Err(e) => ("damaged", e.to_string()),
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return State::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(mut state) = backup() else { return State::default() };
+                state.notice = Some("Your saved state was missing. Leo restored the last good copy.".into());
+                return state;
+            }
             Err(e) => ("unreadable", e.to_string()),
         };
         let kept = self.dir.join(format!("state.{problem}-{}-{}.json", now_ms() / 1000, uuid::Uuid::new_v4()));
@@ -265,7 +267,7 @@ impl Store {
                 format!("Your saved state was {problem} and could not be moved. Saving state is disabled for this session.")
             }
         };
-        let backup = fs::read(self.dir.join("state.json.bak")).ok().and_then(|b| serde_json::from_slice::<State>(&b).ok());
+        let backup = backup();
         let recovery = if backup.is_some() { "leo restored the last good copy." } else { "leo started fresh." };
         let mut st = backup.unwrap_or_default();
         st.notice = Some(format!("{notice} {recovery}"));
@@ -366,13 +368,30 @@ impl Store {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    fs::File::create(&tmp).and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all())).map_err(|e| e.to_string())?;
-    // Keep the previous good state.json, so a damaged file can be recovered.
-    if path.file_name().is_some_and(|n| n == "state.json") && path.exists() {
-        let _ = fs::copy(path, path.with_extension("json.bak"));
+    // An unreadable previous state must never displace the last good backup.
+    if path.file_name().is_some_and(|n| n == "state.json")
+        && let Ok(previous) = fs::read(path)
+        && serde_json::from_slice::<State>(&previous).is_ok()
+        && let Err(error) = atomic_replace(&path.with_extension("json.bak"), &previous)
+    {
+        eprintln!("leo: could not replace the state backup: {error}");
     }
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    atomic_replace(path, bytes).map_err(|e| e.to_string())
+}
+
+fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    // Reclaim an interrupted stage without following a link or touching the published file.
+    if let Err(error) = fs::remove_file(&tmp)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    let mut staged = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(error) = staged.write_all(bytes).and_then(|_| staged.sync_all()).and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
     // The rename is only durable once the directory entry is synced too.
     if let Some(dir) = path.parent().and_then(|d| fs::File::open(d).ok()) {
         let _ = dir.sync_all();
@@ -418,6 +437,56 @@ mod tests {
         assert_eq!(back.projects.len(), 1, "restored from backup");
         assert!(back.notice.as_deref().unwrap_or("").contains("damaged"));
         assert!(fs::read_dir(&store.dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("state.damaged-")));
+    }
+
+    #[test]
+    fn missing_state_is_restored_and_the_backup_survives_republication() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let mut saved = State::default();
+        saved.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false });
+        store.save_meta(&saved);
+        store.flush();
+        let primary = store.dir.join("state.json");
+        let backup = store.dir.join("state.json.bak");
+        fs::rename(&primary, &backup).unwrap();
+        let bytes = fs::read(&backup).unwrap();
+        let recovered = store.load();
+        assert_eq!(recovered.projects[0].id, "p");
+        assert!(recovered.notice.as_deref().unwrap().contains("missing"));
+        store.save_meta(&recovered);
+        store.flush();
+        assert_eq!(fs::read(primary).unwrap(), bytes);
+        assert_eq!(fs::read(backup).unwrap(), bytes);
+    }
+
+    #[test]
+    fn corrupt_primary_cannot_replace_the_backup() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let state = State::default();
+        let primary = store.dir.join("state.json");
+        let backup = store.dir.join("state.json.bak");
+        let bytes = serde_json::to_vec(&state).unwrap();
+        fs::write(&primary, b"{ interrupted JSON").unwrap();
+        fs::write(&backup, &bytes).unwrap();
+        store.save_meta(&state);
+        store.flush();
+        assert_eq!(fs::read(primary).unwrap(), bytes);
+        assert_eq!(fs::read(backup).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_later_write_reclaims_an_interrupted_stage() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let path = store.dir.join("state.json");
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, b"interrupted write").unwrap();
+        store.save_meta(&State::default());
+        store.flush();
+        assert!(serde_json::from_slice::<State>(&fs::read(path).unwrap()).is_ok());
+        assert!(!tmp.exists());
     }
 
     #[test]
@@ -565,6 +634,7 @@ mod tests {
             session: Some("s1".into()),
             depth: 0,
             final_text: None,
+            last_turn_stopped: false,
             usage: Default::default(),
             turn: 0,
             archived: false,
@@ -639,16 +709,20 @@ mod tests {
         store.flush();
 
         let path = store.thread_path("t");
-        let tmp = path.with_extension("tmp");
-        fs::create_dir(&tmp).unwrap();
+        let original = path.with_extension("saved");
+        let original_bytes = fs::read(&path).unwrap();
+        fs::rename(&path, &original).unwrap();
+        // A directory at the destination makes the final publish fail regardless of the staging name.
+        fs::create_dir(&path).unwrap();
         items[0].text = "changed".into();
         store.save_items("t", &items);
-        store.tx.send(Job::Splice(path, 0, b"bad tail\n".to_vec())).unwrap();
+        store.tx.send(Job::Splice(path.clone(), 0, b"bad tail\n".to_vec())).unwrap();
         store.flush();
-        assert_eq!(store.read_items("t")[0].text, "original");
-        assert!(store.read_logs(1).contains("store_error"));
+        assert_eq!(fs::read(&original).unwrap(), original_bytes);
+        assert_eq!(store.read_logs(1).lines().filter(|line| line.contains("store_error")).count(), 1);
 
-        fs::remove_dir(tmp).unwrap();
+        fs::remove_dir(&path).unwrap();
+        fs::rename(original, path).unwrap();
         items.push(Item::new(Kind::Assistant, "reply"));
         store.save_items("t", &items);
         store.flush();

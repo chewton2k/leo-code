@@ -24,6 +24,16 @@ impl App {
         self.toasts.push(Toast { text: text.into(), action: None, born: Instant::now() });
     }
 
+    pub(super) fn toast_quit_shortcut(&mut self) {
+        let hint = if cfg!(target_os = "macos") {
+            "Hold ⌘Q or press it twice quickly to quit"
+        } else {
+            "Hold Ctrl+Q or press it twice quickly to quit"
+        };
+        self.toasts.retain(|toast| toast.text != hint);
+        self.toast(hint);
+    }
+
     pub(super) fn toast_with_action(&mut self, text: impl Into<String>, label: impl Into<String>, action: ToastAction) {
         self.toasts.push(Toast { text: text.into(), action: Some((label.into(), action)), born: Instant::now() });
     }
@@ -78,9 +88,7 @@ impl App {
                 Some((_, ToastAction::OpenThread(id))) => {
                     let project = self.core.lock().thread(&id).map(|thread| thread.project.clone());
                     if let Some(project) = project {
-                        self.select_project(project);
-                        self.thread = Some(id);
-                        self.show_settings = false;
+                        self.open_thread(project, id);
                         self.show_shortcuts = false;
                     }
                 }

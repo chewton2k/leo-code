@@ -80,7 +80,7 @@ pub(super) fn status_color(t: &Thread) -> Color32 {
     match t.status {
         Status::Running | Status::WaitingApproval => p().agent,
         Status::Failed => p().bad,
-        Status::Idle if t.is_worker() && t.final_text.is_some() => p().good,
+        Status::Idle if t.is_worker() && t.final_text.is_some() && !t.last_turn_stopped => p().good,
         _ => p().faint,
     }
 }

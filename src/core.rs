@@ -788,6 +788,7 @@ impl Core {
                 session: None,
                 depth,
                 final_text: None,
+                last_turn_stopped: false,
                 usage: Default::default(),
                 turn: 0,
                 archived: false,
@@ -2073,7 +2074,10 @@ impl Core {
             return;
         }
         // The turn's retries are over: its one notice says how they ended instead of a countdown.
-        let retried = self.retried.lock().unwrap().remove(thread).filter(|r| r.turn == turn);
+        let retried = {
+            let mut retries = self.retried.lock().unwrap();
+            if retries.get(thread).is_some_and(|r| r.turn == turn) { retries.remove(thread) } else { None }
+        };
         if let Some(r) = retried {
             let outcome = match &end {
                 TurnEnd::Completed(_) => format!(". Recovered on retry {}", r.tries),
@@ -2263,6 +2267,7 @@ impl Core {
                 TurnEnd::Completed(text) => {
                     t.handoff = None;
                     t.status = Status::Idle;
+                    t.last_turn_stopped = false;
                     // A worker's answer outlives the compaction turn that follows it.
                     t.final_text = if compacted && text.is_none() { t.final_text.take() } else { text.map(|s| truncate(&s, FINAL_CAP)) };
                     if !compacted && t.session.is_some() && compact_at.is_some_and(|at| t.context_tokens >= at) {
@@ -2371,6 +2376,7 @@ impl Core {
                 }
                 TurnEnd::Stopped(_) | TurnEnd::StopTimedOut => {
                     t.status = Status::Idle;
+                    t.last_turn_stopped = true;
                     t.final_text = if let TurnEnd::Stopped(text) = end { text.map(|s| truncate(&s, FINAL_CAP)) } else { None };
                     t.items.push(Item::new(Kind::Notice, "Stopped"));
                     None
@@ -3639,6 +3645,24 @@ pub(crate) mod tests {
         }
         assert!(transient("API Error: 429 rate limit, resets 3:01pm", Some(30)));
         assert!(!transient("API Error: 429 rate limit, resets 9pm", Some(3600)));
+    }
+
+    #[test]
+    fn late_completion_preserves_the_current_turns_retry() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            begin_turn(t, "first".into());
+        });
+        core.end_turn(&id, 1, TurnEnd::Completed(None));
+        core.edit(&id, |t| {
+            begin_turn(t, "second".into());
+        });
+        assert!(core.schedule_retry(&id, 2, "API Error: 503 unavailable").is_some());
+        core.end_turn(&id, 1, TurnEnd::Completed(None));
+        assert!(core.retried.lock().unwrap().get(&id).is_some_and(|retry| retry.turn == 2 && retry.waiting));
+        core.end_turn(&id, 2, TurnEnd::Completed(None));
+        assert!(!core.retried.lock().unwrap().contains_key(&id));
     }
 
     #[test]
