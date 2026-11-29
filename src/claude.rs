@@ -209,9 +209,10 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
                 handle(&core2, &id2, &proc2, &v);
             }
         }
-        let code = child.wait().ok().and_then(|s| s.code());
-        // MCP servers and background tools in its group would outlive it.
+        // Stdout closed: end the group (MCP servers, background tools) before reaping, while the unreaped
+        // leader still reserves its pid, so a reused pid can never be hit.
         kill_group(proc2.pid);
+        let code = child.wait().ok().and_then(|s| s.code());
         core2.log_event("proc_exit", &id2, json!({"program": "claude", "pid": proc2.pid, "code": code}));
         core2.remove_pid(proc2.pid);
         let turn = {

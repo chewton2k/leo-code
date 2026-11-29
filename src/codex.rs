@@ -149,9 +149,10 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
                 dispatch(&core2, &srv, &v);
             }
         }
-        let code = child.wait().ok().and_then(|s| s.code());
-        // MCP servers and commands in its group would outlive it.
+        // Stdout closed: end the group (MCP servers, commands) before reaping, while the unreaped leader
+        // still reserves its pid, so a reused pid can never be hit.
         crate::core::kill_group(pid);
+        let code = child.wait().ok().and_then(|s| s.code());
         core2.log_event("proc_exit", "", json!({"program": "codex", "pid": pid, "code": code}));
         srv.closed.store(true, Ordering::Relaxed);
         server_exited(&core2, &srv, &stderr);
