@@ -267,6 +267,81 @@ fn deletion_target(target: &str, project: &str, cwd: Option<&Path>) -> Result<Pa
     Ok(rel)
 }
 
+/// Flags that hand an interpreter its program inline: `python3 -c CODE`, `node -e CODE`.
+fn inline_flags(name: &str) -> Option<&'static [&'static str]> {
+    let flags: &'static [&'static str] = match name {
+        n if n.starts_with("python") => &["-c"],
+        "node" | "bun" => &["-e", "--eval", "-p", "--print"],
+        "deno" => &["eval"],
+        "ruby" => &["-e"],
+        "perl" => &["-e", "-E"],
+        "php" => &["-r"],
+        "osascript" => &["-e"],
+        _ => return None,
+    };
+    Some(flags)
+}
+
+/// Quoted strings in a program's source, the paths and shell commands it is likely to act on.
+fn string_literals(code: &str) -> Vec<String> {
+    let (mut out, mut chars) = (vec![], code.chars());
+    while let Some(c) = chars.next() {
+        if !matches!(c, '\'' | '"' | '`') {
+            continue;
+        }
+        let mut lit = String::new();
+        while let Some(d) = chars.next() {
+            match d {
+                '\\' => lit.extend(chars.next()),
+                d if d == c => break,
+                d => lit.push(d),
+            }
+        }
+        out.push(lit);
+    }
+    out
+}
+
+/// Inline interpreter code: shell commands it runs are judged as typed, and a delete or move aimed
+/// at the project, its history, the home folder or a path outside the project is refused.
+fn judge_inline(code: &str, project: &str, cwd: Option<&Path>) -> Verdict {
+    let literals = string_literals(code);
+    let mut verdict = literals.iter().map(|l| judge_command_in(l, project, cwd)).fold(protected(code), Verdict::max);
+    let destructive = ["rmtree", "remove", "unlink", "rmdir", "rmSync", "rm_rf", "rimraf", "rename", "move", "delete", "truncate", "chmod", "chown"]
+        .iter()
+        .any(|call| code.contains(call));
+    if !destructive {
+        return verdict;
+    }
+    for lit in &literals {
+        match deletion_target(lit, project, cwd) {
+            Ok(rel) if rel.as_os_str().is_empty() || under_git(&rel) => {
+                verdict = verdict.max(Verdict::Block("runs inline code that deletes or moves the project or its history"));
+            }
+            Err(Verdict::Block(_)) if (lit.starts_with('/') || lit.starts_with('~')) && !temp_path(lit) => {
+                verdict = verdict.max(Verdict::Block("runs inline code that deletes or moves files outside the project"));
+            }
+            _ => {}
+        }
+    }
+    // A home path built at run time names no literal to check.
+    if ["expanduser", "Path.home", "homedir", "HOME"].iter().any(|h| code.contains(h)) {
+        verdict = verdict.max(Verdict::Block("runs inline code that deletes or moves files in your home folder"));
+    }
+    verdict
+}
+
+/// Whether any segment runs an interpreter on inline code, or feeds one a heredoc.
+fn runs_inline_code(cmd: &str) -> bool {
+    shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')')).any(|segment| {
+        let words: Vec<String> = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
+        let mut words = words.iter().map(String::as_str).peekable();
+        let name = executable(&mut words).to_lowercase();
+        let args: Vec<&str> = words.collect();
+        inline_flags(&name).is_some_and(|flags| args.iter().any(|a| flags.contains(a) || *a == "-") || cmd.contains("<<"))
+    })
+}
+
 /// A scratch path under the system temp folders, which agents may clear freely (dcg's rule too).
 fn temp_path(target: &str) -> bool {
     let tmp = std::env::var("TMPDIR").unwrap_or_default();
@@ -430,6 +505,11 @@ fn segment(segment: &str, project: &str, cwd: &mut Option<&Path>, read_only: boo
     let own = match name.as_str() {
         _ if shell => shell_script.map_or(Verdict::Allow, |script| judge_command_in(script, project, cwd)),
         "eval" => judge_command_in(&args.join(" "), project, cwd),
+        n if inline_flags(n).is_some_and(|flags| args.iter().any(|a| flags.contains(a))) => {
+            let flags = inline_flags(n).unwrap_or_default();
+            let code = args.iter().position(|a| flags.contains(a)).and_then(|i| args.get(i + 1)).copied().unwrap_or_default();
+            judge_inline(code, project, cwd)
+        }
         "rm" => {
             let forceful = args.iter().take_while(|&&w| w != "--").any(|w| {
                 matches!(*w, "--recursive" | "--force")
@@ -610,6 +690,7 @@ const HARD: &[&str] = &[
     "deletes a release",
     "touches repo metadata, agent config or secrets",
     "edits repo metadata, agent config or secrets",
+    "runs inline code outside the sandbox",
 ];
 
 /// The verdict when nobody is asked: hard checks block, everything else is allowed.
@@ -624,6 +705,10 @@ pub fn autonomous(verdict: Verdict) -> Verdict {
 /// Leaving the sandbox waits for a person unless agents run on their own. Git with no hook
 /// installed is the exception: nothing of the repository's own would run unsandboxed.
 pub fn sandbox_escape(cmd: &str, cwd: &str) -> Verdict {
+    // Inline programs can't be fully checked, so they always run where the OS sandbox confines them.
+    if runs_inline_code(cmd) {
+        return Verdict::Ask("runs inline code outside the sandbox");
+    }
     // One plain `git ...` and nothing else: no second command, redirect or expansion rides along.
     let git = !cmd.contains([';', '&', '|', '(', ')', '`', '$', '<', '>', '\n', '#']) && cmd.split_whitespace().next() == Some("git");
     if git && crate::git::can_auto_stage_or_commit(cwd) { Verdict::Allow } else { Verdict::Ask("runs outside the sandbox") }
@@ -709,6 +794,24 @@ mod tests {
         .unwrap();
         t.scout = scout;
         t
+    }
+
+    #[test]
+    fn inline_code_is_judged_and_kept_in_the_sandbox() {
+        let p = "/tmp";
+        let block = |c: &str| assert!(matches!(judge_command(c, p), Verdict::Block(_)), "{c}");
+        block("python3 -c \"import shutil; shutil.rmtree('/Users/x/Documents')\"");
+        block("python3 -c \"import os; os.system('rm -rf ~')\"");
+        block("node -e \"require('fs').rmSync(process.env.HOME, {recursive: true})\"");
+        block("osascript -e 'do shell script \"sudo rm -rf /\"'");
+        block("python3 -c \"open('~/.ssh/id_rsa').read()\"");
+        assert_eq!(judge_command("python3 -c 'print(1 + 1)'", p), Verdict::Allow);
+        assert_eq!(judge_command("python3 -c \"import shutil; shutil.rmtree('build')\"", p), Verdict::Allow);
+        for escape in ["python3 -c 'print(1)'", "python3 - <<EOF\nprint(1)\nEOF", "node -e 1"] {
+            let v = sandbox_escape(escape, p);
+            assert_eq!((v, kind(autonomous(v))), (Verdict::Ask("runs inline code outside the sandbox"), "block"), "{escape}");
+        }
+        assert_eq!(string_literals(r#"a('x\'y') + "z""#), vec!["x'y", "z"]);
     }
 
     #[test]

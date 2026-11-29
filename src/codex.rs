@@ -96,9 +96,36 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
     Ok(server)
 }
 
+/// Whether leo's output-compaction hook rides along on Codex threads. Codex runs a config hook only
+/// after a person reviews it, so it needs the trust bypass flag, used only when this Codex has it and
+/// agents run without asking anyway. Cleared if a Codex refuses the hook config.
+static CODEX_HOOKS: AtomicBool = AtomicBool::new(false);
+
+/// `--dangerously-bypass-hook-trust` placed where this Codex accepts it, if it has it at all.
+fn hook_trust_args(core: &Core, home: &str) -> Vec<String> {
+    let over = core.lock().settings.codex.path.clone();
+    let exe = crate::env::resolve("codex", &over).map_or_else(|| "codex".into(), |p| p.into_os_string());
+    let lists = |args: &[&str]| {
+        std::process::Command::new(&exe).args(args).current_dir(home).env("PATH", crate::env::login_path()).output().is_ok_and(|o| {
+            String::from_utf8_lossy(&o.stdout).contains("--dangerously-bypass-hook-trust") || String::from_utf8_lossy(&o.stderr).contains("--dangerously-bypass-hook-trust")
+        })
+    };
+    let flag = "--dangerously-bypass-hook-trust".to_string();
+    if lists(&["app-server", "--help"]) {
+        vec!["app-server".into(), flag]
+    } else if lists(&["--help"]) {
+        vec![flag, "app-server".into()]
+    } else {
+        vec!["app-server".into()]
+    }
+}
+
 fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-    let (mut child, stderr) = spawn(core, "codex", &["app-server".into()], &home, &[])?;
+    let compact = core.lock().settings.autonomous && crate::env::resolve("rtk", "").is_none() && crate::compact::hook_command_for("codex").is_some();
+    let args = if compact { hook_trust_args(core, &home) } else { vec!["app-server".into()] };
+    CODEX_HOOKS.store(args.len() > 1, Ordering::Relaxed);
+    let (mut child, stderr) = spawn(core, "codex", &args, &home, &[])?;
     let pid = child.id();
     core.log_event("proc_spawn", "", json!({"program": "codex", "pid": pid}));
     let stdout = child.stdout.take().ok_or("no stdout")?;
@@ -288,11 +315,17 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     let user_servers = if t.is_worker() && !loaded { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
     let mut params = thread_params(&t, &cwd, core.mcp.get(), compact_at, &user_servers);
     set_reply_style(&mut params, core.lock().settings.terse_replies);
+    if CODEX_HOOKS.load(Ordering::Relaxed)
+        && !t.scout
+        && let Some(command) = crate::compact::hook_command_for("codex")
+    {
+        params["config"]["hooks"] = json!({"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": command, "timeout": 10}]}]});
+    }
     let codex_id = match &t.session {
         Some(sid) if loaded => sid.clone(),
         Some(sid) => {
             params["threadId"] = json!(sid);
-            match srv.request("thread/resume", params.clone(), Duration::from_secs(60)) {
+            match request_thread(&srv, "thread/resume", params.clone()) {
                 Ok(_) => sid.clone(),
                 Err(e) if thread_missing(&e) => {
                     core.edit_turn(id, number, |t| {
@@ -448,8 +481,21 @@ fn thread_missing(e: &str) -> bool {
     ["not found", "no such", "unknown thread"].iter().any(|k| e.contains(k))
 }
 
+/// Open a thread; a Codex that refuses leo's hook config gets the same request without it.
+fn request_thread(srv: &Server, method: &str, mut params: Value) -> Result<Value, String> {
+    let error = match srv.request(method, params.clone(), Duration::from_secs(60)) {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    if params["config"].as_object_mut().and_then(|c| c.remove("hooks")).is_none() {
+        return Err(error);
+    }
+    CODEX_HOOKS.store(false, Ordering::Relaxed);
+    srv.request(method, params, Duration::from_secs(60))
+}
+
 fn start(srv: &Server, params: Value) -> Result<String, String> {
-    let r = srv.request("thread/start", params, Duration::from_secs(60))?;
+    let r = request_thread(srv, "thread/start", params)?;
     r["thread"]["id"].as_str().map(str::to_string).ok_or_else(|| "Codex did not return a thread id".into())
 }
 

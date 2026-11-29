@@ -19,9 +19,10 @@ const KEEP: usize = 80;
 pub fn cli(args: &[OsString]) -> Option<i32> {
     match args.first()?.to_str()? {
         HOOK => {
-            if args.get(1).is_some_and(|a| a == "claude") {
+            let provider = args.get(1).and_then(|a| a.to_str());
+            if matches!(provider, Some("claude" | "codex")) {
                 let input: Value = serde_json::from_reader(std::io::stdin().lock()).unwrap_or(Value::Null);
-                if let Some(reply) = rewrite(&input) {
+                if let Some(reply) = rewrite(&input, provider == Some("codex")) {
                     let _ = writeln!(std::io::stdout(), "{reply}");
                 }
             }
@@ -45,7 +46,12 @@ fn this_exe() -> Option<String> {
 
 /// The Claude `PreToolUse` hook command that runs this binary.
 pub fn hook_command() -> Option<String> {
-    Some(format!("{} {HOOK} claude", this_exe()?))
+    hook_command_for("claude")
+}
+
+/// The `PreToolUse` hook command for `provider` ("claude" or "codex").
+pub fn hook_command_for(provider: &str) -> Option<String> {
+    Some(format!("{} {HOOK} {provider}", this_exe()?))
 }
 
 fn wrapper() -> Option<String> {
@@ -60,8 +66,9 @@ pub fn unwrap(command: &str) -> Option<String> {
     (quote(&original) == rest).then_some(original)
 }
 
-/// The hook's reply. No `permissionDecision`: leo's gate still judges the command.
-fn rewrite(input: &Value) -> Option<Value> {
+/// The hook's reply. Claude gets no `permissionDecision`, so leo's gate still judges the command.
+/// Codex needs `allow` beside a rewrite, so it only rewrites what the gate allows anyway.
+fn rewrite(input: &Value, codex: bool) -> Option<Value> {
     let tool = &input["tool_input"];
     // A background command's output is read while it runs, so it must not be held back.
     if input["tool_name"] != "Bash" || tool["run_in_background"] == true {
@@ -71,10 +78,17 @@ fn rewrite(input: &Value) -> Option<Value> {
     if !worth_compacting(original) {
         return None;
     }
+    if codex && !input["cwd"].as_str().is_some_and(|cwd| crate::gate::judge_command(original, cwd) == crate::gate::Verdict::Allow) {
+        return None;
+    }
     let command = format!("{}{}", wrapper()?, quote(original));
     let mut updated = tool.clone();
     updated["command"] = json!(command);
-    Some(json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": updated}}))
+    let mut output = json!({"hookEventName": "PreToolUse", "updatedInput": updated});
+    if codex {
+        output["permissionDecision"] = json!("allow");
+    }
+    Some(json!({ "hookSpecificOutput": output }))
 }
 
 /// One plain command from a tool known for long output. Anything else runs untouched: `sh -c`
@@ -239,7 +253,7 @@ mod tests {
     #[test]
     fn hook_wraps_bash_and_unwrap_restores_it() {
         let command = "cargo test -- 'it'\\''s case'";
-        let reply = rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": command, "timeout": 5}})).unwrap();
+        let reply = rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": command, "timeout": 5}}), false).unwrap();
         let output = &reply["hookSpecificOutput"];
         assert_eq!(output["hookEventName"], "PreToolUse");
         assert!(output.get("permissionDecision").is_none());
@@ -249,11 +263,15 @@ mod tests {
         assert_eq!(unwrap(&format!("{wrapped}; rm -rf /")), None);
         assert_eq!(unwrap(&format!("{wrapped}; echo 'x'")), None);
         assert_eq!(unwrap(command), None);
-        assert!(rewrite(&json!({"tool_name": "Read", "tool_input": {"file_path": "a"}})).is_none());
+        assert!(rewrite(&json!({"tool_name": "Read", "tool_input": {"file_path": "a"}}), false).is_none());
         for untouched in ["ls", "cd src && cargo test", "cargo test 2>&1", "echo $HOME", "git push", "export A=1"] {
-            assert!(rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": untouched}})).is_none(), "{untouched}");
+            assert!(rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": untouched}}), false).is_none(), "{untouched}");
         }
-        assert!(rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": "x", "run_in_background": true}})).is_none());
+        assert!(rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": "x", "run_in_background": true}}), false).is_none());
+        let codex = |command: &str, cwd: Option<&str>| rewrite(&json!({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": command}}), true);
+        assert_eq!(codex("cargo test", Some("/tmp")).unwrap()["hookSpecificOutput"]["permissionDecision"], "allow");
+        assert!(codex("cargo test", None).is_none(), "no cwd, no allow");
+        assert!(codex("cargo publish", Some("/tmp")).is_none(), "what the gate would stop is never allowed by the hook");
     }
 
     #[test]
