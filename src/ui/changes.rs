@@ -10,10 +10,12 @@ impl App {
 
     pub(super) fn update_git(&mut self, ctx: &egui::Context) {
         let path = self.git_dir();
-        if path != self.git_project {
+        if path != self.git_project || self.thread != self.git_thread {
             self.git_project = path;
+            self.git_thread = self.thread.clone();
             self.changes = None;
             self.changes_at = None;
+            self.changes_job = None;
         }
         if let Some((path, result)) =
             self.changes_job.as_ref().and_then(|(path, slot)| slot.lock().unwrap().take().map(|result| (path, result)))
@@ -53,8 +55,22 @@ impl App {
             && let Some(path) = self.git_project.clone()
         {
             self.changes_at = Some(Instant::now());
-            let cwd = path.clone();
-            self.changes_job = Some((path, spawn_job(ctx, move || crate::git::changes(&cwd))));
+            let (cwd, thread, core) = (path.clone(), self.git_thread.clone(), self.core.clone());
+            self.changes_job = Some((path, spawn_job(ctx, move || {
+                if let Some(id) = thread {
+                    core.ensure_loaded(&id);
+                    let (trees, base, paths) = {
+                        let st = core.lock();
+                        let t = st.thread(&id).ok_or("The thread is gone")?;
+                        let base = t.items.iter().find_map(|i| i.snapshot.clone());
+                        (t.change_trees.clone(), base, t.touched_paths.clone())
+                    };
+                    return crate::git::thread_changes(&cwd, &trees, base.as_deref(), &paths);
+                }
+                let files = crate::git::changes(&cwd)?;
+                let committable = files.iter().flat_map(|f| std::iter::once(f.path.clone()).chain(f.renamed_from.clone())).collect();
+                Ok(crate::git::ChangeView { files, committable })
+            })));
         }
     }
 
@@ -106,11 +122,11 @@ impl App {
 
     fn changes_content(&mut self, ui: &mut Ui) {
         let changes = self.changes.take();
-        let files = match &changes {
-            Some(Ok(files)) => files.as_slice(),
-            _ => &[],
+        let (files, committable) = match &changes {
+            Some(Ok(view)) => (view.files.as_slice(), view.committable.as_slice()),
+            _ => (&[][..], &[][..]),
         };
-        let store = notes_id(&self.git_project);
+        let store = notes_id(&self.git_project, &self.git_thread);
         if matches!(changes, Some(Ok(_))) {
             ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<DiffNote>>(store).retain(|c| c.still_in(files)));
         }
@@ -162,7 +178,7 @@ impl App {
                 });
             });
         });
-        self.changes_footer(ui, files);
+        self.changes_footer(ui, files, committable);
 
         egui::ScrollArea::vertical().min_scrolled_height(0.0).auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -170,6 +186,7 @@ impl App {
                 let (text, color) = match &changes {
                     Some(Err(e)) => (e.as_str(), p().muted),
                     None if self.changes_job.is_some() => ("Checking for changes…", p().faint),
+                    _ if self.git_thread.is_some() => ("No changes in this thread", p().faint),
                     _ => ("No changes", p().faint),
                 };
                 Frame::new().inner_margin(16).show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).color(color)).wrap()));
@@ -196,7 +213,7 @@ impl App {
                     continue;
                 }
                 for f in group {
-                    let key = format!("diff:{}", f.path);
+                    let key = format!("diff:{store:?}:{}", f.path);
                     let resp = row(ui, &f.path, false, if dir.is_empty() { 8.0 } else { 24.0 }, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -231,7 +248,7 @@ impl App {
         self.changes = changes;
     }
 
-    fn changes_footer(&mut self, ui: &mut Ui, files: &[FileChange]) {
+    fn changes_footer(&mut self, ui: &mut Ui, files: &[FileChange], committable: &[String]) {
         let available = ui.available_rect_before_wrap();
         let margin = Margin::symmetric(16, 12);
         #[allow(deprecated)]
@@ -247,7 +264,7 @@ impl App {
                         .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(12, 8)),
                 );
-                let store = notes_id(&self.git_project);
+                let store = notes_id(&self.git_project, &self.git_thread);
                 let notes = ui.data(|d| d.get_temp::<Vec<DiffNote>>(store)).unwrap_or_default();
                 let other = {
                     let st = self.core.lock();
@@ -279,12 +296,11 @@ impl App {
                 }
                 ui.horizontal_wrapped(|ui| {
                     let idle = self.git_job.is_none() && self.git_project.is_some();
-                    let label = format!("Commit {} file{}", files.len(), if files.len() == 1 { "" } else { "s" });
-                    let commit = ui.add_enabled(idle && !files.is_empty(), primary_button(&label));
+                    let label = format!("Commit {} file{}", committable.len(), if committable.len() == 1 { "" } else { "s" });
+                    let commit = ui.add_enabled(idle && !committable.is_empty(), primary_button(&label));
                     self.hot.insert("commit", commit.rect);
                     if commit.clicked() {
-                        let paths = files.iter().map(|f| f.path.clone()).collect();
-                        self.start_git_action(ui.ctx(), Some(self.commit_msg.clone()), paths);
+                        self.start_git_action(ui.ctx(), Some(self.commit_msg.clone()), committable.to_vec());
                     }
                     let pr = egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().muted), "Create PR"));
                     if ui.add_enabled(idle, pr).clicked() {
@@ -298,7 +314,25 @@ impl App {
                 );
                 self.hot.insert("review", review.rect);
                 if review.clicked() {
-                    self.send_to_focused_or_new(REVIEW_PROMPT, other, false);
+                    let prompt = {
+                        let st = self.core.lock();
+                        if let Some(t) = self.git_thread.as_ref().and_then(|id| st.thread(id)) {
+                            let base = t.items.iter().find_map(|i| i.snapshot.as_deref()).unwrap_or("HEAD");
+                            let base = base.split('@').next().unwrap_or("HEAD");
+                            let mut by_tree = std::collections::BTreeMap::new();
+                            for f in files {
+                                let trees = t.change_trees.get(&f.path).map_or((base, ""), |(a, b)| (a.as_str(), b.as_str()));
+                                by_tree.entry(trees).or_insert_with(Vec::new).push(&f.path);
+                            }
+                            let paths = by_tree.into_iter().map(|((before, after), paths)| {
+                                format!("- Compare {before} {after} with `git diff --no-renames`, limited to these literal paths: {paths:?}")
+                            }).collect::<Vec<_>>().join("\n");
+                            format!("Review the following changes for this thread. List concrete bugs, risky changes and missing tests, most severe first, with file:line. Do not edit files.\n{paths}")
+                        } else {
+                            REVIEW_PROMPT.to_owned()
+                        }
+                    };
+                    self.send_to_focused_or_new(&prompt, other, false);
                 }
                 if let Some((path, note)) = &self.git_note
                     && self.git_project.as_ref() == Some(path)
@@ -348,7 +382,7 @@ impl App {
 
     pub(super) fn cancel_diff_draft(&self, ctx: &egui::Context) -> bool {
         if self.show_changes && !self.show_settings && ctx.input(|i| i.events.iter().any(first_escape))
-            && ctx.data_mut(|d| d.remove_temp::<DiffDraft>(notes_id(&self.git_project).with("draft"))).is_some()
+            && ctx.data_mut(|d| d.remove_temp::<DiffDraft>(notes_id(&self.git_project, &self.git_thread).with("draft"))).is_some()
         {
             return ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         }
@@ -483,8 +517,8 @@ fn folded(ui: &Ui, store: egui::Id, dir: &str) -> bool {
     ui.data(|d| d.get_temp(store.with(("folder", dir)))).unwrap_or(false)
 }
 
-fn notes_id(project: &Option<String>) -> egui::Id {
-    egui::Id::new(("diff-notes", project))
+fn notes_id(project: &Option<String>, thread: &Option<String>) -> egui::Id {
+    egui::Id::new(("diff-notes", project, thread))
 }
 
 /// Text and background colours of a unified-diff line.

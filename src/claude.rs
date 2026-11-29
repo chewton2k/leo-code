@@ -1344,6 +1344,7 @@ mod tests {
             context: Default::default(),
             compact_floor: 0,
             touched_paths: vec![],
+            change_trees: Default::default(),
             scout: false,
             routed_note: None,
             resume_at: None,

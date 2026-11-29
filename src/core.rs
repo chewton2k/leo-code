@@ -467,6 +467,15 @@ pub(crate) fn should_compact(t: &Thread, s: &Settings, now: i64) -> bool {
         && t.context_tokens >= s.compact_tokens
 }
 
+struct ChangeTurn {
+    turn: u64,
+    dir: String,
+    before: Option<String>,
+    reported: HashSet<String>,
+    shared: bool,
+    ending: bool,
+}
+
 pub struct Core {
     pub state: Mutex<State>,
     pub changed: Condvar,
@@ -479,6 +488,8 @@ pub struct Core {
     focus: Mutex<Option<String>>,
     /// Thread -> the turn that is a cold-cache compaction. Locked innermost, after `state`.
     compacting: Mutex<HashMap<String, u64>>,
+    /// Active worktree comparisons, locked after `state`.
+    change_turns: Mutex<HashMap<String, ChangeTurn>>,
     /// Thread -> (run token, pid of its running goal metric; 0 until spawned). Locked innermost, after `state`.
     metrics: Mutex<HashMap<String, (u64, u32)>>,
     /// Thread -> the turn already warned about silence.
@@ -554,6 +565,7 @@ impl Core {
             mcp: OnceLock::new(),
             focus: Mutex::new(None),
             compacting: Mutex::new(HashMap::new()),
+            change_turns: Mutex::new(HashMap::new()),
             metrics: Mutex::new(HashMap::new()),
             stalled: Mutex::new(HashMap::new()),
             retried: Mutex::new(HashMap::new()),
@@ -806,6 +818,7 @@ impl Core {
                 context: Default::default(),
                 compact_floor: 0,
                 touched_paths: vec![],
+                change_trees: Default::default(),
                 scout: false,
                 routed_note: None,
                 resume_at: None,
@@ -1202,6 +1215,9 @@ impl Core {
             let Some(t) = st.thread_mut_if(thread, |t| matches!(t.status, Status::Running | Status::WaitingApproval)) else {
                 return Ok(None);
             };
+            if self.change_turns.lock().unwrap().get(thread).is_some_and(|w| w.turn == t.turn && w.ending) {
+                return Ok(None);
+            }
             let mut i = Item::new(Kind::User, text);
             i.detail = STEER_DETAIL.into();
             let item = i.id.clone();
@@ -1270,6 +1286,9 @@ impl Core {
             let cwd = thread_dir(st, t);
             let mut new = vec![];
             let rels: Vec<String> = paths.iter().map(|p| rel_path(&cwd, &root, p)).collect();
+            if let Some(window) = self.change_turns.lock().unwrap().get_mut(thread).filter(|w| w.turn == turn) {
+                window.reported.extend(rels.iter().cloned());
+            }
             for p in rels.iter().cloned() {
                 if !t.touched_paths.contains(&p) && !new.contains(&p) {
                     new.push(p);
@@ -1507,27 +1526,69 @@ impl Core {
         });
     }
 
-    /// Store the folder's Git tree on the person's message that starts `turn`, before the provider sees it.
-    /// Retries, compactions and leo's own turns end on another item, so they never stamp an old message.
+    /// Capture the files before the turn, also using the tree for undo on new user messages.
     fn snapshot_turn(&self, thread: &str, turn: u64) {
-        let target = {
+        let (item, dir) = {
             let st = self.lock();
-            st.thread(thread).filter(|t| t.active_turn(turn) && !t.is_worker() && !t.scout).and_then(|t| {
-                let i = t.items.last().filter(|i| {
-                    i.kind == Kind::User && i.detail != STEER_DETAIL && i.detail != AUTO_DETAIL && i.snapshot.is_none()
-                })?;
-                Some((i.id.clone(), thread_dir(&st, t)))
-            })
+            let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn) && !t.scout) else { return };
+            let mut windows = self.change_turns.lock().unwrap();
+            windows.retain(|id, w| st.thread(id).is_some_and(|t| t.active_turn(w.turn)));
+            if windows.get(thread).is_some_and(|w| w.turn == turn) {
+                return;
+            }
+            let dir = thread_dir(&st, t);
+            if dir.is_empty() {
+                return;
+            }
+            let mut shared = false;
+            for (id, window) in windows.iter_mut() {
+                if id != thread && window.dir == dir {
+                    window.shared = true;
+                    shared = true;
+                }
+            }
+            windows.insert(thread.to_string(), ChangeTurn {
+                turn, dir: dir.clone(), before: None, reported: HashSet::new(), shared, ending: false,
+            });
+            let item = t.items.last().filter(|i| {
+                !t.is_worker() && i.kind == Kind::User && i.detail != STEER_DETAIL && i.detail != AUTO_DETAIL && i.snapshot.is_none()
+            }).map(|i| i.id.clone());
+            (item, dir)
         };
-        let Some((item, dir)) = target else { return };
         let at = unix_now();
         if let Ok(tree) = crate::git::snapshot(&dir, Duration::from_secs(10)) {
-            self.edit(thread, |t| {
-                if let Some(i) = t.item_mut(&item) {
-                    i.snapshot = Some(format!("{tree}@{at}"));
-                }
-            });
+            if let Some(window) = self.change_turns.lock().unwrap().get_mut(thread).filter(|w| w.turn == turn) {
+                window.before = Some(tree.clone());
+            }
+            if let Some(item) = item {
+                self.edit_turn(thread, turn, |t| {
+                    if let Some(i) = t.item_mut(&item) {
+                        i.snapshot = Some(format!("{tree}@{at}"));
+                    }
+                });
+            }
         }
+    }
+
+    fn save_turn_changes(&self, thread: &str, turn: u64, dir: &str, before: &str) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let result = crate::git::snapshot(dir, deadline.saturating_duration_since(Instant::now())).and_then(|after| {
+            let paths = crate::git::edited_paths(dir, before, &after, deadline.saturating_duration_since(Instant::now()))?;
+            Ok((after, paths))
+        });
+        self.update(|st| {
+            let mut windows = self.change_turns.lock().unwrap();
+            if !windows.get(thread).is_some_and(|w| w.turn == turn) {
+                return;
+            }
+            let window = windows.remove(thread).unwrap();
+            if let (Ok((after, paths)), Some(t)) = (result, st.thread_mut_if(thread, |t| t.active_turn(turn))) {
+                // shortcut: concurrent turns in one checkout can only claim paths their provider reported.
+                for path in paths.into_iter().filter(|p| !window.shared || window.reported.contains(p)) {
+                    t.change_trees.entry(path).or_insert_with(|| (before.to_owned(), String::new())).1 = after.clone();
+                }
+            }
+        });
     }
 
     /// Whether files may be put back for `thread`: it, its workers and every thread in its folder are idle.
@@ -2082,6 +2143,9 @@ impl Core {
     }
 
     pub(crate) fn end_turn(self: &Arc<Self>, thread: &str, turn: u64, end: TurnEnd) {
+        if self.change_turns.lock().unwrap().get(thread).is_some_and(|w| w.turn == turn && w.ending) {
+            return;
+        }
         if let TurnEnd::Failed(why) | TurnEnd::SendFailed(why) = &end
             && let Some((text, images, delay)) = self.schedule_retry(thread, turn, why)
         {
@@ -2093,6 +2157,34 @@ impl Core {
             });
             return;
         }
+        let capture = {
+            let mut windows = self.change_turns.lock().unwrap();
+            match windows.get_mut(thread).filter(|w| w.turn == turn) {
+                Some(window) if window.ending => return,
+                Some(window) if let Some(before) = window.before.clone() => {
+                    window.ending = true;
+                    Some((window.dir.clone(), before))
+                }
+                Some(_) => {
+                    windows.remove(thread);
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some((dir, before)) = capture {
+            // The provider's stream reader must stay responsive while Git scans the checkout.
+            let (core, id) = (self.clone(), thread.to_string());
+            std::thread::spawn(move || {
+                core.save_turn_changes(&id, turn, &dir, &before);
+                core.settle_turn(&id, turn, end);
+            });
+        } else {
+            self.settle_turn(thread, turn, end);
+        }
+    }
+
+    fn settle_turn(self: &Arc<Self>, thread: &str, turn: u64, end: TurnEnd) {
         // The turn's retries are over: its one notice says how they ended instead of a countdown.
         let retried = {
             let mut retries = self.retried.lock().unwrap();
@@ -3166,6 +3258,63 @@ pub(crate) mod tests {
     fn git_in(cwd: &std::path::Path, args: &[&str]) {
         let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(cwd).output().unwrap();
         assert!(out.status.success(), "{args:?}");
+    }
+
+    #[test]
+    fn thread_changes_capture_shell_and_filter_overlapping_threads() {
+        let temp = TestDir::new();
+        let repo = temp.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let cwd = repo.to_str().unwrap();
+        git_in(&repo, &["init", "-q", "--template="]);
+        git_in(&repo, &["config", "commit.gpgSign", "false"]);
+        git_in(&repo, &["commit", "-qm", "init", "--allow-empty"]);
+        std::fs::write(repo.join("preexisting.txt"), "user\n").unwrap();
+        let core = Core::new(Store::open(temp.0.join("data")), || {});
+        let project = core.open_project(cwd);
+        let first = core.new_thread(&project, Provider::Codex, "default", None);
+        let second = core.new_thread(&project, Provider::Claude, "default", None);
+        let start = |id: &str, turn| {
+            core.edit(id, |t| {
+                t.turn = turn;
+                t.status = Status::Running;
+                t.items.push(Item::new(Kind::User, "Edit"));
+            });
+            core.snapshot_turn(id, turn);
+        };
+        let capture = |id: &str, turn| {
+            let before = core.change_turns.lock().unwrap()[id].before.clone().unwrap();
+            core.save_turn_changes(id, turn, cwd, &before);
+        };
+
+        start(&first, 1);
+        std::fs::write(repo.join("shell.txt"), "from shell\n").unwrap();
+        git_in(&repo, &["add", "shell.txt"]);
+        git_in(&repo, &["commit", "-qm", "via shell"]);
+        capture(&first, 1);
+
+        start(&first, 2);
+        start(&second, 1);
+        std::fs::write(repo.join("first.txt"), "from Codex\n").unwrap();
+        std::fs::write(repo.join("second.txt"), "from Claude\n").unwrap();
+        core.change_turns.lock().unwrap().get_mut(&first).unwrap().reported.insert("first.txt".into());
+        core.change_turns.lock().unwrap().get_mut(&second).unwrap().reported.insert("second.txt".into());
+        capture(&first, 2);
+        capture(&second, 1);
+        std::fs::write(repo.join("shell.txt"), "later change\n").unwrap();
+
+        let read = |id| {
+            let trees = core.lock().thread(id).unwrap().change_trees.clone();
+            crate::git::thread_changes(cwd, &trees, None, &[]).unwrap()
+        };
+        let first = read(&first);
+        assert_eq!(first.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["first.txt", "shell.txt"]);
+        assert!(first.files[1].lines.iter().any(|l| l == "+from shell"));
+        assert_eq!(first.committable, ["first.txt"]);
+        let second = read(&second);
+        assert_eq!(second.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["second.txt"]);
+        assert_eq!(second.committable, ["second.txt"]);
+        core.store.flush();
     }
 
     /// A git project with a lead and one isolated worker; the repo lives inside the test dir.

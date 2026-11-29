@@ -325,8 +325,8 @@ impl App {
                         self.toggle_terminal();
                     }
                     let counts = match &self.changes {
-                        Some(Ok(c)) if self.show_changes && !c.is_empty() => {
-                            format!("  +{} −{}", c.iter().map(|f| f.added).sum::<usize>(), c.iter().map(|f| f.removed).sum::<usize>())
+                        Some(Ok(c)) if self.show_changes && !c.files.is_empty() => {
+                            format!("  +{} −{}", c.files.iter().map(|f| f.added).sum::<usize>(), c.files.iter().map(|f| f.removed).sum::<usize>())
                         }
                         _ => String::new(),
                     };
