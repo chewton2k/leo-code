@@ -690,16 +690,20 @@ mod tests {
         store.flush();
 
         let path = store.thread_path("t");
-        let tmp = path.with_extension("tmp");
-        fs::create_dir(&tmp).unwrap();
+        let original = path.with_extension("saved");
+        let original_bytes = fs::read(&path).unwrap();
+        fs::rename(&path, &original).unwrap();
+        // A directory at the destination makes the final publish fail regardless of the staging name.
+        fs::create_dir(&path).unwrap();
         items[0].text = "changed".into();
         store.save_items("t", &items);
-        store.tx.send(Job::Splice(path, 0, b"bad tail\n".to_vec())).unwrap();
+        store.tx.send(Job::Splice(path.clone(), 0, b"bad tail\n".to_vec())).unwrap();
         store.flush();
-        assert_eq!(store.read_items("t")[0].text, "original");
-        assert!(store.read_logs(1).contains("store_error"));
+        assert_eq!(fs::read(&original).unwrap(), original_bytes);
+        assert_eq!(store.read_logs(1).lines().filter(|line| line.contains("store_error")).count(), 1);
 
-        fs::remove_dir(tmp).unwrap();
+        fs::remove_dir(&path).unwrap();
+        fs::rename(original, path).unwrap();
         items.push(Item::new(Kind::Assistant, "reply"));
         store.save_items("t", &items);
         store.flush();
