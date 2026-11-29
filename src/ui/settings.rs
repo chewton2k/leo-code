@@ -611,6 +611,13 @@ impl App {
                             self.core.save_settings(crate::state::Settings { terse_replies, ..current });
                         }
                     });
+                    setting(ui, false, |ui| label_with_note(ui, "Keep agents going while their plan has open steps", "leo nudges an agent that stops early, up to 3 times per unchanged plan"), |ui| {
+                        let mut auto_continue = saved.auto_continue;
+                        if switch(ui, "Keep agents going while their plan has open steps", &mut auto_continue) {
+                            let current = self.core.lock().settings.clone();
+                            self.core.save_settings(crate::state::Settings { auto_continue, ..current });
+                        }
+                    });
                 });
 
                         }

@@ -388,6 +388,11 @@ impl App {
             }
             let old = first < known;
             match &item.kind {
+                Kind::User if item.detail == crate::core::AUTO_DETAIL => {
+                    let ink = arrive(ui, item, p().muted, old);
+                    let line = item.text.strip_prefix("[leo] ").unwrap_or(&item.text).lines().next().unwrap_or_default();
+                    ui.add(egui::Label::new(RichText::new(format!("leo: {line}")).color(ink)).truncate());
+                }
                 Kind::User => {
                     let width = (ui.available_width() * 0.86 - 24.0).max(0.0);
                     let ink = arrive(ui, item, p().text, old);
@@ -506,7 +511,7 @@ impl App {
         self.working_row(ui, t);
     }
 
-    fn toggle_expanded(&mut self, key: &str, clicked: bool) -> bool {
+    pub(super) fn toggle_expanded(&mut self, key: &str, clicked: bool) -> bool {
         if clicked && !self.expanded.remove(key) {
             self.expanded.insert(key.to_string());
         }
@@ -685,7 +690,7 @@ impl App {
     }
 
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
-        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev));
+        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress()));
         let latest = c.as_ref().map_or_else(String::new, |c| self.cached_child_line(ui.ctx(), child, c.5).to_owned());
         let shared: Vec<(&str, &[String])> = self.overlaps.iter().filter_map(|o| o.other(child).map(|n| (short(n), o.paths.as_slice()))).collect();
         let overlap = shared.first().map(|(name, paths)| {
@@ -723,6 +728,9 @@ impl App {
                         };
                         ui.label(tag(word));
                         dot(ui, *color);
+                    }
+                    if let Some((done, total)) = c.as_ref().and_then(|c| c.6) {
+                        ui.label(tag(&format!("{done}/{total}")));
                     }
                     let (emoji, name) = c.as_ref().map_or(("", ""), |(_, _, name, ..)| name.split_once(' ').unwrap_or(("", name)));
                     ui.add_space(8.0);

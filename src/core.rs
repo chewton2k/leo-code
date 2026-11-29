@@ -59,7 +59,285 @@ pub(crate) const AUTO_DETAIL: &str = "auto";
 
 /// The latest complete user request for retry or resume.
 pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
-    items.iter().rev().find(|i| i.kind == Kind::User && i.detail != STEER_DETAIL)
+    items.iter().rev().find(|i| i.kind == Kind::User && i.detail != STEER_DETAIL && i.detail != AUTO_DETAIL)
+}
+
+/// Index of the user message that opened the latest turn; a steer lands mid-turn.
+fn turn_opening(items: &[Item]) -> Option<usize> {
+    items.iter().rposition(|i| i.kind == Kind::User && i.detail != STEER_DETAIL)
+}
+
+const PLAN_NOTICE: &str = "Plan updated (";
+const MEASURING: &str = "Measuring…";
+const RECHECK: &str = "Your confidence went";
+/// Automatic turns allowed since the person last wrote.
+const MAX_POKES: u32 = 10;
+/// Plan nudges per unchanged set of open steps.
+const NUDGES: u32 = 3;
+const GOAL_ITERATIONS: usize = 10;
+/// Measurements without a new best before a goal stops.
+const GOAL_PATIENCE: usize = 3;
+const METRIC_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// What leo does when a turn completes cleanly with nothing queued.
+#[derive(Debug, PartialEq)]
+pub(crate) enum FollowUp {
+    None,
+    /// A worker's confidence jumped without a check: one automatic turn asking it to verify.
+    Recheck(String),
+    /// Run the goal's metric command, then iterate or stop.
+    Measure,
+    /// Keep working until the deadline; `idle` counts follow-ups in a row that changed nothing.
+    Until { text: String, idle: u8 },
+    /// Stop working until a time, with this notice.
+    EndUntil(String),
+    /// Plan steps are still open; `nudged` is the new (fingerprint, nudges) budget.
+    Nudge { text: String, nudged: (u64, u32) },
+    /// The nudge budget for this fingerprint is spent.
+    NudgeSpent(u64),
+    /// The automatic-turn cap: a notice and no turn.
+    Stop(String),
+}
+
+/// The `confidence: N` trail of a turn's replies, outside code fences and quotes, and its unchecked jump if any:
+/// a rise of 15 or more with no tool call between the two lines, or a lone 100.
+pub(crate) fn confidence(items: &[Item]) -> (Vec<u32>, Option<String>) {
+    let (mut trail, mut spike, mut checked) = (Vec::<u32>::new(), None, false);
+    for i in items {
+        match i.kind {
+            Kind::Tool => checked = true,
+            Kind::Assistant => {
+                let mut fenced = false;
+                for line in i.text.lines().map(str::trim_start) {
+                    if line.starts_with("```") {
+                        fenced = !fenced;
+                        continue;
+                    }
+                    let Some(n) = confidence_in(line).filter(|_| !fenced && !line.starts_with('>')) else { continue };
+                    if let Some(&last) = trail.last()
+                        && !checked
+                        && n >= last + 15
+                    {
+                        spike = Some(format!("{last} -> {n}"));
+                    }
+                    trail.push(n);
+                    checked = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if trail == [100] {
+        spike = Some("straight to 100".into());
+    }
+    (trail, spike)
+}
+
+fn confidence_in(line: &str) -> Option<u32> {
+    let at = line.to_ascii_lowercase().find("confidence:")? + "confidence:".len();
+    let digits: String = line[at..].trim_start().chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().filter(|n| *n <= 100)
+}
+
+/// Decide the follow-up for a thread whose turn just completed. Pure: the caller applies it.
+pub(crate) fn follow_up(t: &Thread, children_busy: bool, auto_continue: bool, now: i64) -> FollowUp {
+    let h = &t.harness;
+    let opening = turn_opening(&t.items).map(|n| &t.items[n]);
+    let rest = &t.items[turn_opening(&t.items).map_or(0, |n| n + 1)..];
+    let auto = opening.is_some_and(|i| i.detail == AUTO_DETAIL);
+    let asks = rest.iter().rev().find(|i| i.kind == Kind::Assistant).is_some_and(|i| i.text.trim_end().ends_with('?'));
+    if children_busy || asks {
+        return FollowUp::None;
+    }
+    let rechecked = auto && opening.is_some_and(|i| i.text.starts_with(RECHECK));
+    let open: Vec<&str> = h.plan.iter().filter(|s| s.status != StepStatus::Done).map(|s| s.text.as_str()).collect();
+    let next = if let Some(jump) = confidence(rest).1.filter(|_| auto_continue && t.is_worker() && !rechecked) {
+        FollowUp::Recheck(format!(
+            "{RECHECK} {jump} with no check in between. Re-run the acceptance check and report, ending with confidence: N."
+        ))
+    } else if h.goal.is_some() {
+        FollowUp::Measure
+    } else if let Some(u) = &h.until {
+        let changed = h.edited || rest.iter().any(|i| i.kind == Kind::Notice && i.text.starts_with(PLAN_NOTICE));
+        let idle = if auto && !changed { u.idle + 1 } else { 0 };
+        let hours = (now - u.started).max(0) / 3600 + 1;
+        if now >= u.at {
+            FollowUp::EndUntil(format!("Time is up: stopped working until {}", clock(u.at)))
+        } else if idle >= 2 {
+            FollowUp::EndUntil("Stopped working until a time: the last 2 follow-ups changed no file and no plan step".into())
+        } else if i64::from(h.pokes) >= 6 * hours {
+            FollowUp::EndUntil("Stopped working until a time: 6 follow-ups an hour is the most leo sends".into())
+        } else {
+            FollowUp::Until { text: until_text(u, &objective(&t.items), now), idle }
+        }
+    } else if auto_continue && !open.is_empty() {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        open.hash(&mut hasher);
+        let fp = hasher.finish();
+        let spent = if h.nudged.0 == fp { h.nudged.1 } else { 0 };
+        match spent {
+            n if n < NUDGES => {
+                let list: String = open.iter().map(|s| format!("\n- {s}")).collect();
+                let (count, are) = (open.len(), if open.len() == 1 { "step is" } else { "steps are" });
+                let text = format!(
+                    "[leo] {count} plan {are} still open:{list}\nContinue, or update the plan if they are done or no longer needed. If only the person can unblock you, say so and stop."
+                );
+                FollowUp::Nudge { text, nudged: (fp, n + 1) }
+            }
+            NUDGES => FollowUp::NudgeSpent(fp),
+            _ => FollowUp::None,
+        }
+    } else {
+        FollowUp::None
+    };
+    let starts = matches!(next, FollowUp::Recheck(_) | FollowUp::Measure | FollowUp::Until { .. } | FollowUp::Nudge { .. });
+    if starts && h.pokes >= MAX_POKES {
+        return FollowUp::Stop(format!("Stopped following up: {MAX_POKES} automatic turns since your last message"));
+    }
+    next
+}
+
+/// What the person asked for most recently, in their own words, shortened for automatic prompts.
+fn objective(items: &[Item]) -> String {
+    last_request(items).map(|i| i.text.chars().take(400).collect()).unwrap_or_default()
+}
+
+fn until_text(u: &Until, objective: &str, now: i64) -> String {
+    let what = if u.mission.is_empty() { objective } else { u.mission.as_str() };
+    let left = (u.at - now).max(0);
+    let mut text = format!("[leo] Keep working on: {what}. Time left: {} min.", (left + 59) / 60);
+    if left <= ((u.at - u.started) / 4).max(600) {
+        text.push_str(" Finish the current step, then reply with what changed, how it was checked and what remains.");
+    }
+    text
+}
+
+/// `min|max [target] <command>` as (higher is better, target, command).
+fn parse_goal(arg: &str) -> Option<(bool, Option<f64>, String)> {
+    let (dir, rest) = arg.trim().split_once(char::is_whitespace)?;
+    let max = match dir {
+        "min" => false,
+        "max" => true,
+        _ => return None,
+    };
+    let rest = rest.trim();
+    let (first, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let (target, cmd) = match first.parse::<f64>() {
+        Ok(v) if v.is_finite() && !tail.trim().is_empty() => (Some(v), tail.trim()),
+        _ => (None, rest),
+    };
+    (!cmd.is_empty()).then(|| (max, target, cmd.to_string()))
+}
+
+/// `HH:MM [mission]` as (unix deadline, mission); a time already past today means tomorrow.
+fn parse_until(arg: &str, now: i64) -> Option<(i64, String)> {
+    let arg = arg.trim();
+    let (time, mission) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+    let (hour, min) = time.split_once(':')?;
+    let (hour, min): (i32, i32) = (hour.parse().ok()?, min.parse().ok()?);
+    ((0..24).contains(&hour) && (0..60).contains(&min) && time.len() <= 5).then(|| (next_local(now, hour, min), mission.trim().to_string()))
+}
+
+/// The last number on the last non-empty line of a metric command's output.
+// shortcut: a thousands separator or exponent splits the number; add a regex override if a metric prints those.
+fn last_number(out: &str) -> Option<f64> {
+    let line = out.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    line.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .filter_map(|w| w.trim_matches('.').parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .last()
+}
+
+/// Record a measurement: (notice, the next iteration's prompt, or `None` when the goal stops).
+fn goal_step(g: &mut Goal, result: Result<f64, String>) -> (String, Option<String>) {
+    let v = match result {
+        Ok(v) => v,
+        Err(why) => {
+            g.fails += 1;
+            if g.fails >= 2 {
+                return (format!("Metric failed: {why}. Stopped the goal after 2 failures in a row"), None);
+            }
+            let next = format!(
+                "[leo] Goal: {}. `{}` failed: {why}. Fix what broke the measurement without editing the measuring command or its inputs, then stop; leo measures again.",
+                g.objective, g.cmd
+            );
+            return (format!("Metric failed: {why}"), Some(next));
+        }
+    };
+    g.fails = 0;
+    let prev = g.history.last().copied();
+    g.history.push(v);
+    let max = g.max;
+    let best_at = (1..g.history.len()).fold(0, |at, i| if (max && g.history[i] > g.history[at]) || (!max && g.history[i] < g.history[at]) { i } else { at });
+    let (best, n) = (g.history[best_at], g.history.len());
+    let from = prev.map(|p| format!("{p} -> ")).unwrap_or_default();
+    let notice = format!("Metric {from}{v} · best {best} · iteration {n}/{GOAL_ITERATIONS}");
+    let op = if max { ">=" } else { "<=" };
+    let stop = if g.target.is_some_and(|x| if max { v >= x } else { v <= x }) {
+        Some("target reached".to_string())
+    } else if n >= GOAL_ITERATIONS {
+        Some(format!("{GOAL_ITERATIONS} iterations"))
+    } else if n - 1 - best_at >= GOAL_PATIENCE {
+        Some(format!("no new best in {GOAL_PATIENCE} iterations"))
+    } else {
+        None
+    };
+    if let Some(why) = stop {
+        return (format!("{notice}. Stopped: {why}"), None);
+    }
+    let target = g.target.map(|x| format!("; target {op} {x}")).unwrap_or_default();
+    let next = format!(
+        "[leo] Goal: {}. `{}` now reports {v} (best {best}{target}). Make one focused change and stop; leo measures again. Revert changes that made it worse. Do not edit the measuring command or its inputs.",
+        g.objective, g.cmd
+    );
+    (notice, Some(next))
+}
+
+/// Run a metric command through the login shell in its own process group: the last number it prints,
+/// or why it failed (non-zero exit, no number, timeout).
+fn run_metric(cmd: &str, dir: &str, timeout: Duration) -> Result<f64, String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let mut child = Command::new(shell)
+        .args(["-lc", cmd])
+        .current_dir(dir)
+        .env("PATH", crate::env::login_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("could not start it: {e}"))?;
+    let mut stdout = child.stdout.take().ok_or("no output pipe")?;
+    // Drained on its own thread so a chatty command never blocks on a full pipe.
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
+            Ok(None) => {
+                kill_group(child.id());
+                let _ = child.wait();
+                return Err(format!("timed out after {} min", timeout.as_secs() / 60));
+            }
+            Err(e) => {
+                kill_group(child.id());
+                return Err(e.to_string());
+            }
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(status.code().map_or_else(|| "it was killed".to_string(), |c| format!("exit {c}")));
+    }
+    last_number(&out).ok_or_else(|| "no number in its last line".to_string())
 }
 
 pub(crate) fn usage_spent(why: &str) -> bool {
@@ -444,14 +722,191 @@ impl Core {
         self.edit(thread, |t| t.items.push(Item::new(Kind::Notice, text)));
     }
 
-    /// `/leo:goal min|max [target] <command>` or `off`.
-    pub fn set_goal(self: &Arc<Self>, thread: &str, _arg: &str) {
-        self.notice(thread, "Goals are not available yet");
+    /// A provider's plan change; one "Plan updated" notice per turn shows the latest count.
+    pub(crate) fn apply_plan(&self, thread: &str, turn: u64, f: impl FnOnce(&mut Vec<Step>)) -> bool {
+        self.edit_turn(thread, turn, |t| {
+            let before = t.harness.plan.clone();
+            f(&mut t.harness.plan);
+            let Some((done, total)) = t.harness.progress().filter(|_| t.harness.plan != before) else { return };
+            let text = format!("{PLAN_NOTICE}{done}/{total})");
+            let start = turn_opening(&t.items).map_or(0, |n| n + 1);
+            match t.items[start..].iter_mut().find(|i| i.kind == Kind::Notice && i.text.starts_with(PLAN_NOTICE)) {
+                Some(i) => i.text = text,
+                None => t.items.push(Item::new(Kind::Notice, text)),
+            }
+        })
     }
 
-    /// `/leo:until HH:MM [mission]` or `off`.
-    pub fn set_until(self: &Arc<Self>, thread: &str, _arg: &str) {
-        self.notice(thread, "Working until a time is not available yet");
+    /// `/leo:goal min|max [target] <command>`, `off`, or nothing to show the goal. An idle thread measures at once.
+    pub fn set_goal(self: &Arc<Self>, thread: &str, arg: &str) {
+        self.ensure_loaded(thread);
+        let arg = arg.trim();
+        let measure = self.update(|st| {
+            let t = st.thread_mut(thread)?;
+            let mut measure = None;
+            let text = if arg.is_empty() {
+                match &t.harness.goal {
+                    Some(g) => {
+                        let target = g.target.map(|x| format!(" to {x}")).unwrap_or_default();
+                        let last = g.history.last().map(|v| format!(" · now {v} after {} runs", g.history.len())).unwrap_or_default();
+                        format!("Goal: {} `{}`{target}{last}", if g.max { "raise" } else { "lower" }, g.cmd)
+                    }
+                    None => "No goal. Set one with /leo:goal min|max [target] <command>".into(),
+                }
+            } else if arg == "off" {
+                t.harness.measuring = false;
+                if t.harness.goal.take().is_some() { "Goal off".into() } else { "No goal to turn off".into() }
+            } else if let Some((max, target, cmd)) = parse_goal(arg) {
+                let mut objective = objective(&t.items);
+                if objective.is_empty() {
+                    objective = format!("make `{cmd}` report a {} number", if max { "higher" } else { "lower" });
+                }
+                let shown = format!("Goal set: {} `{cmd}`{}. leo measures it after each turn", if max { "raise" } else { "lower" }, target.map(|x| format!(" to {x}")).unwrap_or_default());
+                t.harness.goal = Some(Goal { cmd, max, target, objective, history: vec![], fails: 0 });
+                t.harness.pokes = 0;
+                if !t.busy() && t.loaded {
+                    t.harness.measuring = true;
+                    measure = Some(t.turn);
+                }
+                shown
+            } else {
+                "Usage: /leo:goal min|max [target] <command>, or /leo:goal off".into()
+            };
+            t.items.push(Item::new(Kind::Notice, text));
+            if measure.is_some() {
+                t.items.push(Item::new(Kind::Notice, MEASURING));
+            }
+            self.save_thread(t);
+            self.store.save_meta(st);
+            measure
+        });
+        if let Some(turn) = measure {
+            self.measure(thread, turn);
+        }
+    }
+
+    /// `/leo:until HH:MM [mission]`, `off`, or nothing to show it. An idle thread starts working at once.
+    pub fn set_until(self: &Arc<Self>, thread: &str, arg: &str) {
+        self.ensure_loaded(thread);
+        let (arg, now) = (arg.trim(), unix_now());
+        let start = self.update(|st| {
+            let t = st.thread_mut(thread)?;
+            let mut start = None;
+            let text = if arg.is_empty() {
+                match &t.harness.until {
+                    Some(u) => format!("Working until {}{}", clock(u.at), if u.mission.is_empty() { String::new() } else { format!(" on: {}", u.mission) }),
+                    None => "Not working until a time. Set it with /leo:until HH:MM [mission]".into(),
+                }
+            } else if arg == "off" {
+                if t.harness.until.take().is_some() { "Stopped working until a time".into() } else { "Not working until a time".into() }
+            } else if let Some((at, mission)) = parse_until(arg, now) {
+                let until = Until { at, started: now, mission, idle: 0 };
+                t.harness.pokes = 0;
+                if !t.busy() && t.loaded {
+                    start = Some(until_text(&until, &objective(&t.items), now));
+                }
+                t.harness.until = Some(until);
+                format!("Working until {}: leo keeps the agent going after each turn", clock(at))
+            } else {
+                "Usage: /leo:until HH:MM [mission], or /leo:until off".into()
+            };
+            t.items.push(Item::new(Kind::Notice, text));
+            let start = start.map(|text| self.auto_turn(t, text));
+            self.save_thread(t);
+            self.store.save_meta(st);
+            start
+        });
+        if let Some(start) = start {
+            self.launch_turn(thread, start);
+        }
+    }
+
+    /// Start an automatic turn leo writes itself; the person's next message resets the count.
+    fn auto_turn(&self, t: &mut Thread, text: String) -> TurnStart {
+        t.harness.pokes += 1;
+        let start = begin_turn_with(t, text, vec![]);
+        t.items.last_mut().unwrap().detail = AUTO_DETAIL.into();
+        self.log_turn_start(t, false);
+        start
+    }
+
+    /// Apply a turn-end follow-up under the state lock. `Measure` only sets `measuring`; `end_turn` starts the run.
+    fn follow(&self, t: &mut Thread, next: FollowUp) -> Option<TurnStart> {
+        let text = match next {
+            FollowUp::None => return None,
+            FollowUp::Measure => {
+                t.harness.measuring = true;
+                t.items.push(Item::new(Kind::Notice, MEASURING));
+                return None;
+            }
+            FollowUp::Stop(notice) => {
+                t.items.push(Item::new(Kind::Notice, notice));
+                return None;
+            }
+            FollowUp::EndUntil(notice) => {
+                t.harness.until = None;
+                t.items.push(Item::new(Kind::Notice, notice));
+                return None;
+            }
+            FollowUp::NudgeSpent(fp) => {
+                t.harness.nudged = (fp, NUDGES + 1);
+                t.items.push(Item::new(Kind::Notice, format!("Stopped nudging: the plan did not change after {NUDGES} nudges")));
+                return None;
+            }
+            FollowUp::Recheck(text) => text,
+            FollowUp::Until { text, idle } => {
+                if let Some(u) = &mut t.harness.until {
+                    u.idle = idle;
+                }
+                text
+            }
+            FollowUp::Nudge { text, nudged } => {
+                t.harness.nudged = nudged;
+                text
+            }
+        };
+        Some(self.auto_turn(t, text))
+    }
+
+    /// Run the goal's metric off the caller's thread, then record it and maybe start the next iteration.
+    fn measure(self: &Arc<Self>, thread: &str, turn: u64) {
+        let job = {
+            let st = self.lock();
+            st.thread(thread).and_then(|t| Some((t.harness.goal.as_ref()?.cmd.clone(), thread_dir(&st, t))))
+        };
+        let Some((cmd, dir)) = job else { return };
+        let (core, id) = (self.clone(), thread.to_string());
+        std::thread::spawn(move || {
+            let result = run_metric(&cmd, &dir, METRIC_TIMEOUT);
+            // An idle thread's transcript may have been dropped while the metric ran.
+            core.ensure_loaded(&id);
+            if let Some(start) = core.measured(&id, turn, result) {
+                core.launch_turn(&id, start);
+            }
+        });
+    }
+
+    /// A metric result for `turn`; dropped when the person wrote, stopped or turned the goal off meanwhile.
+    fn measured(&self, thread: &str, turn: u64, result: Result<f64, String>) -> Option<TurnStart> {
+        self.update(|st| {
+            let t = st.thread_mut_if(thread, |t| t.turn == turn && t.harness.measuring && t.loaded)?;
+            t.harness.measuring = false;
+            if t.status != Status::Idle || !t.queue.is_empty() {
+                return None;
+            }
+            let (notice, next) = goal_step(t.harness.goal.as_mut()?, result);
+            if next.is_none() {
+                t.harness.goal = None;
+            }
+            match t.items.iter_mut().rev().find(|i| i.kind == Kind::Notice && i.text == MEASURING) {
+                Some(i) => i.text = notice,
+                None => t.items.push(Item::new(Kind::Notice, notice)),
+            }
+            let start = next.map(|text| self.auto_turn(t, text));
+            self.save_thread(t);
+            self.store.save_meta(st);
+            start
+        })
     }
 
     pub(crate) fn prepare_send(&self, thread: &str, text: &str, images: Vec<String>) -> Option<TurnStart> {
@@ -472,6 +927,8 @@ impl Core {
                 self.save_thread(t);
                 return None;
             }
+            // The person wrote: automatic turns count from zero and a pending metric run is dropped.
+            (t.harness.pokes, t.harness.measuring) = (0, false);
             // A new message replaces a failed turn that is still waiting out its retry backoff.
             let waiting = self.retried.lock().unwrap().get(thread).filter(|r| r.waiting && r.turn == t.turn && t.status == Status::Running).map(|r| r.notice.clone());
             if let Some(notice) = &waiting {
@@ -613,9 +1070,9 @@ impl Core {
                     new.push(p);
                 }
             }
-            if !new.is_empty() {
-                st.thread_mut(thread).unwrap().touched_paths.extend(new.iter().cloned());
-            }
+            let t = st.thread_mut(thread).unwrap();
+            t.harness.edited = true;
+            t.touched_paths.extend(new.iter().cloned());
             let editor = st.thread(thread).unwrap();
             let notes = peer_targets(st, &mut self.peer_notes.lock().unwrap(), editor, &new, Instant::now());
             (editor.name.clone(), notes, root)
@@ -788,12 +1245,22 @@ impl Core {
 
     /// Ask a thread and its busy workers to stop; each is confirmed by its provider or timed out.
     pub fn stop(self: &Arc<Self>, thread: &str) {
+        self.end_measuring(thread);
         self.stop_threads(thread, true, false);
     }
 
     /// Like `stop`, but leaves the thread's workers running.
     pub fn stop_only(self: &Arc<Self>, thread: &str) {
+        self.end_measuring(thread);
         self.stop_threads(thread, false, false);
+    }
+
+    /// Stop also ends a goal loop waiting on its metric; the thread is idle then, so `stop_threads` skips it.
+    fn end_measuring(&self, thread: &str) {
+        let mut st = self.lock();
+        if let Some(t) = st.thread_mut_if(thread, |t| t.harness.measuring) {
+            t.harness.measuring = false;
+        }
     }
 
     /// Stop a turn whose agent collapsed part of its context; `finish_turn` then starts it over in a fresh session.
@@ -1174,6 +1641,8 @@ impl Core {
         }
         if let Some(start) = self.finish_turn(thread, turn, end) {
             self.launch_turn(thread, start);
+        } else if self.lock().thread(thread).is_some_and(|t| t.turn == turn && t.harness.measuring) {
+            self.measure(thread, turn);
         }
     }
 
@@ -1261,6 +1730,7 @@ impl Core {
             let listed = if codex_on { st.codex_models.clone() } else { vec![] };
             let mut codex_spent = false;
             let compact_at = st.thread(thread).and_then(|t| st.settings.compact_at(t));
+            let (children_busy, auto_continue) = (st.children(thread).any(Thread::busy), st.settings.auto_continue);
             let t = st.thread_mut(thread).unwrap();
             // A provider may report completion while the MCP response is still being written.
             // Its stop acknowledgement or the existing stop timeout finishes the rebuild after the reply.
@@ -1293,12 +1763,19 @@ impl Core {
                 Some((_, at, u)) => (at.elapsed().as_millis() as u64, t.usage.input.saturating_sub(u.input), t.usage.output.saturating_sub(u.output)),
                 None => (0, 0, 0),
             };
+            let (trail, spike) = if compacted { Default::default() } else { confidence(&t.items[turn_opening(&t.items).map_or(0, |n| n + 1)..]) };
             let run = json!({
                 "turn": turn, "end": end.kind(), "worker": t.is_worker(), "provider": t.provider.name(), "model": t.model,
                 "effort": t.effort, "tier": t.tier, "tokens_in": tin, "tokens_out": tout, "duration_ms": ms,
+                "confidence_first": trail.first(), "confidence_last": trail.last(), "spiked": spike.is_some(),
             });
             self.log_event("turn_end", thread, run);
+            // A compaction turn has no replies of its own, so the trail stays the last real turn's.
+            if !compacted {
+                (t.harness.confidence, t.harness.spiked) = (trail, spike.is_some());
+            }
             self.saved.lock().unwrap().remove(thread);
+            let asking = t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. }));
             finish_thread(t);
             if t.provider == Provider::Claude && matches!(end, TurnEnd::Failed(_) | TurnEnd::SendFailed(_) | TurnEnd::StopTimedOut) {
                 if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
@@ -1338,15 +1815,19 @@ impl Core {
                         self.compacting.lock().unwrap().insert(thread.to_string(), t.turn);
                         Some(start)
                     } else if t.queue.is_empty() {
+                        // A compaction that just finished still owes the turn before it its follow-up.
+                        let next = if asking || rebuilding > 0 { FollowUp::None } else { follow_up(t, children_busy, auto_continue, unix_now()) };
+                        let start = self.follow(t, next);
                         // A worker nobody is watching frees its process; the next send resumes it.
-                        if t.is_worker()
+                        if start.is_none()
+                            && t.is_worker()
                             && t.provider == Provider::Claude
                             && focus.as_deref() != Some(thread)
                             && let Some(proc) = self.claude.lock().unwrap().remove(thread)
                         {
                             kill_group(proc.pid);
                         }
-                        None
+                        start
                     } else {
                         let (text, images) = t.queue_take(0);
                         let start = begin_turn_with(t, text, images);
@@ -1714,6 +2195,7 @@ fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.turn += 1;
     t.context.warned = false;
     t.context.rebuilding = 0;
+    t.harness.edited = false;
     t.touched = Some(Instant::now());
     (t.provider, t.turn, text, vec![])
 }
@@ -3366,5 +3848,216 @@ pub(crate) mod tests {
         // Earlier handoffs never feed a later one: the transcript holds only the user's own words.
         let st = core.lock();
         assert!(st.thread(&id).unwrap().items.iter().all(|i| !i.text.contains("Carried over by leo")));
+    }
+
+    fn said(text: &str) -> Item {
+        Item::new(Kind::Assistant, text)
+    }
+
+    fn auto(text: &str) -> Item {
+        let mut i = Item::new(Kind::User, text);
+        i.detail = AUTO_DETAIL.into();
+        i
+    }
+
+    fn step(text: &str, status: StepStatus) -> Step {
+        Step { text: text.into(), status }
+    }
+
+    #[test]
+    fn confidence_trail_flags_unchecked_jumps_outside_code_and_quotes() {
+        let tool = Item::new(Kind::Tool, "$ cargo test");
+        let (trail, spike) = confidence(&[said("confidence: 60"), tool.clone(), said("confidence: 80 — tests pass"), said("Done.\nconfidence: 100")]);
+        assert_eq!((trail, spike.as_deref()), (vec![60, 80, 100], Some("80 -> 100")));
+        assert_eq!(confidence(&[said("confidence: 60"), tool, said("Confidence: 90")]), (vec![60, 90], None), "a check between the lines");
+        assert_eq!(confidence(&[said("```\nconfidence: 10\n```\n> confidence: 20\nconfidence: 100")]), (vec![100], Some("straight to 100".into())));
+        assert_eq!(confidence(&[said("confidence: 101, confidence: N")]).0, Vec::<u32>::new());
+    }
+
+    #[test]
+    fn follow_up_nudges_open_plan_steps_three_times_per_unchanged_plan() {
+        let mut t = peer("l", None, Status::Idle, &[]);
+        t.items = vec![Item::new(Kind::User, "fix it"), said("Working on it.")];
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "no plan");
+        t.harness.plan = vec![step("a", StepStatus::Done), step("b", StepStatus::Pending)];
+        let FollowUp::Nudge { text, nudged } = follow_up(&t, false, true, 0) else { panic!("expected a nudge") };
+        assert!(text.starts_with("[leo] 1 plan step is still open:\n- b\nContinue, or update the plan"), "{text}");
+        assert_eq!(nudged.1, 1);
+        t.harness.nudged = (nudged.0, NUDGES);
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::NudgeSpent(nudged.0));
+        t.harness.nudged.1 = NUDGES + 1;
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "the spent notice shows once");
+        t.harness.plan[1].text = "c".into();
+        assert!(matches!(follow_up(&t, false, true, 0), FollowUp::Nudge { nudged: (_, 1), .. }), "a changed plan resets the budget");
+        assert_eq!(follow_up(&t, false, false, 0), FollowUp::None, "auto_continue off");
+        assert_eq!(follow_up(&t, true, true, 0), FollowUp::None, "its workers are still running");
+        t.items.push(said("Which file should I edit?"));
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "a question waits for the person");
+        t.items.pop();
+        t.harness.pokes = MAX_POKES;
+        assert!(matches!(follow_up(&t, false, true, 0), FollowUp::Stop(_)));
+    }
+
+    #[test]
+    fn follow_up_rechecks_a_worker_spike_once_before_a_goal() {
+        let mut t = peer("w", Some("l"), Status::Idle, &[]);
+        t.items = vec![Item::new(Kind::User, "task"), said("confidence: 70"), said("All done. confidence: 100")];
+        t.harness.goal = Some(Goal { cmd: "bench".into(), max: false, target: None, objective: "x".into(), history: vec![], fails: 0 });
+        let FollowUp::Recheck(text) = follow_up(&t, false, true, 0) else { panic!("expected a recheck") };
+        assert_eq!(text, "Your confidence went 70 -> 100 with no check in between. Re-run the acceptance check and report, ending with confidence: N.");
+        assert_eq!(follow_up(&t, false, false, 0), FollowUp::Measure, "auto_continue off still measures the goal");
+        let mut lead = t.clone();
+        lead.parent = None;
+        assert_eq!(follow_up(&lead, false, true, 0), FollowUp::Measure, "leads are not rechecked");
+        t.items.extend([auto(&text), said("confidence: 100")]);
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::Measure, "a recheck is not rechecked");
+    }
+
+    #[test]
+    fn follow_up_keeps_working_until_the_deadline_and_stops_when_idle() {
+        let mut t = peer("l", None, Status::Idle, &[]);
+        t.items = vec![Item::new(Kind::User, "refactor the parser"), said("Did a part.")];
+        t.harness.until = Some(Until { at: 10_000, started: 0, mission: String::new(), idle: 0 });
+        let FollowUp::Until { text, idle } = follow_up(&t, false, false, 4_000) else { panic!("expected a follow-up") };
+        assert_eq!((text.as_str(), idle), ("[leo] Keep working on: refactor the parser. Time left: 100 min.", 0));
+        let FollowUp::Until { text, .. } = follow_up(&t, false, false, 8_000) else { panic!("expected a follow-up") };
+        assert!(text.ends_with("Finish the current step, then reply with what changed, how it was checked and what remains."));
+        t.items.extend([auto("[leo] Keep working on: x"), said("Looked around.")]);
+        assert!(matches!(follow_up(&t, false, true, 4_000), FollowUp::Until { idle: 1, .. }));
+        t.harness.until.as_mut().unwrap().idle = 1;
+        assert!(matches!(follow_up(&t, false, true, 4_000), FollowUp::EndUntil(_)), "two idle follow-ups in a row");
+        t.harness.edited = true;
+        assert!(matches!(follow_up(&t, false, true, 4_000), FollowUp::Until { idle: 0, .. }), "an edit resets the count");
+        t.harness.pokes = 6;
+        assert!(matches!(follow_up(&t, false, true, 3_000), FollowUp::EndUntil(_)), "six follow-ups in the first hour");
+        t.harness.pokes = 0;
+        assert!(matches!(follow_up(&t, false, true, 10_000), FollowUp::EndUntil(_)), "time is up");
+    }
+
+    #[test]
+    fn goal_steps_stop_on_target_plateau_iterations_or_two_failures() {
+        let goal = Goal { cmd: "bench".into(), max: false, target: Some(350.0), objective: "speed".into(), history: vec![], fails: 0 };
+        let mut g = goal.clone();
+        let (notice, next) = goal_step(&mut g, Ok(412.0));
+        assert_eq!(notice, "Metric 412 · best 412 · iteration 1/10");
+        assert!(next.unwrap().contains("`bench` now reports 412 (best 412; target <= 350)"));
+        assert_eq!(goal_step(&mut g, Ok(398.0)).0, "Metric 412 -> 398 · best 398 · iteration 2/10");
+        assert!(goal_step(&mut g, Err("exit 1".into())).1.is_some() && g.fails == 1);
+        let (notice, next) = goal_step(&mut g, Err("exit 1".into()));
+        assert!(next.is_none() && notice.ends_with("2 failures in a row"), "{notice}");
+        let mut g = goal.clone();
+        assert!(goal_step(&mut g, Ok(340.0)).0.ends_with("Stopped: target reached"));
+        let mut g = Goal { max: true, target: None, history: vec![5.0, 4.0, 5.0], ..goal.clone() };
+        assert!(goal_step(&mut g, Ok(3.0)).0.ends_with("Stopped: no new best in 3 iterations"), "a tie is not a new best");
+        let mut g = Goal { target: None, history: (0..9).map(|i| 100.0 - f64::from(i)).collect(), ..goal };
+        assert!(goal_step(&mut g, Ok(1.0)).0.ends_with("Stopped: 10 iterations"));
+    }
+
+    #[test]
+    fn metric_output_and_command_arguments_parse() {
+        assert_eq!(last_number("warmup 3\nmean: 398.5 ms\n\n"), Some(398.5));
+        assert_eq!(last_number("ran 3 tests."), Some(3.0));
+        assert_eq!(last_number("score -2"), Some(-2.0));
+        assert_eq!(last_number("42\nno number here"), None);
+        assert_eq!(parse_goal("min 350 cargo bench"), Some((false, Some(350.0), "cargo bench".into())));
+        assert_eq!(parse_goal("max ./score.sh --fast"), Some((true, None, "./score.sh --fast".into())));
+        assert_eq!(parse_goal("min"), None);
+        assert_eq!(parse_goal("up 3 make"), None);
+        let now = unix_now();
+        let (at, mission) = parse_until("18:30 ship the parser", now).unwrap();
+        assert!(at > now && at - now <= 86_400 + 3_600 && mission == "ship the parser");
+        assert_eq!(parse_until("9:05", now).unwrap().1, "");
+        assert_eq!(parse_until("25:00", now), None);
+        assert_eq!(parse_until("soon", now), None);
+    }
+
+    #[test]
+    fn a_metric_command_reports_its_last_number_or_why_it_failed() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        assert_eq!(run_metric("echo warmup; echo 'took 12.5 ms'", &dir, Duration::from_secs(30)), Ok(12.5));
+        assert_eq!(run_metric("echo 7; exit 3", &dir, Duration::from_secs(30)), Err("exit 3".into()));
+        assert_eq!(run_metric("echo none", &dir, Duration::from_secs(30)), Err("no number in its last line".into()));
+        assert!(run_metric("sleep 30", &dir, Duration::from_secs(1)).unwrap_err().starts_with("timed out"));
+    }
+
+    #[test]
+    fn plan_updates_keep_one_notice_and_an_open_plan_nudges_at_turn_end() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "fix it".into()));
+        assert!(core.apply_plan(&id, 1, |p| *p = vec![step("a", StepStatus::Active), step("b", StepStatus::Pending)]));
+        core.apply_plan(&id, 1, |p| p[0].status = StepStatus::Done);
+        core.apply_plan(&id, 1, |p| p[0].status = StepStatus::Done);
+        assert!(!core.apply_plan(&id, 7, |p| p.clear()), "another turn");
+        let notices: Vec<String> = core.lock().thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.clone()).collect();
+        assert_eq!(notices, ["Plan updated (1/2)"]);
+        let start = core.finish_turn(&id, 1, TurnEnd::Completed(None)).expect("a nudge");
+        assert!(start.2.starts_with("[leo] 1 plan step is still open:\n- b"));
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.items.last().unwrap().detail.as_str(), t.harness.pokes, t.status), (AUTO_DETAIL, 1, Status::Running));
+            assert_eq!(last_request(&t.items).unwrap().text, "fix it", "retries and reroutes resend the person's request");
+        }
+        assert!(core.finish_turn(&id, 2, TurnEnd::Stopped(None)).is_none(), "never after a stop");
+        assert!(core.prepare_send(&id, "next", vec![]).is_some());
+        assert_eq!(core.lock().thread(&id).unwrap().harness.pokes, 0, "the person wrote");
+    }
+
+    #[test]
+    fn a_metric_result_starts_the_next_iteration_only_for_the_turn_it_measured() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "make it faster".into()));
+        core.edit(&id, |t| t.harness.goal = Some(Goal { cmd: "bench".into(), max: false, target: None, objective: "make it faster".into(), history: vec![], fails: 0 }));
+        assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), None);
+        assert!(core.lock().thread(&id).unwrap().harness.measuring);
+        assert_eq!(core.measured(&id, 0, Ok(1.0)), None, "another turn's result");
+        let start = core.measured(&id, 1, Ok(412.0)).expect("the next iteration");
+        assert!(start.2.starts_with("[leo] Goal: make it faster. `bench` now reports 412 (best 412)."));
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.items.iter().any(|i| i.text == "Metric 412 · best 412 · iteration 1/10"));
+        assert!(!t.items.iter().any(|i| i.text == MEASURING));
+        assert_eq!((t.harness.goal.as_ref().unwrap().history.clone(), t.harness.measuring), (vec![412.0], false));
+    }
+
+    #[test]
+    fn goal_and_until_commands_set_and_clear_without_starting_a_busy_thread() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "speed up the parser".into()));
+        core.set_goal(&id, "min 350 cargo bench");
+        core.set_until(&id, "23:59 ship it");
+        core.set_goal(&id, "sideways");
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            let g = t.harness.goal.as_ref().unwrap();
+            assert_eq!((g.cmd.as_str(), g.max, g.target, g.objective.as_str()), ("cargo bench", false, Some(350.0), "speed up the parser"));
+            assert_eq!((t.harness.until.as_ref().unwrap().mission.as_str(), t.harness.measuring, t.turn), ("ship it", false, 1));
+            assert!(t.items.last().unwrap().text.starts_with("Usage: /leo:goal"));
+        }
+        core.set_goal(&id, "off");
+        core.set_until(&id, "off");
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.harness.goal.is_none() && t.harness.until.is_none());
+    }
+
+    #[test]
+    fn turn_end_logs_and_keeps_the_confidence_trail() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "go".into()));
+        core.edit(&id, |t| t.items.extend([said("confidence: 40"), said("confidence: 90")]));
+        assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), None, "a lead is not rechecked");
+        core.store.flush();
+        let text = core.store.read_logs(1);
+        let end: Value = text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|e| e["event"] == "turn_end").unwrap();
+        assert_eq!((end["confidence_first"].as_u64(), end["confidence_last"].as_u64(), end["spiked"].as_bool()), (Some(40), Some(90), Some(true)));
+        let st = core.lock();
+        let h = &st.thread(&id).unwrap().harness;
+        assert_eq!((h.confidence.clone(), h.spiked), (vec![40, 90], true));
     }
 }

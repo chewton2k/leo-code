@@ -266,6 +266,13 @@ pub struct Harness {
     pub measuring: bool,
 }
 
+impl Harness {
+    /// (done, total) plan steps; `None` without a plan.
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        (!self.plan.is_empty()).then(|| (self.plan.iter().filter(|s| s.status == StepStatus::Done).count(), self.plan.len()))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,

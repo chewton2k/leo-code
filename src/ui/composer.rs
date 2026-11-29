@@ -321,6 +321,7 @@ impl App {
         }
         if let Some(t) = t {
             self.continue_chip(ui, t);
+            self.plan_row(ui, t);
         }
         let mut edit_id = egui::Id::NULL;
         let mut shown = None;
@@ -548,10 +549,48 @@ impl App {
         });
     }
 
+    /// The agent's plan pinned above the composer: one line, a click shows every step.
+    fn plan_row(&mut self, ui: &mut Ui, t: &Thread) {
+        let Some((done, total)) = t.harness.progress() else { return };
+        let plan = &t.harness.plan;
+        let current = plan.iter().find(|s| s.status == StepStatus::Active).or_else(|| plan.iter().find(|s| s.status != StepStatus::Done));
+        let line = format!("Plan {done}/{total}{}", current.map(|s| format!(" · {}", s.text)).unwrap_or_default());
+        let key = format!("plan:{}", t.id);
+        let open = self.expanded.contains(&key);
+        let mut clicked = false;
+        card(p().tint).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let row = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().muted));
+                ui.add(egui::Label::new(RichText::new(line).color(p().muted)).truncate());
+            });
+            // The row is the top click target, so its labels never take the click.
+            clicked = row.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+            if open {
+                egui::ScrollArea::vertical().id_salt(("plan", &t.id)).max_height(160.0).min_scrolled_height(0.0).show(ui, |ui| {
+                    for step in plan {
+                        let (glyph, color) = match step.status {
+                            StepStatus::Done => (icon::CHECK, p().muted),
+                            StepStatus::Active => (icon::ARROW_RIGHT, if t.busy() { p().agent } else { p().text }),
+                            StepStatus::Pending => (icon::CIRCLE, p().text),
+                        };
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(ico(glyph).color(color));
+                            ui.add(egui::Label::new(RichText::new(&step.text).color(color)).wrap());
+                        });
+                    }
+                });
+            }
+        });
+        self.toggle_expanded(&key, clicked);
+    }
+
     /// Up in an empty composer recalls earlier prompts of this thread, Down goes forward.
     fn prompt_history(&mut self, ui: &mut Ui, t: &Thread, edit_id: egui::Id) {
         let at = ui.make_persistent_id(("prompt-history", &t.id));
-        let prompt = |back: usize| t.items.iter().rev().filter(|i| i.kind == Kind::User).nth(back - 1).map(|i| i.text.clone());
+        let prompt = |back: usize| t.items.iter().rev().filter(|i| i.kind == Kind::User && i.detail != crate::core::AUTO_DETAIL).nth(back - 1).map(|i| i.text.clone());
         let stored = ui.data(|d| d.get_temp::<usize>(at)).unwrap_or(0);
         let back = if stored > 0 && prompt(stored).is_some_and(|text| text == self.draft) { stored } else { 0 };
         let press = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));

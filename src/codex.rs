@@ -822,6 +822,8 @@ pub enum Ev {
     Error(String),
     Retry(String),
     Resolved(String),
+    /// `turn/plan/updated`: the agent's whole plan.
+    Plan(Vec<Step>),
 }
 
 pub fn events(v: &Value) -> Vec<Ev> {
@@ -908,6 +910,18 @@ pub fn events(v: &Value) -> Vec<Ev> {
             detail: p["reason"].as_str().unwrap_or("").into(),
         }],
         "serverRequest/resolved" => vec![Ev::Resolved(p["requestId"].to_string())],
+        "turn/plan/updated" => {
+            let status = |s: &Value| -> Option<StepStatus> {
+                match s.as_str()? {
+                    "pending" => Some(StepStatus::Pending),
+                    "inProgress" => Some(StepStatus::Active),
+                    "completed" => Some(StepStatus::Done),
+                    _ => None,
+                }
+            };
+            let steps = p["plan"].as_array().into_iter().flatten();
+            vec![Ev::Plan(steps.filter_map(|s| Some(Step { text: s["step"].as_str()?.into(), status: status(&s["status"])? })).collect())]
+        }
         "error" if p["willRetry"] == true => vec![Ev::Retry(p["error"]["message"].as_str().unwrap_or("Codex reported an error").into())],
         "error" => vec![Ev::Error(p["error"]["message"].as_str().unwrap_or("Codex reported an error").into())],
         _ if v.get("id").is_some() => vec![Ev::Unsupported { request: v["id"].clone() }],
@@ -1087,6 +1101,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
         }
         Ev::Error(msg) => core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, msg))),
         Ev::Retry(msg) => core.retry_notice(id, number, "Codex is retrying: ", &msg),
+        Ev::Plan(steps) => core.apply_plan(id, number, |plan| *plan = steps),
         Ev::Resolved(req) => core.edit_turn(id, number, |t| {
             let start = t.items.iter().rposition(|i| i.kind == Kind::User).map_or(0, |n| n + 1);
             for i in &mut t.items[start..] {
@@ -1398,6 +1413,14 @@ mod tests {
         assert_eq!(events(&fatal), vec![Ev::Error("dead".into())]);
         let resolved = json!({"method": "serverRequest/resolved", "params": {"threadId": "c", "requestId": 7}});
         assert_eq!(events(&resolved), vec![Ev::Resolved("7".into())]);
+        let plan = json!({"method": "turn/plan/updated", "params": {"threadId": "c", "turnId": "r", "explanation": "First look", "plan": [
+            {"step": "Inspect the parser", "status": "completed"}, {"step": "Patch it", "status": "inProgress"}, {"step": "Test", "status": "pending"}
+        ]}});
+        let step = |text: &str, status| Step { text: text.into(), status };
+        assert_eq!(
+            events(&plan),
+            vec![Ev::Plan(vec![step("Inspect the parser", StepStatus::Done), step("Patch it", StepStatus::Active), step("Test", StepStatus::Pending)])]
+        );
         assert!(thread_missing("Thread not found: abc") && thread_missing("No such thread"));
         assert!(!thread_missing("Codex did not answer thread/resume in time"));
     }

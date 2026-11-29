@@ -442,6 +442,24 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             Ev::Thinking(text) => {
                 core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Thinking, text)));
             }
+            Ev::Plan(steps) => {
+                core.apply_plan(id, turn, |plan| *plan = steps);
+            }
+            Ev::PlanAdd(text) => {
+                core.apply_plan(id, turn, |plan| {
+                    if !plan.iter().any(|s| s.text == text) {
+                        plan.push(Step { text, status: StepStatus::Pending });
+                    }
+                });
+            }
+            // shortcut: Claude numbers tasks 1, 2, … in creation order, so the id is read as a plan index; a plan mixing TodoWrite and Task* may map wrong.
+            Ev::PlanSet(task, status) => {
+                core.apply_plan(id, turn, |plan| {
+                    if let Some(step) = task.parse::<usize>().ok().and_then(|n| plan.get_mut(n.checked_sub(1)?)) {
+                        step.status = status;
+                    }
+                });
+            }
             Ev::ToolUse { id: tid, name, input } => {
                 if name == "Monitor" || (name == "Bash" && input["run_in_background"] == true) {
                     proc.background.lock().unwrap().running.entry(tid.clone()).or_default();
@@ -610,6 +628,35 @@ pub enum Ev {
     /// The CLI is retrying a failed API call itself (`system/api_retry`).
     Retry(String),
     Result { text: Option<String>, error: Option<String> },
+    /// TodoWrite: the agent's whole plan.
+    Plan(Vec<Step>),
+    /// TaskCreate: one new pending step.
+    PlanAdd(String),
+    /// TaskUpdate: a task id and its new status.
+    PlanSet(String, StepStatus),
+}
+
+fn step_status(s: &str) -> Option<StepStatus> {
+    match s {
+        "pending" => Some(StepStatus::Pending),
+        "in_progress" => Some(StepStatus::Active),
+        "completed" => Some(StepStatus::Done),
+        _ => None,
+    }
+}
+
+/// Claude's todo tools as plan changes instead of tool rows; `None` for any other tool or an input that does not parse.
+fn plan_event(name: &str, input: &Value) -> Option<Ev> {
+    let status = |v: &Value| v.as_str().and_then(step_status);
+    match name {
+        "TodoWrite" => {
+            let todos = input["todos"].as_array()?;
+            Some(Ev::Plan(todos.iter().filter_map(|t| Some(Step { text: t["content"].as_str()?.into(), status: status(&t["status"])? })).collect()))
+        }
+        "TaskCreate" => Some(Ev::PlanAdd(input["subject"].as_str().or(input["content"].as_str())?.into())),
+        "TaskUpdate" => Some(Ev::PlanSet(input["taskId"].as_str().or(input["id"].as_str())?.into(), status(&input["status"])?)),
+        _ => None,
+    }
 }
 
 /// (window, percent used, reset unix seconds) of a `rate_limit_event`; `utilization` is a 0..1 fraction.
@@ -687,7 +734,8 @@ pub fn events(v: &Value) -> Vec<Ev> {
                     // Redacted or empty thinking blocks carry nothing to show.
                     "thinking" => Some(Ev::Thinking(b["thinking"].as_str().filter(|t| !t.trim().is_empty())?.into())),
                     "tool_use" => {
-                        Some(Ev::ToolUse { id: b["id"].as_str()?.into(), name: b["name"].as_str()?.into(), input: b["input"].clone() })
+                        let (id, name, input) = (b["id"].as_str()?, b["name"].as_str()?, &b["input"]);
+                        Some(plan_event(name, input).unwrap_or_else(|| Ev::ToolUse { id: id.into(), name: name.into(), input: input.clone() }))
                     }
                     _ => None,
                 }))
@@ -1371,5 +1419,24 @@ mod tests {
         for none in ["Usage limit reached: x", "resets in 5 hours", "resets 13pm", "try again at 7", "resets Dec 1"] {
             assert_eq!(reset_at(none, morning), None, "{none}");
         }
+    }
+
+    #[test]
+    fn todo_tools_become_plan_events_instead_of_tool_rows() {
+        let tool = |name: &str, input: Value| json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": name, "input": input}]}});
+        let todos = json!({"todos": [
+            {"content": "Read the parser", "status": "completed", "activeForm": "Reading the parser"},
+            {"content": "Fix the bug", "status": "in_progress", "activeForm": "Fixing the bug"},
+            {"content": "Run the tests", "status": "pending", "activeForm": "Running the tests"}
+        ]});
+        let step = |text: &str, status| Step { text: text.into(), status };
+        assert_eq!(
+            events(&tool("TodoWrite", todos)),
+            vec![Ev::Plan(vec![step("Read the parser", StepStatus::Done), step("Fix the bug", StepStatus::Active), step("Run the tests", StepStatus::Pending)])]
+        );
+        assert_eq!(events(&tool("TaskCreate", json!({"subject": "Write docs", "description": "for the parser"}))), vec![Ev::PlanAdd("Write docs".into())]);
+        assert_eq!(events(&tool("TaskUpdate", json!({"taskId": "2", "status": "completed"}))), vec![Ev::PlanSet("2".into(), StepStatus::Done)]);
+        assert!(matches!(&events(&tool("TaskUpdate", json!({"taskId": "2", "status": "deleted"})))[..], [Ev::ToolUse { .. }]));
+        assert!(matches!(&events(&tool("Bash", json!({"command": "ls"})))[..], [Ev::ToolUse { name, .. }] if name == "Bash"));
     }
 }
