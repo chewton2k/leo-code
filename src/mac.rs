@@ -69,17 +69,26 @@ mod imp {
             .map(|b| win.standardWindowButton(b));
         let [Some(close), Some(mini), Some(zoom)] = buttons else { return };
         unsafe {
-            let Some(container) = close.superview().and_then(|v| v.superview()) else { return };
+            // Only the classic layout (button in NSTitlebarView in NSTitlebarContainerView) can be moved
+            // safely; elsewhere the buttons would draw outside the area macOS hit-tests and stop responding.
+            let named = |v: &objc2_app_kit::NSView, name: &str| v.class().name() == name;
+            let Some(titlebar) = close.superview().filter(|v| named(v, "NSTitlebarView")) else { return };
+            let Some(container) = titlebar.superview().filter(|v| named(v, "NSTitlebarContainerView")) else { return };
             let height = close.frame().size.height + y;
             let mut bar = container.frame();
-            bar.size.height = height;
-            bar.origin.y = win.frame().size.height - height;
-            container.setFrame(bar);
+            let top = win.frame().size.height - height;
+            if (bar.size.height - height).abs() > 0.5 || (bar.origin.y - top).abs() > 0.5 {
+                bar.size.height = height;
+                bar.origin.y = top;
+                container.setFrame(bar);
+            }
             let gap = mini.frame().origin.x - close.frame().origin.x;
             for (i, b) in [close, mini, zoom].iter().enumerate() {
                 let mut origin = b.frame().origin;
-                origin.x = x + i as f64 * gap;
-                b.setFrameOrigin(origin);
+                if (origin.x - (x + i as f64 * gap)).abs() > 0.5 {
+                    origin.x = x + i as f64 * gap;
+                    b.setFrameOrigin(origin);
+                }
             }
         }
     }
@@ -112,6 +121,47 @@ mod imp {
             unsafe { tile.setBadgeLabel(s.as_deref()) };
         }
     }
+
+    #[link(name = "UserNotifications", kind = "framework")]
+    extern "C" {}
+
+    /// A notification posted by Leo Code itself, so clicking it opens Leo. False outside the app
+    /// bundle (`cargo run`), where the system has no app to post it for.
+    pub fn notify(title: &str, body: &str) -> bool {
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject, Bool};
+        use objc2::{class, msg_send, msg_send_id};
+        use std::sync::Once;
+
+        static ASK: Once = Once::new();
+        unsafe {
+            let bundle: Retained<AnyObject> = msg_send_id![class!(NSBundle), mainBundle];
+            let bundled: Option<Retained<NSString>> = msg_send_id![&*bundle, bundleIdentifier];
+            let (Some(_), Some(center), Some(content), Some(request)) = (
+                bundled,
+                AnyClass::get("UNUserNotificationCenter"),
+                AnyClass::get("UNMutableNotificationContent"),
+                AnyClass::get("UNNotificationRequest"),
+            ) else {
+                return false;
+            };
+            let center: Retained<AnyObject> = msg_send_id![center, currentNotificationCenter];
+            ASK.call_once(|| {
+                let done = block2::RcBlock::new(|_: Bool, _: *mut AnyObject| {});
+                // UNAuthorizationOptionSound | UNAuthorizationOptionAlert
+                let _: () = msg_send![&*center, requestAuthorizationWithOptions: 6usize, completionHandler: &*done];
+            });
+            let content: Retained<AnyObject> = msg_send_id![content, new];
+            let _: () = msg_send![&*content, setTitle: &*NSString::from_str(title)];
+            let _: () = msg_send![&*content, setBody: &*NSString::from_str(body)];
+            let id = NSString::from_str(&uuid::Uuid::new_v4().to_string());
+            let request: Retained<AnyObject> =
+                msg_send_id![request, requestWithIdentifier: &*id, content: &*content, trigger: std::ptr::null::<AnyObject>()];
+            let none = std::ptr::null::<block2::Block<dyn Fn(*mut AnyObject)>>();
+            let _: () = msg_send![&*center, addNotificationRequest: &*request, withCompletionHandler: none];
+        }
+        true
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -124,6 +174,9 @@ mod imp {
         None
     }
     pub fn set_badge(_: Option<&str>) {}
+    pub fn notify(_: &str, _: &str) -> bool {
+        false
+    }
 }
 
 /// What a Cmd+V carried that egui does not deliver.

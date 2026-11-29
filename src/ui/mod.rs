@@ -788,6 +788,9 @@ fn focused_text_edit(ctx: &egui::Context) -> Option<egui::Id> {
 }
 
 fn notify(title: &str, body: &str) {
+    if crate::mac::notify(title, body) {
+        return;
+    }
     let esc = |t: &str| t.replace('\\', "").replace('"', "'");
     let script = format!("display notification \"{}\" with title \"leo\" subtitle \"{}\"", esc(body), esc(title));
     std::thread::spawn(move || {

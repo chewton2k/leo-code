@@ -282,6 +282,30 @@ fn inline_flags(name: &str) -> Option<&'static [&'static str]> {
     Some(flags)
 }
 
+/// One shell word as the program receives it: bare, single-quoted, or double-quoted with `\"` and
+/// `\\` escapes. Concatenated quoting, `$'...'` or expansions return `None` rather than a guess.
+fn dequote(word: &str) -> Option<String> {
+    if let Some(inner) = word.strip_prefix('\'').and_then(|w| w.strip_suffix('\'')) {
+        return (!inner.contains('\'')).then(|| inner.to_string());
+    }
+    if let Some(inner) = word.strip_prefix('"').and_then(|w| w.strip_suffix('"')).filter(|_| word.len() >= 2) {
+        let (mut out, mut chars) = (String::new(), inner.chars());
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some(e @ ('"' | '\\' | '$' | '`')) => out.push(e),
+                    Some(e) => out.extend(['\\', e]),
+                    None => return None,
+                },
+                '"' | '$' | '`' => return None,
+                c => out.push(c),
+            }
+        }
+        return Some(out);
+    }
+    (!word.contains(['\'', '"', '$', '`', '\\'])).then(|| word.to_string())
+}
+
 /// Quoted strings in a program's source, the paths and shell commands it is likely to act on.
 fn string_literals(code: &str) -> Vec<String> {
     let (mut out, mut chars) = (vec![], code.chars());
@@ -509,12 +533,13 @@ fn segment(segment: &str, project: &str, cwd: &mut Option<&Path>, read_only: boo
             // The cleaned words lost every quote, including the program's own; read the raw word instead.
             let flags = inline_flags(n).unwrap_or_default();
             let raw: Vec<&str> = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).collect();
-            let code = raw.iter().position(|w| flags.contains(&clean(w).as_str())).and_then(|i| raw.get(i + 1)).copied().unwrap_or_default();
-            let unquoted = [('\'', '\''), ('"', '"')]
-                .iter()
-                .find_map(|(open, close)| code.strip_prefix(*open).and_then(|c| c.strip_suffix(*close)))
-                .unwrap_or(code);
-            judge_inline(unquoted, project, cwd)
+            // The flag counts only after the interpreter's own word, never in a wrapper before it.
+            let start = raw.iter().position(|w| basename(&clean(w)).eq_ignore_ascii_case(n)).map_or(raw.len(), |i| i + 1);
+            let code = raw[start..].iter().position(|w| flags.contains(&clean(w).as_str())).and_then(|i| raw.get(start + i + 1)).copied();
+            match code.and_then(dequote) {
+                Some(code) => judge_inline(&code, project, cwd),
+                None => Verdict::Ask("runs inline code leo cannot read"),
+            }
         }
         "rm" => {
             let forceful = args.iter().take_while(|&&w| w != "--").any(|w| {
@@ -697,6 +722,7 @@ const HARD: &[&str] = &[
     "touches repo metadata, agent config or secrets",
     "edits repo metadata, agent config or secrets",
     "runs inline code outside the sandbox",
+    "runs inline code leo cannot read",
 ];
 
 /// The verdict when nobody is asked: hard checks block, everything else is allowed.
@@ -818,6 +844,10 @@ mod tests {
             assert_eq!((v, kind(autonomous(v))), (Verdict::Ask("runs inline code outside the sandbox"), "block"), "{escape}");
         }
         assert_eq!(string_literals(r#"a('x\'y') + "z""#), vec!["x'y", "z"]);
+        block("python3 -c \"import os; os.system(\\\"rm -rf ~\\\")\"");
+        assert_eq!(judge_command("python3 -c 'a'\"b\"", p), Verdict::Ask("runs inline code leo cannot read"));
+        assert_eq!(judge_command("python3 -c \"$(cat x)\"", p), Verdict::Ask("runs inline code leo cannot read"));
+        assert_eq!(dequote(r#""say \"hi\"""#).as_deref(), Some(r#"say "hi""#));
     }
 
     #[test]
