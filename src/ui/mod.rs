@@ -262,15 +262,20 @@ impl App {
         };
         let images = composer::take_images();
         if fresh && self.worktree {
-            // A worktree per session lets several run side by side; git runs off the UI thread.
+            // A worktree per session lets several run side by side; git runs off the UI thread. The turn
+            // starts now, so the message shows and later sends queue behind it instead of racing ahead.
             let (core, repo) = (self.core.clone(), self.core.lock().project(&project).map(|p| p.path.clone()).unwrap_or_default());
             let name = worktree_name(&self.core.lock().thread(&id).map(|t| t.name.clone()).unwrap_or_default(), &id);
+            let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            let start = self.core.prepare_send(&id, &text, images);
             std::thread::spawn(move || {
                 match crate::git::add_worktree(&repo, &name) {
                     Ok((path, _)) => core.edit(&id, |t| t.cwd = Some(path)),
                     Err(e) => core.edit(&id, |t| t.items.push(Item::new(Kind::Notice, format!("No worktree ({e}); working in the project folder")))),
                 }
-                core.send_with(&id, &text, images);
+                if let Some(start) = start {
+                    core.launch_turn(&id, start);
+                }
             });
         } else {
             self.core.send_with(&id, &text, images);

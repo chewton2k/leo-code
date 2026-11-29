@@ -121,11 +121,7 @@ impl App {
         let thread_id = thread.map(|t| t.id.as_str());
         let jump_id = ui.make_persistent_id(("jump-to-latest", thread_id));
         let jump = ui.data(|d| d.get_temp::<bool>(jump_id)).unwrap_or(false);
-        let mut area = egui::ScrollArea::vertical().id_salt(("transcript", thread_id)).min_scrolled_height(0.0).auto_shrink(false).stick_to_bottom(true);
-        if jump {
-            // Rows get measured as they scroll in, which grows the content; keep pushing until the bottom holds.
-            area = area.vertical_scroll_offset(1e9);
-        }
+        let area = egui::ScrollArea::vertical().id_salt(("transcript", thread_id)).min_scrolled_height(0.0).auto_shrink(false).stick_to_bottom(true);
         let scroll = area.show(ui, |ui| {
                 column(ui, |ui| {
                     ui.add_space(24.0);
@@ -135,6 +131,11 @@ impl App {
                         _ => self.empty_state(ui),
                     }
                     ui.add_space(16.0);
+                    if jump {
+                        // Scroll to the real end of this frame's layout; rows measured on the way grow it, so the
+                        // flag stays until the bottom holds (checked below).
+                        ui.scroll_to_cursor_animation(Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
+                    }
                 });
             });
         let viewport = scroll.inner_rect;
