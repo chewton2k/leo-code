@@ -708,9 +708,10 @@ impl Core {
     }
 
     /// Take a queued message out, returning its text and images so the composer can hold them again.
-    pub fn unqueue(&self, thread: &str, index: usize) -> Option<(String, Vec<String>)> {
+    /// Take queued message `index` back, only if it is still `text`: the queue may have drained meanwhile.
+    pub fn unqueue(&self, thread: &str, index: usize, text: &str) -> Option<(String, Vec<String>)> {
         self.update(|st| {
-            let taken = st.thread_mut_if(thread, |t| index < t.queue.len())?.queue_take(index);
+            let taken = st.thread_mut_if(thread, |t| t.queue.get(index).is_some_and(|q| q == text))?.queue_take(index);
             self.store.save_meta(st);
             Some(taken)
         })
@@ -1794,11 +1795,11 @@ pub(crate) mod tests {
         let (core, id) = thread(&dir);
         let revision = || core.lock().thread(&id).unwrap().rev;
         let before = revision();
-        core.unqueue(&id, 0);
+        core.unqueue(&id, 0, "");
         assert_eq!(revision(), before);
         core.edit(&id, |t| t.queue.push("next".into()));
         let ready = revision();
-        core.unqueue(&id, 0);
+        core.unqueue(&id, 0, "next");
         assert_eq!(revision(), ready + 1);
     }
 
@@ -2237,8 +2238,9 @@ pub(crate) mod tests {
         core.send(&id, "first");
         core.send(&id, "remove me");
         core.send(&id, "second");
-        core.unqueue(&id, 1);
-        core.unqueue(&id, 5);
+        assert_eq!(core.unqueue(&id, 0, "remove me"), None, "index 0 holds another message");
+        core.unqueue(&id, 1, "remove me");
+        core.unqueue(&id, 5, "second");
         assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), Some((Provider::Codex, 2, "first".into(), vec![])));
         assert_eq!(core.finish_turn(&id, 2, TurnEnd::Completed(None)), Some((Provider::Codex, 3, "second".into(), vec![])));
         core.edit(&id, |t| t.status = Status::Stopping);
@@ -3228,8 +3230,8 @@ pub(crate) mod tests {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         core.edit(&id, |t| t.queue_insert(0, "oops".into(), vec!["/tmp/a.png".into()]));
-        assert_eq!(core.unqueue(&id, 0), Some(("oops".into(), vec!["/tmp/a.png".into()])));
-        assert_eq!(core.unqueue(&id, 0), None);
+        assert_eq!(core.unqueue(&id, 0, "oops"), Some(("oops".into(), vec!["/tmp/a.png".into()])));
+        assert_eq!(core.unqueue(&id, 0, "oops"), None);
         assert!(core.lock().thread(&id).unwrap().queue.is_empty());
     }
 

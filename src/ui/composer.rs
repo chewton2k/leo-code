@@ -9,6 +9,8 @@ const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 /// Image chips of the draft; the draft itself is global, so they are too.
 static IMAGES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Pasted images still being written to disk; a send waits for them so they ride this message, not the next.
+pub(super) static PASTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FILES: skills::Slots<String> = skills::Slots::new();
 /// Frame number + 1 of the last frame a popup was open, so `shortcuts` leaves Esc to it.
 static MENU_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -454,7 +456,9 @@ impl App {
                                 let picked = (self.provider, std::mem::replace(&mut self.model, draft.1), std::mem::replace(&mut self.effort, draft.2));
                                 self.provider = draft.0;
                                 if (picked.0, picked.1.as_str(), picked.2.as_str()) != (t.provider, t.model.as_str(), effort.as_str()) {
-                                    self.core.set_model(&t.id, picked.0, &picked.1, Some(&picked.2));
+                                    // An untouched effort stays the provider's default rather than becoming the "high" shown for it.
+                                    let keep = t.effort.is_none() && picked.2 == effort;
+                                    self.core.set_model(&t.id, picked.0, &picked.1, (!keep).then_some(picked.2.as_str()));
                                 }
                                 if let Some(branch) = t.cwd.as_deref().and_then(|c| c.split("/.leo/worktrees/").nth(1)) {
                                     ui.label(ico(icon::GIT_BRANCH).color(p().faint)).on_hover_text("This thread works in its own git worktree");
@@ -590,9 +594,7 @@ impl App {
                                 ui.add(egui::Label::new(RichText::new(label).color(p().muted)).truncate());
                             });
                             let clicked = ui.small_button("×").on_hover_text("Back to the composer").clicked();
-                            let current = clicked
-                                && self.core.lock().thread(&t.id).is_some_and(|c| c.turn == t.turn && c.queue.get(index) == Some(text));
-                            if let Some((text, imgs)) = current.then(|| self.core.unqueue(&t.id, index)).flatten() {
+                            if let Some((text, imgs)) = clicked.then(|| self.core.unqueue(&t.id, index, text)).flatten() {
                                 // An accidental Enter queues; × brings the message back so it can go out with Send now.
                                 self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
                                 let mut held = images();

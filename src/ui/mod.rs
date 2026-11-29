@@ -241,6 +241,9 @@ impl App {
     }
 
     fn send(&mut self) {
+        if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return;
+        }
         let text = self.draft.trim().to_string();
         if text.is_empty() && !composer::has_images() {
             return;
@@ -689,12 +692,14 @@ impl eframe::App for App {
                     crate::mac::Pasted::File(path) => composer::paste_file(path),
                     crate::mac::Pasted::Image(bytes) => {
                         let (ctx, dir) = (paste_ctx.clone(), data_dir.clone());
-                        std::thread::spawn(move || match crate::store::Store::save_attachment(&dir, &bytes) {
-                            Ok(path) => {
-                                composer::add_image(path);
-                                ctx.request_repaint();
+                        composer::PASTING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::spawn(move || {
+                            match crate::store::Store::save_attachment(&dir, &bytes) {
+                                Ok(path) => composer::add_image(path),
+                                Err(err) => eprintln!("leo: could not save pasted image: {err}"),
                             }
-                            Err(err) => eprintln!("leo: could not save pasted image: {err}"),
+                            composer::PASTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            ctx.request_repaint();
                         });
                     }
                 }

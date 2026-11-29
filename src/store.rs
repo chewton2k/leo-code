@@ -351,6 +351,11 @@ impl Store {
 
     /// Queued behind any pending write of the same file, so the delete wins.
     pub fn remove_items(&self, thread: &str) {
+        // Pasted images live in leo's own attachments folder; files people picked elsewhere stay.
+        let pasted = self.dir.join("attachments");
+        for path in self.read_items(thread).iter().flat_map(|i| &i.attachments).filter(|p| Path::new(p).parent() == Some(pasted.as_path())) {
+            let _ = fs::remove_file(path);
+        }
         self.forget(thread);
         let _ = self.tx.send(Job::Remove(self.thread_path(thread)));
     }

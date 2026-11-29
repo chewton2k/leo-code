@@ -315,6 +315,9 @@ pub(super) fn usage_bar(ui: &Ui, rect: egui::Rect, percent: f64) {
 
 /// The plan windows a provider last reported: (short label, percent used, reset time).
 pub(super) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, Option<i64>)> {
+    // A window whose reset has passed is empty until the provider reports again.
+    let now = crate::core::unix_now();
+    let fresh = |used: f64, reset: Option<i64>| if reset.is_some_and(|at| at <= now) { 0.0 } else { used };
     match provider {
         Provider::Claude => st
             .claude_limits
@@ -326,7 +329,7 @@ pub(super) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, O
                     "" => "plan".to_string(),
                     other => other.replace('_', " "),
                 };
-                (label, *used, *reset)
+                (label, fresh(*used, *reset), *reset)
             })
             .collect(),
         Provider::Codex => st
@@ -339,7 +342,7 @@ pub(super) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, O
                     Some(n) => format!("{n}m"),
                     None => "plan".to_string(),
                 };
-                (label, l.used_percent, l.resets_at)
+                (label, fresh(l.used_percent, l.resets_at), l.resets_at)
             })
             .collect(),
     }

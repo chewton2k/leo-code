@@ -520,7 +520,7 @@ impl App {
         let (mut archived, mut active, mut finished) = (Vec::new(), Vec::new(), Vec::new());
         for t in project_threads.into_iter().filter(|t| visible.contains(t.id.as_str())) {
             let selected = self.thread.as_deref() == Some(t.id.as_str());
-            if !show_in_thread_group(t, selected, filtering, now) {
+            if !t.archived && !show_in_thread_group(t, selected, filtering, now) {
                 finished.push(t);
                 continue;
             }

@@ -44,13 +44,10 @@ impl App {
             .fade_in(false)
             .show(ctx, |ui| {
                 for (index, toast) in self.toasts.iter().enumerate() {
-                    let id = egui::Id::new(("toast", toast.born));
-                    // `animate_bool` starts at its target, so the first frame seeds it with false.
-                    let seen = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(id), true));
-                    if !seen {
+                    let progress = (toast.born.elapsed().as_secs_f32() / ENTRANCE.as_secs_f32()).min(1.0);
+                    if progress < 1.0 {
                         ctx.request_repaint();
                     }
-                    let progress = ctx.animate_bool_with_time(id, seen, ENTRANCE.as_secs_f32());
                     ctx.request_repaint_after(toast.expires() - now);
 
                     let rise = (6.0 * progress).round() as i8;
