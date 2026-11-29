@@ -204,6 +204,13 @@ impl App {
                 ui.ctx().request_repaint();
             }
         }
+        if let Some(t) = thread.filter(|t| t.loaded && !t.busy() && self.thread.as_ref() == Some(&t.id))
+            && ui.input(|i| i.focused)
+            && self.seen_turn.get(&t.id) != Some(&t.turn)
+        {
+            self.seen_turn.insert(t.id.clone(), t.turn);
+            ui.ctx().request_repaint();
+        }
         if self.focused.is_none() {
             self.focused = focused;
         }

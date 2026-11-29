@@ -755,9 +755,6 @@ impl eframe::App for App {
         let was_settings = self.show_settings;
         let stop_shortcut = self.shortcuts(ui);
         self.palette_ui(&ctx);
-        if ctx.input(|i| i.focused) {
-            self.track_seen();
-        }
         self.sidebar(ui);
         // Without the sidebar the header would sit under the macOS traffic lights.
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));

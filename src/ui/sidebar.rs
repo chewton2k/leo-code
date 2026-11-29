@@ -154,15 +154,6 @@ impl App {
         }
     }
 
-    /// A turn is seen after viewing its result.
-    pub(super) fn track_seen(&mut self) {
-        if let Some(id) = self.thread.as_ref().filter(|_| !self.show_settings)
-            && let Some(turn) = self.core.lock().thread(id).filter(|t| t.loaded && !t.busy()).map(|t| t.turn)
-        {
-            self.seen_turn.insert(id.clone(), turn);
-        }
-    }
-
     fn thread_unread(&self, t: &Thread) -> bool {
         !t.busy() && t.status != Status::Cancelled && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or_default()
     }
