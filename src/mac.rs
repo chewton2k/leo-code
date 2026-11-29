@@ -126,7 +126,7 @@ mod imp {
     unsafe extern "C" {}
 
     /// A notification posted by Leo Code itself, so clicking it opens Leo. False outside the app
-    /// bundle (`cargo run`), where the system has no app to post it for.
+    /// bundle (`cargo run`), and until the person has allowed notifications, so the caller falls back.
     pub fn notify(title: &str, body: &str) -> bool {
         use objc2::rc::Retained;
         use objc2::runtime::{AnyClass, AnyObject, Bool};
@@ -134,6 +134,7 @@ mod imp {
         use std::sync::Once;
 
         static ASK: Once = Once::new();
+        static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         unsafe {
             let bundle: Retained<AnyObject> = msg_send_id![class!(NSBundle), mainBundle];
             let bundled: Option<Retained<NSString>> = msg_send_id![&*bundle, bundleIdentifier];
@@ -147,10 +148,14 @@ mod imp {
             };
             let center: Retained<AnyObject> = msg_send_id![center, currentNotificationCenter];
             ASK.call_once(|| {
-                let done = block2::RcBlock::new(|_: Bool, _: *mut AnyObject| {});
+                let done = block2::RcBlock::new(|granted: Bool, _: *mut AnyObject| ALLOWED.store(granted.as_bool(), std::sync::atomic::Ordering::SeqCst));
                 // UNAuthorizationOptionSound | UNAuthorizationOptionAlert
                 let _: () = msg_send![&*center, requestAuthorizationWithOptions: 6usize, completionHandler: &*done];
             });
+            // The answer arrives asynchronously; until it says yes, the caller's fallback shows the notification.
+            if !ALLOWED.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
             let content: Retained<AnyObject> = msg_send_id![content, new];
             let _: () = msg_send![&*content, setTitle: &*NSString::from_str(title)];
             let _: () = msg_send![&*content, setBody: &*NSString::from_str(body)];
