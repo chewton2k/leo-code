@@ -881,7 +881,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 .map(str::to_string);
             vec![Ev::TurnDone {
                 status: turn["status"].as_str().unwrap_or("completed").into(),
-                error: turn["error"]["message"].as_str().map(str::to_string),
+                error: turn_error(&turn["error"]),
                 final_text,
             }]
         }
@@ -901,6 +901,23 @@ pub fn events(v: &Value) -> Vec<Ev> {
         _ if v.get("id").is_some() => vec![Ev::Unsupported { request: v["id"].clone() }],
         _ => vec![],
     }
+}
+
+/// A failed turn's message plus a plain word for its `codexErrorInfo`, so `core::transient` can tell
+/// a dropped connection or overload (retry) from auth or usage limits (don't).
+fn turn_error(e: &Value) -> Option<String> {
+    let msg = e["message"].as_str()?;
+    let info = &e["codexErrorInfo"];
+    let name = info.as_str().or_else(|| info.as_object().and_then(|o| o.keys().next()).map(String::as_str)).unwrap_or_default();
+    let label = match name {
+        "serverOverloaded" => "overloaded",
+        "internalServerError" => "internal server error",
+        "httpConnectionFailed" | "responseStreamConnectionFailed" | "responseStreamDisconnected" => "connection failed",
+        "usageLimitExceeded" => "usage limit",
+        "unauthorized" => "unauthorized",
+        _ => return Some(msg.to_string()),
+    };
+    Some(if msg.to_lowercase().contains(label) { msg.to_string() } else { format!("{msg} ({label})") })
 }
 
 fn command_actions(item: &Value) -> impl Iterator<Item = &str> {
@@ -1367,6 +1384,12 @@ mod tests {
         let retry = json!({"method": "error", "params": {"threadId": "c", "willRetry": true, "error": {"message": "stream dropped"}}});
         assert_eq!(events(&retry), vec![Ev::Retry("stream dropped".into())]);
         let fatal = json!({"method": "error", "params": {"threadId": "c", "willRetry": false, "error": {"message": "dead"}}});
+        let dropped = json!({"message": "stream ended", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": null}}});
+        assert_eq!(turn_error(&dropped).as_deref(), Some("stream ended (connection failed)"));
+        assert!(crate::core::transient(&turn_error(&dropped).unwrap(), None));
+        let limit = json!({"message": "You've hit your usage limit", "codexErrorInfo": "usageLimitExceeded"});
+        assert_eq!(turn_error(&limit).as_deref(), Some("You've hit your usage limit"));
+        assert_eq!(turn_error(&json!(null)), None);
         assert_eq!(events(&fatal), vec![Ev::Error("dead".into())]);
         let resolved = json!({"method": "serverRequest/resolved", "params": {"threadId": "c", "requestId": 7}});
         assert_eq!(events(&resolved), vec![Ev::Resolved("7".into())]);

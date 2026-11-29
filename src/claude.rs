@@ -549,6 +549,14 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     t.items.push(Item::new(Kind::Notice, format!("Compacted {} → {} tokens", kilo(pre), kilo(post))));
                 });
             }
+            Ev::Retry(msg) => core.edit_turn(id, turn, |t| {
+                let text = format!("Claude is retrying: {msg}");
+                let start = t.items.iter().rposition(|i| i.kind == Kind::User).map_or(0, |n| n + 1);
+                match t.items[start..].iter_mut().find(|i| i.kind == Kind::Notice && i.text.starts_with("Claude is retrying: ")) {
+                    Some(i) => i.text = text,
+                    None => t.items.push(Item::new(Kind::Notice, text)),
+                }
+            }),
             Ev::Window(window) if window > 0 => {
                 core.edit_turn(id, turn, |t| t.context_window = window);
             }
@@ -598,6 +606,8 @@ pub enum Ev {
     /// The model's context window from the result's `modelUsage`; 0 when absent.
     Window(u64),
     Compacted { pre: u64, post: u64 },
+    /// The CLI is retrying a failed API call itself (`system/api_retry`).
+    Retry(String),
     Result { text: Option<String>, error: Option<String> },
 }
 
@@ -641,6 +651,15 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 (Some(pre), Some(post)) => vec![Ev::Compacted { pre, post }],
                 _ => vec![],
             }
+        }
+        Some("system") if v["subtype"] == "api_retry" => {
+            let why = v["error"].as_str().unwrap_or("API error");
+            let status = v["error_status"].as_u64().map(|c| format!(" {c}")).unwrap_or_default();
+            let tries = match (v["attempt"].as_u64(), v["max_retries"].as_u64()) {
+                (Some(a), Some(m)) => format!(" ({a}/{m})"),
+                _ => String::new(),
+            };
+            vec![Ev::Retry(format!("{why}{status}{tries}"))]
         }
         Some("stream_event") => {
             let e = &v["event"];
@@ -989,6 +1008,13 @@ mod tests {
         let v = json!({"type": "result", "is_error": true, "errors": ["x".repeat(500)]});
         assert!(failure(v).len() == 300);
         assert!(session_missing("Error: No conversation found with session ID: abc"));
+    }
+
+    #[test]
+    fn api_retry_becomes_a_retry_event() {
+        let v = json!({"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 10, "retry_delay_ms": 4000, "error_status": 529, "error": "overloaded_error"});
+        assert_eq!(events(&v), vec![Ev::Retry("overloaded_error 529 (2/10)".into())]);
+        assert_eq!(events(&json!({"type": "system", "subtype": "api_retry"})), vec![Ev::Retry("API error".into())]);
     }
 
     #[test]
