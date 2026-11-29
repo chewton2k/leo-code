@@ -577,7 +577,8 @@ impl Core {
             return;
         }
         let resets = resets_at.map(|t| format!(" — resets {}", reset_label(t))).unwrap_or_default();
-        warned.1.push(format!("{who} plan at {}%{resets}", percent.round()));
+        let remaining = remaining_percent(percent);
+        warned.1.push(format!("{who} plan has {remaining:.0}% left{resets}"));
         drop(warned);
         (self.repaint)();
     }
@@ -4125,7 +4126,7 @@ pub(crate) mod tests {
             core.take_usage_warnings()
         };
         assert!(warn(80.0, 100).is_empty());
-        assert_eq!(warn(92.0, 100), ["Codex plan at 92% — resets ".to_string() + &reset_label(100)]);
+        assert_eq!(warn(92.0, 100), ["Codex plan has 8% left — resets ".to_string() + &reset_label(100)]);
         assert!(warn(95.0, 100).is_empty());
         assert_eq!(warn(91.0, 200).len(), 1);
         core.update(|st| st.settings.usage_warn = 0);

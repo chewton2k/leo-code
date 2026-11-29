@@ -364,16 +364,16 @@ impl App {
                 if !limits.is_empty() {
                     ui.add_space(4.0);
                 }
-                for (provider, (window, used, reset)) in &limits {
+                for (provider, (window, remaining, reset)) in &limits {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
                     let y = rect.center().y;
                     provider_logo(*provider, 12.0).paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, y), egui::vec2(12.0, 12.0)));
                     ui.painter().text(egui::pos2(rect.left() + 26.0, y), egui::Align2::LEFT_CENTER, window, mono(11.0), p().faint);
-                    let pct = format!("{used:.0}%");
-                    ui.painter().text(egui::pos2(rect.right() - 8.0, y), egui::Align2::RIGHT_CENTER, &pct, mono(11.0), if *used >= 90.0 { p().bad } else { p().faint });
-                    usage_bar(ui, egui::Rect::from_min_max(egui::pos2(rect.left() + 64.0, y - 2.0), egui::pos2(rect.right() - 44.0, y + 2.0)), *used);
+                    let pct = format!("{remaining:.0}% left");
+                    ui.painter().text(egui::pos2(rect.right() - 8.0, y), egui::Align2::RIGHT_CENTER, &pct, mono(11.0), if *remaining <= LOW_PLAN_PERCENT { p().bad } else { p().faint });
+                    plan_bar(ui, egui::Rect::from_min_max(egui::pos2(rect.left() + 64.0, y - 2.0), egui::pos2(rect.right() - 76.0, y + 2.0)), *remaining);
                     let reset = reset.map(|at| format!(", resets {}", clock(at))).unwrap_or_default();
-                    resp.on_hover_text(format!("{} {window}: {pct} used{reset}", provider.name()));
+                    resp.on_hover_text(format!("{} {window}: {pct}{reset}", provider.name()));
                 }
                 ui.add_space(4.0);
                 let (divider, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());

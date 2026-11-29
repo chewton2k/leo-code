@@ -1574,7 +1574,7 @@ mod tests {
         assert_eq!(core.lock().codex_limits, Some(Limits { used_percent: 97.0, window_mins: Some(10_080), resets_at: Some(1_800_600_000) }));
         let warnings = core.take_usage_warnings();
         assert_eq!(warnings.len(), 2);
-        assert!(warnings[0].starts_with("Codex plan at 90%") && warnings[1].starts_with("Codex plan at 97%"));
+        assert!(warnings[0].starts_with("Codex plan has 10% left") && warnings[1].starts_with("Codex plan has 3% left"));
         dispatch(&core, &srv, &notice(primary, Value::Null));
         assert_eq!(core.lock().codex_limits, Some(Limits { used_percent: 90.0, window_mins: Some(300), resets_at: Some(1_800_000_000) }));
         assert!(core.take_usage_warnings().is_empty());

@@ -654,6 +654,10 @@ pub struct Limits {
     pub resets_at: Option<i64>,
 }
 
+pub fn remaining_percent(used: f64) -> f64 {
+    100.0 - used.clamp(0.0, 100.0)
+}
+
 /// Longest `final_text` kept in memory and in `state.json`.
 pub const FINAL_CAP: usize = 16_000;
 

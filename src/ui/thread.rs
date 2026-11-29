@@ -456,11 +456,12 @@ impl App {
                 if limits.is_empty() {
                     ui.label(tag("No usage limits reported yet"));
                 }
-                for (window, used, reset) in limits {
+                for (window, remaining, reset) in limits {
                     let reset = reset.map(|at| format!(" · resets {}", clock(at))).unwrap_or_default();
-                    ui.label(tag(&format!("{window} · {used:.0}%{reset}")));
+                    let color = if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().faint };
+                    ui.label(tag(&format!("{window} · {remaining:.0}% left{reset}")).color(color));
                     let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
-                    usage_bar(ui, bar, used);
+                    plan_bar(ui, bar, remaining);
                 }
             });
     }
