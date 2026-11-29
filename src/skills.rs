@@ -71,7 +71,7 @@ pub fn list(project_dir: &str, provider: Provider) -> Vec<Skill> {
 
 /// leo's own commands: leo runs them instead of sending them to the agent, for both providers.
 pub const LEO_COMMANDS: &[(&str, &str)] = &[
-    ("leo:goal", "Iterate until a measured number improves: min|max [target] <command>, or off"),
+    ("leo:goal", "Iterate until a measured number improves: min|max [target] <command>, review, or off"),
     ("leo:until", "Keep working until a time: HH:MM [mission], or off"),
     ("leo:review", "Review the changes since the last commit, or the whole branch with: branch"),
     ("leo:btw", "Ask a side question in a new read-only thread"),
