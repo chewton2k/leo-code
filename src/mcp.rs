@@ -3,7 +3,7 @@
 //! the program's return value goes back into the agent's context.
 
 use crate::codex::codex_model;
-use crate::core::{Core, TurnStart, usage_spent};
+use crate::core::{Core, TurnStart, transient, usage_spent};
 use crate::computer;
 use crate::graph;
 use crate::state::*;
@@ -210,12 +210,15 @@ const API: &str = r#"declare const leo: {
    *  Medium is for normal multi-file work. Use large for design, unknown-cause
    *  debugging, security-sensitive work, or work a smaller tier already failed.
    *  Omit tier and leo picks one from the task text (tier_source: "suggested" on the Result).
+   *  Put an `Acceptance:` or `Check:` line in the task; without one the Result carries suggestion: "add an acceptance check".
    *  Unless pack: false, leo appends hints (likely files, outlines, git diff --stat) to the worker's
    *  first message and lists the files as pack_files on the Result; verify them before relying on them.
+   *  Workers should look for an existing helper (leo.symbols) before adding one; the hints list likely ones.
    *  If the task names a file another running worker's pack also holds, the Result carries
-   *  predicted_overlap and suggestion: "isolate: true".
+   *  predicted_overlap and a suggestion that includes "isolate: true".
    *  The lead runs the acceptance check after the worker returns. On failure, retry once with
-   *  a fresh worker one tier up. Workers never run above your own model (tier_capped on the Result
+   *  a fresh worker and omit tier: leo then runs it one tier up when the task is mostly the same as
+   *  the failed or low-confidence worker's (tier_source: "escalated"). Workers never run above your own model (tier_capped on the Result
    *  says when leo lowered one); one scout at a time may go one tier higher, as an advisor for review or research.
    *  Replace the transcript with a short verified summary of files touched, the error and what was tried.
    *  A key reuses a still-active worker under this lead. isolate: true runs the worker in its
@@ -250,7 +253,7 @@ const API: &str = r#"declare const leo: {
   computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };
 };
 type Symbol = { name: string; kind: string; path: string; line: number; signature: string };
-type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; pack_files?: string[]; tier_source?: "explicit" | "suggested"; tier_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number } };
+type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated"; tier_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number } };
 // plan (workers that keep a todo plan): steps done of total; a finished worker with open steps may have quit early.
 // dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
 // touched lists files the worker edited (Bash writes are not seen). overlaps lists files another of your workers also edited; check it before merging and serialize or reconcile those.
@@ -382,12 +385,25 @@ fn clip(s: &str, n: usize) -> &str {
     &s[..s.floor_char_boundary(n)]
 }
 
-/// Hints for a worker's first message: likely files with top symbols, outlines of the top 3, uncommitted changes.
-fn context_pack(root: &str, found: &Found, stat: &str) -> String {
+/// Hints for a worker's first message: likely files with top symbols, existing helpers, outlines of the top 3, uncommitted changes.
+fn context_pack(root: &str, task: &str, found: &Found, stat: &str) -> String {
     let mut out = String::new();
     for (path, _, syms) in found {
         let names: Vec<_> = syms.iter().take(3).map(|s| format!("{} {}", s.kind, s.name)).collect();
         out.push_str(&format!("- {path}{}\n", if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) }));
+    }
+    let mut section = String::from("\nExisting helpers (reuse or extend before adding new ones):\n");
+    let head = section.len();
+    for h in graph::helpers(root, task, found) {
+        let doc = if h.doc.is_empty() { String::new() } else { format!(" — {}", clip(&h.doc, 100)) };
+        let line = format!("{} {} {}:{} — used in {} files{doc}\n", h.kind, h.name, h.path, h.line, h.files);
+        if section.len() + line.len() > 600 {
+            break;
+        }
+        section.push_str(&line);
+    }
+    if section.len() > head {
+        out.push_str(&section);
     }
     for (path, _, _) in found.iter().take(3) {
         let Ok(syms) = graph::outline(root, path) else { continue };
@@ -423,6 +439,51 @@ fn predict_overlap(named: &[String], found: &Found, others: &[(String, Vec<Strin
 
 fn words_of(task: &str) -> Vec<String> {
     task.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// Share of the shorter task's distinct words (4+ letters) that the other task also uses.
+fn word_overlap(a: &str, b: &str) -> f32 {
+    let set = |s: &str| words_of(s).into_iter().filter(|w| w.len() >= 4).collect::<HashSet<_>>();
+    let (a, b) = (set(a), set(b));
+    a.intersection(&b).count() as f32 / a.len().min(b.len()).max(1) as f32
+}
+
+/// (tier, task) of this lead's idle workers that spiked or failed for a reason a retry will not fix.
+fn prior_workers(st: &State, parent: &str) -> Vec<(String, String)> {
+    st.children(parent)
+        .filter(|c| !c.busy())
+        .filter(|c| {
+            let why = c.items.iter().rev().find(|i| i.kind == Kind::Notice).map(|i| i.text.as_str());
+            c.harness.spiked || (c.status == Status::Failed && !why.is_some_and(|w| transient(w, None) || usage_spent(w)))
+        })
+        .filter_map(|c| Some((c.tier.clone()?, c.harness.task.clone())))
+        .collect()
+}
+
+/// One tier above the highest prior worker whose task is at least 60% the same as this one, when that beats `asked`.
+fn escalate(asked: &str, task: &str, prior: &[(String, String)]) -> Option<&'static str> {
+    let rank = |t: &str| TIERS.iter().position(|n| *n == t);
+    let up = (prior.iter().filter(|(_, old)| word_overlap(task, old) >= 0.6).filter_map(|(t, _)| rank(t)).max()? + 1).min(TIERS.len() - 1);
+    (up > rank(asked)?).then(|| TIERS[up])
+}
+
+/// The task's `Acceptance:` or `Check:` line, without a leading "- ".
+fn check_line(task: &str) -> Option<&str> {
+    task.lines().map(str::trim).map(|l| l.strip_prefix("- ").unwrap_or(l)).find(|l| {
+        ["acceptance:", "check:"].iter().any(|p| l.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p)))
+    })
+}
+
+/// What leo adds to a worker's first message besides the pack: its check, and how to report confidence.
+fn worker_note(check: Option<&str>, scout: bool) -> Option<String> {
+    let mut lines = vec![];
+    if let Some(check) = check {
+        lines.push(format!("Your acceptance check: {check}"));
+    }
+    if !scout {
+        lines.push("Report confidence as `confidence: N` (0-100): once before you start, after each check that passes, and as the last line of your final message.".to_string());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// A token that looks like a file: has a slash, or a name with a short alphabetic extension.
@@ -500,7 +561,14 @@ fn delegate(
     if task.trim().chars().count() < MIN_TASK {
         return Err("Task too short to run unattended: say what to change, where, and how to check it.".to_string().into());
     }
-    let (asked, tier_source) = pick_tier(tier, task);
+    let (mut asked, mut tier_source) = pick_tier(tier, task);
+    if tier_source == "suggested" {
+        let prior = prior_workers(&core.lock(), parent);
+        if let Some(up) = escalate(&asked, task, &prior) {
+            (asked, tier_source) = (up.to_string(), "escalated");
+        }
+    }
+    let check = check_line(task);
     route(&asked, provider, "default")?;
     let (lead_model, busy_tiers): (Option<(Provider, String)>, Vec<String>) = {
         let st = core.lock();
@@ -521,7 +589,7 @@ fn delegate(
     };
     let found = if pack && !repo.is_empty() { graph::relevant(&repo, task, 8) } else { vec![] };
     let stat = if found.is_empty() || isolate { String::new() } else { diff_stat(&repo, &[]) };
-    let hints = if found.is_empty() { String::new() } else { context_pack(&repo, &found, &stat) };
+    let hints = if found.is_empty() { String::new() } else { context_pack(&repo, task, &found, &stat) };
     let named = if isolate || found.is_empty() { vec![] } else { graph::named_files(&repo, task) };
     let mut worktree = None;
     let result: Result<_, HostError> = (|| loop {
@@ -593,8 +661,12 @@ fn delegate(
             t.tier = Some(tier.into());
             t.cwd = worktree.take().map(|(path, _)| path);
             t.scout = scout;
+            t.harness.task = task.to_string();
         });
-        core.log_event("delegate", parent, json!({"child": child, "provider": prov.name(), "tier": tier, "isolate": isolate}));
+        core.log_event("delegate", parent, json!({"child": child, "provider": prov.name(), "tier": tier, "isolate": isolate, "has_check": check.is_some()}));
+        if tier_source == "escalated" {
+            core.log_event("escalated", parent, json!({"child": child, "tier": tier}));
+        }
         core.edit(parent, |t| {
             let mut i = Item::new(Kind::Child { thread: child.clone() }, task.lines().next().unwrap_or(task));
             i.detail = format!("{} · {tier}", prov.name());
@@ -602,6 +674,7 @@ fn delegate(
         });
         let mut meta = json!({"tier_source": tier_source});
         let mut notices: Vec<String> = redirect.into_iter().collect();
+        let mut suggestions = vec![];
         if capped.is_some() {
             notices.push(if scout && advising {
                 format!("Ran this scout at {tier}, not {asked}: another scout is already advising above your model.")
@@ -617,10 +690,18 @@ fn delegate(
         if !overlap.is_empty() {
             notices.push(format!("Predicted overlap with a running worker: {}. Consider isolate: true.", json!(overlap)));
             meta["predicted_overlap"] = json!(overlap);
-            meta["suggestion"] = "isolate: true".into();
+            suggestions.push("isolate: true");
+        }
+        if check.is_none() {
+            notices.push("The task has no Acceptance: or Check: line, so the worker has no concrete target. Add an acceptance check.".into());
+            suggestions.push("add an acceptance check");
+        }
+        if !suggestions.is_empty() {
+            meta["suggestion"] = suggestions.join("; ").into();
         }
         coordination.meta.lock().unwrap().insert(child.clone(), meta);
-        if let Some(note) = pack_note(&hints) {
+        let note = [pack_note(&hints), worker_note(check, scout)].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+        if !note.is_empty() {
             core.edit(&child, |t| t.handoff = Some(note));
         }
         let start = core.prepare_send(&child, task, vec![]);
@@ -1337,11 +1418,12 @@ mod tests {
         std::fs::write(repo.0.join("src/lib.rs"), "pub fn build_index() { 1; }\n").unwrap();
         let found = graph::relevant(root, TASK, 8);
         assert_eq!(found[0].0, "src/lib.rs", "the literal path ranks first");
-        let pack = context_pack(root, &found, &diff_stat(root, &[]));
+        let pack = context_pack(root, TASK, &found, &diff_stat(root, &[]));
         assert!(pack.contains("- src/lib.rs (fn build_index)") && pack.contains("Uncommitted changes:") && pack.contains("src/lib.rs |"), "{pack}");
+        assert!(pack.contains("Existing helpers (reuse or extend before adding new ones):\nfn build_index_") && pack.contains("— used in 11 files"), "{pack}");
         assert!(pack.len() <= PACK_CAP);
         assert!(pack.matches("\n  ").count() <= 3 * 20, "each outline is trimmed");
-        assert!(context_pack(root, &found, "x".repeat(10_000).as_str()).len() <= PACK_CAP);
+        assert!(context_pack(root, TASK, &found, "x".repeat(10_000).as_str()).len() <= PACK_CAP);
     }
 
     #[test]
@@ -1360,6 +1442,7 @@ mod tests {
             let (worker, (picked, _, prompt, _)) = started.lock().unwrap().take().unwrap();
             assert_eq!((worker.as_str(), picked), (id.as_str(), provider));
             assert!(prompt.starts_with("Hints from leo") && prompt.contains("src/lib.rs") && prompt.ends_with(TASK), "{prompt}");
+            assert!(prompt.contains("Report confidence as `confidence: N`") && !prompt.contains("Your acceptance check"), "{prompt}");
             let st = c.lock();
             assert_eq!(st.thread(&id).unwrap().items.last().unwrap().text, TASK);
         }
@@ -1509,6 +1592,62 @@ mod tests {
         }
         assert_eq!(pick_tier(Some("large"), "Rename foo in src/a.rs"), ("large".to_string(), "explicit"));
         assert_eq!(pick_tier(Some("huge"), "x"), ("huge".to_string(), "explicit"), "validation stays in route");
+    }
+
+    #[test]
+    fn a_retry_of_a_failed_task_runs_one_tier_up() {
+        let retry = format!("Retry: {TASK} Then fix the failure.");
+        assert_eq!(word_overlap(&retry, TASK), 1.0);
+        assert_eq!(word_overlap("Write a changelog entry for the release notes and publish the package", TASK), 0.0);
+        let prior = |tier: &str| vec![(tier.to_string(), TASK.to_string())];
+        assert_eq!(escalate("medium", &retry, &prior("medium")), Some("large"));
+        assert_eq!(escalate("small", &retry, &prior("small")), Some("medium"));
+        assert_eq!(escalate("medium", &retry, &prior("large")), Some("large"), "large is the ceiling");
+        assert_eq!(escalate("medium", &retry, &prior("small")), None, "never below what the task text suggests");
+        assert_eq!(escalate("medium", "Write a changelog entry for the release notes and publish the package", &prior("medium")), None);
+        assert_eq!(escalate("medium", &retry, &[]), None);
+    }
+
+    #[test]
+    fn only_spiked_or_non_transient_failures_count_as_prior_workers() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let worker = |tier: &str, status: Status, notice: &str, spiked: bool| {
+            let w = worker_of(&c, &lead, &[]);
+            let (tier, notice) = (tier.to_string(), notice.to_string());
+            c.edit(&w, |t| {
+                t.tier = Some(tier);
+                t.status = status;
+                t.harness.task = TASK.into();
+                t.harness.spiked = spiked;
+                if !notice.is_empty() {
+                    t.items.push(Item::new(Kind::Notice, notice));
+                }
+            });
+        };
+        worker("small", Status::Failed, "API Error: 400 invalid request", false);
+        worker("medium", Status::Failed, "API Error: 529 overloaded", false);
+        worker("medium", Status::Idle, "", false);
+        worker("large", Status::Running, "", true);
+        worker("medium", Status::Idle, "", true);
+        let prior = prior_workers(&c.lock(), &lead);
+        let mut tiers: Vec<_> = prior.iter().map(|(tier, task)| (tier.as_str(), task.as_str())).collect();
+        tiers.sort();
+        assert_eq!(tiers, [("medium", TASK), ("small", TASK)], "a failed 400 and a spiked finish, not an overload, a clean finish or a running worker");
+    }
+
+    #[test]
+    fn the_acceptance_lint_reads_check_and_acceptance_lines() {
+        assert_eq!(check_line("Fix it.\nAcceptance: cargo test passes"), Some("Acceptance: cargo test passes"));
+        assert_eq!(check_line("Fix it.\n  - check: the build is green"), Some("check: the build is green"));
+        assert_eq!(check_line("- ACCEPTANCE: ok"), Some("ACCEPTANCE: ok"));
+        for task in ["Please check: nothing", "Checkpoint: x", "acceptance criteria are vague", "éé: x", ""] {
+            assert_eq!(check_line(task), None, "{task}");
+        }
+        let both = worker_note(Some("Check: x"), false).unwrap();
+        assert!(both.starts_with("Your acceptance check: Check: x\n") && both.contains("`confidence: N` (0-100)"));
+        assert!(!worker_note(Some("Check: x"), true).unwrap().contains("confidence"));
+        assert_eq!(worker_note(None, true), None);
     }
 
     #[test]

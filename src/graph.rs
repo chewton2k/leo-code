@@ -870,6 +870,56 @@ pub fn relevant(root: &str, task: &str, limit: usize) -> Vec<(String, f32, Vec<S
     })
 }
 
+pub struct Helper {
+    pub kind: &'static str,
+    pub name: String,
+    pub path: String,
+    pub line: usize,
+    pub files: usize,
+    pub doc: String,
+}
+
+/// Up to 5 non-test functions in `found` (from `relevant`) whose name or doc shares a word with `task` and that at least
+/// 3 other files mention, best first. The count is by name, so a common name inflates it: a hint, not a fact.
+pub fn helpers(root: &str, task: &str, found: &[(String, f32, Vec<Symbol>)]) -> Vec<Helper> {
+    let mut tw = words(task);
+    tw.sort();
+    tw.dedup();
+    with_index(root, |ix, base| {
+        let mut cands: Vec<(usize, Helper)> = Vec::new();
+        for s in found.iter().flat_map(|f| &f.2).filter(|s| matches!(s.kind, "fn" | "method") && s.name.len() >= 4 && !s.name.to_lowercase().contains("test") && !is_aside(&s.path)) {
+            if cands.iter().any(|(_, c)| c.name == s.name) {
+                continue;
+            }
+            let Some(y) = ix.files.get(&s.path).and_then(|e| e.syms.iter().find(|y| y.line as usize == s.line && &*y.name == s.name.as_str())) else { continue };
+            let doc = y.doc.as_deref().unwrap_or("");
+            let k = words(&s.name).into_iter().chain(words(doc)).filter(|w| tw.contains(w)).collect::<HashSet<_>>().len();
+            if k > 0 {
+                cands.push((k, Helper { kind: s.kind, name: s.name.clone(), path: s.path.clone(), line: s.line, files: 0, doc: doc.to_string() }));
+            }
+        }
+        cands.sort_by_key(|c| std::cmp::Reverse(c.0));
+        cands.truncate(5);
+        let mut left = SCAN_BYTES;
+        for (p, e) in ix.files.iter().filter(|(_, e)| e.text && e.len > 0) {
+            if e.len > left {
+                break;
+            }
+            left -= e.len;
+            let Ok(text) = fs::read_to_string(base.join(p)) else { continue };
+            for (_, c) in cands.iter_mut() {
+                if c.path != *p && text.contains(&c.name) && text.lines().any(|l| has_word(l, &c.name)) {
+                    c.files += 1;
+                }
+            }
+        }
+        cands.retain(|(_, c)| c.files >= 3);
+        let score = |c: &(usize, Helper)| c.0 as f32 * (c.1.files as f32).ln();
+        cands.sort_by(|a, b| score(b).total_cmp(&score(a)));
+        cands.into_iter().map(|c| c.1).collect()
+    })
+}
+
 pub fn repo_map(root: &str, budget_chars: usize) -> String {
     fn add(out: &mut String, line: &str, budget: usize) -> bool {
         let ok = out.len() + line.len() + 1 + 24 <= budget; // 24 reserves the "… N more files" trailer
@@ -1259,6 +1309,60 @@ mod tests {
         assert_eq!(top("copy table keeps footer")[0], "src/clip.rs");
         assert_eq!(top("fix the copy table footer test")[0], "tests/clip_test.rs");
         assert!(is_aside("apps/web/a.browser.test.tsx") && is_aside("pkg/x_test.go") && !is_aside("src/contest.rs"));
+    }
+
+    #[test]
+    fn reuse_eval_finds_the_existing_helper() {
+        // (helper, its file, its doc line, a renamed clone nobody calls, a task that needs the helper without naming it)
+        const CASES: [(&str, &str, &str, &str, &str); 12] = [
+            ("run_with_timeout", "proc_timeout", "Run a command and kill it when the time limit passes.", "kill_child", "Kill a stuck command after a time limit and report what it printed"),
+            ("clip", "text_clip", "Truncate a string to a byte budget without splitting a character.", "shorten_title", "Shorten the title to a byte budget so a character is never cut in half"),
+            ("split_words", "word_split", "Break an identifier into lowercase words on camel case and underscores.", "lowercase_parts", "Turn a camel case name into lowercase pieces for matching"),
+            ("atomic_write", "atomic_write", "Write a file through a temporary sibling and rename it into place.", "save_settings", "Save the settings file safely through a temporary copy that is renamed afterwards"),
+            ("backoff_delay", "retry_backoff", "Delay in milliseconds before retry attempt n, doubling each round up to a cap.", "retry_later", "Wait longer before every retry attempt, doubling the pause up to a ceiling"),
+            ("parse_version", "version_parse", "Read a dotted release number into major, minor and patch parts.", "release_notes", "Split the release number into major and minor and patch pieces"),
+            ("path_inside", "path_inside", "True when a path stays within a root directory once dots are resolved.", "root_of", "Reject a path that escapes the project root directory using parent dots"),
+            ("human_bytes", "byte_format", "Format a size in bytes as KB, MB or GB for display.", "status_label", "Display a size in bytes as a short label for the status bar"),
+            ("sort_dedup", "list_dedup", "Sort a list and drop repeated entries in place.", "sort_keys", "Remove repeated entries from the list after sorting it"),
+            ("now_ms", "clock_ms", "Milliseconds since the unix epoch, read from the system clock.", "stamp_record", "Stamp every record with the milliseconds since epoch from the system clock"),
+            ("escape_shell", "shell_quote", "Quote a word so a POSIX shell reads it as one argument.", "wrap_text", "Wrap user text in quotes so the shell treats it as a single argument"),
+            ("read_json_lines", "json_lines", "Read a JSON lines log, skipping blank and corrupt lines.", "load_transcript", "Load the json transcript from disk, skipping blank or corrupt lines"),
+        ];
+        let mut files: Vec<(String, String)> = Vec::new();
+        for (i, (name, file, doc, decoy, _)) in CASES.iter().enumerate() {
+            files.push((format!("src/util/{file}.rs"), format!("/// {doc}\npub fn {name}(x: &str) -> usize {{ x.len() }}\n")));
+            files.push((format!("src/legacy/old{i}.rs"), format!("fn {decoy}(x: &str) -> usize {{ x.len() }}\n")));
+            for k in 0..4 {
+                files.push((format!("src/app/c{i}_{k}.rs"), format!("fn go_{i}_{k}() {{ {name}(\"x\"); }}\n")));
+            }
+        }
+        let t = Tmp::new(&files.iter().map(|f| (f.0.as_str(), f.1.as_str())).collect::<Vec<_>>());
+        let (mut top5, mut hinted, mut mrr) = (0, 0, 0.0);
+        for (name, file, _, decoy, task) in CASES {
+            let found = relevant(t.root(), task, 8);
+            let rank = found.iter().position(|f| f.0 == format!("src/util/{file}.rs"));
+            top5 += rank.is_some_and(|r| r < 5) as usize;
+            mrr += rank.map_or(0.0, |r| 1.0 / (r + 1) as f64);
+            let hint = helpers(t.root(), task, &found);
+            hinted += hint.iter().any(|h| h.name == name) as usize;
+            assert!(hint.len() <= 5 && hint.iter().all(|h| h.files >= 3 && h.name != decoy), "{task}: only a helper other files use is a hint, never a clone nobody calls");
+        }
+        let (n, mrr) = (CASES.len(), mrr / CASES.len() as f64);
+        println!("reuse eval: recall@5 {top5}/{n}, MRR {mrr:.2}, helper hint {hinted}/{n}");
+        assert!(top5 >= 11 && hinted >= 10 && mrr >= 0.7, "recall@5 {top5}/{n}, MRR {mrr:.2}, helper hint {hinted}/{n}");
+    }
+
+    #[test]
+    fn helper_hints_need_fan_in_and_skip_tests() {
+        let t = Tmp::new(&[
+            ("src/a.rs", "/// Clip a label to a width.\npub fn clip_label() {}\n/// Clip a title to a width.\npub fn clip_title() {}\npub fn clip_test_case() {}\n"),
+            ("src/b.rs", "fn one() { clip_label(); clip_test_case(); }\n"),
+            ("src/c.rs", "fn two() { clip_label(); clip_test_case(); }\n"),
+            ("src/d.rs", "fn three() { clip_label(); clip_title(); clip_test_case(); }\n"),
+        ]);
+        let found = relevant(t.root(), "clip a label to a width", 8);
+        let got: Vec<_> = helpers(t.root(), "clip a label to a width", &found).iter().map(|h| (h.name.clone(), h.files, h.doc.clone())).collect();
+        assert_eq!(got, [("clip_label".to_string(), 3, "Clip a label to a width.".to_string())], "clip_title has one user and clip_test_case is a test");
     }
 
     #[test]
