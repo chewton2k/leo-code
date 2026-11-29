@@ -1420,32 +1420,36 @@ impl Core {
         });
     }
 
-    /// Send again every failed thread whose usage-limit reset has passed; the sends happen after the lock is released.
+    /// Launch scheduled retries outside the state lock.
     pub(crate) fn resume_due(self: &Arc<Self>, now: i64) {
-        for (id, text, images) in self.take_due(now) {
-            if let Some(start) = self.prepare_send(&id, &text, images) {
-                self.launch_turn(&id, start);
-            }
+        for (id, start) in self.prepare_due(now) {
+            self.launch_turn(&id, start);
         }
     }
 
-    /// Each due value is taken under the lock, so it fires once; only a thread still Failed on an enabled provider resends.
-    fn take_due(&self, now: i64) -> Vec<(String, String, Vec<String>)> {
-        let unloaded: Vec<_> = self
+    /// Claim each retry and start its turn in one state update so it cannot race a manual send.
+    fn prepare_due(&self, now: i64) -> Vec<(String, TurnStart)> {
+        let due = |t: &Thread| t.resume_at.is_some_and(|at| at <= now);
+        let pending: Vec<_> = self
             .lock()
             .threads
             .iter()
-            .filter(|t| !t.loaded && t.resume_at.is_some_and(|at| at <= now))
-            .map(|t| t.id.clone())
+            .filter(|t| due(t))
+            .map(|t| (t.id.clone(), t.loaded))
             .collect();
-        for id in unloaded {
-            self.ensure_loaded(&id);
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        for (id, loaded) in pending {
+            if !loaded {
+                self.ensure_loaded(&id);
+            }
         }
         self.update(|st| {
             let on = [st.settings.claude.enabled, st.settings.codex.enabled];
-            let mut due = vec![];
+            let mut starts = vec![];
             let mut cleared = false;
-            for t in st.threads.iter_mut().filter(|t| t.resume_at.is_some_and(|at| at <= now)) {
+            for t in st.threads.iter_mut().filter(|t| t.loaded && due(t)) {
                 t.resume_at = None;
                 t.rev += 1;
                 cleared = true;
@@ -1455,13 +1459,23 @@ impl Core {
                     && on[(t.provider == Provider::Codex) as usize]
                 {
                     let images = last_request(&t.items).filter(|i| i.text == text).map(|i| i.attachments.clone()).unwrap_or_default();
-                    due.push((t.id.clone(), text, images));
+                    if text.trim().is_empty() && images.is_empty() {
+                        continue;
+                    }
+                    t.harness.pokes = 0;
+                    self.cancel_measure(t);
+                    t.items.push(Item::new(Kind::Notice, "Resuming automatically"));
+                    // A cold-cache compaction can delay the scheduled send by another turn.
+                    let start = begin_turn_with(t, text, images);
+                    self.log_turn_start(t, false);
+                    self.save_thread(t);
+                    starts.push((t.id.clone(), start));
                 }
             }
             if cleared {
                 self.store.save_meta(st);
             }
-            due
+            starts
         })
     }
 
@@ -2364,18 +2378,18 @@ impl Core {
                     let reset = if !usage_spent(&why) {
                         None
                     } else if t.provider == Provider::Claude {
-                        claude::reset_at(&why, now)
+                        // Claude's error only gives the reset to the minute.
+                        claude::reset_at(&why, now).map(|at| at + 60)
                     } else {
                         codex_reset.filter(|at| *at > now)
                     };
-                    // A minute past the reset, so the window has surely turned over.
-                    if let Some(at) = reset.map(|at| at + 60)
+                    if let Some(at) = reset
                         && !t.is_worker()
                         && !t.archived
                         && let Some(task) = last_request(&t.items).map(|i| i.text.clone())
                     {
                         (t.resume_at, t.resume_text) = (Some(at), Some(task));
-                        t.items.push(Item::new(Kind::Notice, format!("Resumes at {}", clock(at))));
+                        t.items.push(Item::new(Kind::Notice, format!("Resumes at {}", reset_label(at))));
                     }
                     t.items.push(Item::new(Kind::Notice, why));
                     None
@@ -4144,9 +4158,9 @@ pub(crate) mod tests {
         {
             let st = core.lock();
             let t = st.thread(&id).unwrap();
-            assert_eq!((t.status, t.resume_at, t.resume_text.as_deref()), (Status::Failed, Some(now + 3660), Some("go")));
+            assert_eq!((t.status, t.resume_at, t.resume_text.as_deref()), (Status::Failed, Some(now + 3600), Some("go")));
             let n = t.items.len();
-            assert_eq!(t.items[n - 2].text, format!("Resumes at {}", clock(now + 3660)));
+            assert_eq!(t.items[n - 2].text, format!("Resumes at {}", reset_label(now + 3600)));
             assert!(t.items[n - 1].text.contains("usage limit"));
         }
         // Past or missing reset: nothing to resume at.
@@ -4165,38 +4179,59 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn resume_fires_once_and_only_for_a_failed_enabled_thread() {
+    fn resume_reloads_and_sends_a_cold_thread_once_without_compaction() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
-        let due = |core: &Core, status: Status| {
-            core.edit(&id, |t| {
-                (t.status, t.resume_at, t.resume_text) = (status, Some(100), Some("go".into()));
-            });
-        };
-        due(&core, Status::Failed);
-        assert!(core.take_due(99).is_empty());
+        let at = unix_now() + 3600;
+        core.update(|st| st.settings.compact_cold = true);
         core.edit(&id, |t| {
+            (t.status, t.resume_at, t.resume_text) = (Status::Failed, Some(at), Some("go".into()));
+            t.last_active = at - 7200;
+            t.context_tokens = 162_000;
+            t.session = Some("cold-session".into());
             let mut request = Item::new(Kind::User, "go");
             request.attachments = vec!["shot.png".into()];
             t.items.push(request);
         });
+        {
+            let st = core.lock();
+            assert!(should_compact(st.thread(&id).unwrap(), &st.settings, at));
+        }
         core.checkpoint(&id);
         core.store.flush();
         core.collect_garbage(Duration::ZERO);
+        assert!(core.prepare_due(at - 1).is_empty());
         assert!(!core.lock().thread(&id).unwrap().loaded);
-        assert_eq!(core.take_due(100), [(id.clone(), "go".to_string(), vec!["shot.png".into()])]);
-        assert!(core.take_due(200).is_empty(), "fires once");
-        assert_eq!(core.lock().thread(&id).unwrap().resume_text, None);
+        let starts = core.prepare_due(at);
+        assert_eq!(starts, [(id.clone(), (Provider::Codex, 1, "go".into(), vec!["shot.png".into()]))]);
+        assert!(core.prepare_due(at + 1).is_empty(), "fires once");
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!((t.status, t.resume_at, t.resume_text.as_deref()), (Status::Running, None, None));
+        assert_eq!(t.items[t.items.len() - 2].text, "Resuming automatically");
+        assert!(t.queue.is_empty());
+    }
+
+    #[test]
+    fn resume_only_starts_a_failed_enabled_thread() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let at = unix_now() + 3600;
+        let due = |core: &Core, status: Status| {
+            core.edit(&id, |t| {
+                (t.status, t.resume_at, t.resume_text) = (status, Some(at), Some("go".into()));
+            });
+        };
         due(&core, Status::Idle);
-        assert!(core.take_due(200).is_empty());
+        assert!(core.prepare_due(at).is_empty());
         due(&core, Status::Failed);
         core.update(|st| st.settings.codex.enabled = false);
-        assert!(core.take_due(200).is_empty());
+        assert!(core.prepare_due(at).is_empty());
         assert_eq!(core.lock().thread(&id).unwrap().resume_at, None);
         due(&core, Status::Failed);
         core.update(|st| st.settings.codex.enabled = true);
         core.cancel_resume(&id);
-        assert!(core.take_due(200).is_empty());
+        assert!(core.prepare_due(at).is_empty());
     }
 
     #[test]
@@ -4352,7 +4387,7 @@ pub(crate) mod tests {
         assert_eq!(core.lock().thread(&id).unwrap().resume_text.as_deref(), Some("go"));
 
         core.edit(&id, |t| t.archived = true);
-        assert!(core.take_due(now + 10_000).is_empty());
+        assert!(core.prepare_due(now + 10_000).is_empty());
         assert_eq!(core.lock().thread(&id).unwrap().resume_text, None, "taken either way, so it cannot fire after unarchiving");
     }
 

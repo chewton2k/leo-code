@@ -1044,9 +1044,15 @@ fn approval_title(name: &str) -> String {
 pub fn start_reaper(core: &Arc<Core>) {
     let weak = Arc::downgrade(core);
     std::thread::spawn(move || {
+        let mut swept = Instant::now();
         loop {
-            std::thread::sleep(Duration::from_secs(60));
+            std::thread::sleep(Duration::from_secs(5));
             let Some(core) = weak.upgrade() else { return };
+            core.resume_due(crate::core::unix_now());
+            if swept.elapsed() < Duration::from_secs(60) {
+                continue;
+            }
+            swept = Instant::now();
             let limit = Duration::from_secs(core.lock().settings.idle_minutes.max(1) * 60);
             let idle: Vec<(String, u32)> = {
                 let st = core.lock();
@@ -1059,7 +1065,6 @@ pub fn start_reaper(core: &Arc<Core>) {
                     .collect()
             };
             core.collect_garbage(Duration::from_secs(300));
-            core.resume_due(crate::core::unix_now());
             core.check_stalls(crate::core::stall_limit());
             crate::codex::reap_idle(&core, limit);
             for (id, pid) in idle {
