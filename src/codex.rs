@@ -596,7 +596,12 @@ fn question_response(asked: &[Question], answers: &[Vec<String>]) -> Value {
 /// (process id, command) of each terminal in a `thread/backgroundTerminals/list` result.
 /// shortcut: the first page only, a thread rarely has more background terminals than that.
 fn parse_shells(result: &Value) -> Vec<crate::claude::BgTask> {
-    let one = |s: &Value| Some(crate::claude::BgTask { id: s["processId"].as_str()?.into(), label: s["command"].as_str()?.into() });
+    let one = |s: &Value| Some(crate::claude::BgTask {
+        id: s["processId"].as_str()?.into(),
+        label: s["command"].as_str()?.into(),
+        can_stop: true,
+        item_id: s["itemId"].as_str().map(str::to_string),
+    });
     result["data"].as_array().into_iter().flatten().filter_map(one).collect()
 }
 
@@ -619,8 +624,10 @@ pub(crate) fn refresh_shells(core: &Arc<Core>, id: &str) {
 pub(crate) fn stop_shell(core: &Arc<Core>, id: &str, process: &str) {
     let srv = core.codex.lock().unwrap().clone();
     let session = core.lock().thread(id).and_then(|t| t.session.clone());
-    if let (Some(srv), Some(session)) = (srv, session) {
-        let _ = srv.request("thread/backgroundTerminals/terminate", json!({"threadId": session, "processId": process}), Duration::from_secs(10));
+    if let (Some(srv), Some(session)) = (srv, session)
+        && let Err(error) = srv.request("thread/backgroundTerminals/terminate", json!({"threadId": session, "processId": process}), Duration::from_secs(10))
+    {
+        core.notice(id, format!("Could not stop Codex terminal: {error}"));
     }
     refresh_shells(core, id);
 }
@@ -1329,7 +1336,12 @@ mod tests {
             {"command": "no process id", "cwd": "/w", "itemId": "i2"}
         ], "nextCursor": null});
         let listed = parse_shells(&result);
-        assert_eq!(listed, [crate::claude::BgTask { id: "41540".into(), label: "npm run dev".into() }]);
+        assert_eq!(listed, [crate::claude::BgTask {
+            id: "41540".into(),
+            label: "npm run dev".into(),
+            can_stop: true,
+            item_id: Some("i1".into()),
+        }]);
         assert!(parse_shells(&json!({})).is_empty());
     }
 

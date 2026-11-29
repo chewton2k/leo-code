@@ -34,6 +34,8 @@ struct BackgroundTasks {
 pub(crate) struct BgTask {
     pub id: String,
     pub label: String,
+    pub can_stop: bool,
+    pub item_id: Option<String>,
 }
 
 impl BackgroundTasks {
@@ -44,12 +46,18 @@ impl BackgroundTasks {
         let key = if let Some(tool) = tool {
             Some(tool.to_owned())
         } else {
-            self.running.iter().find(|(_, id)| task.is_some() && id.as_deref() == task)
-                // shortcut: older messages can lack correlation IDs, use explicit IDs when the stream supplies them.
-                .or_else(|| self.running.iter().find(|(_, id)| id.is_none()))
+            self.running.iter().find(|(key, id)| task.is_some_and(|task| key.as_str() == task || id.as_deref() == Some(task)))
                 .map(|(key, _)| key.clone())
+                // shortcut: older messages can lack correlation IDs, so infer only when one unidentified task remains.
+                .or_else(|| {
+                    let mut pending = self.running.iter().filter(|(_, id)| id.is_none());
+                    let (key, _) = pending.next()?;
+                    (pending.next().is_none()).then(|| key.clone())
+                })
         };
-        let Some(id) = key.and_then(|key| self.running.remove(&key)) else { return false };
+        let Some(key) = key else { return false };
+        let Some(id) = self.running.remove(&key) else { return false };
+        self.labels.remove(&key);
         if let Some(id) = id.or_else(|| task.map(str::to_owned)) {
             self.finished.insert(id);
         }
@@ -70,13 +78,18 @@ struct ProcTurn {
 }
 
 impl Proc {
-    /// Running background tasks. shortcut: leo never learns a task's pid from the stream, so it cannot stop one.
+    /// Running background tasks. The CLI needs its own task ID to stop one.
     pub(crate) fn background_list(&self) -> Vec<BgTask> {
         let background = self.background.lock().unwrap();
         let mut list: Vec<BgTask> = background
             .running
             .iter()
-            .map(|(tool, task)| BgTask { id: task.clone().unwrap_or_else(|| tool.clone()), label: background.labels.get(tool).cloned().unwrap_or_default() })
+            .map(|(tool, task)| BgTask {
+                id: task.clone().unwrap_or_else(|| tool.clone()),
+                label: background.labels.get(tool).cloned().unwrap_or_default(),
+                can_stop: task.is_some(),
+                item_id: None,
+            })
             .collect();
         list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
         list
@@ -360,6 +373,16 @@ pub fn interrupt(core: &Core, id: &str, turn: u64) {
     let _ = write_line(&mut w, &json!({"type": "control_request", "request_id": request, "request": {"subtype": "interrupt"}}));
 }
 
+pub(crate) fn stop_task(core: &Core, id: &str, task: &str) {
+    let Some(proc) = core.claude.lock().unwrap().get(id).cloned() else { return };
+    if proc.background.lock().unwrap().running.values().any(|id| id.as_deref() == Some(task)) {
+        let request = uuid::Uuid::new_v4().to_string();
+        if let Err(error) = proc.write(&json!({"type": "control_request", "request_id": request, "request": {"subtype": "stop_task", "task_id": task}})) {
+            core.notice(id, format!("Could not stop Claude task: {error}"));
+        }
+    }
+}
+
 /// Approve with the original tool input echoed back, as Claude requires.
 pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool) {
     respond(core, id, turn, request, |input| permission_response(request, allow, Some(input)));
@@ -437,6 +460,15 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
     }
     for ev in events(v) {
         match ev {
+            Ev::BackgroundStarted { task, tool, description } => {
+                let mut background = proc.background.lock().unwrap();
+                if !background.finished.contains(&task) {
+                    background.running.insert(tool.clone(), Some(task));
+                    background.labels.entry(tool).or_insert(description);
+                    drop(background);
+                    core.update(|_| ());
+                }
+            }
             Ev::BackgroundEnded { task, tool } => {
                 let changed = proc.background.lock().unwrap().end(task.as_deref(), tool.as_deref());
                 if changed {
@@ -555,6 +587,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     let task = result["backgroundTaskId"].as_str().or(result["taskId"].as_str());
                     if error || task.is_some_and(|id| background.finished.contains(id)) {
                         background.running.remove(&tid);
+                        background.labels.remove(&tid);
                     } else if let Some(task) = task
                         && let Some(id) = background.running.get_mut(&tid)
                     {
@@ -706,6 +739,7 @@ pub enum Ev {
     Preparing { id: String, name: String },
     ToolUse { id: String, name: String, input: Value },
     ToolResult { id: String, output: String, error: bool },
+    BackgroundStarted { task: String, tool: String, description: String },
     BackgroundEnded { task: Option<String>, tool: Option<String> },
     Permission { request: String, name: String, input: Value },
     Usage { input: u64, cached: u64, output: u64 },
@@ -776,8 +810,14 @@ pub fn events(v: &Value) -> Vec<Ev> {
     let s = |p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_string);
     match v["type"].as_str() {
         Some("system") if v["subtype"] == "init" => s("/session_id").map(Ev::Session).into_iter().collect(),
-        Some("system") if v["subtype"] == "task_notification"
-            && matches!(v["status"].as_str(), Some("completed" | "failed" | "killed" | "stopped")) =>
+        Some("system") if v["subtype"] == "task_started" && v["task_type"] == "local_bash" => {
+            match (s("/task_id"), s("/tool_use_id")) {
+                (Some(task), Some(tool)) => vec![Ev::BackgroundStarted { task, tool, description: s("/description").unwrap_or_default() }],
+                _ => vec![],
+            }
+        }
+        Some("system") if (v["subtype"] == "task_notification" && matches!(v["status"].as_str(), Some("completed" | "failed" | "killed" | "stopped")))
+            || (v["subtype"] == "task_updated" && matches!(v["patch"]["status"].as_str(), Some("completed" | "failed" | "killed"))) =>
         {
             vec![Ev::BackgroundEnded { task: s("/task_id"), tool: s("/tool_use_id") }]
         }
@@ -1463,7 +1503,7 @@ mod tests {
     fn background_tasks_survive_turn_completion_and_end_once() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
-        let (proc, _reader) = live_proc(&core, &id, true);
+        let (proc, reader) = live_proc(&core, &id, true);
         let send = |message: Value, count| {
             handle(&core, &id, &proc, &message);
             assert_eq!(proc.background_list().len(), count, "{message}");
@@ -1482,6 +1522,8 @@ mod tests {
         send(tool("monitor", "Monitor", json!({})), 2);
         let listed: Vec<_> = proc.background_list().into_iter().map(|t| (t.id, t.label)).collect();
         assert_eq!(listed, [("bash".to_string(), "Bash sleep 9".to_string()), ("monitor".to_string(), "Monitor".to_string())]);
+        send(json!({"type": "system", "subtype": "task_started", "task_type": "local_bash", "task_id": "shell", "tool_use_id": "bash"}), 2);
+        stop_task(&core, &id, "shell");
         send(tool("denied", "Monitor", json!({})), 3);
         send(json!({"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": "denied", "is_error": true, "content": "Denied"}
@@ -1494,7 +1536,7 @@ mod tests {
         send(json!({"type": "result", "subtype": "success"}), 1);
         assert_eq!(core.lock().thread(&id).unwrap().status, Status::Idle);
         send(notification("shell", "running"), 1);
-        send(notification("shell", "completed"), 0);
+        send(json!({"type": "system", "subtype": "task_updated", "task_id": "shell", "patch": {"status": "killed"}}), 0);
         send(notification("shell", "completed"), 0);
 
         core.edit(&id, |t| t.status = Status::Running);
@@ -1505,6 +1547,13 @@ mod tests {
         send(json!({"type": "system", "subtype": "task_notification", "status": "failed", "tool_use_id": "watch2"}), 0);
         send(tool("watch3", "Monitor", json!({})), 1);
         send(json!({"type": "system", "subtype": "init", "session_id": "second"}), 0);
+
+        core.claude.lock().unwrap().remove(&id);
+        drop(proc);
+        let mut request = String::new();
+        std::io::BufRead::read_line(&mut BufReader::new(reader), &mut request).unwrap();
+        let request: Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(request["request"], json!({"subtype": "stop_task", "task_id": "shell"}));
     }
 
     #[test]

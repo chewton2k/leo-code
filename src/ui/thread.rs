@@ -877,9 +877,10 @@ impl App {
             }
             let label = parts.join(" · ");
             ui.add(egui::Label::new(RichText::new(label).color(p().faint)).wrap());
-            if tasks > 0 {
+            if tasks > 0 || t.provider == Provider::Codex {
                 ui.label(RichText::new("·").color(p().faint));
-                self.shells_popover(ui, t, &background(), &shells);
+                let label = if tasks > 0 { background() } else { "Background tasks".into() };
+                self.shells_popover(ui, t, &label, &shells);
             }
         });
         if ui.is_rect_visible(row.response.rect) {
@@ -942,8 +943,7 @@ impl App {
         });
     }
 
-    /// The background-task count as a button that lists the tasks. Codex terminals can be stopped; leo
-    /// cannot stop Claude's, since the stream gives no process to kill, so those are read-only.
+    /// List background tasks and stop them through their provider.
     fn shells_popover(&self, ui: &mut Ui, t: &Thread, label: &str, shells: &[crate::claude::BgTask]) {
         let opener = ui.add(egui::Label::new(RichText::new(label).color(p().faint)).selectable(false).sense(Sense::click()));
         let opener = opener.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -958,21 +958,33 @@ impl App {
             .show(|ui| {
                 ui.set_width(320.0);
                 ui.label(RichText::new("Background tasks").color(p().text));
-                for task in shells {
-                    ui.horizontal(|ui| {
-                        if codex && ui.small_button("Stop").clicked() {
-                            let (core, thread, process) = (self.core.clone(), t.id.clone(), task.id.clone());
-                            std::thread::spawn(move || crate::codex::stop_shell(&core, &thread, &process));
-                        }
-                        ui.vertical(|ui| {
-                            ui.add(egui::Label::new(RichText::new(&task.label).font(mono(12.0)).color(p().muted)).truncate());
-                            ui.label(tag(&task.id));
+                if shells.is_empty() {
+                    ui.label(tag("No background tasks reported"));
+                }
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    for task in shells {
+                        ui.horizontal(|ui| {
+                            if task.can_stop && ui.small_button("Stop").clicked() {
+                                let (core, thread, process) = (self.core.clone(), t.id.clone(), task.id.clone());
+                                std::thread::spawn(move || if codex {
+                                    crate::codex::stop_shell(&core, &thread, &process);
+                                } else {
+                                    crate::claude::stop_task(&core, &thread, &process);
+                                });
+                            }
+                            ui.vertical(|ui| {
+                                ui.add(egui::Label::new(RichText::new(&task.label).font(mono(12.0)).color(p().muted)).truncate());
+                                ui.label(tag(&task.id));
+                            });
                         });
-                    });
-                }
-                if !codex {
-                    ui.add(egui::Label::new(tag("Claude manages these; ask it to stop one")).wrap());
-                }
+                        if let Some(output) = task.item_id.as_ref().and_then(|id| t.items.iter().find(|item| &item.id == id))
+                            .map(|item| item.detail.as_str()).filter(|output| !output.is_empty())
+                        {
+                            let tail = output.ceil_char_boundary(output.len().saturating_sub(2048));
+                            ui.add(egui::Label::new(RichText::new(&output[tail..]).font(mono(12.0)).color(p().muted)).wrap());
+                        }
+                    }
+                });
             });
     }
 
