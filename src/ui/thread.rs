@@ -1,7 +1,7 @@
 use super::*;
 
-/// A pending undo: the file count being computed, and when the first click asked.
-type UndoAsk = (Job<Result<usize, String>>, f64);
+/// A pending undo: the file count being computed, and when it arrived (the confirm expires from then).
+type UndoAsk = (Job<Result<usize, String>>, Option<f64>);
 
 #[derive(Default)]
 pub(super) struct ChildLine {
@@ -400,30 +400,41 @@ impl App {
                     let width = (ui.available_width() * 0.86 - 24.0).max(0.0);
                     let ink = arrive(ui, item, p().text, old);
                     let galley = ui.painter().layout_job(composer::skill_layout(&item.text, &names, true, ink, width));
-                    // Fork and undo sit left of the person's own messages on an idle lead, shown while the row is hovered.
-                    let own = item.detail != crate::core::STEER_DETAIL && item.detail != crate::core::AUTO_DETAIL && !t.is_worker() && !t.busy();
+                    // The person's own messages on a lead keep a line below for fork and undo, drawn while hovered on an
+                    // idle thread; the line is always there so rows do not jump.
+                    let own = item.detail != crate::core::STEER_DETAIL && item.detail != crate::core::AUTO_DETAIL && !t.is_worker();
                     let row_id = ui.make_persistent_id(("user-row", &item.id));
                     let columns = ui.max_rect().x_range();
                     let hovered = ui.data(|d| d.get_temp::<egui::Rect>(row_id)).is_some_and(|r| ui.rect_contains_pointer(egui::Rect::from_x_y_ranges(columns, r.y_range())));
-                    let row = ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                            let steered = item.detail == crate::core::STEER_DETAIL;
-                            let label = RichText::new("sent mid-turn").font(mono(11.0)).color(p().faint);
-                            let label_width = if steered { ui.painter().layout_no_wrap("sent mid-turn".into(), mono(11.0), p().faint).size().x } else { 0.0 };
-                            ui.set_width(galley.size().x.max(label_width).min(width));
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.add(egui::Label::new(galley));
-                                if steered {
-                                    ui.add(egui::Label::new(label).truncate());
-                                }
+                    let row = ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                                let steered = item.detail == crate::core::STEER_DETAIL;
+                                let label = RichText::new("sent mid-turn").font(mono(11.0)).color(p().faint);
+                                let label_width = if steered { ui.painter().layout_no_wrap("sent mid-turn".into(), mono(11.0), p().faint).size().x } else { 0.0 };
+                                ui.set_width(galley.size().x.max(label_width).min(width));
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.add(egui::Label::new(galley));
+                                    if steered {
+                                        ui.add(egui::Label::new(label).truncate());
+                                    }
+                                });
                             });
                         });
                         if own {
-                            self.user_actions(ui, t, item, hovered);
+                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                ui.set_min_height(18.0);
+                                if !t.busy() {
+                                    self.user_actions(ui, t, item, hovered);
+                                }
+                            });
                         }
                     });
-                    ui.data_mut(|d| d.insert_temp(row_id, row.response.rect));
+                    if own {
+                        ui.data_mut(|d| d.insert_temp(row_id, row.response.rect));
+                    }
                 }
                 Kind::Assistant => {
                     // Markdown rows must be text height, or list bullets sit above their line.
@@ -527,7 +538,7 @@ impl App {
     fn user_actions(&mut self, ui: &mut Ui, t: &Thread, item: &Item, hovered: bool) {
         let ask_id = egui::Id::new(("undo-ask", &item.id));
         let now = ui.input(|i| i.time);
-        let mut ask = ui.data(|d| d.get_temp::<UndoAsk>(ask_id)).filter(|(_, at)| now - at < 8.0);
+        let mut ask = ui.data(|d| d.get_temp::<UndoAsk>(ask_id)).filter(|(_, at)| at.is_none_or(|at| now - at < 8.0));
         if !hovered && ask.is_none() {
             return;
         }
@@ -538,6 +549,14 @@ impl App {
             if let Some(Err(_)) = counted {
                 ui.data_mut(|d| d.remove_temp::<UndoAsk>(ask_id));
                 ask = None;
+            }
+            if let Some((job, at)) = &mut ask
+                && at.is_none()
+                && counted.is_some()
+            {
+                *at = Some(now);
+                let started = (job.clone(), *at);
+                ui.data_mut(|d| d.insert_temp(ask_id, started));
             }
             let label = match (&ask, &counted) {
                 (Some(_), Some(Ok(n))) => format!("Undo {n} files? Click again"),
@@ -555,11 +574,11 @@ impl App {
                     (Some(_), _) => {}
                     (None, _) => {
                         let job = spawn_job(ui.ctx(), move || core.undo_count(&thread, &id));
-                        ui.data_mut(|d| d.insert_temp(ask_id, (job, now)));
+                        ui.data_mut(|d| d.insert_temp::<UndoAsk>(ask_id, (job, None)));
                     }
                 }
             }
-            if let Some((_, at)) = &ask {
+            if let Some((_, Some(at))) = &ask {
                 ui.ctx().request_repaint_after(Duration::from_secs_f64((8.0 - (now - at)).max(0.0)));
             }
         }

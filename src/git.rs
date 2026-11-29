@@ -403,9 +403,15 @@ fn left(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
-/// The root of the work tree holding `cwd`; Git names paths relative to it.
+/// `cwd` when it is the top folder of a Git work tree; Git names paths relative to it.
+/// shortcut: a folder inside a larger repository gets no undo, since a restore would reach files outside it
+/// and threads elsewhere in that repository; limit snapshots to a pathspec if such projects need undo.
 fn toplevel(cwd: &str, deadline: Instant) -> Result<String, String> {
-    git_timed(cwd, &["rev-parse", "--show-toplevel"], left(deadline)).map(|s| s.trim_end_matches('\n').to_string())
+    let prefix = git_timed(cwd, &["rev-parse", "--show-prefix"], left(deadline))?;
+    if !prefix.trim().is_empty() {
+        return Err("undo needs the folder to be the top of its Git repository".into());
+    }
+    Ok(cwd.to_string())
 }
 
 /// A tree of every tracked and every unignored file in `root`, built in `index`.
@@ -619,6 +625,8 @@ mod tests {
         let saved = git(d, &["rev-parse", "refs/leo/undo/t1"]).unwrap();
         assert_eq!(git(d, &["show", &format!("{}:keep.txt", saved.trim())]).unwrap(), "changed\n");
         assert!(restore(d, &"0".repeat(40), "t1").is_err());
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        assert!(snapshot(dir.join("sub").to_str().unwrap(), READ_TIMEOUT).is_err(), "a subfolder would restore files outside it");
     }
 
     #[test]
