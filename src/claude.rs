@@ -750,7 +750,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 (Some("content_block_delta"), Some("thinking_delta")) => {
                     e["delta"]["thinking"].as_str().filter(|t| !t.is_empty()).map(|t| Ev::ThinkingDelta(t.into())).into_iter().collect()
                 }
-                (Some("content_block_start"), _) if block["type"] == "tool_use" && block["name"] != "TodoWrite" => {
+                (Some("content_block_start"), _) if block["type"] == "tool_use" && !matches!(block["name"].as_str(), Some("TodoWrite" | "TaskCreate" | "TaskUpdate")) => {
                     match (block["id"].as_str(), block["name"].as_str()) {
                         (Some(id), Some(name)) => vec![Ev::Preparing { id: id.into(), name: name.into() }],
                         _ => vec![],

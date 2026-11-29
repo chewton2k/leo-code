@@ -73,7 +73,7 @@ pub fn list(project_dir: &str, provider: Provider) -> Vec<Skill> {
 pub const LEO_COMMANDS: &[(&str, &str)] = &[
     ("leo:goal", "Iterate until a measured number improves: min|max [target] <command>, or off"),
     ("leo:until", "Keep working until a time: HH:MM [mission], or off"),
-    ("leo:review", "Review the last turn's changes, or the whole branch with: branch"),
+    ("leo:review", "Review the changes since the last commit, or the whole branch with: branch"),
     ("leo:btw", "Ask a side question in a new read-only thread"),
 ];
 
