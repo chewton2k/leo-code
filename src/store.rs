@@ -535,6 +535,7 @@ mod tests {
         }]}"#).unwrap();
         let st = store.load();
         assert!(st.notice.is_none() && st.settings.agent_context && !st.settings.compact_cold);
+        assert_eq!(st.threads[0].last_active, 0);
         assert_eq!(st.threads[0].context.start, 0);
         assert!(st.threads[0].context.collapses.is_empty());
     }
