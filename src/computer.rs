@@ -46,6 +46,12 @@ pub(crate) fn parse_combo(combo: &str) -> Result<(u16, u64), String> {
     Ok((code.ok_or_else(|| format!("unknown key {key:?}"))?, flags))
 }
 
+/// Scroll lines per call, bounded so negating or casting to the event's i32 never overflows.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn scroll_lines(n: i32) -> i32 {
+    n.clamp(-1000, 1000)
+}
+
 /// Width and height from a PNG's IHDR chunk.
 pub(crate) fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
@@ -198,6 +204,7 @@ mod imp {
     /// Positive dy scrolls down, positive dx scrolls right, in lines.
     pub fn scroll(dx: i32, dy: i32) -> Result<(), String> {
         trusted()?;
+        let (dx, dy) = (scroll_lines(dx), scroll_lines(dy));
         post(unsafe { CGEventCreateScrollWheelEvent2(std::ptr::null(), SCROLL_LINES, 2, -dy, -dx, 0) })
     }
 
@@ -281,6 +288,15 @@ mod tests {
         for bad in ["", "cmd+", "hyper+a", "cmd+nope"] {
             assert!(parse_combo(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn scroll_lines_are_bounded_before_negating() {
+        assert_eq!(scroll_lines(i32::MIN), -1000);
+        assert_eq!(scroll_lines(i32::MAX), 1000);
+        assert_eq!(scroll_lines(-1e10 as i32), -1000);
+        assert_eq!(-scroll_lines(i32::MIN), 1000);
+        assert_eq!(scroll_lines(7), 7);
     }
 
     #[test]

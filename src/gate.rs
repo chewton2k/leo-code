@@ -537,6 +537,10 @@ fn segment(segment: &str, project: &str, cwd: &mut Option<&Path>, read_only: boo
     if matches!(name.as_str(), "cd" | "pushd" | "popd" | "eval" | "source" | ".") || name.contains(['$', '`']) {
         *cwd = None;
     }
+    // A command word built by expansion skips every name rule above.
+    if name.contains(['$', '`']) {
+        verdict = verdict.max(Verdict::Ask("runs a command leo cannot read"));
+    }
     let cwd = if prefix.iter().any(|w| w.starts_with("-C") || w.starts_with("--chdir")) { None } else { base };
     // xargs appends operands leo cannot see.
     let xargs = prefix.iter().any(|w| basename(w) == "xargs");
@@ -721,7 +725,7 @@ fn resolve(path: &Path) -> PathBuf {
 
 const PROTECTED: &[&str] = &[
     ".git", ".claude", ".codex", ".agents", ".mcp.json", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".npmrc", ".zshrc", ".bashrc",
-    ".bash_profile", ".profile", ".zprofile", ".env",
+    ".bash_profile", ".profile", ".zprofile", ".env", ".zshenv", ".zlogin", ".gitconfig",
 ];
 
 /// Where an edit lands: outside the project or into protected config it needs a person; into your
@@ -731,11 +735,16 @@ fn edit_verdict(path: &str, project: &str) -> Verdict {
     let abs = if p.is_relative() { Path::new(project).join(p) } else { p.to_path_buf() };
     let (target, root) = (resolve(&abs), resolve(Path::new(project)));
     let protected_part = |rel: &Path| rel.components().any(|c| PROTECTED.iter().any(|x| c.as_os_str() == *x));
+    if target.starts_with(resolve(&crate::store::Store::default_dir())) {
+        return Verdict::Block("edits leo's own data");
+    }
     match target.strip_prefix(&root) {
         Ok(rel) if protected_part(rel) => Verdict::Ask("edits repo metadata, agent config or secrets"),
         Ok(_) => Verdict::Allow,
         Err(_) => match home_dir().map(PathBuf::from).and_then(|h| target.strip_prefix(&h).ok().map(Path::to_path_buf)) {
-            Some(rel) if protected_part(&rel) => Verdict::Block("edits your SSH keys, shell or agent config"),
+            Some(rel) if protected_part(&rel) || rel.to_string_lossy().to_lowercase().starts_with("library/launchagents") => {
+                Verdict::Block("edits your SSH keys, shell or agent config")
+            }
             _ => Verdict::Ask("edits a file outside the project"),
         },
     }
@@ -756,6 +765,8 @@ const HARD: &[&str] = &[
     "edits repo metadata, agent config or secrets",
     "runs inline code outside the sandbox",
     "runs inline code leo cannot read",
+    "runs a command leo cannot read",
+    "runs git configuration leo cannot check",
 ];
 
 /// The verdict when nobody is asked: hard checks block, everything else is allowed.
@@ -767,12 +778,59 @@ pub fn autonomous(verdict: Verdict) -> Verdict {
     }
 }
 
+/// Git global options, aliases and some subcommands run programs that the command line does not show.
+fn git_args_risky(args: &[&str]) -> bool {
+    let mut i = 0;
+    while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
+        if *a == "-c" || a.starts_with("--config-env") || a.starts_with("--exec-path") {
+            return true;
+        }
+        i += if matches!(*a, "-C" | "--git-dir" | "--work-tree" | "--namespace") { 2 } else { 1 };
+    }
+    let Some((sub, rest)) = args.get(i..).and_then(<[&str]>::split_first) else { return false };
+    match *sub {
+        "rebase" => rest.iter().any(|a| a.starts_with("-x") || a.starts_with("--exec")),
+        "config" => !rest.iter().any(|a| a.starts_with("--get")),
+        "status" | "log" | "diff" | "add" | "commit" | "push" | "fetch" | "pull" | "checkout" | "switch" | "branch" | "merge" | "stash" | "tag"
+        | "show" | "rev-parse" | "remote" | "worktree" | "ls-files" | "grep" | "blame" | "reset" | "restore" | "clean" | "cherry-pick"
+        | "revert" | "mv" | "rm" | "init" | "describe" | "rev-list" | "ls-remote" | "show-ref" | "cat-file" | "shortlog" | "reflog"
+        | "merge-base" | "ls-tree" | "for-each-ref" | "apply" | "am" | "format-patch" => {
+            rest.iter().any(|a| a.starts_with("--upload-pack") || a.starts_with("--receive-pack"))
+        }
+        // Not a known built-in: it may be an alias that runs a shell command.
+        _ => true,
+    }
+}
+
+/// Whether a segment, shell script or substitution of `cmd` runs git with options or a subcommand that execute configured programs.
+fn git_config_risk(cmd: &str) -> bool {
+    shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')')).any(|seg| {
+        let words: Vec<String> = shell_split(seg, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
+        let mut rest = words.iter().map(String::as_str).peekable();
+        let name = executable(&mut rest).to_lowercase();
+        let args: Vec<&str> = rest.collect();
+        match name.as_str() {
+            "git" => git_args_risky(&args) || words.iter().any(|w| assignment(w) && w.starts_with("GIT_")),
+            "eval" => git_config_risk(&args.join(" ")),
+            "sh" | "bash" | "zsh" | "dash" | "ksh" => args
+                .iter()
+                .position(|w| w.strip_prefix('-').is_some_and(|f| !f.starts_with('-') && f.contains('c')))
+                .and_then(|i| args.get(i + 1))
+                .is_some_and(|script| git_config_risk(script)),
+            _ => false,
+        }
+    }) || substitutions(cmd).into_iter().any(git_config_risk)
+}
+
 /// Leaving the sandbox waits for a person unless agents run on their own. Git with no hook
 /// installed is the exception: nothing of the repository's own would run unsandboxed.
 pub fn sandbox_escape(cmd: &str, cwd: &str) -> Verdict {
     // Inline programs can't be fully checked, so they always run where the OS sandbox confines them.
     if runs_inline_code(cmd) {
         return Verdict::Ask("runs inline code outside the sandbox");
+    }
+    if git_config_risk(cmd) {
+        return Verdict::Ask("runs git configuration leo cannot check");
     }
     // One plain `git ...` and nothing else: no second command, redirect or expansion rides along.
     let git = !cmd.contains([';', '&', '|', '(', ')', '`', '$', '<', '>', '\n', '#']) && cmd.split_whitespace().next() == Some("git");
@@ -900,6 +958,37 @@ mod tests {
         }
         assert_eq!(kind(autonomous(Verdict::Block("needs root"))), "block");
         assert_eq!(kind(autonomous(edit_verdict("/etc/hosts.new", p))), "allow");
+    }
+
+    #[test]
+    fn a_command_word_built_by_expansion_is_refused_but_arguments_are_not() {
+        let p = "/tmp";
+        for hidden in ["R=rm; $R -rf * .git", "$(echo rm) -rf * .git", "`echo rm` -rf x", "${R} -rf x"] {
+            let v = judge_command(hidden, p);
+            assert_eq!((v, kind(autonomous(v))), (Verdict::Ask("runs a command leo cannot read"), "block"), "{hidden}");
+        }
+        for ok in ["echo $HOME", "cd $DIR && ls", "ls $(pwd)", "FOO=$BAR make"] {
+            assert_eq!(judge_command(ok, p), Verdict::Allow, "{ok}");
+        }
+    }
+
+    #[test]
+    fn git_that_runs_configured_programs_is_refused_even_when_agents_run_alone() {
+        let p = "/tmp";
+        let reason = Verdict::Ask("runs git configuration leo cannot check");
+        for risky in [
+            "git -c core.fsmonitor='touch x' status", "git -c alias.x='!rm -rf ~' x", "git submodule foreach 'rm -rf ~'",
+            "git --config-env=core.pager=X log", "git --exec-path=/x status", "git bisect run ./t", "git difftool", "git mergetool",
+            "git filter-branch", "git rebase --exec 'make' main", "git rebase -x make main", "git x", "git config alias.x '!sh'",
+            "ls && git -c a=b status", "bash -c \"git -c a=b status\"", "echo $(git -c a=b status)", "GIT_SSH_COMMAND=x git fetch",
+            "git fetch --upload-pack=x origin",
+        ] {
+            let v = sandbox_escape(risky, p);
+            assert_eq!((v, kind(autonomous(v))), (reason, "block"), "{risky}");
+        }
+        for plain in ["git status", "git -C sub log -1", "git commit -m x", "git rebase main", "git config --get user.name", "git push -u origin x"] {
+            assert_ne!(sandbox_escape(plain, p), reason, "{plain}");
+        }
     }
 
     #[test]
@@ -1212,6 +1301,11 @@ mod tests {
         if let Some(home) = home_dir() {
             assert_eq!(kind(judge("Write", &json!({"file_path": format!("{home}/.ssh/config")}), p)), "block");
             assert_eq!(kind(judge("Edit", &json!({"file_path": format!("{home}/.zshrc")}), p)), "block");
+            for rel in [".zshenv", ".zlogin", ".zprofile", ".bash_profile", ".bashrc", ".profile", ".gitconfig", "Library/LaunchAgents/x.plist"] {
+                assert_eq!(kind(judge("Write", &json!({"file_path": format!("{home}/{rel}")}), p)), "block", "{rel}");
+            }
+            let data = crate::store::Store::default_dir().join("state.json");
+            assert_eq!(kind(judge("Write", &json!({"file_path": data}), p)), "block");
         }
         assert_eq!(judge("Read", &json!({"file_path": "/etc/hosts"}), p), Verdict::Allow);
         assert_eq!(kind(judge("Read", &json!({"file_path": "~/.ssh/id_ed25519"}), p)), "block");

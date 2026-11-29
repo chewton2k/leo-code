@@ -1028,8 +1028,8 @@ fn computer_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> 
         return Err("Computer use is off: turn on Settings > Agents > Let agents use this Mac".into());
     }
     let action = v["action"].as_str().unwrap_or_default();
-    if action != "screenshot" && core.lock().thread(thread).is_some_and(|t| t.scout) {
-        return Err("this worker is read-only: it can take screenshots but not click or type".into());
+    if action != "screenshot" && core.lock().thread(thread).is_none_or(|t| t.is_worker()) {
+        return Err("only the lead thread can click, move, scroll or type; workers can take screenshots".into());
     }
     core.log_event("computer", thread, json!({"action": action}));
     let num = |k: &str| v[k].as_f64().ok_or_else(|| format!("{k} must be a number"));
