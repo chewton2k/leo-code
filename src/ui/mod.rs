@@ -977,6 +977,10 @@ fn notify(title: &str, body: &str) {
 }
 
 impl App {
+    fn thread_view_visible(&self) -> bool {
+        !self.show_settings && !self.show_agents
+    }
+
     /// Notifications while leo is in the background, and keeping the Mac awake while agents work.
     fn watch_agents(&mut self, focused: bool) {
         let (busy, waiting, stopping, names, settings) = {
@@ -1002,14 +1006,14 @@ impl App {
             }
             if *stopped || self.seen_stopping.contains(id) {
                 self.toast(format!("Stopped “{title}”"));
-            } else if !focused || self.thread.as_ref() != Some(id) || self.show_settings || self.show_agents {
+            } else if !self.thread_view_visible() || self.thread.as_ref() != Some(id) {
                 self.toast_with_action(format!("“{title}” finished"), "Open", ToastAction::OpenThread(id.clone()));
             }
         }
         if focused && !self.first_frame {
             let asks: Vec<_> = waiting
                 .difference(&self.seen_waiting)
-                .filter(|id| self.thread.as_ref() != Some(*id) || self.show_settings || self.show_agents)
+                .filter(|id| !self.thread_view_visible() || self.thread.as_ref() != Some(*id))
                 .filter_map(|id| names.get(id).map(|(_, title, ..)| (id.clone(), title.clone())))
                 .collect();
             for (id, title) in asks {
@@ -1060,6 +1064,30 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_toasts_are_only_for_threads_outside_the_current_view() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.first_frame = false;
+        app.core.update(|st| st.settings.notify = false);
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let current = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let other = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.open_thread(project.clone(), current.clone());
+        app.seen_busy.extend([current, other.clone()]);
+
+        app.watch_agents(false);
+        assert_eq!(app.toasts.len(), 1);
+
+        app.open_thread(project, other);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| app.draw_toasts(&ctx));
+        assert!(app.toasts.is_empty());
+    }
 
     #[test]
     fn panel_shortcuts_reveal_panels_hidden_by_agents_overview() {

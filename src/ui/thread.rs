@@ -513,6 +513,11 @@ impl App {
             }
             let old = first < known;
             let backdrop = ui.painter().add(egui::Shape::Noop);
+            // A wide row can overflow its own layout but cannot widen the next row.
+            let rect = ui.available_rect_before_wrap();
+            let mut row = ui.new_child(egui::UiBuilder::new().id_salt(&item.id).max_rect(rect));
+            let transcript = &mut *ui;
+            let ui = &mut row;
             match &item.kind {
                 Kind::User if item.detail == crate::core::AUTO_DETAIL => {
                     let ink = arrive(ui, item, p().muted, old);
@@ -650,6 +655,9 @@ impl App {
                 }
                 Kind::Child { thread } => self.child_card(ui, item, thread),
             }
+            let used = ui.min_rect();
+            let ui = transcript;
+            ui.advance_cursor_after_rect(egui::Rect::from_x_y_ranges(rect.x_range(), used.y_range()));
             let height = ui.cursor().min.y - top;
             landed |= target && (top - view.top()).abs() <= 2.0;
             if let Some((_, at)) = flash.as_ref().filter(|(id, _)| run.iter().any(|i| &i.id == id)) {
@@ -1396,6 +1404,39 @@ fn goal_chip(g: &crate::state::Goal, measuring: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_wraps_prose_inside_the_visible_column() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let mut thread = app.core.lock().thread(&id).unwrap().clone();
+        let prose = "The assistant reply should wrap within the transcript, including when earlier content is wider than the available space.";
+        thread.items.push(Item::new(Kind::Approval { request: "test".into(), answer: Some(true) }, "Run a long command ".repeat(12)));
+        thread.items.push(Item::new(Kind::Assistant, prose));
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 640.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.horizontal(|ui| ui.label("Wide header ".repeat(48)));
+                column(ui, |ui| app.transcript(ui, &thread));
+            });
+        });
+        let (shape, clip) = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == prose => Some((text, shape.clip_rect)),
+            _ => None,
+        }).expect("assistant prose should be drawn");
+        assert!(shape.galley.rows.len() > 1, "assistant prose should wrap");
+        assert!(shape.pos.x + shape.galley.rect.right() <= clip.right() + 1.0);
+    }
 
     #[test]
     fn activity_summary_counts() {

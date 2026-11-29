@@ -310,9 +310,11 @@ pub(super) fn label_with_note(ui: &mut Ui, label: &str, note: &str) {
 /// Centered transcript column, max 760 wide with 20px gutters.
 pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
     let rect = ui.available_rect_before_wrap();
+    let clip = ui.clip_rect();
+    let left = rect.left().max(clip.left());
+    let rect = rect.with_min_x(left).with_max_x(rect.right().min(clip.right()).max(left));
     let w = (rect.width() - 40.0).clamp(0.0, 760.0);
     let rect = rect.with_min_x(rect.center().x - w / 2.0).with_max_x(rect.center().x + w / 2.0);
-    let clip = ui.clip_rect();
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.set_width(w);
         ui.set_clip_rect(rect.with_min_y(clip.top()).with_max_y(clip.bottom()).intersect(clip));
