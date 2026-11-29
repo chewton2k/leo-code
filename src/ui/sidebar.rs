@@ -124,6 +124,11 @@ fn worker_settles_at(t: &Thread) -> Option<i64> {
         .then(|| if t.last_active > 0 { t.last_active.saturating_add(WORKER_GRACE_SECS) } else { 0 })
 }
 
+fn worker_grace_remaining(t: &Thread, now: i64) -> Option<Duration> {
+    let seconds = worker_settles_at(t)?.saturating_sub(now);
+    (seconds > 0).then(|| Duration::from_secs(seconds.min(WORKER_GRACE_SECS) as u64))
+}
+
 fn show_in_thread_group(t: &Thread, selected: bool, filtering: bool, now: i64) -> bool {
     selected || filtering || worker_settles_at(t).is_none_or(|at| now < at)
 }
@@ -525,9 +530,9 @@ impl App {
                 continue;
             }
             if !selected && !filtering
-                && let Some(at) = worker_settles_at(t)
+                && let Some(delay) = worker_grace_remaining(t, now)
             {
-                ui.ctx().request_repaint_after(Duration::from_secs((at - now) as u64));
+                ui.ctx().request_repaint_after(delay);
             }
             // Keep a settled selection visible even if it was opened from outside the archive.
             if t.archived && !(selected && !show_in_thread_group(t, false, filtering, now)) {
@@ -716,6 +721,14 @@ mod tests {
         worker.last_active = now - WORKER_GRACE_SECS + 1;
         assert!(show_in_thread_group(&worker, false, false, now));
         assert!(!show_in_thread_group(&worker, false, false, now + 1));
+        worker.archived = true;
+        assert_eq!(worker_grace_remaining(&worker, now), Some(Duration::from_secs(1)));
+        assert_eq!(worker_grace_remaining(&worker, now + 1), None);
+        assert_eq!(worker_grace_remaining(&worker, now + 2), None);
+        worker.last_active = i64::MAX;
+        assert_eq!(worker_grace_remaining(&worker, now), Some(Duration::from_secs(WORKER_GRACE_SECS as u64)));
+        worker.last_active = now - WORKER_GRACE_SECS + 1;
+        worker.archived = false;
         for status in [Status::Running, Status::Stopping, Status::WaitingApproval, Status::Failed] {
             worker.status = status;
             assert!(show_in_thread_group(&worker, false, false, now + 1));
