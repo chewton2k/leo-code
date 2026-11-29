@@ -123,7 +123,7 @@ mod imp {
     }
 
     #[link(name = "UserNotifications", kind = "framework")]
-    extern "C" {}
+    unsafe extern "C" {}
 
     /// A notification posted by Leo Code itself, so clicking it opens Leo. False outside the app
     /// bundle (`cargo run`), where the system has no app to post it for.
