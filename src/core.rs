@@ -68,6 +68,8 @@ fn cache_share(prev: Option<u64>, input: u64, cached: u64) -> (Option<u64>, Opti
 pub(crate) const STEER_DETAIL: &str = "steer";
 /// Marks a user item leo wrote itself (a nudge, goal iteration or check), drawn as a muted row.
 pub(crate) const AUTO_DETAIL: &str = "auto";
+/// Start of the notice an undo leaves; the last such notice carries the Redo button.
+pub(crate) const UNDONE: &str = "Files restored to before this message";
 
 /// The latest complete user request for retry or resume.
 pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
@@ -1540,9 +1542,24 @@ impl Core {
     pub fn undo(&self, thread: &str, item: &str) {
         let text = match self.undo_target(thread, item).and_then(|(dir, snap)| crate::git::restore(&dir, &snap, thread)) {
             Ok((n, root, saved)) => format!(
-                "Files restored to before this message ({n} files). The agent still remembers later turns. Undo again: git -C \"{root}\" restore --source={saved} -- ."
+                "{UNDONE} ({n} files). The agent still remembers later turns. Undo again: git -C \"{root}\" restore --source={saved} -- ."
             ),
             Err(e) => format!("Could not undo: {e}"),
+        };
+        self.notice(thread, text);
+    }
+
+    /// Put the files back as the last undo found them, once nothing is running in the folder. Runs git: call it off the UI thread.
+    pub fn redo(&self, thread: &str) {
+        let dir = if self.can_undo(thread) {
+            let st = self.lock();
+            st.thread(thread).map(|t| thread_dir(&st, t)).ok_or("The thread is gone".to_string())
+        } else {
+            Err("Wait until nothing is running in this folder".to_string())
+        };
+        let text = match dir.and_then(|dir| crate::git::redo(&dir, thread)) {
+            Ok((n, root, saved)) => format!("Redone: files are back as before the undo ({n} files). Undo again: git -C \"{root}\" restore --source={saved} -- ."),
+            Err(e) => format!("Could not redo: {e}"),
         };
         self.notice(thread, text);
     }

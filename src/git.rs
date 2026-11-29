@@ -421,6 +421,16 @@ fn next_undo(listing: &str, key: &str) -> (u32, Option<String>) {
     (n.unwrap_or(0) + 1, legacy)
 }
 
+/// The tree of the newest `refs/leo/undo/<key>/<n>`, from the same listing.
+fn latest_undo(listing: &str, key: &str) -> Option<String> {
+    let base = format!("refs/leo/undo/{key}/");
+    let numbered = listing.lines().filter_map(|l| {
+        let (n, tree) = l.strip_prefix(&base)?.split_once(' ')?;
+        Some((n.parse::<u32>().ok()?, tree))
+    });
+    numbered.max_by_key(|(n, _)| *n).map(|(_, tree)| tree.to_owned())
+}
+
 /// Paths that differ between two trees; `added` keeps only those missing from `old`.
 fn tree_changes(root: &str, old: &str, new: &str, added: bool, deadline: Instant) -> Result<Vec<String>, String> {
     // diff-tree, not diff: no rename pairing (a renamed file must count as added) and no output cap.
@@ -488,6 +498,14 @@ pub fn restore(cwd: &str, snap: &str, key: &str) -> Result<(usize, String, Strin
     }
     git_timed_at(&root, &["checkout-index", "-a", "-f"], left(deadline), None, Some(&index.file()))?;
     Ok((changed.len(), root, saved))
+}
+
+/// Put the folder back to the files the newest undo replaced; the files before are kept at a new ref.
+/// Same return as `restore`.
+pub fn redo(cwd: &str, key: &str) -> Result<(usize, String, String), String> {
+    let root = toplevel(cwd, Instant::now() + ACTION_TIMEOUT)?;
+    let listing = git_timed(&root, &["for-each-ref", "--format=%(refname) %(objectname)", &format!("refs/leo/undo/{key}")], ACTION_TIMEOUT)?;
+    restore(cwd, &latest_undo(&listing, key).ok_or("nothing to redo")?, key)
 }
 
 #[cfg(test)]
@@ -646,10 +664,32 @@ mod tests {
     }
 
     #[test]
+    fn redo_returns_the_files_an_undo_replaced() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let d = dir.to_str().unwrap();
+        let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).unwrap();
+        let read = |path: &str| std::fs::read_to_string(dir.join(path)).unwrap();
+        write("a.txt", "one\n");
+        git(d, &["add", "-A"]).unwrap();
+        git(d, &["commit", "-qm", "init"]).unwrap();
+        assert!(redo(d, "t1").is_err(), "nothing was undone yet");
+        let snap = snapshot(d, READ_TIMEOUT).unwrap();
+        write("a.txt", "two\n");
+        write("b.txt", "new\n");
+        restore(d, &snap, "t1").unwrap();
+        assert_eq!((read("a.txt"), dir.join("b.txt").exists()), ("one\n".into(), false));
+        assert_eq!(redo(d, "t1").map(|(n, _, r)| (n, r)), Ok((2, "refs/leo/undo/t1/2".into())));
+        assert_eq!((read("a.txt"), read("b.txt")), ("two\n".into(), "new\n".into()));
+    }
+
+    #[test]
     fn undo_refs_count_up_and_replace_the_old_single_ref() {
         assert_eq!(next_undo("", "t1"), (1, None));
         assert_eq!(next_undo("refs/leo/undo/t1/1 aa\nrefs/leo/undo/t1/3 bb\n", "t1"), (4, None));
         assert_eq!(next_undo("refs/leo/undo/t1 cc\nrefs/leo/undo/t10/7 dd\n", "t1"), (1, Some("cc".into())));
+        assert_eq!(latest_undo("refs/leo/undo/t1/2 bb\nrefs/leo/undo/t1/10 cc\nrefs/leo/undo/t10/11 dd\nrefs/leo/undo/t1 ee\n", "t1"), Some("cc".into()));
+        assert_eq!(latest_undo("", "t1"), None);
         assert_eq!(split_snap("abc@12"), ("abc", Some(12)));
         assert_eq!(split_snap("abc"), ("abc", None));
     }

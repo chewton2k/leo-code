@@ -621,6 +621,9 @@ impl App {
                             ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
                         }
                         ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
+                        if item.text.starts_with(crate::core::UNDONE) && t.items.last().is_some_and(|l| l.id == item.id) && self.core.can_undo(&t.id) {
+                            self.redo_button(ui, &t.id, &item.id);
+                        }
                     });
                 }
                 Kind::Child { thread } => self.child_card(ui, item, thread),
@@ -720,6 +723,24 @@ impl App {
         }
     }
 
+    /// Redo on the last undo notice; the second click within 8 seconds runs it.
+    fn redo_button(&self, ui: &mut Ui, thread: &str, item: &str) {
+        let ask = egui::Id::new(("redo-ask", item));
+        let now = ui.input(|i| i.time);
+        let armed = ui.data(|d| d.get_temp::<f64>(ask)).filter(|at| now - at < 8.0);
+        let label = if armed.is_some() { "Redo? Click again" } else { "Redo" };
+        if ui.add(egui::Button::new(RichText::new(label).font(mono(12.0)).color(p().muted)).frame(false)).clicked() {
+            if armed.is_some() {
+                ui.data_mut(|d| d.remove_temp::<f64>(ask));
+                let (core, thread) = (self.core.clone(), thread.to_string());
+                std::thread::spawn(move || core.redo(&thread));
+            } else {
+                ui.data_mut(|d| d.insert_temp(ask, now));
+                ui.ctx().request_repaint_after(Duration::from_secs(8));
+            }
+        }
+    }
+
     /// Put a message back in the composer, ahead of anything the person is already typing.
     fn recall(&mut self, text: &str) {
         self.draft = if self.draft.trim().is_empty() { text.to_string() } else { format!("{text}\n\n{}", self.draft) };
@@ -802,11 +823,12 @@ impl App {
     }
 
     fn working_row(&self, ui: &mut Ui, t: &Thread) {
-        let tasks = if t.provider == Provider::Claude {
-            self.core.claude.lock().unwrap().get(&t.id).map_or(0, |proc| proc.background_task_count())
+        let shells = if t.provider == Provider::Claude {
+            self.core.claude.lock().unwrap().get(&t.id).map_or_else(Vec::new, |proc| proc.background_list())
         } else {
-            0
+            crate::codex::shells(&self.core, &t.id)
         };
+        let tasks = shells.len();
         if !t.busy() && tasks == 0 {
             return;
         }
@@ -826,7 +848,7 @@ impl App {
             start
         });
         let step = if !t.busy() {
-            format!("Waiting on {}", background())
+            "Waiting".into()
         } else if let Some(tool) = tool {
             working_step(tool.text.lines().next().unwrap_or(""))
         } else {
@@ -853,11 +875,12 @@ impl App {
             if !t.queue.is_empty() {
                 parts.push(format!("{} queued", t.queue.len()));
             }
-            if t.busy() && tasks > 0 {
-                parts.push(background());
-            }
             let label = parts.join(" · ");
             ui.add(egui::Label::new(RichText::new(label).color(p().faint)).wrap());
+            if tasks > 0 {
+                ui.label(RichText::new("·").color(p().faint));
+                self.shells_popover(ui, t, &background(), &shells);
+            }
         });
         if ui.is_rect_visible(row.response.rect) {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -917,6 +940,40 @@ impl App {
             });
             ui.data_mut(|d| d.insert_temp(key, chosen));
         });
+    }
+
+    /// The background-task count as a button that lists the tasks. Codex terminals can be stopped; leo
+    /// cannot stop Claude's, since the stream gives no process to kill, so those are read-only.
+    fn shells_popover(&self, ui: &mut Ui, t: &Thread, label: &str, shells: &[crate::claude::BgTask]) {
+        let opener = ui.add(egui::Label::new(RichText::new(label).color(p().faint)).selectable(false).sense(Sense::click()));
+        let opener = opener.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let codex = t.provider == Provider::Codex;
+        if codex && opener.clicked() {
+            let (core, thread) = (self.core.clone(), t.id.clone());
+            std::thread::spawn(move || crate::codex::refresh_shells(&core, &thread));
+        }
+        egui::Popup::from_toggle_button_response(&opener)
+            .id(opener.id.with(&t.id))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(320.0);
+                ui.label(RichText::new("Background tasks").color(p().text));
+                for task in shells {
+                    ui.horizontal(|ui| {
+                        if codex && ui.small_button("Stop").clicked() {
+                            let (core, thread, process) = (self.core.clone(), t.id.clone(), task.id.clone());
+                            std::thread::spawn(move || crate::codex::stop_shell(&core, &thread, &process));
+                        }
+                        ui.vertical(|ui| {
+                            ui.add(egui::Label::new(RichText::new(&task.label).font(mono(12.0)).color(p().muted)).truncate());
+                            ui.label(tag(&task.id));
+                        });
+                    });
+                }
+                if !codex {
+                    ui.add(egui::Label::new(tag("Claude manages these; ask it to stop one")).wrap());
+                }
+            });
     }
 
     pub(super) fn approval(&mut self, ui: &mut Ui, t: &Thread, item: &Item, answer: Option<bool>) {

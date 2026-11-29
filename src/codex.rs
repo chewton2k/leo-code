@@ -47,6 +47,8 @@ pub struct Server {
     last_used: Mutex<std::time::Instant>,
     /// Codex thread id -> waiter for the end of a `thread/compact/start`.
     compacting: Mutex<HashMap<String, mpsc::Sender<Result<(), String>>>>,
+    /// Leo thread id -> its background terminals, as of the last turn end or refresh.
+    shells: Mutex<HashMap<String, Vec<crate::claude::BgTask>>>,
 }
 
 impl Server {
@@ -147,6 +149,7 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         pid,
         last_used: Mutex::new(std::time::Instant::now()),
         compacting: Mutex::new(HashMap::new()),
+        shells: Mutex::new(HashMap::new()),
     });
     let (core2, srv) = (core.clone(), server.clone());
     std::thread::spawn(move || {
@@ -165,7 +168,8 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         core2.remove_pid(pid);
     });
     let init = server
-        .request("initialize", json!({"clientInfo": {"name": "leo-code", "version": env!("CARGO_PKG_VERSION")}}), Duration::from_secs(30))
+        // experimentalApi: `thread/backgroundTerminals/*` are experimental methods.
+        .request("initialize", json!({"clientInfo": {"name": "leo-code", "version": env!("CARGO_PKG_VERSION")}, "capabilities": {"experimentalApi": true}}), Duration::from_secs(30))
         .and_then(|_| server.write(&json!({"method": "initialized"})));
     if let Err(e) = init {
         // The reader thread reaps the child once it exits; never leave a half-started server running.
@@ -587,6 +591,38 @@ pub fn answer_question(srv: &Server, request: &str, asked: &[Question], answers:
 fn question_response(asked: &[Question], answers: &[Vec<String>]) -> Value {
     let answers = asked.iter().enumerate().map(|(n, q)| (q.id.clone(), json!({"answers": answers.get(n).cloned().unwrap_or_default()})));
     json!({"answers": answers.collect::<serde_json::Map<_, _>>()})
+}
+
+/// (process id, command) of each terminal in a `thread/backgroundTerminals/list` result.
+/// shortcut: the first page only, a thread rarely has more background terminals than that.
+fn parse_shells(result: &Value) -> Vec<crate::claude::BgTask> {
+    let one = |s: &Value| Some(crate::claude::BgTask { id: s["processId"].as_str()?.into(), label: s["command"].as_str()?.into() });
+    result["data"].as_array().into_iter().flatten().filter_map(one).collect()
+}
+
+/// The thread's background terminals as last read.
+pub(crate) fn shells(core: &Core, id: &str) -> Vec<crate::claude::BgTask> {
+    core.codex.lock().unwrap().as_ref().and_then(|srv| srv.shells.lock().unwrap().get(id).cloned()).unwrap_or_default()
+}
+
+/// Ask Codex for the thread's background terminals; one it does not know the method for reads as none.
+pub(crate) fn refresh_shells(core: &Arc<Core>, id: &str) {
+    let srv = core.codex.lock().unwrap().clone();
+    let session = core.lock().thread(id).and_then(|t| t.session.clone());
+    let (Some(srv), Some(session)) = (srv, session) else { return };
+    let listed = srv.request("thread/backgroundTerminals/list", json!({"threadId": session}), Duration::from_secs(10));
+    srv.shells.lock().unwrap().insert(id.into(), listed.map(|v| parse_shells(&v)).unwrap_or_default());
+    core.update(|_| ());
+}
+
+/// Terminate one background terminal, then re-read the list.
+pub(crate) fn stop_shell(core: &Arc<Core>, id: &str, process: &str) {
+    let srv = core.codex.lock().unwrap().clone();
+    let session = core.lock().thread(id).and_then(|t| t.session.clone());
+    if let (Some(srv), Some(session)) = (srv, session) {
+        let _ = srv.request("thread/backgroundTerminals/terminate", json!({"threadId": session, "processId": process}), Duration::from_secs(10));
+    }
+    refresh_shells(core, id);
 }
 
 /// Make the thread's next turn open its session again, so changed thread params (the sandbox profile) apply.
@@ -1134,6 +1170,8 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
         }
         Ev::TurnDone { status, error, final_text } => {
             core.edit_turn(id, number, |t| t.usage.turns = t.usage.turns.saturating_add(1));
+            let (owner, thread) = (core.clone(), id.to_string());
+            std::thread::spawn(move || refresh_shells(&owner, &thread));
             let end = match status.as_str() {
                 "failed" => TurnEnd::Failed(error.unwrap_or_else(|| "Codex could not finish this turn".into())),
                 "interrupted" => TurnEnd::Stopped(final_text),
@@ -1284,6 +1322,17 @@ mod tests {
         assert_eq!((skill_item("/off", &listed), skill_item("/y", &listed), skill_item("x", &listed)), (None, None, None));
     }
 
+    #[test]
+    fn background_terminals_list_is_read_from_the_protocol_result() {
+        let result = json!({"data": [
+            {"command": "npm run dev", "cwd": "/w", "itemId": "i1", "processId": "41540", "osPid": 41540},
+            {"command": "no process id", "cwd": "/w", "itemId": "i2"}
+        ], "nextCursor": null});
+        let listed = parse_shells(&result);
+        assert_eq!(listed, [crate::claude::BgTask { id: "41540".into(), label: "npm run dev".into() }]);
+        assert!(parse_shells(&json!({})).is_empty());
+    }
+
     fn fake_server() -> (Arc<Server>, PipeReader) {
         let (reader, writer) = std::io::pipe().unwrap();
         let srv = Arc::new(Server {
@@ -1298,6 +1347,7 @@ mod tests {
             pid: 0,
             last_used: Mutex::new(std::time::Instant::now()),
             compacting: Mutex::new(HashMap::new()),
+            shells: Mutex::new(HashMap::new()),
         });
         (srv, reader)
     }

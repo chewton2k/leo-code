@@ -25,6 +25,15 @@ struct BackgroundTasks {
     // Tool-use ID -> task ID, once Claude reports it.
     running: HashMap<String, Option<String>>,
     finished: HashSet<String>,
+    // Tool-use ID -> what it runs, for the list the person can open.
+    labels: HashMap<String, String>,
+}
+
+/// A background task or terminal the person can see: its id and what it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BgTask {
+    pub id: String,
+    pub label: String,
 }
 
 impl BackgroundTasks {
@@ -61,8 +70,16 @@ struct ProcTurn {
 }
 
 impl Proc {
-    pub(crate) fn background_task_count(&self) -> usize {
-        self.background.lock().unwrap().running.len()
+    /// Running background tasks. shortcut: leo never learns a task's pid from the stream, so it cannot stop one.
+    pub(crate) fn background_list(&self) -> Vec<BgTask> {
+        let background = self.background.lock().unwrap();
+        let mut list: Vec<BgTask> = background
+            .running
+            .iter()
+            .map(|(tool, task)| BgTask { id: task.clone().unwrap_or_else(|| tool.clone()), label: background.labels.get(tool).cloned().unwrap_or_default() })
+            .collect();
+        list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
+        list
     }
 
     fn write(&self, v: &Value) -> Result<(), String> {
@@ -511,7 +528,9 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             }
             Ev::ToolUse { id: tid, name, input } => {
                 if name == "Monitor" || (name == "Bash" && input["run_in_background"] == true) {
-                    proc.background.lock().unwrap().running.entry(tid.clone()).or_default();
+                    let mut background = proc.background.lock().unwrap();
+                    background.running.entry(tid.clone()).or_default();
+                    background.labels.insert(tid.clone(), tool_summary(&name, &input));
                 } else if matches!(name.as_str(), "KillShell" | "TaskStop") {
                     let task = input["task_id"].as_str().or(input["shell_id"].as_str());
                     proc.background.lock().unwrap().end(task, None);
@@ -1447,7 +1466,7 @@ mod tests {
         let (proc, _reader) = live_proc(&core, &id, true);
         let send = |message: Value, count| {
             handle(&core, &id, &proc, &message);
-            assert_eq!(proc.background_task_count(), count, "{message}");
+            assert_eq!(proc.background_list().len(), count, "{message}");
         };
         let tool = |id, name, input: Value| {
             json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}})
@@ -1459,8 +1478,10 @@ mod tests {
         core.set_focus(Some(&id));
         send(json!({"type": "system", "subtype": "init", "session_id": "first"}), 0);
         send(tool("foreground", "Bash", json!({"run_in_background": false})), 0);
-        send(tool("bash", "Bash", json!({"run_in_background": true})), 1);
+        send(tool("bash", "Bash", json!({"run_in_background": true, "command": "sleep 9\nmore"})), 1);
         send(tool("monitor", "Monitor", json!({})), 2);
+        let listed: Vec<_> = proc.background_list().into_iter().map(|t| (t.id, t.label)).collect();
+        assert_eq!(listed, [("bash".to_string(), "Bash sleep 9".to_string()), ("monitor".to_string(), "Monitor".to_string())]);
         send(tool("denied", "Monitor", json!({})), 3);
         send(json!({"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": "denied", "is_error": true, "content": "Denied"}
