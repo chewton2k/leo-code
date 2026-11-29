@@ -215,8 +215,9 @@ const API: &str = r#"declare const leo: {
    *  If the task names a file another running worker's pack also holds, the Result carries
    *  predicted_overlap and suggestion: "isolate: true".
    *  The lead runs the acceptance check after the worker returns. On failure, retry once with
-   *  a fresh worker one tier up (large is the ceiling). Replace the transcript with a short
-   *  verified summary of files touched, the error and what was tried.
+   *  a fresh worker one tier up. Workers never run above your own model (tier_capped on the Result
+   *  says when leo lowered one); a scout may go one tier higher, as an advisor for review or research.
+   *  Replace the transcript with a short verified summary of files touched, the error and what was tried.
    *  A key reuses a still-active worker under this lead. isolate: true runs the worker in its
    *  own git worktree and branch (see branch on its Result), for workers that edit files in
    *  parallel; you merge their branches afterwards with git. scout: true makes a read-only
@@ -249,7 +250,7 @@ const API: &str = r#"declare const leo: {
   computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };
 };
 type Symbol = { name: string; kind: string; path: string; line: number; signature: string };
-type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; pack_files?: string[]; tier_source?: "explicit" | "suggested"; predicted_overlap?: { path: string; with: string }[]; suggestion?: string };
+type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; pack_files?: string[]; tier_source?: "explicit" | "suggested"; tier_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string };
 // dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
 // touched lists files the worker edited (Bash writes are not seen). overlaps lists files another of your workers also edited; check it before merging and serialize or reconcile those.
 // diff_stat (finished workers that edited files): git diff --stat of the touched paths in the worker's directory.
@@ -433,6 +434,25 @@ fn names_file(task: &str) -> bool {
 }
 
 /// An explicit tier wins; else local rules on the task text. Returns the tier and its source.
+const TIERS: [&str; 3] = ["small", "medium", "large"];
+
+/// The tier of a lead's own model, or None when leo cannot tell ("default" or an unknown id).
+fn lead_rank(provider: Provider, model: &str) -> Option<usize> {
+    let m = model.to_lowercase();
+    match provider {
+        Provider::Claude => ["haiku", "sonnet", "opus"].iter().position(|n| m.contains(n)).or(m.contains("fable").then_some(2)),
+        Provider::Codex => CODEX_TIERS.iter().position(|(_, _, names)| names.iter().any(|n| m.contains(n))),
+    }
+}
+
+/// Workers stay at or below their lead's model, so a Sonnet lead never fans out Opus workers. A read-only
+/// scout may go one tier above, as an advisor for review or research. Returns the lowered tier, if any.
+fn cap_tier(tier: &str, lead: Option<usize>, scout: bool) -> Option<&'static str> {
+    let want = TIERS.iter().position(|t| *t == tier)?;
+    let ceiling = lead? + usize::from(scout);
+    (want > ceiling).then(|| TIERS[ceiling])
+}
+
 fn pick_tier(explicit: Option<&str>, task: &str) -> (String, &'static str) {
     if let Some(t) = explicit {
         return (t.to_string(), "explicit");
@@ -479,9 +499,11 @@ fn delegate(
     if task.trim().chars().count() < MIN_TASK {
         return Err("Task too short to run unattended: say what to change, where, and how to check it.".to_string().into());
     }
-    let (tier, tier_source) = pick_tier(tier, task);
-    let tier = tier.as_str();
-    route(tier, provider, "default")?;
+    let (asked, tier_source) = pick_tier(tier, task);
+    route(&asked, provider, "default")?;
+    let lead = core.lock().thread(parent).and_then(|p| lead_rank(p.provider, &p.model));
+    let capped = cap_tier(&asked, lead, scout);
+    let tier = capped.unwrap_or(&asked);
     let key = key.map(|key| (parent.to_string(), key.to_string()));
     let repo = {
         let st = core.lock();
@@ -570,6 +592,10 @@ fn delegate(
         });
         let mut meta = json!({"tier_source": tier_source});
         let mut notices: Vec<String> = redirect.into_iter().collect();
+        if capped.is_some() {
+            notices.push(format!("Ran this worker at {tier}, not {asked}: workers stay at or below your own model (a scout may go one tier higher)."));
+            meta["tier_capped"] = json!({"asked": asked, "ran": tier});
+        }
         if !found.is_empty() {
             meta["pack_files"] = json!(found.iter().map(|f| &f.0).collect::<Vec<_>>());
             coordination.packs.lock().unwrap().insert(child.clone(), found.iter().map(|f| f.0.clone()).collect());
@@ -1466,6 +1492,22 @@ mod tests {
         }
         assert_eq!(pick_tier(Some("large"), "Rename foo in src/a.rs"), ("large".to_string(), "explicit"));
         assert_eq!(pick_tier(Some("huge"), "x"), ("huge".to_string(), "explicit"), "validation stays in route");
+    }
+
+    #[test]
+    fn workers_stay_at_or_below_the_lead_model() {
+        use Provider::*;
+        assert_eq!(lead_rank(Claude, "claude-sonnet-5-5"), Some(1));
+        assert_eq!(lead_rank(Claude, "claude-opus-5-5[1m]"), Some(2));
+        assert_eq!((lead_rank(Claude, "claude-fable-5-2"), lead_rank(Claude, "haiku")), (Some(2), Some(0)));
+        assert_eq!((lead_rank(Claude, "default"), lead_rank(Codex, "default")), (None, None));
+        assert_eq!(lead_rank(Codex, "astra-1"), Some(2));
+        let sonnet = Some(1);
+        assert_eq!(cap_tier("large", sonnet, false), Some("medium"), "a Sonnet lead gets no Opus worker");
+        assert_eq!(cap_tier("large", sonnet, true), None, "a read-only scout may advise one tier up");
+        assert_eq!(cap_tier("medium", sonnet, false), None);
+        assert_eq!(cap_tier("large", Some(0), true), Some("medium"));
+        assert_eq!(cap_tier("large", None, false), None, "unknown lead model: no cap");
     }
 
     #[test]
