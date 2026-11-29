@@ -1,5 +1,6 @@
 use super::*;
 use crate::skills;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -74,6 +75,45 @@ fn token(draft: &str, cursor: usize) -> Option<(char, usize, String)> {
     Some((trigger, start, before[start + 1..].iter().collect()))
 }
 
+fn skill_spans(text: &str, names: &HashSet<&str>, allow_leading: bool) -> Vec<(Range<usize>, bool)> {
+    let words = text.trim_start();
+    let first = text.len() - words.len();
+    let mut spans = Vec::new();
+    let mut plain_start = 0;
+    let mut start = first;
+    for part in words.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end();
+        if let Some(name) = word.strip_prefix('/')
+            && !name.is_empty()
+            && (names.contains(name)
+                || allow_leading && start == first && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':')))
+        {
+            let end = start + word.len();
+            if plain_start < start {
+                spans.push((plain_start..start, false));
+            }
+            spans.push((start..end, true));
+            plain_start = end;
+        }
+        start += part.len();
+    }
+    if plain_start < text.len() || spans.is_empty() {
+        spans.push((plain_start..text.len(), false));
+    }
+    spans
+}
+
+pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: bool, ink: Color32, width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width;
+    let font = writing(15.0);
+    for (range, is_skill) in skill_spans(text, names, allow_leading) {
+        let color = if is_skill { p().agent } else { ink };
+        job.append(&text[range], 0.0, egui::TextFormat::simple(font.clone(), color));
+    }
+    job
+}
+
 fn skill_rows(list: &[skills::Skill], q: &str) -> Vec<Hit> {
     let mut v: Vec<(u8, &skills::Skill)> = list.iter().filter_map(|s| Some((skills::rank(&s.name, q)?, s))).collect();
     v.sort_by_key(|(r, s)| (*r, s.name.len()));
@@ -112,7 +152,7 @@ fn file_reference(path: &str) -> String {
 
 impl App {
     /// Directory and provider the menus read for this thread, or for the new thread being drafted.
-    fn menu_scope(&self, t: Option<&Thread>) -> (String, Provider) {
+    pub(super) fn menu_scope(&self, t: Option<&Thread>) -> (String, Provider) {
         let st = self.core.lock();
         match t {
             Some(t) => (thread_dir(&st, t), t.provider),
@@ -125,7 +165,7 @@ impl App {
     }
 
     /// The popup for the `/` or `@` word at the cursor, unless it was dismissed or nothing matches.
-    fn menu(&self, ui: &Ui, t: Option<&Thread>, edit_id: egui::Id) -> Option<Menu> {
+    fn menu(&self, ui: &Ui, root: &str, skills: &[skills::Skill], edit_id: egui::Id) -> Option<Menu> {
         let dismissed = egui::Id::new("composer-menu-dismissed");
         let end = self.cursor(ui.ctx(), edit_id);
         let Some((trigger, start, query)) = token(&self.draft, end) else {
@@ -135,15 +175,13 @@ impl App {
         if ui.data(|d| d.get_temp::<usize>(dismissed)) == Some(start) {
             return None;
         }
-        let (root, provider) = self.menu_scope(t);
         let q = query.to_lowercase();
-        let ctx = ui.ctx().clone();
-        let wake = move || ctx.request_repaint();
         let rows = if trigger == '/' {
-            skill_rows(&skills::cached(&root, provider, wake), &q)
+            skill_rows(skills, &q)
         } else {
-            let dir = root.clone();
-            let files = FILES.get(&root, move || crate::graph::files(&dir), wake);
+            let dir = root.to_owned();
+            let ctx = ui.ctx().clone();
+            let files = FILES.get(root, move || crate::graph::files(&dir), move || ctx.request_repaint());
             // Filtering every indexed path is the costly part, so it is redone only when the query or the list changes.
             let (memo, key) = (egui::Id::new("composer-menu-memo"), format!("{q}\0{root}\0{:p}", Arc::as_ptr(&files)));
             match ui.data(|d| d.get_temp::<(String, Vec<Hit>)>(memo)).filter(|m| m.0 == key) {
@@ -302,7 +340,10 @@ impl App {
                 }
                 let focused = ui.memory(|m| m.has_focus(edit_id));
                 let had_text_escape = self.escape_text_edit == Some(edit_id);
-                if let Some(m) = (focused || had_text_escape).then(|| self.menu(ui, t, edit_id)).flatten() {
+                let (root, provider) = self.menu_scope(t);
+                let ctx = ui.ctx().clone();
+                let skills = skills::cached(&root, provider, move || ctx.request_repaint());
+                if let Some(m) = (focused || had_text_escape).then(|| self.menu(ui, &root, &skills, edit_id)).flatten() {
                     let (up, down, pick, esc) = ui.input_mut(|i| {
                         (
                             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
@@ -339,10 +380,17 @@ impl App {
                     self.prompt_history(ui, t, edit_id);
                 }
                 self.image_chips(ui);
+                let names = skills.iter().map(|skill| skill.name.as_str()).collect();
+                let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
+                    let mut job = skill_layout(buf.as_str(), &names, false, p().text, width);
+                    job.keep_trailing_whitespace = true;
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
                     .hint_text(RichText::new("Describe the task").font(writing(15.0)).color(p().faint))
                     .font(writing(15.0))
+                    .layouter(&mut layouter)
                     .desired_rows(2)
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY);
@@ -351,7 +399,7 @@ impl App {
                 egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit));
                 self.dropped(ui, t, edit_id);
                 self.pasted(ui, t, edit_id);
-                shown = focused.then(|| self.menu(ui, t, edit_id)).flatten();
+                shown = focused.then(|| self.menu(ui, &root, &skills, edit_id)).flatten();
                 if queue_on_enter {
                     self.send();
                 }
@@ -705,6 +753,26 @@ mod tests {
         assert_eq!(token("a/b", 3), None);
         assert_eq!(token("/compact next", 13), None);
         assert_eq!(token("héy @é", 6), Some(('@', 4, "é".into())));
+    }
+
+    #[test]
+    fn skill_spans_matches_whole_words_at_the_start_and_later() {
+        let names = HashSet::from(["compact", "plugin:review"]);
+        assert_eq!(skill_spans("/compact go", &names, false), vec![(0..8, true), (8..11, false)]);
+        assert_eq!(
+            skill_spans("é /plugin:review\n/compact", &names, false),
+            vec![(0..3, false), (3..17, true), (17..18, false), (18..26, true)]
+        );
+        assert_eq!(skill_spans("/retired /other", &names, true), vec![(0..8, true), (8..15, false)]);
+        assert_eq!(skill_spans("/retired /other", &names, false), vec![(0..15, false)]);
+    }
+
+    #[test]
+    fn skill_spans_keeps_paths_and_urls_plain() {
+        let names = HashSet::from(["usr", "compact"]);
+        for text in ["/usr/bin", "/compact/file", "https://example.com/compact", "//example.com/compact"] {
+            assert_eq!(skill_spans(text, &names, true), vec![(0..text.len(), false)]);
+        }
     }
 
     #[test]

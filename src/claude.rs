@@ -1,7 +1,7 @@
 use crate::core::{Core, TurnEnd, kill_group, spawn, with_stderr};
 use crate::state::*;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::ChildStdin;
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,35 @@ pub struct Proc {
     /// Text item currently being streamed, if any.
     streaming: Mutex<Option<String>>,
     turn: Mutex<ProcTurn>,
+    background: Mutex<BackgroundTasks>,
+}
+
+#[derive(Default)]
+struct BackgroundTasks {
+    // Tool-use ID -> task ID, once Claude reports it.
+    running: HashMap<String, Option<String>>,
+    finished: HashSet<String>,
+}
+
+impl BackgroundTasks {
+    fn end(&mut self, task: Option<&str>, tool: Option<&str>) -> bool {
+        if task.is_some_and(|id| self.finished.contains(id)) {
+            return false;
+        }
+        let key = if let Some(tool) = tool {
+            Some(tool.to_owned())
+        } else {
+            self.running.iter().find(|(_, id)| task.is_some() && id.as_deref() == task)
+                // shortcut: older messages can lack correlation IDs, use explicit IDs when the stream supplies them.
+                .or_else(|| self.running.iter().find(|(_, id)| id.is_none()))
+                .map(|(key, _)| key.clone())
+        };
+        let Some(id) = key.and_then(|key| self.running.remove(&key)) else { return false };
+        if let Some(id) = id.or_else(|| task.map(str::to_owned)) {
+            self.finished.insert(id);
+        }
+        true
+    }
 }
 
 #[derive(Default)]
@@ -32,6 +61,10 @@ struct ProcTurn {
 }
 
 impl Proc {
+    pub(crate) fn background_task_count(&self) -> usize {
+        self.background.lock().unwrap().running.len()
+    }
+
     fn write(&self, v: &Value) -> Result<(), String> {
         write_line(&mut self.stdin.lock().unwrap_or_else(|e| e.into_inner()), v)
     }
@@ -150,6 +183,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         last_used: Mutex::new(Instant::now()),
         streaming: Mutex::new(None),
         turn: Mutex::new(ProcTurn { number: turn, ..ProcTurn::default() }),
+        background: Mutex::default(),
     });
     let registered = {
         let st = core.lock();
@@ -350,16 +384,26 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
         let active = proc.turn.lock().unwrap();
         (active.number, active.ready)
     };
-    if !ready && v["type"] != "system" {
-        return;
-    }
-    if !core.lock().thread(id).is_some_and(|t| t.active_turn(turn)) {
+    let active = (ready || v["type"] == "system") && core.lock().thread(id).is_some_and(|t| t.active_turn(turn));
+    if !active && !matches!(v["type"].as_str(), Some("user" | "system")) {
         return;
     }
     for ev in events(v) {
         match ev {
+            Ev::BackgroundEnded { task, tool } => {
+                let changed = proc.background.lock().unwrap().end(task.as_deref(), tool.as_deref());
+                if changed {
+                    core.update(|_| ());
+                }
+            }
+            _ if !active => continue,
             Ev::Session(s) => {
-                if core.edit_turn(id, turn, |t| t.session = Some(s)) {
+                if core.edit_turn(id, turn, |t| {
+                    if t.session.as_ref() != Some(&s) {
+                        *proc.background.lock().unwrap() = BackgroundTasks::default();
+                    }
+                    t.session = Some(s);
+                }) {
                     core.checkpoint(id);
                 }
             }
@@ -391,6 +435,12 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Thinking, text)));
             }
             Ev::ToolUse { id: tid, name, input } => {
+                if name == "Monitor" || (name == "Bash" && input["run_in_background"] == true) {
+                    proc.background.lock().unwrap().running.entry(tid.clone()).or_default();
+                } else if matches!(name.as_str(), "KillShell" | "TaskStop") {
+                    let task = input["task_id"].as_str().or(input["shell_id"].as_str());
+                    proc.background.lock().unwrap().end(task, None);
+                }
                 if let Some(path) = edited_path(&name, &input) {
                     proc.turn.lock().unwrap().edits.insert(tid.clone(), path);
                 }
@@ -403,6 +453,18 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 });
             }
             Ev::ToolResult { id: tid, output, error } => {
+                {
+                    let mut background = proc.background.lock().unwrap();
+                    let result = &v["tool_use_result"];
+                    let task = result["backgroundTaskId"].as_str().or(result["taskId"].as_str());
+                    if error || task.is_some_and(|id| background.finished.contains(id)) {
+                        background.running.remove(&tid);
+                    } else if let Some(task) = task
+                        && let Some(id) = background.running.get_mut(&tid)
+                    {
+                        *id = Some(task.to_owned());
+                    }
+                }
                 let edited = proc.turn.lock().unwrap().edits.remove(&tid);
                 if let Some(path) = edited.filter(|_| !error) {
                     core.record_touched(id, turn, &[path]);
@@ -527,6 +589,7 @@ pub enum Ev {
     Thinking(String),
     ToolUse { id: String, name: String, input: Value },
     ToolResult { id: String, output: String, error: bool },
+    BackgroundEnded { task: Option<String>, tool: Option<String> },
     Permission { request: String, name: String, input: Value },
     Usage { input: u64, cached: u64, output: u64 },
     ContextTokens(u64),
@@ -546,11 +609,30 @@ fn rate_windows(v: &Value) -> Vec<(String, f64, Option<i64>)> {
     }
 }
 
+fn task_notification(text: &str) -> Option<Ev> {
+    let (_, body) = text.split_once("<task-notification>")?;
+    let (body, _) = body.split_once("</task-notification>")?;
+    let tag = |name: &str| {
+        let (_, rest) = body.split_once(format!("<{name}>").as_str())?;
+        let (value, _) = rest.split_once(format!("</{name}>").as_str())?;
+        Some(value.trim())
+    };
+    matches!(tag("status"), Some("completed" | "failed" | "killed" | "stopped")).then(|| Ev::BackgroundEnded {
+        task: tag("task-id").map(str::to_owned),
+        tool: tag("tool-use-id").map(str::to_owned),
+    })
+}
+
 /// Normalize one stream-json line into zero or more events.
 pub fn events(v: &Value) -> Vec<Ev> {
     let s = |p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_string);
     match v["type"].as_str() {
         Some("system") if v["subtype"] == "init" => s("/session_id").map(Ev::Session).into_iter().collect(),
+        Some("system") if v["subtype"] == "task_notification"
+            && matches!(v["status"].as_str(), Some("completed" | "failed" | "killed" | "stopped")) =>
+        {
+            vec![Ev::BackgroundEnded { task: s("/task_id"), tool: s("/tool_use_id") }]
+        }
         Some("system") if v["subtype"] == "compact_boundary" => {
             let meta = &v["compact_metadata"];
             match (meta["pre_tokens"].as_u64(), meta["post_tokens"].as_u64()) {
@@ -589,11 +671,17 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 }))
                 .collect()
         }
+        Some("user") if v["message"]["content"].is_string() => {
+            v["message"]["content"].as_str().and_then(task_notification).into_iter().collect()
+        }
         Some("user") => v["message"]["content"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|b| {
+                if b["type"] == "text" {
+                    return task_notification(b["text"].as_str()?);
+                }
                 if b["type"] != "tool_result" {
                     return None;
                 }
@@ -811,6 +899,7 @@ mod tests {
             last_used: Mutex::new(Instant::now()),
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, interrupt: Some("stop".into()), ..ProcTurn::default() }),
+            background: Mutex::default(),
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| {
@@ -927,6 +1016,7 @@ mod tests {
             last_used: Mutex::new(Instant::now()),
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
+            background: Mutex::default(),
         };
         core.edit(&id, |t| {
             t.provider = Provider::Claude;
@@ -1040,6 +1130,7 @@ mod tests {
             last_used: Mutex::new(Instant::now()),
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready, ..ProcTurn::default() }),
+            background: Mutex::default(),
         });
         core.claude.lock().unwrap().insert(id.into(), proc.clone());
         core.edit(id, |t| {
@@ -1096,6 +1187,52 @@ mod tests {
         }
         assert_eq!(written[1]["response"]["response"]["updatedInput"], ls);
         assert_eq!(written[3]["response"]["response"]["updatedInput"], ask);
+    }
+
+    #[test]
+    fn background_tasks_survive_turn_completion_and_end_once() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (proc, _reader) = live_proc(&core, &id, true);
+        let send = |message: Value, count| {
+            handle(&core, &id, &proc, &message);
+            assert_eq!(proc.background_task_count(), count, "{message}");
+        };
+        let tool = |id, name, input: Value| {
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}})
+        };
+        let notification = |task, status| {
+            let text = format!("<task-notification><task-id>{task}</task-id><status>{status}</status></task-notification>");
+            json!({"type": "user", "message": {"content": [{"type": "text", "text": text}]}})
+        };
+        core.set_focus(Some(&id));
+        send(json!({"type": "system", "subtype": "init", "session_id": "first"}), 0);
+        send(tool("foreground", "Bash", json!({"run_in_background": false})), 0);
+        send(tool("bash", "Bash", json!({"run_in_background": true})), 1);
+        send(tool("monitor", "Monitor", json!({})), 2);
+        send(tool("denied", "Monitor", json!({})), 3);
+        send(json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "denied", "is_error": true, "content": "Denied"}
+        ]}}), 2);
+        send(json!({"type": "user", "tool_use_result": {"taskId": "watch"}, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "monitor", "content": "Monitor started"}
+        ]}}), 2);
+        send(tool("stop", "TaskStop", json!({"task_id": "watch"})), 1);
+        send(notification("watch", "killed"), 1);
+        send(json!({"type": "result", "subtype": "success"}), 1);
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Idle);
+        send(notification("shell", "running"), 1);
+        send(notification("shell", "completed"), 0);
+        send(notification("shell", "completed"), 0);
+
+        core.edit(&id, |t| t.status = Status::Running);
+        proc.turn.lock().unwrap().ready = true;
+        send(tool("shell2", "Bash", json!({"run_in_background": true})), 1);
+        send(tool("kill", "KillShell", json!({"shell_id": "shell2"})), 0);
+        send(tool("watch2", "Monitor", json!({})), 1);
+        send(json!({"type": "system", "subtype": "task_notification", "status": "failed", "tool_use_id": "watch2"}), 0);
+        send(tool("watch3", "Monitor", json!({})), 1);
+        send(json!({"type": "system", "subtype": "init", "session_id": "second"}), 0);
     }
 
     #[test]

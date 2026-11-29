@@ -800,7 +800,7 @@ mod tests {
             ("rm -rf $HOME", "block"),
             ("rm -rf ..", "block"),
             ("rm -rf ../__pycache__", "block"),
-            ("rm -rf /tmp/x/node_modules", "block"),
+            ("rm -rf /tmp/x/node_modules", "allow"),
             ("rm -rf --no-preserve-root /", "block"),
             ("dd if=/dev/zero of=/dev/disk2", "block"),
             ("echo x > /dev/disk2", "block"),

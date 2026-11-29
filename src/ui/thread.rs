@@ -142,6 +142,13 @@ impl App {
                 }
             });
         let viewport = scroll.inner_rect;
+        // Stick-to-bottom and clamping move the offset after this frame was drawn at the old one; when the content
+        // changed size, draw once more, or a shrink leaves the view blank until the next input.
+        let size_id = ui.make_persistent_id(("transcript-size", thread_id));
+        if ui.data(|d| d.get_temp::<f32>(size_id)) != Some(scroll.content_size.y) {
+            ui.data_mut(|d| d.insert_temp(size_id, scroll.content_size.y));
+            ui.ctx().request_repaint();
+        }
         if thread.is_some() && viewport.height() >= 36.0 && scroll.content_size.y - viewport.height() - scroll.state.offset.y > 2.0 {
             let size = egui::vec2(viewport.width().min(126.0), 26.0);
             let rect = egui::Rect::from_center_size(viewport.center_bottom() - egui::vec2(0.0, 22.0), size);
@@ -347,9 +354,14 @@ impl App {
         if rows.width != width {
             rows.width = width;
             rows.by_id.clear();
+            rows.guessed.clear();
         }
         let view = ui.clip_rect();
         let known = rows.known;
+        let (root, provider) = self.menu_scope(Some(t));
+        let ctx = ui.ctx().clone();
+        let skills = crate::skills::cached(&root, provider, move || ctx.request_repaint());
+        let names = skills.iter().map(|skill| skill.name.as_str()).collect();
         let (mut index, mut skipped, mut above) = (0, 0.0_f32, 0.0_f32);
         // Hidden thinking is dropped first so it neither leaves a gap nor splits a run of tool calls.
         let shown: Vec<&Item> = t.items.iter().filter(|i| self.details || i.kind != Kind::Thinking).collect();
@@ -357,8 +369,7 @@ impl App {
             let item = run[0];
             let first = index;
             index += run.len();
-            let guess = if rows.n == 0 { 72.0 } else { rows.avg };
-            let estimate = rows.by_id.get(&item.id).copied().unwrap_or(guess);
+            let estimate = rows.estimate(&item.id);
             let top = ui.cursor().min.y + skipped;
             if top + estimate < view.top() - view.height() || top > view.bottom() + view.height() {
                 skipped += estimate;
@@ -372,7 +383,8 @@ impl App {
             match &item.kind {
                 Kind::User => {
                     let width = (ui.available_width() * 0.86 - 24.0).max(0.0);
-                    let galley = ui.painter().layout(item.text.clone(), writing(15.0), arrive(ui, item, p().text, old), width);
+                    let ink = arrive(ui, item, p().text, old);
+                    let galley = ui.painter().layout_job(composer::skill_layout(&item.text, &names, true, ink, width));
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                             let steered = item.detail == crate::core::STEER_DETAIL;
@@ -473,14 +485,7 @@ impl App {
             if (height - estimate).abs() > 0.5 {
                 ui.ctx().request_repaint();
             }
-            match rows.by_id.get_mut(&item.id) {
-                Some(h) => *h = height,
-                None => {
-                    rows.by_id.insert(item.id.clone(), height);
-                    rows.n += 1;
-                    rows.avg += (height - rows.avg) / rows.n as f32;
-                }
-            }
+            rows.measure(&item.id, height);
         }
         if skipped > 0.0 {
             ui.add_space(skipped);
@@ -491,9 +496,7 @@ impl App {
         }
         rows.known = shown.len();
         ui.data_mut(|d| d.insert_temp(cache_id, rows));
-        if t.busy() {
-            self.working_row(ui, t);
-        }
+        self.working_row(ui, t);
     }
 
     fn toggle_expanded(&mut self, key: &str, clicked: bool) -> bool {
@@ -553,6 +556,15 @@ impl App {
     }
 
     fn working_row(&self, ui: &mut Ui, t: &Thread) {
+        let tasks = if t.provider == Provider::Claude {
+            self.core.claude.lock().unwrap().get(&t.id).map_or(0, |proc| proc.background_task_count())
+        } else {
+            0
+        };
+        if !t.busy() && tasks == 0 {
+            return;
+        }
+        let background = || format!("{tasks} background task{}", if tasks == 1 { "" } else { "s" });
         let tool = t.items.iter().rev().take_while(|i| i.kind != Kind::User).find(|i| i.kind == Kind::Tool && !i.done);
         let tool_id = tool.map(|i| i.id.as_str());
         let timer = ui.make_persistent_id(("working-timer", &t.id));
@@ -567,7 +579,9 @@ impl App {
             d.insert_temp(timer, (t.turn, tool_id.map(str::to_owned), start));
             start
         });
-        let step = if let Some(tool) = tool {
+        let step = if !t.busy() {
+            format!("Waiting on {}", background())
+        } else if let Some(tool) = tool {
             working_step(tool.text.lines().next().unwrap_or(""))
         } else {
             match t.status {
@@ -592,6 +606,9 @@ impl App {
             }
             if !t.queue.is_empty() {
                 parts.push(format!("{} queued", t.queue.len()));
+            }
+            if t.busy() && tasks > 0 {
+                parts.push(background());
             }
             let label = parts.join(" · ");
             ui.add(egui::Label::new(RichText::new(label).color(p().faint)).wrap());
@@ -845,6 +862,31 @@ struct RowHeights {
     n: u32,
     avg: f32,
     by_id: std::collections::HashMap<String, f32>,
+    /// An unmeasured row keeps its first guess. Following the moving mean, every new row would resize all the
+    /// skipped space above the viewport at once and push the transcript off screen.
+    guessed: std::collections::HashMap<String, f32>,
+}
+
+impl RowHeights {
+    fn estimate(&mut self, id: &str) -> f32 {
+        if let Some(&h) = self.by_id.get(id).or_else(|| self.guessed.get(id)) {
+            return h;
+        }
+        let guess = if self.n == 0 { 72.0 } else { self.avg };
+        self.guessed.insert(id.to_owned(), guess);
+        guess
+    }
+
+    fn measure(&mut self, id: &str, height: f32) {
+        match self.by_id.get_mut(id) {
+            Some(h) => *h = height,
+            None => {
+                self.by_id.insert(id.to_owned(), height);
+                self.n += 1;
+                self.avg += (height - self.avg) / self.n as f32;
+            }
+        }
+    }
 }
 
 /// Fades a new item from muted ink to its resting colour over 600 ms.
@@ -926,6 +968,22 @@ mod tests {
         assert_eq!(home_summary(12, 3), "12 agents running. Three need you.");
         assert_eq!(tool_path("Read /a/b.rs").as_deref(), Some("/a/b.rs"));
         assert_eq!(tool_path("$ ls /a"), None);
+    }
+
+    #[test]
+    fn skipped_rows_keep_their_height_when_new_rows_are_measured() {
+        let mut rows = RowHeights::default();
+        let skipped = |rows: &mut RowHeights| (0..300).map(|i| rows.estimate(&format!("old{i}"))).sum::<f32>();
+        rows.measure("reply", 400.0);
+        let before = skipped(&mut rows);
+        // A short sent message and a long reply move the mean; the 300 rows skipped above the viewport must not move.
+        rows.measure("sent", 40.0);
+        rows.measure("reply2", 900.0);
+        assert_eq!(skipped(&mut rows), before);
+        assert_eq!(rows.estimate("reply"), 400.0);
+        rows.measure("old7", 50.0);
+        assert_eq!(rows.estimate("old7"), 50.0);
+        assert!((rows.estimate("new") - 347.5).abs() < 0.01);
     }
 
     #[test]
