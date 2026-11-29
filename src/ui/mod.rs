@@ -79,6 +79,11 @@ pub struct App {
     /// ⌃O: thinking rows and expanded tool output. Per session, not a setting.
     details: bool,
     draft: String,
+    /// Unsent drafts of the other threads (`None` is the new-thread composer); `draft` belongs to `draft_owner`.
+    drafts: HashMap<Option<String>, String>,
+    draft_owner: Option<String>,
+    /// Large pastes shown as chips in the draft, chip text to full text; expanded on send.
+    pastes: HashMap<String, String>,
     provider: Provider,
     model: String,
     effort: String,
@@ -157,11 +162,14 @@ impl App {
             core,
             _lock: lock,
             project,
+            draft_owner: thread.clone(),
             thread,
             composing: false,
             worktree: false,
             details: false,
             draft: String::new(),
+            drafts: Default::default(),
+            pastes: Default::default(),
             provider: settings.provider(),
             model: settings.model.clone(),
             effort: settings.effort.clone(),
@@ -240,15 +248,32 @@ impl App {
     fn new_thread(&mut self) {
         self.thread = None;
         self.composing = true;
-        self.draft.clear();
         self.focus_composer = true;
+    }
+
+    /// Drafts follow their thread: the text of the thread just left is kept, the one shown now comes back.
+    fn sync_draft(&mut self) {
+        if self.thread == self.draft_owner {
+            return;
+        }
+        let text = std::mem::take(&mut self.draft);
+        if !text.is_empty() {
+            self.drafts.insert(self.draft_owner.take(), text);
+        }
+        self.draft = self.drafts.remove(&self.thread).unwrap_or_default();
+        self.draft_owner = self.thread.clone();
+    }
+
+    fn clear_draft(&mut self) {
+        let draft = std::mem::take(&mut self.draft);
+        self.pastes.retain(|chip, _| !draft.contains(chip.as_str()));
     }
 
     fn send(&mut self) {
         if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return;
         }
-        let text = self.draft.trim().to_string();
+        let text = composer::expand_pastes(self.draft.trim(), &self.pastes);
         if text.is_empty() && !composer::has_images() {
             return;
         }
@@ -263,7 +288,7 @@ impl App {
                 Some(id) => self.leo_command(&id, name, arg.trim()),
                 None => self.toast("Start a thread first, then use /".to_string() + name),
             }
-            self.draft.clear();
+            self.clear_draft();
             return;
         }
         let fresh = self.thread.is_none();
@@ -297,7 +322,7 @@ impl App {
         } else {
             self.core.send_with(&id, &text, images);
         }
-        self.draft.clear();
+        self.clear_draft();
         self.focus_composer = true;
     }
 
@@ -321,11 +346,11 @@ impl App {
             self.send();
             return;
         }
-        let text = self.draft.trim().to_string();
+        let text = composer::expand_pastes(self.draft.trim(), &self.pastes);
         let Some(id) = self.thread.clone().filter(|_| !text.is_empty()) else { return };
         match self.core.steer(&id, &text) {
             Ok(()) => {
-                self.draft.clear();
+                self.clear_draft();
                 self.focus_composer = true;
             }
             Err(e) => self.toast(e),
@@ -666,6 +691,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let theme = self.core.lock().settings.theme.clone();
         crate::theme::follow_system(&ctx, &theme);
+        self.sync_draft();
         let was_settings = self.show_settings;
         let stop_shortcut = self.shortcuts(ui);
         self.palette_ui(&ctx);
@@ -710,6 +736,9 @@ impl eframe::App for App {
             self.shortcuts_overlay(&ctx);
         }
         self.draw_toasts(&ctx);
+        if self.thread != self.draft_owner {
+            ctx.request_repaint();
+        }
         if self.show_changes != was_changes {
             ctx.request_repaint();
         }

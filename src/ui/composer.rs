@@ -19,6 +19,31 @@ fn images() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// "[Pasted 1,234 lines]", numbered when that text is already a chip in the draft.
+fn paste_chip(text: &str, taken: &HashMap<String, String>) -> String {
+    let (count, unit) = match text.lines().count() {
+        1 => (text.chars().count(), "characters"),
+        lines => (lines, "lines"),
+    };
+    let digits = count.to_string();
+    let mut grouped = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    (1..)
+        .map(|k| if k == 1 { format!("[Pasted {grouped} {unit}]") } else { format!("[Pasted {grouped} {unit} #{k}]") })
+        .find(|chip| !taken.contains_key(chip))
+        .unwrap_or_default()
+}
+
+/// The draft as sent: every chip replaced by the text that was pasted.
+pub(super) fn expand_pastes(text: &str, pastes: &HashMap<String, String>) -> String {
+    pastes.iter().fold(text.to_string(), |text, (chip, full)| text.replace(chip.as_str(), full))
+}
+
 pub(super) fn draft_id() -> egui::Id {
     egui::Id::new("composer-draft")
 }
@@ -389,6 +414,19 @@ impl App {
                     job.keep_trailing_whitespace = true;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
+                // A big paste becomes a chip in the draft; the full text comes back on send.
+                if !terminal_focused && ui.memory(|m| m.focused().is_none_or(|f| f == edit_id)) {
+                    ui.input_mut(|i| {
+                        for event in &mut i.events {
+                            if let egui::Event::Paste(text) = event
+                                && (text.chars().count() > 2000 || text.lines().count() > 40)
+                            {
+                                let chip = paste_chip(text, &self.pastes);
+                                self.pastes.insert(chip.clone(), std::mem::replace(text, chip));
+                            }
+                        }
+                    });
+                }
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
                     .hint_text(RichText::new("Describe the task").font(writing(15.0)).color(p().faint))
@@ -792,6 +830,22 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn big_pastes_become_chips_and_expand_on_send() {
+        let big = "line\n".repeat(1234);
+        let mut pastes = HashMap::new();
+        let first = paste_chip(&big, &pastes);
+        assert_eq!(first, "[Pasted 1,234 lines]");
+        pastes.insert(first.clone(), big.clone());
+        let second = paste_chip(&"x".repeat(2500), &pastes);
+        assert_eq!(second, "[Pasted 2,500 characters]");
+        pastes.insert(second.clone(), "x".repeat(2500));
+        assert_eq!(paste_chip(&big, &pastes), "[Pasted 1,234 lines #2]");
+        let draft = format!("see {first} and {second}");
+        assert_eq!(expand_pastes(&draft, &pastes), format!("see {big} and {}", "x".repeat(2500)));
+        assert_eq!(expand_pastes("[Pasted 1,234 line", &pastes), "[Pasted 1,234 line");
+    }
 
     #[test]
     fn token_is_the_trigger_word_at_the_cursor() {

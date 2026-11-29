@@ -585,9 +585,10 @@ impl App {
                         let caret = if self.expanded.contains(&key) { icon::CARET_DOWN } else { icon::CARET_RIGHT };
                         let button = egui::Button::new((
                             ico(caret).color(p().muted),
-                            RichText::new(format!("{} tool calls", run.len())).font(mono(12.0)).color(p().muted),
+                            RichText::new(activity_summary(t.provider, run)).font(mono(12.0)).color(p().muted),
                         ))
-                        .frame(false);
+                        .frame(false)
+                        .truncate();
                         self.toggle_expanded(&key, ui.add(button).clicked())
                     };
                     if open || self.details {
@@ -1189,6 +1190,32 @@ fn working_step(summary: &str) -> String {
     if argument.is_empty() { verb.into() } else { format!("{verb} {argument}") }
 }
 
+/// One line for a folded run of tool rows, e.g. "Read 4 files, edited 2, ran 3 commands, 1 failed".
+fn activity_summary(provider: Provider, run: &[&Item]) -> String {
+    let (mut read, mut searched, mut edited, mut ran, mut other, mut failed) = (0, 0, 0, 0, 0, 0);
+    for item in run {
+        match item.text.split(' ').next().unwrap_or("") {
+            "Read" | "NotebookRead" => read += 1,
+            "Grep" | "Glob" | "Search" | "ToolSearch" | "WebSearch" => searched += 1,
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => edited += 1,
+            "$" | "Bash" => ran += 1,
+            _ => other += 1,
+        }
+        failed += usize::from(tool_failed(provider, item));
+    }
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let parts = [
+        (read, format!("read {read} file{}", s(read))),
+        (searched, format!("searched {searched}")),
+        (edited, format!("edited {edited}")),
+        (ran, format!("ran {ran} command{}", s(ran))),
+        (other, format!("used {other} other tool{}", s(other))),
+        (failed, format!("{failed} failed")),
+    ];
+    let line = parts.into_iter().filter(|(n, _)| *n > 0).map(|(_, text)| text).collect::<Vec<_>>().join(", ");
+    line[..1].to_uppercase() + &line[1..]
+}
+
 fn tool_failed(provider: Provider, item: &Item) -> bool {
     if !item.done {
         return false;
@@ -1218,6 +1245,19 @@ fn goal_chip(g: &crate::state::Goal, measuring: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_summary_counts() {
+        let tool = |text: &str, detail: &str| {
+            let mut item = Item::new(Kind::Tool, text);
+            (item.done, item.detail) = (true, detail.into());
+            item
+        };
+        let items = [tool("Read a", ""), tool("Read b", ""), tool("Edit c", ""), tool("$ ls", "[tool failed]\nno"), tool("leo.ping", "")];
+        let run: Vec<&Item> = items.iter().collect();
+        assert_eq!(activity_summary(Provider::Claude, &run), "Read 2 files, edited 1, ran 1 command, used 1 other tool, 1 failed");
+        assert_eq!(activity_summary(Provider::Claude, &run[2..3]), "Edited 1");
+    }
 
     #[test]
     fn goal_chip_text() {
