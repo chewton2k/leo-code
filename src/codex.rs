@@ -814,6 +814,12 @@ pub enum Ev {
     Completed { id: String, text: Option<String>, detail: Option<String> },
     /// Files a fileChange item edits.
     Edited(Vec<String>),
+    /// The patch text of a fileChange item.
+    Diff { id: String, diff: String },
+    /// Command output so far.
+    Output { id: String, text: String },
+    /// Reasoning summary text so far.
+    Reasoning { id: String, text: String },
     Compacted,
     Usage { input: u64, cached: u64, output: u64, context: Option<u64>, window: Option<u64> },
     TurnDone { status: String, error: Option<String>, final_text: Option<String> },
@@ -834,10 +840,12 @@ pub fn events(v: &Value) -> Vec<Ev> {
         "item/started" => match item["type"].as_str().unwrap_or_default() {
             "agentMessage" => vec![Ev::Started { id, kind: Kind::Assistant, text: item["text"].as_str().unwrap_or_default().into() }],
             "commandExecution" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("$ {}", command_of(item)) }],
-            "fileChange" => vec![
-                Ev::Started { id, kind: Kind::Tool, text: format!("Edit {}", changed_paths(item)) },
-                Ev::Edited(changed_path_list(item)),
-            ],
+            "fileChange" => {
+                let mut evs = vec![Ev::Started { id: id.clone(), kind: Kind::Tool, text: format!("Edit {}", changed_paths(item)) }];
+                evs.extend(change_diff(&id, item));
+                evs.push(Ev::Edited(changed_path_list(item)));
+                evs
+            }
             "mcpToolCall" => vec![Ev::Started {
                 id,
                 kind: Kind::Tool,
@@ -846,6 +854,12 @@ pub fn events(v: &Value) -> Vec<Ev> {
             "webSearch" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("Search {}", item["query"].as_str().unwrap_or("")) }],
             _ => vec![],
         },
+        "item/commandExecution/outputDelta" => {
+            vec![Ev::Output { id: p["itemId"].as_str().unwrap_or_default().into(), text: p["delta"].as_str().unwrap_or_default().into() }]
+        }
+        "item/reasoning/summaryTextDelta" => {
+            vec![Ev::Reasoning { id: p["itemId"].as_str().unwrap_or_default().into(), text: p["delta"].as_str().unwrap_or_default().into() }]
+        }
         "item/agentMessage/delta" => {
             vec![Ev::Delta { id: p["itemId"].as_str().unwrap_or_default().into(), text: p["delta"].as_str().unwrap_or_default().into() }]
         }
@@ -866,8 +880,12 @@ pub fn events(v: &Value) -> Vec<Ev> {
             }
             "fileChange" | "mcpToolCall" | "webSearch" => {
                 let detail = item.get("result").or(item.get("error")).filter(|r| !r.is_null()).map(|r| r.to_string());
-                let edited = (item["type"] == "fileChange").then(|| Ev::Edited(changed_path_list(item)));
-                std::iter::once(Ev::Completed { id, text: None, detail }).chain(edited).collect()
+                let mut evs = vec![Ev::Completed { id: id.clone(), text: None, detail }];
+                if item["type"] == "fileChange" {
+                    evs.extend(change_diff(&id, item));
+                    evs.push(Ev::Edited(changed_path_list(item)));
+                }
+                evs
             }
             _ => vec![],
         },
@@ -960,18 +978,69 @@ fn changed_path_list(item: &Value) -> Vec<String> {
     item["changes"].as_array().map(|c| c.iter().flat_map(paths).collect()).unwrap_or_default()
 }
 
+/// A fileChange item's patches as one diff; an add or delete carries bare content, shown as all added or removed.
+fn change_diff(id: &str, item: &Value) -> Option<Ev> {
+    let changes = item["changes"].as_array()?;
+    let mut diff = String::new();
+    for c in changes {
+        let Some(text) = c["diff"].as_str().filter(|d| !d.is_empty()) else { continue };
+        if changes.len() > 1 {
+            diff.push_str(&format!("@@ {}\n", c["path"].as_str().unwrap_or_default()));
+        }
+        let sign = match c["kind"]["type"].as_str() {
+            Some("add") => "+ ",
+            Some("delete") => "- ",
+            _ => "",
+        };
+        for line in text.lines() {
+            diff.push_str(sign);
+            diff.push_str(line);
+            diff.push('\n');
+        }
+    }
+    (!diff.is_empty()).then(|| Ev::Diff { id: id.into(), diff: truncate(diff.trim_end(), 8192) })
+}
+
 fn changed_paths(item: &Value) -> String {
     changed_path_list(item).join(", ")
 }
 
 fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
     match ev {
-        Ev::Started { id: item_id, kind, text } => core.edit_turn(id, number, |t| {
-            if t.item_mut(&item_id).is_none() {
+        Ev::Started { id: item_id, kind, text } => core.edit_turn(id, number, |t| match t.item_mut(&item_id) {
+            // A reasoning item streamed live is replaced by its completed summary.
+            Some(i) if i.kind == Kind::Thinking => i.text = text,
+            Some(_) => {}
+            None => {
                 let mut i = Item::new(kind, text);
                 i.id = item_id;
                 i.done = false;
                 t.items.push(i);
+            }
+        }),
+        Ev::Output { id: item_id, text } => core.edit_turn(id, number, |t| {
+            if let Some(i) = t.item_mut(&item_id).filter(|i| !i.done) {
+                i.detail.push_str(&text);
+                if let Some(mut cut) = i.detail.len().checked_sub(8192).filter(|c| *c > 0) {
+                    while !i.detail.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    i.detail.drain(..cut);
+                }
+            }
+        }),
+        Ev::Reasoning { id: item_id, text } => core.edit_turn(id, number, |t| match t.item_mut(&item_id) {
+            Some(i) => i.text.push_str(&text),
+            None => {
+                let mut i = Item::new(Kind::Thinking, text);
+                i.id = item_id;
+                i.done = false;
+                t.items.push(i);
+            }
+        }),
+        Ev::Diff { id: item_id, diff } => core.edit_turn(id, number, |t| {
+            if let Some(i) = t.item_mut(&item_id) {
+                i.diff = diff;
             }
         }),
         Ev::Delta { id: item_id, text } => core.edit_turn(id, number, |t| match t.item_mut(&item_id) {
@@ -1759,6 +1828,68 @@ mod tests {
             apply(&core, &srv, &id, 1, ev);
         }
         assert_eq!(core.lock().thread(&id).unwrap().touched_paths, ["src/a.rs", "src/b.rs"]);
+    }
+
+    #[test]
+    fn file_change_patches_become_a_diff() {
+        let change = |method| {
+            json!({"method": method, "params": {"item": {"type": "fileChange", "id": "f1", "changes": [
+                {"path": "a.rs", "kind": {"type": "update"}, "diff": "@@ -1 +1 @@\n-old\n+new\n"},
+                {"path": "b.rs", "kind": {"type": "add"}, "diff": "hello\nworld"},
+                {"path": "c.rs", "kind": {"type": "delete"}, "diff": ""}]}}})
+        };
+        let diff = "@@ a.rs\n@@ -1 +1 @@\n-old\n+new\n@@ b.rs\n+ hello\n+ world";
+        for method in ["item/started", "item/completed"] {
+            let evs = events(&change(method));
+            assert!(evs.contains(&Ev::Diff { id: "f1".into(), diff: diff.into() }), "{method}: {evs:?}");
+            assert!(matches!(evs.last(), Some(Ev::Edited(p)) if p.len() == 3));
+        }
+        let single = json!({"type": "fileChange", "id": "f2", "changes": [{"path": "a.rs", "kind": {"type": "update"}, "diff": "-x\n+y"}]});
+        assert!(matches!(change_diff("f2", &single), Some(Ev::Diff { diff, .. }) if diff == "-x\n+y"));
+        assert_eq!(change_diff("f3", &json!({"type": "fileChange", "changes": [{"path": "a.rs", "kind": {"type": "update"}}]})), None);
+    }
+
+    #[test]
+    fn streamed_output_and_reasoning_are_replaced_when_the_item_completes() {
+        let delta = |method: &str, item: &str, text: &str| json!({"method": method, "params": {"itemId": item, "delta": text}});
+        assert_eq!(
+            events(&delta("item/commandExecution/outputDelta", "c1", "out")),
+            vec![Ev::Output { id: "c1".into(), text: "out".into() }]
+        );
+        assert_eq!(
+            events(&delta("item/reasoning/summaryTextDelta", "r1", "Plan")),
+            vec![Ev::Reasoning { id: "r1".into(), text: "Plan".into() }]
+        );
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        core.edit(&id, |t| {
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        let run = |v: Value| {
+            for ev in events(&v) {
+                apply(&core, &srv, &id, 1, ev);
+            }
+        };
+        run(json!({"method": "item/started", "params": {"item": {"type": "commandExecution", "id": "c1", "command": "ls"}}}));
+        run(delta("item/commandExecution/outputDelta", "c1", &"é".repeat(5000)));
+        run(delta("item/commandExecution/outputDelta", "c1", "tail"));
+        run(delta("item/reasoning/summaryTextDelta", "r1", "Pla"));
+        run(delta("item/reasoning/summaryTextDelta", "r1", "n"));
+        {
+            let st = core.lock();
+            let items = &st.thread(&id).unwrap().items;
+            assert!(items[0].detail.len() <= 8192 && items[0].detail.ends_with("éétail"));
+            assert_eq!((items[1].kind.clone(), items[1].text.as_str(), items[1].done), (Kind::Thinking, "Plan", false));
+        }
+        run(json!({"method": "item/completed", "params": {"item": {"type": "commandExecution", "id": "c1", "aggregatedOutput": "final", "exitCode": 0}}}));
+        run(json!({"method": "item/completed", "params": {"item": {"type": "reasoning", "id": "r1", "summary": ["Plan it."]}}}));
+        let st = core.lock();
+        let items = &st.thread(&id).unwrap().items;
+        assert_eq!(items.len(), 2);
+        assert_eq!((items[0].detail.as_str(), items[0].done), ("final\nexit 0", true));
+        assert_eq!((items[1].text.as_str(), items[1].done), ("Plan it.", true));
     }
 
     #[test]

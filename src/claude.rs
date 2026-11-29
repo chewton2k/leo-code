@@ -439,8 +439,35 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     None => t.items.push(Item::new(Kind::Assistant, full)),
                 });
             }
+            Ev::ThinkingDelta(d) => {
+                core.edit_turn(id, turn, |t| match t.items.last_mut().filter(|i| i.kind == Kind::Thinking && !i.done) {
+                    Some(i) => i.text.push_str(&d),
+                    None => {
+                        let mut i = Item::new(Kind::Thinking, d);
+                        i.done = false;
+                        t.items.push(i);
+                    }
+                });
+            }
             Ev::Thinking(text) => {
-                core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Thinking, text)));
+                // The final block replaces the live one; blocks finish in the order they started.
+                core.edit_turn(id, turn, |t| match t.items.iter_mut().find(|i| i.kind == Kind::Thinking && !i.done) {
+                    Some(i) => {
+                        i.text = text;
+                        i.done = true;
+                    }
+                    None => t.items.push(Item::new(Kind::Thinking, text)),
+                });
+            }
+            Ev::Preparing { id: tid, name } => {
+                core.edit_turn(id, turn, |t| {
+                    if t.item_mut(&tid).is_none() {
+                        let mut i = Item::new(Kind::Tool, format!("Preparing {name}…"));
+                        i.id = tid;
+                        i.done = false;
+                        t.items.push(i);
+                    }
+                });
             }
             Ev::Plan(steps) => {
                 core.apply_plan(id, turn, |plan| *plan = steps);
@@ -470,12 +497,14 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 if let Some(path) = edited_path(&name, &input) {
                     proc.turn.lock().unwrap().edits.insert(tid.clone(), path);
                 }
-                core.edit_turn(id, turn, |t| {
-                    let mut i = Item::new(Kind::Tool, tool_summary(&name, &input));
-                    i.id = tid;
-                    i.detail = serde_json::to_string_pretty(&input).unwrap_or_default();
-                    i.done = false;
-                    t.items.push(i);
+                let mut i = Item::new(Kind::Tool, tool_summary(&name, &input));
+                i.id = tid.clone();
+                i.detail = serde_json::to_string_pretty(&input).unwrap_or_default();
+                i.diff = edit_diff(&name, &input);
+                i.done = false;
+                core.edit_turn(id, turn, |t| match t.item_mut(&tid) {
+                    Some(old) => *old = i,
+                    None => t.items.push(i),
                 });
             }
             Ev::ToolResult { id: tid, output, error } => {
@@ -616,6 +645,9 @@ pub enum Ev {
     TextDelta(String),
     Text(String),
     Thinking(String),
+    ThinkingDelta(String),
+    /// A tool_use block began streaming; its full `ToolUse` follows.
+    Preparing { id: String, name: String },
     ToolUse { id: String, name: String, input: Value },
     ToolResult { id: String, output: String, error: bool },
     BackgroundEnded { task: Option<String>, tool: Option<String> },
@@ -711,10 +743,20 @@ pub fn events(v: &Value) -> Vec<Ev> {
         }
         Some("stream_event") => {
             let e = &v["event"];
-            if e["type"] == "content_block_delta" && e["delta"]["type"] == "text_delta" {
-                e["delta"]["text"].as_str().map(|t| Ev::TextDelta(t.into())).into_iter().collect()
-            } else {
-                vec![]
+            let block = &e["content_block"];
+            match (e["type"].as_str(), e["delta"]["type"].as_str()) {
+                (Some("content_block_delta"), Some("text_delta")) => e["delta"]["text"].as_str().map(|t| Ev::TextDelta(t.into())).into_iter().collect(),
+                // Empty deltas come from redacted thinking and would only leave a blank row.
+                (Some("content_block_delta"), Some("thinking_delta")) => {
+                    e["delta"]["thinking"].as_str().filter(|t| !t.is_empty()).map(|t| Ev::ThinkingDelta(t.into())).into_iter().collect()
+                }
+                (Some("content_block_start"), _) if block["type"] == "tool_use" && block["name"] != "TodoWrite" => {
+                    match (block["id"].as_str(), block["name"].as_str()) {
+                        (Some(id), Some(name)) => vec![Ev::Preparing { id: id.into(), name: name.into() }],
+                        _ => vec![],
+                    }
+                }
+                _ => vec![],
             }
         }
         Some("assistant") => {
@@ -865,6 +907,27 @@ fn edited_path(name: &str, input: &Value) -> Option<String> {
     input["file_path"].as_str().or(input["notebook_path"].as_str()).map(str::to_string)
 }
 
+/// "- " old lines and "+ " new lines of an Edit, MultiEdit or Write input, for the transcript row.
+fn edit_diff(name: &str, input: &Value) -> String {
+    let mut out = String::new();
+    let mut add = |sign: &str, text: &Value| text.as_str().unwrap_or_default().lines().for_each(|l| out.push_str(&format!("{sign} {l}\n")));
+    match name {
+        "Edit" => {
+            add("-", &input["old_string"]);
+            add("+", &input["new_string"]);
+        }
+        "MultiEdit" => {
+            for e in input["edits"].as_array().into_iter().flatten() {
+                add("-", &e["old_string"]);
+                add("+", &e["new_string"]);
+            }
+        }
+        "Write" => add("+", &input["content"]),
+        _ => {}
+    }
+    truncate(out.trim_end(), 8192)
+}
+
 pub fn tool_summary(name: &str, input: &Value) -> String {
     let field = ["command", "file_path", "path", "pattern", "url", "query", "description"].iter().find_map(|k| input[*k].as_str());
     match field {
@@ -988,6 +1051,61 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, Ev::Permission { name, .. } if name == "Bash")));
         assert!(evs.iter().any(|e| matches!(e, Ev::ToolResult { .. })));
         assert!(matches!(evs.last(), Some(Ev::Result { error: None, text: Some(_) })));
+    }
+
+    #[test]
+    fn edit_inputs_become_short_diffs() {
+        let edit = json!({"old_string": "a\nb", "new_string": "c"});
+        assert_eq!(edit_diff("Edit", &edit), "- a\n- b\n+ c");
+        let multi = json!({"edits": [edit, {"old_string": "x", "new_string": "y"}]});
+        assert_eq!(edit_diff("MultiEdit", &multi), "- a\n- b\n+ c\n- x\n+ y");
+        assert_eq!(edit_diff("Write", &json!({"content": "one\ntwo\n"})), "+ one\n+ two");
+        assert_eq!(edit_diff("Bash", &json!({"command": "ls"})), "");
+        let big = edit_diff("Write", &json!({"content": "x".repeat(20_000)}));
+        assert!(big.len() < 8300 && big.contains("\n… truncated"));
+    }
+
+    #[test]
+    fn streamed_blocks_parse_into_events() {
+        let stream = |event: Value| json!({"type": "stream_event", "event": event});
+        assert_eq!(
+            events(&stream(json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t1", "name": "Edit", "input": {}}}))),
+            vec![Ev::Preparing { id: "t1".into(), name: "Edit".into() }]
+        );
+        let todo = stream(json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t2", "name": "TodoWrite"}}));
+        assert!(events(&todo).is_empty());
+        let thought = |text: &str| stream(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": text}}));
+        assert_eq!(events(&thought("hm")), vec![Ev::ThinkingDelta("hm".into())]);
+        assert!(events(&thought("")).is_empty());
+    }
+
+    #[test]
+    fn streamed_rows_are_replaced_by_the_final_blocks() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (proc, _reader) = live_proc(&core, &id, true);
+        let stream = |event: Value| json!({"type": "stream_event", "event": event});
+        let thought = |text: &str| stream(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": text}}));
+        handle(&core, &id, &proc, &thought("let me "));
+        handle(&core, &id, &proc, &thought("think"));
+        handle(&core, &id, &proc, &stream(json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t1", "name": "Edit"}})));
+        {
+            let st = core.lock();
+            let items = &st.thread(&id).unwrap().items;
+            assert_eq!((items[0].text.as_str(), items[0].done), ("let me think", false));
+            assert_eq!((items[1].text.as_str(), items[1].done), ("Preparing Edit…", false));
+        }
+        let input = json!({"file_path": "/p/a.rs", "old_string": "a", "new_string": "b"});
+        let message = json!({"type": "assistant", "message": {"content": [
+            {"type": "thinking", "thinking": "let me think."},
+            {"type": "tool_use", "id": "t1", "name": "Edit", "input": input}]}});
+        handle(&core, &id, &proc, &message);
+        let st = core.lock();
+        let items = &st.thread(&id).unwrap().items;
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!((items[0].kind.clone(), items[0].text.as_str(), items[0].done), (Kind::Thinking, "let me think.", true));
+        assert_eq!((items[1].text.as_str(), items[1].diff.as_str(), items[1].done), ("Edit /p/a.rs", "- a\n+ b", false));
+        assert!(items[1].detail.contains("old_string"));
     }
 
     #[test]

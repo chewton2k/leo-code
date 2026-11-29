@@ -523,7 +523,9 @@ impl App {
         let color = if tool_failed(provider, item) { p().bad } else { ink };
         let title = RichText::new(item.text.lines().next().unwrap_or("")).font(mono(12.0)).color(ink);
         let button = egui::Button::new((ico(tool_icon(&item.text)).color(color), title)).frame(false).truncate();
-        let has_detail = !item.detail.is_empty();
+        let has_detail = !item.detail.is_empty() || !item.diff.is_empty();
+        // With a diff the input JSON is redundant; the output follows it after a blank line.
+        let output = if item.diff.is_empty() { item.detail.as_str() } else { item.detail.split_once("\n\n").map_or("", |(_, out)| out) };
         let path = tool_path(&item.text);
         // A context menu needs a click sense, even on rows without detail.
         let button = if has_detail || path.is_some() { button } else { button.sense(Sense::hover()) };
@@ -550,9 +552,26 @@ impl App {
         }
         if open && has_detail {
             Frame::new().fill(p().code_bg).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                const DIFF_ROWS: usize = 120;
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for line in item.diff.lines().take(DIFF_ROWS) {
+                        let (fg, bg) = super::changes::diff_colors(line);
+                        Frame::new().fill(bg).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(RichText::new(line).font(mono(12.0)).color(fg)).wrap());
+                        });
+                    }
+                });
+                if let Some(more) = item.diff.lines().count().checked_sub(DIFF_ROWS).filter(|m| *m > 0) {
+                    ui.label(tag(&format!("{more} more lines")));
+                }
+                if output.is_empty() {
+                    return;
+                }
                 let key = format!("tool-output:{}", item.id);
                 let show_all = self.expanded.contains(&key);
-                let mut job = egui::text::LayoutJob::simple(item.detail.clone(), mono(12.0), p().muted, ui.available_width());
+                let mut job = egui::text::LayoutJob::simple(output.to_string(), mono(12.0), p().muted, ui.available_width());
                 if !show_all {
                     job.wrap.max_rows = 12;
                 }
@@ -951,6 +970,7 @@ fn working_step(summary: &str) -> String {
         "WebFetch" => "Fetching",
         "$" | "Bash" => "Running",
         "" => return "Working".into(),
+        "Preparing" => return summary.into(),
         _ => return format!("Calling {summary}"),
     };
     if argument.is_empty() { verb.into() } else { format!("{verb} {argument}") }
