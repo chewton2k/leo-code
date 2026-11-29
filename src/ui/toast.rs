@@ -40,7 +40,11 @@ impl App {
 
     pub(super) fn draw_toasts(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
-        self.toasts.retain(|toast| toast.expires() > now);
+        let current = self.thread.as_ref().filter(|_| self.thread_view_visible());
+        self.toasts.retain(|toast| {
+            toast.expires() > now
+                && !matches!(&toast.action, Some((_, ToastAction::OpenThread(id))) if current == Some(id))
+        });
         if self.toasts.is_empty() {
             return;
         }

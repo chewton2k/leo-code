@@ -365,6 +365,9 @@ pub struct Thread {
     /// Files this thread edited, project-relative where possible; Bash writes are not seen.
     #[serde(default)]
     pub touched_paths: Vec<String>,
+    /// File paths and their before/after Git trees for the Changes panel.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub change_trees: std::collections::BTreeMap<String, (String, String)>,
     /// Read-only worker: no edits, shell limited to readers.
     #[serde(default)]
     pub scout: bool,
@@ -463,6 +466,7 @@ impl Thread {
             context: Default::default(),
             compact_floor: self.compact_floor,
             touched_paths: self.touched_paths.iter().take(50).cloned().collect(),
+            change_trees: Default::default(),
             scout: self.scout,
             routed_note: self.routed_note.clone(),
             resume_at: self.resume_at,
@@ -654,6 +658,10 @@ pub struct Limits {
     pub resets_at: Option<i64>,
 }
 
+pub fn remaining_percent(used: f64) -> f64 {
+    100.0 - used.clamp(0.0, 100.0)
+}
+
 /// Longest `final_text` kept in memory and in `state.json`.
 pub const FINAL_CAP: usize = 16_000;
 
@@ -797,6 +805,7 @@ mod tests {
                 context: Default::default(),
                 compact_floor: 0,
                 touched_paths: vec![],
+                change_trees: Default::default(),
                 scout: false,
                 routed_note: None,
                 resume_at: None,
@@ -843,6 +852,7 @@ mod tests {
                 context: Default::default(),
                 compact_floor: 0,
                 touched_paths: vec![],
+                change_trees: Default::default(),
                 scout: false,
                 routed_note: None,
                 resume_at: None,

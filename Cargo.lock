@@ -1605,6 +1605,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1787,6 +1789,7 @@ dependencies = [
  "egui_commonmark",
  "egui_extras",
  "egui_term",
+ "image",
  "libc",
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",

@@ -165,6 +165,9 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
             settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]});
         }
     }
+    if let Some(command) = crate::compact::hook_command_for("claude-output") {
+        settings["hooks"]["PostToolUse"] = json!([{"matcher": "^Bash$", "hooks": [{"type": "command", "command": command, "timeout": 10}]}]);
+    }
     // Claude refuses a window under 100k; leo's own between-turn check covers lower shares.
     if let Some(at) = prefs.compact_at(t) {
         a.extend(["--autocompact".into(), at.max(100_000).to_string()]);
@@ -1044,9 +1047,15 @@ fn approval_title(name: &str) -> String {
 pub fn start_reaper(core: &Arc<Core>) {
     let weak = Arc::downgrade(core);
     std::thread::spawn(move || {
+        let mut swept = Instant::now();
         loop {
-            std::thread::sleep(Duration::from_secs(60));
+            std::thread::sleep(Duration::from_secs(5));
             let Some(core) = weak.upgrade() else { return };
+            core.resume_due(crate::core::unix_now());
+            if swept.elapsed() < Duration::from_secs(60) {
+                continue;
+            }
+            swept = Instant::now();
             let limit = Duration::from_secs(core.lock().settings.idle_minutes.max(1) * 60);
             let idle: Vec<(String, u32)> = {
                 let st = core.lock();
@@ -1059,7 +1068,6 @@ pub fn start_reaper(core: &Arc<Core>) {
                     .collect()
             };
             core.collect_garbage(Duration::from_secs(300));
-            core.resume_due(crate::core::unix_now());
             core.check_stalls(crate::core::stall_limit());
             crate::codex::reap_idle(&core, limit);
             for (id, pid) in idle {
@@ -1336,6 +1344,7 @@ mod tests {
             context: Default::default(),
             compact_floor: 0,
             touched_paths: vec![],
+            change_trees: Default::default(),
             scout: false,
             routed_note: None,
             resume_at: None,
@@ -1364,8 +1373,18 @@ mod tests {
         assert_eq!(Some(command), crate::compact::hook_command().as_deref());
         assert!(command.starts_with("'/") && command.ends_with("' --leo-hook claude"));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
+        assert!(settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap().ends_with(" --leo-hook claude-output"));
         assert!(settings.get("promptCacheTtl").is_none());
         assert!(settings.get("idleCompaction").is_none());
+    }
+
+    #[test]
+    fn lead_cleans_output_even_when_rtk_is_installed_without_a_user_hook() {
+        let mut lead = worker();
+        lead.parent = None;
+        let a = args(&lead, &Settings::default(), None, None, true);
+        let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
+        assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "^Bash$");
     }
 
     #[test]
@@ -1386,9 +1405,12 @@ mod tests {
         let mut scout = worker();
         scout.scout = true;
         assert_eq!(denied(&scout).as_deref(), Some("Write,Edit,MultiEdit,NotebookEdit"));
-        let a = args(&scout, &Settings::default(), None, None, true);
-        let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
-        assert!(settings.get("hooks").is_none());
+        for rtk in [false, true] {
+            let a = args(&scout, &Settings::default(), None, None, rtk);
+            let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
+            assert!(settings["hooks"].get("PreToolUse").is_none());
+            assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "^Bash$");
+        }
     }
 
     #[test]

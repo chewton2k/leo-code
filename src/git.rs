@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -14,11 +14,17 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct FileChange {
     pub status: char,
     pub path: String,
+    pub renamed_from: Option<String>,
     pub added: usize,
     pub removed: usize,
     pub lines: Vec<String>,
     /// Parallel to `lines`: (old, new) line numbers, 0 when the line has no such side.
     pub nums: Vec<(usize, usize)>,
+}
+
+pub struct ChangeView {
+    pub files: Vec<FileChange>,
+    pub committable: Vec<String>,
 }
 
 fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
@@ -76,8 +82,9 @@ fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path
         command.args(["--no-ext-diff", "--no-textconv"]);
     }
     command.args(args);
-    let output = timed(command, cwd, &format!("git {subcommand}"), limit, (subcommand == "diff").then_some(DIFF_CAP))?;
-    if matches!(subcommand, "status" | "diff-tree") && args.contains(&"-z") {
+    let path_list = matches!(subcommand, "status" | "diff-tree" | "diff") && args.iter().take_while(|&&arg| arg != "--").any(|&arg| arg == "-z");
+    let output = timed(command, cwd, &format!("git {subcommand}"), limit, (subcommand == "diff" && !path_list).then_some(DIFF_CAP))?;
+    if path_list {
         // A lossy path could select a different file.
         return String::from_utf8(output).map_err(|_| format!("git {subcommand} contains a filename that is not UTF-8"));
     }
@@ -158,9 +165,7 @@ pub fn parse_porcelain(s: &str) -> Vec<FileChange> {
     let mut files = Vec::new();
     while let Some(record) = records.next() {
         if let Some((code, path)) = record.split_at_checked(3) {
-            if code.contains(['R', 'C']) {
-                records.next();
-            }
+            let source = if code.contains(['R', 'C']) { records.next() } else { None };
             let status = match code.trim() {
                 "??" => '?',
                 c if c.contains('D') => 'D',
@@ -168,7 +173,8 @@ pub fn parse_porcelain(s: &str) -> Vec<FileChange> {
                 c if c.contains('R') => 'R',
                 _ => 'M',
             };
-            files.push(FileChange { status, path: path.to_string(), added: 0, removed: 0, lines: vec![], nums: vec![] });
+            let renamed_from = source.filter(|_| status == 'R').map(str::to_owned);
+            files.push(FileChange { status, path: path.to_string(), renamed_from, added: 0, removed: 0, lines: vec![], nums: vec![] });
         }
     }
     files
@@ -211,7 +217,7 @@ pub fn parse_diff(s: &str) -> Vec<FileChange> {
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             let path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
-            out.push(FileChange { status: 'M', path, added: 0, removed: 0, lines: vec![], nums: vec![] });
+            out.push(FileChange { status: 'M', path, renamed_from: None, added: 0, removed: 0, lines: vec![], nums: vec![] });
             in_hunk = false;
             continue;
         }
@@ -264,7 +270,9 @@ pub fn commit(cwd: &str, message: &str, paths: &[String]) -> Result<String, Stri
     let mut add = vec!["add", "-A", "--"];
     add.extend(paths.iter().map(String::as_str));
     git(cwd, &add)?;
-    git(cwd, &["commit", "-m", message])?;
+    let mut commit = vec!["commit", "--only", "-m", message, "--"];
+    commit.extend(paths.iter().map(String::as_str));
+    git(cwd, &commit)?;
     git(cwd, &["log", "-1", "--format=%h %s"]).map(|s| s.trim().to_string())
 }
 
@@ -410,6 +418,98 @@ pub fn snapshot(cwd: &str, limit: Duration) -> Result<String, String> {
 /// (tree, unix seconds it was taken) of a stored snapshot; old ones are a bare tree id.
 fn split_snap(snap: &str) -> (&str, Option<i64>) {
     snap.split_once('@').map_or((snap, None), |(tree, at)| (tree, at.parse().ok()))
+}
+
+pub fn edited_paths(cwd: &str, before: &str, after: &str, limit: Duration) -> Result<Vec<String>, String> {
+    tree_changes(cwd, before, after, false, Instant::now() + limit)
+}
+
+/// Saved changes and the subset with pending worktree edits that the Commit button can stage.
+pub fn thread_changes(
+    cwd: &str,
+    recorded: &BTreeMap<String, (String, String)>,
+    base: Option<&str>,
+    touched: &[String],
+) -> Result<ChangeView, String> {
+    let status = git_timed(cwd, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], READ_TIMEOUT)?;
+    let pending: HashSet<_> = parse_porcelain(&status).into_iter().map(|f| f.path).collect();
+    let fallback: Vec<_> = touched.iter().filter(|path| {
+        !recorded.contains_key(*path) && Path::new(path).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+    }).collect();
+    let mut groups: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+    for (path, (before, after)) in recorded {
+        groups.entry((before, after)).or_default().push(path);
+    }
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let base = base.map(|base| split_snap(base).0).filter(|b| is_tree_id(b));
+    let live = if !fallback.is_empty()
+        && let Some(base) = base
+        && git_timed(cwd, &["cat-file", "-e", &format!("{base}^{{tree}}")], left(deadline)).is_ok()
+    {
+        Some(snapshot(cwd, left(deadline))?)
+    } else {
+        None
+    };
+    if let (Some(base), Some(live)) = (base, live.as_deref()) {
+        groups.entry((base, live)).or_default().extend(fallback.iter().map(|s| s.as_str()));
+    }
+    let mut files = Vec::new();
+    let mut committable = Vec::new();
+    for ((before, after), paths) in groups {
+        if before == after || !is_tree_id(before) || !is_tree_id(after) {
+            continue;
+        }
+        let mut args = vec!["diff-tree", "-r", "--no-renames", "--name-status", "-z", before, after, "--"];
+        args.extend(paths.iter().copied());
+        let names = git_timed(cwd, &args, left(deadline))?;
+        let mut args = vec!["diff", "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", before, after, "--"];
+        args.extend(paths);
+        let mut diffs: HashMap<_, _> = parse_diff(&git_timed(cwd, &args, left(deadline))?).into_iter().map(|f| (f.path.clone(), f)).collect();
+        let mut entries = names.split_terminator('\0');
+        let mut check = Vec::new();
+        while let (Some(status), Some(path)) = (entries.next(), entries.next()) {
+            let status = status.chars().next().unwrap_or('M');
+            let mut file = diffs.remove(path).unwrap_or_else(|| FileChange {
+                status, path: path.to_string(), renamed_from: None, added: 0, removed: 0, lines: vec![], nums: vec![],
+            });
+            file.status = status;
+            files.push(file);
+            if pending.contains(path) {
+                if live.as_deref() == Some(after) || (status == 'D'
+                    && std::fs::symlink_metadata(Path::new(cwd).join(path)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+                {
+                    committable.push(path.to_owned());
+                } else if status != 'D' {
+                    check.push(path);
+                }
+            }
+        }
+        if !check.is_empty() {
+            // Compare the displayed versions with the disk, even for paths absent from the real index.
+            let temp = TempIndex::new()?;
+            let index = temp.file();
+            let run = |args: &[&str]| git_timed_at(cwd, args, left(deadline), None, Some(&index));
+            let mut args = vec!["diff", "--name-only", "--no-renames", "-z", "--"];
+            args.extend(check.iter().copied());
+            if let Ok(changed) = run(&["read-tree", after]).and_then(|_| run(&args)) {
+                let changed: HashSet<_> = changed.split_terminator('\0').collect();
+                committable.extend(check.into_iter().filter(|p| !changed.contains(p)).map(str::to_owned));
+            }
+        }
+    }
+    if live.is_none() && !fallback.is_empty() {
+        for f in changes(cwd)?.into_iter().filter(|f| fallback.iter().any(|path| **path == f.path)) {
+            committable.push(f.path.clone());
+            files.push(f);
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    committable.sort_unstable();
+    Ok(ChangeView { files, committable })
+}
+
+fn is_tree_id(tree: &str) -> bool {
+    matches!(tree.len(), 40 | 64) && tree.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The next `refs/leo/undo/<key>/<n>` number, and the commit of the old single `refs/leo/undo/<key>` ref
@@ -609,10 +709,28 @@ mod tests {
         assert!(commit(d, " ", std::slice::from_ref(&file.path)).is_err());
         assert!(commit(d, "empty", &[]).is_err());
         assert!(git(d, &["diff", "--cached", "--name-only"]).unwrap().is_empty());
+        git(d, &["add", "--", "other.txt"]).unwrap();
         let summary = commit(d, "update", std::slice::from_ref(&file.path)).unwrap();
         assert!(summary.ends_with(" update"));
         assert_eq!(git(d, &["show", &format!("HEAD:{unusual}")]).unwrap(), "new\n");
+        assert_eq!(git(d, &["show", "HEAD:other.txt"]).unwrap(), "old\n");
+        assert_eq!(git(d, &["diff", "--cached", "--name-only"]).unwrap(), "other.txt\n");
         assert_eq!(changes(d).unwrap().iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["other.txt"]);
+    }
+
+    #[test]
+    fn thread_changes_use_legacy_snapshots_for_reported_paths() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = dir.to_str().unwrap();
+        initial_commit(cwd);
+        std::fs::write(dir.join("before.txt"), "user work\n").unwrap();
+        let before = snapshot(cwd, READ_TIMEOUT).unwrap();
+        std::fs::write(dir.join("agent.txt"), "agent work\n").unwrap();
+        commit(cwd, "add agent.txt", &["agent.txt".into()]).unwrap();
+        let view = thread_changes(cwd, &Default::default(), Some(&before), &["agent.txt".into(), "before.txt".into()]).unwrap();
+        assert_eq!(view.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["agent.txt"]);
+        assert!(view.committable.is_empty());
     }
 
     #[test]

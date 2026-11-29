@@ -1,5 +1,4 @@
-//! Built-in command output compaction. Claude's Bash hook (`--leo-hook claude`) rewrites a worker's
-//! command to `<leo> --leo-compact -- sh -c <command>`; both modes are internal plumbing.
+//! Provider hooks reduce shell output before it enters the model context.
 
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -20,9 +19,14 @@ pub fn cli(args: &[OsString]) -> Option<i32> {
     match args.first()?.to_str()? {
         HOOK => {
             let provider = args.get(1).and_then(|a| a.to_str());
-            if matches!(provider, Some("claude" | "codex")) {
+            if matches!(provider, Some("claude" | "codex" | "claude-output")) {
                 let input: Value = serde_json::from_reader(std::io::stdin().lock()).unwrap_or(Value::Null);
-                if let Some(reply) = rewrite(&input, provider == Some("codex")) {
+                let reply = match provider {
+                    Some("claude-output") => clean_claude_output(&input),
+                    Some("codex") => rewrite(&input, true, rtk_rewrite),
+                    _ => rewrite(&input, false, |_| None),
+                };
+                if let Some(reply) = reply {
                     let _ = writeln!(std::io::stdout(), "{reply}");
                 }
             }
@@ -68,7 +72,7 @@ pub fn unwrap(command: &str) -> Option<String> {
 
 /// The hook's reply. Claude gets no `permissionDecision`, so leo's gate still judges the command.
 /// Codex needs `allow` beside a rewrite, so it only rewrites what the gate allows anyway.
-fn rewrite(input: &Value, codex: bool) -> Option<Value> {
+fn rewrite(input: &Value, codex: bool, rtk: impl FnOnce(&str) -> Option<String>) -> Option<Value> {
     let tool = &input["tool_input"];
     // A background command's output is read while it runs, so it must not be held back.
     if input["tool_name"] != "Bash" || tool["run_in_background"] == true {
@@ -78,10 +82,14 @@ fn rewrite(input: &Value, codex: bool) -> Option<Value> {
     if !worth_compacting(original) {
         return None;
     }
-    if codex && !input["cwd"].as_str().is_some_and(|cwd| crate::gate::judge_command(original, cwd) == crate::gate::Verdict::Allow) {
+    let allowed = |command: &str| input["cwd"].as_str().is_some_and(|cwd| crate::gate::judge_command(command, cwd) == crate::gate::Verdict::Allow);
+    if codex && !allowed(original) {
         return None;
     }
-    let command = format!("{}{}", wrapper()?, quote(original));
+    let command = match rtk(original).filter(|command| !codex || allowed(command)) {
+        Some(command) => command,
+        None => format!("{}{}", wrapper()?, quote(original)),
+    };
     let mut updated = tool.clone();
     updated["command"] = json!(command);
     let mut output = json!({"hookEventName": "PreToolUse", "updatedInput": updated});
@@ -91,6 +99,40 @@ fn rewrite(input: &Value, codex: bool) -> Option<Value> {
     Some(json!({ "hookSpecificOutput": output }))
 }
 
+fn rtk_rewrite(original: &str) -> Option<String> {
+    let output = Command::new("rtk").args(["rewrite", "--", original]).output().ok()?;
+    if !matches!(output.status.code(), Some(0 | 3)) {
+        return None;
+    }
+    let rewritten = std::str::from_utf8(&output.stdout).ok()?.trim_end();
+    (rewritten.starts_with("rtk ") && !rewritten.contains(['\n', '\r']) && rewritten != original).then(|| rewritten.to_string())
+}
+
+fn clean_claude_output(input: &Value) -> Option<Value> {
+    let response = &input["tool_response"];
+    if input["tool_name"] != "Bash"
+        || input["hook_event_name"] != "PostToolUse"
+        || input["tool_input"]["run_in_background"] == true
+        || response["isImage"] == true
+        || response["interrupted"] == true
+        || response["exitCode"].as_i64().is_some_and(|code| code != 0)
+        || response["stderr"].as_str()? != ""
+    {
+        return None;
+    }
+    let stdout = response["stdout"].as_str()?;
+    if stdout.len() < 8_192 || stdout.contains('\0') {
+        return None;
+    }
+    let compacted = compact(stdout, true);
+    if compacted.len() >= stdout.len() {
+        return None;
+    }
+    let mut output = response.clone();
+    output["stdout"] = json!(compacted);
+    Some(json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": output}}))
+}
+
 /// One plain command from a tool known for long output. Anything else runs untouched: `sh -c`
 /// would drop the Bash tool's persistent `cd` and exports, and its zsh-only syntax.
 fn worth_compacting(cmd: &str) -> bool {
@@ -98,9 +140,15 @@ fn worth_compacting(cmd: &str) -> bool {
     let simple = !cmd.contains(['\n', ';', '&', '|', '<', '>', '(', ')', '`', '$']);
     simple
         && match words.next().unwrap_or("") {
+            "rg" | "grep" | "cat" | "head" | "tail" | "ls" | "wc" |
             "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "pytest" | "go" | "make" | "gradle" | "mvn" | "tsc" | "jest" | "vitest" | "swift"
             | "xcodebuild" | "pip" | "uv" => true,
             "git" => matches!(words.next(), Some("log" | "diff" | "show" | "status")),
+            // The common source-reading form; other sed scripts can write files or execute commands.
+            "sed" => words.next() == Some("-n") && words.next().is_some_and(|script| {
+                script.trim_matches(['\'', '"']).strip_suffix('p')
+                    .is_some_and(|range| !range.is_empty() && range.bytes().all(|c| c.is_ascii_digit() || c == b','))
+            }),
             _ => false,
         }
 }
@@ -139,7 +187,15 @@ fn run(argv: &[OsString]) -> i32 {
         let mut raw = Vec::new();
         let _ = file.rewind();
         let _ = file.take(len).read_to_end(&mut raw);
-        let _ = std::io::stdout().write_all(compact(&String::from_utf8_lossy(&raw), code == 0).as_bytes());
+        let mut stdout = std::io::stdout().lock();
+        match std::str::from_utf8(&raw) {
+            Ok(text) if !text.contains('\0') => {
+                let _ = stdout.write_all(compact(text, code == 0).as_bytes());
+            }
+            _ => {
+                let _ = stdout.write_all(&raw);
+            }
+        }
     }
     code
 }
@@ -253,7 +309,7 @@ mod tests {
     #[test]
     fn hook_wraps_bash_and_unwrap_restores_it() {
         let command = "cargo test -- 'it'\\''s case'";
-        let reply = rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": command, "timeout": 5}}), false).unwrap();
+        let reply = rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": command, "timeout": 5}}), false, |_| None).unwrap();
         let output = &reply["hookSpecificOutput"];
         assert_eq!(output["hookEventName"], "PreToolUse");
         assert!(output.get("permissionDecision").is_none());
@@ -263,15 +319,51 @@ mod tests {
         assert_eq!(unwrap(&format!("{wrapped}; rm -rf /")), None);
         assert_eq!(unwrap(&format!("{wrapped}; echo 'x'")), None);
         assert_eq!(unwrap(command), None);
-        assert!(rewrite(&json!({"tool_name": "Read", "tool_input": {"file_path": "a"}}), false).is_none());
-        for untouched in ["ls", "cd src && cargo test", "cargo test 2>&1", "echo $HOME", "git push", "export A=1"] {
-            assert!(rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": untouched}}), false).is_none(), "{untouched}");
+        assert!(rewrite(&json!({"tool_name": "Read", "tool_input": {"file_path": "a"}}), false, |_| None).is_none());
+        for untouched in ["cd src && cargo test", "cargo test 2>&1", "echo $HOME", "git push", "export A=1", "rtk git status"] {
+            assert!(rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": untouched}}), false, |_| None).is_none(), "{untouched}");
         }
-        assert!(rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": "x", "run_in_background": true}}), false).is_none());
-        let codex = |command: &str, cwd: Option<&str>| rewrite(&json!({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": command}}), true);
+        assert!(rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": "cargo test", "run_in_background": true}}), false, |_| None).is_none());
+        let codex = |command: &str, cwd: Option<&str>| rewrite(&json!({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": command}}), true, |_| None);
         assert_eq!(codex("cargo test", Some("/tmp")).unwrap()["hookSpecificOutput"]["permissionDecision"], "allow");
         assert!(codex("cargo test", None).is_none(), "no cwd, no allow");
         assert!(codex("cargo publish", Some("/tmp")).is_none(), "what the gate would stop is never allowed by the hook");
+        assert!(codex("sed -n '1,300p' src/core.rs", Some("/tmp")).is_some());
+        assert!(codex("sed -n 'w changed.txt' src/core.rs", Some("/tmp")).is_none());
+    }
+
+    #[test]
+    fn codex_uses_rtk_when_it_can_rewrite_a_supported_command() {
+        let input = json!({"tool_name": "Bash", "cwd": "/tmp", "tool_input": {"command": "git status --short"}});
+        let rtk = |original: &str| Some(format!("rtk {original}"));
+        let rewritten = rewrite(&input, true, rtk).unwrap();
+        assert_eq!(rewritten["hookSpecificOutput"]["updatedInput"]["command"], "rtk git status --short");
+        let fallback = rewrite(&input, true, |_| None).unwrap();
+        assert_eq!(unwrap(fallback["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap()).as_deref(), Some("git status --short"));
+        let mut dangerous = input;
+        dangerous["tool_input"]["command"] = json!("cargo publish");
+        assert!(rewrite(&dangerous, true, |_| panic!("RTK must not run for a blocked command")).is_none());
+    }
+
+    #[test]
+    fn claude_replaces_only_large_completed_text_output() {
+        let stdout = "long tool output repeated many times\n".repeat(300);
+        let mut input = json!({
+            "tool_name": "Bash", "hook_event_name": "PostToolUse",
+            "tool_response": {"stdout": stdout, "stderr": "", "interrupted": false, "isImage": false, "exitCode": 0}
+        });
+        let reply = clean_claude_output(&input).unwrap();
+        let output = &reply["hookSpecificOutput"]["updatedToolOutput"];
+        assert!(output["stdout"].as_str().unwrap().contains("(repeated 300 times)"));
+        assert_eq!(output["exitCode"], 0);
+        assert_eq!(output["stderr"], "");
+        for (field, value) in [("stderr", json!("permission denied")), ("interrupted", json!(true)), ("isImage", json!(true)), ("exitCode", json!(1)), ("stdout", json!("small"))] {
+            let mut skipped = input.clone();
+            skipped["tool_response"][field] = value;
+            assert!(clean_claude_output(&skipped).is_none(), "{field}");
+        }
+        input["tool_input"] = json!({"run_in_background": true});
+        assert!(clean_claude_output(&input).is_none());
     }
 
     #[test]

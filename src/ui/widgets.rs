@@ -222,6 +222,22 @@ mod tests {
         assert_eq!(tilde("/Users/bob2/src", "/Users/bob"), "/Users/bob2/src");
         assert_eq!(tilde("/Users/bob/src", ""), "/Users/bob/src");
     }
+
+    #[test]
+    fn plan_limits_show_remaining_allowance_for_both_providers() {
+        let now = crate::core::unix_now();
+        let future = Some(now + 3600);
+        let past = Some(now - 1);
+        let mut st = State {
+            claude_limits: vec![("five_hour".into(), 75.0, future), ("seven_day".into(), 99.0, past)],
+            codex_limits: Some(Limits { used_percent: 92.0, window_mins: Some(300), resets_at: future }),
+            ..State::default()
+        };
+        assert_eq!(plan_limits(&st, Provider::Claude), [("5h".into(), 25.0, future), ("7d".into(), 100.0, past)]);
+        assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), 8.0, future)]);
+        st.codex_limits.as_mut().unwrap().used_percent = 102.0;
+        assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), 0.0, future)]);
+    }
 }
 
 /// A titled group of settings: one lifted panel, rows split by hairlines.
@@ -294,9 +310,11 @@ pub(super) fn label_with_note(ui: &mut Ui, label: &str, note: &str) {
 /// Centered transcript column, max 760 wide with 20px gutters.
 pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
     let rect = ui.available_rect_before_wrap();
+    let clip = ui.clip_rect();
+    let left = rect.left().max(clip.left());
+    let rect = rect.with_min_x(left).with_max_x(rect.right().min(clip.right()).max(left));
     let w = (rect.width() - 40.0).clamp(0.0, 760.0);
     let rect = rect.with_min_x(rect.center().x - w / 2.0).with_max_x(rect.center().x + w / 2.0);
-    let clip = ui.clip_rect();
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.set_width(w);
         ui.set_clip_rect(rect.with_min_y(clip.top()).with_max_y(clip.bottom()).intersect(clip));
@@ -306,18 +324,28 @@ pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
 
 /// A 4px meter: hairline track, muted fill, the bad colour from 90%.
 pub(super) fn usage_bar(ui: &Ui, rect: egui::Rect, percent: f64) {
+    meter(ui, rect, percent, percent >= 90.0);
+}
+
+pub(super) const LOW_PLAN_PERCENT: f64 = 10.0;
+
+pub(super) fn plan_bar(ui: &Ui, rect: egui::Rect, remaining: f64) {
+    meter(ui, rect, remaining, remaining <= LOW_PLAN_PERCENT);
+}
+
+fn meter(ui: &Ui, rect: egui::Rect, percent: f64, warn: bool) {
     ui.painter().rect_filled(rect, 2, p().line);
     if percent > 0.0 {
         let fill = rect.with_max_x(rect.left() + rect.width() * (percent.min(100.0) / 100.0) as f32);
-        ui.painter().rect_filled(fill, 2, if percent >= 90.0 { p().bad } else { p().muted });
+        ui.painter().rect_filled(fill, 2, if warn { p().bad } else { p().muted });
     }
 }
 
-/// The plan windows a provider last reported: (short label, percent used, reset time).
+/// The plan windows a provider last reported: (short label, percent remaining, reset time).
 pub(super) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, Option<i64>)> {
-    // A window whose reset has passed is empty until the provider reports again.
+    // Treat an elapsed window as replenished until the next report.
     let now = crate::core::unix_now();
-    let fresh = |used: f64, reset: Option<i64>| if reset.is_some_and(|at| at <= now) { 0.0 } else { used };
+    let remaining = |used, reset: Option<i64>| if reset.is_some_and(|at| at <= now) { 100.0 } else { remaining_percent(used) };
     match provider {
         Provider::Claude => st
             .claude_limits
@@ -329,7 +357,7 @@ pub(super) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, O
                     "" => "plan".to_string(),
                     other => other.replace('_', " "),
                 };
-                (label, fresh(*used, *reset), *reset)
+                (label, remaining(*used, *reset), *reset)
             })
             .collect(),
         Provider::Codex => st
@@ -342,7 +370,7 @@ pub(super) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, O
                     Some(n) => format!("{n}m"),
                     None => "plan".to_string(),
                 };
-                (label, fresh(l.used_percent, l.resets_at), l.resets_at)
+                (label, remaining(l.used_percent, l.resets_at), l.resets_at)
             })
             .collect(),
     }

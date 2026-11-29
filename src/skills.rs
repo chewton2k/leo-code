@@ -1,6 +1,6 @@
 //! Slash-menu entries: skills and commands each provider can run. Reads only small files; the UI goes through `cached`.
 
-use crate::state::Provider;
+use crate::{core::Core, state::Provider};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Read;
@@ -47,9 +47,12 @@ impl<T: Send + Sync + 'static> Slots<T> {
 static SLOTS: Slots<Skill> = Slots::new();
 
 /// The cached list for a project and provider; empty until the first load lands, then `wake` is called.
-pub fn cached(project_dir: &str, provider: Provider, wake: impl FnOnce() + Send + 'static) -> Arc<Vec<Skill>> {
+pub fn cached(core: Arc<Core>, project_dir: &str, provider: Provider, wake: impl FnOnce() + Send + 'static) -> Arc<Vec<Skill>> {
     let dir = project_dir.to_string();
-    SLOTS.get(&format!("{}\0{project_dir}", provider.name()), move || list(&dir, provider), wake)
+    SLOTS.get(&format!("{}\0{project_dir}", provider.name()), move || {
+        let codex = (provider == Provider::Codex).then(|| crate::codex::list_skills(&core, &dir)).flatten();
+        load(Path::new(&dir), std::env::var_os("HOME").map(PathBuf::from).as_deref(), provider, codex)
+    }, wake)
 }
 
 /// Case-insensitive match quality, lower is better: prefix, substring, then subsequence. `q` must be lowercase.
@@ -65,10 +68,6 @@ pub fn rank(hay: &str, q: &str) -> Option<u8> {
     q.chars().all(|c| it.any(|x| x == c)).then_some(2)
 }
 
-pub fn list(project_dir: &str, provider: Provider) -> Vec<Skill> {
-    load(Path::new(project_dir), std::env::var_os("HOME").map(PathBuf::from).as_deref(), provider)
-}
-
 /// leo's own commands: leo runs them instead of sending them to the agent, for both providers.
 pub const LEO_COMMANDS: &[(&str, &str)] = &[
     ("leo:goal", "Iterate until a measured number improves: min|max [target] <command>, review, or off"),
@@ -81,7 +80,7 @@ fn built_in(name: &str, description: &str) -> Skill {
     Skill { name: name.into(), description: description.into(), source: "built-in" }
 }
 
-fn load(project: &Path, home: Option<&Path>, provider: Provider) -> Vec<Skill> {
+fn load(project: &Path, home: Option<&Path>, provider: Provider, codex: Option<Vec<Skill>>) -> Vec<Skill> {
     let mut out = Vec::new();
     match provider {
         Provider::Claude => {
@@ -103,12 +102,16 @@ fn load(project: &Path, home: Option<&Path>, provider: Provider) -> Vec<Skill> {
         }
         Provider::Codex => {
             out.push(built_in("compact", "Summarize the conversation to free up context"));
-            for d in [".codex", ".agents"] {
-                skills_in(&project.join(d).join("skills"), "project", "", &mut out);
-            }
-            if let Some(h) = home {
-                for d in [h.join(".codex/skills"), h.join(".codex/skills/.system"), h.join(".agents/skills")] {
-                    skills_in(&d, "codex", "", &mut out);
+            if let Some(skills) = codex {
+                out.extend(skills);
+            } else {
+                for d in [".codex", ".agents"] {
+                    skills_in(&project.join(d).join("skills"), "project", "", &mut out);
+                }
+                if let Some(h) = home {
+                    for d in [h.join(".codex/skills"), h.join(".codex/skills/.system"), h.join(".agents/skills")] {
+                        skills_in(&d, "codex", "", &mut out);
+                    }
                 }
             }
         }
@@ -247,7 +250,7 @@ mod tests {
             ".claude/plugins/installed_plugins.json",
             &format!(r#"{{"plugins":{{"fancy@m":[{{"scope":"user","installPath":{:?}}}],"off@m":[{{"installPath":{:?}}}]}}}}"#, fancy, off),
         );
-        let v = load(&proj.0, Some(&home.0), Provider::Claude);
+        let v = load(&proj.0, Some(&home.0), Provider::Claude, None);
         assert_eq!(
             names(&v),
             [("compact", "built-in"), ("clear", "built-in"), ("review", "project"), ("ship", "project"), ("pdf", "user"), ("fancy:plan", "plugin"),
@@ -263,12 +266,12 @@ mod tests {
         home.put(".codex/skills/.system/statusline/SKILL.md", "---\nname: statusline\ndescription: Footer\n---\n");
         home.put(".agents/skills/humanizer/SKILL.md", "no frontmatter");
         proj.put(".claude/skills/ignored/SKILL.md", "---\nname: ignored\n---\n");
-        let v = load(&proj.0, Some(&home.0), Provider::Codex);
+        let v = load(&proj.0, Some(&home.0), Provider::Codex, None);
         assert_eq!(
             names(&v),
             [("compact", "built-in"), ("statusline", "codex"), ("humanizer", "codex"), ("leo:goal", "leo"), ("leo:until", "leo"), ("leo:review", "leo"), ("leo:btw", "leo")]
         );
-        assert_eq!(load(Path::new("/nonexistent-leo"), None, Provider::Claude).len(), 2 + LEO_COMMANDS.len());
+        assert_eq!(load(Path::new("/nonexistent-leo"), None, Provider::Claude, None).len(), 2 + LEO_COMMANDS.len());
     }
 
     #[test]

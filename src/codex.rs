@@ -42,6 +42,7 @@ pub struct Server {
     closed: AtomicBool,
     /// codex threads loaded in this server process (resumed or started)
     loaded: Mutex<HashSet<String>>,
+    shell_hook: OnceLock<Value>,
     models: OnceLock<HashMap<&'static str, String>>,
     pid: u32,
     last_used: Mutex<std::time::Instant>,
@@ -88,14 +89,14 @@ fn write_line(w: &mut ChildStdin, v: &Value) -> Result<(), String> {
     writeln!(w, "{v}").and_then(|_| w.flush()).map_err(|e| format!("Codex stopped accepting input: {e}"))
 }
 
-fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
+fn ensure(core: &Arc<Core>, load_models: bool) -> Result<Arc<Server>, String> {
     let _starting = core.codex_starting.lock().unwrap();
     let existing = core.codex.lock().unwrap().clone();
     let server = match existing {
         Some(server) => server,
         None => start_server(core)?,
     };
-    if server.models.get().is_none() {
+    if load_models && server.models.get().is_none() {
         refresh_models(core, &server);
     }
     if server.closed.load(Ordering::Relaxed) {
@@ -104,35 +105,55 @@ fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
     Ok(server)
 }
 
-/// Whether leo's output-compaction hook rides along on Codex threads. Codex runs a config hook only
-/// after a person reviews it, so it needs the trust bypass flag, used only when this Codex has it and
-/// agents run without asking anyway. Cleared if a Codex refuses the hook config.
-static CODEX_HOOKS: AtomicBool = AtomicBool::new(false);
+pub fn list_skills(core: &Arc<Core>, cwd: &str) -> Option<Vec<crate::skills::Skill>> {
+    let server = ensure(core, false).ok()?;
+    let listed = server.request("skills/list", json!({"cwds": [cwd], "forceReload": true}), Duration::from_secs(10)).ok()?;
+    skill_menu(&listed)
+}
 
-/// `--dangerously-bypass-hook-trust` placed where this Codex accepts it, if it has it at all.
-fn hook_trust_args(core: &Core, home: &str) -> Vec<String> {
-    let over = core.lock().settings.codex.path.clone();
-    let exe = crate::env::resolve("codex", &over).map_or_else(|| "codex".into(), |p| p.into_os_string());
-    let lists = |args: &[&str]| {
-        std::process::Command::new(&exe).args(args).current_dir(home).env("PATH", crate::env::login_path()).output().is_ok_and(|o| {
-            String::from_utf8_lossy(&o.stdout).contains("--dangerously-bypass-hook-trust") || String::from_utf8_lossy(&o.stderr).contains("--dangerously-bypass-hook-trust")
-        })
-    };
-    let flag = "--dangerously-bypass-hook-trust".to_string();
-    if lists(&["app-server", "--help"]) {
-        vec!["app-server".into(), flag]
-    } else if lists(&["--help"]) {
-        vec![flag, "app-server".into()]
-    } else {
-        vec!["app-server".into()]
-    }
+fn skill_menu(listed: &Value) -> Option<Vec<crate::skills::Skill>> {
+    listed["data"].as_array()?;
+    Some(enabled_skills(listed).filter_map(|s| Some(crate::skills::Skill {
+        name: s["name"].as_str()?.to_owned(),
+        description: s["description"].as_str().unwrap_or_default().chars().take(240).collect(),
+        source: match s["scope"].as_str() {
+            Some("repo") => "project",
+            _ => "codex",
+        },
+    })).collect())
+}
+
+/// Trust only the exact hook Leo declared in session flags, without changing Codex's user config.
+fn trusted_shell_hook(list: &Value, command: &str) -> Option<Value> {
+    const KEY: &str = "/<session-flags>/config.toml:pre_tool_use:0:0";
+    let hook = list["data"].as_array()?.iter()
+        .flat_map(|cwd| cwd["hooks"].as_array().into_iter().flatten())
+        .find(|h| h["key"] == KEY
+            && h["source"] == "sessionFlags"
+            && h["eventName"] == "preToolUse"
+            && h["handlerType"] == "command"
+            && h["matcher"] == "^Bash$"
+            && h["command"] == command
+            && h["timeoutSec"] == 10
+            && h["async"] == false
+            && h["enabled"] == true)?;
+    let hash = hook["currentHash"].as_str()?;
+    Some(json!({
+        "PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": command, "timeout": 10}]}],
+        "state": { (KEY): {"trusted_hash": hash} },
+    }))
 }
 
 fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-    let compact = core.lock().settings.autonomous && crate::env::resolve("rtk", "").is_none() && crate::compact::hook_command_for("codex").is_some();
-    let args = if compact { hook_trust_args(core, &home) } else { vec!["app-server".into()] };
-    CODEX_HOOKS.store(args.len() > 1, Ordering::Relaxed);
+    let hook = crate::compact::hook_command_for("codex");
+    let mut args = vec!["app-server".into()];
+    if let Some(command) = &hook {
+        args.extend(["-c".into(), format!(
+            r#"hooks.PreToolUse=[{{matcher="^Bash$",hooks=[{{type="command",command={},timeout=10}}]}}]"#,
+            json!(command),
+        )]);
+    }
     let (mut child, stderr) = spawn(core, "codex", &args, &home, &[])?;
     let pid = child.id();
     core.log_event("proc_spawn", "", json!({"program": "codex", "pid": pid}));
@@ -145,6 +166,7 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         turns: Mutex::new(HashMap::new()),
         closed: AtomicBool::new(false),
         loaded: Mutex::new(HashSet::new()),
+        shell_hook: OnceLock::new(),
         models: OnceLock::new(),
         pid,
         last_used: Mutex::new(std::time::Instant::now()),
@@ -175,6 +197,12 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         // The reader thread reaps the child once it exits; never leave a half-started server running.
         crate::core::kill_group(pid);
         return Err(e);
+    }
+    if let Some(command) = hook
+        && let Ok(list) = server.request("hooks/list", json!({"cwds": [home]}), Duration::from_secs(3))
+        && let Some(config) = trusted_shell_hook(&list, &command)
+    {
+        let _ = server.shell_hook.set(config);
     }
     let mut slot = core.codex.lock().unwrap();
     if server.closed.load(Ordering::Relaxed) {
@@ -239,7 +267,7 @@ fn model_picks(result: &Value) -> HashMap<&'static str, String> {
 pub fn load_models(core: &Arc<Core>) {
     let core = core.clone();
     std::thread::spawn(move || {
-        let _ = ensure(&core);
+        let _ = ensure(&core, true);
     });
 }
 
@@ -320,7 +348,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         }
         (t.summary(), cwd, st.settings.compact_at(t))
     };
-    let srv = ensure(core)?;
+    let srv = ensure(core, true)?;
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
         return Ok(None);
     }
@@ -328,11 +356,10 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     let user_servers = if t.is_worker() && !loaded { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
     let mut params = thread_params(&t, &cwd, core.mcp.get(), compact_at, &user_servers);
     set_reply_style(&mut params, core.lock().settings.terse_replies);
-    if CODEX_HOOKS.load(Ordering::Relaxed)
-        && !t.scout
-        && let Some(command) = crate::compact::hook_command_for("codex")
+    if !t.scout
+        && let Some(hook) = srv.shell_hook.get()
     {
-        params["config"]["hooks"] = json!({"PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": command, "timeout": 10}]}]});
+        params["config"]["hooks"] = hook.clone();
     }
     let codex_id = match &t.session {
         Some(sid) if loaded => sid.clone(),
@@ -411,8 +438,12 @@ fn turn_input(text: &str, skill: Option<Value>, images: &[String]) -> Value {
 /// A `skill` input item when the message starts `/name` and Codex lists a skill by that name.
 fn skill_item(text: &str, listed: &Value) -> Option<Value> {
     let name = text.strip_prefix('/')?.split_whitespace().next()?;
-    let skill = listed["data"].as_array()?.iter().flat_map(|e| e["skills"].as_array().into_iter().flatten()).find(|s| s["name"] == name && s["enabled"] != false)?;
-    Some(json!({"type": "skill", "name": name, "path": skill["path"]}))
+    let skill = enabled_skills(listed).find(|s| s["name"] == name)?;
+    Some(json!({"type": "skill", "name": name, "path": skill["path"].as_str()?}))
+}
+
+fn enabled_skills(listed: &Value) -> impl Iterator<Item = &Value> {
+    listed["data"].as_array().into_iter().flatten().flat_map(|e| e["skills"].as_array().into_iter().flatten()).filter(|s| s["enabled"] != false)
 }
 
 pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[String]) -> Result<(), String> {
@@ -520,7 +551,6 @@ fn request_thread(core: &Core, srv: &Arc<Server>, method: &str, mut params: Valu
     if params["config"].as_object_mut().and_then(|c| c.remove("hooks")).is_none() {
         return Err(error);
     }
-    CODEX_HOOKS.store(false, Ordering::Relaxed);
     srv.request(method, params, Duration::from_secs(60))
 }
 
@@ -1330,6 +1360,37 @@ mod tests {
     }
 
     #[test]
+    fn codex_skill_menu_keeps_enabled_synced_and_namespaced_skills() {
+        let listed = json!({"data": [{"skills": [
+            {"name": "technical-workflow", "path": "/.agents/skills/synced/group/technical-workflow/SKILL.md", "enabled": true},
+            {"name": "anthropic-skills:deep-research", "path": "/plugins/deep-research/SKILL.md", "description": "Research", "enabled": true},
+            {"name": "disabled", "path": "/disabled/SKILL.md", "enabled": false}
+        ]}]});
+        let menu = skill_menu(&listed).unwrap();
+        assert_eq!(menu.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["technical-workflow", "anthropic-skills:deep-research"]);
+        assert_eq!(menu[1].description, "Research");
+        assert_eq!(skill_item("/anthropic-skills:deep-research", &listed).unwrap()["path"], "/plugins/deep-research/SKILL.md");
+    }
+
+    #[test]
+    fn trusts_only_the_registered_leo_shell_hook() {
+        let command = "'/My Apps/Leo Code' --leo-hook codex";
+        let key = "/<session-flags>/config.toml:pre_tool_use:0:0";
+        let mut hook = json!({
+            "key": key, "source": "sessionFlags", "eventName": "preToolUse", "handlerType": "command",
+            "command": command, "matcher": "^Bash$", "timeoutSec": 10, "async": false, "enabled": true,
+            "currentHash": "sha256:leo",
+        });
+        let list = |hook: &Value| json!({"data": [{"hooks": [hook]}]});
+        let config = trusted_shell_hook(&list(&hook), command).unwrap();
+        assert_eq!(config["state"], json!({(key): {"trusted_hash": "sha256:leo"}}));
+        assert_eq!(config["PreToolUse"][0]["hooks"][0]["command"], command);
+        assert!(trusted_shell_hook(&list(&hook), "another command").is_none());
+        hook["source"] = json!("project");
+        assert!(trusted_shell_hook(&list(&hook), command).is_none());
+    }
+
+    #[test]
     fn background_terminals_list_is_read_from_the_protocol_result() {
         let result = json!({"data": [
             {"command": "npm run dev", "cwd": "/w", "itemId": "i1", "processId": "41540", "osPid": 41540},
@@ -1355,6 +1416,7 @@ mod tests {
             turns: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             loaded: Mutex::new(HashSet::new()),
+            shell_hook: OnceLock::new(),
             models: OnceLock::new(),
             pid: 0,
             last_used: Mutex::new(std::time::Instant::now()),
@@ -1513,8 +1575,8 @@ mod tests {
                     dispatch(&core, &weak.upgrade().unwrap(), &reply);
                 });
             });
-            let first = ensure(&core).map(|_| codex_model(&core, "top"));
-            let second = ensure(&core).map(|_| codex_model(&core, "top"));
+            let first = ensure(&core, true).map(|_| codex_model(&core, "top"));
+            let second = ensure(&core, true).map(|_| codex_model(&core, "top"));
             core.codex.lock().unwrap().take();
             drop(srv);
             replies.join().unwrap();
@@ -1539,7 +1601,7 @@ mod tests {
         assert_eq!(core.lock().codex_limits, Some(Limits { used_percent: 97.0, window_mins: Some(10_080), resets_at: Some(1_800_600_000) }));
         let warnings = core.take_usage_warnings();
         assert_eq!(warnings.len(), 2);
-        assert!(warnings[0].starts_with("Codex plan at 90%") && warnings[1].starts_with("Codex plan at 97%"));
+        assert!(warnings[0].starts_with("Codex plan has 10% left") && warnings[1].starts_with("Codex plan has 3% left"));
         dispatch(&core, &srv, &notice(primary, Value::Null));
         assert_eq!(core.lock().codex_limits, Some(Limits { used_percent: 90.0, window_mins: Some(300), resets_at: Some(1_800_000_000) }));
         assert!(core.take_usage_warnings().is_empty());
@@ -1698,6 +1760,7 @@ mod tests {
             context: Default::default(),
             compact_floor: 0,
             touched_paths: vec![],
+            change_trees: Default::default(),
             scout: false,
             routed_note: None,
             resume_at: None,

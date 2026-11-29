@@ -634,8 +634,8 @@ impl App {
                     setting(ui, false, |ui| label_with_note(ui, "Close idle agents after", "Frees their memory; the next message picks up where they left off"), |ui| {
                         choice(ui, &mut next.idle_minutes, &[(5, "5 min"), (10, "10 min"), (30, "30 min")]);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Plan usage warning", "Warns once per window when your plan is this full"), |ui| {
-                        choice(ui, &mut next.usage_warn, &[(0, "Off"), (75, "75%"), (90, "90%")]);
+                    setting(ui, false, |ui| label_with_note(ui, "Plan usage warning", "Warns once per plan window when allowance is low"), |ui| {
+                        choice(ui, &mut next.usage_warn, &[(0, "Off"), (75, "25% left"), (90, "10% left")]);
                     });
                 });
                 section(ui, "Prompt cache", |ui| {
@@ -668,8 +668,8 @@ impl App {
                     setting(ui, true, |ui| label_with_note(ui, "Workers per thread", "How many agents one thread can run at once"), |ui| {
                         choice(ui, &mut next.max_workers, &[(2, "2"), (4, "4"), (8, "8")]);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Move work to Claude", "When your Codex plan window is this full"), |ui| {
-                        choice(ui, &mut next.codex_fallback, &[(80, "80%"), (90, "90%"), (0, "Never")]);
+                    setting(ui, false, |ui| label_with_note(ui, "Move work to Claude", "When your Codex plan has this much allowance left"), |ui| {
+                        choice(ui, &mut next.codex_fallback, &[(80, "20% left"), (90, "10% left"), (0, "Never")]);
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Agents running at once", ""), |ui| {
                         choice(ui, &mut next.max_procs, &[(4, "4"), (10, "10"), (20, "20")]);

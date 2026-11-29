@@ -467,6 +467,15 @@ pub(crate) fn should_compact(t: &Thread, s: &Settings, now: i64) -> bool {
         && t.context_tokens >= s.compact_tokens
 }
 
+struct ChangeTurn {
+    turn: u64,
+    dir: String,
+    before: Option<String>,
+    reported: HashSet<String>,
+    shared: bool,
+    ending: bool,
+}
+
 pub struct Core {
     pub state: Mutex<State>,
     pub changed: Condvar,
@@ -479,6 +488,8 @@ pub struct Core {
     focus: Mutex<Option<String>>,
     /// Thread -> the turn that is a cold-cache compaction. Locked innermost, after `state`.
     compacting: Mutex<HashMap<String, u64>>,
+    /// Active worktree comparisons, locked after `state`.
+    change_turns: Mutex<HashMap<String, ChangeTurn>>,
     /// Thread -> (run token, pid of its running goal metric; 0 until spawned). Locked innermost, after `state`.
     metrics: Mutex<HashMap<String, (u64, u32)>>,
     /// Thread -> the turn already warned about silence.
@@ -554,6 +565,7 @@ impl Core {
             mcp: OnceLock::new(),
             focus: Mutex::new(None),
             compacting: Mutex::new(HashMap::new()),
+            change_turns: Mutex::new(HashMap::new()),
             metrics: Mutex::new(HashMap::new()),
             stalled: Mutex::new(HashMap::new()),
             retried: Mutex::new(HashMap::new()),
@@ -577,7 +589,8 @@ impl Core {
             return;
         }
         let resets = resets_at.map(|t| format!(" — resets {}", reset_label(t))).unwrap_or_default();
-        warned.1.push(format!("{who} plan at {}%{resets}", percent.round()));
+        let remaining = remaining_percent(percent);
+        warned.1.push(format!("{who} plan has {remaining:.0}% left{resets}"));
         drop(warned);
         (self.repaint)();
     }
@@ -757,8 +770,13 @@ impl Core {
 
     pub fn open_project(&self, path: &str) -> String {
         self.update(|st| {
-            if let Some(p) = st.projects.iter().find(|p| p.path == path) {
-                return p.id.clone();
+            if let Some(p) = st.projects.iter_mut().find(|p| p.path == path) {
+                let id = p.id.clone();
+                if p.archived {
+                    p.archived = false;
+                    self.store.save_meta(st);
+                }
+                return id;
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
@@ -800,6 +818,7 @@ impl Core {
                 context: Default::default(),
                 compact_floor: 0,
                 touched_paths: vec![],
+                change_trees: Default::default(),
                 scout: false,
                 routed_note: None,
                 resume_at: None,
@@ -1196,6 +1215,9 @@ impl Core {
             let Some(t) = st.thread_mut_if(thread, |t| matches!(t.status, Status::Running | Status::WaitingApproval)) else {
                 return Ok(None);
             };
+            if self.change_turns.lock().unwrap().get(thread).is_some_and(|w| w.turn == t.turn && w.ending) {
+                return Ok(None);
+            }
             let mut i = Item::new(Kind::User, text);
             i.detail = STEER_DETAIL.into();
             let item = i.id.clone();
@@ -1264,6 +1286,9 @@ impl Core {
             let cwd = thread_dir(st, t);
             let mut new = vec![];
             let rels: Vec<String> = paths.iter().map(|p| rel_path(&cwd, &root, p)).collect();
+            if let Some(window) = self.change_turns.lock().unwrap().get_mut(thread).filter(|w| w.turn == turn) {
+                window.reported.extend(rels.iter().cloned());
+            }
             for p in rels.iter().cloned() {
                 if !t.touched_paths.contains(&p) && !new.contains(&p) {
                     new.push(p);
@@ -1414,32 +1439,36 @@ impl Core {
         });
     }
 
-    /// Send again every failed thread whose usage-limit reset has passed; the sends happen after the lock is released.
+    /// Launch scheduled retries outside the state lock.
     pub(crate) fn resume_due(self: &Arc<Self>, now: i64) {
-        for (id, text, images) in self.take_due(now) {
-            if let Some(start) = self.prepare_send(&id, &text, images) {
-                self.launch_turn(&id, start);
-            }
+        for (id, start) in self.prepare_due(now) {
+            self.launch_turn(&id, start);
         }
     }
 
-    /// Each due value is taken under the lock, so it fires once; only a thread still Failed on an enabled provider resends.
-    fn take_due(&self, now: i64) -> Vec<(String, String, Vec<String>)> {
-        let unloaded: Vec<_> = self
+    /// Claim each retry and start its turn in one state update so it cannot race a manual send.
+    fn prepare_due(&self, now: i64) -> Vec<(String, TurnStart)> {
+        let due = |t: &Thread| t.resume_at.is_some_and(|at| at <= now);
+        let pending: Vec<_> = self
             .lock()
             .threads
             .iter()
-            .filter(|t| !t.loaded && t.resume_at.is_some_and(|at| at <= now))
-            .map(|t| t.id.clone())
+            .filter(|t| due(t))
+            .map(|t| (t.id.clone(), t.loaded))
             .collect();
-        for id in unloaded {
-            self.ensure_loaded(&id);
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        for (id, loaded) in pending {
+            if !loaded {
+                self.ensure_loaded(&id);
+            }
         }
         self.update(|st| {
             let on = [st.settings.claude.enabled, st.settings.codex.enabled];
-            let mut due = vec![];
+            let mut starts = vec![];
             let mut cleared = false;
-            for t in st.threads.iter_mut().filter(|t| t.resume_at.is_some_and(|at| at <= now)) {
+            for t in st.threads.iter_mut().filter(|t| t.loaded && due(t)) {
                 t.resume_at = None;
                 t.rev += 1;
                 cleared = true;
@@ -1449,13 +1478,23 @@ impl Core {
                     && on[(t.provider == Provider::Codex) as usize]
                 {
                     let images = last_request(&t.items).filter(|i| i.text == text).map(|i| i.attachments.clone()).unwrap_or_default();
-                    due.push((t.id.clone(), text, images));
+                    if text.trim().is_empty() && images.is_empty() {
+                        continue;
+                    }
+                    t.harness.pokes = 0;
+                    self.cancel_measure(t);
+                    t.items.push(Item::new(Kind::Notice, "Resuming automatically"));
+                    // A cold-cache compaction can delay the scheduled send by another turn.
+                    let start = begin_turn_with(t, text, images);
+                    self.log_turn_start(t, false);
+                    self.save_thread(t);
+                    starts.push((t.id.clone(), start));
                 }
             }
             if cleared {
                 self.store.save_meta(st);
             }
-            due
+            starts
         })
     }
 
@@ -1487,27 +1526,69 @@ impl Core {
         });
     }
 
-    /// Store the folder's Git tree on the person's message that starts `turn`, before the provider sees it.
-    /// Retries, compactions and leo's own turns end on another item, so they never stamp an old message.
+    /// Capture the files before the turn, also using the tree for undo on new user messages.
     fn snapshot_turn(&self, thread: &str, turn: u64) {
-        let target = {
+        let (item, dir) = {
             let st = self.lock();
-            st.thread(thread).filter(|t| t.active_turn(turn) && !t.is_worker() && !t.scout).and_then(|t| {
-                let i = t.items.last().filter(|i| {
-                    i.kind == Kind::User && i.detail != STEER_DETAIL && i.detail != AUTO_DETAIL && i.snapshot.is_none()
-                })?;
-                Some((i.id.clone(), thread_dir(&st, t)))
-            })
+            let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn) && !t.scout) else { return };
+            let mut windows = self.change_turns.lock().unwrap();
+            windows.retain(|id, w| st.thread(id).is_some_and(|t| t.active_turn(w.turn)));
+            if windows.get(thread).is_some_and(|w| w.turn == turn) {
+                return;
+            }
+            let dir = thread_dir(&st, t);
+            if dir.is_empty() {
+                return;
+            }
+            let mut shared = false;
+            for (id, window) in windows.iter_mut() {
+                if id != thread && window.dir == dir {
+                    window.shared = true;
+                    shared = true;
+                }
+            }
+            windows.insert(thread.to_string(), ChangeTurn {
+                turn, dir: dir.clone(), before: None, reported: HashSet::new(), shared, ending: false,
+            });
+            let item = t.items.last().filter(|i| {
+                !t.is_worker() && i.kind == Kind::User && i.detail != STEER_DETAIL && i.detail != AUTO_DETAIL && i.snapshot.is_none()
+            }).map(|i| i.id.clone());
+            (item, dir)
         };
-        let Some((item, dir)) = target else { return };
         let at = unix_now();
         if let Ok(tree) = crate::git::snapshot(&dir, Duration::from_secs(10)) {
-            self.edit(thread, |t| {
-                if let Some(i) = t.item_mut(&item) {
-                    i.snapshot = Some(format!("{tree}@{at}"));
-                }
-            });
+            if let Some(window) = self.change_turns.lock().unwrap().get_mut(thread).filter(|w| w.turn == turn) {
+                window.before = Some(tree.clone());
+            }
+            if let Some(item) = item {
+                self.edit_turn(thread, turn, |t| {
+                    if let Some(i) = t.item_mut(&item) {
+                        i.snapshot = Some(format!("{tree}@{at}"));
+                    }
+                });
+            }
         }
+    }
+
+    fn save_turn_changes(&self, thread: &str, turn: u64, dir: &str, before: &str) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let result = crate::git::snapshot(dir, deadline.saturating_duration_since(Instant::now())).and_then(|after| {
+            let paths = crate::git::edited_paths(dir, before, &after, deadline.saturating_duration_since(Instant::now()))?;
+            Ok((after, paths))
+        });
+        self.update(|st| {
+            let mut windows = self.change_turns.lock().unwrap();
+            if !windows.get(thread).is_some_and(|w| w.turn == turn) {
+                return;
+            }
+            let window = windows.remove(thread).unwrap();
+            if let (Ok((after, paths)), Some(t)) = (result, st.thread_mut_if(thread, |t| t.active_turn(turn))) {
+                // shortcut: concurrent turns in one checkout can only claim paths their provider reported.
+                for path in paths.into_iter().filter(|p| !window.shared || window.reported.contains(p)) {
+                    t.change_trees.entry(path).or_insert_with(|| (before.to_owned(), String::new())).1 = after.clone();
+                }
+            }
+        });
     }
 
     /// Whether files may be put back for `thread`: it, its workers and every thread in its folder are idle.
@@ -2062,6 +2143,9 @@ impl Core {
     }
 
     pub(crate) fn end_turn(self: &Arc<Self>, thread: &str, turn: u64, end: TurnEnd) {
+        if self.change_turns.lock().unwrap().get(thread).is_some_and(|w| w.turn == turn && w.ending) {
+            return;
+        }
         if let TurnEnd::Failed(why) | TurnEnd::SendFailed(why) = &end
             && let Some((text, images, delay)) = self.schedule_retry(thread, turn, why)
         {
@@ -2073,6 +2157,34 @@ impl Core {
             });
             return;
         }
+        let capture = {
+            let mut windows = self.change_turns.lock().unwrap();
+            match windows.get_mut(thread).filter(|w| w.turn == turn) {
+                Some(window) if window.ending => return,
+                Some(window) if let Some(before) = window.before.clone() => {
+                    window.ending = true;
+                    Some((window.dir.clone(), before))
+                }
+                Some(_) => {
+                    windows.remove(thread);
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some((dir, before)) = capture {
+            // The provider's stream reader must stay responsive while Git scans the checkout.
+            let (core, id) = (self.clone(), thread.to_string());
+            std::thread::spawn(move || {
+                core.save_turn_changes(&id, turn, &dir, &before);
+                core.settle_turn(&id, turn, end);
+            });
+        } else {
+            self.settle_turn(thread, turn, end);
+        }
+    }
+
+    fn settle_turn(self: &Arc<Self>, thread: &str, turn: u64, end: TurnEnd) {
         // The turn's retries are over: its one notice says how they ended instead of a countdown.
         let retried = {
             let mut retries = self.retried.lock().unwrap();
@@ -2358,18 +2470,18 @@ impl Core {
                     let reset = if !usage_spent(&why) {
                         None
                     } else if t.provider == Provider::Claude {
-                        claude::reset_at(&why, now)
+                        // Claude's error only gives the reset to the minute.
+                        claude::reset_at(&why, now).map(|at| at + 60)
                     } else {
                         codex_reset.filter(|at| *at > now)
                     };
-                    // A minute past the reset, so the window has surely turned over.
-                    if let Some(at) = reset.map(|at| at + 60)
+                    if let Some(at) = reset
                         && !t.is_worker()
                         && !t.archived
                         && let Some(task) = last_request(&t.items).map(|i| i.text.clone())
                     {
                         (t.resume_at, t.resume_text) = (Some(at), Some(task));
-                        t.items.push(Item::new(Kind::Notice, format!("Resumes at {}", clock(at))));
+                        t.items.push(Item::new(Kind::Notice, format!("Resumes at {}", reset_label(at))));
                     }
                     t.items.push(Item::new(Kind::Notice, why));
                     None
@@ -3113,6 +3225,9 @@ pub(crate) mod tests {
         core.rename_project(&project, " Acme ");
         core.set_project_archived(&project, true);
         assert!(core.lock().project(&project).is_some_and(|p| p.name == "Acme" && p.archived));
+        assert_eq!(core.open_project("/tmp"), project);
+        assert!(core.lock().project(&project).is_some_and(|p| p.name == "Acme" && !p.archived));
+        assert!(core.lock().thread(&id).is_some());
         core.remove_project(&project).unwrap();
         let st = core.lock();
         assert!(st.projects.is_empty() && st.threads.is_empty());
@@ -3143,6 +3258,63 @@ pub(crate) mod tests {
     fn git_in(cwd: &std::path::Path, args: &[&str]) {
         let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(cwd).output().unwrap();
         assert!(out.status.success(), "{args:?}");
+    }
+
+    #[test]
+    fn thread_changes_capture_shell_and_filter_overlapping_threads() {
+        let temp = TestDir::new();
+        let repo = temp.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let cwd = repo.to_str().unwrap();
+        git_in(&repo, &["init", "-q", "--template="]);
+        git_in(&repo, &["config", "commit.gpgSign", "false"]);
+        git_in(&repo, &["commit", "-qm", "init", "--allow-empty"]);
+        std::fs::write(repo.join("preexisting.txt"), "user\n").unwrap();
+        let core = Core::new(Store::open(temp.0.join("data")), || {});
+        let project = core.open_project(cwd);
+        let first = core.new_thread(&project, Provider::Codex, "default", None);
+        let second = core.new_thread(&project, Provider::Claude, "default", None);
+        let start = |id: &str, turn| {
+            core.edit(id, |t| {
+                t.turn = turn;
+                t.status = Status::Running;
+                t.items.push(Item::new(Kind::User, "Edit"));
+            });
+            core.snapshot_turn(id, turn);
+        };
+        let capture = |id: &str, turn| {
+            let before = core.change_turns.lock().unwrap()[id].before.clone().unwrap();
+            core.save_turn_changes(id, turn, cwd, &before);
+        };
+
+        start(&first, 1);
+        std::fs::write(repo.join("shell.txt"), "from shell\n").unwrap();
+        git_in(&repo, &["add", "shell.txt"]);
+        git_in(&repo, &["commit", "-qm", "via shell"]);
+        capture(&first, 1);
+
+        start(&first, 2);
+        start(&second, 1);
+        std::fs::write(repo.join("first.txt"), "from Codex\n").unwrap();
+        std::fs::write(repo.join("second.txt"), "from Claude\n").unwrap();
+        core.change_turns.lock().unwrap().get_mut(&first).unwrap().reported.insert("first.txt".into());
+        core.change_turns.lock().unwrap().get_mut(&second).unwrap().reported.insert("second.txt".into());
+        capture(&first, 2);
+        capture(&second, 1);
+        std::fs::write(repo.join("shell.txt"), "later change\n").unwrap();
+
+        let read = |id| {
+            let trees = core.lock().thread(id).unwrap().change_trees.clone();
+            crate::git::thread_changes(cwd, &trees, None, &[]).unwrap()
+        };
+        let first = read(&first);
+        assert_eq!(first.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["first.txt", "shell.txt"]);
+        assert!(first.files[1].lines.iter().any(|l| l == "+from shell"));
+        assert_eq!(first.committable, ["first.txt"]);
+        let second = read(&second);
+        assert_eq!(second.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["second.txt"]);
+        assert_eq!(second.committable, ["second.txt"]);
+        core.store.flush();
     }
 
     /// A git project with a lead and one isolated worker; the repo lives inside the test dir.
@@ -4117,7 +4289,7 @@ pub(crate) mod tests {
             core.take_usage_warnings()
         };
         assert!(warn(80.0, 100).is_empty());
-        assert_eq!(warn(92.0, 100), ["Codex plan at 92% — resets ".to_string() + &reset_label(100)]);
+        assert_eq!(warn(92.0, 100), ["Codex plan has 8% left — resets ".to_string() + &reset_label(100)]);
         assert!(warn(95.0, 100).is_empty());
         assert_eq!(warn(91.0, 200).len(), 1);
         core.update(|st| st.settings.usage_warn = 0);
@@ -4135,9 +4307,9 @@ pub(crate) mod tests {
         {
             let st = core.lock();
             let t = st.thread(&id).unwrap();
-            assert_eq!((t.status, t.resume_at, t.resume_text.as_deref()), (Status::Failed, Some(now + 3660), Some("go")));
+            assert_eq!((t.status, t.resume_at, t.resume_text.as_deref()), (Status::Failed, Some(now + 3600), Some("go")));
             let n = t.items.len();
-            assert_eq!(t.items[n - 2].text, format!("Resumes at {}", clock(now + 3660)));
+            assert_eq!(t.items[n - 2].text, format!("Resumes at {}", reset_label(now + 3600)));
             assert!(t.items[n - 1].text.contains("usage limit"));
         }
         // Past or missing reset: nothing to resume at.
@@ -4156,38 +4328,59 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn resume_fires_once_and_only_for_a_failed_enabled_thread() {
+    fn resume_reloads_and_sends_a_cold_thread_once_without_compaction() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
-        let due = |core: &Core, status: Status| {
-            core.edit(&id, |t| {
-                (t.status, t.resume_at, t.resume_text) = (status, Some(100), Some("go".into()));
-            });
-        };
-        due(&core, Status::Failed);
-        assert!(core.take_due(99).is_empty());
+        let at = unix_now() + 3600;
+        core.update(|st| st.settings.compact_cold = true);
         core.edit(&id, |t| {
+            (t.status, t.resume_at, t.resume_text) = (Status::Failed, Some(at), Some("go".into()));
+            t.last_active = at - 7200;
+            t.context_tokens = 162_000;
+            t.session = Some("cold-session".into());
             let mut request = Item::new(Kind::User, "go");
             request.attachments = vec!["shot.png".into()];
             t.items.push(request);
         });
+        {
+            let st = core.lock();
+            assert!(should_compact(st.thread(&id).unwrap(), &st.settings, at));
+        }
         core.checkpoint(&id);
         core.store.flush();
         core.collect_garbage(Duration::ZERO);
+        assert!(core.prepare_due(at - 1).is_empty());
         assert!(!core.lock().thread(&id).unwrap().loaded);
-        assert_eq!(core.take_due(100), [(id.clone(), "go".to_string(), vec!["shot.png".into()])]);
-        assert!(core.take_due(200).is_empty(), "fires once");
-        assert_eq!(core.lock().thread(&id).unwrap().resume_text, None);
+        let starts = core.prepare_due(at);
+        assert_eq!(starts, [(id.clone(), (Provider::Codex, 1, "go".into(), vec!["shot.png".into()]))]);
+        assert!(core.prepare_due(at + 1).is_empty(), "fires once");
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!((t.status, t.resume_at, t.resume_text.as_deref()), (Status::Running, None, None));
+        assert_eq!(t.items[t.items.len() - 2].text, "Resuming automatically");
+        assert!(t.queue.is_empty());
+    }
+
+    #[test]
+    fn resume_only_starts_a_failed_enabled_thread() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let at = unix_now() + 3600;
+        let due = |core: &Core, status: Status| {
+            core.edit(&id, |t| {
+                (t.status, t.resume_at, t.resume_text) = (status, Some(at), Some("go".into()));
+            });
+        };
         due(&core, Status::Idle);
-        assert!(core.take_due(200).is_empty());
+        assert!(core.prepare_due(at).is_empty());
         due(&core, Status::Failed);
         core.update(|st| st.settings.codex.enabled = false);
-        assert!(core.take_due(200).is_empty());
+        assert!(core.prepare_due(at).is_empty());
         assert_eq!(core.lock().thread(&id).unwrap().resume_at, None);
         due(&core, Status::Failed);
         core.update(|st| st.settings.codex.enabled = true);
         core.cancel_resume(&id);
-        assert!(core.take_due(200).is_empty());
+        assert!(core.prepare_due(at).is_empty());
     }
 
     #[test]
@@ -4343,7 +4536,7 @@ pub(crate) mod tests {
         assert_eq!(core.lock().thread(&id).unwrap().resume_text.as_deref(), Some("go"));
 
         core.edit(&id, |t| t.archived = true);
-        assert!(core.take_due(now + 10_000).is_empty());
+        assert!(core.prepare_due(now + 10_000).is_empty());
         assert_eq!(core.lock().thread(&id).unwrap().resume_text, None, "taken either way, so it cannot fire after unarchiving");
     }
 
