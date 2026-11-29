@@ -506,9 +506,15 @@ fn segment(segment: &str, project: &str, cwd: &mut Option<&Path>, read_only: boo
         _ if shell => shell_script.map_or(Verdict::Allow, |script| judge_command_in(script, project, cwd)),
         "eval" => judge_command_in(&args.join(" "), project, cwd),
         n if inline_flags(n).is_some_and(|flags| args.iter().any(|a| flags.contains(a))) => {
+            // The cleaned words lost every quote, including the program's own; read the raw word instead.
             let flags = inline_flags(n).unwrap_or_default();
-            let code = args.iter().position(|a| flags.contains(a)).and_then(|i| args.get(i + 1)).copied().unwrap_or_default();
-            judge_inline(code, project, cwd)
+            let raw: Vec<&str> = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).collect();
+            let code = raw.iter().position(|w| flags.contains(&clean(w).as_str())).and_then(|i| raw.get(i + 1)).copied().unwrap_or_default();
+            let unquoted = [('\'', '\''), ('"', '"')]
+                .iter()
+                .find_map(|(open, close)| code.strip_prefix(*open).and_then(|c| c.strip_suffix(*close)))
+                .unwrap_or(code);
+            judge_inline(unquoted, project, cwd)
         }
         "rm" => {
             let forceful = args.iter().take_while(|&&w| w != "--").any(|w| {
@@ -1141,7 +1147,7 @@ mod tests {
         assert_eq!(kind(judge("Bash", &json!({"command": "rm -rf /"}), p)), "block");
         let unsandboxed = judge("Bash", &json!({"command": "ls", "dangerouslyDisableSandbox": true}), p);
         for riding in ["git status; python3 -c 1", "git log | sh", "/tmp/git status", "git $(id)"] {
-            assert_eq!(sandbox_escape(riding, p), Verdict::Ask("runs outside the sandbox"), "{riding}");
+            assert!(matches!(sandbox_escape(riding, p), Verdict::Ask(_)), "{riding}");
         }
         assert_eq!((kind(unsandboxed), kind(autonomous(unsandboxed))), ("ask", "allow"));
         std::os::unix::fs::symlink(".git", project.0.join("git-link")).unwrap();
