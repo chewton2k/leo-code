@@ -1,4 +1,5 @@
 use super::*;
+use egui::AtomExt as _;
 
 /// A pending undo: the file count being computed, and when it arrived (the confirm expires from then).
 type UndoAsk = (Job<Result<usize, String>>, Option<f64>);
@@ -613,7 +614,7 @@ impl App {
                         let caret = if self.expanded.contains(&key) { icon::CARET_DOWN } else { icon::CARET_RIGHT };
                         let button = egui::Button::new((
                             ico(caret).color(p().muted),
-                            RichText::new(activity_summary(t.provider, run)).font(mono(12.0)).color(p().muted),
+                            RichText::new(activity_summary(t.provider, run)).font(mono(12.0)).color(p().muted).atom_shrink(true),
                         ))
                         .frame(false)
                         .truncate();
@@ -788,7 +789,10 @@ impl App {
         let ink = arrive(ui, item, p().faint, old);
         let color = if tool_failed(provider, item) { p().bad } else { ink };
         let title = RichText::new(item.text.lines().next().unwrap_or("")).font(mono(12.0)).color(ink);
-        let button = egui::Button::new((ico(tool_icon(&item.text)).color(color), title)).frame(false).truncate();
+        // egui otherwise applies truncation to the leading icon, which is also text.
+        let button = egui::Button::new((ico(tool_icon(&item.text)).color(color), title.atom_shrink(true)))
+            .frame(false)
+            .truncate();
         let has_detail = !item.detail.is_empty() || !item.diff.is_empty();
         // With a diff the input JSON is redundant; the output follows it after a blank line.
         let output = if item.diff.is_empty() { item.detail.as_str() } else { item.detail.split_once("\n\n").map_or("", |(_, out)| out) };
@@ -1404,6 +1408,41 @@ fn goal_chip(g: &crate::state::Goal, measuring: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_command_keeps_the_following_message_and_attachment_visible() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let mut thread = app.core.lock().thread(&id).unwrap().clone();
+        let command = format!("$ {}", "long-argument ".repeat(42));
+        thread.items.push(Item::new(Kind::Tool, command.clone()));
+        let mut message = Item::new(Kind::User, "Please include the attached image.");
+        message.attachments.push(dir.0.join("attachment.png").to_string_lossy().into_owned());
+        let text = message.text.clone();
+        thread.items.push(message);
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(940.0, 480.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| column(ui, |ui| app.transcript(ui, &thread)));
+        });
+        for (label, elided) in [(command.as_str(), true), (text.as_str(), false), (icon::IMAGE, false)] {
+            let (shape, clip) = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some((text, shape.clip_rect)),
+                _ => None,
+            }).expect("command, message and attachment icon should be drawn");
+            assert_eq!(shape.galley.elided, elided);
+            assert!(clip.expand(1.0).contains_rect(shape.galley.rect.translate(shape.pos.to_vec2())));
+        }
+    }
 
     #[test]
     fn transcript_wraps_prose_inside_the_visible_column() {
