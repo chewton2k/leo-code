@@ -289,7 +289,7 @@ impl App {
 
     /// Deliver the draft into the running turn now; the draft stays if that fails.
     fn steer(&mut self) {
-        if composer::has_images() {
+        if composer::has_images() || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             self.send();
             return;
         }

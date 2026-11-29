@@ -433,7 +433,6 @@ fn names_file(task: &str) -> bool {
     })
 }
 
-/// An explicit tier wins; else local rules on the task text. Returns the tier and its source.
 const TIERS: [&str; 3] = ["small", "medium", "large"];
 
 /// The tier of a lead's own model, or None when leo cannot tell ("default" or an unknown id).
@@ -453,6 +452,7 @@ fn cap_tier(tier: &str, lead: Option<usize>, scout: bool) -> Option<&'static str
     (want > ceiling).then(|| TIERS[ceiling])
 }
 
+/// An explicit tier wins; else local rules on the task text. Returns the tier and its source.
 fn pick_tier(explicit: Option<&str>, task: &str) -> (String, &'static str) {
     if let Some(t) = explicit {
         return (t.to_string(), "explicit");
@@ -602,7 +602,11 @@ fn delegate(
         let mut meta = json!({"tier_source": tier_source});
         let mut notices: Vec<String> = redirect.into_iter().collect();
         if capped.is_some() {
-            notices.push(format!("Ran this worker at {tier}, not {asked}: workers stay at or below your own model (a scout may go one tier higher)."));
+            notices.push(if scout && advising {
+                format!("Ran this scout at {tier}, not {asked}: another scout is already advising above your model.")
+            } else {
+                format!("Ran this worker at {tier}, not {asked}: workers stay at or below your own model (one scout at a time may go one tier higher).")
+            });
             meta["tier_capped"] = json!({"asked": asked, "ran": tier});
         }
         if !found.is_empty() {
