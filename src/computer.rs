@@ -13,7 +13,7 @@ const MODIFIERS: &[(&str, u64)] = &[
 ];
 
 /// ANSI virtual keycodes: the character at byte index i has keycode i ('\0' marks gaps).
-const CHARS: &str = "asdfhgzxcv\0bqweryt123465=97-8]ou[ip\0lj'k;\\,/nm.\0\0`";
+const CHARS: &str = "asdfhgzxcv\0bqweryt123465=97-80]ou[ip\0lj'k;\\,/nm.\0\0`";
 
 const NAMED: &[(&str, u16)] = &[
     ("return", 0x24), ("enter", 0x24), ("tab", 0x30), ("space", 0x31), ("delete", 0x33), ("backspace", 0x33),
