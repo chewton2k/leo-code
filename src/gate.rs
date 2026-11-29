@@ -268,6 +268,13 @@ fn deletion_target(target: &str, project: &str, cwd: Option<&Path>) -> Result<Pa
 }
 
 /// Flags that hand an interpreter its program inline: `python3 -c CODE`, `node -e CODE`.
+/// Whether `word` is one of an interpreter's inline-code flags, alone or ending a short cluster (`-Ic`, `-we`).
+fn inline_flag(flags: &[&str], word: &str) -> bool {
+    flags.contains(&word)
+        || (word.len() > 2 && word.starts_with('-') && !word.starts_with("--")
+            && flags.iter().any(|f| f.len() == 2 && f.starts_with('-') && word.ends_with(&f[1..])))
+}
+
 fn inline_flags(name: &str) -> Option<&'static [&'static str]> {
     let flags: &'static [&'static str] = match name {
         n if n.starts_with("python") => &["-c"],
@@ -348,6 +355,10 @@ fn judge_inline(code: &str, project: &str, cwd: Option<&Path>) -> Verdict {
             _ => {}
         }
     }
+    // The working directory named at run time is the project.
+    if ["getcwd", "process.cwd", "Dir.pwd"].iter().any(|h| code.contains(h)) {
+        verdict = verdict.max(Verdict::Block("runs inline code that deletes or moves the project or its history"));
+    }
     // A home path built at run time names no literal to check.
     if ["expanduser", "Path.home", "homedir", "HOME"].iter().any(|h| code.contains(h)) {
         verdict = verdict.max(Verdict::Block("runs inline code that deletes or moves files in your home folder"));
@@ -362,7 +373,7 @@ fn runs_inline_code(cmd: &str) -> bool {
         let mut words = words.iter().map(String::as_str).peekable();
         let name = executable(&mut words).to_lowercase();
         let args: Vec<&str> = words.collect();
-        inline_flags(&name).is_some_and(|flags| args.iter().any(|a| flags.contains(a) || *a == "-") || cmd.contains("<<"))
+        inline_flags(&name).is_some_and(|flags| args.iter().any(|a| inline_flag(flags, a) || *a == "-") || cmd.contains("<<"))
     })
 }
 
@@ -402,8 +413,17 @@ fn rm_verdict(targets: &[&str], project: &str, cwd: Option<&Path>) -> Verdict {
     if targets.is_empty() {
         return ask;
     }
-    // `*`, `**` or `?*` at the root is the whole project.
-    let everything = |rel: &Path| rel.to_str().is_some_and(|r| r.chars().all(|c| matches!(c, '*' | '?')));
+    // `*`, `**`, `?*` or `[!.]*` at the root is the whole project: only wildcards outside brackets.
+    let everything = |rel: &Path| {
+        let mut depth = 0;
+        rel.to_str().is_some_and(|r| {
+            r.chars().all(|c| match c {
+                '[' => { depth += 1; true }
+                ']' => { depth -= 1; true }
+                _ => depth > 0 || matches!(c, '*' | '?'),
+            })
+        })
+    };
     // Project rules come first, so a project kept under /tmp is still protected; temp only frees what lies outside it.
     targets.iter().map(|target| match deletion_target(target, project, cwd) {
         Ok(rel) if matches!(target.trim_end_matches('/'), "." | "*" | "./*") || everything(&rel)
@@ -440,7 +460,9 @@ fn find_deletion(args: &[&str], project: &str, cwd: Option<&Path>) -> Verdict {
         explicit = true;
     }
     // From the project root, only a name or path filter that nothing widens keeps it from deleting everything.
-    let narrowed = args.iter().any(|w| matches!(*w, "-name" | "-iname" | "-path" | "-ipath"))
+    // A pattern narrows only if it names something (`*` does not) and is not the history (`.git`).
+    let names = |p: &&str| p.chars().any(|c| c.is_alphanumeric()) && !p.contains(".git");
+    let narrowed = args.windows(2).any(|w| matches!(w[0], "-name" | "-iname" | "-path" | "-ipath") && names(&w[1]))
         && !args.iter().any(|w| matches!(*w, "-o" | "-or" | "!" | "-not" | ","));
     let floor = if (whole || !explicit) && !narrowed { ask } else { Verdict::Allow };
     // Without a start path find searches ".". Unrecognized leading options can supply other paths.
@@ -529,13 +551,13 @@ fn segment(segment: &str, project: &str, cwd: &mut Option<&Path>, read_only: boo
     let own = match name.as_str() {
         _ if shell => shell_script.map_or(Verdict::Allow, |script| judge_command_in(script, project, cwd)),
         "eval" => judge_command_in(&args.join(" "), project, cwd),
-        n if inline_flags(n).is_some_and(|flags| args.iter().any(|a| flags.contains(a))) => {
+        n if inline_flags(n).is_some_and(|flags| args.iter().any(|a| inline_flag(flags, a))) => {
             // The cleaned words lost every quote, including the program's own; read the raw word instead.
             let flags = inline_flags(n).unwrap_or_default();
             let raw: Vec<&str> = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).collect();
             // The flag counts only after the interpreter's own word, never in a wrapper before it.
             let start = raw.iter().position(|w| basename(&clean(w)).eq_ignore_ascii_case(n)).map_or(raw.len(), |i| i + 1);
-            let code = raw[start..].iter().position(|w| flags.contains(&clean(w).as_str())).and_then(|i| raw.get(start + i + 1)).copied();
+            let code = raw[start..].iter().position(|w| inline_flag(flags, &clean(w))).and_then(|i| raw.get(start + i + 1)).copied();
             match code.and_then(dequote) {
                 Some(code) => judge_inline(&code, project, cwd),
                 None => Verdict::Ask("runs inline code leo cannot read"),
@@ -596,7 +618,18 @@ fn segment(segment: &str, project: &str, cwd: &mut Option<&Path>, read_only: boo
             let hit = |table: &[(&str, &'static str)]| table.iter().find(|(p, _)| command.starts_with(p)).map(|(_, why)| *why);
             let sql = matches!(name.as_str(), "psql" | "mysql" | "mariadb" | "sqlite3" | "duckdb" | "clickhouse")
                 && ["drop table", "drop database", "truncate table", "delete from"].iter().any(|p| command.contains(p));
-            match (hit(BLOCK), hit(ASK)) {
+            // Flags may come in any order or cluster: `git clean -xfd`, `git reset -q --hard`.
+            let flag = |short: char, long: &str| {
+                args.iter().skip(1).any(|a| *a == long || (a.starts_with('-') && !a.starts_with("--") && a.contains(short)))
+            };
+            let git = match args.first().copied().filter(|_| name == "git") {
+                Some("clean") if flag('f', "--force") => Some("deletes untracked files"),
+                Some("reset") if args.contains(&"--hard") => Some("discards uncommitted work"),
+                Some("checkout" | "switch") if flag('f', "--force") => Some("discards uncommitted work"),
+                Some("rm") if flag('f', "--force") && !args.contains(&"--cached") => Some("discards uncommitted work"),
+                _ => None,
+            };
+            match (hit(BLOCK), hit(ASK).or(git)) {
                 (Some(why), _) => Verdict::Block(why),
                 (None, Some(why)) => Verdict::Ask(why),
                 _ if sql => Verdict::Ask("deletes database data"),
@@ -1020,6 +1053,15 @@ mod tests {
             ("git push --delete origin main", "ask"),
             ("git reset --hard HEAD~1", "ask"),
             ("git   clean   -fdx", "ask"),
+            ("git clean -xfd", "ask"),
+            ("git reset -q --hard", "ask"),
+            ("git checkout -f", "ask"),
+            ("git rm -rf --cached build", "allow"),
+            ("rm -rf [!.]*", "ask"),
+            ("find . -name '*' -delete", "ask"),
+            ("find . -name .git -exec rm -rf {} +", "ask"),
+            ("python3 -c \"import shutil,os; shutil.rmtree(os.getcwd())\"", "block"),
+            ("python3 -Ic \"import shutil,os; shutil.rmtree(os.getcwd())\"", "block"),
             ("DROP TABLE users;", "ask"),
             ("find . -name '*.o' -delete", "allow"),
             ("find . -execdir rm {} +", "ask"),
