@@ -1159,7 +1159,7 @@ impl Core {
     }
 
     /// Steer one line when a function `thread` just added closely matches older code elsewhere: names and paths only.
-    /// A match in a file the thread touched may be its own new code, so those files are skipped.
+    /// shortcut: "older than this turn" is approximated by skipping every file this thread touched, so a clone of a helper from a file it also edited is missed; compare against HEAD if that matters.
     fn nudge_dupes(&self, thread: &str, provider: Provider, turn: u64, cwd: &str, rels: &[String], touched: &[String]) {
         let spent = |seen: &HashMap<String, (u64, usize, HashSet<String>)>| seen.get(thread).is_some_and(|s| s.0 == turn && s.1 >= DUPE_NOTES);
         if cwd.is_empty() || spent(&*self.dupe_notes.lock().unwrap()) {

@@ -406,7 +406,7 @@ pub(crate) fn added_symbols(dir: &str, paths: &[String]) -> Vec<graph::Symbol> {
     let mut out = vec![];
     for p in inside_paths(paths) {
         let Ok(new) = std::fs::read_to_string(std::path::Path::new(dir).join(p)) else { continue };
-        let old = git_out(dir, &["show", &format!("HEAD:{p}")]);
+        let old = git_out(dir, &["show", &format!("HEAD:./{p}")]);
         if old.len() < 1 << 16 {
             out.extend(graph::added(p, &old, &new));
         }
