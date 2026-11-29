@@ -1405,9 +1405,12 @@ mod tests {
         let mut scout = worker();
         scout.scout = true;
         assert_eq!(denied(&scout).as_deref(), Some("Write,Edit,MultiEdit,NotebookEdit"));
-        let a = args(&scout, &Settings::default(), None, None, true);
-        let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
-        assert!(settings.get("hooks").is_none());
+        for rtk in [false, true] {
+            let a = args(&scout, &Settings::default(), None, None, rtk);
+            let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
+            assert!(settings["hooks"].get("PreToolUse").is_none());
+            assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "^Bash$");
+        }
     }
 
     #[test]
