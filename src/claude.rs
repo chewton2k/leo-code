@@ -549,14 +549,16 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     t.items.push(Item::new(Kind::Notice, format!("Compacted {} → {} tokens", kilo(pre), kilo(post))));
                 });
             }
-            Ev::Retry(msg) => core.edit_turn(id, turn, |t| {
-                let text = format!("Claude is retrying: {msg}");
-                let start = t.items.iter().rposition(|i| i.kind == Kind::User).map_or(0, |n| n + 1);
-                match t.items[start..].iter_mut().find(|i| i.kind == Kind::Notice && i.text.starts_with("Claude is retrying: ")) {
-                    Some(i) => i.text = text,
-                    None => t.items.push(Item::new(Kind::Notice, text)),
-                }
-            }),
+            Ev::Retry(msg) => {
+                core.edit_turn(id, turn, |t| {
+                    let text = format!("Claude is retrying: {msg}");
+                    let start = t.items.iter().rposition(|i| i.kind == Kind::User).map_or(0, |n| n + 1);
+                    match t.items[start..].iter_mut().find(|i| i.kind == Kind::Notice && i.text.starts_with("Claude is retrying: ")) {
+                        Some(i) => i.text = text,
+                        None => t.items.push(Item::new(Kind::Notice, text)),
+                    }
+                });
+            }
             Ev::Window(window) if window > 0 => {
                 core.edit_turn(id, turn, |t| t.context_window = window);
             }
