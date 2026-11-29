@@ -1,5 +1,8 @@
 use super::*;
 
+/// A pending undo: the file count being computed, and when the first click asked.
+type UndoAsk = (Job<Result<usize, String>>, f64);
+
 #[derive(Default)]
 pub(super) struct ChildLine {
     line: String,
@@ -397,7 +400,12 @@ impl App {
                     let width = (ui.available_width() * 0.86 - 24.0).max(0.0);
                     let ink = arrive(ui, item, p().text, old);
                     let galley = ui.painter().layout_job(composer::skill_layout(&item.text, &names, true, ink, width));
-                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    // Fork and undo sit left of the person's own messages on an idle lead, shown while the row is hovered.
+                    let own = item.detail != crate::core::STEER_DETAIL && item.detail != crate::core::AUTO_DETAIL && !t.is_worker() && !t.busy();
+                    let row_id = ui.make_persistent_id(("user-row", &item.id));
+                    let columns = ui.max_rect().x_range();
+                    let hovered = ui.data(|d| d.get_temp::<egui::Rect>(row_id)).is_some_and(|r| ui.rect_contains_pointer(egui::Rect::from_x_y_ranges(columns, r.y_range())));
+                    let row = ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                             let steered = item.detail == crate::core::STEER_DETAIL;
                             let label = RichText::new("sent mid-turn").font(mono(11.0)).color(p().faint);
@@ -411,7 +419,11 @@ impl App {
                                 }
                             });
                         });
+                        if own {
+                            self.user_actions(ui, t, item, hovered);
+                        }
                     });
+                    ui.data_mut(|d| d.insert_temp(row_id, row.response.rect));
                 }
                 Kind::Assistant => {
                     // Markdown rows must be text height, or list bullets sit above their line.
@@ -509,6 +521,60 @@ impl App {
         rows.known = shown.len();
         ui.data_mut(|d| d.insert_temp(cache_id, rows));
         self.working_row(ui, t);
+    }
+
+    /// Fork and undo for a person's message. Undo counts the files first and runs on a second click.
+    fn user_actions(&mut self, ui: &mut Ui, t: &Thread, item: &Item, hovered: bool) {
+        let ask_id = egui::Id::new(("undo-ask", &item.id));
+        let now = ui.input(|i| i.time);
+        let mut ask = ui.data(|d| d.get_temp::<UndoAsk>(ask_id)).filter(|(_, at)| now - at < 8.0);
+        if !hovered && ask.is_none() {
+            return;
+        }
+        let button = |text: &str| egui::Button::new(RichText::new(text).font(mono(12.0)).color(p().muted)).frame(false);
+        if item.snapshot.is_some() && self.core.can_undo(&t.id) {
+            let counted = ask.as_ref().and_then(|(job, _)| job.lock().unwrap().clone());
+            // Core already put the reason on the thread as a notice.
+            if let Some(Err(_)) = counted {
+                ui.data_mut(|d| d.remove_temp::<UndoAsk>(ask_id));
+                ask = None;
+            }
+            let label = match (&ask, &counted) {
+                (Some(_), Some(Ok(n))) => format!("Undo {n} files? Click again"),
+                (Some(_), _) => "Counting files…".to_string(),
+                (None, _) => "Undo to here".to_string(),
+            };
+            if ui.add(button(&label)).clicked() {
+                let (core, thread, id) = (self.core.clone(), t.id.clone(), item.id.clone());
+                match (&ask, &counted) {
+                    (Some(_), Some(Ok(_))) => {
+                        ui.data_mut(|d| d.remove_temp::<UndoAsk>(ask_id));
+                        self.recall(&item.text);
+                        std::thread::spawn(move || core.undo(&thread, &id));
+                    }
+                    (Some(_), _) => {}
+                    (None, _) => {
+                        let job = spawn_job(ui.ctx(), move || core.undo_count(&thread, &id));
+                        ui.data_mut(|d| d.insert_temp(ask_id, (job, now)));
+                    }
+                }
+            }
+            if let Some((_, at)) = &ask {
+                ui.ctx().request_repaint_after(Duration::from_secs_f64((8.0 - (now - at)).max(0.0)));
+            }
+        }
+        if ui.add(button("Fork")).clicked()
+            && let Some(id) = self.core.fork(&t.id, &item.id)
+        {
+            self.thread = Some(id);
+            self.recall(&item.text);
+        }
+    }
+
+    /// Put a message back in the composer, ahead of anything the person is already typing.
+    fn recall(&mut self, text: &str) {
+        self.draft = if self.draft.trim().is_empty() { text.to_string() } else { format!("{text}\n\n{}", self.draft) };
+        self.focus_composer = true;
     }
 
     pub(super) fn toggle_expanded(&mut self, key: &str, clicked: bool) -> bool {

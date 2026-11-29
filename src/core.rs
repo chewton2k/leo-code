@@ -1221,6 +1221,9 @@ impl Core {
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
             let compact = core.compacting.lock().unwrap().get(&id) == Some(&turn);
+            if !compact {
+                core.snapshot_turn(&id, turn);
+            }
             let res = match provider {
                 Provider::Claude => claude::send(&core, &id, turn, &text, &images),
                 Provider::Codex if compact => codex::compact(&core, &id, turn),
@@ -1232,15 +1235,139 @@ impl Core {
         });
     }
 
-    /// `/leo:review` (the last turn's changes) or `/leo:review branch`.
-    pub fn review(self: &Arc<Self>, thread: &str, _arg: &str) {
-        self.notice(thread, "Review is not available yet");
+    /// Store the folder's Git tree on the person's message that starts `turn`, before the provider sees it.
+    /// Retries, compactions and leo's own turns end on another item, so they never stamp an old message.
+    fn snapshot_turn(&self, thread: &str, turn: u64) {
+        let target = {
+            let st = self.lock();
+            st.thread(thread).filter(|t| t.active_turn(turn) && !t.is_worker() && !t.scout).and_then(|t| {
+                let i = t.items.last().filter(|i| {
+                    i.kind == Kind::User && i.detail != STEER_DETAIL && i.detail != AUTO_DETAIL && i.snapshot.is_none()
+                })?;
+                Some((i.id.clone(), thread_dir(&st, t)))
+            })
+        };
+        let Some((item, dir)) = target else { return };
+        if let Ok(tree) = crate::git::snapshot(&dir, Duration::from_secs(10)) {
+            self.edit(thread, |t| {
+                if let Some(i) = t.item_mut(&item) {
+                    i.snapshot = Some(tree);
+                }
+            });
+        }
     }
 
-    /// `/leo:btw <question>`: a read-only side thread; returns its id.
-    pub fn side_question(self: &Arc<Self>, thread: &str, _question: &str) -> Option<String> {
-        self.notice(thread, "Side questions are not available yet");
-        None
+    /// Whether files may be put back for `thread`: it, its workers and every thread in its folder are idle.
+    pub fn can_undo(&self, thread: &str) -> bool {
+        let st = self.lock();
+        let Some(t) = st.thread(thread) else { return false };
+        let dir = thread_dir(&st, t);
+        !t.busy()
+            && !st.descendants(thread).iter().filter_map(|id| st.thread(id)).any(|c| c.busy())
+            && !st.threads.iter().any(|o| !o.archived && o.busy() && thread_dir(&st, o) == dir)
+    }
+
+    /// (folder, snapshot) of person's message `item`, when nothing is running there.
+    fn undo_target(&self, thread: &str, item: &str) -> Result<(String, String), String> {
+        if !self.can_undo(thread) {
+            return Err("Wait until nothing is running in this folder".into());
+        }
+        let st = self.lock();
+        let t = st.thread(thread).ok_or("The thread is gone")?;
+        let snap = t.items.iter().find(|i| i.id == item).and_then(|i| i.snapshot.clone()).ok_or("No snapshot for this message")?;
+        Ok((thread_dir(&st, t), snap))
+    }
+
+    /// How many files undoing to message `item` would change. Runs git: call it off the UI thread.
+    pub fn undo_count(&self, thread: &str, item: &str) -> Result<usize, String> {
+        self.undo_target(thread, item)
+            .and_then(|(dir, snap)| crate::git::undo_count(&dir, &snap))
+            .inspect_err(|e| self.notice(thread, format!("Could not undo: {e}")))
+    }
+
+    /// Put the folder's files back to how they were before message `item`; a notice says how it went.
+    /// Runs git: call it off the UI thread.
+    pub fn undo(&self, thread: &str, item: &str) {
+        let text = match self.undo_target(thread, item).and_then(|(dir, snap)| crate::git::restore(&dir, &snap, thread)) {
+            Ok((n, root)) => format!(
+                "Files restored to before this message ({n} files). The agent still remembers later turns. Undo again: git -C \"{root}\" restore --source=refs/leo/undo/{thread} -- ."
+            ),
+            Err(e) => format!("Could not undo: {e}"),
+        };
+        self.notice(thread, text);
+    }
+
+    /// `/leo:review` (changes since the last commit) or `/leo:review branch` (since the default branch).
+    pub fn review(self: &Arc<Self>, thread: &str, arg: &str) {
+        let branch = match arg.trim() {
+            "" => false,
+            "branch" => true,
+            _ => return self.notice(thread, "Use /leo:review or /leo:review branch"),
+        };
+        let st = self.lock();
+        let dir = st.thread(thread).map(|t| thread_dir(&st, t));
+        drop(st);
+        let Some(dir) = dir else { return };
+        if !branch {
+            return self.send(thread, &review_request(&dir, None));
+        }
+        let (core, id) = (self.clone(), thread.to_string());
+        std::thread::spawn(move || match crate::git::merge_base(&dir) {
+            Ok(base) => core.send(&id, &review_request(&dir, Some(&base))),
+            Err(e) => core.notice(&id, format!("Nothing to review against: {e}")),
+        });
+    }
+
+    /// A new top-level thread like `thread` (project, provider, model, effort, folder) whose handoff carries
+    /// its conversation before item `upto`, or all of it; `setup` adjusts it before it is saved.
+    fn branch(&self, thread: &str, upto: Option<&str>, setup: impl FnOnce(&mut Thread)) -> Option<String> {
+        self.ensure_loaded(thread);
+        let (project, provider, model, effort, cwd, carried) = {
+            let st = self.lock();
+            let t = st.thread(thread)?;
+            let mut before = t.clone();
+            if let Some(item) = upto {
+                before.items.truncate(t.items.iter().position(|i| i.id == item)?);
+                // Later messages and edits are not part of the conversation up to here.
+                (before.queue, before.touched_paths) = (vec![], vec![]);
+            }
+            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), handoff(&before, None))
+        };
+        let id = self.new_thread(&project, provider, &model, None);
+        self.update(|st| {
+            if let Some(t) = st.thread_mut(&id) {
+                (t.effort, t.cwd, t.handoff) = (effort, cwd, Some(carried));
+                setup(t);
+            }
+            self.store.save_meta(st);
+        });
+        Some(id)
+    }
+
+    /// A new thread that continues from before person's message `item`; returns its id.
+    pub fn fork(&self, thread: &str, item: &str) -> Option<String> {
+        self.branch(thread, Some(item), |_| {})
+    }
+
+    /// `/leo:btw <question>`: a read-only top-level thread with this thread's context; returns its id.
+    pub fn side_question(self: &Arc<Self>, thread: &str, question: &str) -> Option<String> {
+        let question = question.trim();
+        if question.is_empty() {
+            self.notice(thread, "Ask a question after /leo:btw");
+            return None;
+        }
+        let id = self.side_thread(thread, question)?;
+        if let Some(start) = self.prepare_send(&id, question, vec![]) {
+            self.launch_turn(&id, start);
+        }
+        Some(id)
+    }
+
+    fn side_thread(&self, thread: &str, question: &str) -> Option<String> {
+        self.branch(thread, None, |t| {
+            t.scout = true;
+            t.title = format!("btw: {}", title_from(question));
+        })
     }
 
     /// Ask a thread and its busy workers to stop; each is confirmed by its provider or timed out.
@@ -1514,7 +1641,8 @@ impl Core {
                 self.store.remove_items(id);
             }
             self.store.save_meta(st);
-            worktrees
+            // A fork or side question may still work in the same worktree.
+            worktrees.into_iter().filter(|(_, path)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect::<Vec<_>>()
         });
         // Removing a large worktree takes a while; the UI calls this, so do it off its thread.
         if !worktrees.is_empty() {
@@ -2053,6 +2181,17 @@ fn begin_turn_with(t: &mut Thread, text: String, images: Vec<String>) -> TurnSta
     let mut start = start_turn(t, prompt);
     start.3 = images;
     start
+}
+
+/// What `/leo:review` asks the agent: the changes since the last commit, or since `base` on this branch.
+fn review_request(dir: &str, base: Option<&str>) -> String {
+    let (what, diff) = match base {
+        None => ("the changes since the last commit", "HEAD".to_string()),
+        Some(base) => ("this branch's changes", base.to_string()),
+    };
+    format!(
+        "Review {what}: run `git diff {diff}` and `git ls-files --others --exclude-standard` in {dir}, then report bugs, risks and missing tests, most severe first, with file:line."
+    )
 }
 
 fn turn_prompt(t: &Thread, text: &str) -> String {
@@ -4059,5 +4198,60 @@ pub(crate) mod tests {
         let st = core.lock();
         let h = &st.thread(&id).unwrap().harness;
         assert_eq!((h.confidence.clone(), h.spiked), (vec![40, 90], true));
+    }
+
+    #[test]
+    fn review_requests_name_the_scope_and_folder() {
+        let working = review_request("/repo", None);
+        assert!(working.contains("`git diff HEAD`") && working.contains("`git ls-files --others --exclude-standard` in /repo"));
+        assert!(working.starts_with("Review the changes since the last commit"));
+        assert!(review_request("/repo", Some("abc123")).contains("`git diff abc123`"));
+    }
+
+    #[test]
+    fn a_fork_carries_only_the_conversation_before_its_message() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let later = Item::new(Kind::User, "second request");
+        let at = later.id.clone();
+        core.edit(&id, |t| {
+            t.items.extend([Item::new(Kind::User, "first request"), Item::new(Kind::Assistant, "first reply"), later, Item::new(Kind::Assistant, "second reply")]);
+            t.effort = Some("high".into());
+        });
+        let fork = core.fork(&id, &at).unwrap();
+        let st = core.lock();
+        let (f, t) = (st.thread(&fork).unwrap(), st.thread(&id).unwrap());
+        let carried = f.handoff.as_deref().unwrap();
+        assert!(carried.contains("first request") && carried.contains("first reply") && !carried.contains("second"));
+        assert_eq!((f.project.as_str(), f.provider, f.model.as_str(), f.effort.as_deref()), (t.project.as_str(), t.provider, t.model.as_str(), Some("high")));
+        assert!(f.parent.is_none() && f.items.is_empty() && !f.scout);
+    }
+
+    #[test]
+    fn a_side_question_is_a_read_only_thread_with_the_context() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.items.extend([Item::new(Kind::User, "fix the parser"), Item::new(Kind::Assistant, "done in lib.rs")]));
+        let side = core.side_thread(&id, "why step 2?").unwrap();
+        assert!(core.prepare_send(&side, "why step 2?", vec![]).is_some());
+        let st = core.lock();
+        let t = st.thread(&side).unwrap();
+        assert!(t.scout && t.parent.is_none() && t.title == "btw: why step 2?");
+        assert!(t.handoff.as_deref().unwrap().contains("fix the parser"));
+        assert_eq!(t.items.last().map(|i| (i.kind == Kind::User, i.text.as_str())), Some((true, "why step 2?")));
+    }
+
+    #[test]
+    fn undo_waits_for_every_thread_in_the_folder() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let other = core.new_thread(&project, Provider::Codex, "default", None);
+        assert!(core.can_undo(&id));
+        core.edit(&other, |t| t.status = Status::Running);
+        assert!(!core.can_undo(&id));
+        assert!(core.undo_count(&id, "missing").is_err());
+        core.edit(&other, |t| t.archived = true);
+        assert!(core.can_undo(&id));
     }
 }
