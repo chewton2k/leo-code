@@ -632,6 +632,7 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         return;
     };
     if bound {
+        core.alive(&id, number);
         note_files(srv, &id, number, v);
         for ev in events(v) {
             apply(core, srv, &id, number, ev);
@@ -900,12 +901,6 @@ pub fn events(v: &Value) -> Vec<Ev> {
         _ if v.get("id").is_some() => vec![Ev::Unsupported { request: v["id"].clone() }],
         _ => vec![],
     }
-}
-
-/// A failure worth one automatic retry: the server is overloaded or returned a 5xx.
-pub(crate) fn transient(why: &str) -> bool {
-    let low = why.to_lowercase();
-    low.contains("overloaded") || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| ["500", "502", "503", "504", "529"].contains(&w))
 }
 
 fn command_actions(item: &Value) -> impl Iterator<Item = &str> {

@@ -196,6 +196,8 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
     let (core2, id2, proc2, mut token_file) = (core.clone(), id.to_string(), proc.clone(), cfg);
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let turn = proc2.turn.lock().unwrap().number;
+            core2.alive(&id2, turn);
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
                 // Claude has read its MCP config by the time it reports init; the token stays only in its memory.
                 if v["type"] == "system" && v["subtype"] == "init" && let Some(path) = token_file.take() {
@@ -787,15 +789,6 @@ fn clock_of(s: &str) -> Option<(i32, i32)> {
     (min < 60).then_some((hour, min))
 }
 
-/// A failure worth one automatic retry: the API is overloaded or rate limited, not out of plan usage.
-pub(crate) fn transient(why: &str) -> bool {
-    let low = why.to_lowercase();
-    let body = low.strip_prefix("usage limit reached: ").unwrap_or(&low);
-    let word = |w: &str| body.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w);
-    !["usage limit", "hit your limit", "resets"].iter().any(|k| body.contains(k))
-        && (["overloaded", "rate limit", "rate_limit"].iter().any(|k| body.contains(k)) || word("529") || word("429"))
-}
-
 /// The file one of Claude's edit tools writes.
 fn edited_path(name: &str, input: &Value) -> Option<String> {
     if !matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
@@ -996,13 +989,6 @@ mod tests {
         let v = json!({"type": "result", "is_error": true, "errors": ["x".repeat(500)]});
         assert!(failure(v).len() == 300);
         assert!(session_missing("Error: No conversation found with session ID: abc"));
-    }
-
-    #[test]
-    fn only_overload_and_rate_limit_are_transient() {
-        assert!(transient("API Error: 529 overloaded_error") && transient("Usage limit reached: API Error: 429 rate limit"));
-        assert!(!transient("Usage limit reached: Claude usage limit reached, resets 3pm"));
-        assert!(!transient("Claude is signed out. Sign in from Settings, then send again: 401") && !transient("boom 5290"));
     }
 
     #[test]
