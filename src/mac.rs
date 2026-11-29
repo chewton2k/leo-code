@@ -51,10 +51,7 @@ mod imp {
                             .map(|png| super::Pasted::Image(png.bytes().to_vec()))
                     }
                 };
-                match pasted {
-                    Some(p) if on(p) => std::ptr::null_mut(),
-                    _ => event.as_ptr(),
-                }
+                if pasted.is_some_and(&on) { std::ptr::null_mut() } else { event.as_ptr() }
             });
             // The monitor lives for the whole app, so its token is never released.
             std::mem::forget(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler) });
