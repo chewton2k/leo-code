@@ -55,6 +55,16 @@ fn cache_ttl(t: &Thread, s: &Settings) -> i64 {
     }
 }
 
+/// A turn's cache-read share (percent) and, when it fell under 20% from over 60% on a prompt over 20k tokens, the input re-read at full price.
+fn cache_share(prev: Option<u64>, input: u64, cached: u64) -> (Option<u64>, Option<u64>) {
+    let total = input + cached;
+    if total == 0 {
+        return (None, None);
+    }
+    let pct = cached * 100 / total;
+    (Some(pct), (total > 20_000 && pct < 20 && prev.is_some_and(|p| p > 60)).then_some(input))
+}
+
 pub(crate) const STEER_DETAIL: &str = "steer";
 /// Marks a user item leo wrote itself (a nudge, goal iteration or check), drawn as a muted row.
 pub(crate) const AUTO_DETAIL: &str = "auto";
@@ -75,6 +85,7 @@ fn turn_opening(items: &[Item]) -> Option<usize> {
 const PLAN_NOTICE: &str = "Plan updated (";
 const MEASURING: &str = "Measuring…";
 const RECHECK: &str = "Your confidence went";
+const REPLY: &str = "[leo] Reply to the person with a short summary now; do no more work.";
 /// Automatic turns allowed since the person last wrote.
 const MAX_POKES: u32 = 10;
 /// Plan nudges per unchanged set of open steps.
@@ -100,6 +111,8 @@ pub(crate) enum FollowUp {
     Nudge { text: String, nudged: (u64, u32) },
     /// The nudge budget for this fingerprint is spent.
     NudgeSpent(u64),
+    /// A follow-up turn ended on a tool call with no reply: one automatic turn asking for the summary.
+    Reply,
     /// The automatic-turn cap: a notice and no turn.
     Stop(String),
 }
@@ -197,7 +210,10 @@ pub(crate) fn follow_up(t: &Thread, children_busy: bool, auto_continue: bool, no
         FollowUp::None
     };
     // Until has its own hourly cap and idle stop, so a long run is not cut at the general cap.
-    let starts = matches!(next, FollowUp::Recheck(_) | FollowUp::Measure | FollowUp::Nudge { .. });
+    let silent = rest.iter().rposition(|i| i.kind == Kind::Tool).is_some_and(|n| !rest[n + 1..].iter().any(|i| i.kind == Kind::Assistant));
+    let replied = t.items.iter().rev().take_while(|i| i.kind != Kind::User || i.detail == STEER_DETAIL || i.detail == AUTO_DETAIL).any(|i| i.text == REPLY);
+    let next = if next == FollowUp::None && auto_continue && auto && silent && !replied { FollowUp::Reply } else { next };
+    let starts = matches!(next, FollowUp::Recheck(_) | FollowUp::Measure | FollowUp::Nudge { .. } | FollowUp::Reply);
     if starts && h.pokes >= MAX_POKES {
         return FollowUp::Stop(format!("Stopped following up: {MAX_POKES} automatic turns since your last message"));
     }
@@ -430,6 +446,8 @@ pub struct Core {
     lines: Mutex<HashMap<String, (u64, String)>>,
     /// Thread -> (turn, start time, usage at its start) for the run ledger. Locked innermost.
     started: Mutex<HashMap<String, (u64, Instant, Usage)>>,
+    /// Thread -> its latest turn's cache-read share of the prompt, in percent. Locked innermost.
+    cache_hit: Mutex<HashMap<String, u64>>,
     /// (receiver, path) -> when a peer notice about it was last steered in. Locked innermost.
     peer_notes: Mutex<HashMap<(String, String), Instant>>,
     /// Thread -> (turn, duplicate notes sent that turn, symbols already noted); see `take_dupe_note`. Locked innermost.
@@ -497,6 +515,7 @@ impl Core {
             saved: Mutex::new(HashMap::new()),
             lines: Mutex::new(HashMap::new()),
             started: Mutex::new(HashMap::new()),
+            cache_hit: Mutex::new(HashMap::new()),
             peer_notes: Mutex::new(HashMap::new()),
             dupe_notes: Mutex::new(HashMap::new()),
             usage_warned: Mutex::default(),
@@ -598,6 +617,11 @@ impl Core {
         self.store.log(event, thread, extra);
     }
 
+    /// The share of the thread's latest turn's prompt that was read from cache, in percent.
+    pub fn last_cache_pct(&self, thread: &str) -> Option<u64> {
+        self.cache_hit.lock().unwrap().get(thread).copied()
+    }
+
     fn log_turn_start(&self, t: &Thread, compact: bool) {
         let extra = json!({"turn": t.turn, "provider": t.provider.name(), "model": t.model, "worker": t.is_worker(), "compact": compact});
         self.log_event("turn_start", &t.id, extra);
@@ -613,6 +637,13 @@ impl Core {
         runs.reverse();
         runs.truncate(limit);
         runs
+    }
+
+    /// How many `event` lines today's and yesterday's logs hold.
+    pub fn event_count(&self, event: &str) -> usize {
+        self.store.flush();
+        let text = self.store.read_logs(2);
+        text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|e| e["event"] == event).count()
     }
 
     /// Last non-empty line of a worker's latest assistant, tool or notice text; an unloaded transcript is read from its file tail once per rev.
@@ -893,6 +924,7 @@ impl Core {
                 return None;
             }
             FollowUp::Recheck(text) => text,
+            FollowUp::Reply => REPLY.into(),
             FollowUp::Until { text, idle } => {
                 if let Some(u) = &mut t.harness.until {
                     u.idle = idle;
@@ -2017,14 +2049,26 @@ impl Core {
                 }
                 other => other,
             };
-            let (ms, tin, tout) = match self.started.lock().unwrap().remove(thread).filter(|(n, ..)| *n == turn) {
-                Some((_, at, u)) => (at.elapsed().as_millis() as u64, t.usage.input.saturating_sub(u.input), t.usage.output.saturating_sub(u.output)),
-                None => (0, 0, 0),
+            let (ms, tin, tout, tcached) = match self.started.lock().unwrap().remove(thread).filter(|(n, ..)| *n == turn) {
+                Some((_, at, u)) => (at.elapsed().as_millis() as u64, t.usage.input.saturating_sub(u.input), t.usage.output.saturating_sub(u.output), t.usage.cached.saturating_sub(u.cached)),
+                None => (0, 0, 0, 0),
             };
+            // A compaction rebuilds the prompt on purpose, so its turn neither warns nor sets the baseline.
+            if !compacted {
+                let mut hits = self.cache_hit.lock().unwrap();
+                let (pct, missed) = cache_share(hits.get(thread).copied(), tin, tcached);
+                if let Some(missed) = missed {
+                    t.items.push(Item::new(Kind::Notice, format!("Prompt cache missed: {}k tokens re-read at full price", missed / 1000)));
+                    self.log_event("cache_miss", thread, json!({"turn": turn, "tokens": missed, "pct": pct, "prev_pct": hits.get(thread)}));
+                }
+                if let Some(pct) = pct {
+                    hits.insert(thread.to_string(), pct);
+                }
+            }
             let (trail, spike) = if compacted { Default::default() } else { confidence(&t.items[turn_opening(&t.items).map_or(0, |n| n + 1)..]) };
             let run = json!({
                 "turn": turn, "end": end.kind(), "worker": t.is_worker(), "provider": t.provider.name(), "model": t.model,
-                "effort": t.effort, "tier": t.tier, "tokens_in": tin, "tokens_out": tout, "duration_ms": ms,
+                "effort": t.effort, "tier": t.tier, "tokens_in": tin, "tokens_cached": tcached, "tokens_out": tout, "duration_ms": ms,
                 "confidence_first": trail.first(), "confidence_last": trail.last(), "spiked": spike.is_some(),
             });
             self.log_event("turn_end", thread, run);
@@ -4299,6 +4343,36 @@ pub(crate) mod tests {
         t.items.pop();
         t.harness.pokes = MAX_POKES;
         assert!(matches!(follow_up(&t, false, true, 0), FollowUp::Stop(_)));
+    }
+
+    #[test]
+    fn cache_share_flags_a_drop_from_a_warm_big_prompt() {
+        assert_eq!(cache_share(Some(90), 85_000, 5_000), (Some(5), Some(85_000)));
+        assert_eq!(cache_share(Some(90), 10_000, 5_000).1, None, "a small prompt");
+        assert_eq!(cache_share(Some(50), 85_000, 5_000).1, None, "it was not warm before");
+        assert_eq!(cache_share(None, 85_000, 5_000).1, None, "no turn before");
+        assert_eq!(cache_share(Some(90), 60_000, 40_000), (Some(40), None), "still above 20%");
+        assert_eq!(cache_share(Some(90), 0, 0), (None, None), "a turn with no usage keeps the last share");
+    }
+
+    #[test]
+    fn follow_up_asks_for_a_reply_once_when_a_cycle_ends_on_a_tool_call() {
+        let mut t = peer("l", None, Status::Idle, &[]);
+        t.items = vec![Item::new(Kind::User, "fix it"), Item::new(Kind::Tool, "$ cargo test")];
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "the person's own turn is not followed up");
+        t.items.extend([auto("[leo] keep going"), said("Looking."), Item::new(Kind::Tool, "$ cargo test")]);
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::Reply);
+        assert_eq!(follow_up(&t, false, false, 0), FollowUp::None, "auto_continue off");
+        t.items.push(said("Tests pass."));
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "it already replied");
+        t.items.pop();
+        t.items.extend([auto(REPLY), Item::new(Kind::Tool, "$ git status")]);
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "once per person message");
+        t.items.push(Item::new(Kind::User, "again"));
+        t.items.extend([auto("[leo] keep going"), Item::new(Kind::Tool, "$ ls")]);
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::Reply, "a new message resets it");
+        t.harness.pokes = MAX_POKES;
+        assert!(matches!(follow_up(&t, false, true, 0), FollowUp::Stop(_)), "the automatic-turn cap applies");
     }
 
     #[test]

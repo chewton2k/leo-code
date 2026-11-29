@@ -436,8 +436,9 @@ impl App {
                 ui.separator();
                 ui.label(RichText::new("Billed").color(p().text));
                 ui.add(egui::Label::new(tag(&format!(
-                    "For this thread incl. workers: {} in, {} read from cache, {} out over {} turns",
-                    compact(usage.input), compact(usage.cached), compact(usage.output), usage.turns
+                    "For this thread incl. workers: {} in, {} read from cache{}, {} out over {} turns",
+                    compact(usage.input), compact(usage.cached),
+                    self.core.last_cache_pct(&t.id).map_or_else(String::new, |n| format!(" (last turn {n}%)")), compact(usage.output), usage.turns
                 ))).wrap());
                 ui.separator();
                 ui.label(RichText::new("Limits").color(p().text));

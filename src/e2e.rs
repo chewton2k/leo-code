@@ -175,6 +175,34 @@ fn need(ok: bool, why: &str) -> Result<(), String> {
     if ok { Ok(()) } else { Err(why.chars().take(300).collect()) }
 }
 
+/// What the run cost in leo's own steps, for the EVAL line: workers, tiers, escalations, rechecks, nudges, cache misses and what workers added.
+fn score(e: &Env, lead: &str) -> serde_json::Value {
+    let (all, dirs) = {
+        let st = e.core.lock();
+        let all: Vec<Thread> = st.thread(lead).into_iter().chain(st.children(lead)).cloned().collect();
+        let dirs: Vec<_> = st.children(lead).map(|c| (thread_dir(&st, c), c.touched_paths.clone())).collect();
+        (all, dirs)
+    };
+    let autos = |want: fn(&str) -> bool| {
+        all.iter().flat_map(|t| &t.items).filter(|i| i.kind == Kind::User && i.detail == crate::core::AUTO_DETAIL && want(&i.text)).count()
+    };
+    let mut tiers = std::collections::BTreeMap::<&str, usize>::new();
+    for c in all.iter().filter(|t| t.is_worker()) {
+        *tiers.entry(c.tier.as_deref().unwrap_or("none")).or_default() += 1;
+    }
+    let (mut lines, mut symbols) = (0, 0);
+    for (dir, paths) in dirs.iter().filter(|(d, p)| !d.is_empty() && !p.is_empty()) {
+        let b = crate::mcp::bloat(dir, paths);
+        lines += b["added_lines"].as_u64().unwrap_or(0);
+        symbols += b["added_symbols"].as_array().map_or(0, Vec::len);
+    }
+    json!({
+        "workers": dirs.len(), "tiers": tiers, "escalations": e.core.event_count("escalated"),
+        "rechecks": autos(|t| t.starts_with("Your confidence went")), "nudges": autos(|t| t.starts_with("[leo]") && t.contains("plan step")),
+        "cache_misses": e.core.event_count("cache_miss"), "added_lines": lines, "added_symbols": symbols,
+    })
+}
+
 /// Run the lead on `task`, then `check` the repo. The EVAL line is printed before any assert so failures are recorded too.
 fn eval(
     name: &str,
@@ -185,10 +213,11 @@ fn eval(
     check: impl FnOnce(&Path) -> Result<(), String>,
 ) {
     let e = fixture(files);
-    let (_, th) = run(&e, Provider::Claude, SONNET, &format!("{LEAD}\n\n{task}"));
+    let (lead, th) = run(&e, Provider::Claude, SONNET, &format!("{LEAD}\n\n{task}"));
     let verdict = check(&e.dirs[1]);
+    let score = score(&e, &lead);
     let runs = e.core.recent_runs(100);
-    println!("EVAL {}", json!({"task": name, "expected": expected, "pass": verdict.is_ok(), "why": verdict.as_ref().err(), "runs": runs}));
+    println!("EVAL {}", json!({"task": name, "expected": expected, "pass": verdict.is_ok(), "why": verdict.as_ref().err(), "score": score, "runs": runs}));
     if let Err(why) = verdict {
         panic!("{name}: check failed: {why}; lead said {:?}", th.final_text);
     }

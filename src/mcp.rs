@@ -180,7 +180,10 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
             "instructions": "Use leo_run to hand self-contained subtasks to worker agents in parallel; one script can delegate, wait and summarize.",
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": [tool_definition(&core.lock().settings)]})),
+        "tools/list" => {
+            let st = core.lock();
+            Ok(json!({"tools": [tool_definition(&st.settings, st.thread(thread).is_some_and(Thread::is_worker))]}))
+        }
         "tools/call" if msg["params"]["name"] == "leo_run" => {
             let code = msg["params"]["arguments"]["code"].as_str().unwrap_or_default();
             Ok(match run(core, thread, code) {
@@ -204,6 +207,7 @@ const API: &str = r#"declare const leo: {
     collapse(from: number | string, to: number | string, summary: string): string; // returns "from..to"; after this call returns, leo restarts the turn with your summary
     get(tag: string): string; // original event or inclusive range, up to 20,000 characters
   };
+  status(id: string): Result;
   /** Start a worker on this project and return its id. Only leads can delegate.
    *  The worker sees only `task`. State the objective, scope, output and acceptance check.
    *  Use small only for checkable mechanical work (searches, renames, test runs).
@@ -233,7 +237,6 @@ const API: &str = r#"declare const leo: {
   wait(id: string, seconds?: number, o?: { format?: "json" }): Result;
   /** Same as wait, returning every worker's status on completion, approval, or timeout. */
   waitAll(ids: string[], seconds?: number, o?: { format?: "json" }): Result[];
-  status(id: string): Result;
   /** Steer a worker's running turn with extra instructions (it reads them after its current tool calls);
    *  an idle worker gets them as a new message. Only your own workers. */
   send(id: string, text: string): void;
@@ -270,24 +273,34 @@ type Result = { id: string; name: string; status: "running" | "waiting_approval"
 // Errors thrown by leo methods have a boolean retryable property.
 declare function print(...values: unknown[]): void;"#;
 
-fn tool_definition(settings: &Settings) -> Value {
+/// `worker` threads cannot delegate, so their text leaves out the API from `delegate` through `cancel`.
+fn tool_definition(settings: &Settings, worker: bool) -> Value {
     let (option, hint) = match (settings.claude.enabled, settings.codex.enabled) {
         (true, true) => ("; provider?: \"claude\" | \"codex\"", "If Codex hits a usage or rate limit, pass provider: \"claude\" on retry."),
         (true, false) => ("; provider?: \"claude\"", ""),
         (false, true) => ("; provider?: \"codex\"", ""),
         (false, false) => ("", "Delegation is disabled in settings."),
     };
-    let api = API.replace("{provider_option}", option).replace("{provider_hint}", hint);
+    let mut api = API.replace("{provider_option}", option).replace("{provider_hint}", hint);
+    if worker && let (Some(from), Some(to)) = (api.find("  /** Start a worker"), api.find("  /** The measured goal")) {
+        api.replace_range(from..to, "");
+    }
+    let (lead, example) = if worker {
+        ("", "")
+    } else {
+        (
+            "Skip delegation for trivial or single-step tasks. Favor read-heavy delegation over parallel writes. For long jobs, delegate \
+             and return the ids, then wait in a later call. Filter and merge results in JavaScript. Check each result's overlaps \
+             before merging workers that edited files. ",
+            "\n\nExample:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({ task: `List TODOs in ${f} as file:line. Read only that file. The lead will compare the list to rg -n TODO.`, tier: \"small\" }));\n\
+             const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${r.id}: ${r.status}`).join(\"\\n\");",
+        )
+    };
     json!({
         "name": "leo_run",
         "description": format!(
-            "Run a short JavaScript program to manage your context or coordinate workers. Skip delegation for trivial \
-             or single-step tasks. Favor read-heavy delegation over parallel writes. For long jobs, delegate \
-             and return the ids, then wait in a later call. Filter and merge results in JavaScript. Check each result's overlaps \
-             before merging workers that edited files. Returned \
-             text and print() output share a {RETURN_CAP}-byte cap, extended for context reads. JavaScript has no filesystem or network access.\n\n{api}\n\n\
-             Example:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({{ task: `List TODOs in ${{f}} as file:line. Read only that file. The lead will compare the list to rg -n TODO.`, tier: \"small\" }}));\n\
-             const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${{r.id}}: ${{r.status}}`).join(\"\\n\");"
+            "Run a short JavaScript program to manage your context or coordinate workers. {lead}Returned \
+             text and print() output share a {RETURN_CAP}-byte cap, extended for context reads. JavaScript has no filesystem or network access.\n\n{api}{example}"
         ),
         "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "description": "JavaScript function body; use `return` for the result"}}, "required": ["code"]},
         // Claude Code defers MCP tools behind tool search; delegation is leo's core move, so keep it loaded.
@@ -402,7 +415,7 @@ pub(crate) fn added_symbols(dir: &str, paths: &[String]) -> Vec<graph::Symbol> {
 
 /// `added_lines`, `removed_lines` (`git diff --numstat` against HEAD, untracked files counted whole) and `added_symbols`
 /// for the touched `paths`. Empty outside a git repo. Runs git, so call it with no lock held.
-fn bloat(dir: &str, paths: &[String]) -> Value {
+pub(crate) fn bloat(dir: &str, paths: &[String]) -> Value {
     let safe = inside_paths(paths);
     if safe.is_empty() || !in_repo(dir) {
         return json!({});
@@ -1475,7 +1488,11 @@ mod tests {
         let r: Value = serde_json::from_str(&run(&c, &lead, &format!("return leo.status('{solo}')")).unwrap()).unwrap();
         let touched = r["touched"].as_array().unwrap();
         assert_eq!((touched.len(), touched[30].as_str()), (31, Some("+5 more")));
-        assert!(tool_definition(&Settings::default())["description"].as_str().unwrap().contains("overlaps"));
+        assert!(tool_definition(&Settings::default(), false)["description"].as_str().unwrap().contains("overlaps"));
+        let lean = tool_definition(&Settings::default(), true)["description"].as_str().unwrap().to_string();
+        assert!(!lean.contains("delegate(") && !lean.contains("waitAll(") && !lean.contains("cancel(") && lean.contains("goal(id?: string)"));
+        let seen = |id: &str| handle(&c, id, &json!({"id": 1, "method": "tools/list"})).unwrap()["result"]["tools"][0]["description"].as_str().unwrap().contains("delegate(");
+        assert!(seen(&lead) && !seen(&solo));
     }
 
     /// A git repo with the given files committed, removed with the returned guard.
@@ -1512,7 +1529,7 @@ mod tests {
         assert!(found[0]["score"].as_f64().unwrap() > 0.1 && found[0]["why"].is_array());
         assert!(run(&c, &lead, "try { leo.similar({}) } catch (e) { return e.message }").unwrap().contains("pass text or at"));
         assert_eq!(run(&c, &lead, "return leo.dupes({ min: 0.9 }).length").unwrap(), "0");
-        let api = tool_definition(&Settings::default())["description"].as_str().unwrap().to_string();
+        let api = tool_definition(&Settings::default(), false)["description"].as_str().unwrap().to_string();
         assert!(api.contains("similar(o: {") && api.contains("dupes(o?: {") && api.contains("added_symbols?: string[]"));
     }
 
@@ -1537,7 +1554,7 @@ mod tests {
         assert_eq!(run(&c, &lead, "return leo.refs('build_index')[0].line").unwrap(), "2");
         assert!(run(&c, &lead, "return leo.map(800)").unwrap().len() <= 820);
         assert!(run(&c, &lead, "try { leo.outline('../x') } catch (e) { return e.message }").unwrap().contains("relative path"));
-        assert!(tool_definition(&Settings::default())["description"].as_str().unwrap().contains("outline(path: string)"));
+        assert!(tool_definition(&Settings::default(), false)["description"].as_str().unwrap().contains("outline(path: string)"));
     }
 
     #[test]
@@ -1701,7 +1718,7 @@ mod tests {
         assert_eq!(own, json!({"cmd": "bench", "max": false, "target": 350, "objective": "go faster", "history": [412]}), "JS hands whole numbers back as integers");
         assert_eq!(run(&c, &lead, &format!("return leo.goal('{w}').cmd")).unwrap(), "w");
         assert!(run(&c, &lead, &format!("try {{ leo.goal('{other}') }} catch (e) {{ return e.message }}")).unwrap().contains("not one of your workers"));
-        assert!(tool_definition(&Settings::default())["description"].as_str().unwrap().contains("goal(id?: string)"));
+        assert!(tool_definition(&Settings::default(), false)["description"].as_str().unwrap().contains("goal(id?: string)"));
     }
 
     #[test]
