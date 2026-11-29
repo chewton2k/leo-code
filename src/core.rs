@@ -77,7 +77,7 @@ const RECHECK: &str = "Your confidence went";
 const MAX_POKES: u32 = 10;
 /// Plan nudges per unchanged set of open steps.
 const NUDGES: u32 = 3;
-const GOAL_ITERATIONS: usize = 10;
+pub(crate) const GOAL_ITERATIONS: usize = 10;
 /// Measurements without a new best before a goal stops.
 const GOAL_PATIENCE: usize = 3;
 const METRIC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -1325,10 +1325,11 @@ impl Core {
             })
         };
         let Some((item, dir)) = target else { return };
+        let at = unix_now();
         if let Ok(tree) = crate::git::snapshot(&dir, Duration::from_secs(10)) {
             self.edit(thread, |t| {
                 if let Some(i) = t.item_mut(&item) {
-                    i.snapshot = Some(tree);
+                    i.snapshot = Some(format!("{tree}@{at}"));
                 }
             });
         }
@@ -1366,8 +1367,8 @@ impl Core {
     /// Runs git: call it off the UI thread.
     pub fn undo(&self, thread: &str, item: &str) {
         let text = match self.undo_target(thread, item).and_then(|(dir, snap)| crate::git::restore(&dir, &snap, thread)) {
-            Ok((n, root)) => format!(
-                "Files restored to before this message ({n} files). The agent still remembers later turns. Undo again: git -C \"{root}\" restore --source=refs/leo/undo/{thread} -- ."
+            Ok((n, root, saved)) => format!(
+                "Files restored to before this message ({n} files). The agent still remembers later turns. Undo again: git -C \"{root}\" restore --source={saved} -- ."
             ),
             Err(e) => format!("Could not undo: {e}"),
         };

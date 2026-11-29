@@ -616,6 +616,9 @@ impl App {
                     logo
                 };
                 ui.add(logo).on_hover_text(t.provider.name());
+                if let Some((done, total)) = t.harness.progress().filter(|(done, total)| t.busy() || done < total) {
+                    ui.label(RichText::new(format!("{done}/{total}")).size(12.0).color(p().faint)).on_hover_text("Plan steps done");
+                }
                 if finished {
                     let time = if t.last_active > 0 { clock(t.last_active) } else { "—".into() };
                     ui.label(RichText::new(time).size(12.0).color(p().faint)).on_hover_text("Finished time");

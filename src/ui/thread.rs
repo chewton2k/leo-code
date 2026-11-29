@@ -329,6 +329,10 @@ impl App {
                     if t.is_some_and(|t| t.scout && t.parent.is_none()) {
                         ui.add(egui::Label::new(tag("Plan")).truncate()).on_hover_text("Plan mode: read-only until you turn it off");
                     }
+                    if let Some((g, measuring)) = t.and_then(|t| Some((t.harness.goal.as_ref()?, t.harness.measuring))) {
+                        let target = g.target.map_or("no target".to_string(), |v| format!("target {v}"));
+                        ui.add(egui::Label::new(tag(&goal_chip(g, measuring))).truncate()).on_hover_text(format!("{} · {target}", g.cmd));
+                    }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         let width = ui.available_width();
                         let gap = ui.spacing().item_spacing.x;
@@ -1201,9 +1205,31 @@ fn tool_failed(provider: Provider, item: &Item) -> bool {
     }
 }
 
+/// The header chip for a measured goal: last value, best value and iteration count.
+fn goal_chip(g: &crate::state::Goal, measuring: bool) -> String {
+    let best = g.history.iter().copied().reduce(|a, b| if (b > a) == g.max { b } else { a });
+    match (g.history.last(), best) {
+        _ if measuring => "◎ measuring…".into(),
+        (Some(last), Some(best)) => format!("◎ {last} · best {best} · {}/{}", g.history.len(), crate::core::GOAL_ITERATIONS),
+        _ => "◎ goal set".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goal_chip_text() {
+        let mut g = crate::state::Goal { cmd: "bench".into(), max: false, target: None, objective: "x".into(), history: vec![], fails: 0 };
+        assert_eq!(goal_chip(&g, false), "◎ goal set");
+        assert_eq!(goal_chip(&g, true), "◎ measuring…");
+        g.history = vec![5.0, 3.5, 4.0];
+        assert_eq!(goal_chip(&g, false), "◎ 4 · best 3.5 · 3/10");
+        g.max = true;
+        assert_eq!(goal_chip(&g, false), "◎ 4 · best 5 · 3/10");
+        assert_eq!(goal_chip(&g, true), "◎ measuring…");
+    }
 
     #[test]
     fn home_summary_uses_number_words() {

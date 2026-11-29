@@ -440,6 +440,20 @@ pub fn snapshot(cwd: &str, limit: Duration) -> Result<String, String> {
     write_tree(&root, &TempIndex::new()?.file(), deadline)
 }
 
+/// (tree, unix seconds it was taken) of a stored snapshot; old ones are a bare tree id.
+fn split_snap(snap: &str) -> (&str, Option<i64>) {
+    snap.split_once('@').map_or((snap, None), |(tree, at)| (tree, at.parse().ok()))
+}
+
+/// The next `refs/leo/undo/<key>/<n>` number, and the commit of the old single `refs/leo/undo/<key>` ref
+/// (it blocks a directory of that name), from `for-each-ref --format='%(refname) %(objectname)'` lines.
+fn next_undo(listing: &str, key: &str) -> (u32, Option<String>) {
+    let base = format!("refs/leo/undo/{key}");
+    let n = listing.lines().filter_map(|l| l.strip_prefix(&base)?.strip_prefix('/')?.split(' ').next()?.parse::<u32>().ok()).max();
+    let legacy = listing.lines().find_map(|l| l.strip_prefix(&base)?.strip_prefix(' ')).map(str::to_owned);
+    (n.unwrap_or(0) + 1, legacy)
+}
+
 /// Paths that differ between two trees; `added` keeps only those missing from `old`.
 fn tree_changes(root: &str, old: &str, new: &str, added: bool, deadline: Instant) -> Result<Vec<String>, String> {
     // diff-tree, not diff: no rename pairing (a renamed file must count as added) and no output cap.
@@ -454,6 +468,7 @@ fn tree_changes(root: &str, old: &str, new: &str, added: bool, deadline: Instant
 /// (root, index holding the current files, their tree), once `snap` is known to still exist.
 fn current(cwd: &str, snap: &str, deadline: Instant) -> Result<(String, TempIndex, String), String> {
     let root = toplevel(cwd, deadline)?;
+    let snap = split_snap(snap).0;
     let gone = || "the snapshot for this message is gone from Git".to_string();
     if snap.is_empty() || !snap.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(gone());
@@ -468,26 +483,44 @@ fn current(cwd: &str, snap: &str, deadline: Instant) -> Result<(String, TempInde
 pub fn undo_count(cwd: &str, snap: &str) -> Result<usize, String> {
     let deadline = Instant::now() + ACTION_TIMEOUT;
     let (root, _index, now) = current(cwd, snap, deadline)?;
-    Ok(tree_changes(&root, snap, &now, false, deadline)?.len())
+    Ok(tree_changes(&root, split_snap(snap).0, &now, false, deadline)?.len())
 }
 
 /// Put the folder's files back to tree `snap`: files added since are deleted, changed or deleted ones
-/// rewritten, ignored files left alone. The files before are kept at `refs/leo/undo/<key>`.
-/// Returns (files changed, work tree root).
-pub fn restore(cwd: &str, snap: &str, key: &str) -> Result<(usize, String), String> {
+/// rewritten, ignored files left alone. The files before are kept at a new `refs/leo/undo/<key>/<n>`.
+/// shortcut: an added file older than the snapshot is kept (it was ignored then), so a file the agent only renamed is kept too.
+/// Returns (files changed, work tree root, ref of the files before).
+pub fn restore(cwd: &str, snap: &str, key: &str) -> Result<(usize, String, String), String> {
     let deadline = Instant::now() + ACTION_TIMEOUT;
     let (root, index, now) = current(cwd, snap, deadline)?;
+    let (snap, at) = split_snap(snap);
     let changed = tree_changes(&root, snap, &now, false, deadline)?;
     let added = tree_changes(&root, snap, &now, true, deadline)?;
-    git_timed(&root, &["update-ref", &format!("refs/leo/undo/{key}"), &now], left(deadline))?;
+    let listing = git_timed(&root, &["for-each-ref", "--format=%(refname) %(objectname)", &format!("refs/leo/undo/{key}")], left(deadline))?;
+    let (mut n, legacy) = next_undo(&listing, key);
+    if let Some(old) = legacy {
+        git_timed(&root, &["update-ref", "-d", &format!("refs/leo/undo/{key}")], left(deadline))?;
+        git_timed(&root, &["update-ref", &format!("refs/leo/undo/{key}/{n}"), &old], left(deadline))?;
+        n += 1;
+    }
+    let saved = format!("refs/leo/undo/{key}/{n}");
+    git_timed(&root, &["update-ref", &saved, &now], left(deadline))?;
     // One-way merge onto the index of the current files keeps their stat data, so unchanged files are not rewritten.
     git_timed_at(&root, &["read-tree", "-m", snap], left(deadline), None, Some(&index.file()))?;
     for path in &added {
+        let path = Path::new(&root).join(path);
+        let older = |at: i64| {
+            let m = std::fs::symlink_metadata(&path).and_then(|m| m.modified()).ok();
+            m.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).is_some_and(|d| (d.as_secs() as i64) < at)
+        };
+        if at.is_some_and(older) {
+            continue;
+        }
         // remove_file only: an added path can be a nested repository's directory.
-        let _ = std::fs::remove_file(Path::new(&root).join(path));
+        let _ = std::fs::remove_file(path);
     }
     git_timed_at(&root, &["checkout-index", "-a", "-f"], left(deadline), None, Some(&index.file()))?;
-    Ok((changed.len(), root))
+    Ok((changed.len(), root, saved))
 }
 
 #[cfg(test)]
@@ -618,7 +651,7 @@ mod tests {
         write("forced.log", "agent\n");
         // keep.txt, gone.txt, old.txt, renamed.txt, new/file.txt, forced.log
         assert_eq!(undo_count(d, &snap), Ok(6));
-        assert_eq!(restore(d, &snap, "t1").map(|(n, _)| n), Ok(6));
+        assert_eq!(restore(d, &snap, "t1").map(|(n, _, r)| (n, r)), Ok((6, "refs/leo/undo/t1/1".into())));
         for (path, text) in [("keep.txt", "keep\n"), ("gone.txt", "gone\n"), ("old.txt", "old\n"), ("forced.log", "tracked\n"), ("untracked.txt", "before\n"), ("staged.txt", "staged\n")] {
             assert_eq!(read(path), text, "{path}");
         }
@@ -626,11 +659,32 @@ mod tests {
         assert_eq!(read("debug.log"), "after\n", "ignored files are not restored");
         assert_eq!(std::fs::read(dir.join(".git/index")).unwrap(), index, "the person's index is untouched");
         assert_eq!(undo_count(d, &snap), Ok(0));
-        let saved = git(d, &["rev-parse", "refs/leo/undo/t1"]).unwrap();
+        let saved = git(d, &["rev-parse", "refs/leo/undo/t1/1"]).unwrap();
         assert_eq!(git(d, &["show", &format!("{}:keep.txt", saved.trim())]).unwrap(), "changed\n");
         assert!(restore(d, &"0".repeat(40), "t1").is_err());
+        // A file ignored at the snapshot, older than it and un-ignored since, survives; the second undo keeps a second ref.
+        write(".gitignore", "*.log\n*.dat\n");
+        write("late.dat", "before\n");
+        let old = std::time::SystemTime::now() - Duration::from_secs(100);
+        std::fs::File::options().write(true).open(dir.join("late.dat")).unwrap().set_modified(old).unwrap();
+        let snap2 = format!("{}@{}", snapshot(d, READ_TIMEOUT).unwrap(), crate::core::unix_now());
+        write(".gitignore", "*.log\n");
+        write("agent.txt", "new\n");
+        assert_eq!(restore(d, &snap2, "t1").map(|(n, _, r)| (n, r)), Ok((3, "refs/leo/undo/t1/2".into())));
+        assert_eq!((read("late.dat"), read(".gitignore")), ("before\n".into(), "*.log\n*.dat\n".into()));
+        assert!(!dir.join("agent.txt").exists());
+        assert_eq!(git(d, &["for-each-ref", "--format=%(refname)", "refs/leo/undo/t1"]).unwrap().lines().count(), 2);
         std::fs::create_dir(dir.join("sub")).unwrap();
         assert!(snapshot(dir.join("sub").to_str().unwrap(), READ_TIMEOUT).is_err(), "a subfolder would restore files outside it");
+    }
+
+    #[test]
+    fn undo_refs_count_up_and_replace_the_old_single_ref() {
+        assert_eq!(next_undo("", "t1"), (1, None));
+        assert_eq!(next_undo("refs/leo/undo/t1/1 aa\nrefs/leo/undo/t1/3 bb\n", "t1"), (4, None));
+        assert_eq!(next_undo("refs/leo/undo/t1 cc\nrefs/leo/undo/t10/7 dd\n", "t1"), (1, Some("cc".into())));
+        assert_eq!(split_snap("abc@12"), ("abc", Some(12)));
+        assert_eq!(split_snap("abc"), ("abc", None));
     }
 
     #[test]
