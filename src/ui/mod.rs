@@ -494,7 +494,7 @@ impl App {
 
     fn check_quit_shortcut(&mut self, ctx: &egui::Context) {
         let (focused, presses, held) = ctx.input(|i| {
-            let command = egui::Modifiers::COMMAND;
+            let command = if cfg!(target_os = "macos") { egui::Modifiers::MAC_CMD } else { egui::Modifiers::COMMAND };
             let presses = i.events.iter().filter(|event| {
                 matches!(event, egui::Event::Key { key: Key::Q, pressed: true, repeat: false, modifiers, .. } if modifiers.matches_exact(command))
             }).count();
