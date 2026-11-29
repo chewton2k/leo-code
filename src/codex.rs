@@ -30,6 +30,8 @@ struct ActiveTurn {
     files: HashMap<String, Vec<String>>,
 }
 
+const TIMED_OUT: &str = "Codex timed out answering ";
+
 /// One shared `codex app-server` hosts every Codex thread.
 pub struct Server {
     stdin: Mutex<ChildStdin>,
@@ -59,7 +61,7 @@ impl Server {
         self.pending.lock().unwrap().insert(id, tx);
         let r = self
             .write(&json!({"id": id, "method": method, "params": params}))
-            .and_then(|_| rx.recv_timeout(timeout).map_err(|_| format!("Codex did not answer {method} in time")));
+            .and_then(|_| rx.recv_timeout(timeout).map_err(|_| format!("{TIMED_OUT}{method}")));
         self.pending.lock().unwrap().remove(&id);
         r?
     }
@@ -69,10 +71,14 @@ impl Server {
         if !turns.values().any(is_target) {
             return false;
         }
+        self.kill();
+        true
+    }
+
+    fn kill(&self) {
         if !self.closed.swap(true, Ordering::Relaxed) && self.pid != 0 {
             unsafe { libc::kill(-(self.pid as i32), libc::SIGKILL) };
         }
-        true
     }
 }
 
@@ -328,7 +334,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         Some(sid) if loaded => sid.clone(),
         Some(sid) => {
             params["threadId"] = json!(sid);
-            match request_thread(&srv, "thread/resume", params.clone()) {
+            match request_thread(core, &srv, "thread/resume", params.clone()) {
                 Ok(_) => sid.clone(),
                 Err(e) if thread_missing(&e) => {
                     core.edit_turn(id, number, |t| {
@@ -336,12 +342,12 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
                         t.items.push(Item::new(Kind::Notice, "Codex could not reopen the earlier conversation, so this turn starts fresh"))
                     });
                     params.as_object_mut().unwrap().remove("threadId");
-                    start(&srv, params)?
+                    start(core, &srv, params)?
                 }
                 Err(e) => return Err(e),
             }
         }
-        None => start(&srv, params)?,
+        None => start(core, &srv, params)?,
     };
     if !core.edit_turn(id, number, |t| {
         if t.session.as_deref() != Some(codex_id.as_str()) {
@@ -414,7 +420,11 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[Strin
         .flatten()
         .and_then(|listed| skill_item(text, &listed));
     let prompt = mentioned_files(text, &cwd).map_or(text.to_string(), |files| format!("{text}\n\n{files}"));
-    let mut turn = json!({"threadId": codex_id, "input": turn_input(&prompt, skill, images)});
+    submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images)))
+}
+
+fn turn_params(t: &Thread, codex_id: &str, input: Value) -> Value {
+    let mut turn = json!({"threadId": codex_id, "input": input});
     if let Some(e) = &t.effort {
         turn["effort"] = json!(e);
     }
@@ -422,7 +432,11 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[Strin
     if t.model != "default" {
         turn["model"] = json!(t.model);
     }
-    submit_turn(core, &srv, id, number, &codex_id, turn)
+    // The server may still hold the loaded thread with its old sandbox, so a scout asks per turn.
+    if t.scout {
+        turn["sandboxPolicy"] = json!({"type": "readOnly"});
+    }
+    turn
 }
 
 fn submit_turn(core: &Arc<Core>, srv: &Arc<Server>, id: &str, number: u64, session: &str, params: Value) -> Result<(), String> {
@@ -485,11 +499,20 @@ fn thread_missing(e: &str) -> bool {
 }
 
 /// Open a thread; a Codex that refuses leo's hook config gets the same request without it.
-fn request_thread(srv: &Server, method: &str, mut params: Value) -> Result<Value, String> {
+/// A server that times out here is hung: kill it so the next attempt starts a fresh one.
+fn request_thread(core: &Core, srv: &Arc<Server>, method: &str, mut params: Value) -> Result<Value, String> {
     let error = match srv.request(method, params.clone(), Duration::from_secs(60)) {
         Ok(v) => return Ok(v),
         Err(e) => e,
     };
+    if error.starts_with(TIMED_OUT) {
+        srv.kill();
+        let mut slot = core.codex.lock().unwrap();
+        if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, srv)) {
+            *slot = None;
+        }
+        return Err(error);
+    }
     if params["config"].as_object_mut().and_then(|c| c.remove("hooks")).is_none() {
         return Err(error);
     }
@@ -497,8 +520,8 @@ fn request_thread(srv: &Server, method: &str, mut params: Value) -> Result<Value
     srv.request(method, params, Duration::from_secs(60))
 }
 
-fn start(srv: &Server, params: Value) -> Result<String, String> {
-    let r = request_thread(srv, "thread/start", params)?;
+fn start(core: &Core, srv: &Arc<Server>, params: Value) -> Result<String, String> {
+    let r = request_thread(core, srv, "thread/start", params)?;
     r["thread"]["id"].as_str().map(str::to_string).ok_or_else(|| "Codex did not return a thread id".into())
 }
 
@@ -1499,7 +1522,7 @@ mod tests {
             vec![Ev::Plan(vec![step("Inspect the parser", StepStatus::Done), step("Patch it", StepStatus::Active), step("Test", StepStatus::Pending)])]
         );
         assert!(thread_missing("Thread not found: abc") && thread_missing("No such thread"));
-        assert!(!thread_missing("Codex did not answer thread/resume in time"));
+        assert!(!thread_missing(&format!("{TIMED_OUT}thread/resume")));
     }
 
     #[test]
@@ -1769,6 +1792,19 @@ mod tests {
         assert_eq!(p["config"]["permissions"]["leo"]["extends"], ":workspace");
         assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".claude"], "read");
         assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".git"], "read");
+    }
+
+    #[test]
+    fn scouts_ask_for_a_read_only_sandbox_per_turn_and_a_hung_server_is_retried() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let mut t = core.lock().thread(&id).unwrap().summary();
+        t.effort = Some("high".into());
+        assert_eq!(turn_params(&t, "s", json!([])), json!({"threadId": "s", "input": [], "effort": "high"}));
+        t.scout = true;
+        assert_eq!(turn_params(&t, "s", json!([]))["sandboxPolicy"], json!({"type": "readOnly"}));
+        let hung = format!("{TIMED_OUT}thread/start");
+        assert!(crate::core::transient(&hung, None) && !thread_missing(&hung));
     }
 
     #[test]

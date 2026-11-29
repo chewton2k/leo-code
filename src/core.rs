@@ -62,6 +62,9 @@ pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
     items.iter().rev().find(|i| i.kind == Kind::User && i.detail != STEER_DETAIL && i.detail != AUTO_DETAIL)
 }
 
+/// Sent after leo closed mid-turn; also the guard against resuming the same cut twice.
+const CUT_OFF: &str = "Continue where you left off. Your last turn was cut short when leo closed, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, check whether it already took effect.";
+
 /// Index of the user message that opened the latest turn; a steer lands mid-turn.
 fn turn_opening(items: &[Item]) -> Option<usize> {
     items.iter().rposition(|i| i.kind == Kind::User && i.detail != STEER_DETAIL)
@@ -458,8 +461,17 @@ impl Core {
                     t.turn = promoted;
                 }
                 t.loaded = true;
+                let stopped = t.status == Status::Stopping;
                 t.status = Status::Failed;
                 t.items.push(Item::new(Kind::Notice, "leo closed during this turn. Send again to continue"));
+                if t.parent.is_none()
+                    && t.session.is_some()
+                    && !stopped
+                    && !t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))
+                    && last_request(&t.items).is_some_and(|i| i.text != CUT_OFF)
+                {
+                    (t.resume_at, t.resume_text) = (Some(now), Some(CUT_OFF.into()));
+                }
                 store.save_items(&t.id, &t.items);
             }
         }
@@ -2499,13 +2511,36 @@ fn push_tail(tail: &mut String, chunk: &str) {
     }
 }
 
-/// `base`, plus the last non-empty stderr line (max 200 chars) when the child printed one.
+/// `base`, plus the telling part of the child's stderr (see `stderr_excerpt`) when it printed any.
 pub fn with_stderr(base: &str, tail: &Mutex<String>) -> String {
     let t = tail.lock().unwrap_or_else(|e| e.into_inner());
-    match t.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
-        Some(l) => format!("{base} ({})", l.chars().take(200).collect::<String>()),
+    match stderr_excerpt(&t) {
+        Some(e) => format!("{base} ({e})"),
         None => base.to_string(),
     }
+}
+
+/// The last line naming a panic, error or fatal (else the last line) plus the line after it, without
+/// ANSI escapes or trailing `note:` lines, at most 512 chars.
+fn stderr_excerpt(raw: &str) -> Option<String> {
+    let mut clean = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            clean.push(c);
+        } else if chars.next() == Some('[') {
+            chars.by_ref().find(|c| ('@'..='~').contains(c));
+        }
+    }
+    let lines: Vec<&str> = clean.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let end = lines.iter().rposition(|l| !l.starts_with("note:")).map_or(lines.len(), |i| i + 1);
+    let lines = &lines[..end];
+    let named = lines.iter().rposition(|l| {
+        let l = l.to_lowercase();
+        ["panicked", "error", "fatal"].iter().any(|k| l.contains(k))
+    });
+    let at = named.or(lines.len().checked_sub(1))?;
+    Some(lines[at..lines.len().min(at + 2)].join(" ").chars().take(512).collect())
 }
 
 pub fn kill_group(pid: u32) {
@@ -2519,6 +2554,8 @@ pub fn kill_group(pid: u32) {
 fn finish_thread(t: &mut Thread) {
     t.last_active = unix_now();
     t.touched = Some(Instant::now());
+    // A tool that never got its real tool_use would otherwise stay as a finished "Preparing" row.
+    t.items.retain(|i| !(i.kind == Kind::Tool && !i.done && i.text.starts_with("Preparing ")));
     for i in &mut t.items {
         i.done = true;
         if let Kind::Approval { answer: answer @ None, .. } = &mut i.kind {
@@ -3045,6 +3082,65 @@ pub(crate) mod tests {
         assert_eq!(t.status, Status::Cancelled);
         assert_eq!(t.turn, 2);
         assert_eq!(t.queue, ["third"]);
+    }
+
+    #[test]
+    fn finishing_a_thread_drops_unfinished_preparing_rows_only() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let mut stale = Item::new(Kind::Tool, "Preparing Edit…");
+        stale.done = false;
+        let mut running = Item::new(Kind::Tool, "Edit a.rs");
+        running.done = false;
+        let mut done = Item::new(Kind::Tool, "Preparing Bash…");
+        done.done = true;
+        let mut t = core.lock().thread(&id).unwrap().clone();
+        t.items = vec![stale, running, done];
+        finish_thread(&mut t);
+        assert_eq!(t.items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["Edit a.rs", "Preparing Bash…"]);
+        assert!(t.items.iter().all(|i| i.done));
+    }
+
+    #[test]
+    fn stderr_excerpt_strips_ansi_skips_notes_and_prefers_the_error_line() {
+        let panic = "thread 'main' panicked at src/x.rs:1:1:\nboom\nnote: run with `RUST_BACKTRACE=1`\nnote: more\n";
+        assert_eq!(stderr_excerpt(panic).unwrap(), "thread 'main' panicked at src/x.rs:1:1: boom");
+        assert_eq!(stderr_excerpt("\x1b[31mError: bad\x1b[0m\ndetail\nlater\nlast line\n").unwrap(), "Error: bad detail");
+        assert_eq!(stderr_excerpt("warn\nFatal: x\nlate error\nlast\n").unwrap(), "late error last");
+        assert_eq!(stderr_excerpt("first\nlast\n\n").unwrap(), "last");
+        assert_eq!(stderr_excerpt("note: only\n").unwrap(), "note: only");
+        assert_eq!(stderr_excerpt(" \n"), None);
+        assert_eq!(stderr_excerpt(&format!("error {}", "x".repeat(600))).unwrap().chars().count(), 512);
+    }
+
+    /// A busy thread saved as `edit` leaves it, reopened the way a restart does.
+    fn reopened(edit: impl FnOnce(&mut Thread)) -> Thread {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            begin_turn(t, "first".into());
+            t.session = Some("s".into());
+            edit(t);
+        });
+        core.checkpoint(&id);
+        core.update(|st| core.store.save_meta(st));
+        core.store.flush();
+        drop(core);
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let t = core.lock().thread(&id).unwrap().clone();
+        t
+    }
+
+    #[test]
+    fn leo_closing_mid_turn_resumes_a_lead_once_unless_stopped_or_asking() {
+        let t = reopened(|_| {});
+        assert_eq!((t.status, t.resume_text.as_deref()), (Status::Failed, Some(CUT_OFF)));
+        assert!(t.resume_at.is_some_and(|at| at <= unix_now()));
+        assert!(reopened(|t| t.status = Status::Stopping).resume_at.is_none());
+        assert!(reopened(|t| t.items.push(Item::new(Kind::Approval { request: "0".into(), answer: None }, "Edit"))).resume_at.is_none());
+        assert!(reopened(|t| t.items.push(Item::new(Kind::User, CUT_OFF))).resume_at.is_none());
+        assert!(reopened(|t| t.session = None).resume_at.is_none());
+        assert!(reopened(|t| t.parent = Some("p".into())).resume_at.is_none());
     }
 
     #[test]
