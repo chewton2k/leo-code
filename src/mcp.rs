@@ -216,7 +216,7 @@ const API: &str = r#"declare const leo: {
    *  predicted_overlap and suggestion: "isolate: true".
    *  The lead runs the acceptance check after the worker returns. On failure, retry once with
    *  a fresh worker one tier up. Workers never run above your own model (tier_capped on the Result
-   *  says when leo lowered one); a scout may go one tier higher, as an advisor for review or research.
+   *  says when leo lowered one); one scout at a time may go one tier higher, as an advisor for review or research.
    *  Replace the transcript with a short verified summary of files touched, the error and what was tried.
    *  A key reuses a still-active worker under this lead. isolate: true runs the worker in its
    *  own git worktree and branch (see branch on its Result), for workers that edit files in
@@ -501,8 +501,17 @@ fn delegate(
     }
     let (asked, tier_source) = pick_tier(tier, task);
     route(&asked, provider, "default")?;
-    let lead = core.lock().thread(parent).and_then(|p| lead_rank(p.provider, &p.model));
-    let capped = cap_tier(&asked, lead, scout);
+    let (lead_model, busy_tiers): (Option<(Provider, String)>, Vec<String>) = {
+        let st = core.lock();
+        (st.thread(parent).map(|p| (p.provider, p.model.clone())), st.children(parent).filter(|c| c.busy()).filter_map(|c| c.tier.clone()).collect())
+    };
+    let lead = lead_model.and_then(|(p, m)| {
+        let live = |m: &str| CODEX_TIERS.iter().position(|(_, class, _)| codex_model(core, class) == m);
+        lead_rank(p, &m).or_else(|| (p == Provider::Codex && m != "default").then(|| live(&m)).flatten())
+    });
+    // One advisor above the lead at a time, so scouts never fan out a fleet of bigger models.
+    let advising = busy_tiers.iter().any(|t| lead.is_some_and(|l| TIERS.iter().position(|n| *n == t.as_str()).is_some_and(|r| r > l)));
+    let capped = cap_tier(&asked, lead, scout && !advising);
     let tier = capped.unwrap_or(&asked);
     let key = key.map(|key| (parent.to_string(), key.to_string()));
     let repo = {
