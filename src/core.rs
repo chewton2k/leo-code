@@ -1126,6 +1126,26 @@ impl Core {
         });
     }
 
+    /// Plan mode: an idle lead turns read-only (its `scout` flag) or back. Claude restarts its process with the
+    /// new flags on the next send; Codex reopens its session so the read-only profile applies.
+    pub fn set_plan_mode(self: &Arc<Self>, thread: &str, on: bool) {
+        let reopen = self.update(|st| {
+            let t = st.thread_mut_if(thread, |t| !t.busy() && t.parent.is_none() && t.scout != on)?;
+            t.scout = on;
+            t.items.push(Item::new(Kind::Notice, if on { "Plan mode on: read-only until you turn it off" } else { "Plan mode off" }));
+            if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
+                kill_group(proc.pid);
+            }
+            let session = t.session.clone().filter(|_| t.provider == Provider::Codex);
+            self.save_thread(t);
+            self.store.save_meta(st);
+            Some(session)
+        });
+        if let Some(Some(session)) = reopen {
+            codex::reopen(self, &session);
+        }
+    }
+
     /// The state change of `switch_provider`; returns the request to resend.
     fn apply_switch(&self, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> Option<(String, Vec<String>)> {
         self.update(|st| {
@@ -3929,6 +3949,29 @@ pub(crate) mod tests {
         let t = st.thread(&id).unwrap();
         assert_eq!((t.provider, t.session.as_deref()), (Provider::Claude, None));
         assert!(t.handoff.is_some());
+    }
+
+    #[test]
+    fn plan_mode_flips_scout_only_on_an_idle_lead() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.set_plan_mode(&id, true);
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert!(t.scout);
+            assert_eq!(t.items.last().unwrap().text, "Plan mode on: read-only until you turn it off");
+        }
+        core.edit(&id, |t| t.status = Status::Running);
+        core.set_plan_mode(&id, false);
+        assert!(core.lock().thread(&id).unwrap().scout, "a busy thread keeps its mode");
+        core.edit(&id, |t| t.status = Status::Idle);
+        core.set_plan_mode(&id, false);
+        assert!(!core.lock().thread(&id).unwrap().scout);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&id));
+        core.set_plan_mode(&worker, true);
+        assert!(!core.lock().thread(&worker).unwrap().scout, "workers have no plan mode");
     }
 
     #[test]

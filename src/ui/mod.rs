@@ -35,6 +35,7 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘K", "Command palette"),
     ("⌘B", "Toggle sidebar"),
     ("⌘F", "Filter threads and projects"),
+    ("⇧⌘F", "Find in this thread"),
     ("Ctrl+Tab", "Next thread"),
     ("Ctrl+Shift+Tab", "Previous thread"),
     ("⌘/", "Toggle shortcuts"),
@@ -112,6 +113,8 @@ pub struct App {
     focused: Option<(u64, Thread)>,
     transcript_loads: HashMap<String, Job<()>>,
     child_lines: HashMap<String, thread::ChildLine>,
+    /// ⇧⌘F: the open find-in-thread bar.
+    find: Option<thread::Find>,
     /// Active or recently finished workers of the focused lead that edited the same files.
     overlaps: Vec<thread::Overlap>,
     shot_image: Option<Arc<egui::ColorImage>>,
@@ -190,6 +193,7 @@ impl App {
             focused: None,
             transcript_loads: HashMap::new(),
             child_lines: HashMap::new(),
+            find: None,
             overlaps: Vec::new(),
             shot_image: None,
             shot_write: None,
@@ -358,6 +362,10 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::B))) {
             self.sidebar_hidden = !self.sidebar_hidden;
         }
+        // Before ⌘F, which also matches while Shift is held.
+        if !self.show_settings && self.thread.is_some() && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::F))) {
+            self.find.get_or_insert_with(Default::default).focused = false;
+        }
         if !self.show_settings && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::F))) {
             self.sidebar_hidden = false;
             ctx.memory_mut(|m| m.request_focus(egui::Id::new(sidebar::FILTER_EDIT)));
@@ -378,6 +386,7 @@ impl App {
             || self.cancel_diff_draft(ctx)
             || composer::menu_open(ctx)
             || (!self.show_settings && !self.sidebar_hidden && self.sidebar_wants_escape(ctx))
+            || self.find.is_some()
             || self.escape_text_edit.is_some();
         let (n, o, d, j, tick, enter, esc) = ctx.input_mut(|i| {
             (

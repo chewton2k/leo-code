@@ -461,6 +461,12 @@ impl App {
                                     let keep = t.effort.is_none() && picked.2 == effort;
                                     self.core.set_model(&t.id, picked.0, &picked.1, (!keep).then_some(picked.2.as_str()));
                                 }
+                                if t.parent.is_none() {
+                                    let plan = ui.add_enabled_ui(!t.busy(), |ui| toggle_button(ui, icon::LIST_CHECKS, "Plan", t.scout));
+                                    if plan.inner.on_hover_text("Plan mode: read-only until you turn it off").clicked() {
+                                        self.core.set_plan_mode(&t.id, !t.scout);
+                                    }
+                                }
                                 if let Some(branch) = t.cwd.as_deref().and_then(|c| c.split("/.leo/worktrees/").nth(1)) {
                                     ui.label(ico(icon::GIT_BRANCH).color(p().faint)).on_hover_text("This thread works in its own git worktree");
                                     ui.add(egui::Label::new(tag(&format!("leo/{branch}"))).truncate());

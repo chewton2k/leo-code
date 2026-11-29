@@ -561,6 +561,8 @@ fn delegate(
     if task.trim().chars().count() < MIN_TASK {
         return Err("Task too short to run unattended: say what to change, where, and how to check it.".to_string().into());
     }
+    // A lead in plan mode is read-only, so its workers are too.
+    let scout = scout || core.lock().thread(parent).is_some_and(|p| p.scout);
     let (mut asked, mut tier_source) = pick_tier(tier, task);
     if tier_source == "suggested" {
         let prior = prior_workers(&core.lock(), parent);
@@ -1447,6 +1449,15 @@ mod tests {
             assert_eq!(st.thread(&id).unwrap().items.last().unwrap().text, TASK);
         }
         assert_eq!(pack_note(""), None);
+    }
+
+    #[test]
+    fn a_plan_mode_lead_delegates_only_scouts() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        c.edit(&lead, |t| t.scout = true);
+        let id = run_with(&c, &lead, &format!("return leo.delegate({{task: '{TASK}', pack: false}})"), RUN_LIMIT, |_, _, _| {}).unwrap();
+        assert!(c.lock().thread(&id).unwrap().scout);
     }
 
     #[test]

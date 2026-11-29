@@ -11,6 +11,40 @@ pub(super) struct ChildLine {
     job: Option<(u64, Job<String>)>,
 }
 
+/// The find-in-thread bar: the query, the current match, and whether its field has taken focus yet.
+#[derive(Default)]
+pub(super) struct Find {
+    query: String,
+    at: usize,
+    pub(super) focused: bool,
+}
+
+const FIND_EDIT: &str = "thread-find-edit";
+/// Temp data: (item id, frames spent scrolling) while a match is being scrolled to.
+const FIND_JUMP: &str = "thread-find-jump";
+/// Temp data: (item id, time) of the match to flash.
+const FIND_HIT: &str = "thread-find-hit";
+const FIND_FLASH: f64 = 1.5;
+
+/// Positions in `texts` that contain `query`, ignoring case; none for an empty query.
+fn find_matches<'a>(texts: impl Iterator<Item = &'a str>, query: &str) -> Vec<usize> {
+    let query = query.to_lowercase();
+    if query.is_empty() {
+        return vec![];
+    }
+    texts.enumerate().filter(|(_, text)| text.to_lowercase().contains(&query)).map(|(i, _)| i).collect()
+}
+
+/// The match after `at` (before it when `back`) among `len`, wrapping at both ends.
+fn find_step(at: usize, len: usize, back: bool) -> usize {
+    let at = at.min(len.saturating_sub(1));
+    match (len, back) {
+        (0, _) => 0,
+        (_, true) => (at + len - 1) % len,
+        (_, false) => (at + 1) % len,
+    }
+}
+
 impl App {
     pub(super) fn transcript_unloaded(&self, id: &str) -> bool {
         self.core.lock().thread(id).is_some_and(|t| !t.loaded)
@@ -88,6 +122,7 @@ impl App {
             self.md = Default::default();
             self.expanded.clear();
             self.child_lines.clear();
+            self.find = None;
             self.shown = self.thread.clone();
             // Items already on screen when a thread opens do not fade in.
             let now = ui.input(|i| i.time);
@@ -113,6 +148,7 @@ impl App {
         let thread = focused.as_ref().map(|(_, t)| t);
         self.overlaps = thread.map_or_else(Vec::new, |t| overlaps(&self.core.lock(), &t.id));
         self.header(ui, thread);
+        self.find_bar(ui, thread);
         let available = ui.available_rect_before_wrap();
         let composer = egui::Panel::bottom("composer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {
             ui.set_max_height(available.height());
@@ -170,6 +206,63 @@ impl App {
         }
         if self.focused.is_none() {
             self.focused = focused;
+        }
+    }
+
+    /// The ⇧⌘F bar under the header: the match count, and Enter or ↓ / ↑ to step. A step asks `transcript` to scroll there.
+    fn find_bar(&mut self, ui: &mut Ui, t: Option<&Thread>) {
+        let details = self.details;
+        let (Some(find), Some(t)) = (self.find.as_mut(), t) else { return };
+        let shown: Vec<&Item> = t.items.iter().filter(|i| details || i.kind != Kind::Thinking).collect();
+        let (mut close, mut step) = (false, None);
+        Frame::new().inner_margin(Margin::symmetric(20, 4)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(ico(icon::MAGNIFYING_GLASS).color(p().muted));
+                let edit = ui.add(egui::TextEdit::singleline(&mut find.query).id(egui::Id::new(FIND_EDIT)).hint_text("Find in thread").desired_width(220.0));
+                if !find.focused {
+                    edit.request_focus();
+                    find.focused = true;
+                }
+                let hits = find_matches(shown.iter().map(|i| i.text.as_str()), &find.query);
+                let (enter, up, down) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
+                if edit.changed() {
+                    find.at = 0;
+                    step = Some(0);
+                } else if edit.lost_focus() && enter {
+                    edit.request_focus();
+                    step = Some(find_step(find.at, hits.len(), ui.input(|i| i.modifiers.shift)));
+                } else if edit.has_focus() && (up || down) {
+                    step = Some(find_step(find.at, hits.len(), up));
+                }
+                if let Some(at) = step {
+                    find.at = at;
+                }
+                let label = match (find.query.is_empty(), hits.len()) {
+                    (true, _) => String::new(),
+                    (false, 0) => "No matches".into(),
+                    (false, n) => format!("{}/{n}", find.at.min(n - 1) + 1),
+                };
+                ui.label(tag(&label));
+                if ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false)).on_hover_text("Close, esc").clicked() {
+                    close = true;
+                }
+                // Looked up after the edit, so a changed query is searched this frame.
+                if let (Some(_), Some(&hit)) = (step, hits.get(find.at.min(hits.len().saturating_sub(1)))) {
+                    let now = ui.input(|i| i.time);
+                    ui.data_mut(|d| {
+                        d.insert_temp(egui::Id::new(FIND_JUMP), (shown[hit].id.clone(), 0u8));
+                        d.insert_temp(egui::Id::new(FIND_HIT), (shown[hit].id.clone(), now));
+                    });
+                    ui.ctx().request_repaint();
+                }
+            });
+        });
+        let escape = ui.input(|i| i.events.iter().any(first_escape)) && !egui::Popup::is_any_open(ui.ctx());
+        if escape {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        }
+        if close || escape {
+            self.find = None;
         }
     }
 
@@ -232,6 +325,9 @@ impl App {
                     }
                     if self.details {
                         ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text("⌃O to turn off");
+                    }
+                    if t.is_some_and(|t| t.scout && t.parent.is_none()) {
+                        ui.add(egui::Label::new(tag("Plan")).truncate()).on_hover_text("Plan mode: read-only until you turn it off");
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         let width = ui.available_width();
@@ -373,6 +469,10 @@ impl App {
         // Built only when a user message is drawn, not every frame.
         let names = std::cell::LazyCell::new(|| skills.iter().map(|skill| skill.name.as_str()).collect::<std::collections::HashSet<_>>());
         let (mut index, mut skipped, mut above) = (0, 0.0_f32, 0.0_f32);
+        let jump = ui.data(|d| d.get_temp::<(String, u8)>(egui::Id::new(FIND_JUMP)));
+        let flash = ui.data(|d| d.get_temp::<(String, f64)>(egui::Id::new(FIND_HIT)));
+        let now = ui.input(|i| i.time);
+        let mut landed = false;
         // Hidden thinking is dropped first so it neither leaves a gap nor splits a run of tool calls.
         let shown: Vec<&Item> = t.items.iter().filter(|i| self.details || i.kind != Kind::Thinking).collect();
         for run in shown.chunk_by(|left, right| left.kind == Kind::Tool && right.kind == Kind::Tool) {
@@ -381,6 +481,11 @@ impl App {
             index += run.len();
             let estimate = rows.estimate(&item.id);
             let top = ui.cursor().min.y + skipped;
+            let target = jump.as_ref().is_some_and(|(id, _)| run.iter().any(|i| &i.id == id));
+            if target {
+                // Rows above may still be estimates, so this repeats each frame until the row is drawn at the top.
+                ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), top), egui::vec2(1.0, 1.0)), Some(Align::TOP));
+            }
             if top + estimate < view.top() - view.height() || top > view.bottom() + view.height() {
                 skipped += estimate;
                 continue;
@@ -390,6 +495,7 @@ impl App {
                 skipped = 0.0;
             }
             let old = first < known;
+            let backdrop = ui.painter().add(egui::Shape::Noop);
             match &item.kind {
                 Kind::User if item.detail == crate::core::AUTO_DETAIL => {
                     let ink = arrive(ui, item, p().muted, old);
@@ -514,6 +620,15 @@ impl App {
                 Kind::Child { thread } => self.child_card(ui, item, thread),
             }
             let height = ui.cursor().min.y - top;
+            landed |= target && (top - view.top()).abs() <= 2.0;
+            if let Some((_, at)) = flash.as_ref().filter(|(id, _)| run.iter().any(|i| &i.id == id)) {
+                let fade = ((now - at) / FIND_FLASH) as f32;
+                if fade < 1.0 {
+                    let rect = egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), top - 4.0), egui::pos2(ui.max_rect().right(), top + height + 4.0));
+                    ui.painter().set(backdrop, egui::Shape::rect_filled(rect, 8, p().tint.gamma_multiply(1.0 - fade)));
+                    ui.ctx().request_repaint();
+                }
+            }
             if top + height <= view.top() {
                 above += height - estimate;
             }
@@ -528,6 +643,15 @@ impl App {
         // Rows measured above the viewport must not push what the reader is looking at; at the bottom, stick-to-bottom owns the offset.
         if above.abs() > 0.5 && ui.cursor().min.y - view.bottom() > 2.0 {
             ui.scroll_with_delta_animation(egui::vec2(0.0, -above), egui::style::ScrollAnimation::none());
+        }
+        if let Some((id, frames)) = jump {
+            // Bounded: the match may be hidden (thinking with details off) or too near the end to reach the top.
+            if landed || frames >= 12 {
+                ui.data_mut(|d| d.remove_temp::<(String, u8)>(egui::Id::new(FIND_JUMP)));
+            } else {
+                ui.data_mut(|d| d.insert_temp(egui::Id::new(FIND_JUMP), (id, frames + 1)));
+                ui.ctx().request_repaint();
+            }
         }
         rows.known = shown.len();
         ui.data_mut(|d| d.insert_temp(cache_id, rows));
@@ -1088,6 +1212,18 @@ mod tests {
         assert_eq!(home_summary(12, 3), "12 agents running. Three need you.");
         assert_eq!(tool_path("Read /a/b.rs").as_deref(), Some("/a/b.rs"));
         assert_eq!(tool_path("$ ls /a"), None);
+    }
+
+    #[test]
+    fn find_ignores_case_and_steps_with_wrap() {
+        let texts = ["Fix the BUG", "all good", "a bug again", ""];
+        assert_eq!(find_matches(texts.into_iter(), "bug"), [0, 2]);
+        assert_eq!(find_matches(texts.into_iter(), "BUG AG"), [2]);
+        assert!(find_matches(texts.into_iter(), "").is_empty());
+        assert!(find_matches(texts.into_iter(), "zzz").is_empty());
+        assert_eq!((find_step(0, 3, false), find_step(2, 3, false)), (1, 0));
+        assert_eq!((find_step(0, 3, true), find_step(2, 3, true)), (2, 1));
+        assert_eq!((find_step(5, 3, false), find_step(0, 0, false), find_step(0, 1, true)), (0, 0, 0));
     }
 
     #[test]
