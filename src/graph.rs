@@ -900,10 +900,13 @@ pub fn helpers(root: &str, task: &str, found: &[(String, f32, Vec<Symbol>)]) -> 
         }
         cands.sort_by_key(|c| std::cmp::Reverse(c.0));
         cands.truncate(5);
+        if cands.is_empty() {
+            return vec![];
+        }
         let mut left = SCAN_BYTES;
         for (p, e) in ix.files.iter().filter(|(_, e)| e.text && e.len > 0) {
             if e.len > left {
-                break;
+                continue;
             }
             left -= e.len;
             let Ok(text) = fs::read_to_string(base.join(p)) else { continue };

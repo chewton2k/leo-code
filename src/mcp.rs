@@ -695,7 +695,6 @@ fn delegate(
             suggestions.push("isolate: true");
         }
         if check.is_none() {
-            notices.push("The task has no Acceptance: or Check: line, so the worker has no concrete target. Add an acceptance check.".into());
             suggestions.push("add an acceptance check");
         }
         if !suggestions.is_empty() {

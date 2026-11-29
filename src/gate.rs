@@ -839,7 +839,12 @@ pub fn judge_for(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdic
     let role = match tool {
         "Agent" | "Task" if !t.is_worker() => Verdict::Block("starts a subagent outside leo's workers; delegate with leo_run instead"),
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" if t.scout => Verdict::Block("edits files, and this worker is read-only"),
-        "Bash" if t.scout && !read_only(input["command"].as_str().unwrap_or("")) => {
+        // Judge the command itself, not leo's compaction wrapper or an rtk prefix around it.
+        "Bash" if t.scout && {
+            let cmd = input["command"].as_str().unwrap_or("");
+            let cmd = crate::compact::unwrap(cmd).unwrap_or_else(|| cmd.to_string());
+            !read_only(cmd.strip_prefix("rtk ").unwrap_or(&cmd))
+        } => {
             Verdict::Block("is not a read-only command, and this worker is read-only")
         }
         _ => Verdict::Allow,

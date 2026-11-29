@@ -417,13 +417,17 @@ fn toplevel(cwd: &str, deadline: Instant) -> Result<String, String> {
 /// A tree of every tracked and every unignored file in `root`, built in `index`.
 fn write_tree(root: &str, index: &Path, deadline: Instant) -> Result<String, String> {
     let run = |args: &[&str]| git_timed_at(root, args, left(deadline), None, Some(index));
-    // Starting from HEAD keeps tracked files that .gitignore matches.
-    match git_timed(root, &["rev-parse", "--verify", "-q", "HEAD"], left(deadline)) {
-        Ok(_) => {
-            run(&["read-tree", "HEAD"])?;
+    // A copy of the person's index keeps tracked files that .gitignore matches and its stat cache, so
+    // unchanged files are not hashed again; HEAD is the fallback.
+    let real = git_timed(root, &["rev-parse", "--git-path", "index"], left(deadline))?;
+    if std::fs::copy(Path::new(root).join(real.trim()), index).is_err() {
+        match git_timed(root, &["rev-parse", "--verify", "-q", "HEAD"], left(deadline)) {
+            Ok(_) => {
+                run(&["read-tree", "HEAD"])?;
+            }
+            Err(e) if e.is_empty() => {}
+            Err(e) => return Err(e),
         }
-        Err(e) if e.is_empty() => {}
-        Err(e) => return Err(e),
     }
     run(&["add", "-A"])?;
     run(&["write-tree"]).map(|s| s.trim().to_string())

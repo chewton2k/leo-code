@@ -127,7 +127,7 @@ pub(crate) fn confidence(items: &[Item]) -> (Vec<u32>, Option<String>) {
             _ => {}
         }
     }
-    if trail == [100] {
+    if trail == [100] && !items.iter().any(|i| i.kind == Kind::Tool) {
         spike = Some("straight to 100".into());
     }
     (trail, spike)
@@ -191,7 +191,8 @@ pub(crate) fn follow_up(t: &Thread, children_busy: bool, auto_continue: bool, no
     } else {
         FollowUp::None
     };
-    let starts = matches!(next, FollowUp::Recheck(_) | FollowUp::Measure | FollowUp::Until { .. } | FollowUp::Nudge { .. });
+    // Until has its own hourly cap and idle stop, so a long run is not cut at the general cap.
+    let starts = matches!(next, FollowUp::Recheck(_) | FollowUp::Measure | FollowUp::Nudge { .. });
     if starts && h.pokes >= MAX_POKES {
         return FollowUp::Stop(format!("Stopped following up: {MAX_POKES} automatic turns since your last message"));
     }
