@@ -36,6 +36,8 @@ const STALL: Duration = Duration::from_secs(600);
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(2);
 const CHECKPOINT_ITEMS: usize = 50;
 const PEER_NOTICE_EVERY: Duration = Duration::from_secs(120);
+const DUPE_NOTES: usize = 3;
+const DUPE_MIN: f32 = 0.8;
 const ALIVE_EVERY: Duration = Duration::from_secs(5);
 /// Backoff before each automatic retry of a transiently failed turn, in seconds.
 const RETRY_DELAYS: [u64; 3] = [5, 20, 60];
@@ -430,6 +432,8 @@ pub struct Core {
     started: Mutex<HashMap<String, (u64, Instant, Usage)>>,
     /// (receiver, path) -> when a peer notice about it was last steered in. Locked innermost.
     peer_notes: Mutex<HashMap<(String, String), Instant>>,
+    /// Thread -> (turn, duplicate notes sent that turn, symbols already noted); see `take_dupe_note`. Locked innermost.
+    dupe_notes: Mutex<HashMap<String, (u64, usize, HashSet<String>)>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
     usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
 }
@@ -494,6 +498,7 @@ impl Core {
             lines: Mutex::new(HashMap::new()),
             started: Mutex::new(HashMap::new()),
             peer_notes: Mutex::new(HashMap::new()),
+            dupe_notes: Mutex::new(HashMap::new()),
             usage_warned: Mutex::default(),
         });
         claude::start_reaper(&core);
@@ -1117,12 +1122,13 @@ impl Core {
 
     /// Note files `thread` just edited and steer a notice to each running peer worker that already touched one.
     pub(crate) fn record_touched(self: &Arc<Self>, thread: &str, turn: u64, paths: &[String]) {
-        let (editor, notes, root) = self.update(|st| {
-            let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return (String::new(), vec![], String::new()) };
+        let (editor, notes, root, dupes) = self.update(|st| {
+            let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return (String::new(), vec![], String::new(), None) };
             let root = st.project(&t.project).map(|p| p.path.clone()).unwrap_or_default();
             let cwd = thread_dir(st, t);
             let mut new = vec![];
-            for p in paths.iter().map(|p| rel_path(&cwd, &root, p)) {
+            let rels: Vec<String> = paths.iter().map(|p| rel_path(&cwd, &root, p)).collect();
+            for p in rels.iter().cloned() {
                 if !t.touched_paths.contains(&p) && !new.contains(&p) {
                     new.push(p);
                 }
@@ -1132,9 +1138,14 @@ impl Core {
             t.touched_paths.extend(new.iter().cloned());
             let editor = st.thread(thread).unwrap();
             let notes = peer_targets(st, &mut self.peer_notes.lock().unwrap(), editor, &new, Instant::now());
-            (editor.name.clone(), notes, root)
+            let dupes = (!editor.scout).then(|| (editor.provider, cwd, rels, editor.touched_paths.clone()));
+            (editor.name.clone(), notes, root, dupes)
         });
         crate::graph::touch(&root, paths);
+        if let Some((provider, cwd, rels, touched)) = dupes {
+            let (core, id) = (self.clone(), thread.to_string());
+            std::thread::spawn(move || core.nudge_dupes(&id, provider, turn, &cwd, &rels, &touched));
+        }
         for (receiver, name, provider, receiver_turn, path) in notes {
             let (core, editor_id, editor) = (self.clone(), thread.to_string(), editor.clone());
             std::thread::spawn(move || {
@@ -1144,6 +1155,34 @@ impl Core {
                     core.edit(&editor_id, |t| t.items.push(Item::new(Kind::Notice, format!("Told {name} that you edited {path}"))));
                 }
             });
+        }
+    }
+
+    /// Steer one line when a function `thread` just added closely matches older code elsewhere: names and paths only.
+    /// A match in a file the thread touched may be its own new code, so those files are skipped.
+    fn nudge_dupes(&self, thread: &str, provider: Provider, turn: u64, cwd: &str, rels: &[String], touched: &[String]) {
+        let spent = |seen: &HashMap<String, (u64, usize, HashSet<String>)>| seen.get(thread).is_some_and(|s| s.0 == turn && s.1 >= DUPE_NOTES);
+        if cwd.is_empty() || spent(&*self.dupe_notes.lock().unwrap()) {
+            return;
+        }
+        let new: Vec<_> = crate::mcp::added_symbols(cwd, rels).into_iter().filter(|s| matches!(s.kind, "fn" | "method")).collect();
+        if new.is_empty() {
+            return;
+        }
+        crate::graph::touch(cwd, rels);
+        let at: Vec<(String, usize)> = new.iter().map(|s| (s.path.clone(), s.line)).collect();
+        for (i, m) in crate::graph::clones_of(cwd, &at, DUPE_MIN, touched) {
+            let s = &new[i];
+            if !take_dupe_note(self.dupe_notes.lock().unwrap().entry(thread.to_string()).or_default(), turn, &format!("{}:{}", s.path, s.name)) {
+                continue;
+            }
+            let text = format!(
+                "Note: new fn {} at {}:{} is ~{}% similar to {} at {}:{}. Reuse it if it fits.",
+                s.name, s.path, s.line, (m.score * 100.0).round() as u32, m.sym.name, m.sym.path, m.sym.line
+            );
+            if self.deliver(provider, thread, turn, &text).is_ok() {
+                self.edit_turn(thread, turn, |t| t.items.push(Item::new(Kind::Notice, text)));
+            }
         }
     }
 
@@ -2231,6 +2270,18 @@ fn overwrite_clash(st: &State, editor: &Thread, path: &str, now: i64) -> Option<
         .map(|r| r.name.clone())
 }
 
+/// One duplicate note per symbol, and at most DUPE_NOTES per turn; `seen` is (turn, notes this turn, symbols noted).
+fn take_dupe_note(seen: &mut (u64, usize, HashSet<String>), turn: u64, symbol: &str) -> bool {
+    if seen.0 != turn {
+        (seen.0, seen.1) = (turn, 0);
+    }
+    if seen.1 >= DUPE_NOTES || !seen.2.insert(symbol.to_string()) {
+        return false;
+    }
+    seen.1 += 1;
+    true
+}
+
 fn peer_targets(
     st: &State,
     sent: &mut HashMap<(String, String), Instant>,
@@ -2717,6 +2768,17 @@ pub(crate) mod tests {
         core.record_touched(&id, 1, &["/tmp/src/a.rs".into(), "src/a.rs".into(), "/tmp/src/b.rs".into()]);
         core.record_touched(&id, 9, &["/tmp/stale.rs".into()]);
         assert_eq!(core.lock().thread(&id).unwrap().touched_paths, ["src/a.rs", "src/b.rs"]);
+    }
+
+    #[test]
+    fn dupe_notes_are_once_per_symbol_and_three_per_turn() {
+        let mut seen = Default::default();
+        assert!(take_dupe_note(&mut seen, 1, "a.rs:f"));
+        assert!(!take_dupe_note(&mut seen, 1, "a.rs:f"), "once per symbol");
+        assert!(take_dupe_note(&mut seen, 1, "a.rs:g") && take_dupe_note(&mut seen, 1, "a.rs:h"));
+        assert!(!take_dupe_note(&mut seen, 1, "a.rs:i"), "three per turn");
+        assert!(take_dupe_note(&mut seen, 2, "a.rs:i"), "the budget resets with the turn");
+        assert!(!take_dupe_note(&mut seen, 2, "a.rs:f"), "a noted symbol stays noted");
     }
 
     #[test]

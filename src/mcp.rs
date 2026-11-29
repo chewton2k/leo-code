@@ -41,8 +41,8 @@ struct Coordination {
     packs: Mutex<HashMap<String, Vec<String>>>,
     /// Dispatch-time fields (pack_files, tier_source, predicted_overlap) merged into a worker's Result.
     meta: Mutex<HashMap<String, Value>>,
-    /// `diff_stat` per (worker, turn), so a finished worker's git diff runs once.
-    digests: Mutex<HashMap<(String, u64), String>>,
+    /// `diff_stat` and the bloat fields per (worker, turn), so a finished worker's git diff runs once.
+    digests: Mutex<HashMap<(String, u64), Value>>,
 }
 
 pub struct Endpoint {
@@ -213,7 +213,7 @@ const API: &str = r#"declare const leo: {
    *  Put an `Acceptance:` or `Check:` line in the task; without one the Result carries suggestion: "add an acceptance check".
    *  Unless pack: false, leo appends hints (likely files, outlines, git diff --stat) to the worker's
    *  first message and lists the files as pack_files on the Result; verify them before relying on them.
-   *  Workers should look for an existing helper (leo.symbols) before adding one; the hints list likely ones.
+   *  Workers should look for an existing helper (leo.symbols, leo.similar) before adding one; the hints list likely ones.
    *  If the task names a file another running worker's pack also holds, the Result carries
    *  predicted_overlap and a suggestion that includes "isolate: true".
    *  The lead runs the acceptance check after the worker returns. On failure, retry once with
@@ -245,6 +245,11 @@ const API: &str = r#"declare const leo: {
   outline(path: string): Symbol[];
   /** Symbols whose name matches the query (exact, prefix, substring, then subsequence). limit defaults to 20. */
   symbols(query: string, limit?: number): Symbol[];
+  /** Functions that resemble `text` (a body, a signature or a description) or the function defined at `at` (a line leo.symbols returned), best first.
+   *  score is 0 to 1; why lists up to 5 shared words. Tests and the query itself are left out. limit defaults to 20. Use it before writing a helper. */
+  similar(o: { text?: string; at?: { path: string; line: number }; limit?: number }): (Symbol & { score: number; why: string[] })[];
+  /** Pairs of non-test functions (40+ tokens each) whose bodies are alike, largest first, at most 50. min is the token Jaccard, default 0.8. A cleanup tool. */
+  dupes(o?: { min?: number }): { a: Symbol; b: Symbol; score: number; tokens: number }[];
   /** Whole-word occurrences of a name outside its definition lines. limit defaults to 20.
    *  Prints a warning if the scan runs out of its byte budget. */
   refs(name: string, limit?: number): { path: string; line: number; text: string }[];
@@ -255,12 +260,13 @@ const API: &str = r#"declare const leo: {
   computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };
 };
 type Symbol = { name: string; kind: string; path: string; line: number; signature: string };
-type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated"; tier_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
+type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated"; tier_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
 // confidence and spike: the worker's `confidence: N` trail and whether it jumped without a check; a first value under 60 adds "verify" to suggestion.
 // plan (workers that keep a todo plan): steps done of total; a finished worker with open steps may have quit early.
 // dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
 // touched lists files the worker edited (Bash writes are not seen). overlaps lists files another of your workers also edited; check it before merging and serialize or reconcile those.
 // diff_stat (finished workers that edited files): git diff --stat of the touched paths in the worker's directory.
+// added_lines, removed_lines, added_symbols (same workers): lines changed since HEAD in the touched paths (new files count whole) and the symbol names they gained. Committed work no longer shows.
 // Errors thrown by leo methods have a boolean retryable property.
 declare function print(...values: unknown[]): void;"#;
 
@@ -380,6 +386,59 @@ fn diff_stat(dir: &str, paths: &[String]) -> String {
         out.push_str(&format!(" {f} (new)\n"));
     }
     out[..out.floor_char_boundary(800)].trim_end().to_string()
+}
+
+/// The paths that are safe to hand to git and to read under `dir`: relative, no `..`.
+fn inside_paths(paths: &[String]) -> Vec<&str> {
+    paths.iter().map(String::as_str).filter(|p| !p.starts_with('/') && !p.contains("..")).collect()
+}
+
+fn in_repo(dir: &str) -> bool {
+    !git_out(dir, &["rev-parse", "--git-dir"]).is_empty()
+}
+
+/// Symbols that `paths` (relative to `dir`) define now and `HEAD` did not, by name. Empty outside a git repo.
+/// A file over 64 KB at HEAD is skipped: `git_out` would cut its old text and make every later symbol look new.
+pub(crate) fn added_symbols(dir: &str, paths: &[String]) -> Vec<graph::Symbol> {
+    if !in_repo(dir) {
+        return vec![];
+    }
+    let mut out = vec![];
+    for p in inside_paths(paths) {
+        let Ok(new) = std::fs::read_to_string(std::path::Path::new(dir).join(p)) else { continue };
+        let old = git_out(dir, &["show", &format!("HEAD:{p}")]);
+        if old.len() < 1 << 16 {
+            out.extend(graph::added(p, &old, &new));
+        }
+    }
+    out
+}
+
+/// `added_lines`, `removed_lines` (`git diff --numstat` against HEAD, untracked files counted whole) and `added_symbols`
+/// for the touched `paths`. Empty outside a git repo. Runs git, so call it with no lock held.
+fn bloat(dir: &str, paths: &[String]) -> Value {
+    let safe = inside_paths(paths);
+    if safe.is_empty() || !in_repo(dir) {
+        return json!({});
+    }
+    let mut diff = vec!["diff", "--numstat", "HEAD", "--"];
+    diff.extend(safe.iter().copied());
+    let (mut added, mut removed) = (0, 0);
+    for l in git_out(dir, &diff).lines() {
+        let mut cols = l.split('\t').map(|c| c.parse::<usize>());
+        if let (Some(Ok(a)), Some(Ok(r))) = (cols.next(), cols.next()) {
+            (added, removed) = (added + a, removed + r);
+        }
+    }
+    let mut new = vec!["ls-files", "--others", "--exclude-standard", "--"];
+    new.extend(safe.iter().copied());
+    for f in git_out(dir, &new).lines() {
+        added += std::fs::read_to_string(std::path::Path::new(dir).join(f)).map_or(0, |t| t.lines().count());
+    }
+    let mut names: Vec<String> = added_symbols(dir, paths).into_iter().map(|s| s.name).collect();
+    names.dedup();
+    names.truncate(TOUCHED_CAP);
+    json!({"added_lines": added, "removed_lines": removed, "added_symbols": names})
 }
 
 type Found = Vec<(String, f32, Vec<graph::Symbol>)>;
@@ -802,6 +861,10 @@ fn symbol_json(s: &graph::Symbol) -> Value {
     json!({"name": s.name, "kind": s.kind, "path": s.path, "line": s.line, "signature": s.signature})
 }
 
+fn pct(score: f32) -> f64 {
+    (score as f64 * 100.0).round() / 100.0
+}
+
 fn graph_limit(v: &Value) -> usize {
     v["limit"].as_u64().map_or(20, |n| n.min(100) as usize)
 }
@@ -888,12 +951,13 @@ fn decorate(core: &Core, coordination: &Coordination, results: &mut [Value]) {
         };
         let Some((dir, paths, turn)) = at.filter(|(dir, paths, _)| !dir.is_empty() && !paths.is_empty()) else { continue };
         let cached = coordination.digests.lock().unwrap().get(&(id.clone(), turn)).cloned();
-        let stat = cached.unwrap_or_else(|| {
-            let stat = diff_stat(&dir, &paths);
-            coordination.digests.lock().unwrap().insert((id, turn), stat.clone());
-            stat
+        let digest = cached.unwrap_or_else(|| {
+            let mut digest = bloat(&dir, &paths);
+            digest["diff_stat"] = diff_stat(&dir, &paths).into();
+            coordination.digests.lock().unwrap().insert((id, turn), digest.clone());
+            digest
         });
-        r["diff_stat"] = stat.into();
+        r.as_object_mut().expect("result is an object").extend(digest.as_object().cloned().unwrap_or_default());
     }
 }
 
@@ -1191,6 +1255,29 @@ fn run_with(
             host(Box::new(move |v| Ok(json!(graph::symbols(&r()?, v["query"].as_str().unwrap_or_default(), graph_limit(&v)).iter().map(symbol_json).collect::<Vec<_>>())))),
         )?;
         let r = root.clone();
+        g.set(
+            "__similar",
+            host(Box::new(move |v| {
+                let at = v["at"]["path"].as_str().zip(v["at"]["line"].as_u64()).map(|(p, l)| (p, l as usize));
+                let found = graph::similar(&r()?, v["text"].as_str().unwrap_or_default(), at, graph_limit(&v))?;
+                let rows = found.iter().map(|m| {
+                    let mut row = symbol_json(&m.sym);
+                    row["score"] = pct(m.score).into();
+                    row["why"] = json!(m.why);
+                    row
+                });
+                Ok(json!(rows.collect::<Vec<_>>()))
+            })),
+        )?;
+        let r = root.clone();
+        g.set(
+            "__dupes",
+            host(Box::new(move |v| {
+                let min = v["min"].as_f64().map_or(0.8, |m| m.clamp(0.5, 1.0)) as f32;
+                Ok(json!(graph::dupes(&r()?, min).iter().map(|d| json!({"a": symbol_json(&d.a), "b": symbol_json(&d.b), "score": pct(d.score), "tokens": d.tokens})).collect::<Vec<_>>()))
+            })),
+        )?;
+        let r = root.clone();
         g.set("__map", host(Box::new(move |v| Ok(json!(graph::repo_map(&r()?, v.as_u64().map_or(4000, |b| b.clamp(500, 12000) as usize)))))))?;
         let l = logs.clone();
         g.set(
@@ -1258,6 +1345,8 @@ const leo = Object.freeze({
   goal: (id) => __call(__goal, id),
   outline: (path) => __call(__outline, path),
   symbols: (query, limit) => __call(__symbols, { query, limit }),
+  similar: (o) => __call(__similar, o ?? {}),
+  dupes: (o) => __call(__dupes, o ?? {}),
   refs: (name, limit) => __call(__refs, { name, limit }),
   map: (budget) => __call(__map, budget ?? 4000),
   computer: Object.freeze({
@@ -1425,6 +1514,31 @@ mod tests {
     fn lead_in(c: &Arc<Core>, dir: &TestDir) -> String {
         let project = c.open_project(dir.0.to_str().unwrap());
         c.new_thread(&project, Provider::Claude, "default", None)
+    }
+
+    #[test]
+    fn leo_similar_and_dupes_run_in_the_sandbox() {
+        let (c, _dir) = core();
+        let repo = repo(&[("a.rs", "/// Clip a label to a width.\nfn clip_label(label: &str) -> String {\n    label.to_string()\n}\n")]);
+        let lead = lead_in(&c, &repo);
+        let found: Value = serde_json::from_str(&run(&c, &lead, "return leo.similar({ text: 'clip label' })").unwrap()).unwrap();
+        assert_eq!((&found[0]["name"], &found[0]["path"]), (&json!("clip_label"), &json!("a.rs")));
+        assert!(found[0]["score"].as_f64().unwrap() > 0.1 && found[0]["why"].is_array());
+        assert!(run(&c, &lead, "try { leo.similar({}) } catch (e) { return e.message }").unwrap().contains("pass text or at"));
+        assert_eq!(run(&c, &lead, "return leo.dupes({ min: 0.9 }).length").unwrap(), "0");
+        let api = tool_definition(&Settings::default())["description"].as_str().unwrap().to_string();
+        assert!(api.contains("similar(o: {") && api.contains("dupes(o?: {") && api.contains("added_symbols?: string[]"));
+    }
+
+    #[test]
+    fn bloat_counts_lines_and_symbols_added_since_head() {
+        let repo = repo(&[("a.rs", "fn one() {}\nfn two() {}\n")]);
+        std::fs::write(repo.0.join("a.rs"), "fn one() {}\nfn three() {}\nfn four() {}\n").unwrap();
+        std::fs::write(repo.0.join("n.rs"), "fn n() {}\n").unwrap();
+        let dir = repo.0.to_str().unwrap();
+        let paths: Vec<String> = ["a.rs", "n.rs", "/etc/hosts", "../x"].iter().map(|p| p.to_string()).collect();
+        assert_eq!(bloat(dir, &paths), json!({"added_lines": 3, "removed_lines": 1, "added_symbols": ["three", "four", "n"]}));
+        assert_eq!(bloat(dir, &["/etc/hosts".to_string()]), json!({}));
     }
 
     #[test]
