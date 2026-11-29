@@ -264,7 +264,7 @@ const API: &str = r#"declare const leo: {
   computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };
 };
 type Symbol = { name: string; kind: string; path: string; line: number; signature: string };
-type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated"; tier_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
+type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
 // confidence and spike: the worker's `confidence: N` trail and whether it jumped without a check; a first value under 60 adds "verify" to suggestion.
 // plan (workers that keep a todo plan): steps done of total; a finished worker with open steps may have quit early.
 // dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
@@ -563,9 +563,19 @@ const TIERS: [&str; 3] = ["small", "medium", "large"];
 fn lead_rank(provider: Provider, model: &str) -> Option<usize> {
     let m = model.to_lowercase();
     match provider {
-        Provider::Claude => ["haiku", "sonnet", "opus"].iter().position(|n| m.contains(n)).or(m.contains("fable").then_some(2)),
+        Provider::Claude => ["haiku", "sonnet", "opus", "fable"].iter().position(|n| m.contains(n)),
         Provider::Codex => CODEX_TIERS.iter().position(|(_, _, names)| names.iter().any(|n| m.contains(n))),
     }
+}
+
+fn model_rank(core: &Core, provider: Provider, model: &str) -> Option<usize> {
+    lead_rank(provider, model).or_else(|| {
+        if provider == Provider::Codex && model != "default" {
+            CODEX_TIERS.iter().position(|(_, class, _)| codex_model(core, class) == model)
+        } else {
+            None
+        }
+    })
 }
 
 /// Workers stay at or below their lead's model, so a Sonnet lead never fans out Opus workers. A read-only
@@ -652,18 +662,6 @@ fn delegate(
     }
     let check = check_line(task);
     route(&asked, provider, "default")?;
-    let (lead_model, busy_tiers): (Option<(Provider, String)>, Vec<String>) = {
-        let st = core.lock();
-        (st.thread(parent).map(|p| (p.provider, p.model.clone())), st.children(parent).filter(|c| c.busy()).filter_map(|c| c.tier.clone()).collect())
-    };
-    let lead = lead_model.and_then(|(p, m)| {
-        let live = |m: &str| CODEX_TIERS.iter().position(|(_, class, _)| codex_model(core, class) == m);
-        lead_rank(p, &m).or_else(|| (p == Provider::Codex && m != "default").then(|| live(&m)).flatten())
-    });
-    // One advisor above the lead at a time, so scouts never fan out a fleet of bigger models.
-    let advising = busy_tiers.iter().any(|t| lead.is_some_and(|l| TIERS.iter().position(|n| *n == t.as_str()).is_some_and(|r| r > l)));
-    let capped = cap_tier(&asked, lead, scout && !advising);
-    let tier = capped.unwrap_or(&asked);
     let key = key.map(|key| (parent.to_string(), key.to_string()));
     let repo = {
         let st = core.lock();
@@ -676,7 +674,7 @@ fn delegate(
     let mut worktree = None;
     let result: Result<_, HostError> = (|| loop {
         let mut keys = coordination.keys.lock().unwrap();
-        let (project, siblings) = {
+        let (project, siblings, lead_provider, lead_model, busy_models) = {
             let st = core.lock();
             let p = st.thread(parent).ok_or_else(|| "parent thread is gone".to_string())?;
             if p.is_worker() || p.depth >= MAX_DEPTH {
@@ -710,16 +708,34 @@ fn delegate(
             // Isolated workers cannot collide with a shared-tree one, so only shared-tree siblings count.
             let siblings: Vec<(String, String)> =
                 st.children(parent).filter(|c| c.busy() && c.cwd.is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
-            (p.project.clone(), siblings)
+            let busy_models: Vec<_> = st.children(parent).filter(|c| c.busy()).map(|c| (c.provider, c.model.clone())).collect();
+            (p.project.clone(), siblings, p.provider, p.model.clone(), busy_models)
         };
+        let lead = model_rank(core, lead_provider, &lead_model);
+        // Check while dispatch is serialized, including after any asynchronous worktree preparation.
+        let advising = lead.is_some_and(|lead| busy_models.iter().any(|(p, m)| model_rank(core, *p, m).is_some_and(|rank| rank > lead)));
+        let advisor = scout && !advising;
+        let capped = cap_tier(&asked, lead, advisor);
+        let tier = capped.unwrap_or(&asked);
         let (prov, model, effort, redirect) = worker_route(core, tier, provider)?;
         // A profile's model and effort apply only on the provider it was written for.
-        let (model, effort) = match profile.filter(|p| profile_provider(p).is_none_or(|w| w == prov)) {
-            Some(p) => (
-                p.model.clone().unwrap_or(model),
-                p.effort.clone().filter(|e| prov.efforts().contains(&e.as_str())).unwrap_or_else(|| effort.into()),
-            ),
-            None => (model, effort.into()),
+        let routed_profile = profile.filter(|p| profile_provider(p).is_none_or(|w| w == prov));
+        let allowed = |m: &str| {
+            lead.is_none_or(|rank| model_rank(core, prov, m).is_some_and(|worker| worker <= rank + usize::from(advisor)))
+        };
+        let profile_model = routed_profile.and_then(|p| p.model.as_deref());
+        let profile_capped = profile_model.is_some_and(|m| !allowed(m));
+        let effort = routed_profile.and_then(|p| p.effort.as_deref()).filter(|e| prov.efforts().contains(e)).unwrap_or(effort);
+        let (prov, model, effort) = if let Some(m) = profile_model.filter(|m| allowed(m)) {
+            (prov, m.to_string(), effort)
+        } else if allowed(&model) {
+            (prov, model, effort)
+        } else {
+            if !core.lock().settings.prefs(lead_provider).enabled || (prov != lead_provider && provider == Some(prov)) {
+                return Err(format!("No {} worker model could be verified within the lead's model limit", prov.name()).into());
+            }
+            let effort = if prov == lead_provider { effort } else { route(tier, Some(lead_provider), "default")?.2 };
+            (lead_provider, lead_model, effort)
         };
         if isolate && worktree.is_none() {
             // A checkout can run hooks. Check the key and limits again when it returns.
@@ -764,6 +780,9 @@ fn delegate(
         });
         let mut meta = json!({"tier_source": tier_source});
         let mut notices: Vec<String> = redirect.into_iter().collect();
+        if let Some(asked_model) = profile_model.filter(|_| profile_capped) {
+            meta["model_capped"] = json!({"asked": asked_model, "ran": model});
+        }
         let mut suggestions = vec![];
         if capped.is_some() {
             notices.push(if scout && advising {
@@ -1912,7 +1931,7 @@ mod tests {
         use Provider::*;
         assert_eq!(lead_rank(Claude, "claude-sonnet-5-5"), Some(1));
         assert_eq!(lead_rank(Claude, "claude-opus-5-5[1m]"), Some(2));
-        assert_eq!((lead_rank(Claude, "claude-fable-5-2"), lead_rank(Claude, "haiku")), (Some(2), Some(0)));
+        assert_eq!((lead_rank(Claude, "claude-fable-5-2"), lead_rank(Claude, "haiku")), (Some(3), Some(0)));
         assert_eq!((lead_rank(Claude, "default"), lead_rank(Codex, "default")), (None, None));
         assert_eq!(lead_rank(Codex, "astra-1"), Some(2));
         let sonnet = Some(1);
@@ -1921,6 +1940,29 @@ mod tests {
         assert_eq!(cap_tier("medium", sonnet, false), None);
         assert_eq!(cap_tier("large", Some(0), true), Some("medium"));
         assert_eq!(cap_tier("large", None, false), None, "unknown lead model: no cap");
+    }
+
+    #[test]
+    fn worker_profiles_respect_the_lead_and_share_one_advisor_slot() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        c.edit(&lead, |t| t.model = "claude-sonnet-5-5".into());
+        c.update(|st| {
+            st.settings.max_workers = 5;
+            st.settings.profiles = [("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-2")]
+                .into_iter()
+                .map(|(name, model)| Profile { name: name.into(), model: Some(model.into()), ..Profile::default() })
+                .collect();
+        });
+        let model = |profile: &str, scout: bool| {
+            let code = format!("return leo.delegate({{task: '{TASK}', tier: 'medium', pack: false, profile: '{profile}', scout: {scout}}})");
+            let id = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
+            c.lock().thread(&id).unwrap().model.clone()
+        };
+        assert_eq!(model("opus", false), "claude-sonnet-5-5");
+        assert_eq!(model("fable", true), "claude-sonnet-5-5");
+        assert_eq!(model("opus", true), "claude-opus-5-5");
+        assert_eq!(model("opus", true), "claude-sonnet-5-5");
     }
 
     #[test]

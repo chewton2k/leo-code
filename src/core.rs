@@ -991,23 +991,24 @@ impl Core {
         Some(self.auto_turn(t, text))
     }
 
+    fn register_measure(&self, thread: &str, turn: u64) -> Option<(u64, String, String)> {
+        let st = self.lock();
+        let t = st.thread(thread).filter(|t| t.turn == turn && t.harness.measuring)?;
+        let cmd = t.harness.goal.as_ref()?.cmd.clone();
+        let dir = thread_dir(&st, t);
+        static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut runs = self.metrics.lock().unwrap();
+        if runs.contains_key(thread) {
+            return None;
+        }
+        let token = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        runs.insert(thread.to_string(), (token, 0));
+        Some((token, cmd, dir))
+    }
+
     /// Run the goal's metric off the caller's thread, then record it and maybe start the next iteration.
     fn measure(self: &Arc<Self>, thread: &str, turn: u64) {
-        let job = {
-            let st = self.lock();
-            st.thread(thread).and_then(|t| Some((t.harness.goal.as_ref()?.cmd.clone(), thread_dir(&st, t))))
-        };
-        let Some((cmd, dir)) = job else { return };
-        static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let token = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // One run per thread; the placeholder pid is filled in once it spawns.
-        {
-            let mut runs = self.metrics.lock().unwrap();
-            if runs.contains_key(thread) {
-                return;
-            }
-            runs.insert(thread.to_string(), (token, 0));
-        }
+        let Some((token, cmd, dir)) = self.register_measure(thread, turn) else { return };
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
             let result = if cmd == REVIEW {
@@ -1018,17 +1019,9 @@ impl Core {
                     _ => kill_group(pid),
                 }))
             };
-            // Cancelled meanwhile (the person wrote, stopped or turned the goal off): the notice is settled already.
-            let live = {
-                let mut runs = core.metrics.lock().unwrap();
-                runs.get(&id).is_some_and(|r| r.0 == token) && runs.remove(&id).is_some()
-            };
-            if !live {
-                return;
-            }
             // An idle thread's transcript may have been dropped while the metric ran.
             core.ensure_loaded(&id);
-            if let Some(start) = core.measured(&id, turn, result) {
+            if let Some(start) = core.measured(&id, turn, token, result) {
                 core.launch_turn(&id, start);
             }
         });
@@ -1078,9 +1071,16 @@ impl Core {
     }
 
     /// A check result for `turn`; dropped when the person wrote, stopped or turned the goal off meanwhile.
-    fn measured(&self, thread: &str, turn: u64, result: Check) -> Option<TurnStart> {
+    fn measured(&self, thread: &str, turn: u64, token: u64, result: Check) -> Option<TurnStart> {
         self.update(|st| {
             let t = st.thread_mut_if(thread, |t| t.turn == turn && t.harness.measuring && t.loaded)?;
+            {
+                let mut runs = self.metrics.lock().unwrap();
+                if runs.get(thread)?.0 != token {
+                    return None;
+                }
+                runs.remove(thread);
+            }
             t.harness.measuring = false;
             let idle = t.status == Status::Idle && t.queue.is_empty();
             let step = |g: &mut Goal| match result {
@@ -4614,10 +4614,12 @@ pub(crate) mod tests {
         let g = core.lock().thread(&id).unwrap().harness.goal.clone().unwrap();
         assert_eq!((g.cmd.as_str(), g.objective.as_str()), (REVIEW, "add retries"));
         assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), None);
-        let start = core.measured(&id, 1, Check::Review(Ok((false, "no backoff".into())))).expect("the next iteration");
+        let (token, _, _) = core.register_measure(&id, 1).unwrap();
+        let start = core.measured(&id, 1, token, Check::Review(Ok((false, "no backoff".into())))).expect("the next iteration");
         assert!(start.2.starts_with("[leo] Goal: add retries. A read-only reviewer says it is not met yet:\nno backoff"));
         core.finish_turn(&id, 2, TurnEnd::Completed(None));
-        assert_eq!(core.measured(&id, 2, Check::Review(Ok((true, "ok".into())))), None);
+        let (token, _, _) = core.register_measure(&id, 2).unwrap();
+        assert_eq!(core.measured(&id, 2, token, Check::Review(Ok((true, "ok".into())))), None);
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(t.harness.goal.is_none());
@@ -4665,8 +4667,16 @@ pub(crate) mod tests {
         core.edit(&id, |t| t.harness.goal = Some(Goal { cmd: "bench".into(), max: false, target: None, objective: "make it faster".into(), history: vec![], fails: 0 }));
         assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), None);
         assert!(core.lock().thread(&id).unwrap().harness.measuring);
-        assert_eq!(core.measured(&id, 0, Check::Metric(Ok(1.0))), None, "another turn's result");
-        let start = core.measured(&id, 1, Check::Metric(Ok(412.0))).expect("the next iteration");
+        let (old_token, _, _) = core.register_measure(&id, 1).unwrap();
+        core.end_measuring(&id);
+        core.edit(&id, |t| {
+            t.harness.measuring = true;
+            t.items.push(Item::new(Kind::Notice, MEASURING));
+        });
+        let (token, _, _) = core.register_measure(&id, 1).unwrap();
+        assert_eq!(core.measured(&id, 0, token, Check::Metric(Ok(1.0))), None, "another turn's result");
+        assert_eq!(core.measured(&id, 1, old_token, Check::Metric(Ok(1.0))), None, "a replaced run on the same turn");
+        let start = core.measured(&id, 1, token, Check::Metric(Ok(412.0))).expect("the next iteration");
         assert!(start.2.starts_with("[leo] Goal: make it faster. `bench` now reports 412 (best 412)."));
         let st = core.lock();
         let t = st.thread(&id).unwrap();
