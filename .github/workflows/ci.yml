@@ -41,6 +41,7 @@ jobs:
           cargo build --release --locked
           scripts/bundle-macos.sh target/release/leo-code
           codesign --force --deep --sign - "target/Leo Code.app"
+          python3 scripts/smoke-macos.py "target/Leo Code.app"
           ditto -c -k --keepParent "target/Leo Code.app" "target/Leo-Code-pr.zip"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

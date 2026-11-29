@@ -9,6 +9,7 @@ enum Cmd {
     Changes,
     Terminal,
     Waiting,
+    Agents,
 }
 
 fn subsequence(hay: &str, needle: &str) -> bool {
@@ -26,6 +27,7 @@ impl App {
             (Cmd::Changes, "Toggle Changes"),
             (Cmd::Terminal, "Toggle Terminal"),
             (Cmd::Waiting, "Jump to thread that needs you"),
+            (Cmd::Agents, "Agents overview"),
         ];
         let st = self.core.lock();
         let out: Vec<_> = actions
@@ -43,10 +45,7 @@ impl App {
     fn run_palette(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Thread(project, id) => {
-                self.show_settings = false;
-                self.project = Some(project);
-                self.thread = Some(id);
-                self.focus_composer = true;
+                self.open_thread(project, id);
             }
             Cmd::NewThread => self.new_thread(),
             Cmd::OpenProject => self.open_project(),
@@ -54,6 +53,7 @@ impl App {
             Cmd::Changes => self.toggle_changes(),
             Cmd::Terminal => self.toggle_terminal(),
             Cmd::Waiting => self.jump_waiting(),
+            Cmd::Agents => self.toggle_agents(),
         }
     }
 

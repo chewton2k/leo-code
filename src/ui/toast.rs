@@ -88,9 +88,7 @@ impl App {
                 Some((_, ToastAction::OpenThread(id))) => {
                     let project = self.core.lock().thread(&id).map(|thread| thread.project.clone());
                     if let Some(project) = project {
-                        self.select_project(project);
-                        self.thread = Some(id);
-                        self.show_settings = false;
+                        self.open_thread(project, id);
                         self.show_shortcuts = false;
                     }
                 }

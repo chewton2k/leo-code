@@ -1324,6 +1324,7 @@ mod tests {
             session: Some("s".into()),
             depth: 1,
             final_text: None,
+            last_turn_stopped: false,
             usage: Default::default(),
             turn: 0,
             archived: false,

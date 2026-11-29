@@ -101,6 +101,10 @@ impl App {
             self.settings_page(ui);
             return;
         }
+        if self.show_agents {
+            self.agents_page(ui);
+            return;
+        }
         let Some(_) = &self.project else {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
@@ -1058,7 +1062,7 @@ impl App {
     }
 
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
-        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress()));
+        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress(), c.last_turn_stopped));
         let latest = c.as_ref().map_or_else(String::new, |c| self.cached_child_line(ui.ctx(), child, c.5).to_owned());
         let shared: Vec<(&str, &[String])> = self.overlaps.iter().filter_map(|o| o.other(child).map(|n| (short(n), o.paths.as_slice()))).collect();
         let overlap = shared.first().map(|(name, paths)| {
@@ -1085,11 +1089,12 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 // Status on the right first, so a long task line truncates instead of overlapping it.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some((color, status, ..)) = &c {
+                    if let Some((color, status, _, _, _, _, _, stopped)) = &c {
                         let word = match status {
                             Status::Running => "running",
                             Status::WaitingApproval => "needs you",
                             Status::Stopping => "stopping",
+                            Status::Idle if *stopped => "stopped",
                             Status::Idle => "done",
                             Status::Failed => "failed",
                             Status::Cancelled => "cancelled",

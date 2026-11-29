@@ -120,7 +120,7 @@ pub(super) fn matching_threads<'a>(threads: &'a [Thread], projects: &[Project], 
 }
 
 fn worker_settles_at(t: &Thread) -> Option<i64> {
-    (t.is_worker() && (t.status == Status::Cancelled || (t.status == Status::Idle && t.final_text.is_some())))
+    (t.is_worker() && (t.status == Status::Cancelled || (t.status == Status::Idle && (t.final_text.is_some() || t.last_turn_stopped))))
         .then(|| if t.last_active > 0 { t.last_active.saturating_add(WORKER_GRACE_SECS) } else { 0 })
 }
 
@@ -230,6 +230,14 @@ impl App {
                 .clicked()
                 {
                     self.open_project();
+                }
+                let agents = row(ui, "Agents", self.show_agents, 0.0, |ui| {
+                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(p().faint)));
+                    ui.label(RichText::new("Agents").color(if self.show_agents { p().text } else { p().muted }));
+                });
+                self.hot.insert("agents", agents.rect);
+                if agents.clicked() {
+                    self.toggle_agents();
                 }
                 let filter_id = egui::Id::new(FILTER);
                 let rename_id = egui::Id::new(RENAME);
@@ -562,7 +570,7 @@ impl App {
     }
 
     fn thread_row(&mut self, ui: &mut Ui, t: &Thread, all: &[&Thread], level: usize, finished: bool) {
-        let selected = self.thread.as_deref() == Some(t.id.as_str());
+        let selected = !self.show_agents && self.thread.as_deref() == Some(t.id.as_str());
         let indent = level as f32 * 16.0;
         let rename_id = egui::Id::new(RENAME);
         let edit_id = rename_id.with(&t.id);
@@ -571,7 +579,7 @@ impl App {
         let mut edit = None;
         let unread = !t.archived && !selected && self.thread_unread(t);
         let worker_result = (!t.archived && worker_settles_at(t).is_some()).then(|| {
-            if t.status == Status::Cancelled { (icon::MINUS, "Stopped") } else { (icon::FILE_TEXT, "Result ready") }
+            if t.status == Status::Cancelled || t.last_turn_stopped { (icon::MINUS, "Stopped") } else { (icon::FILE_TEXT, "Result ready") }
         });
         let word = match t.status {
             _ if t.archived => None,
@@ -649,8 +657,7 @@ impl App {
             ui.painter().vline(x, resp.rect.y_range().expand(2.0), Stroke::new(1.0, p().line));
         }
         if resp.clicked() {
-            self.project = Some(t.project.clone());
-            self.thread = Some(t.id.clone());
+            self.open_thread(t.project.clone(), t.id.clone());
         }
         if let Some((edit, title)) = edit.zip(draft) {
             if edit.lost_focus() {

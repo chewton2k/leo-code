@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+mod agents;
 mod changes;
 mod composer;
 mod palette;
@@ -113,6 +114,7 @@ pub struct App {
     provider: Provider,
     model: String,
     effort: String,
+    show_agents: bool,
     show_settings: bool,
     settings_tab: usize,
     show_shortcuts: bool,
@@ -201,6 +203,7 @@ impl App {
             provider: settings.provider(),
             model: settings.model.clone(),
             effort: settings.effort.clone(),
+            show_agents: false,
             show_settings: false,
             settings_tab: 0,
             show_shortcuts: false,
@@ -268,13 +271,21 @@ impl App {
         if self.project.as_deref() != Some(&id) {
             self.terminal = None;
         }
+        self.show_agents = false;
         self.project = Some(id);
         self.thread = None;
         self.composing = false;
         self.focus_composer = true;
     }
 
+    fn open_thread(&mut self, project: String, thread: String) {
+        self.select_project(project);
+        self.thread = Some(thread);
+        self.show_settings = false;
+    }
+
     fn new_thread(&mut self) {
+        self.show_agents = false;
         self.thread = None;
         self.composing = true;
         self.focus_composer = true;
@@ -417,7 +428,7 @@ impl App {
             self.sidebar_hidden = !self.sidebar_hidden;
         }
         // Before ⌘F, which also matches while Shift is held.
-        if !self.show_settings && self.thread.is_some() && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::F))) {
+        if !self.show_settings && !self.show_agents && self.thread.is_some() && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::F))) {
             self.find.get_or_insert_with(Default::default).focused = false;
         }
         if !self.show_settings && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::F))) {
@@ -429,7 +440,7 @@ impl App {
         } else if ctx.input_mut(|i| i.consume_key(M::CTRL, Key::Tab)) {
             self.cycle_thread(ui, false);
         }
-        let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
+        let terminal_focused = (!self.show_agents || self.show_settings) && self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
         let settings = ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::Comma)));
         if settings {
             self.toggle_settings();
@@ -440,7 +451,7 @@ impl App {
             || self.cancel_diff_draft(ctx)
             || composer::menu_open(ctx)
             || (!self.show_settings && !self.sidebar_hidden && self.sidebar_wants_escape(ctx))
-            || self.find.is_some()
+            || (!self.show_agents && self.find.is_some())
             || self.escape_text_edit.is_some();
         let (n, o, d, j, tick, enter, esc) = ctx.input_mut(|i| {
             (
@@ -473,7 +484,7 @@ impl App {
         if !terminal_focused && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::CTRL, Key::O))) {
             self.details = !self.details;
         }
-        if enter {
+        if enter && !self.show_agents {
             let busy = self.thread.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(|t| t.busy()));
             if busy {
                 self.steer();
@@ -483,6 +494,10 @@ impl App {
         }
         if esc && self.show_settings {
             self.show_settings = false;
+            return false;
+        }
+        if esc && self.show_agents {
+            self.show_agents = false;
             return false;
         }
         if esc && self.show_changes && ctx.viewport_rect().width() < 900.0 {
@@ -546,6 +561,7 @@ impl App {
         let current = threads.iter().position(|t| Some(&t.id) == self.thread.as_ref());
         let next = if previous { current.map_or(len - 1, |i| (i + len - 1) % len) } else { current.map_or(0, |i| (i + 1) % len) };
         self.thread = Some(threads[next].id.clone());
+        self.show_agents = false;
     }
 
     fn shortcuts_overlay(&self, ctx: &egui::Context) {
@@ -595,12 +611,12 @@ impl App {
             (0..n).map(|k| order[(start + k) % n]).find(|t| t.status == Status::WaitingApproval).map(|t| (t.project.clone(), t.id.clone()))
         };
         if let Some((project, id)) = hit {
-            self.project = Some(project);
-            self.thread = Some(id);
+            self.open_thread(project, id);
         }
     }
 
     fn toggle_changes(&mut self) {
+        self.show_agents = false;
         self.show_changes = !self.show_changes;
         if self.show_changes && self.changes_job.is_none() {
             self.changes_at = None;
@@ -780,15 +796,15 @@ impl eframe::App for App {
         self.update_git(&ctx);
         let overlay = ctx.viewport_rect().width() < 900.0;
         let was_changes = self.show_changes;
-        if self.show_changes && !self.show_settings && !overlay {
+        if self.show_changes && !self.show_settings && !self.show_agents && !overlay {
             self.changes_panel(ui);
         }
-        if self.show_terminal {
+        if self.show_terminal && (!self.show_agents || self.show_settings) {
             self.terminal_drawer(ui);
         }
         let changes_bottom = ui.available_rect_before_wrap().bottom();
         egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| self.main(ui, stop_shortcut));
-        if self.show_changes && !self.show_settings && overlay {
+        if self.show_changes && !self.show_settings && !self.show_agents && overlay {
             self.changes_overlay(&ctx, changes_bottom);
         }
         if self.show_shortcuts {
@@ -955,14 +971,14 @@ impl App {
             }
             if *stopped || self.seen_stopping.contains(id) {
                 self.toast(format!("Stopped “{title}”"));
-            } else if !focused || self.thread.as_ref() != Some(id) || self.show_settings {
+            } else if !focused || self.thread.as_ref() != Some(id) || self.show_settings || self.show_agents {
                 self.toast_with_action(format!("“{title}” finished"), "Open", ToastAction::OpenThread(id.clone()));
             }
         }
         if focused && !self.first_frame {
             let asks: Vec<_> = waiting
                 .difference(&self.seen_waiting)
-                .filter(|id| self.thread.as_ref() != Some(*id) || self.show_settings)
+                .filter(|id| self.thread.as_ref() != Some(*id) || self.show_settings || self.show_agents)
                 .filter_map(|id| names.get(id).map(|(_, title, ..)| (id.clone(), title.clone())))
                 .collect();
             for (id, title) in asks {

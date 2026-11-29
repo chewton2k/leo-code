@@ -356,6 +356,7 @@ impl App {
     }
 
     pub(super) fn toggle_terminal(&mut self) {
+        self.show_agents = false;
         self.show_terminal = !self.show_terminal;
         if self.show_terminal && self.terminal.as_ref().is_some_and(|terminal| terminal.failed_to_start()) {
             self.terminal = None;
@@ -363,13 +364,19 @@ impl App {
     }
 
     pub(super) fn reap_terminal(&mut self) -> bool {
-        let Some(terminal) = self.terminal.as_ref().filter(|terminal| terminal.exited()) else {
+        let Some(terminal) = self.terminal.as_mut() else {
             return false;
         };
+        if !terminal.exited() {
+            return false;
+        }
+        let terminal = self.terminal.take().unwrap();
         let close = self.show_terminal && terminal.cwd == self.terminal_path();
-        self.terminal = None;
         if close {
-            if self.terminal_cmd.take().is_some() {
+            let pending_command = self.terminal_cmd.take().is_some();
+            if let Some(error) = terminal.startup_error() {
+                self.toast(error);
+            } else if pending_command {
                 self.toast("The shell exited before running the command. Try again.");
             }
             self.show_terminal = false;
