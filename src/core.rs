@@ -1011,7 +1011,7 @@ impl Core {
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
             let result = if cmd == REVIEW {
-                Check::Review(core.review(&id, token))
+                Check::Review(core.review_goal(&id, token))
             } else {
                 Check::Metric(run_metric(&cmd, &dir, METRIC_TIMEOUT, |pid| match core.metrics.lock().unwrap().get_mut(&id) {
                     Some(run) if run.0 == token => run.1 = pid,
@@ -1035,7 +1035,7 @@ impl Core {
     }
 
     /// A read-only reviewer worker judges the thread's changes: (passed, reasons), or why it could not.
-    fn review(self: &Arc<Self>, thread: &str, token: u64) -> Result<(bool, String), String> {
+    fn review_goal(self: &Arc<Self>, thread: &str, token: u64) -> Result<(bool, String), String> {
         let (project, provider, model, effort, cwd, base, objective) = {
             let st = self.lock();
             let t = st.thread(thread).ok_or("the thread is gone")?;
