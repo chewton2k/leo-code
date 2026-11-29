@@ -88,20 +88,38 @@ fn write_line(w: &mut ChildStdin, v: &Value) -> Result<(), String> {
     writeln!(w, "{v}").and_then(|_| w.flush()).map_err(|e| format!("Codex stopped accepting input: {e}"))
 }
 
-fn ensure(core: &Arc<Core>) -> Result<Arc<Server>, String> {
+fn ensure(core: &Arc<Core>, load_models: bool) -> Result<Arc<Server>, String> {
     let _starting = core.codex_starting.lock().unwrap();
     let existing = core.codex.lock().unwrap().clone();
     let server = match existing {
         Some(server) => server,
         None => start_server(core)?,
     };
-    if server.models.get().is_none() {
+    if load_models && server.models.get().is_none() {
         refresh_models(core, &server);
     }
     if server.closed.load(Ordering::Relaxed) {
         return Err("Codex stopped while starting up. Send again to continue".into());
     }
     Ok(server)
+}
+
+pub fn list_skills(core: &Arc<Core>, cwd: &str) -> Option<Vec<crate::skills::Skill>> {
+    let server = ensure(core, false).ok()?;
+    let listed = server.request("skills/list", json!({"cwds": [cwd], "forceReload": true}), Duration::from_secs(10)).ok()?;
+    skill_menu(&listed)
+}
+
+fn skill_menu(listed: &Value) -> Option<Vec<crate::skills::Skill>> {
+    listed["data"].as_array()?;
+    Some(enabled_skills(listed).filter_map(|s| Some(crate::skills::Skill {
+        name: s["name"].as_str()?.to_owned(),
+        description: s["description"].as_str().unwrap_or_default().chars().take(240).collect(),
+        source: match s["scope"].as_str() {
+            Some("repo") => "project",
+            _ => "codex",
+        },
+    })).collect())
 }
 
 /// Whether leo's output-compaction hook rides along on Codex threads. Codex runs a config hook only
@@ -239,7 +257,7 @@ fn model_picks(result: &Value) -> HashMap<&'static str, String> {
 pub fn load_models(core: &Arc<Core>) {
     let core = core.clone();
     std::thread::spawn(move || {
-        let _ = ensure(&core);
+        let _ = ensure(&core, true);
     });
 }
 
@@ -320,7 +338,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         }
         (t.summary(), cwd, st.settings.compact_at(t))
     };
-    let srv = ensure(core)?;
+    let srv = ensure(core, true)?;
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
         return Ok(None);
     }
@@ -411,8 +429,12 @@ fn turn_input(text: &str, skill: Option<Value>, images: &[String]) -> Value {
 /// A `skill` input item when the message starts `/name` and Codex lists a skill by that name.
 fn skill_item(text: &str, listed: &Value) -> Option<Value> {
     let name = text.strip_prefix('/')?.split_whitespace().next()?;
-    let skill = listed["data"].as_array()?.iter().flat_map(|e| e["skills"].as_array().into_iter().flatten()).find(|s| s["name"] == name && s["enabled"] != false)?;
-    Some(json!({"type": "skill", "name": name, "path": skill["path"]}))
+    let skill = enabled_skills(listed).find(|s| s["name"] == name)?;
+    Some(json!({"type": "skill", "name": name, "path": skill["path"].as_str()?}))
+}
+
+fn enabled_skills(listed: &Value) -> impl Iterator<Item = &Value> {
+    listed["data"].as_array().into_iter().flatten().flat_map(|e| e["skills"].as_array().into_iter().flatten()).filter(|s| s["enabled"] != false)
 }
 
 pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[String]) -> Result<(), String> {
@@ -1330,6 +1352,19 @@ mod tests {
     }
 
     #[test]
+    fn codex_skill_menu_keeps_enabled_synced_and_namespaced_skills() {
+        let listed = json!({"data": [{"skills": [
+            {"name": "technical-workflow", "path": "/.agents/skills/synced/group/technical-workflow/SKILL.md", "enabled": true},
+            {"name": "anthropic-skills:deep-research", "path": "/plugins/deep-research/SKILL.md", "description": "Research", "enabled": true},
+            {"name": "disabled", "path": "/disabled/SKILL.md", "enabled": false}
+        ]}]});
+        let menu = skill_menu(&listed).unwrap();
+        assert_eq!(menu.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["technical-workflow", "anthropic-skills:deep-research"]);
+        assert_eq!(menu[1].description, "Research");
+        assert_eq!(skill_item("/anthropic-skills:deep-research", &listed).unwrap()["path"], "/plugins/deep-research/SKILL.md");
+    }
+
+    #[test]
     fn background_terminals_list_is_read_from_the_protocol_result() {
         let result = json!({"data": [
             {"command": "npm run dev", "cwd": "/w", "itemId": "i1", "processId": "41540", "osPid": 41540},
@@ -1513,8 +1548,8 @@ mod tests {
                     dispatch(&core, &weak.upgrade().unwrap(), &reply);
                 });
             });
-            let first = ensure(&core).map(|_| codex_model(&core, "top"));
-            let second = ensure(&core).map(|_| codex_model(&core, "top"));
+            let first = ensure(&core, true).map(|_| codex_model(&core, "top"));
+            let second = ensure(&core, true).map(|_| codex_model(&core, "top"));
             core.codex.lock().unwrap().take();
             drop(srv);
             replies.join().unwrap();

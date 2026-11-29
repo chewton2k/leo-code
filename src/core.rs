@@ -757,8 +757,13 @@ impl Core {
 
     pub fn open_project(&self, path: &str) -> String {
         self.update(|st| {
-            if let Some(p) = st.projects.iter().find(|p| p.path == path) {
-                return p.id.clone();
+            if let Some(p) = st.projects.iter_mut().find(|p| p.path == path) {
+                let id = p.id.clone();
+                if p.archived {
+                    p.archived = false;
+                    self.store.save_meta(st);
+                }
+                return id;
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
@@ -3113,6 +3118,9 @@ pub(crate) mod tests {
         core.rename_project(&project, " Acme ");
         core.set_project_archived(&project, true);
         assert!(core.lock().project(&project).is_some_and(|p| p.name == "Acme" && p.archived));
+        assert_eq!(core.open_project("/tmp"), project);
+        assert!(core.lock().project(&project).is_some_and(|p| p.name == "Acme" && !p.archived));
+        assert!(core.lock().thread(&id).is_some());
         core.remove_project(&project).unwrap();
         let st = core.lock();
         assert!(st.projects.is_empty() && st.threads.is_empty());

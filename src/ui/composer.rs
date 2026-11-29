@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 const MENU_ROWS: usize = 8;
 const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
-/// Image chips of the draft; the draft itself is global, so they are too.
-static IMAGES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// The native paste callback can finish writing after the active draft changes.
+static IMAGES: std::sync::LazyLock<Mutex<HashMap<String, Vec<PathBuf>>>> = std::sync::LazyLock::new(Default::default);
 /// Pasted images still being written to disk; a send waits for them so they ride this message, not the next.
 pub(super) static PASTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FILES: skills::Slots<String> = skills::Slots::new();
 /// Frame number + 1 of the last frame a popup was open, so `shortcuts` leaves Esc to it.
 static MENU_FRAME: AtomicU64 = AtomicU64::new(0);
 
-fn images() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+fn images() -> std::sync::MutexGuard<'static, HashMap<String, Vec<PathBuf>>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -49,25 +49,30 @@ pub(super) fn draft_id() -> egui::Id {
 }
 
 /// Files pasted with Cmd+V, attached on the composer's next frame.
-static PASTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static PASTED: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
-pub(super) fn paste_file(path: PathBuf) {
-    PASTED.lock().unwrap_or_else(|e| e.into_inner()).push(path);
-}
-
-pub(super) fn add_image(path: PathBuf) {
-    let mut imgs = images();
-    if !imgs.contains(&path) {
-        imgs.push(path);
+pub(super) fn paste_file(owner: String, path: PathBuf) {
+    if is_image(&path) {
+        add_image(&owner, path);
+    } else {
+        PASTED.lock().unwrap_or_else(|e| e.into_inner()).push((owner, path));
     }
 }
 
-pub(super) fn take_images() -> Vec<PathBuf> {
-    std::mem::take(&mut *images())
+pub(super) fn add_image(owner: &str, path: PathBuf) {
+    let mut drafts = images();
+    let draft = drafts.entry(owner.to_owned()).or_default();
+    if !draft.contains(&path) {
+        draft.push(path);
+    }
 }
 
-pub(super) fn has_images() -> bool {
-    !images().is_empty()
+pub(super) fn take_images(owner: Option<&str>) -> Vec<PathBuf> {
+    owner.and_then(|owner| images().remove(owner)).unwrap_or_default()
+}
+
+pub(super) fn has_images(owner: Option<&str>) -> bool {
+    owner.is_some_and(|owner| images().get(owner).is_some_and(|draft| !draft.is_empty()))
 }
 
 pub(super) fn menu_open(ctx: &egui::Context) -> bool {
@@ -76,6 +81,25 @@ pub(super) fn menu_open(ctx: &egui::Context) -> bool {
 
 fn is_image(path: &Path) -> bool {
     path.extension().is_some_and(|e| IMAGE_EXT.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+pub(super) enum ImagePreview {
+    Loading(Job<Option<egui::ColorImage>>),
+    Ready(Option<egui::TextureHandle>),
+}
+
+fn decode_preview(path: &Path) -> Option<egui::ColorImage> {
+    static DECODING: Mutex<()> = Mutex::new(());
+    let _decoding = DECODING.lock().ok()?;
+    // shortcut: GIF and WebP use system Preview until inline decoding is needed.
+    let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(12_000);
+    limits.max_image_height = Some(12_000);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?.thumbnail(640, 640).to_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw()))
 }
 
 #[derive(Clone)]
@@ -251,7 +275,9 @@ impl App {
     }
 
     fn pasted(&mut self, ui: &Ui, t: Option<&Thread>, edit_id: egui::Id) {
-        let files = std::mem::take(&mut *PASTED.lock().unwrap_or_else(|e| e.into_inner()));
+        let files = PASTED.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |(owner, _)| {
+            Some(owner.as_str()) == self.draft_key()
+        }).map(|(_, path)| path).collect::<Vec<_>>();
         if !files.is_empty() {
             self.attach(ui.ctx(), t, edit_id, files);
         }
@@ -259,10 +285,11 @@ impl App {
 
     /// Images become chips, anything else an `@` mention at the cursor.
     fn attach(&mut self, ctx: &egui::Context, t: Option<&Thread>, edit_id: egui::Id, files: Vec<PathBuf>) {
+        let Some(owner) = self.draft_key().map(str::to_owned) else { return };
         let root = self.menu_scope(t).0;
         for path in files {
             if is_image(&path) {
-                add_image(path);
+                add_image(&owner, path);
                 continue;
             }
             let shown = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().into_owned();
@@ -270,31 +297,91 @@ impl App {
             let lead = if self.draft.chars().take(end).last().is_none_or(char::is_whitespace) { "" } else { " " };
             self.splice(ctx, edit_id, end, end, &format!("{lead}{}", file_reference(&shown)));
         }
+        ctx.request_repaint();
     }
 
-    fn image_chips(&self, ui: &mut Ui) {
-        let imgs = images().clone();
-        if imgs.is_empty() {
-            return;
-        }
-        ui.horizontal_wrapped(|ui| {
-            for path in imgs {
-                Frame::new().fill(p().tint).corner_radius(8).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
-                    ui.set_max_width(200.0);
-                    ui.horizontal(|ui| {
-                        ui.label(ico(icon::IMAGE).color(p().muted));
-                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        ui.scope(|ui| {
-                            ui.set_max_width((ui.available_width() - 24.0).max(0.0));
-                            ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
-                        });
-                        if ui.small_button("×").on_hover_text("Remove image").clicked() {
-                            images().retain(|x| *x != path);
+    fn draft_images(&mut self, ui: &mut Ui) {
+        let Some(owner) = self.draft_key().map(str::to_owned) else { return };
+        let paths = images().get(&owner).cloned().unwrap_or_default();
+        if !paths.is_empty() {
+            egui::ScrollArea::horizontal().id_salt("draft-images").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for path in paths {
+                        if self.image_tile(ui, &path, true) {
+                            if let Some(draft) = images().get_mut(&owner) {
+                                draft.retain(|p| p != &path);
+                            }
+                            self.image_previews.remove(&path);
+                            self.focus_composer = true;
                         }
-                    });
+                    }
                 });
-            }
+            });
+        }
+    }
+
+    pub(super) fn image_tile(&mut self, ui: &mut Ui, path: &Path, removable: bool) -> bool {
+        let size = egui::vec2(68.0, 68.0);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+        let resp = resp.on_hover_text(name.as_ref());
+        ui.painter().rect_filled(rect, 8, p().tint);
+        let preview = self.image_previews.entry(path.to_owned()).or_insert_with(|| {
+            let path = path.to_owned();
+            ImagePreview::Loading(spawn_job(ui.ctx(), move || decode_preview(&path)))
         });
+        if let ImagePreview::Loading(job) = preview {
+            let loaded = job.lock().unwrap().take();
+            if let Some(image) = loaded {
+                *preview = ImagePreview::Ready(image.map(|image| ui.ctx().load_texture(name.as_ref(), image, egui::TextureOptions::LINEAR)));
+            }
+        }
+        let texture = if let ImagePreview::Ready(Some(texture)) = preview {
+            let source = egui::load::SizedTexture::from_handle(texture);
+            let fitted = source.size * (size.x / source.size.x.max(source.size.y)).min(1.0);
+            egui::Image::from_texture(source).corner_radius(8).paint_at(ui, egui::Rect::from_center_size(rect.center(), fitted));
+            Some(source)
+        } else {
+            ui.put(rect, egui::Label::new(ico(icon::IMAGE).color(p().muted)).selectable(false));
+            None
+        };
+        let id = resp.id.with(("image-preview", path));
+        if resp.clicked() {
+            ui.data_mut(|d| d.insert_temp(id, true));
+        }
+        if ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
+            let modal = egui::Modal::new(id).show(ui.ctx(), |ui| {
+                if let Some(source) = texture {
+                    let max = ui.ctx().content_rect().size() * 0.8;
+                    ui.add(egui::Image::from_texture(source).max_size(max));
+                } else if matches!(preview, ImagePreview::Loading(_)) {
+                    ui.spinner();
+                } else {
+                    ui.label("Preview unavailable");
+                }
+                ui.horizontal(|ui| {
+                    ui.label(name.as_ref());
+                    if cfg!(target_os = "macos") && ui.button("Open in Preview").clicked() {
+                        let path = path.to_owned();
+                        std::thread::spawn(move || { let _ = std::process::Command::new("open").args(["-a", "Preview"]).arg(path).status(); });
+                    }
+                    if ui.button("Close").clicked() {
+                        ui.close();
+                    }
+                });
+            });
+            if modal.should_close() {
+                ui.data_mut(|d| d.remove::<bool>(id));
+            }
+        }
+        if !removable {
+            return false;
+        }
+        let close = egui::Rect::from_min_size(rect.right_top() - egui::vec2(22.0, 0.0), egui::vec2(22.0, 22.0));
+        let remove = ui.put(close, egui::Button::new(ico(icon::X).size(12.0).color(p().text)).fill(p().raised).corner_radius(6));
+        remove.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Remove image"));
+        remove.on_hover_text("Remove image").clicked()
     }
 
     /// Draws the popup above the composer; returns the row clicked.
@@ -359,6 +446,9 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 edit_id = draft_id();
+                if let Some(owner) = self.draft_key() {
+                    ui.data_mut(|d| d.insert_temp(edit_id, owner.to_owned()));
+                }
                 // Ordinary typing can return to an unfocused draft without taking Escape from the app.
                 let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
                 let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
@@ -370,7 +460,7 @@ impl App {
                 let had_text_escape = self.escape_text_edit == Some(edit_id);
                 let (root, provider) = self.menu_scope(t);
                 let ctx = ui.ctx().clone();
-                let skills = skills::cached(&root, provider, move || ctx.request_repaint());
+                let skills = skills::cached(self.core.clone(), &root, provider, move || ctx.request_repaint());
                 if let Some(m) = (focused || had_text_escape).then(|| self.menu(ui, &root, &skills, edit_id)).flatten() {
                     let (up, down, pick, esc) = ui.input_mut(|i| {
                         (
@@ -407,7 +497,7 @@ impl App {
                 if let Some(t) = t.filter(|_| ui.memory(|m| m.has_focus(edit_id))) {
                     self.prompt_history(ui, t, edit_id);
                 }
-                self.image_chips(ui);
+                self.draft_images(ui);
                 let names = skills.iter().map(|skill| skill.name.as_str()).collect();
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
                     let mut job = skill_layout(buf.as_str(), &names, false, p().text, width);
@@ -447,7 +537,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.set_min_height(footer_height);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let has_images = has_images();
+                        let has_images = has_images(self.draft_key());
                         let has_draft = !self.draft.trim().is_empty() || has_images;
                         if let Some(t) = t.filter(|t| t.busy()) {
                             let stopping = t.status == Status::Stopping;
@@ -680,11 +770,8 @@ impl App {
                             if let Some((text, imgs)) = clicked.then(|| self.core.unqueue(&t.id, index, text)).flatten() {
                                 // An accidental Enter queues; × brings the message back so it can go out with Send now.
                                 self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
-                                let mut held = images();
                                 for path in imgs.into_iter().map(PathBuf::from) {
-                                    if !held.contains(&path) {
-                                        held.push(path);
-                                    }
+                                    add_image(&t.id, path);
                                 }
                                 self.focus_composer = true;
                             }
@@ -830,6 +917,30 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_preview_scales_a_screenshot_and_handles_an_unreadable_file() {
+        let dir = crate::core::tests::TestDir::new();
+        let path = dir.file("screenshot.png", &[]);
+        assert!(decode_preview(Path::new(&path)).is_none());
+        image::RgbaImage::from_pixel(1280, 640, image::Rgba([0, 130, 180, 255])).save(&path).unwrap();
+        let preview = decode_preview(Path::new(&path)).unwrap();
+        assert_eq!(preview.size, [640, 320]);
+        assert_eq!(preview.pixels[0], egui::Color32::from_rgb(0, 130, 180));
+    }
+
+    #[test]
+    fn image_attachments_follow_their_draft() {
+        let thread = uuid::Uuid::new_v4().to_string();
+        let project = uuid::Uuid::new_v4().to_string();
+        let shot = PathBuf::from("screenshot.png");
+        paste_file(thread.clone(), shot.clone());
+        add_image(&thread, shot.clone());
+        assert!(has_images(Some(&thread)));
+        assert!(!has_images(Some(&project)));
+        assert_eq!(take_images(Some(&thread)), [shot]);
+        assert!(!has_images(Some(&thread)));
+    }
 
     #[test]
     fn big_pastes_become_chips_and_expand_on_send() {

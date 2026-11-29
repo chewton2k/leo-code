@@ -15,6 +15,7 @@ rquickjs = "0.15"
 egui_commonmark = { version = "0.24", default-features = false }
 egui-phosphor = "0.13"
 egui_extras = { version = "0.35", default-features = false, features = ["svg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 egui_term = { git = "https://github.com/Harzu/egui_term", rev = "31bbc7ab85" }
 ed25519-compact = { version = "2.6.1", default-features = false }
 

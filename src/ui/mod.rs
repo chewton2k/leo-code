@@ -106,15 +106,17 @@ pub struct App {
     /// ⌃O: thinking rows and expanded tool output. Per session, not a setting.
     details: bool,
     draft: String,
-    /// Unsent drafts of the other threads (`None` is the new-thread composer); `draft` belongs to `draft_owner`.
+    /// Unsent drafts keyed by thread, or by project for a new thread.
     drafts: HashMap<Option<String>, String>,
     draft_owner: Option<String>,
     /// Large pastes shown as chips in the draft, chip text to full text; expanded on send.
     pastes: HashMap<String, String>,
+    image_previews: HashMap<PathBuf, composer::ImagePreview>,
     provider: Provider,
     model: String,
     effort: String,
     show_agents: bool,
+    show_archive: bool,
     show_settings: bool,
     settings_tab: usize,
     show_shortcuts: bool,
@@ -183,16 +185,18 @@ impl App {
     pub fn new(core: Arc<Core>, lock: std::fs::File, restart: Arc<Mutex<Option<PathBuf>>>) -> Self {
         let st = core.lock();
         let settings = st.settings.clone();
-        let thread = st.threads.iter().rev().find(|t| t.parent.is_none()).map(|t| t.id.clone());
-        let project =
-            thread.as_ref().and_then(|t| st.thread(t)).map(|t| t.project.clone()).or_else(|| st.projects.first().map(|p| p.id.clone()));
+        let thread = st.threads.iter().rev().find(|t| {
+            t.parent.is_none() && !t.archived && st.project(&t.project).is_some_and(|p| !p.archived)
+        });
+        let project = thread.map(|t| t.project.clone()).or_else(|| st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone()));
+        let thread = thread.map(|t| t.id.clone());
         let seen_turn = st.threads.iter().map(|t| (t.id.clone(), t.turn)).collect();
         drop(st);
         App {
             core,
             _lock: lock,
+            draft_owner: thread.clone().or_else(|| project.clone()),
             project,
-            draft_owner: thread.clone(),
             thread,
             composing: false,
             worktree: false,
@@ -200,10 +204,12 @@ impl App {
             draft: String::new(),
             drafts: Default::default(),
             pastes: Default::default(),
+            image_previews: Default::default(),
             provider: settings.provider(),
             model: settings.model.clone(),
             effort: settings.effort.clone(),
             show_agents: false,
+            show_archive: false,
             show_settings: false,
             settings_tab: 0,
             show_shortcuts: false,
@@ -263,6 +269,7 @@ impl App {
     fn open_project(&mut self) {
         if let Some(dir) = rfd::FileDialog::new().set_title("Open project").pick_folder() {
             let id = self.core.open_project(&dir.to_string_lossy());
+            self.show_archive = false;
             self.select_project(id);
         }
     }
@@ -279,6 +286,9 @@ impl App {
     }
 
     fn open_thread(&mut self, project: String, thread: String) {
+        let st = self.core.lock();
+        self.show_archive = st.project(&project).is_some_and(|p| p.archived) || st.thread(&thread).is_some_and(|t| t.archived);
+        drop(st);
         self.show_agents = false;
         self.show_settings = false;
         self.project = Some(project);
@@ -288,23 +298,36 @@ impl App {
     }
 
     fn new_thread(&mut self) {
+        let st = self.core.lock();
+        if self.project.as_ref().and_then(|id| st.project(id)).is_some_and(|p| p.archived) {
+            self.project = st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
+            self.terminal = None;
+        }
+        drop(st);
+        self.show_archive = false;
         self.show_agents = false;
         self.thread = None;
         self.composing = true;
         self.focus_composer = true;
     }
 
-    /// Drafts follow their thread: the text of the thread just left is kept, the one shown now comes back.
+    fn draft_key(&self) -> Option<&str> {
+        self.thread.as_deref().or(self.project.as_deref())
+    }
+
+    /// Drafts follow their thread or project.
     fn sync_draft(&mut self) {
-        if self.thread == self.draft_owner {
+        if self.draft_key() == self.draft_owner.as_deref() {
             return;
         }
+        let owner = self.draft_key().map(str::to_owned);
         let text = std::mem::take(&mut self.draft);
         if !text.is_empty() {
             self.drafts.insert(self.draft_owner.take(), text);
         }
-        self.draft = self.drafts.remove(&self.thread).unwrap_or_default();
-        self.draft_owner = self.thread.clone();
+        self.draft = self.drafts.remove(&owner).unwrap_or_default();
+        self.draft_owner = owner;
+        self.image_previews.clear();
     }
 
     fn clear_draft(&mut self) {
@@ -313,11 +336,12 @@ impl App {
     }
 
     fn send(&mut self) {
+        self.sync_draft();
         if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return;
         }
         let text = composer::expand_pastes(self.draft.trim(), &self.pastes);
-        if text.is_empty() && !composer::has_images() {
+        if text.is_empty() && !composer::has_images(self.draft_key()) {
             return;
         }
         let Some(project) = self.project.clone() else { return };
@@ -334,6 +358,7 @@ impl App {
             self.clear_draft();
             return;
         }
+        let images = composer::take_images(self.draft_key());
         let fresh = self.thread.is_none();
         let id = match &self.thread {
             Some(t) => t.clone(),
@@ -345,7 +370,6 @@ impl App {
                 t
             }
         };
-        let images = composer::take_images();
         if fresh && self.worktree {
             // A worktree per session lets several run side by side; git runs off the UI thread. The turn
             // starts now, so the message shows and later sends queue behind it instead of racing ahead.
@@ -385,7 +409,8 @@ impl App {
 
     /// Deliver the draft into the running turn now; the draft stays if that fails.
     fn steer(&mut self) {
-        if composer::has_images() || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        self.sync_draft();
+        if composer::has_images(self.draft_key()) || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             self.send();
             return;
         }
@@ -403,6 +428,9 @@ impl App {
     fn shortcuts(&mut self, ui: &Ui) -> bool {
         use egui::{KeyboardShortcut as K, Modifiers as M};
         let ctx = ui.ctx();
+        if ctx.memory(|m| m.top_modal_layer().is_some()) {
+            return false;
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::Slash))) {
             self.show_shortcuts = !self.show_shortcuts;
             return false;
@@ -450,7 +478,6 @@ impl App {
         }
         // Outside the input lock: reading the frame number takes the context lock again.
         let escape_taken = egui::Popup::is_any_open(ctx)
-            || ctx.memory(|m| m.top_modal_layer().is_some())
             || self.cancel_diff_draft(ctx)
             || composer::menu_open(ctx)
             || (!self.show_settings && !self.sidebar_hidden && self.sidebar_wants_escape(ctx))
@@ -545,18 +572,16 @@ impl App {
         }
         let Some(project) = &self.project else { return };
         let query = ui.data(|d| d.get_temp::<String>(egui::Id::new(sidebar::FILTER))).unwrap_or_default();
-        let show_archived = ui.data(|d| d.get_temp::<bool>(sidebar::archive_open_id(project, !query.is_empty()))).unwrap_or(!query.is_empty());
         let st = self.core.lock();
-        let visible = sidebar::matching_threads(&st.threads, &st.projects, &query);
-        let (mut threads, archived): (Vec<_>, Vec<_>) = st
+        let closed = st.project(project).is_some_and(|p| p.archived);
+        let scope: Vec<_> = st
             .threads
             .iter()
             .rev()
-            .filter(|t| &t.project == project && t.parent.is_none() && visible.contains(t.id.as_str()))
-            .partition(|t| !t.archived);
-        if show_archived {
-            threads.extend(archived);
-        }
+            .filter(|t| &t.project == project && (closed || t.archived) == self.show_archive)
+            .collect();
+        let visible = sidebar::matching_threads(&scope, &st.projects, &query);
+        let threads: Vec<_> = scope.iter().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).collect();
         let len = threads.len();
         if len == 0 {
             return;
@@ -776,6 +801,7 @@ impl eframe::App for App {
         let stop_shortcut = self.shortcuts(ui);
         self.palette_ui(&ctx);
         self.sidebar(ui);
+        self.sync_draft();
         // Without the sidebar the header would sit under the macOS traffic lights.
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if self.sidebar_hidden && !self.show_settings && !full && cfg!(target_os = "macos") {
@@ -815,7 +841,7 @@ impl eframe::App for App {
             self.shortcuts_overlay(&ctx);
         }
         self.draw_toasts(&ctx);
-        if self.thread != self.draft_owner {
+        if self.draft_key() != self.draft_owner.as_deref() {
             ctx.request_repaint();
         }
         if self.show_changes != was_changes {
@@ -829,14 +855,15 @@ impl eframe::App for App {
                 if !paste_ctx.memory(|m| m.has_focus(composer::draft_id())) {
                     return false;
                 }
+                let Some(owner) = paste_ctx.data(|d| d.get_temp::<String>(composer::draft_id())) else { return false };
                 match pasted {
-                    crate::mac::Pasted::File(path) => composer::paste_file(path),
+                    crate::mac::Pasted::File(path) => composer::paste_file(owner, path),
                     crate::mac::Pasted::Image(bytes) => {
                         let (ctx, dir) = (paste_ctx.clone(), data_dir.clone());
                         composer::PASTING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         std::thread::spawn(move || {
                             match crate::store::Store::save_attachment(&dir, &bytes) {
-                                Ok(path) => composer::add_image(path),
+                                Ok(path) => composer::add_image(&owner, path),
                                 Err(err) => eprintln!("leo: could not save pasted image: {err}"),
                             }
                             composer::PASTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);

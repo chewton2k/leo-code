@@ -481,7 +481,7 @@ impl App {
         let known = rows.known;
         let (root, provider) = self.menu_scope(Some(t));
         let ctx = ui.ctx().clone();
-        let skills = crate::skills::cached(&root, provider, move || ctx.request_repaint());
+        let skills = crate::skills::cached(self.core.clone(), &root, provider, move || ctx.request_repaint());
         // Built only when a user message is drawn, not every frame.
         let names = std::cell::LazyCell::new(|| skills.iter().map(|skill| skill.name.as_str()).collect::<std::collections::HashSet<_>>());
         let (mut index, mut skipped, mut above) = (0, 0.0_f32, 0.0_f32);
@@ -535,10 +535,20 @@ impl App {
                                 let steered = item.detail == crate::core::STEER_DETAIL;
                                 let label = RichText::new("sent mid-turn").font(mono(11.0)).color(p().faint);
                                 let label_width = if steered { ui.painter().layout_no_wrap("sent mid-turn".into(), mono(11.0), p().faint).size().x } else { 0.0 };
-                                ui.set_width(galley.size().x.max(label_width).min(width));
+                                let images_width = (item.attachments.len() as f32 * 72.0).min(width);
+                                ui.set_width(galley.size().x.max(label_width).max(images_width).min(width));
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.add(egui::Label::new(galley));
+                                    if !item.attachments.is_empty() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            for path in &item.attachments {
+                                                self.image_tile(ui, std::path::Path::new(path), false);
+                                            }
+                                        });
+                                    }
+                                    if !item.text.is_empty() {
+                                        ui.add(egui::Label::new(galley));
+                                    }
                                     if steered {
                                         ui.add(egui::Label::new(label).truncate());
                                     }
