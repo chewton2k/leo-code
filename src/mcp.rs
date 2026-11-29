@@ -4,6 +4,7 @@
 
 use crate::codex::codex_model;
 use crate::core::{Core, TurnStart, usage_spent};
+use crate::computer;
 use crate::graph;
 use crate::state::*;
 use rquickjs::{Context, Function, Runtime};
@@ -243,6 +244,9 @@ const API: &str = r#"declare const leo: {
   refs(name: string, limit?: number): { path: string; line: number; text: string }[];
   /** A compact map of the project: folders with file counts, then top-level symbols of central files. budget is characters (default 4000). */
   map(budget?: number): string;
+  /** Use this Mac (Settings > Agents > Let agents use this Mac). screenshot() saves a PNG of the main display; look at it with your image tool (Read or view_image).
+   *  x, y are screen points from the top-left: screenshot pixels / scale. scroll is in lines, positive dy scrolls down. key takes "cmd+shift+t", "return", "escape", "tab", "up", "a". */
+  computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };
 };
 type Symbol = { name: string; kind: string; path: string; line: number; signature: string };
 type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; pack_files?: string[]; tier_source?: "explicit" | "suggested"; predicted_overlap?: { path: string; with: string }[]; suggestion?: string };
@@ -877,6 +881,29 @@ fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Resu
     }
 }
 
+/// One leo.computer call, gated by Settings.computer_use. The log names the action only, never typed text.
+fn computer_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
+    if !core.lock().settings.computer_use {
+        return Err("Computer use is off: turn on Settings > Agents > Let agents use this Mac".into());
+    }
+    let action = v["action"].as_str().unwrap_or_default();
+    if action != "screenshot" && core.lock().thread(thread).is_some_and(|t| t.scout) {
+        return Err("this worker is read-only: it can take screenshots but not click or type".into());
+    }
+    core.log_event("computer", thread, json!({"action": action}));
+    let num = |k: &str| v[k].as_f64().ok_or_else(|| format!("{k} must be a number"));
+    let done = match action {
+        "screenshot" => return computer::screenshot(&crate::store::Store::default_dir()),
+        "click" => computer::click(num("x")?, num("y")?, v["button"].as_str().unwrap_or("left"), v["double"].as_bool().unwrap_or(false)),
+        "move" => computer::move_to(num("x")?, num("y")?),
+        "scroll" => computer::scroll(v["dx"].as_f64().unwrap_or(0.0) as i32, v["dy"].as_f64().unwrap_or(0.0) as i32),
+        "type" => computer::type_text(v["text"].as_str().ok_or("text must be a string")?),
+        "key" => computer::key(v["combo"].as_str().ok_or("combo must be a string")?),
+        _ => Err(format!("unknown computer action {action:?}")),
+    };
+    done.map(|()| Value::Null)
+}
+
 fn run_with(
     core: &Arc<Core>,
     thread: &str,
@@ -1020,6 +1047,8 @@ fn run_with(
                 Ok(json!(hits.iter().map(|h| json!({"path": h.path, "line": h.line, "text": h.text})).collect::<Vec<_>>()))
             })),
         )?;
+        let (c, t) = (core.clone(), thread.to_string());
+        g.set("__computer", host(Box::new(move |v| Ok(computer_call(&c, &t, &v)?))))?;
         let l = logs.clone();
         g.set("__print", Function::new(ctx.clone(), move |s: String| push_log(&l, &s)))?;
         ctx.eval::<(), _>(PRELUDE)
@@ -1074,6 +1103,14 @@ const leo = Object.freeze({
   symbols: (query, limit) => __call(__symbols, { query, limit }),
   refs: (name, limit) => __call(__refs, { name, limit }),
   map: (budget) => __call(__map, budget ?? 4000),
+  computer: Object.freeze({
+    screenshot: () => __call(__computer, { action: 'screenshot' }),
+    click: (x, y, o) => { __call(__computer, { action: 'click', x, y, button: o && o.button, double: o && o.double }); },
+    move: (x, y) => { __call(__computer, { action: 'move', x, y }); },
+    scroll: (dx, dy) => { __call(__computer, { action: 'scroll', dx, dy }); },
+    type: (text) => { __call(__computer, { action: 'type', text }); },
+    key: (combo) => { __call(__computer, { action: 'key', combo }); },
+  }),
 });
 const print = (...xs) => __print(xs.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' '));
 "#;
@@ -1109,6 +1146,16 @@ mod tests {
         let w = c.new_thread(&project, Provider::Codex, "default", Some(lead));
         c.edit(&w, |t| t.touched_paths = paths.iter().map(|p| p.to_string()).collect());
         w
+    }
+
+    #[test]
+    fn computer_calls_are_off_by_default() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        for call in ["click(10, 10)", "screenshot()", "type('secret')", "key('cmd+q')"] {
+            let err = run(&c, &lead, &format!("leo.computer.{call}")).unwrap_err();
+            assert!(err.contains("Computer use is off: turn on Settings > Agents > Let agents use this Mac"), "{call}: {err}");
+        }
     }
 
     #[test]

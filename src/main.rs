@@ -2,6 +2,7 @@ mod ui;
 mod claude;
 mod codex;
 mod compact;
+mod computer;
 mod core;
 mod driver;
 #[cfg(test)]

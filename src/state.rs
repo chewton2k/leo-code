@@ -409,6 +409,8 @@ pub struct Settings {
     /// Compact a long thread whose prompt cache went cold before sending to it.
     pub compact_cold: bool,
     pub agent_context: bool,
+    /// Agents may take screenshots and post clicks and keys through leo_run.
+    pub computer_use: bool,
     /// Context size at which a cold thread is compacted first.
     pub compact_tokens: u64,
     /// Share of the model's context window at which a thread compacts; 0 never does.
@@ -457,6 +459,7 @@ impl Default for Settings {
             lead_cache_1h: true,
             compact_cold: true,
             agent_context: true,
+            computer_use: false,
             compact_tokens: 100_000,
             auto_compact_pct: 0,
             auto_compact_workers: true,

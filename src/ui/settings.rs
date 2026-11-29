@@ -644,6 +644,9 @@ impl App {
                     setting(ui, false, |ui| label_with_note(ui, "Let agents manage their context", "Agents can summarize earlier events and retrieve the originals by tag."), |ui| {
                         switch(ui, "Let agents manage their context", &mut next.agent_context);
                     });
+                    setting(ui, false, |ui| label_with_note(ui, "Let agents use this Mac", "Screenshots, clicks and typing through leo_run. Leo Code needs Screen Recording and Accessibility permission."), |ui| {
+                        switch(ui, "Let agents use this Mac", &mut next.computer_use);
+                    });
                     setting(ui, false, |ui| label_with_note(ui, "Run without asking", "Catastrophic or work-losing commands are refused and the agent is told why; everything else runs. Off: those wait for you."), |ui| {
                         switch(ui, "Run without asking", &mut next.autonomous);
                     });
