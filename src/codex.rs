@@ -150,6 +150,8 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
             }
         }
         let code = child.wait().ok().and_then(|s| s.code());
+        // MCP servers and commands in its group would outlive it.
+        crate::core::kill_group(pid);
         core2.log_event("proc_exit", "", json!({"program": "codex", "pid": pid, "code": code}));
         srv.closed.store(true, Ordering::Relaxed);
         server_exited(&core2, &srv, &stderr);
@@ -572,6 +574,12 @@ pub fn reap_idle(core: &Arc<Core>, idle: Duration) {
 
 fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
     *srv.last_used.lock().unwrap() = std::time::Instant::now();
+    // An unloaded thread must be resumed again before its next turn.
+    if v["method"] == "thread/closed"
+        && let Some(sid) = v["params"]["threadId"].as_str()
+    {
+        srv.loaded.lock().unwrap().remove(sid);
+    }
     // Response to one of our requests.
     if v.get("method").is_none() {
         if let Some(id) = v["id"].as_u64() {
@@ -632,7 +640,10 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         return;
     };
     if bound {
-        core.alive(&id, number);
+        // A retry notice is not progress: an endless reconnect loop must still reach the stall check.
+        if !(v["method"] == "error" && v["params"]["willRetry"] == true) {
+            core.alive(&id, number);
+        }
         note_files(srv, &id, number, v);
         for ev in events(v) {
             apply(core, srv, &id, number, ev);

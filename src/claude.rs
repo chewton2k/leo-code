@@ -196,9 +196,12 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
     let (core2, id2, proc2, mut token_file) = (core.clone(), id.to_string(), proc.clone(), cfg);
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let turn = proc2.turn.lock().unwrap().number;
-            core2.alive(&id2, turn);
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                // A retry frame is not progress: an endless reconnect loop must still reach the stall check.
+                if v["subtype"] != "api_retry" {
+                    let turn = proc2.turn.lock().unwrap().number;
+                    core2.alive(&id2, turn);
+                }
                 // Claude has read its MCP config by the time it reports init; the token stays only in its memory.
                 if v["type"] == "system" && v["subtype"] == "init" && let Some(path) = token_file.take() {
                     let _ = std::fs::remove_file(path);
@@ -207,6 +210,8 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
             }
         }
         let code = child.wait().ok().and_then(|s| s.code());
+        // MCP servers and background tools in its group would outlive it.
+        kill_group(proc2.pid);
         core2.log_event("proc_exit", &id2, json!({"program": "claude", "pid": proc2.pid, "code": code}));
         core2.remove_pid(proc2.pid);
         let turn = {

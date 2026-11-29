@@ -523,14 +523,22 @@ impl Core {
 
     fn deliver_steer(self: &Arc<Self>, thread: &str, provider: Provider, turn: u64, item: &str, text: &str) {
         if self.deliver(provider, thread, turn, text).is_err() {
+            let mut queued = false;
             self.edit(thread, |t| {
                 // Transcript indices are archive tags, including indices exposed while delivery was pending.
                 if let Some(i) = t.item_mut(item) {
                     i.kind = Kind::Notice;
                     i.text = format!("Steer queued for delivery: {}", i.text);
                 }
+                // A turn waiting out a retry backoff is still busy: queue behind it, since a send would replace it.
+                if t.busy() {
+                    t.queue_insert(t.queue.len(), text.to_string(), vec![]);
+                    queued = true;
+                }
             });
-            self.send(thread, text);
+            if !queued {
+                self.send(thread, text);
+            }
         }
     }
 
@@ -817,7 +825,9 @@ impl Core {
                 }
                 let silence = t.touched.map(|at| at.elapsed()).filter(|_| t.status == Status::Running);
                 let Some(silence) = silence.filter(|s| *s >= limit) else { continue };
-                let step_running = t.items.iter().any(|i| i.kind == Kind::Tool && !i.done);
+                // Only this turn's steps: an older one left unfinished by a crash must not silence the check.
+                let asked = t.items.iter().rposition(|i| i.kind == Kind::User && i.detail != STEER_DETAIL).map_or(0, |n| n + 1);
+                let step_running = t.items[asked..].iter().any(|i| i.kind == Kind::Tool && !i.done);
                 if !step_running && stalled.get(&t.id) != Some(&t.turn) {
                     stalled.insert(t.id.clone(), t.turn);
                     let minutes = limit.as_secs().div_ceil(60);
@@ -1088,7 +1098,7 @@ impl Core {
     }
 
     pub(crate) fn end_turn(self: &Arc<Self>, thread: &str, turn: u64, end: TurnEnd) {
-        if let TurnEnd::Failed(why) = &end
+        if let TurnEnd::Failed(why) | TurnEnd::SendFailed(why) = &end
             && let Some((text, images, delay)) = self.schedule_retry(thread, turn, why)
         {
             let (core, id) = (self.clone(), thread.to_string());
@@ -1098,6 +1108,23 @@ impl Core {
                 }
             });
             return;
+        }
+        // The turn's retries are over: its one notice says how they ended instead of a countdown.
+        let retried = self.retried.lock().unwrap().remove(thread).filter(|r| r.turn == turn);
+        if let Some(r) = retried {
+            let outcome = match &end {
+                TurnEnd::Completed(_) => format!(". Recovered on retry {}", r.tries),
+                TurnEnd::Failed(_) | TurnEnd::SendFailed(_) => format!(". Gave up after {} retries", r.tries),
+                _ => ". Retry stopped".to_string(),
+            };
+            self.edit(thread, |t| {
+                if let Some(i) = t.item_mut(&r.notice)
+                    && let Some(at) = i.text.find(". Retrying in ")
+                {
+                    i.text.truncate(at);
+                    i.text.push_str(&outcome);
+                }
+            });
         }
         if let Some(start) = self.finish_turn(thread, turn, end) {
             self.launch_turn(thread, start);
@@ -2542,6 +2569,18 @@ pub(crate) mod tests {
         assert_eq!((t.status, t.items.last().unwrap().text.as_str()), (Status::Idle, "Stopped"));
         drop(st);
         assert_eq!(core.await_retry(&worker, 1, "go".into(), vec![], Duration::ZERO), Some((Provider::Claude, 1, "go".into(), vec![])));
+    }
+
+    #[test]
+    fn a_finished_retry_rewrites_its_countdown() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "go".into()));
+        assert!(core.schedule_retry(&id, 1, "API Error: 529 overloaded").is_some());
+        core.end_turn(&id, 1, TurnEnd::Completed(None));
+        let st = core.lock();
+        let notices: Vec<&str> = st.thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.as_str()).collect();
+        assert_eq!(notices, ["Codex error: API Error: 529 overloaded. Recovered on retry 1"]);
     }
 
     #[test]
