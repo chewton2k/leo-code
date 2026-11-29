@@ -1086,14 +1086,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             return;
         }
         Ev::Error(msg) => core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, msg))),
-        Ev::Retry(msg) => core.edit_turn(id, number, |t| {
-            let text = format!("Codex is retrying: {msg}");
-            let turn_start = t.items.iter().rposition(|i| i.kind == Kind::User).map_or(0, |n| n + 1);
-            match t.items[turn_start..].iter_mut().find(|i| i.kind == Kind::Notice && i.text.starts_with("Codex is retrying: ")) {
-                Some(i) => i.text = text,
-                None => t.items.push(Item::new(Kind::Notice, text)),
-            }
-        }),
+        Ev::Retry(msg) => core.retry_notice(id, number, "Codex is retrying: ", &msg),
         Ev::Resolved(req) => core.edit_turn(id, number, |t| {
             let start = t.items.iter().rposition(|i| i.kind == Kind::User).map_or(0, |n| n + 1);
             for i in &mut t.items[start..] {

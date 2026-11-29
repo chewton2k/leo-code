@@ -241,6 +241,22 @@ impl Core {
         })
     }
 
+    /// A provider retrying on its own shows in one notice per turn. Not progress, so `touched` stays and an
+    /// endless reconnect loop still reaches `check_stalls`.
+    pub(crate) fn retry_notice(&self, thread: &str, turn: u64, prefix: &str, msg: &str) -> bool {
+        self.update(|st| {
+            let Some(t) = st.thread_mut_if(thread, |t| t.active_turn(turn)) else { return false };
+            let text = format!("{prefix}{msg}");
+            let start = t.items.iter().rposition(|i| i.kind == Kind::User).map_or(0, |n| n + 1);
+            match t.items[start..].iter_mut().find(|i| i.kind == Kind::Notice && i.text.starts_with(prefix)) {
+                Some(i) => i.text = text,
+                None => t.items.push(Item::new(Kind::Notice, text)),
+            }
+            self.autosave(t);
+            true
+        })
+    }
+
     /// Provider output that makes no item (thinking, tool input, command output) still shows the turn is
     /// alive to `check_stalls`; noted at most every 5 s, with no rev bump or repaint.
     pub(crate) fn alive(&self, thread: &str, turn: u64) {
