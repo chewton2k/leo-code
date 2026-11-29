@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::unix::{fs::{OpenOptionsExt, PermissionsExt}, process::CommandExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 const DIFF_CAP: usize = 1 << 20;
@@ -85,56 +85,23 @@ fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path
 }
 
 fn timed(mut command: Command, cwd: &str, label: &str, limit: Duration, cap: Option<usize>) -> Result<Vec<u8>, String> {
-    let mut child = command
-        .current_dir(cwd)
-        .env("PATH", crate::env::login_path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("{label}: {e}"))?;
-    let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let reader = cap.map(|cap| {
-            let mut stdout = child.stdout.take().unwrap();
-            std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
-                let mut bytes = Vec::new();
-                stdout.by_ref().take(cap as u64).read_to_end(&mut bytes)?;
-                std::io::copy(&mut stdout, &mut std::io::sink())?;
-                if bytes.len() == cap && !bytes.ends_with(b"\n") {
-                    bytes.truncate(bytes.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1));
-                }
-                Ok(bytes)
-            })
-        });
-        let result = child.wait_with_output().and_then(|mut out| {
-            if let Some(reader) = reader {
-                out.stdout = reader.join().map_err(|_| std::io::Error::other("output reader failed"))??;
-            }
-            Ok(out)
-        });
-        let _ = tx.send(result);
-    });
-    match rx.recv_timeout(limit) {
-        Ok(Ok(out)) if out.status.success() => Ok(out.stdout),
-        Ok(Ok(out)) => {
-            let error = String::from_utf8_lossy(&out.stderr);
-            let missing = matches!(label, "git config" | "git rev-parse") && out.status.code() == Some(1);
-            if error.trim().is_empty() && !missing {
-                return Err(format!("{label}: {}", out.status));
-            }
-            Err(error.trim().to_string())
+    command.current_dir(cwd).env("PATH", crate::env::login_path());
+    let (status, mut stdout, stderr) = crate::env::run_capped(&mut command, limit, cap.unwrap_or(usize::MAX)).map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => format!("{label} took longer than {} s", limit.as_secs()),
+        _ => format!("{label}: {e}"),
+    })?;
+    if status.success() {
+        if cap == Some(stdout.len()) && !stdout.ends_with(b"\n") {
+            stdout.truncate(stdout.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1));
         }
-        Ok(Err(e)) => Err(format!("{label}: {e}")),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            let _ = rx.recv_timeout(Duration::from_millis(100));
-            Err(format!("{label} took longer than {} s", limit.as_secs()))
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!("{label}: output collector stopped")),
+        return Ok(stdout);
     }
+    let error = String::from_utf8_lossy(&stderr);
+    let missing = matches!(label, "git config" | "git rev-parse") && status.code() == Some(1);
+    if error.trim().is_empty() && !missing {
+        return Err(format!("{label}: {status}"));
+    }
+    Err(error.trim().to_string())
 }
 
 /// Working-tree changes against HEAD, untracked files included as additions.

@@ -2,9 +2,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Read;
 use std::path::{Component, Path};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -420,28 +419,9 @@ fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
-// Stdout of `cmd`, or None if it fails or outlives `wait` (then it is killed and its reader thread left to end on its own).
+// Stdout of `cmd`, or None if it fails or outlives `wait` (then its process group is killed).
 fn capped(mut cmd: Command, wait: Duration) -> Option<Vec<u8>> {
-    let mut c = cmd.stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
-    let mut out = c.stdout.take()?;
-    let rd = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        b
-    });
-    let end = Instant::now() + wait;
-    loop {
-        match c.try_wait() {
-            Ok(Some(s)) if s.success() => return rd.join().ok(),
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(2)),
-            Ok(None) => {
-                let _ = c.kill();
-                let _ = c.wait();
-                return None;
-            }
-            _ => return None,
-        }
-    }
+    crate::env::run_capped(&mut cmd, wait, usize::MAX).ok().filter(|r| r.0.success()).map(|r| r.1)
 }
 
 fn list(base: &Path) -> (Vec<String>, bool) {

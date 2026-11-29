@@ -2599,6 +2599,11 @@ pub fn kill_group(pid: u32) {
     unsafe {
         libc::kill(-(pid as i32), libc::SIGTERM);
     }
+    // Whatever ignored SIGTERM is killed; harmless if the group is gone.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    });
 }
 
 /// Mark every item finished and expire approvals nobody answered, so a stale card can never

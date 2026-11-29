@@ -2,7 +2,7 @@ use crate::core::{Core, TurnEnd, kill_group, spawn, with_stderr};
 use crate::state::*;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::process::ChildStdin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -195,7 +195,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
     };
     let (core2, id2, proc2, mut token_file) = (core.clone(), id.to_string(), proc.clone(), cfg);
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in crate::env::lines_lossy(BufReader::new(stdout)) {
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
                 // A retry frame is not progress: an endless reconnect loop must still reach the stall check.
                 if v["subtype"] != "api_retry" {
@@ -989,6 +989,7 @@ pub fn should_reap(idle_for: Duration, limit: Duration, busy: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
     use crate::core::tests::{TestDir, thread};
 
     fn fixture() -> Vec<Value> {

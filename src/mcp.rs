@@ -350,28 +350,14 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>) -> Result<(
 
 /// Output of `git args` in `dir` (empty on failure), killed after GIT_TIMEOUT. Output past 64 KB is dropped.
 fn git_out(dir: &str, args: &[&str]) -> String {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
+    let mut git = std::process::Command::new("git");
     // No optional locks: a read-only digest must not take index.lock while a worker runs git itself.
-    let Ok(mut child) = Command::new("git")
-        .arg("--no-optional-locks")
+    git.arg("--no-optional-locks")
         // A worker can write its worktree's git config; leo's own git must not run what it names.
         .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
-        .args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
-    else {
-        return String::new();
-    };
-    let mut pipe = child.stdout.take().expect("stdout is piped");
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut pipe).take(1 << 16).read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
-    let out = rx.recv_timeout(GIT_TIMEOUT).unwrap_or_default();
-    let _ = child.kill();
-    let _ = child.wait();
-    String::from_utf8_lossy(&out).into_owned()
+        .args(args)
+        .current_dir(dir);
+    crate::env::run_capped(&mut git, GIT_TIMEOUT, 1 << 16).map_or_else(|_| String::new(), |(_, out, _)| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// `git diff --stat` of the given paths in `dir`. Takes owned data so callers run it with no lock held.
