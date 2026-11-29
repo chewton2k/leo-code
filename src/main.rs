@@ -36,6 +36,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Leo Code")
+            // eframe sets the Dock icon at runtime, replacing the bundle's with its own unless given one.
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("assets/icon.png is a valid PNG"))
             .with_inner_size(size.unwrap_or([1200.0, 780.0]))
             .with_min_inner_size([760.0, 480.0])
             // Content runs under a transparent title bar, as in leo notes.
