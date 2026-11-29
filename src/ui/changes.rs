@@ -440,7 +440,7 @@ impl App {
                             t.run(&cmd);
                         }
                     }
-                    t.show(ui);
+                    t.show(ui, self.palette.is_none() && !self.show_shortcuts);
                     if command_failed {
                         self.toast("The shell could not start. Try the command again after reopening Terminal.");
                     }

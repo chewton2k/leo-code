@@ -452,7 +452,7 @@ impl App {
                 // Ordinary typing can return to an unfocused draft without taking Escape from the app.
                 let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
                 let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
-                if self.focus_composer || typing && !terminal_focused && ui.memory(|m| m.focused().is_none()) {
+                if !terminal_focused && (self.focus_composer || typing && ui.memory(|m| m.focused().is_none())) {
                     ui.memory_mut(|m| m.request_focus(edit_id));
                     self.focus_composer = false;
                 }
