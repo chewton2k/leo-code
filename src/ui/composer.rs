@@ -175,6 +175,11 @@ impl App {
         if files.is_empty() {
             return;
         }
+        self.attach(ui.ctx(), t, edit_id, files);
+    }
+
+    /// Images become chips, anything else an `@` mention at the cursor.
+    fn attach(&mut self, ctx: &egui::Context, t: Option<&Thread>, edit_id: egui::Id, files: Vec<PathBuf>) {
         let root = self.menu_scope(t).0;
         for path in files {
             if is_image(&path) {
@@ -182,9 +187,9 @@ impl App {
                 continue;
             }
             let shown = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().into_owned();
-            let end = self.cursor(ui.ctx(), edit_id);
+            let end = self.cursor(ctx, edit_id);
             let lead = if self.draft.chars().take(end).last().is_none_or(char::is_whitespace) { "" } else { " " };
-            self.splice(ui.ctx(), edit_id, end, end, &format!("{lead}{}", file_reference(&shown)));
+            self.splice(ctx, edit_id, end, end, &format!("{lead}{}", file_reference(&shown)));
         }
     }
 
@@ -368,25 +373,26 @@ impl App {
                             keycap(ui, "⌘↵");
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let attach = ui.add(egui::Button::new(ico(icon::PAPERCLIP)).frame(false)).on_hover_text("Attach image");
-                            attach.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Attach image"));
+                            let attach = ui.add(egui::Button::new(ico(icon::PAPERCLIP)).frame(false)).on_hover_text("Attach files or images");
+                            attach.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Attach files or images"));
                             if attach.clicked()
-                                && let Some(paths) = rfd::FileDialog::new().set_title("Attach image").add_filter("Images", &IMAGE_EXT).pick_files()
+                                && let Some(paths) = rfd::FileDialog::new().set_title("Attach files or images").pick_files()
                             {
-                                for path in paths.into_iter().filter(|path| is_image(path)) {
-                                    add_image(path);
-                                }
+                                self.attach(ui.ctx(), t, edit_id, paths);
                                 self.focus_composer = true;
                                 ui.ctx().request_repaint();
                             }
                             if let Some(t) = t {
-                                let st = self.core.lock();
-                                let label =
-                                    format!("{} · {}", model_label(&st, &t.model), effort_label(t.effort.as_deref().unwrap_or("default")));
-                                drop(st);
-                                ui.add(provider_logo(t.provider, 14.0));
-                                ui.add(egui::Label::new(tag(&label)).truncate())
-                                    .on_hover_text("Model and effort stay fixed for a thread, so its prompt cache keeps working");
+                                // The picker edits the draft's choice, so it borrows those fields for this thread and gives them back.
+                                let effort = t.effort.clone().filter(|e| t.provider.efforts().contains(&e.as_str())).unwrap_or_else(|| "high".into());
+                                let draft = (self.provider, std::mem::replace(&mut self.model, t.model.clone()), std::mem::replace(&mut self.effort, effort.clone()));
+                                self.provider = t.provider;
+                                ui.add_enabled_ui(!t.busy(), |ui| self.model_picker(ui)).response.on_disabled_hover_text("Change the model after this turn");
+                                let picked = (self.provider, std::mem::replace(&mut self.model, draft.1), std::mem::replace(&mut self.effort, draft.2));
+                                self.provider = draft.0;
+                                if (picked.0, picked.1.as_str(), picked.2.as_str()) != (t.provider, t.model.as_str(), effort.as_str()) {
+                                    self.core.set_model(&t.id, picked.0, &picked.1, Some(&picked.2));
+                                }
                             } else {
                                 self.model_picker(ui);
                             }

@@ -580,7 +580,20 @@ impl App {
         let row = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             blot(ui, 12.0, p().agent);
-            let label = format!("{step} · {} s", start.elapsed().as_secs());
+            let secs = start.elapsed().as_secs();
+            let mut parts = vec![step.clone(), if secs < 60 { format!("{secs}s") } else { format!("{}m {:02}s", secs / 60, secs % 60) }];
+            // What else the turn is waiting on, so a long quiet step never reads as a hang.
+            let workers = {
+                let st = self.core.lock();
+                st.descendants(&t.id).iter().filter(|id| st.thread(id).is_some_and(|w| w.busy())).count()
+            };
+            if workers > 0 {
+                parts.push(format!("waiting on {workers} worker{}", if workers == 1 { "" } else { "s" }));
+            }
+            if !t.queue.is_empty() {
+                parts.push(format!("{} queued", t.queue.len()));
+            }
+            let label = parts.join(" · ");
             ui.add(egui::Label::new(RichText::new(label).color(p().faint)).wrap());
         });
         if ui.is_rect_visible(row.response.rect) {

@@ -556,6 +556,24 @@ impl Core {
         }
     }
 
+    /// Change an idle thread's model or effort. The same provider keeps its session (Claude restarts
+    /// its process with the new flags on the next send); another provider starts over with a handoff.
+    pub fn set_model(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) {
+        if !self.lock().thread(thread).is_some_and(|t| t.provider == provider) {
+            return self.switch_provider(thread, provider, model, effort);
+        }
+        self.update(|st| {
+            let Some(t) = st.thread_mut_if(thread, |t| !t.busy()) else { return };
+            (t.model, t.effort, t.context_window) = (model.into(), effort.map(str::to_string), 0);
+            t.items.push(Item::new(Kind::Notice, format!("Next turn uses {model} · {}", effort.unwrap_or("default effort"))));
+            if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
+                kill_group(proc.pid);
+            }
+            self.save_thread(t);
+            self.store.save_meta(st);
+        });
+    }
+
     /// The state change of `switch_provider`; returns the request to resend.
     fn apply_switch(&self, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> Option<(String, Vec<String>)> {
         self.update(|st| {
@@ -747,7 +765,13 @@ impl Core {
                 let Some(silence) = silence.filter(|s| *s >= limit) else { continue };
                 if stalled.get(&t.id) != Some(&t.turn) {
                     stalled.insert(t.id.clone(), t.turn);
-                    t.items.push(Item::new(Kind::Notice, format!("No output for {} minutes", limit.as_secs().div_ceil(60))));
+                    let minutes = limit.as_secs().div_ceil(60);
+                    let step = t.items.iter().rev().find(|i| i.kind == Kind::Tool && !i.done).and_then(|i| i.text.lines().next());
+                    let text = match step {
+                        Some(step) => format!("Still running {step}: no new output for {minutes} min"),
+                        None => format!("Still working: no new output for {minutes} min"),
+                    };
+                    t.items.push(Item::new(Kind::Notice, text));
                     t.rev += 1;
                     self.log_event("watchdog", &t.id, json!({"turn": t.turn, "silent_s": silence.as_secs(), "action": "notice"}));
                 }
@@ -2438,12 +2462,12 @@ pub(crate) mod tests {
             let st = core.lock();
             assert!(st.thread(&lead).unwrap().items.is_empty(), "the lead has a busy worker");
             let worker = st.thread(&worker).unwrap();
-            assert_eq!(worker.items.iter().filter(|i| i.text == "No output for 0 minutes").count(), 1);
+            assert_eq!(worker.items.iter().filter(|i| i.text == "Still working: no new output for 0 min").count(), 1);
             assert_eq!(worker.status, Status::Stopping);
         }
         core.edit(&worker, |t| t.status = Status::Idle);
         core.check_stalls(Duration::ZERO);
-        assert_eq!(core.lock().thread(&lead).unwrap().items[0].text, "No output for 0 minutes");
+        assert_eq!(core.lock().thread(&lead).unwrap().items[0].text, "Still working: no new output for 0 min");
     }
 
     #[test]
@@ -2990,6 +3014,29 @@ pub(crate) mod tests {
         });
         let s = core.lock().thread(&id).unwrap().summary();
         assert_eq!((s.handoff, s.resume_text, s.touched_paths.len()), (None, None, 50));
+    }
+
+    #[test]
+    fn set_model_keeps_the_session_within_a_provider_and_hands_off_across() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.session = Some("s".into()));
+        core.set_model(&id, Provider::Codex, "gpt-x", Some("low"));
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.model.as_str(), t.effort.as_deref(), t.session.as_deref()), ("gpt-x", Some("low"), Some("s")));
+            assert!(t.items.last().unwrap().text.starts_with("Next turn uses gpt-x"));
+        }
+        core.edit(&id, |t| t.status = Status::Running);
+        core.set_model(&id, Provider::Codex, "gpt-y", None);
+        assert_eq!(core.lock().thread(&id).unwrap().model, "gpt-x", "a busy thread keeps its model");
+        core.edit(&id, |t| t.status = Status::Idle);
+        core.set_model(&id, Provider::Claude, "default", None);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!((t.provider, t.session.as_deref()), (Provider::Claude, None));
+        assert!(t.handoff.is_some());
     }
 
     #[test]

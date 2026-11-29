@@ -382,6 +382,10 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[Strin
     if let Some(e) = &t.effort {
         turn["effort"] = json!(e);
     }
+    // A model picked mid-thread applies from this turn on, in the same session.
+    if t.model != "default" {
+        turn["model"] = json!(t.model);
+    }
     submit_turn(core, &srv, id, number, &codex_id, turn)
 }
 
