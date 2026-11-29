@@ -1540,48 +1540,72 @@ impl Core {
     /// Put the folder's files back to how they were before message `item`; a notice says how it went.
     /// Runs git: call it off the UI thread.
     pub fn undo(&self, thread: &str, item: &str) {
-        let text = match self.undo_target(thread, item).and_then(|(dir, snap)| crate::git::restore(&dir, &snap, thread)) {
-            Ok((n, root, saved)) => format!(
-                "{UNDONE} ({n} files). The agent still remembers later turns. Undo again: git -C \"{root}\" restore --source={saved} -- ."
-            ),
-            Err(e) => format!("Could not undo: {e}"),
-        };
-        self.notice(thread, text);
+        match self.undo_target(thread, item).and_then(|(dir, snap)| crate::git::restore(&dir, &snap, thread)) {
+            Ok((n, root, saved)) => {
+                let mut notice = Item::new(Kind::Notice, format!(
+                    "{UNDONE} ({n} files). The agent still remembers later turns. To recover the previous files: git -C \"{root}\" restore --source={saved} -- ."
+                ));
+                if let Ok(expected) = crate::git::snapshot(&root, Duration::from_secs(10)) {
+                    notice.detail = expected;
+                }
+                self.edit(thread, |t| {
+                    t.items.push(notice);
+                    self.save_thread(t);
+                });
+            }
+            Err(e) => self.notice(thread, format!("Could not undo: {e}")),
+        }
     }
 
     /// Put the files back as the last undo found them, once nothing is running in the folder. Runs git: call it off the UI thread.
-    pub fn redo(&self, thread: &str) {
+    pub fn redo(&self, thread: &str, notice: &str) {
         let dir = if self.can_undo(thread) {
             let st = self.lock();
-            st.thread(thread).map(|t| thread_dir(&st, t)).ok_or("The thread is gone".to_string())
+            st.thread(thread).and_then(|t| {
+                let item = t.items.last().filter(|i| i.id == notice && !i.detail.is_empty() && i.text.starts_with(UNDONE))?;
+                Some((thread_dir(&st, t), item.detail.clone()))
+            }).ok_or("No current undo to redo".to_string())
         } else {
             Err("Wait until nothing is running in this folder".to_string())
         };
-        let text = match dir.and_then(|dir| crate::git::redo(&dir, thread)) {
+        let text = match dir.and_then(|(dir, expected)| crate::git::redo(&dir, thread, &expected)) {
             Ok((n, root, saved)) => format!("Redone: files are back as before the undo ({n} files). Undo again: git -C \"{root}\" restore --source={saved} -- ."),
             Err(e) => format!("Could not redo: {e}"),
         };
         self.notice(thread, text);
     }
 
-    /// `/leo:review` (changes since the last commit) or `/leo:review branch` (since the default branch).
+    /// Review uncommitted changes, the last user turn, or the whole branch.
     pub fn review(self: &Arc<Self>, thread: &str, arg: &str) {
-        let branch = match arg.trim() {
-            "" => false,
-            "branch" => true,
-            _ => return self.notice(thread, "Use /leo:review or /leo:review branch"),
-        };
+        let scope = arg.trim();
+        if !matches!(scope, "" | "last" | "branch") {
+            return self.notice(thread, "Use /leo:review, /leo:review last, or /leo:review branch");
+        }
+        if scope == "last" {
+            self.ensure_loaded(thread);
+        }
         let st = self.lock();
-        let dir = st.thread(thread).map(|t| thread_dir(&st, t));
+        let Some(t) = st.thread(thread) else { return };
+        let dir = thread_dir(&st, t);
+        let base = last_request(&t.items).and_then(|i| i.snapshot.as_deref()).and_then(|s| s.split('@').next()).map(str::to_owned);
         drop(st);
-        let Some(dir) = dir else { return };
-        if !branch {
+        if scope.is_empty() {
             return self.send(thread, &review_request(&dir, None));
         }
         let (core, id) = (self.clone(), thread.to_string());
-        std::thread::spawn(move || match crate::git::merge_base(&dir) {
-            Ok(base) => core.send(&id, &review_request(&dir, Some(&base))),
-            Err(e) => core.notice(&id, format!("Nothing to review against: {e}")),
+        let last = scope == "last";
+        std::thread::spawn(move || {
+            let prompt = if last {
+                base.filter(|base| !base.is_empty() && base.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(|| "the last turn has no Git snapshot".to_string())
+                    .and_then(|base| crate::git::snapshot(&dir, Duration::from_secs(10)).map(|now| review_last_request(&dir, &base, &now)))
+            } else {
+                crate::git::merge_base(&dir).map(|base| review_request(&dir, Some(&base)))
+            };
+            match prompt {
+                Ok(prompt) => core.send(&id, &prompt),
+                Err(e) => core.notice(&id, format!("Could not prepare the review: {e}")),
+            }
         });
     }
 
@@ -2514,6 +2538,10 @@ fn review_request(dir: &str, base: Option<&str>) -> String {
     format!(
         "Review {what}: run `git diff {diff}` and `git ls-files --others --exclude-standard` in {dir}, then report bugs, risks and missing tests, most severe first, with file:line."
     )
+}
+
+fn review_last_request(dir: &str, base: &str, now: &str) -> String {
+    format!("Review the changes since the last user turn: run `git diff {base} {now} --` in {dir}, then report bugs, risks and missing tests, most severe first, with file:line.")
 }
 
 fn turn_prompt(t: &Thread, text: &str) -> String {
@@ -4768,6 +4796,7 @@ pub(crate) mod tests {
         assert!(working.contains("`git diff HEAD`") && working.contains("`git ls-files --others --exclude-standard` in /repo"));
         assert!(working.starts_with("Review the changes since the last commit"));
         assert!(review_request("/repo", Some("abc123")).contains("`git diff abc123`"));
+        assert!(review_last_request("/repo", "abc123", "def456").contains("`git diff abc123 def456 --` in /repo"));
     }
 
     #[test]

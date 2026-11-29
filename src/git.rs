@@ -77,9 +77,9 @@ fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path
     }
     command.args(args);
     let output = timed(command, cwd, &format!("git {subcommand}"), limit, (subcommand == "diff").then_some(DIFF_CAP))?;
-    if subcommand == "status" && args.contains(&"-z") {
-        // The Changes panel stores paths as UTF-8. A lossy path could select a different file.
-        return String::from_utf8(output).map_err(|_| "git status contains a filename that is not UTF-8".into());
+    if matches!(subcommand, "status" | "diff-tree") && args.contains(&"-z") {
+        // A lossy path could select a different file.
+        return String::from_utf8(output).map_err(|_| format!("git {subcommand} contains a filename that is not UTF-8"));
     }
     Ok(String::from_utf8_lossy(&output).into_owned())
 }
@@ -468,8 +468,15 @@ pub fn undo_count(cwd: &str, snap: &str) -> Result<usize, String> {
 /// shortcut: an added file older than the snapshot is kept (it was ignored then), so a file the agent only renamed is kept too.
 /// Returns (files changed, work tree root, ref of the files before).
 pub fn restore(cwd: &str, snap: &str, key: &str) -> Result<(usize, String, String), String> {
+    restore_checked(cwd, snap, key, None)
+}
+
+fn restore_checked(cwd: &str, snap: &str, key: &str, expected: Option<&str>) -> Result<(usize, String, String), String> {
     let deadline = Instant::now() + ACTION_TIMEOUT;
     let (root, index, now) = current(cwd, snap, deadline)?;
+    if expected.is_some_and(|tree| tree != now) {
+        return Err("the folder changed after the undo; use the saved Git ref to recover specific files".into());
+    }
     let (snap, at) = split_snap(snap);
     let changed = tree_changes(&root, snap, &now, false, deadline)?;
     let added = tree_changes(&root, snap, &now, true, deadline)?;
@@ -502,10 +509,10 @@ pub fn restore(cwd: &str, snap: &str, key: &str) -> Result<(usize, String, Strin
 
 /// Put the folder back to the files the newest undo replaced; the files before are kept at a new ref.
 /// Same return as `restore`.
-pub fn redo(cwd: &str, key: &str) -> Result<(usize, String, String), String> {
+pub fn redo(cwd: &str, key: &str, expected: &str) -> Result<(usize, String, String), String> {
     let root = toplevel(cwd, Instant::now() + ACTION_TIMEOUT)?;
     let listing = git_timed(&root, &["for-each-ref", "--format=%(refname) %(objectname)", &format!("refs/leo/undo/{key}")], ACTION_TIMEOUT)?;
-    restore(cwd, &latest_undo(&listing, key).ok_or("nothing to redo")?, key)
+    restore_checked(cwd, &latest_undo(&listing, key).ok_or("nothing to redo")?, key, Some(expected))
 }
 
 #[cfg(test)]
@@ -673,13 +680,18 @@ mod tests {
         write("a.txt", "one\n");
         git(d, &["add", "-A"]).unwrap();
         git(d, &["commit", "-qm", "init"]).unwrap();
-        assert!(redo(d, "t1").is_err(), "nothing was undone yet");
+        assert!(redo(d, "t1", "unused").is_err(), "nothing was undone yet");
         let snap = snapshot(d, READ_TIMEOUT).unwrap();
         write("a.txt", "two\n");
         write("b.txt", "new\n");
         restore(d, &snap, "t1").unwrap();
         assert_eq!((read("a.txt"), dir.join("b.txt").exists()), ("one\n".into(), false));
-        assert_eq!(redo(d, "t1").map(|(n, _, r)| (n, r)), Ok((2, "refs/leo/undo/t1/2".into())));
+        let after_undo = snapshot(d, READ_TIMEOUT).unwrap();
+        write("later.txt", "keep this\n");
+        assert!(redo(d, "t1", &after_undo).unwrap_err().contains("changed after the undo"));
+        assert_eq!(read("later.txt"), "keep this\n");
+        std::fs::remove_file(dir.join("later.txt")).unwrap();
+        assert_eq!(redo(d, "t1", &after_undo).map(|(n, _, r)| (n, r)), Ok((2, "refs/leo/undo/t1/2".into())));
         assert_eq!((read("a.txt"), read("b.txt")), ("two\n".into(), "new\n".into()));
     }
 

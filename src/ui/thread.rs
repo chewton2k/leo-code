@@ -621,7 +621,7 @@ impl App {
                             ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
                         }
                         ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
-                        if item.text.starts_with(crate::core::UNDONE) && t.items.last().is_some_and(|l| l.id == item.id) && self.core.can_undo(&t.id) {
+                        if item.text.starts_with(crate::core::UNDONE) && !item.detail.is_empty() && t.items.last().is_some_and(|l| l.id == item.id) && self.core.can_undo(&t.id) {
                             self.redo_button(ui, &t.id, &item.id);
                         }
                     });
@@ -732,8 +732,8 @@ impl App {
         if ui.add(egui::Button::new(RichText::new(label).font(mono(12.0)).color(p().muted)).frame(false)).clicked() {
             if armed.is_some() {
                 ui.data_mut(|d| d.remove_temp::<f64>(ask));
-                let (core, thread) = (self.core.clone(), thread.to_string());
-                std::thread::spawn(move || core.redo(&thread));
+                let (core, thread, item) = (self.core.clone(), thread.to_string(), item.to_string());
+                std::thread::spawn(move || core.redo(&thread, &item));
             } else {
                 ui.data_mut(|d| d.insert_temp(ask, now));
                 ui.ctx().request_repaint_after(Duration::from_secs(8));
