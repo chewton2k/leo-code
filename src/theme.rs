@@ -211,6 +211,9 @@ fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.button_padding = egui::vec2(10.0, 4.0);
         s.spacing.interact_size.y = 28.0;
         s.animation_time = 0.15;
+        // A selectable label senses clicks for text selection and sits above the row it is drawn in,
+        // so clicking a row's text did nothing. The transcript turns selection back on for itself.
+        s.interaction.selectable_labels = false;
         let v = &mut s.visuals;
         *v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
         v.interact_cursor = Some(egui::CursorIcon::PointingHand);

@@ -121,12 +121,12 @@ impl App {
         let thread_id = thread.map(|t| t.id.as_str());
         let jump_id = ui.make_persistent_id(("jump-to-latest", thread_id));
         let jump = ui.data(|d| d.get_temp::<bool>(jump_id)).unwrap_or(false);
-        let scroll = egui::ScrollArea::vertical()
-            .id_salt(("transcript", thread_id))
-            .min_scrolled_height(0.0)
-            .auto_shrink(false)
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
+        let mut area = egui::ScrollArea::vertical().id_salt(("transcript", thread_id)).min_scrolled_height(0.0).auto_shrink(false).stick_to_bottom(true);
+        if jump {
+            // Rows get measured as they scroll in, which grows the content; keep pushing until the bottom holds.
+            area = area.vertical_scroll_offset(1e9);
+        }
+        let scroll = area.show(ui, |ui| {
                 column(ui, |ui| {
                     ui.add_space(24.0);
                     match thread {
@@ -136,12 +136,15 @@ impl App {
                     }
                     ui.add_space(16.0);
                 });
-                if jump {
-                    ui.data_mut(|d| d.remove::<bool>(jump_id));
-                    ui.scroll_to_cursor(Some(Align::Max));
-                }
             });
         let viewport = scroll.inner_rect;
+        if jump {
+            if scroll.content_size.y - viewport.height() - scroll.state.offset.y <= 2.0 {
+                ui.data_mut(|d| d.remove::<bool>(jump_id));
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
         // Stick-to-bottom and clamping move the offset after this frame was drawn at the old one; when the content
         // changed size, draw once more, or a shrink leaves the view blank until the next input.
         let size_id = ui.make_persistent_id(("transcript-size", thread_id));
@@ -347,6 +350,8 @@ impl App {
     }
 
     pub(super) fn transcript(&mut self, ui: &mut Ui, t: &Thread) {
+        // Messages stay selectable for copying; everywhere else a label must not take a row's click.
+        ui.style_mut().interaction.selectable_labels = true;
         ui.spacing_mut().item_spacing.y = 16.0;
         let cache_id = ui.make_persistent_id(("row-heights", &t.id, self.details));
         let mut rows: RowHeights = ui.data_mut(|d| d.remove_temp(cache_id)).unwrap_or_default();
