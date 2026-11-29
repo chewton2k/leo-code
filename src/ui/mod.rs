@@ -63,9 +63,13 @@ struct QuitShortcut {
 }
 
 impl QuitShortcut {
-    fn press(&mut self, now: Instant) -> bool {
+    fn press(&mut self, now: Instant, count: usize) -> bool {
+        if count == 0 {
+            return false;
+        }
         self.hold_since = Some(now);
-        self.last_press.replace(now).is_some_and(|at| now - at <= Duration::from_millis(500))
+        let previous = self.last_press.replace(now);
+        count > 1 || previous.is_some_and(|at| now - at <= Duration::from_millis(500))
     }
 
     fn hold_remaining(&mut self, now: Instant, held: bool) -> Option<Duration> {
@@ -115,7 +119,7 @@ pub struct App {
     /// Command palette: (query, selected row) while open.
     palette: Option<(String, usize)>,
     sidebar_hidden: bool,
-    /// Turn last viewed per thread; a finished turn beyond it is unread.
+    /// Turn last viewed per thread this session; a finished turn beyond it is unread.
     seen_turn: std::collections::HashMap<String, u64>,
     toasts: Vec<Toast>,
     seen_busy: std::collections::HashSet<String>,
@@ -489,26 +493,26 @@ impl App {
     }
 
     fn check_quit_shortcut(&mut self, ctx: &egui::Context) {
-        let (focused, pressed, held) = ctx.input(|i| {
+        let (focused, presses, held) = ctx.input(|i| {
             let command = egui::Modifiers::COMMAND;
-            let pressed = i.events.iter().any(|event| {
+            let presses = i.events.iter().filter(|event| {
                 matches!(event, egui::Event::Key { key: Key::Q, pressed: true, repeat: false, modifiers, .. } if modifiers.matches_exact(command))
-            });
-            (i.focused, pressed, i.key_down(Key::Q) && i.modifiers.matches_exact(command))
+            }).count();
+            (i.focused, presses, i.key_down(Key::Q) && i.modifiers.matches_exact(command))
         });
         if !focused {
             self.quit_shortcut = QuitShortcut::default();
             return;
         }
         let now = Instant::now();
-        let double_press = pressed && self.quit_shortcut.press(now);
+        let double_press = self.quit_shortcut.press(now, presses);
         let remaining = self.quit_shortcut.hold_remaining(now, held);
         if double_press || remaining == Some(Duration::ZERO) {
             self.quit_shortcut = QuitShortcut::default();
             self.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
-            if pressed {
+            if presses > 0 {
                 self.toast_quit_shortcut();
             }
             if let Some(delay) = remaining {
@@ -1031,18 +1035,21 @@ mod tests {
     fn quit_shortcut_requires_a_quick_second_press_or_a_continuous_hold() {
         let now = Instant::now();
         let mut quit = QuitShortcut::default();
-        assert!(!quit.press(now));
+        assert!(!quit.press(now, 0));
+        assert_eq!(quit.hold_remaining(now, true), None);
+        assert!(!quit.press(now, 1));
         assert_eq!(quit.hold_remaining(now, true), Some(Duration::from_millis(1_200)));
         assert_eq!(quit.hold_remaining(now + Duration::from_millis(200), false), None);
         assert_eq!(quit.hold_remaining(now + Duration::from_secs(2), true), None);
-        assert!(quit.press(now + Duration::from_millis(500)));
+        assert!(quit.press(now + Duration::from_millis(500), 1));
 
         let mut quit = QuitShortcut::default();
-        assert!(!quit.press(now));
+        assert!(!quit.press(now, 1));
         let later = now + Duration::from_millis(501);
-        assert!(!quit.press(later));
+        assert!(!quit.press(later, 1));
         assert_eq!(quit.hold_remaining(later + Duration::from_millis(1_199), true), Some(Duration::from_millis(1)));
         assert_eq!(quit.hold_remaining(later + Duration::from_millis(1_200), true), Some(Duration::ZERO));
+        assert!(QuitShortcut::default().press(now, 2));
     }
 
     #[test]

@@ -25,7 +25,11 @@ impl App {
     }
 
     pub(super) fn toast_quit_shortcut(&mut self) {
-        let hint = if cfg!(target_os = "macos") { "Hold ⌘Q or press it again to quit" } else { "Hold Ctrl+Q or press it again to quit" };
+        let hint = if cfg!(target_os = "macos") {
+            "Hold ⌘Q or press it twice quickly to quit"
+        } else {
+            "Hold Ctrl+Q or press it twice quickly to quit"
+        };
         self.toasts.retain(|toast| toast.text != hint);
         self.toast(hint);
     }
