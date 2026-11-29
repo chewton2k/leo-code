@@ -1598,7 +1598,7 @@ mod tests {
         c.edit(&w, |t| t.harness.goal = Some(Goal { cmd: "w".into(), ..goal.clone() }));
         c.edit(&other, |t| t.harness.goal = Some(goal));
         let own: Value = serde_json::from_str(&run(&c, &lead, "return leo.goal()").unwrap()).unwrap();
-        assert_eq!(own, json!({"cmd": "bench", "max": false, "target": 350.0, "objective": "go faster", "history": [412.0]}));
+        assert_eq!(own, json!({"cmd": "bench", "max": false, "target": 350, "objective": "go faster", "history": [412]}), "JS hands whole numbers back as integers");
         assert_eq!(run(&c, &lead, &format!("return leo.goal('{w}').cmd")).unwrap(), "w");
         assert!(run(&c, &lead, &format!("try {{ leo.goal('{other}') }} catch (e) {{ return e.message }}")).unwrap().contains("not one of your workers"));
         assert!(tool_definition(&Settings::default())["description"].as_str().unwrap().contains("goal(id?: string)"));

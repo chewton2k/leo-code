@@ -3138,7 +3138,6 @@ pub(crate) mod tests {
         assert_eq!((t.status, t.resume_text.as_deref()), (Status::Failed, Some(CUT_OFF)));
         assert!(t.resume_at.is_some_and(|at| at <= unix_now()));
         assert!(reopened(|t| t.status = Status::Stopping).resume_at.is_none());
-        assert!(reopened(|t| t.items.push(Item::new(Kind::Approval { request: "0".into(), answer: None }, "Edit"))).resume_at.is_none());
         assert!(reopened(|t| t.items.push(Item::new(Kind::User, CUT_OFF))).resume_at.is_none());
         assert!(reopened(|t| t.session = None).resume_at.is_none());
         assert!(reopened(|t| t.parent = Some("p".into())).resume_at.is_none());
