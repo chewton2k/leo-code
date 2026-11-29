@@ -577,6 +577,18 @@ pub fn answer(srv: &Server, request: &str, allow: bool) {
     }
 }
 
+/// Answer `item/tool/requestUserInput`: each question's chosen labels or typed text, keyed by its id.
+pub fn answer_question(srv: &Server, request: &str, asked: &[Question], answers: &[Vec<String>]) {
+    if let Ok(id) = serde_json::from_str::<Value>(request) {
+        let _ = srv.write(&json!({"id": id, "result": question_response(asked, answers)}));
+    }
+}
+
+fn question_response(asked: &[Question], answers: &[Vec<String>]) -> Value {
+    let answers = asked.iter().enumerate().map(|(n, q)| (q.id.clone(), json!({"answers": answers.get(n).cloned().unwrap_or_default()})));
+    json!({"answers": answers.collect::<serde_json::Map<_, _>>()})
+}
+
 /// Make the thread's next turn open its session again, so changed thread params (the sandbox profile) apply.
 pub fn reopen(core: &Arc<Core>, session: &str) {
     reap_idle(core, Duration::ZERO);
@@ -856,6 +868,8 @@ pub enum Ev {
     TurnDone { status: String, error: Option<String>, final_text: Option<String> },
     Approval { request: String, kind: ApprovalKind, detail: String },
     Unsupported { request: Value },
+    /// `item/tool/requestUserInput`: the agent asks the person to choose.
+    Question { request: Value, asked: Vec<Question> },
     Error(String),
     Retry(String),
     Resolved(String),
@@ -958,6 +972,10 @@ pub fn events(v: &Value) -> Vec<Ev> {
             kind: ApprovalKind::FileChange { item: p["itemId"].as_str().unwrap_or_default().into(), root: !p["grantRoot"].is_null() },
             detail: p["reason"].as_str().unwrap_or("").into(),
         }],
+        "item/tool/requestUserInput" => {
+            let asked = p["questions"].as_array().into_iter().flatten();
+            vec![Ev::Question { request: v["id"].clone(), asked: asked.filter_map(|q| Question::from_json(q["id"].as_str()?.into(), q)).collect() }]
+        }
         "serverRequest/resolved" => vec![Ev::Resolved(p["requestId"].to_string())],
         "turn/plan/updated" => {
             let status = |s: &Value| -> Option<StepStatus> {
@@ -1197,6 +1215,26 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
         }
         Ev::Unsupported { request } => {
             let _ = srv.write(&json!({"id": request, "error": {"code": -32601, "message": "unsupported by leo"}}));
+            return;
+        }
+        Ev::Question { request, asked } => {
+            let mut presented = false;
+            if !asked.is_empty() && !core.lock().settings.autonomous {
+                core.edit_turn(id, number, |t| {
+                    if t.status == Status::Stopping {
+                        return;
+                    }
+                    let mut i = Item::new(Kind::Approval { request: request.to_string(), answer: None }, QUESTION);
+                    i.detail = serde_json::to_string(&asked).unwrap_or_default();
+                    i.approval_generation = Some(srv.generation);
+                    t.items.push(i);
+                    t.status = Status::WaitingApproval;
+                    presented = true;
+                });
+            }
+            if !presented {
+                let _ = srv.write(&json!({"id": request, "error": {"code": -32601, "message": "unsupported by leo"}}));
+            }
             return;
         }
         Ev::Error(msg) => core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, msg))),
@@ -1707,6 +1745,42 @@ mod tests {
         std::fs::write(&hook, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(run(git_commit, Some(cwd), git_commit).1, Status::WaitingApproval);
+    }
+
+    #[test]
+    fn user_input_requests_become_a_question_card_answered_by_question_id() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let request = json!({"id": 5, "method": "item/tool/requestUserInput", "params": {"threadId": "s", "turnId": "r", "itemId": "i", "isBlocking": true, "questions": [
+            {"id": "db", "header": "DB", "question": "Which db?", "options": [{"label": "sqlite", "description": "embedded"}]},
+            {"id": "name", "header": "Name", "question": "Name it", "options": null}]}});
+        let asked = vec![
+            Question { id: "db".into(), question: "Which db?".into(), options: vec![("sqlite".into(), "embedded".into())], multi: false },
+            Question { id: "name".into(), question: "Name it".into(), options: vec![], multi: false },
+        ];
+        assert_eq!(events(&request), vec![Ev::Question { request: json!(5), asked: asked.clone() }]);
+        let answers = [vec!["sqlite".to_string()], vec!["leo".to_string()]];
+        assert_eq!(question_response(&asked, &answers), json!({"answers": {"db": {"answers": ["sqlite"]}, "name": {"answers": ["leo"]}}}));
+        assert_eq!(question_response(&asked, &[]), json!({"answers": {"db": {"answers": []}, "name": {"answers": []}}}));
+
+        core.update(|st| st.settings.autonomous = true);
+        let (srv, reader) = fake_server();
+        bound_turn(&core, &srv, &id);
+        let written = replies(&core, srv, reader, &[request.clone()]);
+        assert!(written.contains(r#""id":5"#) && written.contains("-32601"), "{written}");
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Running);
+
+        core.update(|st| st.settings.autonomous = false);
+        let (srv, reader) = fake_server();
+        bound_turn(&core, &srv, &id);
+        let written = replies(&core, srv, reader, &[request]);
+        assert_eq!(written, "");
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.status, Status::WaitingApproval);
+        let card = t.items.last().unwrap();
+        assert!(matches!(&card.kind, Kind::Approval { request, answer: None } if request == "5"));
+        assert_eq!(card.questions(), Some(asked));
     }
 
     #[test]

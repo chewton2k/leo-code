@@ -84,6 +84,8 @@ fn turn_opening(items: &[Item]) -> Option<usize> {
 
 const PLAN_NOTICE: &str = "Plan updated (";
 const MEASURING: &str = "Measuring…";
+/// A `Goal` whose check is a read-only reviewer's PASS or FAIL instead of a command's number.
+const REVIEW: &str = "review";
 const RECHECK: &str = "Your confidence went";
 const REPLY: &str = "[leo] Reply to the person with a short summary now; do no more work.";
 /// Automatic turns allowed since the person last wrote.
@@ -327,6 +329,47 @@ fn goal_step(g: &mut Goal, result: Result<f64, String>) -> (String, Option<Strin
         g.objective, g.cmd
     );
     (notice, Some(next))
+}
+
+/// What a goal check produced: a metric's number, or a reviewer's (passed, reasons).
+enum Check {
+    Metric(Result<f64, String>),
+    Review(Result<(bool, String), String>),
+}
+
+/// A reviewer's verdict: PASS or FAIL as the first word, then the reasons (the rest of that line and the lines after it).
+fn parse_review(text: &str) -> Option<(bool, String)> {
+    let text = text.trim();
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let first = first.trim_matches(|c: char| !c.is_alphanumeric());
+    let word = first.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
+    let pass = match word.to_ascii_uppercase().as_str() {
+        "PASS" | "PASSED" => true,
+        "FAIL" | "FAILED" => false,
+        _ => return None,
+    };
+    let same_line = first[word.len()..].trim_start_matches(|c: char| !c.is_alphanumeric());
+    Some((pass, [same_line, rest.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n")))
+}
+
+/// Record a review like `goal_step` records a measurement: PASS ends the goal, FAIL quotes the reasons into the next turn.
+fn review_step(g: &mut Goal, verdict: Result<(bool, String), String>) -> (String, Option<String>) {
+    let (pass, why) = match verdict {
+        Ok(v) => v,
+        Err(why) => return (format!("Review failed: {why}. Stopped the goal"), None),
+    };
+    g.history.push(f64::from(pass));
+    let n = g.history.len();
+    let notice = format!("Review {} · iteration {n}/{GOAL_ITERATIONS}", if pass { "passed" } else { "failed" });
+    let shown = truncate(&why, 600);
+    if pass {
+        return (format!("{notice}. Stopped: goal met\n{shown}").trim_end().to_string(), None);
+    }
+    if n >= GOAL_ITERATIONS {
+        return (format!("{notice}. Stopped: {GOAL_ITERATIONS} iterations\n{shown}").trim_end().to_string(), None);
+    }
+    let next = format!("[leo] Goal: {}. A read-only reviewer says it is not met yet:\n{why}\nFix these, then stop; leo has it reviewed again.", g.objective);
+    (format!("{notice}\n{shown}").trim_end().to_string(), Some(next))
 }
 
 /// Run a metric command through the login shell in its own process group: the last number it prints,
@@ -810,28 +853,35 @@ impl Core {
     pub fn set_goal(self: &Arc<Self>, thread: &str, arg: &str) {
         self.ensure_loaded(thread);
         let arg = arg.trim();
+        let goal = if arg == REVIEW { Some((true, None, REVIEW.to_string())) } else { parse_goal(arg) };
         let measure = self.update(|st| {
             let t = st.thread_mut(thread)?;
             let mut measure = None;
             let text = if arg.is_empty() {
                 match &t.harness.goal {
+                    Some(g) if g.cmd == REVIEW => format!("Goal: a read-only reviewer must pass the changes · {} reviews so far", g.history.len()),
                     Some(g) => {
                         let target = g.target.map(|x| format!(" to {x}")).unwrap_or_default();
                         let last = g.history.last().map(|v| format!(" · now {v} after {} runs", g.history.len())).unwrap_or_default();
                         format!("Goal: {} `{}`{target}{last}", if g.max { "raise" } else { "lower" }, g.cmd)
                     }
-                    None => "No goal. Set one with /leo:goal min|max [target] <command>".into(),
+                    None => "No goal. Set one with /leo:goal min|max [target] <command>, or /leo:goal review".into(),
                 }
             } else if arg == "off" {
                 self.cancel_measure(t);
                 if t.harness.goal.take().is_some() { "Goal off".into() } else { "No goal to turn off".into() }
-            } else if let Some((max, target, cmd)) = parse_goal(arg) {
+            } else if let Some((max, target, cmd)) = goal {
+                let review = cmd == REVIEW;
                 let mut objective = objective(&t.items);
                 if objective.is_empty() {
-                    objective = format!("make `{cmd}` report a {} number", if max { "higher" } else { "lower" });
+                    objective = if review { "what the person asked for".into() } else { format!("make `{cmd}` report a {} number", if max { "higher" } else { "lower" }) };
                 }
                 self.cancel_measure(t);
-                let shown = format!("Goal set: {} `{cmd}`{}. leo measures it after each turn", if max { "raise" } else { "lower" }, target.map(|x| format!(" to {x}")).unwrap_or_default());
+                let shown = if review {
+                    "Goal set: a read-only reviewer must pass the changes. leo has them reviewed after each turn".to_string()
+                } else {
+                    format!("Goal set: {} `{cmd}`{}. leo measures it after each turn", if max { "raise" } else { "lower" }, target.map(|x| format!(" to {x}")).unwrap_or_default())
+                };
                 t.harness.goal = Some(Goal { cmd, max, target, objective, history: vec![], fails: 0 });
                 t.harness.pokes = 0;
                 if !t.busy() && t.loaded {
@@ -840,7 +890,7 @@ impl Core {
                 }
                 shown
             } else {
-                "Usage: /leo:goal min|max [target] <command>, or /leo:goal off".into()
+                "Usage: /leo:goal min|max [target] <command>, /leo:goal review, or /leo:goal off".into()
             };
             t.items.push(Item::new(Kind::Notice, text));
             if measure.is_some() {
@@ -958,10 +1008,14 @@ impl Core {
         }
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
-            let result = run_metric(&cmd, &dir, METRIC_TIMEOUT, |pid| match core.metrics.lock().unwrap().get_mut(&id) {
-                Some(run) if run.0 == token => run.1 = pid,
-                _ => kill_group(pid),
-            });
+            let result = if cmd == REVIEW {
+                Check::Review(core.review(&id, token))
+            } else {
+                Check::Metric(run_metric(&cmd, &dir, METRIC_TIMEOUT, |pid| match core.metrics.lock().unwrap().get_mut(&id) {
+                    Some(run) if run.0 == token => run.1 = pid,
+                    _ => kill_group(pid),
+                }))
+            };
             // Cancelled meanwhile (the person wrote, stopped or turned the goal off): the notice is settled already.
             let live = {
                 let mut runs = core.metrics.lock().unwrap();
@@ -978,13 +1032,60 @@ impl Core {
         });
     }
 
-    /// A metric result for `turn`; dropped when the person wrote, stopped or turned the goal off meanwhile.
-    fn measured(&self, thread: &str, turn: u64, result: Result<f64, String>) -> Option<TurnStart> {
+    /// A read-only reviewer worker judges the thread's changes: (passed, reasons), or why it could not.
+    fn review(self: &Arc<Self>, thread: &str, token: u64) -> Result<(bool, String), String> {
+        let (project, provider, model, effort, cwd, base, objective) = {
+            let st = self.lock();
+            let t = st.thread(thread).ok_or("the thread is gone")?;
+            // The person's last message was snapshotted before its turn; HEAD when there is none.
+            let base = t.items.iter().rev().find_map(|i| i.snapshot.as_deref()).and_then(|s| s.split('@').next()).unwrap_or("HEAD").to_string();
+            let objective = t.harness.goal.as_ref().map(|g| g.objective.clone()).unwrap_or_default();
+            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), base, objective)
+        };
+        let prompt = format!(
+            "Review the changes since the goal started (git diff {base}). Reply with PASS or FAIL on the first line, then the reasons.\n\nThe goal: {objective}"
+        );
+        let child = self.new_thread(&project, provider, &model, Some(thread));
+        self.edit(&child, |t| {
+            (t.effort, t.cwd, t.scout) = (effort, cwd, true);
+        });
+        self.edit(thread, |t| {
+            let mut i = Item::new(Kind::Child { thread: child.clone() }, "Review the goal");
+            i.detail = format!("{} · review", provider.name());
+            t.items.push(i);
+        });
+        let start = self.prepare_send(&child, &prompt, vec![]).ok_or("could not start the reviewer")?;
+        self.launch_turn(&child, start);
+        // Ends when the reviewer finishes, or the person cancels the goal's check.
+        self.wait_until(METRIC_TIMEOUT, |st| {
+            st.thread(&child).is_none_or(|t| !t.busy()) || self.metrics.lock().unwrap().get(thread).is_none_or(|r| r.0 != token)
+        });
+        let (busy, status, text) = {
+            let st = self.lock();
+            let t = st.thread(&child).ok_or("the reviewer is gone")?;
+            (t.busy(), t.status, t.final_text.clone())
+        };
+        if busy {
+            self.stop(&child);
+            return Err("the review was cancelled or timed out".into());
+        }
+        match (status, text) {
+            (Status::Idle, Some(text)) => parse_review(&text).ok_or_else(|| "the reviewer did not reply PASS or FAIL".to_string()),
+            _ => Err("the reviewer did not finish".into()),
+        }
+    }
+
+    /// A check result for `turn`; dropped when the person wrote, stopped or turned the goal off meanwhile.
+    fn measured(&self, thread: &str, turn: u64, result: Check) -> Option<TurnStart> {
         self.update(|st| {
             let t = st.thread_mut_if(thread, |t| t.turn == turn && t.harness.measuring && t.loaded)?;
             t.harness.measuring = false;
             let idle = t.status == Status::Idle && t.queue.is_empty();
-            let Some((notice, next)) = t.harness.goal.as_mut().filter(|_| idle).map(|g| goal_step(g, result)) else {
+            let step = |g: &mut Goal| match result {
+                Check::Metric(r) => goal_step(g, r),
+                Check::Review(v) => review_step(g, v),
+            };
+            let Some((notice, next)) = t.harness.goal.as_mut().filter(|_| idle).map(step) else {
                 settle_measuring(t, "Measurement cancelled");
                 self.save_thread(t);
                 return None;
@@ -1851,30 +1952,46 @@ impl Core {
 
     pub fn answer(self: &Arc<Self>, thread: &str, item: &str, allow: bool) {
         let (core, thread, item) = (self.clone(), thread.to_string(), item.to_string());
-        std::thread::spawn(move || core.answer_approval(&thread, &item, allow));
+        std::thread::spawn(move || core.answer_approval(&thread, &item, allow, None));
     }
 
-    fn answer_approval(&self, thread: &str, item: &str, allow: bool) {
+    /// Answer a question card with each question's chosen options or typed text.
+    pub fn answer_question(self: &Arc<Self>, thread: &str, item: &str, answers: Vec<Vec<String>>) {
+        let (core, thread, item) = (self.clone(), thread.to_string(), item.to_string());
+        std::thread::spawn(move || core.answer_approval(&thread, &item, false, Some(answers)));
+    }
+
+    fn answer_approval(&self, thread: &str, item: &str, allow: bool, reply: Option<Vec<Vec<String>>>) {
         let provider = self.lock().thread(thread).map(|t| t.provider);
         let server = if provider == Some(Provider::Codex) { self.codex.lock().unwrap().clone() } else { None };
         let mut target = None;
         let mut logged = None;
+        let mut asked = None;
         self.edit(thread, |t| {
             if t.status != Status::WaitingApproval {
                 return;
             }
             let (provider, turn) = (t.provider, t.turn);
-            if let Some(i) = t.item_mut(item)
-                && let Kind::Approval { request, answer } = &mut i.kind
-                && answer.is_none()
-            {
-                let valid = provider == Provider::Claude || server.as_ref().is_some_and(|s| i.approval_generation == Some(s.generation));
-                *answer = Some(valid && allow);
-                logged = Some((if !valid { "expired" } else if allow { "user" } else { "deny" }, i.text.clone()));
-                if valid {
-                    target = Some((provider, turn, request.clone()));
-                } else {
-                    t.items.push(Item::new(Kind::Notice, "Approval expired"));
+            if let Some(i) = t.item_mut(item) {
+                // A question is answered or skipped, never allowed.
+                let questions = i.questions();
+                let allow = if questions.is_some() { reply.is_some() } else { allow };
+                if let Kind::Approval { request, answer } = &mut i.kind
+                    && answer.is_none()
+                {
+                    let valid = provider == Provider::Claude || server.as_ref().is_some_and(|s| i.approval_generation == Some(s.generation));
+                    *answer = Some(valid && allow);
+                    logged = Some((if !valid { "expired" } else if allow { "user" } else { "deny" }, i.text.clone()));
+                    if valid {
+                        target = Some((provider, turn, request.clone()));
+                        if let Some(questions) = questions {
+                            let answers = reply.unwrap_or_default();
+                            i.detail = Question::summary(&questions, &answers);
+                            asked = Some((questions, answers));
+                        }
+                    } else {
+                        t.items.push(Item::new(Kind::Notice, "Approval expired"));
+                    }
                 }
             }
             if !t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. })) {
@@ -1884,10 +2001,12 @@ impl Core {
         if let Some((how, rule)) = logged {
             self.log_event("approval", thread, json!({"how": how, "rule": rule}));
         }
-        match target {
-            Some((Provider::Claude, turn, req)) => claude::answer(self, thread, turn, &req, allow),
-            Some((Provider::Codex, _, req)) => codex::answer(&server.unwrap(), &req, allow),
-            None => {}
+        match (target, asked) {
+            (Some((Provider::Claude, turn, req)), Some((qs, answers))) => claude::answer_question(self, thread, turn, &req, &qs, &answers),
+            (Some((Provider::Codex, _, req)), Some((qs, answers))) => codex::answer_question(&server.unwrap(), &req, &qs, &answers),
+            (Some((Provider::Claude, turn, req)), None) => claude::answer(self, thread, turn, &req, allow),
+            (Some((Provider::Codex, _, req)), None) => codex::answer(&server.unwrap(), &req, allow),
+            (None, _) => {}
         }
     }
 
@@ -3291,7 +3410,7 @@ pub(crate) mod tests {
             t.status = Status::WaitingApproval;
             t.items.push(approval);
         });
-        core.answer_approval(&id, &item_id, true);
+        core.answer_approval(&id, &item_id, true, None);
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(matches!(t.items[0].kind, Kind::Approval { answer: Some(false), .. }));
@@ -4449,6 +4568,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_review_verdict_is_pass_or_fail_on_the_first_line() {
+        assert_eq!(parse_review("PASS\nTests cover it.\nNo regressions."), Some((true, "Tests cover it.\nNo regressions.".into())));
+        assert_eq!(parse_review("  **FAIL**: parse_goal ignores review\n\n- no test"), Some((false, "parse_goal ignores review\n- no test".into())));
+        assert_eq!(parse_review("fail"), Some((false, String::new())));
+        assert_eq!(parse_review("Passed - looks right"), Some((true, "looks right".into())));
+        assert_eq!(parse_review("Looks good to me\nPASS"), None, "the verdict leads");
+        assert_eq!(parse_review(""), None);
+
+        let mut g = Goal { cmd: REVIEW.into(), max: true, target: None, objective: "add retries".into(), history: vec![], fails: 0 };
+        let (notice, next) = review_step(&mut g, Ok((false, "no backoff".into())));
+        assert_eq!(notice, "Review failed · iteration 1/10\nno backoff");
+        assert!(next.unwrap().ends_with("not met yet:\nno backoff\nFix these, then stop; leo has it reviewed again."));
+        let (notice, next) = review_step(&mut g, Ok((true, "fixed".into())));
+        assert_eq!((notice.as_str(), next), ("Review passed · iteration 2/10. Stopped: goal met\nfixed", None));
+        let mut g = Goal { history: vec![0.0; 9], ..g };
+        let (notice, next) = review_step(&mut g, Ok((false, "still wrong".into())));
+        assert!(notice.contains("Stopped: 10 iterations") && next.is_none());
+        assert_eq!(review_step(&mut g, Err("timed out".into())), ("Review failed: timed out. Stopped the goal".into(), None));
+    }
+
+    #[test]
+    fn a_review_goal_is_set_and_its_verdict_drives_the_next_turn() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "add retries".into()));
+        core.set_goal(&id, "review");
+        let g = core.lock().thread(&id).unwrap().harness.goal.clone().unwrap();
+        assert_eq!((g.cmd.as_str(), g.objective.as_str()), (REVIEW, "add retries"));
+        assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), None);
+        let start = core.measured(&id, 1, Check::Review(Ok((false, "no backoff".into())))).expect("the next iteration");
+        assert!(start.2.starts_with("[leo] Goal: add retries. A read-only reviewer says it is not met yet:\nno backoff"));
+        core.finish_turn(&id, 2, TurnEnd::Completed(None));
+        assert_eq!(core.measured(&id, 2, Check::Review(Ok((true, "ok".into())))), None);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.harness.goal.is_none());
+        assert!(t.items.iter().any(|i| i.text.starts_with("Review passed · iteration 2/10. Stopped: goal met")));
+    }
+
+    #[test]
     fn a_metric_command_reports_its_last_number_or_why_it_failed() {
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
         assert_eq!(run_metric("echo warmup; echo 'took 12.5 ms'", &dir, Duration::from_secs(30), |_| {}), Ok(12.5));
@@ -4489,8 +4648,8 @@ pub(crate) mod tests {
         core.edit(&id, |t| t.harness.goal = Some(Goal { cmd: "bench".into(), max: false, target: None, objective: "make it faster".into(), history: vec![], fails: 0 }));
         assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), None);
         assert!(core.lock().thread(&id).unwrap().harness.measuring);
-        assert_eq!(core.measured(&id, 0, Ok(1.0)), None, "another turn's result");
-        let start = core.measured(&id, 1, Ok(412.0)).expect("the next iteration");
+        assert_eq!(core.measured(&id, 0, Check::Metric(Ok(1.0))), None, "another turn's result");
+        let start = core.measured(&id, 1, Check::Metric(Ok(412.0))).expect("the next iteration");
         assert!(start.2.starts_with("[leo] Goal: make it faster. `bench` now reports 412 (best 412)."));
         let st = core.lock();
         let t = st.thread(&id).unwrap();

@@ -345,6 +345,28 @@ pub fn interrupt(core: &Core, id: &str, turn: u64) {
 
 /// Approve with the original tool input echoed back, as Claude requires.
 pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool) {
+    respond(core, id, turn, request, |input| permission_response(request, allow, Some(input)));
+}
+
+/// Answer an `AskUserQuestion` by denying the tool with the person's answers as the reason, which the model reads.
+pub fn answer_question(core: &Core, id: &str, turn: u64, request: &str, asked: &[Question], answers: &[Vec<String>]) {
+    respond(core, id, turn, request, |_| deny_response(request, &question_reply(asked, answers)));
+}
+
+fn question_reply(asked: &[Question], answers: &[Vec<String>]) -> String {
+    match Question::summary(asked, answers) {
+        s if s.is_empty() => "The user chose not to answer. Decide, state your assumption in your reply, and continue.".into(),
+        s => format!("The user answered your question in leo; do not ask again. Their answers:\n{s}\nContinue with these answers."),
+    }
+}
+
+/// The questions in an `AskUserQuestion` tool input.
+fn questions_of(input: &Value) -> Vec<Question> {
+    let asked = input["questions"].as_array().into_iter().flatten();
+    asked.enumerate().filter_map(|(n, q)| Question::from_json(n.to_string(), q)).collect()
+}
+
+fn respond(core: &Core, id: &str, turn: u64, request: &str, reply: impl FnOnce(&Value) -> Value) {
     let Some(p) = core.claude.lock().unwrap().get(id).cloned() else { return };
     let mut w = p.stdin.lock().unwrap_or_else(|e| e.into_inner());
     let input = {
@@ -355,7 +377,7 @@ pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool) {
         active.inputs.remove(request)
     };
     if let Some(input) = input {
-        let _ = write_line(&mut w, &permission_response(request, allow, Some(&input)));
+        let _ = write_line(&mut w, &reply(&input));
     }
 }
 
@@ -543,9 +565,24 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     (thread_dir(&st, t), t.summary())
                 };
                 if name == "AskUserQuestion" {
-                    let msg = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
-                    core.log_event("approval", id, json!({"how": "deny", "rule": name}));
-                    let _ = proc.write(&deny_response(&request, msg));
+                    let asked = if core.lock().settings.autonomous { vec![] } else { questions_of(&input) };
+                    if asked.is_empty() {
+                        let msg = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
+                        core.log_event("approval", id, json!({"how": "deny", "rule": name}));
+                        let _ = proc.write(&deny_response(&request, msg));
+                        continue;
+                    }
+                    core.log_event("approval", id, json!({"how": "ask", "rule": name}));
+                    core.edit_turn(id, turn, |t| {
+                        if t.status == Status::Stopping {
+                            return;
+                        }
+                        proc.turn.lock().unwrap().inputs.insert(request.clone(), input.clone());
+                        let mut i = Item::new(Kind::Approval { request, answer: None }, QUESTION);
+                        i.detail = serde_json::to_string(&asked).unwrap_or_default();
+                        t.items.push(i);
+                        t.status = Status::WaitingApproval;
+                    });
                     continue;
                 }
                 if let Some(file) = input["file_path"].as_str().filter(|f| name == "Write" && std::path::Path::new(&cwd).join(f).is_file())
@@ -1368,6 +1405,39 @@ mod tests {
         }
         assert_eq!(written[1]["response"]["response"]["updatedInput"], ls);
         assert_eq!(written[3]["response"]["response"]["updatedInput"], ask);
+    }
+
+    #[test]
+    fn a_question_card_is_answered_by_denying_the_tool_with_the_choices() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.autonomous = false);
+        let (proc, reader) = live_proc(&core, &id, true);
+        let input = json!({"questions": [
+            {"question": "Which db?", "header": "DB", "multiSelect": false, "options": [
+                {"label": "sqlite", "description": "embedded"}, {"label": "postgres", "description": "server"}]},
+            {"question": "Which extras?", "multiSelect": true, "options": [{"label": "tls", "description": ""}]}]});
+        let message = json!({"type": "control_request", "request_id": "q", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": input}});
+        handle(&core, &id, &proc, &message);
+        let asked = {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!(t.status, Status::WaitingApproval);
+            t.items.last().unwrap().questions().unwrap()
+        };
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0].options[1], ("postgres".to_string(), "server".to_string()));
+        assert!(!asked[0].multi && asked[1].multi);
+        answer_question(&core, &id, 1, "q", &asked, &[vec!["postgres".into()], vec!["tls".into(), "ipv6".into()]]);
+        core.claude.lock().unwrap().remove(&id);
+        drop(proc);
+        let written: Vec<Value> = BufReader::new(reader).lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect();
+        assert_eq!(written.len(), 1);
+        let reply = &written[0]["response"]["response"];
+        assert_eq!(reply["behavior"], "deny");
+        let text = reply["message"].as_str().unwrap();
+        assert!(text.contains("- Which db?: postgres\n- Which extras?: tls, ipv6"), "{text}");
+        assert!(question_reply(&asked, &[]).contains("chose not to answer"));
     }
 
     #[test]

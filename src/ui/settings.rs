@@ -675,6 +675,44 @@ impl App {
                         choice(ui, &mut next.max_procs, &[(4, "4"), (10, "10"), (20, "20")]);
                     });
                 });
+                section(ui, "Worker profiles", |ui| {
+                    let mut add = false;
+                    setting(ui, true, |ui| label_with_note(ui, "Profiles", "Presets agents pick by name: leo.delegate({ profile })"), |ui| add = ui.button("Add profile").clicked());
+                    if add {
+                        next.profiles.push(crate::state::Profile { name: format!("profile-{}", next.profiles.len() + 1), ..Default::default() });
+                    }
+                    let mut remove = None;
+                    for (i, prof) in next.profiles.iter_mut().enumerate() {
+                        let efforts = prof.provider.unwrap_or(Provider::Claude).efforts();
+                        let (name, provider, model, effort, scout) = (&mut prof.name, &mut prof.provider, &mut prof.model, &mut prof.effort, &mut prof.scout);
+                        setting(ui, false, |ui| { ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(180.0)); }, |ui| {
+                            if ui.button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                        setting(ui, false, |ui| label_with_note(ui, "Provider", ""), |ui| {
+                            choice(ui, provider, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex")]);
+                        });
+                        let mut text = model.clone().unwrap_or_default();
+                        setting(ui, false, |ui| label_with_note(ui, "Model", "Blank: leo picks by tier"), |ui| {
+                            ui.add(egui::TextEdit::singleline(&mut text).hint_text("Default").desired_width(160.0));
+                        });
+                        *model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
+                        let mut options: Vec<(Option<String>, &str)> = vec![(None, "Auto")];
+                        options.extend(efforts.iter().map(|e| (Some(e.to_string()), *e)));
+                        setting(ui, false, |ui| label_with_note(ui, "Effort", ""), |ui| {
+                            choice(ui, effort, &options);
+                        });
+                        setting(ui, false, |ui| label_with_note(ui, "Read-only", "No edits; shell limited to reading"), |ui| {
+                            switch(ui, "Read-only", scout);
+                        });
+                        ui.add(egui::TextEdit::multiline(&mut prof.instructions).hint_text("Instructions for this worker").desired_rows(3).desired_width(f32::INFINITY));
+                        ui.add_space(10.0);
+                    }
+                    if let Some(i) = remove {
+                        next.profiles.remove(i);
+                    }
+                });
                 if next != self.core.lock().settings {
                     self.core.save_settings(next);
                 }

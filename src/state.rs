@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -107,7 +108,40 @@ pub struct Item {
     pub diff: String,
 }
 
+/// Title of an `Approval` item that is an agent's question; its `detail` is the questions as JSON until answered.
+pub const QUESTION: &str = "Question";
+
+/// One question an agent asks the person, with its choices as (label, description).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    /// Codex keys its answers by this; Claude's questions are numbered.
+    pub id: String,
+    pub question: String,
+    pub options: Vec<(String, String)>,
+    pub multi: bool,
+}
+
+impl Question {
+    /// Both providers send `{question, options: [{label, description}]}`; Claude adds `multiSelect`.
+    pub fn from_json(id: String, q: &Value) -> Option<Question> {
+        let options = q["options"].as_array().into_iter().flatten();
+        let options = options.filter_map(|o| Some((o["label"].as_str()?.to_string(), o["description"].as_str().unwrap_or_default().to_string())));
+        Some(Question { id, question: q["question"].as_str()?.to_string(), options: options.collect(), multi: q["multiSelect"] == true })
+    }
+
+    /// One "- question: answers" line per answered question.
+    pub fn summary(asked: &[Question], answers: &[Vec<String>]) -> String {
+        let lines = asked.iter().zip(answers).filter(|(_, a)| !a.is_empty());
+        lines.map(|(q, a)| format!("- {}: {}", q.question, a.join(", "))).collect::<Vec<_>>().join("\n")
+    }
+}
+
 impl Item {
+    /// The open questions of a question card.
+    pub fn questions(&self) -> Option<Vec<Question>> {
+        (self.text == QUESTION).then(|| serde_json::from_str(&self.detail).ok()).flatten()
+    }
+
     pub(crate) fn role(&self) -> &'static str {
         match self.kind {
             Kind::User => "user",
@@ -513,6 +547,22 @@ pub struct Settings {
     pub max_procs: usize,
     /// Nothing waits for a person: hard checks block, every other ask runs.
     pub autonomous: bool,
+    /// Named worker presets for `leo.delegate({profile})`.
+    pub profiles: Vec<Profile>,
+}
+
+/// A reusable worker: unset fields leave the delegation's own choice.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    pub provider: Option<Provider>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Prepended to the worker's first message.
+    pub instructions: String,
+    /// Read-only worker.
+    pub scout: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -558,6 +608,7 @@ impl Default for Settings {
             auto_compact_workers: true,
             max_procs: 10,
             autonomous: true,
+            profiles: vec![],
         }
     }
 }

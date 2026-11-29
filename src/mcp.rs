@@ -229,8 +229,9 @@ const API: &str = r#"declare const leo: {
    *  own git worktree and branch (see branch on its Result), for workers that edit files in
    *  parallel; you merge their branches afterwards with git. scout: true makes a read-only
    *  worker (no edits, shell limited to ls, cat, rg, grep, head, tail, wc, find, git status/log/diff/show).
+   *  profile: "name" applies a preset from Settings > Agents (provider, model, effort, read-only, instructions); options you pass win.
    *  {provider_hint} */
-  delegate(o: { task: string; tier?: "small" | "medium" | "large"; key?: string; isolate?: boolean; scout?: boolean; pack?: boolean{provider_option} }): string;
+  delegate(o: { task: string; tier?: "small" | "medium" | "large"; key?: string; isolate?: boolean; scout?: boolean; pack?: boolean; profile?: string{provider_option} }): string;
   /** Block until the worker finishes, needs a newly reported approval, or `seconds` pass.
    *  The default is 600 seconds, limited by the remaining tool deadline.
    *  With {format: "json"}, json holds the worker's final text parsed as JSON when it parses. */
@@ -592,6 +593,23 @@ fn pick_tier(explicit: Option<&str>, task: &str) -> (String, &'static str) {
     (tier.to_string(), "suggested")
 }
 
+/// The provider a profile points at: named outright, else implied by its model id.
+fn profile_provider(p: &Profile) -> Option<Provider> {
+    p.provider.or_else(|| p.model.as_deref().map(|m| if m.starts_with("claude") { Provider::Claude } else { Provider::Codex }))
+}
+
+/// Explicit delegate options win over the profile's provider and read-only flag.
+fn apply_profile(profile: Option<&Profile>, provider: Option<Provider>, scout: Option<bool>) -> (Option<Provider>, bool) {
+    (provider.or_else(|| profile.and_then(profile_provider)), scout.unwrap_or(profile.is_some_and(|p| p.scout)))
+}
+
+fn find_profile(profiles: &[Profile], name: &str) -> Result<Profile, String> {
+    profiles.iter().find(|p| p.name == name).cloned().ok_or_else(|| {
+        let names: Vec<_> = profiles.iter().map(|p| p.name.as_str()).collect();
+        format!("unknown profile {name:?}; profiles: {}", if names.is_empty() { "none defined".into() } else { names.join(", ") })
+    })
+}
+
 #[derive(Debug)]
 struct HostError {
     message: String,
@@ -615,6 +633,7 @@ fn delegate(
     isolate: bool,
     scout: bool,
     pack: bool,
+    profile: Option<&Profile>,
 ) -> Result<(String, Vec<String>, Option<TurnStart>), HostError> {
     if task.trim().is_empty() {
         return Err("task is empty".to_string().into());
@@ -694,6 +713,14 @@ fn delegate(
             (p.project.clone(), siblings)
         };
         let (prov, model, effort, redirect) = worker_route(core, tier, provider)?;
+        // A profile's model and effort apply only on the provider it was written for.
+        let (model, effort) = match profile.filter(|p| profile_provider(p).is_none_or(|w| w == prov)) {
+            Some(p) => (
+                p.model.clone().unwrap_or(model),
+                p.effort.clone().filter(|e| prov.efforts().contains(&e.as_str())).unwrap_or_else(|| effort.into()),
+            ),
+            None => (model, effort.into()),
+        };
         if isolate && worktree.is_none() {
             // A checkout can run hooks. Check the key and limits again when it returns.
             drop(keys);
@@ -762,7 +789,8 @@ fn delegate(
             meta["suggestion"] = suggestions.join("; ").into();
         }
         coordination.meta.lock().unwrap().insert(child.clone(), meta);
-        let note = [pack_note(&hints), worker_note(check, scout)].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+        let note = [profile.map(|p| p.instructions.trim().to_string()).filter(|i| !i.is_empty()), pack_note(&hints), worker_note(check, scout)]
+            .into_iter().flatten().collect::<Vec<_>>().join("\n\n");
         if !note.is_empty() {
             core.edit(&child, |t| t.handoff = Some(note));
         }
@@ -1164,11 +1192,15 @@ fn run_with(
                     Some(t) => Some(t.as_str().ok_or_else(|| "tier must be a string".to_string())?),
                 };
                 let isolate = v["isolate"].as_bool().unwrap_or(false);
-                let scout = v["scout"].as_bool().unwrap_or(false);
+                let profile = match v["profile"].as_str() {
+                    Some(name) => Some(find_profile(&c.lock().settings.profiles, name)?),
+                    None => None,
+                };
+                let (provider, scout) = apply_profile(profile.as_ref(), provider, v["scout"].as_bool());
                 // LEO_NO_PACK turns default packs off for the bench/eval A/B.
                 let pack = v["pack"].as_bool().unwrap_or(std::env::var_os("LEO_NO_PACK").is_none());
                 let task = v["task"].as_str().unwrap_or_default();
-                let (id, notices, start) = delegate(&c, &shared, &t, task, tier, provider, v["key"].as_str(), isolate, scout, pack)?;
+                let (id, notices, start) = delegate(&c, &shared, &t, task, tier, provider, v["key"].as_str(), isolate, scout, pack, profile.as_ref())?;
                 if let Some(start) = start {
                     launch(&c, &id, start);
                 }
@@ -1609,6 +1641,43 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_shapes_the_worker_and_explicit_options_win() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let reviewer = Profile {
+            name: "reviewer".into(),
+            provider: Some(Provider::Codex),
+            model: Some("gpt-x".into()),
+            effort: Some("high".into()),
+            instructions: " Review only. ".into(),
+            scout: true,
+        };
+        c.update(|st| st.settings.profiles = vec![reviewer.clone()]);
+        let go = |opts: &str| {
+            let started = Arc::new(Mutex::new(None));
+            let captured = started.clone();
+            let code = format!("return leo.delegate({{task: '{TASK}', pack: false, {opts}}})");
+            let id = run_with(&c, &lead, &code, RUN_LIMIT, move |_, _, start| *captured.lock().unwrap() = Some(start)).unwrap();
+            let (provider, _, prompt, _) = started.lock().unwrap().take().unwrap();
+            let st = c.lock();
+            let t = st.thread(&id).unwrap();
+            (provider, t.model.clone(), t.effort.clone(), t.scout, prompt)
+        };
+        let (provider, model, effort, scout, prompt) = go("profile: 'reviewer'");
+        assert_eq!((provider, model.as_str(), effort.as_deref(), scout), (Provider::Codex, "gpt-x", Some("high"), true));
+        assert!(prompt.starts_with("Review only.\n\n") && prompt.ends_with(TASK), "{prompt}");
+        let (provider, model, _, scout, prompt) = go("profile: 'reviewer', provider: 'claude', scout: false");
+        assert_eq!((provider, scout), (Provider::Claude, false));
+        assert_ne!(model, "gpt-x", "a Codex model never lands on Claude");
+        assert!(prompt.starts_with("Review only."), "instructions still apply");
+        assert_eq!(apply_profile(Some(&reviewer), None, None), (Some(Provider::Codex), true));
+        assert_eq!(apply_profile(Some(&reviewer), Some(Provider::Claude), Some(false)), (Some(Provider::Claude), false));
+        assert_eq!(apply_profile(None, None, None), (None, false));
+        let err = run(&c, &lead, "return leo.delegate({task: T, profile: 'nope'})").unwrap_err();
+        assert!(err.contains("unknown profile \"nope\"") && err.contains("reviewer"), "{err}");
+    }
+
+    #[test]
     fn delegation_creates_and_reuses_an_isolated_worker_with_status_metadata() {
         let (c, dir) = core();
         let repo = repo(&[("src/lib.rs", "pub fn build_index() {}\n")]);
@@ -1655,7 +1724,7 @@ mod tests {
         let lead = lead_in(&c, &repo);
         let coordination = Coordination::default();
         std::thread::scope(|scope| {
-            let isolated = scope.spawn(|| delegate(&c, &coordination, &lead, TASK, None, None, None, true, false, false));
+            let isolated = scope.spawn(|| delegate(&c, &coordination, &lead, TASK, None, None, None, true, false, false, None));
             let deadline = Instant::now() + Duration::from_secs(5);
             while !ready.exists() {
                 assert!(Instant::now() < deadline, "checkout hook did not start");
