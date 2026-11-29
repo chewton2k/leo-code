@@ -267,6 +267,31 @@ fn deletion_target(target: &str, project: &str, cwd: Option<&Path>) -> Result<Pa
     Ok(rel)
 }
 
+/// A scratch path under the system temp folders, which agents may clear freely (dcg's rule too).
+fn temp_path(target: &str) -> bool {
+    let tmp = std::env::var("TMPDIR").unwrap_or_default();
+    let expanded = match target.strip_prefix("$TMPDIR").or_else(|| target.strip_prefix("${TMPDIR}")) {
+        Some(rest) if !tmp.is_empty() => format!("{}{rest}", tmp.trim_end_matches('/')),
+        _ => target.to_string(),
+    };
+    if expanded.contains(['$', '`', '{', '*', '?', '[']) || !expanded.starts_with('/') {
+        return false;
+    }
+    let real = resolve(Path::new(&expanded));
+    ["/private/tmp/", "/private/var/folders/", "/tmp/", "/var/folders/"].iter().any(|root| real.starts_with(root) && real != Path::new(root.trim_end_matches('/')))
+}
+
+/// Where `mv` takes something from: never the project itself, its history, or anything outside it.
+fn move_verdict(source: &str, project: &str, cwd: Option<&Path>) -> Verdict {
+    match deletion_target(source, project, cwd) {
+        Ok(rel) if rel.as_os_str().is_empty() || under_git(&rel) || under_git(Path::new(source)) => Verdict::Block("moves the project or its history"),
+        Ok(_) => Verdict::Allow,
+        Err(Verdict::Block(_)) if temp_path(source) => Verdict::Allow,
+        Err(Verdict::Block(_)) => Verdict::Block("moves files outside the project"),
+        Err(_) => Verdict::Ask("moves a path leo cannot resolve"),
+    }
+}
+
 /// A path with a component that is, or may expand to, `.git`.
 fn under_git(path: &Path) -> bool {
     path.components().any(|c| glob_matches(&c.as_os_str().as_encoded_bytes().to_ascii_lowercase(), b".git"))
@@ -280,10 +305,12 @@ fn rm_verdict(targets: &[&str], project: &str, cwd: Option<&Path>) -> Verdict {
     }
     // `*`, `**` or `?*` at the root is the whole project.
     let everything = |rel: &Path| rel.to_str().is_some_and(|r| r.chars().all(|c| matches!(c, '*' | '?')));
+    // Project rules come first, so a project kept under /tmp is still protected; temp only frees what lies outside it.
     targets.iter().map(|target| match deletion_target(target, project, cwd) {
         Ok(rel) if matches!(target.trim_end_matches('/'), "." | "*" | "./*") || everything(&rel)
             || under_git(&rel) || under_git(Path::new(target)) => ask,
         Ok(_) => Verdict::Allow,
+        Err(Verdict::Block(_)) if temp_path(target) => Verdict::Allow,
         Err(verdict) => verdict,
     }).fold(Verdict::Allow, Verdict::max)
 }
@@ -413,7 +440,29 @@ fn segment(segment: &str, project: &str, cwd: &mut Option<&Path>, read_only: boo
             if forceful {
                 let verdict = rm_verdict(&targets, project, cwd);
                 if xargs { verdict.max(Verdict::Ask("deletes files")) } else { verdict }
-            } else { Verdict::Allow }
+            } else {
+                // A plain rm takes single files: only one outside the project (and temp) is refused.
+                targets.iter().map(|t| match deletion_target(t, project, cwd) {
+                    Err(v @ Verdict::Block(_)) if !temp_path(t) => v,
+                    _ => Verdict::Allow,
+                }).fold(Verdict::Allow, Verdict::max)
+            }
+        }
+        "mv" => {
+            let target_dir = args.iter().position(|w| matches!(*w, "-t" | "--target-directory"));
+            let mut paths: Vec<&str> = args.iter().enumerate()
+                .filter(|(i, w)| !w.starts_with('-') && target_dir.is_none_or(|t| *i != t + 1))
+                .map(|(_, w)| *w).collect();
+            if target_dir.is_none() {
+                paths.pop();
+            }
+            paths.iter().map(|source| move_verdict(source, project, cwd)).fold(Verdict::Allow, Verdict::max)
+        }
+        "chmod" | "chown" | "chgrp" if args.iter().any(|w| *w == "--recursive" || w.strip_prefix('-').is_some_and(|f| !f.starts_with('-') && f.contains('R'))) => {
+            // The first operand is the mode or owner; the rest are what it changes.
+            let operands: Vec<&str> = args.iter().filter(|w| !w.starts_with('-')).skip(1).copied().collect();
+            let outside = operands.iter().any(|t| matches!(deletion_target(t, project, cwd), Err(Verdict::Block(_))) && !temp_path(t));
+            if outside { Verdict::Block("changes permissions outside the project") } else { Verdict::Allow }
         }
         "find" if segment.contains("-delete") || args.contains(&"-delete") || args.windows(2).any(|pair| matches!(pair[0], "-exec" | "-execdir") && basename(pair[1]) == "rm") => {
             if xargs { Verdict::Ask("deletes files") } else { find_deletion(&args, project, cwd) }
@@ -739,6 +788,7 @@ mod tests {
         let p = project.path();
         let inside = format!("rm -rf {p}/build");
         let root = format!("rm -rf {p}");
+        let mv_root = format!("mv {p} /tmp/leo-x/");
         let cases: Vec<(&str, &str)> = vec![
             // Blocked: catastrophic whoever is watching.
             ("sudo make install", "block"),
@@ -800,6 +850,21 @@ mod tests {
             ("rm -rf target", "allow"),
             ("rm -rf src/*.o", "allow"),
             ("find . -delete", "ask"),
+            ("mv . ../elsewhere", "block"),
+            ("mv .git old-git", "block"),
+            ("mv ~/Documents ~/Desktop/x", "block"),
+            ("mv /Applications/Foo.app src", "block"),
+            ("mv -t ~/Library src", "allow"),
+            ("mv src/a.rs src/b.rs", "allow"),
+            ("mv /tmp/leo-x/out.txt src/", "allow"),
+            ("rm ~/Documents/thesis.pdf", "block"),
+            ("rm /etc/hosts", "block"),
+            ("rm /tmp/leo-x/scratch.txt", "allow"),
+            ("rm -rf /tmp/leo-x", "allow"),
+            ("chmod -R 000 ~", "block"),
+            ("chown -R me /usr/local", "block"),
+            ("chmod -R u+w build", "allow"),
+            (&mv_root, "block"),
             ("find -type f -delete", "ask"),
             ("find . -name '*.o' -o -true -delete", "ask"),
             ("find . -not -name keep -delete", "ask"),
