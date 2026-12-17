@@ -699,7 +699,7 @@ impl App {
     }
 
     /// Fork and undo for a person's message. Undo counts the files first and runs on a second click.
-    fn user_actions(&mut self, ui: &mut Ui, t: &Thread, item: &Item, hovered: bool) {
+    pub(super) fn user_actions(&mut self, ui: &mut Ui, t: &Thread, item: &Item, hovered: bool) {
         let ask_id = egui::Id::new(("undo-ask", &item.id));
         let now = ui.input(|i| i.time);
         let mut ask = ui.data(|d| d.get_temp::<UndoAsk>(ask_id)).filter(|(_, at)| at.is_none_or(|at| now - at < 8.0));
@@ -750,6 +750,7 @@ impl App {
             && let Some(id) = self.core.fork(&t.id, &item.id)
         {
             self.thread = Some(id);
+            self.sync_draft();
             self.recall(&item.text);
         }
     }

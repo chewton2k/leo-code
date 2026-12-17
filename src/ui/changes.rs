@@ -2,7 +2,7 @@ use super::*;
 
 impl App {
     /// The focused thread's own directory (an isolated worker's worktree), else the project path.
-    fn git_dir(&self) -> Option<String> {
+    pub(super) fn git_dir(&self) -> Option<String> {
         let st = self.core.lock();
         if let Some(id) = &self.thread {
             let t = st.thread(id)?;
@@ -184,6 +184,16 @@ impl App {
         self.changes_footer(ui, files, committable);
 
         egui::ScrollArea::vertical().min_scrolled_height(0.0).auto_shrink(false).show(ui, |ui| {
+            if self.git_project.is_some() && self.git_thread == self.thread {
+                let focused = self.focused.take();
+                if let Some((_, t)) = &focused
+                    && Some(&t.id) == self.thread.as_ref()
+                    && t.loaded && !t.archived && !t.is_worker() && !t.worktree_pending
+                {
+                    self.review_tools(ui, t, store);
+                }
+                self.focused = focused;
+            }
             ui.spacing_mut().item_spacing.y = 0.0;
             if files.is_empty() {
                 let (text, color) = match &changes {
@@ -250,6 +260,81 @@ impl App {
             }
         });
         self.changes = changes;
+    }
+
+    fn review_tools(&mut self, ui: &mut Ui, t: &Thread, store: egui::Id) {
+        let open = store.with("checkpoints");
+        let mut expanded = ui.data(|d| d.get_temp::<bool>(open)).unwrap_or(false);
+        let (enabled, available) = {
+            let st = self.core.lock();
+            let Some(current) = st.thread(&t.id).filter(|t| !t.archived && !t.worktree_pending) else { return };
+            (st.settings.prefs(current.provider).enabled, self.git_job.is_none() && !current.busy())
+        };
+        Frame::new().inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let review = ui.add_enabled(available && enabled, egui::Button::new("Review in thread").frame(false))
+                    .on_disabled_hover_text(if enabled { "Wait for the current operation to finish" } else { "Enable this provider in Settings" });
+                egui::Popup::menu(&review).show(|ui| {
+                    let last = crate::core::last_request(&t.items).is_some_and(|i| i.snapshot.is_some());
+                    for (label, scope) in [("Uncommitted changes", ""), ("Last turn", "last"), ("Current branch", "branch")] {
+                        if ui.add_enabled(enabled && available && (scope != "last" || last), egui::Button::new(label))
+                            .on_disabled_hover_text("No checkpoint for the last turn").clicked()
+                        {
+                            self.core.review(&t.id, scope);
+                            ui.close();
+                        }
+                    }
+                });
+                let checkpoints = ui.selectable_label(expanded, "Checkpoints");
+                self.hot.insert("checkpoints", checkpoints.rect);
+                if checkpoints.clicked() {
+                    expanded = !expanded;
+                    ui.data_mut(|d| d.insert_temp(open, expanded));
+                }
+            });
+            if !expanded {
+                return;
+            }
+            let snapshots = checkpoints(&t.items);
+            if snapshots.is_empty() {
+                ui.label(tag("No saved checkpoints in this thread"));
+                return;
+            }
+            let can_restore = available && self.core.can_undo(&t.id);
+            let hint = if can_restore {
+                "Undo restores files in this folder to before the selected prompt, including edits outside this thread."
+            } else {
+                "Wait for work in this folder to finish before restoring files."
+            };
+            ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(p().muted)).wrap());
+            let selection = open.with("selection");
+            let mut selected = ui.data(|d| d.get_temp::<String>(selection));
+            egui::ScrollArea::vertical().id_salt(open).max_height(128.0).show_rows(ui, 32.0, snapshots.len(), |ui, range| {
+                for index in range {
+                    let item = snapshots[index];
+                    let title = item.text.trim().lines().next().unwrap_or("Image attachment");
+                    let label = format!("{}  {}", snapshots.len() - index, title.chars().take(120).collect::<String>());
+                    let current = selected.as_ref() == Some(&item.id);
+                    let response = row(ui, &label, current, 0.0, |ui| {
+                        ui.add(egui::Label::new(label.as_str()).truncate());
+                    }).on_hover_text(label.as_str());
+                    if index == 0 {
+                        self.hot.insert("checkpoint-first", response.rect);
+                    }
+                    if response.clicked() {
+                        selected = Some(item.id.clone());
+                        ui.data_mut(|d| d.insert_temp(selection, item.id.clone()));
+                    }
+                }
+            });
+            if let Some(index) = snapshots.iter().position(|i| Some(&i.id) == selected.as_ref()) {
+                let item = snapshots[index];
+                ui.label(tag(&format!("Before prompt {}", snapshots.len() - index)));
+                ui.add_enabled_ui(can_restore, |ui| {
+                    ui.horizontal_wrapped(|ui| self.user_actions(ui, t, item, true));
+                });
+            }
+        });
     }
 
     fn changes_footer(&mut self, ui: &mut Ui, files: &[FileChange], committable: &[String]) {
@@ -544,6 +629,12 @@ struct DiffDraft {
     fresh: bool,
 }
 
+fn checkpoints(items: &[Item]) -> Vec<&Item> {
+    items.iter().rev().filter(|item| {
+        item.kind == Kind::User && item.snapshot.is_some() && item.detail != crate::core::STEER_DETAIL && item.detail != crate::core::AUTO_DETAIL
+    }).collect()
+}
+
 fn folded(ui: &Ui, store: egui::Id, dir: &str) -> bool {
     ui.data(|d| d.get_temp(store.with(("folder", dir)))).unwrap_or(false)
 }
@@ -665,6 +756,63 @@ fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_an_agent_reveals_its_saved_checkpoints() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.core.edit(&id, |t| {
+            t.status = Status::Running;
+            let mut prompt = Item::new(Kind::User, "inspect the workspace");
+            prompt.snapshot = Some("tree@123".into());
+            t.items.push(prompt);
+        });
+        app.toggle_agents();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let frame = |app: &mut App, events| {
+            app.hot.clear();
+            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                if app.show_agents {
+                    app.agents_page(ui);
+                } else {
+                    let thread = app.core.lock().thread(app.thread.as_ref().unwrap()).unwrap().clone();
+                    app.review_tools(ui, &thread, ui.id());
+                }
+            });
+        };
+        for target in ["agent-first", "checkpoints", "checkpoint-first"] {
+            frame(&mut app, vec![]);
+            let pos = app.hot[target].center();
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                frame(&mut app, vec![egui::Event::PointerMoved(pos), button]);
+            }
+        }
+        assert_eq!(app.thread, Some(id));
+        assert!(!app.show_agents && app.draft.is_empty());
+    }
+
+    #[test]
+    fn checkpoints_only_offer_saved_user_turns_newest_first() {
+        let mut first = Item::new(Kind::User, "first");
+        first.snapshot = Some("tree@123".into());
+        let mut steer = first.clone();
+        steer.detail = crate::core::STEER_DETAIL.into();
+        let mut automatic = first.clone();
+        automatic.detail = crate::core::AUTO_DETAIL.into();
+        let mut notice = first.clone();
+        notice.kind = Kind::Notice;
+        let mut last = Item::new(Kind::User, "last");
+        last.snapshot = Some("tree@456".into());
+        let items = [first, steer, automatic, notice, Item::new(Kind::User, "unsaved"), last];
+        assert_eq!(checkpoints(&items).iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["last", "first"]);
+        assert!(checkpoints(&[]).is_empty());
+    }
 
     #[test]
     fn terminal_and_changes_follow_the_selected_worktree() {
