@@ -29,6 +29,7 @@ pub(super) struct Diag {
     rss_kb: Arc<Mutex<Option<u64>>>,
     at: Option<Instant>,
     dts: std::collections::VecDeque<f32>,
+    ui_times: std::collections::VecDeque<Duration>,
     copy: Option<Job<String>>,
 }
 
@@ -55,6 +56,19 @@ impl Diag {
             }
             self.dts.push_back(dt);
         }
+    }
+
+    pub(super) fn record_ui(&mut self, elapsed: Duration) {
+        if self.ui_times.len() == 120 {
+            self.ui_times.pop_front();
+        }
+        self.ui_times.push_back(elapsed);
+    }
+
+    fn ui_p95(&self) -> Option<Duration> {
+        let mut samples = self.ui_times.iter().copied().collect::<Vec<_>>();
+        samples.sort_unstable();
+        samples.get((samples.len() * 95).div_ceil(100).checked_sub(1)?).copied()
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -505,7 +519,8 @@ impl App {
             ("Memory", memory),
             ("Threads", format!("{total} total · {loaded} loaded · {running} running")),
             ("Agent processes", format!("{claude} Claude · Codex server {}", if codex { "up" } else { "down" })),
-            ("Frame time", frame),
+            ("Frame interval", frame),
+            ("UI pass · p95", self.diag.ui_p95().map_or_else(|| "Measuring".into(), |d| format!("{:.2} ms", d.as_secs_f64() * 1000.0))),
         ];
         let mut copy = false;
         section(ui, "Diagnostics", |ui| {
@@ -601,6 +616,13 @@ impl App {
                             }
                         },
                     );
+                    setting(ui, false, |ui| label_with_note(ui, "Reduce motion", "Skip transitions and pulsing activity indicators"), |ui| {
+                        let mut reduce_motion = saved.reduce_motion;
+                        if switch(ui, "Reduce motion", &mut reduce_motion) {
+                            let current = self.core.lock().settings.clone();
+                            self.core.save_settings(crate::state::Settings { reduce_motion, ..current });
+                        }
+                    });
                 });
 
                 section(ui, "Replies", |ui| {
@@ -828,6 +850,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_profile_uses_only_recent_passes() {
+        let mut diag = Diag::default();
+        assert_eq!(diag.ui_p95(), None);
+        for ms in (1..=140).rev() {
+            diag.record_ui(Duration::from_millis(ms));
+        }
+        assert_eq!(diag.ui_p95(), Some(Duration::from_millis(114)));
+    }
 
     #[test]
     fn auth_command_quotes_the_executable() {

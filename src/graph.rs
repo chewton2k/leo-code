@@ -1,5 +1,5 @@
 // Blocking file scans: never call from the UI thread.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path};
@@ -497,6 +497,9 @@ impl Index {
         if full {
             self.files.retain(|p, _| live.contains(p.as_str()));
         }
+        if stale.is_empty() {
+            return;
+        }
         // Workers pull one file at a time so a few big files cannot leave the other threads idle.
         let next = AtomicUsize::new(0);
         let fresh: Vec<(String, Entry)> = std::thread::scope(|s| {
@@ -594,17 +597,27 @@ pub fn symbols(root: &str, query: &str, limit: usize) -> Vec<Symbol> {
         return vec![];
     }
     with_index(root, |ix, base| {
-        let mut v: Vec<(u8, bool, &str, &Sym)> = Vec::new();
+        let mut best = BinaryHeap::new();
+        let mut n = String::new();
         for (p, e) in &ix.files {
-            for s in &e.syms {
-                let n = s.name.to_lowercase();
+            for (i, s) in e.syms.iter().enumerate() {
+                if s.name.is_ascii() {
+                    n.clear();
+                    n.push_str(&s.name);
+                    n.make_ascii_lowercase();
+                } else {
+                    n = s.name.to_lowercase();
+                }
                 let rank = if n == q { 0 } else if n.starts_with(&q) { 1 } else if n.contains(&q) { 2 } else if subseq(&n, &q) { 3 } else { continue };
-                v.push((rank, matches!(s.kind, "key" | "heading"), p, s));
+                let key = (rank, matches!(s.kind, "key" | "heading"), s.name.len(), p.len(), p.as_str(), s.line, i);
+                if best.len() < limit {
+                    best.push(key);
+                } else if key < *best.peek().unwrap() {
+                    *best.peek_mut().unwrap() = key;
+                }
             }
         }
-        let k = |a: &(u8, bool, &str, &Sym)| (a.0, a.1, a.3.name.len(), a.2.len(), a.2.to_string(), a.3.line);
-        v.sort_by_cached_key(k);
-        make(base, v.into_iter().take(limit).map(|(_, _, p, s)| (p, s)).collect())
+        make(base, best.into_sorted_vec().into_iter().map(|(.., p, _, i)| (p, &ix.files[p].syms[i])).collect())
     })
 }
 
@@ -1370,6 +1383,61 @@ mod tests {
         let t = Tmp::new(&[("a.yml", "name: x\n"), ("z/b.rs", "fn name() {}\nfn parse_everything_in_the_world() {}\nfn parser() {}\n")]);
         assert_eq!(symbols(t.root(), "name", 2).iter().map(|s| s.kind).collect::<Vec<_>>(), ["fn", "key"]);
         assert_eq!(symbols(t.root(), "pars", 3)[0].name, "parser");
+    }
+
+    fn full_sort_symbols(root: &str, query: &str, limit: usize) -> Vec<Symbol> {
+        let q = query.to_lowercase();
+        with_index(root, |ix, base| {
+            let mut v: Vec<(u8, bool, &str, &Sym)> = Vec::new();
+            for (p, e) in &ix.files {
+                for s in &e.syms {
+                    let n = s.name.to_lowercase();
+                    let rank = if n == q { 0 } else if n.starts_with(&q) { 1 } else if n.contains(&q) { 2 } else if subseq(&n, &q) { 3 } else { continue };
+                    v.push((rank, matches!(s.kind, "key" | "heading"), p, s));
+                }
+            }
+            let k = |a: &(u8, bool, &str, &Sym)| (a.0, a.1, a.3.name.len(), a.2.len(), a.2.to_string(), a.3.line);
+            v.sort_by_cached_key(k);
+            make(base, v.into_iter().take(limit).map(|(_, _, p, s)| (p, s)).collect())
+        })
+    }
+
+    #[test]
+    fn bounded_symbol_search_matches_full_sort_for_every_limit() {
+        let t = Tmp::new(&[
+            ("a.rs", "fn reparse() {}\nfn Parse() {}\nfn parse() {}\nfn Pa_rse() {}\n"),
+            ("z.rs", "fn parse() {}\nfn parser() {}\n"),
+            ("a.yml", "parse: true\n"),
+            ("readme.md", "# Écrire\n"),
+        ]);
+        for q in ["PARSE", "écrire", "missing"] {
+            let expected = full_sort_symbols(t.root(), q, usize::MAX);
+            for limit in 0..=expected.len() + 1 {
+                let got = symbols(t.root(), q, limit);
+                assert_eq!(got.len(), limit.min(expected.len()));
+                for (a, b) in got.iter().zip(&expected) {
+                    assert_eq!((&a.path, a.line, &a.name, a.kind, &a.signature), (&b.path, b.line, &b.name, b.kind, &b.signature));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn time_bounded_symbol_search() {
+        let t = Tmp::new(&[]);
+        for file in 0..32 {
+            let code: String = (0..128).map(|i| format!("fn parse_{file}_{i}() {{}}\n")).collect();
+            t.put(&format!("src/module_{file}.rs"), &code);
+        }
+        assert_eq!(symbols(t.root(), "parse", 10).len(), 10);
+        for (name, search) in [("full sort", full_sort_symbols as fn(&str, &str, usize) -> Vec<Symbol>), ("bounded", symbols)] {
+            let start = Instant::now();
+            for _ in 0..20 {
+                assert_eq!(std::hint::black_box(search(t.root(), "parse", 10)).len(), 10);
+            }
+            eprintln!("{name}, 20 warm queries over 4096 symbols: {:?}", start.elapsed());
+        }
     }
 
     #[test]

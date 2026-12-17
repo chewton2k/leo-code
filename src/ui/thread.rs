@@ -351,7 +351,10 @@ impl App {
                         let tag_width = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), mono(12.0), p().faint).size().x;
                         let model = t.map(|t| {
                             let model = model_label(&self.core.lock(), &t.model);
-                            format!("{model} · {}", effort_label(t.effort.as_deref().unwrap_or("default")))
+                            match t.effort.as_deref() {
+                                None | Some("" | "default") => model,
+                                Some(effort) => format!("{model} · {}", effort_label(effort)),
+                            }
                         });
                         let context = t.map(|t| 100.0 * t.context_tokens as f64 / t.effective_context_window() as f64);
                         let percent = context.map(|pct| format!("{pct:.0}%"));
@@ -366,7 +369,7 @@ impl App {
                         let model_width = model.as_deref().map_or(0.0, |s| tag_width(s) + 13.0 + 2.0 * gap);
                         let usage_width = percent.as_deref().map_or(0.0, |s| 48.0 + tag_width(s) + 2.0 * gap);
                         let swarm_width = swarm.as_deref().map_or(0.0, |s| tag_width(s) + gap) + overlap.as_deref().map_or(0.0, |s| tag_width(s) + gap);
-                        let min_title_width = 140.0;
+                        let min_title_width = 190.0;
                         // Drop usage first, then swarm and overlap, then model.
                         let fits = |used: f32| width - used >= min_title_width;
                         let show_model = fits(model_width);
@@ -388,7 +391,7 @@ impl App {
                                 ui.label(RichText::new(emoji).size(14.0).color(p().muted)).on_hover_text(&t.name);
                             }
                             let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
-                            ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate());
+                            ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate()).on_hover_text(title);
                         });
                         if let (Some(t), Some(model)) = (t, model.filter(|_| show_model)) {
                             ui.add(provider_logo(t.provider, 13.0)).on_hover_text(t.provider.name());
@@ -538,7 +541,7 @@ impl App {
                     let row = ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            Frame::new().fill(p().tint).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                            Frame::new().fill(p().prompt).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                                 let steered = item.detail == crate::core::STEER_DETAIL;
                                 let label = RichText::new("sent mid-turn").font(mono(11.0)).color(p().faint);
                                 let label_width = if steered { ui.painter().layout_no_wrap("sent mid-turn".into(), mono(11.0), p().faint).size().x } else { 0.0 };
@@ -590,9 +593,8 @@ impl App {
                         ui.visuals_mut().widgets.noninteractive.fg_stroke.color = ink;
                         ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, p().line);
                         ui.visuals_mut().code_bg_color = p().code_bg;
-                        // The agents speak in the serif, as Felix does in leo notes.
-                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(16.5));
-                        ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(20.0));
+                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(15.5));
+                        ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(19.0));
                         let markdown = egui::ScrollArea::horizontal().id_salt(&item.id).min_scrolled_width(0.0).show(ui, |ui| {
                             ui.set_max_width((ui.available_width() - 32.0).max(0.0));
                             // CommonMark centres its copy button at (right - icon_width / 2 - pad.x, top + 2 * pad.y): 8 pt inside the block corner.
@@ -609,18 +611,21 @@ impl App {
                     );
                 }
                 Kind::Tool => {
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     let open = run.len() < 3 || {
-                        let key = format!("tools:{}", item.id);
-                        let caret = if self.expanded.contains(&key) { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+                        let key = format!("tools:{}:{}", self.details, item.id);
+                        let caret = if self.expanded.contains(&key) != self.details { icon::CARET_DOWN } else { icon::CARET_RIGHT };
                         let button = egui::Button::new((
                             ico(caret).color(p().muted),
-                            RichText::new(activity_summary(t.provider, run)).font(mono(12.0)).color(p().muted).atom_shrink(true),
+                            RichText::new(activity_summary(t.provider, run)).font(medium(13.0)).color(p().text).atom_shrink(true),
                         ))
                         .frame(false)
                         .truncate();
-                        self.toggle_expanded(&key, ui.add(button).clicked())
+                        let response = ui.add(button);
+                        self.hot.entry("tool-group-first").or_insert(response.rect);
+                        self.toggle_expanded(&key, response.clicked()) != self.details
                     };
-                    if open || self.details {
+                    if open {
                         for (k, item) in run.iter().enumerate() {
                             self.tool_row(ui, t.provider, item, first + k < known);
                         }
@@ -642,6 +647,19 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
                     });
                 }
+                Kind::Notice if item.text.starts_with(crate::core::UNDONE) || item.text.starts_with("Redone: files are back") => {
+                    let undone = item.text.starts_with(crate::core::UNDONE);
+                    let summary = if undone { "Files restored. The conversation is unchanged." } else { "Redo complete. Files are back to their pre-undo state." };
+                    ui.add(egui::Label::new(RichText::new(summary).color(p().muted)).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        if undone && !item.detail.is_empty() && t.items.last().is_some_and(|l| l.id == item.id) && self.core.can_undo(&t.id) {
+                            self.redo_button(ui, &t.id, &item.id);
+                        }
+                        if ui.small_button("Copy recovery details").on_hover_text(&item.text).clicked() {
+                            ui.ctx().copy_text(item.text.clone());
+                        }
+                    });
+                }
                 Kind::Notice => {
                     let ink = arrive(ui, item, p().muted, old);
                     ui.horizontal_top(|ui| {
@@ -649,9 +667,6 @@ impl App {
                             ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
                         }
                         ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
-                        if item.text.starts_with(crate::core::UNDONE) && !item.detail.is_empty() && t.items.last().is_some_and(|l| l.id == item.id) && self.core.can_undo(&t.id) {
-                            self.redo_button(ui, &t.id, &item.id);
-                        }
                     });
                 }
                 Kind::Child { thread } => self.child_card(ui, item, thread),
@@ -699,8 +714,8 @@ impl App {
     }
 
     /// Fork and undo for a person's message. Undo counts the files first and runs on a second click.
-    fn user_actions(&mut self, ui: &mut Ui, t: &Thread, item: &Item, hovered: bool) {
-        let ask_id = egui::Id::new(("undo-ask", &item.id));
+    pub(super) fn user_actions(&mut self, ui: &mut Ui, t: &Thread, item: &Item, hovered: bool) {
+        let ask_id = ui.make_persistent_id(("undo-ask", &item.id));
         let now = ui.input(|i| i.time);
         let mut ask = ui.data(|d| d.get_temp::<UndoAsk>(ask_id)).filter(|(_, at)| at.is_none_or(|at| now - at < 8.0));
         if !hovered && ask.is_none() {
@@ -723,11 +738,19 @@ impl App {
                 ui.data_mut(|d| d.insert_temp(ask_id, started));
             }
             let label = match (&ask, &counted) {
-                (Some(_), Some(Ok(n))) => format!("Undo {n} files? Click again"),
+                (Some(_), Some(Ok(n))) => format!("Confirm undo · {n} file{}", if *n == 1 { "" } else { "s" }),
                 (Some(_), _) => "Counting files…".to_string(),
                 (None, _) => "Undo to here".to_string(),
             };
-            if ui.add(button(&label)).clicked() {
+            let undo = if matches!(counted, Some(Ok(_))) {
+                ui.add(egui::Button::new(RichText::new(label).color(p().danger)))
+            } else {
+                ui.add(button(&label))
+            };
+            if undo.enabled() && ui.is_rect_visible(undo.rect) {
+                self.hot.insert(if matches!(counted, Some(Ok(_))) { "confirm-undo" } else { "undo" }, undo.rect);
+            }
+            if undo.clicked() {
                 let (core, thread, id) = (self.core.clone(), t.id.clone(), item.id.clone());
                 match (&ask, &counted) {
                     (Some(_), Some(Ok(_))) => {
@@ -746,21 +769,24 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_secs_f64((8.0 - (now - at)).max(0.0)));
             }
         }
-        if ui.add(button("Fork")).clicked()
+        if ui.add_enabled(!t.worktree_pending, button("Fork")).on_disabled_hover_text("Waiting for the worktree").clicked()
             && let Some(id) = self.core.fork(&t.id, &item.id)
         {
             self.thread = Some(id);
+            self.sync_draft();
             self.recall(&item.text);
         }
     }
 
     /// Redo on the last undo notice; the second click within 8 seconds runs it.
-    fn redo_button(&self, ui: &mut Ui, thread: &str, item: &str) {
+    fn redo_button(&mut self, ui: &mut Ui, thread: &str, item: &str) {
         let ask = egui::Id::new(("redo-ask", item));
         let now = ui.input(|i| i.time);
         let armed = ui.data(|d| d.get_temp::<f64>(ask)).filter(|at| now - at < 8.0);
-        let label = if armed.is_some() { "Redo? Click again" } else { "Redo" };
-        if ui.add(egui::Button::new(RichText::new(label).font(mono(12.0)).color(p().muted)).frame(false)).clicked() {
+        let label = if armed.is_some() { "Confirm redo" } else { "Redo" };
+        let redo = ui.button(label);
+        self.hot.insert(if armed.is_some() { "confirm-redo" } else { "redo" }, redo.rect);
+        if redo.clicked() {
             if armed.is_some() {
                 ui.data_mut(|d| d.remove_temp::<f64>(ask));
                 let (core, thread, item) = (self.core.clone(), thread.to_string(), item.to_string());
@@ -786,27 +812,35 @@ impl App {
     }
 
     fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item, old: bool) {
-        let ink = arrive(ui, item, p().faint, old);
-        let color = if tool_failed(provider, item) { p().bad } else { ink };
-        let title = RichText::new(item.text.lines().next().unwrap_or("")).font(mono(12.0)).color(ink);
+        let key = format!("tool:{}:{}", self.details, item.id);
+        let open = self.expanded.contains(&key) != self.details;
+        let ink = arrive(ui, item, p().muted, old);
+        let color = if tool_failed(provider, item) { p().bad } else { p().muted };
+        let title = if open { &item.text } else { item.text.lines().next().unwrap_or("") };
+        let title = RichText::new(title).font(mono(12.5)).color(ink);
+        let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
         // egui otherwise applies truncation to the leading icon, which is also text.
-        let button = egui::Button::new((ico(tool_icon(&item.text)).color(color), title.atom_shrink(true)))
-            .frame(false)
-            .truncate();
-        let has_detail = !item.detail.is_empty() || !item.diff.is_empty();
+        let glyph = tool_icon(&item.text);
+        let button = egui::Button::new((ico(caret).color(color), ico(glyph).color(color), title.atom_shrink(true))).frame(false);
+        let resp = ui.add(if open { button.wrap() } else { button.truncate() });
+        if glyph == icon::TERMINAL {
+            self.hot.entry(if open { "command-open" } else { "command-closed" }).or_insert(resp.rect);
+        }
+        self.toggle_expanded(&key, resp.clicked());
         // With a diff the input JSON is redundant; the output follows it after a blank line.
         let output = if item.diff.is_empty() { item.detail.as_str() } else { item.detail.split_once("\n\n").map_or("", |(_, out)| out) };
         let path = tool_path(&item.text);
-        // A context menu needs a click sense, even on rows without detail.
-        let button = if has_detail || path.is_some() { button } else { button.sense(Sense::hover()) };
-        let resp = ui.add(button);
-        // Details flips the default, so a click still collapses a row.
-        let open = self.toggle_expanded(&item.id, resp.clicked()) != self.details;
         if let Some(path) = path {
             resp.context_menu(|ui| {
                 menu_rows(ui);
-                let root = self.project.as_ref().and_then(|id| self.core.lock().project(id).map(|pr| pr.path.clone())).unwrap_or_default();
-                let abs = if path.starts_with('/') { path } else { format!("{root}/{path}") };
+                let abs = if path.starts_with('/') {
+                    path
+                } else if let Some(root) = self.git_dir() {
+                    format!("{root}/{path}")
+                } else {
+                    ui.label("Worktree unavailable");
+                    return;
+                };
                 if ui.button("Copy path").clicked() {
                     ui.ctx().copy_text(abs.clone());
                     ui.close();
@@ -820,12 +854,19 @@ impl App {
                 }
             });
         }
-        if open && has_detail {
+        if open && item.diff.is_empty() && output.is_empty() {
+            if ui.button("Copy tool call").clicked() {
+                ui.ctx().copy_text(item.text.clone());
+            }
+        } else if open {
             Frame::new().fill(p().code_bg).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 const DIFF_ROWS: usize = 120;
+                let diff_key = format!("tool-diff:{}", item.id);
+                let full_diff = self.expanded.contains(&diff_key);
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    for line in item.diff.lines().take(DIFF_ROWS) {
+                    for line in item.diff.lines().take(if full_diff { usize::MAX } else { DIFF_ROWS }) {
                         let (fg, bg) = super::changes::diff_colors(line);
                         Frame::new().fill(bg).show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -834,7 +875,8 @@ impl App {
                     }
                 });
                 if let Some(more) = item.diff.lines().count().checked_sub(DIFF_ROWS).filter(|m| *m > 0) {
-                    ui.label(tag(&format!("{more} more lines")));
+                    let label = if full_diff { "Show less".into() } else { format!("Show {more} more lines") };
+                    self.toggle_expanded(&diff_key, ui.button(label).clicked());
                 }
                 if output.is_empty() {
                     return;
@@ -848,7 +890,7 @@ impl App {
                 let galley = ui.painter().layout_job(job);
                 let elided = galley.elided;
                 ui.add(egui::Label::new(galley));
-                if (show_all || elided) && ui.small_button(if show_all { "Show less" } else { "Show all" }).clicked() {
+                if (show_all || elided) && ui.button(if show_all { "Show less" } else { "Show all" }).clicked() {
                     self.toggle_expanded(&key, true);
                     ui.ctx().request_repaint();
                 }
@@ -1300,18 +1342,20 @@ impl RowHeights {
     }
 }
 
-/// Fades a new item from muted ink to its resting colour over 600 ms.
 fn arrive(ui: &Ui, item: &Item, to: Color32, old: bool) -> Color32 {
+    if ui.style().animation_time == 0.0 {
+        return to;
+    }
     let now = ui.input(|i| i.time);
     let open = ui.data(|d| d.get_temp::<f64>(egui::Id::new("arrive-open"))).unwrap_or(f64::MAX);
     let id = ui.make_persistent_id(("arrive", &item.id));
     let seen = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || if old || now <= open + 0.1 { f64::NEG_INFINITY } else { now }));
-    let t = ((now - seen) / 0.6) as f32;
+    let t = ((now - seen) / 0.20) as f32;
     if t >= 1.0 {
         return to;
     }
     ui.ctx().request_repaint();
-    p().faint.lerp_to_gamma(to, t)
+    p().muted.lerp_to_gamma(to, egui::emath::easing::cubic_out(t))
 }
 
 /// The file a Read, Edit or Write row names, if its summary holds one.
@@ -1441,6 +1485,33 @@ mod tests {
             }).expect("command, message and attachment icon should be drawn");
             assert_eq!(shape.galley.elided, elided);
             assert!(clip.expand(1.0).contains_rect(shape.galley.rect.translate(shape.pos.to_vec2())));
+        }
+
+        app.details = true;
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(320.0);
+            app.tool_row(ui, thread.provider, &thread.items[0], true);
+        });
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.text() == command && !t.galley.elided
+                && t.galley.rows.len() > 1 && t.galley.rect.width() <= 320.0)));
+    }
+
+    #[test]
+    fn expanded_diff_reveals_lines_after_the_preview() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.details = true;
+        let mut tool = Item::new(Kind::Tool, "Edit lib.rs");
+        tool.diff = "+line\n".repeat(120) + "+last";
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for expected in [false, true, false] {
+            let output = ctx.run_ui(Default::default(), |ui| app.tool_row(ui, Provider::Claude, &tool, true));
+            assert_eq!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "+last")), expected);
+            app.toggle_expanded(&format!("tool-diff:{}", tool.id), true);
         }
     }
 

@@ -1327,6 +1327,7 @@ mod tests {
             model: "haiku".into(),
             effort: Some("medium".into()),
             cwd: None,
+            worktree_pending: false,
             tier: None,
             status: Status::Idle,
             session: Some("s".into()),

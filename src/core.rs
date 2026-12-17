@@ -698,6 +698,7 @@ impl Core {
     }
 
     /// How many `event` lines today's and yesterday's logs hold.
+    #[cfg(test)]
     pub fn event_count(&self, event: &str) -> usize {
         self.store.flush();
         let text = self.store.read_logs(2);
@@ -801,6 +802,7 @@ impl Core {
                 model: model.to_string(),
                 effort: None,
                 cwd: None,
+                worktree_pending: false,
                 tier: None,
                 status: Status::Idle,
                 session: None,
@@ -1211,7 +1213,10 @@ impl Core {
     /// Record the steer in a running thread's transcript; `None` when the thread is not mid-turn.
     fn begin_steer(&self, thread: &str, text: &str) -> Result<Option<(Provider, u64, String)>, String> {
         self.update(|st| -> Result<_, String> {
-            st.thread(thread).ok_or("thread is gone")?;
+            let t = st.thread(thread).ok_or("thread is gone")?;
+            if t.worktree_pending {
+                return Ok(None);
+            }
             let Some(t) = st.thread_mut_if(thread, |t| matches!(t.status, Status::Running | Status::WaitingApproval)) else {
                 return Ok(None);
             };
@@ -1508,9 +1513,42 @@ impl Core {
         })
     }
 
+    fn prepare_worktree(&self, thread: &str, turn: u64) -> bool {
+        let (repo, name) = {
+            let st = self.lock();
+            let Some(t) = st.thread(thread).filter(|t| t.turn == turn && t.status == Status::Running) else { return false };
+            if !t.worktree_pending {
+                return true;
+            }
+            let Some(project) = st.project(&t.project) else { return false };
+            let name = worktree_name(&t.name, thread);
+            (project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") })
+        };
+        let path = match crate::git::add_worktree(&repo, &name) {
+            Ok((path, _)) => path,
+            Err(error) => {
+                self.finish_turn(thread, turn, TurnEnd::Failed(format!("Could not create worktree. Fix the Git error and retry.\n{error}")));
+                return false;
+            }
+        };
+        self.update(|st| {
+            let Some(t) = st.thread_mut_if(thread, |t| t.worktree_pending && t.turn == turn) else {
+                return false;
+            };
+            t.cwd = Some(path);
+            t.worktree_pending = false;
+            let launch = t.status == Status::Running;
+            self.store.save_meta(st);
+            launch
+        })
+    }
+
     pub(crate) fn launch_turn(self: &Arc<Self>, thread: &str, (provider, turn, text, images): TurnStart) {
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
+            if !core.prepare_worktree(&id, turn) {
+                return;
+            }
             let compact = core.compacting.lock().unwrap().get(&id) == Some(&turn);
             if !compact {
                 core.snapshot_turn(&id, turn);
@@ -1667,7 +1705,7 @@ impl Core {
             self.ensure_loaded(thread);
         }
         let st = self.lock();
-        let Some(t) = st.thread(thread) else { return };
+        let Some(t) = st.thread(thread).filter(|t| !t.worktree_pending) else { return };
         let dir = thread_dir(&st, t);
         let base = last_request(&t.items).and_then(|i| i.snapshot.as_deref()).and_then(|s| s.split('@').next()).map(str::to_owned);
         drop(st);
@@ -1698,6 +1736,9 @@ impl Core {
         let (project, provider, model, effort, cwd, carried) = {
             let st = self.lock();
             let t = st.thread(thread)?;
+            if t.worktree_pending {
+                return None;
+            }
             let mut before = t.clone();
             if let Some(item) = upto {
                 before.items.truncate(t.items.iter().position(|i| i.id == item)?);
@@ -2319,7 +2360,7 @@ impl Core {
             };
             // A failed compaction must not swallow the user's message waiting in the queue.
             let end = match end {
-                TurnEnd::Failed(why) | TurnEnd::SendFailed(why) if compacted => {
+                TurnEnd::Failed(why) | TurnEnd::SendFailed(why) if compacted && !t.worktree_pending => {
                     t.items.push(Item::new(Kind::Notice, format!("Compaction failed: {why}")));
                     TurnEnd::Completed(None)
                 }
@@ -2793,6 +2834,12 @@ fn codex_for_tier(tier: &str, live: &[String; 3], listed: &[(String, String)]) -
     let model = crate::mcp::tier_model(tier, live[pick].clone(), listed);
     let (_, _, effort) = crate::mcp::route(tier, Some(Provider::Codex), &model).expect("known tier");
     (model, effort)
+}
+
+/// `fox-1a2b` from the thread's animal name and id: a readable, unique branch name.
+fn worktree_name(name: &str, id: &str) -> String {
+    let word: String = name.split_whitespace().last().unwrap_or("thread").chars().filter(char::is_ascii_alphanumeric).collect();
+    format!("{}-{}", if word.is_empty() { "thread" } else { &word }, &id[..id.len().min(4)])
 }
 
 fn start_turn(t: &mut Thread, text: String) -> TurnStart {
@@ -5033,6 +5080,71 @@ pub(crate) mod tests {
         assert!(carried.contains("first request") && carried.contains("first reply") && !carried.contains("second"));
         assert_eq!((f.project.as_str(), f.provider, f.model.as_str(), f.effort.as_deref()), (t.project.as_str(), t.provider, t.model.as_str(), Some("high")));
         assert!(f.parent.is_none() && f.items.is_empty() && !f.scout);
+    }
+
+    #[test]
+    fn worktree_names_are_branch_safe() {
+        assert_eq!(worktree_name("🦊 fox", "1a2b3c"), "fox-1a2b");
+        assert_eq!(worktree_name("🐝", "9f"), "thread-9f");
+    }
+
+    #[test]
+    fn worktree_failure_preserves_the_request_and_queue_across_restart() {
+        let dir = TestDir::new();
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        std::fs::write(repo.join(".leo"), "blocked").unwrap();
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let project = core.open_project(repo.to_str().unwrap());
+        let id = core.new_thread(&project, Provider::Codex, "default", None);
+        core.edit(&id, |t| t.worktree_pending = true);
+        let (_, turn, ..) = core.prepare_send(&id, "implement", vec!["screen.png".into()]).unwrap();
+        core.steer(&id, "review").unwrap();
+        assert!(!core.prepare_worktree(&id, turn));
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Failed);
+        drop(core);
+
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        core.ensure_loaded(&id);
+        let request = {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert!(t.worktree_pending && t.cwd.is_none() && t.resume_at.is_none());
+            assert_eq!(t.queue, ["review"]);
+            assert!(t.items.last().unwrap().text.contains("Could not create worktree"));
+            last_request(&t.items).unwrap().clone()
+        };
+        assert_eq!(request.text, "implement");
+        assert_eq!(request.attachments, ["screen.png"]);
+        std::fs::remove_file(repo.join(".leo")).unwrap();
+        let (_, retry, ..) = core.prepare_send(&id, &request.text, request.attachments).unwrap();
+        assert!(!core.prepare_worktree(&id, turn));
+        core.edit(&id, |t| t.status = Status::Stopping);
+        assert!(!core.prepare_worktree(&id, retry));
+        core.edit(&id, |t| t.status = Status::Running);
+        assert!(core.prepare_worktree(&id, retry), "{:?}", core.lock().thread(&id).unwrap().final_text);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(!t.worktree_pending);
+        assert!(std::path::Path::new(t.cwd.as_ref().unwrap()).starts_with(repo.join(".leo/worktrees")));
+        assert_eq!(t.queue, ["review"]);
+    }
+
+    #[test]
+    fn pending_worktree_cannot_branch_into_the_main_checkout() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.worktree_pending = true);
+        assert!(core.side_thread(&id, "where?").is_none());
+        let (_, turn, ..) = core.prepare_send(&id, "/compact", vec![]).unwrap();
+        core.prepare_send(&id, "next", vec![]);
+        assert!(core.finish_turn(&id, turn, TurnEnd::Failed("worktree failed".into())).is_none());
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.status, Status::Failed);
+        assert_eq!(t.queue, ["next"]);
     }
 
     #[test]

@@ -1743,6 +1743,7 @@ mod tests {
             model: "default".into(),
             effort: None,
             cwd: None,
+            worktree_pending: false,
             tier: None,
             status: Status::Idle,
             session: None,

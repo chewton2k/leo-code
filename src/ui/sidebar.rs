@@ -230,6 +230,7 @@ impl App {
                 let agents = row(ui, "Agents", self.show_agents, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(p().faint)));
                     ui.label(RichText::new("Agents").color(if self.show_agents { p().text } else { p().muted }));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⇧⌘A"));
                 });
                 self.hot.insert("agents", agents.rect);
                 if agents.clicked() {
@@ -559,8 +560,9 @@ impl App {
     }
 
     fn thread_group(&mut self, ui: &mut Ui, threads: &[&Thread]) {
+        let children = if threads.iter().any(|t| t.parent.is_some()) { threads } else { &[] };
         for t in threads.iter().rev().filter(|t| t.parent.as_deref().is_none_or(|id| !threads.iter().any(|parent| parent.id == id))) {
-            self.thread_row(ui, t, threads, 0, false);
+            self.thread_row(ui, t, children, 0, false);
         }
     }
 
@@ -598,6 +600,9 @@ impl App {
             None => t.title.clone(),
         };
         let resp = row(ui, &row_label, selected, indent, |ui| {
+            if draft.is_none() && !ui.is_rect_visible(ui.max_rect()) {
+                return;
+            }
             let mark = if let Some((glyph, status)) = worker_result {
                 ui.label(ico(glyph).size(12.0).color(if unread { p().text } else { p().muted }))
                     .on_hover_text(format!("{status} · {}", t.name))

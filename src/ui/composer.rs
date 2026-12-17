@@ -41,7 +41,18 @@ fn paste_chip(text: &str, taken: &HashMap<String, String>) -> String {
 
 /// The draft as sent: every chip replaced by the text that was pasted.
 pub(super) fn expand_pastes(text: &str, pastes: &HashMap<String, String>) -> String {
-    pastes.iter().fold(text.to_string(), |text, (chip, full)| text.replace(chip.as_str(), full))
+    let mut result = String::with_capacity(text.len());
+    for part in text.split_inclusive(']') {
+        if let Some(at) = part.rfind("[Pasted ")
+            && let Some(full) = pastes.get(&part[at..])
+        {
+            result.push_str(&part[..at]);
+            result.push_str(full);
+        } else {
+            result.push_str(part);
+        }
+    }
+    result
 }
 
 pub(super) fn draft_id() -> egui::Id {
@@ -174,7 +185,7 @@ fn skill_rows(list: &[skills::Skill], q: &str) -> Vec<Hit> {
         .collect()
 }
 
-fn file_rows(list: &[String], q: &str) -> Vec<Hit> {
+pub(super) fn matching_files<'a>(list: &'a [String], q: &str, limit: usize) -> impl Iterator<Item = &'a str> {
     let mut v: Vec<(u8, &String)> = list
         .iter()
         .filter_map(|f| {
@@ -182,17 +193,25 @@ fn file_rows(list: &[String], q: &str) -> Vec<Hit> {
             Some((skills::rank(name, q).or_else(|| skills::rank(f, q).map(|r| r + 3))?, f))
         })
         .collect();
-    v.sort_by_key(|(r, f)| (*r, f.len()));
-    v.into_iter()
-        .take(MENU_ROWS)
-        .map(|(_, f)| {
+    let key = |(rank, path): &(u8, &String)| (*rank, path.len());
+    if v.len() > limit {
+        v.select_nth_unstable_by(limit, |a, b| key(a).cmp(&key(b)).then_with(|| a.1.cmp(b.1)));
+        v.truncate(limit);
+    }
+    v.sort_unstable_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.1.cmp(b.1)));
+    v.into_iter().map(|(_, f)| f.as_str())
+}
+
+fn file_rows(list: &[String], q: &str) -> Vec<Hit> {
+    matching_files(list, q, MENU_ROWS)
+        .map(|f| {
             let (dir, name) = f.rsplit_once('/').unwrap_or(("", f));
             Hit { name: name.into(), hint: dir.into(), tag: "", insert: file_reference(f) }
         })
         .collect()
 }
 
-fn file_reference(path: &str) -> String {
+pub(super) fn file_reference(path: &str) -> String {
     if path.chars().any(char::is_whitespace) {
         // Both providers receive the full path as text when an @ mention would split it.
         format!("{} ", serde_json::Value::String(path.to_owned()))
@@ -447,7 +466,8 @@ impl App {
                 ui.set_width(ui.available_width());
                 edit_id = draft_id();
                 if let Some(owner) = self.draft_key() {
-                    ui.data_mut(|d| d.insert_temp(edit_id, owner.to_owned()));
+                    edit_id = draft_id().with(owner);
+                    ui.data_mut(|d| d.insert_temp(draft_id(), owner.to_owned()));
                 }
                 // Ordinary typing can return to an unfocused draft without taking Escape from the app.
                 let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
@@ -549,7 +569,7 @@ impl App {
                             self.stop_prompt(t, &stop, !stopping && stop_shortcut);
                             keycap(ui, "esc");
                             if !has_draft {
-                                ui.add(egui::Button::new(RichText::new("Queue").color(p().muted)).fill(p().tint).sense(Sense::hover()));
+                                ui.add_enabled(false, primary_button("Queue"));
                             } else {
                                 if !has_images && ui.button("Send now").on_hover_text("Delivered after the agent's current step").clicked() {
                                     self.steer();
@@ -560,14 +580,14 @@ impl App {
                             }
                         } else {
                             if !has_draft || t.is_some_and(|t| !t.loaded) {
-                                ui.add(egui::Button::new(RichText::new("Send").color(p().muted)).fill(p().tint).sense(Sense::hover()));
+                                ui.add_enabled(false, primary_button("Send"));
                             } else if ui.add(primary_button("Send")).clicked() {
                                 self.send();
                             }
                             keycap(ui, "⌘↵");
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let attach = ui.add(egui::Button::new(ico(icon::PAPERCLIP)).frame(false)).on_hover_text("Attach files or images");
+                            let attach = ui.add(egui::Button::new(ico(icon::PAPERCLIP)).frame_when_inactive(false).min_size(egui::vec2(28.0, 28.0))).on_hover_text("Attach files or images");
                             attach.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Attach files or images"));
                             if attach.clicked()
                                 && let Some(paths) = rfd::FileDialog::new().set_title("Attach files or images").pick_files()
@@ -956,6 +976,9 @@ mod tests {
         let draft = format!("see {first} and {second}");
         assert_eq!(expand_pastes(&draft, &pastes), format!("see {big} and {}", "x".repeat(2500)));
         assert_eq!(expand_pastes("[Pasted 1,234 line", &pastes), "[Pasted 1,234 line");
+        pastes.insert(first.clone(), second.clone());
+        pastes.insert(second.clone(), first.clone());
+        assert_eq!(expand_pastes(&draft, &pastes), format!("see {second} and {first}"));
     }
 
     #[test]

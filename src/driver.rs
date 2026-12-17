@@ -29,6 +29,8 @@ pub enum Step {
     Sleep(f64),
     Shot(String),
     Expect(String),
+    ExpectDraft(String),
+    ExpectDraftExact(String),
     ExpectThreads(usize),
     ExpectChildren(usize),
     ExpectStatus(String),
@@ -65,7 +67,7 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
                 match parts.as_slice() {
                     ["children", n, s] => Step::Wait("children".into(), n.parse().map_err(|_| bad())?, s.parse().map_err(|_| bad())?),
-                    [what @ ("idle" | "settled" | "approval" | "busy" | "stopping"), s] => Step::Wait((*what).into(), 0, s.parse().map_err(|_| bad())?),
+                    [what @ ("idle" | "settled" | "approval" | "busy" | "stopping" | "results"), s] => Step::Wait((*what).into(), 0, s.parse().map_err(|_| bad())?),
                     _ => return Err(bad()),
                 }
             }
@@ -73,6 +75,8 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
             "allow-until-idle" => Step::AllowUntilIdle(rest.parse().map_err(|_| bad())?),
             "shot" => Step::Shot(rest.into()),
             "expect" => Step::Expect(rest.into()),
+            "expect-draft" if !rest.is_empty() => Step::ExpectDraft(rest.into()),
+            "expect-draft-exact" => Step::ExpectDraftExact(rest.replace("\\n", "\n")),
             "expect-threads" => Step::ExpectThreads(rest.parse().map_err(|_| bad())?),
             "expect-children" => Step::ExpectChildren(rest.parse().map_err(|_| bad())?),
             "expect-status" => match rest {
@@ -127,6 +131,7 @@ fn key(s: &str) -> Option<(Key, Modifiers)> {
 pub trait Host {
     fn open_dir(&mut self, dir: &str);
     fn set_provider(&mut self, provider: &str, model: &str) -> bool;
+    fn draft(&self) -> &str;
     fn set_commit_message(&mut self, text: &str);
     fn hot(&self) -> &HashMap<&'static str, Rect>;
     /// (selected thread status as text, its live child count, total threads)
@@ -207,6 +212,9 @@ impl Driver {
         if self.done {
             return;
         }
+        raw.events.clear();
+        raw.modifiers = Modifiers::NONE;
+        raw.focused = true;
         if let Some(pos) = self.pending_release.take() {
             raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
             return;
@@ -283,6 +291,7 @@ impl Driver {
                     "approval" => status == "waiting",
                     "busy" => status == "running" || status == "waiting",
                     "stopping" => status == "stopping",
+                    "results" => host.hot().contains_key("palette-first"),
                     "children" => children >= *n,
                     _ => true,
                 };
@@ -352,6 +361,12 @@ impl Driver {
                 };
                 self.log(&step, &result);
             }
+            Step::ExpectDraft(text) => {
+                self.log(&step, if host.draft().contains(text) { "ok" } else { "FAIL draft missing expected text" });
+            }
+            Step::ExpectDraftExact(text) => {
+                self.log(&step, if host.draft() == text { "ok" } else { "FAIL draft differs" });
+            }
             Step::ExpectThreads(n) => {
                 let (_, _, total) = host.observe();
                 self.log(&step, &if total >= *n { format!("ok ({total})") } else { format!("FAIL {total} threads") });
@@ -413,5 +428,116 @@ mod tests {
         assert!(parse("expect-children many").is_err());
         assert_eq!(parse("select Create a.py").unwrap(), vec![Step::Select("Create a.py".into())]);
         assert!(parse("select").is_err());
+        assert!(parse("expect-draft").is_err());
+        assert_eq!(parse("expect-draft @src/app.rs").unwrap(), [Step::ExpectDraft("@src/app.rs".into())]);
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore]
+fn native_checkpoint_round_trip() {
+    use crate::core::{Core, tests::TestDir};
+    use crate::state::*;
+    use crate::store::Store;
+    use std::process::Command;
+    let temp = TestDir::new();
+    let repo = temp.0.join("workspace");
+    let data = temp.0.join("data");
+    std::fs::create_dir_all(&repo).unwrap();
+    let file = repo.join("lib.rs");
+    std::fs::write(&file, "before\n").unwrap();
+    for args in [&["init", "-q"][..], &["add", "lib.rs"], &["commit", "-qm", "initial"]] {
+        assert!(Command::new("git").current_dir(&repo).args(["-c", "user.name=test", "-c", "user.email=test@example.org"]).args(args).status().unwrap().success());
+    }
+    let root = repo.to_str().unwrap();
+    let tree = crate::git::snapshot(root, std::time::Duration::from_secs(10)).unwrap();
+    std::fs::write(&file, "after\n").unwrap();
+    let core = Core::new(Store::open(data.clone()), || {});
+    let project = core.open_project(root);
+    for title in ["Audit keyboard navigation", "Check retry behavior", "Update workspace search"] {
+        let id = core.new_thread(&project, Provider::Codex, "default", None);
+        core.edit(&id, |t| {
+            t.title = title.into();
+            t.turn = 1;
+            t.final_text = Some("The command palette now keeps the selected result in view as you move through the list with the arrow keys.".into());
+            let mut prompt = Item::new(Kind::User, title);
+            prompt.snapshot = Some(tree.clone());
+            t.items.push(prompt);
+            for (name, result) in [
+                ("Read src/ui/mod.rs", "Keyboard shortcuts"),
+                (
+                    "$ cargo test --locked ui::palette -- --test-threads=2",
+                    "running 2 tests\ntest palette_search ... ok\ntest keyboard_selection ... ok",
+                ),
+                ("Read src/ui/palette.rs", "Command palette"),
+            ] {
+                let mut tool = Item::new(Kind::Tool, name);
+                tool.detail = result.into();
+                t.items.push(tool);
+            }
+            t.items.push(Item::new(Kind::Assistant, t.final_text.as_ref().unwrap()));
+            t.touched_paths.push("lib.rs".into());
+        });
+    }
+    drop(core);
+    let script = temp.file("restore", b"sleep 0.4
+key cmd+shift+a
+shot dashboard
+click agent-first
+sleep 0.4
+shot chat
+type Preserve keyboard focus
+expect-draft-exact Preserve keyboard focus
+key cmd+t
+type retry
+key enter
+sleep 0.2
+expect-draft-exact
+type Check backoff
+expect-draft-exact Check backoff
+key cmd+t
+type Audit
+shot switcher
+key enter
+sleep 0.3
+expect-draft-exact Preserve keyboard focus
+click tool-group-first
+click command-closed
+sleep 0.3
+shot tools
+click command-open
+click tool-group-first
+key ctrl+o
+click tool-group-first
+click tool-group-first
+click command-open
+key ctrl+o
+key cmd+d
+click checkpoints
+click checkpoint-first
+shot checkpoint
+click undo
+shot confirmation
+expect grep -qx after lib.rs
+click confirm-undo
+sleep 0.6
+expect grep -qx before lib.rs
+expect-draft-exact Audit keyboard navigation\\n\\nPreserve keyboard focus
+key cmd+d
+shot restored
+click redo
+click confirm-redo
+sleep 0.6
+expect grep -qx after lib.rs
+quit
+");
+    let out = std::env::var_os("LEO_REPORT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| temp.0.join("report"));
+    assert!(!out.join("report.md").exists());
+    let status = Command::new("python3").args(["-c", "import subprocess; subprocess.run(['target/debug/leo-code'], check=True, timeout=60)"])
+        .env("LEO_NO_UPDATE", "1").env("LEO_DATA_DIR", data).env("LEO_SCRIPT", script).env("LEO_REPORT_DIR", &out).status().unwrap();
+    assert!(status.success());
+    let report = std::fs::read_to_string(out.join("report.md")).unwrap();
+    assert!(report.contains("steps, 0 failed,"), "{report}");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "after\n");
 }
