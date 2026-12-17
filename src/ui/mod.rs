@@ -107,7 +107,7 @@ pub struct App {
     details: bool,
     draft: String,
     /// Unsent drafts keyed by thread, or by project for a new thread.
-    drafts: HashMap<Option<String>, String>,
+    drafts: HashMap<Option<String>, (String, HashMap<String, String>)>,
     draft_owner: Option<String>,
     /// Large pastes shown as chips in the draft, chip text to full text; expanded on send.
     pastes: HashMap<String, String>,
@@ -324,17 +324,18 @@ impl App {
         }
         let owner = self.draft_key().map(str::to_owned);
         let text = std::mem::take(&mut self.draft);
+        let pastes = std::mem::take(&mut self.pastes);
         if !text.is_empty() {
-            self.drafts.insert(self.draft_owner.take(), text);
+            self.drafts.insert(self.draft_owner.take(), (text, pastes));
         }
-        self.draft = self.drafts.remove(&owner).unwrap_or_default();
+        (self.draft, self.pastes) = self.drafts.remove(&owner).unwrap_or_default();
         self.draft_owner = owner;
         self.image_previews.clear();
     }
 
     fn clear_draft(&mut self) {
-        let draft = std::mem::take(&mut self.draft);
-        self.pastes.retain(|chip, _| !draft.contains(chip.as_str()));
+        self.draft.clear();
+        self.pastes.clear();
     }
 
     fn send(&mut self) {
@@ -854,10 +855,10 @@ impl eframe::App for App {
             let paste_ctx = ctx.clone();
             let data_dir = crate::store::Store::default_dir();
             crate::mac::watch_paste(move |pasted| {
-                if !paste_ctx.memory(|m| m.has_focus(composer::draft_id())) {
+                let Some(owner) = paste_ctx.data(|d| d.get_temp::<String>(composer::draft_id())) else { return false };
+                if !paste_ctx.memory(|m| m.has_focus(composer::draft_id().with(&owner))) {
                     return false;
                 }
-                let Some(owner) = paste_ctx.data(|d| d.get_temp::<String>(composer::draft_id())) else { return false };
                 match pasted {
                     crate::mac::Pasted::File(path) => composer::paste_file(owner, path),
                     crate::mac::Pasted::Image(bytes) => {
@@ -1111,6 +1112,33 @@ mod tests {
         assert!(!app.show_agents && app.show_changes);
         app.toggle_changes();
         assert!(!app.show_changes);
+    }
+
+    #[test]
+    fn parallel_drafts_keep_pasted_content_private() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let first = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let second = app.core.new_thread(&project, Provider::Codex, "default", None);
+        for id in [&first, &second] {
+            app.core.edit(id, |t| t.status = Status::Running);
+        }
+        let chip = "[Pasted 50 lines]";
+        app.open_thread(project.clone(), first.clone());
+        app.sync_draft();
+        app.draft = chip.into();
+        app.pastes.insert(chip.into(), "private".into());
+        app.open_thread(project.clone(), second.clone());
+        app.sync_draft();
+        app.draft = chip.into();
+        app.send();
+        assert_eq!(app.core.lock().thread(&second).unwrap().queue, [chip]);
+        app.open_thread(project, first.clone());
+        app.send();
+        assert_eq!(app.core.lock().thread(&first).unwrap().queue, ["private"]);
     }
 
     #[test]

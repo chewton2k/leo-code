@@ -41,7 +41,18 @@ fn paste_chip(text: &str, taken: &HashMap<String, String>) -> String {
 
 /// The draft as sent: every chip replaced by the text that was pasted.
 pub(super) fn expand_pastes(text: &str, pastes: &HashMap<String, String>) -> String {
-    pastes.iter().fold(text.to_string(), |text, (chip, full)| text.replace(chip.as_str(), full))
+    let mut result = String::with_capacity(text.len());
+    for part in text.split_inclusive(']') {
+        if let Some(at) = part.rfind("[Pasted ")
+            && let Some(full) = pastes.get(&part[at..])
+        {
+            result.push_str(&part[..at]);
+            result.push_str(full);
+        } else {
+            result.push_str(part);
+        }
+    }
+    result
 }
 
 pub(super) fn draft_id() -> egui::Id {
@@ -447,7 +458,8 @@ impl App {
                 ui.set_width(ui.available_width());
                 edit_id = draft_id();
                 if let Some(owner) = self.draft_key() {
-                    ui.data_mut(|d| d.insert_temp(edit_id, owner.to_owned()));
+                    edit_id = draft_id().with(owner);
+                    ui.data_mut(|d| d.insert_temp(draft_id(), owner.to_owned()));
                 }
                 // Ordinary typing can return to an unfocused draft without taking Escape from the app.
                 let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
@@ -956,6 +968,9 @@ mod tests {
         let draft = format!("see {first} and {second}");
         assert_eq!(expand_pastes(&draft, &pastes), format!("see {big} and {}", "x".repeat(2500)));
         assert_eq!(expand_pastes("[Pasted 1,234 line", &pastes), "[Pasted 1,234 line");
+        pastes.insert(first.clone(), second.clone());
+        pastes.insert(second.clone(), first.clone());
+        assert_eq!(expand_pastes(&draft, &pastes), format!("see {second} and {first}"));
     }
 
     #[test]
