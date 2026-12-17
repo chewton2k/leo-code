@@ -30,6 +30,7 @@ pub enum Step {
     Shot(String),
     Expect(String),
     ExpectDraft(String),
+    ExpectDraftExact(String),
     ExpectThreads(usize),
     ExpectChildren(usize),
     ExpectStatus(String),
@@ -75,6 +76,7 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
             "shot" => Step::Shot(rest.into()),
             "expect" => Step::Expect(rest.into()),
             "expect-draft" if !rest.is_empty() => Step::ExpectDraft(rest.into()),
+            "expect-draft-exact" => Step::ExpectDraftExact(rest.replace("\\n", "\n")),
             "expect-threads" => Step::ExpectThreads(rest.parse().map_err(|_| bad())?),
             "expect-children" => Step::ExpectChildren(rest.parse().map_err(|_| bad())?),
             "expect-status" => match rest {
@@ -359,6 +361,9 @@ impl Driver {
             Step::ExpectDraft(text) => {
                 self.log(&step, if host.draft().contains(text) { "ok" } else { "FAIL draft missing expected text" });
             }
+            Step::ExpectDraftExact(text) => {
+                self.log(&step, if host.draft() == text { "ok" } else { "FAIL draft differs" });
+            }
             Step::ExpectThreads(n) => {
                 let (_, _, total) = host.observe();
                 self.log(&step, &if total >= *n { format!("ok ({total})") } else { format!("FAIL {total} threads") });
@@ -452,10 +457,22 @@ fn native_checkpoint_round_trip() {
         core.edit(&id, |t| {
             t.title = title.into();
             t.turn = 1;
-            t.final_text = Some("Updated the implementation and checked the result.".into());
+            t.final_text = Some("The command palette now keeps the selected result in view as you move through the list with the arrow keys.".into());
             let mut prompt = Item::new(Kind::User, title);
             prompt.snapshot = Some(tree.clone());
             t.items.push(prompt);
+            for (name, result) in [
+                ("Read src/ui/mod.rs", "Keyboard shortcuts"),
+                ("Read src/ui/palette.rs", "Command palette"),
+                (
+                    "$ cargo test --locked ui::palette -- --test-threads=2",
+                    "running 2 tests\ntest palette_search ... ok\ntest keyboard_selection ... ok",
+                ),
+            ] {
+                let mut tool = Item::new(Kind::Tool, name);
+                tool.detail = result.into();
+                t.items.push(tool);
+            }
             t.items.push(Item::new(Kind::Assistant, t.final_text.as_ref().unwrap()));
             t.touched_paths.push("lib.rs".into());
         });
@@ -466,6 +483,33 @@ key cmd+shift+a
 shot dashboard
 click agent-first
 sleep 0.4
+shot chat
+type Preserve keyboard focus
+expect-draft-exact Preserve keyboard focus
+key cmd+t
+type retry
+key enter
+sleep 0.2
+expect-draft-exact
+type Check backoff
+expect-draft-exact Check backoff
+key cmd+t
+type Audit
+shot switcher
+key enter
+sleep 0.3
+expect-draft-exact Preserve keyboard focus
+click tool-group
+click tool-row
+sleep 0.3
+shot tools
+click tool-row
+click tool-group
+key ctrl+o
+click tool-group
+click tool-group
+click tool-row
+key ctrl+o
 key cmd+d
 click checkpoints
 click checkpoint-first
@@ -476,6 +520,7 @@ expect grep -qx after lib.rs
 click confirm-undo
 sleep 0.6
 expect grep -qx before lib.rs
+expect-draft-exact Audit keyboard navigation\\n\\nPreserve keyboard focus
 key cmd+d
 shot restored
 click redo

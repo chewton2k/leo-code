@@ -25,6 +25,9 @@ pub struct Palette {
     pub line: Color32,
     /// "An agent is acting right now." Never decoration.
     pub agent: Color32,
+    pub accent: Color32,
+    pub prompt: Color32,
+    pub tool: Color32,
     pub good: Color32,
     pub bad: Color32,
     pub danger: Color32,
@@ -45,6 +48,9 @@ const DARK: Palette = Palette {
     faint: Color32::from_rgb(0x9c, 0x98, 0x8f),
     line: Color32::from_rgb(0x34, 0x32, 0x2f),
     agent: Color32::from_rgb(0xb4, 0xcf, 0xe7),
+    accent: Color32::from_rgb(0x4a, 0xb5, 0xac),
+    prompt: Color32::from_rgb(0x28, 0x26, 0x38),
+    tool: Color32::from_rgb(0xb0, 0x9a, 0xd8),
     good: Color32::from_rgb(0x8d, 0xb8, 0x98),
     bad: Color32::from_rgb(0xd4, 0x9a, 0x91),
     danger: Color32::from_rgb(0xff, 0x6b, 0x61),
@@ -65,6 +71,9 @@ const LIGHT: Palette = Palette {
     faint: Color32::from_rgb(0x69, 0x68, 0x63),
     line: Color32::from_rgb(0xdc, 0xd9, 0xd1),
     agent: Color32::from_rgb(0x3f, 0x6d, 0x97),
+    accent: Color32::from_rgb(0x17, 0x78, 0x72),
+    prompt: Color32::from_rgb(0xee, 0xec, 0xf7),
+    tool: Color32::from_rgb(0x6b, 0x52, 0xab),
     good: Color32::from_rgb(0x3a, 0x6f, 0x4c),
     bad: Color32::from_rgb(0xa1, 0x4a, 0x41),
     danger: Color32::from_rgb(0xbd, 0x2e, 0x27),
@@ -83,8 +92,8 @@ pub fn p() -> &'static Palette {
 impl Palette {
     /// Ink at a low alpha, for pressed and selected fills.
     pub fn soft(&self) -> Color32 {
-        let c = self.text;
-        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), if self.dark { 28 } else { 23 })
+        let c = self.accent;
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), if self.dark { 42 } else { 30 })
     }
 }
 
@@ -119,12 +128,12 @@ pub fn mono(size: f32) -> FontId {
 
 /// What a person writes: their messages and thread titles.
 pub fn writing(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("writing".into()))
+    FontId::proportional(size)
 }
 
 /// The agents' voice: their replies, like notes from a colleague.
 pub fn voice(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("voice".into()))
+    FontId::proportional(size)
 }
 
 pub fn medium(size: f32) -> FontId {
@@ -152,9 +161,7 @@ pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     for (name, bytes) in [
         ("inter", &include_bytes!("../assets/fonts/Inter-Regular.ttf")[..]),
-        ("instrument", &include_bytes!("../assets/fonts/InstrumentSans-Regular.ttf")[..]),
-        ("instrument-medium", &include_bytes!("../assets/fonts/InstrumentSans-Medium.ttf")[..]),
-        ("newsreader", &include_bytes!("../assets/fonts/Newsreader-Regular.ttf")[..]),
+        ("inter-medium", &include_bytes!("../assets/fonts/Inter-Medium.ttf")[..]),
         ("jbmono", &include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")[..]),
     ] {
         fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
@@ -168,14 +175,9 @@ pub fn install(ctx: &egui::Context) {
         fonts.font_data.insert("apple-symbols".into(), Arc::new(FontData::from_owned(data)));
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("apple-symbols".into());
     }
-    let fallback = fonts.families[&FontFamily::Proportional].clone();
-    for (family, first) in [("writing", "instrument"), ("medium", "instrument-medium"), ("voice", "newsreader")] {
-        let mut list = vec![first.to_string()];
-        list.extend(fallback.iter().cloned());
-        fonts.families.insert(FontFamily::Name(family.into()), list);
-    }
-    // The interface font, after the named families are built so their fallbacks stay as they were.
-    fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "instrument".into());
+    let mut medium = fonts.families[&FontFamily::Proportional].clone();
+    medium.insert(0, "inter-medium".into());
+    fonts.families.insert(FontFamily::Name("medium".into()), medium);
     ctx.set_fonts(fonts);
     egui_extras::install_image_loaders(ctx);
     apply(ctx, ctx.system_theme() == Some(egui::Theme::Light));
@@ -222,7 +224,7 @@ fn apply(ctx: &egui::Context, light: bool) {
         v.extreme_bg_color = c.ground;
         v.code_bg_color = c.code_bg;
         v.faint_bg_color = c.tint;
-        v.hyperlink_color = c.text;
+        v.hyperlink_color = c.accent;
         v.selection.bg_fill = c.soft();
         v.selection.stroke = Stroke::new(1.0, c.text);
         v.window_stroke = Stroke::NONE;
@@ -233,7 +235,7 @@ fn apply(ctx: &egui::Context, light: bool) {
         for w in
             [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open]
         {
-            w.corner_radius = CornerRadius::same(6);
+            w.corner_radius = CornerRadius::same(8);
             w.bg_stroke = Stroke::NONE;
             w.fg_stroke = Stroke::new(1.0, c.text);
             w.expansion = 0.0;

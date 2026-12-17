@@ -129,7 +129,7 @@ pub(super) fn clock(secs: i64) -> String {
 pub(super) const REVIEW_PROMPT: &str = "Review the uncommitted changes in this repository (run `git diff HEAD` and `git status`). List concrete bugs, risky changes and missing tests, most severe first, with file:line. Do not edit files.";
 
 pub(super) fn tag(s: &str) -> RichText {
-    RichText::new(s).font(mono(12.0)).color(p().faint)
+    RichText::new(s).font(medium(12.5)).color(p().muted)
 }
 
 /// A full-width 32px row; returns the click response.
@@ -378,8 +378,8 @@ pub(super) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, O
 
 pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).color(p().page))
-        .fill(p().text)
-        .corner_radius(CornerRadius::same(6))
+        .fill(p().accent)
+        .corner_radius(CornerRadius::same(8))
         .min_size(egui::vec2(0.0, 28.0))
 }
 

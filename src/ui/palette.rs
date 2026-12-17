@@ -4,6 +4,7 @@ use egui::Modifiers as M;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
     Commands,
+    Threads,
     Files,
     Symbols,
 }
@@ -84,6 +85,7 @@ enum Cmd {
     Settings,
     Changes,
     Terminal,
+    Details,
     Waiting,
     Agents,
 }
@@ -95,20 +97,22 @@ fn subsequence(hay: &str, needle: &str) -> bool {
 
 impl App {
     /// Actions first, then live threads (newest first, project name faint), filtered by `query`.
-    fn palette_items(&self, query: &str) -> Vec<(Cmd, String, String)> {
+    fn palette_items(&self, mode: Mode, query: &str) -> Vec<(Cmd, String, String)> {
         let actions = [
+            (Cmd::Search(Mode::Threads), "Switch thread", "⌘T"),
             (Cmd::NewThread, "New thread", "⌘N"),
             (Cmd::Search(Mode::Files), "Add file to draft", "⌘P"),
             (Cmd::Search(Mode::Symbols), "Add symbol to draft", "⇧⌘O"),
             (Cmd::Agents, "Agents overview", "⇧⌘A"),
             (Cmd::Waiting, "Jump to thread that needs you", "⌘J"),
             (Cmd::Changes, "Toggle Changes and checkpoints", "⌘D"),
+            (Cmd::Details, "Toggle tool details and thinking", "⌃O"),
             (Cmd::Terminal, "Toggle Terminal", "⌃`"),
             (Cmd::OpenProject, "Open project", "⌘O"),
             (Cmd::Settings, "Settings", "⌘,"),
         ];
         let st = self.core.lock();
-        actions.into_iter().filter(|(_, label, _)| subsequence(label, query))
+        actions.into_iter().filter(|(_, label, _)| mode == Mode::Commands && subsequence(label, query))
             .map(|(cmd, label, keys)| (cmd, label.to_string(), keys.to_owned()))
             .chain(st.threads.iter().rev().filter(|t| !t.archived).filter_map(|t| {
                 let project = st.project(&t.project).filter(|p| !p.archived)?;
@@ -138,6 +142,7 @@ impl App {
             Cmd::OpenProject => self.open_project(),
             Cmd::Settings => self.toggle_settings(),
             Cmd::Changes => self.toggle_changes(),
+            Cmd::Details => self.details = !self.details,
             Cmd::Terminal => self.toggle_terminal(),
             Cmd::Waiting => self.jump_waiting(),
             Cmd::Agents => self.toggle_agents(),
@@ -147,12 +152,14 @@ impl App {
     pub(super) fn palette_ui(&mut self, ctx: &egui::Context) {
         let Some(mut palette) = self.palette.take() else { return };
         let hint = match palette.mode {
+            Mode::Threads => "Filter by thread or project",
             Mode::Commands => "Search actions, projects and threads",
             Mode::Files => "Find a file to add to your draft",
             Mode::Symbols => "Find a symbol to add to your draft",
         };
         let input_id = egui::Id::new(("palette-query", hint));
         let heading = match palette.mode {
+            Mode::Threads => "Switch thread",
             Mode::Commands => "Command palette",
             Mode::Files => "Project files",
             Mode::Symbols => "Project symbols",
@@ -180,9 +187,9 @@ impl App {
                         egui::TextEdit::singleline(&mut palette.query).id(input_id).hint_text(hint).desired_width(f32::INFINITY),
                     );
                     ui.memory_mut(|m| m.request_focus(input_id));
-                    let empty = if palette.mode == Mode::Commands {
+                    let empty = if matches!(palette.mode, Mode::Commands | Mode::Threads) {
                         if edit.changed() || palette.results.is_none() {
-                            palette.results = Some(self.palette_items(&palette.query));
+                            palette.results = Some(self.palette_items(palette.mode, &palette.query));
                             palette.sel = 0;
                         }
                         "No matches"
@@ -233,7 +240,7 @@ impl App {
                             keycap(ui, "↑↓");
                             ui.label(tag("Navigate"));
                             keycap(ui, "↵");
-                            ui.label(tag(if palette.mode == Mode::Commands { "Select" } else { "Add to draft" }));
+                            ui.label(tag(if matches!(palette.mode, Mode::Commands | Mode::Threads) { "Select" } else { "Add to draft" }));
                         });
                     }
                     if let Some(i) = pick.filter(|i| *i < items.len()) {

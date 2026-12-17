@@ -569,7 +569,7 @@ impl App {
                             self.stop_prompt(t, &stop, !stopping && stop_shortcut);
                             keycap(ui, "esc");
                             if !has_draft {
-                                ui.add(egui::Button::new(RichText::new("Queue").color(p().muted)).fill(p().tint).sense(Sense::hover()));
+                                ui.add_enabled(false, primary_button("Queue"));
                             } else {
                                 if !has_images && ui.button("Send now").on_hover_text("Delivered after the agent's current step").clicked() {
                                     self.steer();
@@ -580,14 +580,14 @@ impl App {
                             }
                         } else {
                             if !has_draft || t.is_some_and(|t| !t.loaded) {
-                                ui.add(egui::Button::new(RichText::new("Send").color(p().muted)).fill(p().tint).sense(Sense::hover()));
+                                ui.add_enabled(false, primary_button("Send"));
                             } else if ui.add(primary_button("Send")).clicked() {
                                 self.send();
                             }
                             keycap(ui, "⌘↵");
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let attach = ui.add(egui::Button::new(ico(icon::PAPERCLIP)).frame(false)).on_hover_text("Attach files or images");
+                            let attach = ui.add(egui::Button::new(ico(icon::PAPERCLIP)).frame_when_inactive(false).min_size(egui::vec2(28.0, 28.0))).on_hover_text("Attach files or images");
                             attach.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Attach files or images"));
                             if attach.clicked()
                                 && let Some(paths) = rfd::FileDialog::new().set_title("Attach files or images").pick_files()

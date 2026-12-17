@@ -34,6 +34,7 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
     ("⌃`", "Terminal"),
     ("⌘,", "Settings"),
     ("⌘K", "Command palette"),
+    ("⌘T", "Switch thread"),
     ("⌘P", "Add a file to the draft"),
     ("⇧⌘O", "Add a symbol to the draft"),
     ("⇧⌘A", "Agents overview"),
@@ -457,6 +458,7 @@ impl App {
         }
         for (mods, key, mode) in [
             (M::COMMAND, Key::K, palette::Mode::Commands),
+            (M::COMMAND, Key::T, palette::Mode::Threads),
             (M::COMMAND, Key::P, palette::Mode::Files),
             (M::COMMAND | M::SHIFT, Key::O, palette::Mode::Symbols),
         ] {

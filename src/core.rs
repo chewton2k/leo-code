@@ -698,6 +698,7 @@ impl Core {
     }
 
     /// How many `event` lines today's and yesterday's logs hold.
+    #[cfg(test)]
     pub fn event_count(&self, event: &str) -> usize {
         self.store.flush();
         let text = self.store.read_logs(2);
