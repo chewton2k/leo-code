@@ -441,9 +441,12 @@ impl App {
                                 .desired_width(f32::INFINITY),
                         )
                     } else {
-                        ui.add_sized([(ui.available_width() - 27.0).max(0.0), 20.0],
-                            egui::Label::new(RichText::new(&proj.name).size(12.0).color(if selected_project { p().text } else { p().muted }))
+                        let size = egui::vec2((ui.available_width() - 27.0).max(0.0), 20.0);
+                        ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_min_size(size);
+                            ui.add(egui::Label::new(RichText::new(&proj.name).size(12.0).color(if selected_project { p().text } else { p().muted }))
                                 .truncate().sense(Sense::click()))
+                        }).inner
                     };
                     let more = draft.is_none().then(|| {
                         let button = ui.add_sized([23.0, 20.0], egui::Button::new(ico(icon::DOTS_THREE).color(p().muted)).frame(false));
@@ -550,6 +553,10 @@ impl App {
             }
             egui::CollapsingHeader::new(RichText::new(label).size(12.0).color(if unread > 0 { p().text } else { p().muted }))
                 .id_salt((&proj.id, "finished-workers"))
+                .icon(|ui, openness, response| {
+                    let glyph = if openness > 0.5 { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+                    ui.painter().text(response.rect.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(12.0), p().faint);
+                })
                 .show(ui, |ui| {
                     finished.sort_by_key(|t| std::cmp::Reverse(t.last_active));
                     for t in finished {

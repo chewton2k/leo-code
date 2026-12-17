@@ -872,7 +872,7 @@ impl App {
         self.effort_chip(ui);
     }
 
-    fn model_chip(&mut self, ui: &mut Ui) {
+    pub(super) fn model_chip(&mut self, ui: &mut Ui) {
         let (label, claude_enabled, codex_enabled, codex) = {
             let st = self.core.lock();
             (model_label(&st, &self.model), st.settings.claude.enabled, st.settings.codex.enabled, st.codex_models.clone())
@@ -921,7 +921,7 @@ impl App {
         }
     }
 
-    fn effort_chip(&mut self, ui: &mut Ui) {
+    pub(super) fn effort_chip(&mut self, ui: &mut Ui) {
         if !self.provider.efforts().contains(&self.effort.as_str()) {
             self.effort = "high".into();
         }

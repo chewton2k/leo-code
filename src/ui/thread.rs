@@ -507,7 +507,9 @@ impl App {
                 // Rows above may still be estimates, so this repeats each frame until the row is drawn at the top.
                 ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), top), egui::vec2(1.0, 1.0)), Some(Align::TOP));
             }
-            if top + estimate < view.top() - view.height() || top > view.bottom() + view.height() {
+            // Half a screen of measured rows on each side keeps scrolling steady; a full screen laid out 3 screens a frame.
+            let margin = view.height() * 0.5;
+            if top + estimate < view.top() - margin || top > view.bottom() + margin {
                 skipped += estimate;
                 continue;
             }
@@ -1172,7 +1174,7 @@ impl App {
                     }
                     let (emoji, name) = c.as_ref().map_or(("", ""), |(_, _, name, ..)| name.split_once(' ').unwrap_or(("", name)));
                     ui.add_space(8.0);
-                    ui.label(tag(&format!("{name} · {}", item.detail)));
+                    ui.label(tag(&if item.detail.is_empty() { name.to_string() } else { format!("{name} · {}", item.detail) }));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.label(ico(icon::GIT_FORK).color(p().muted));
                         if !emoji.is_empty() {

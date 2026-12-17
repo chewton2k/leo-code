@@ -602,7 +602,9 @@ impl App {
                         true,
                         |ui| label_with_note(ui, "Model and effort", "Each thread keeps its own; this is where new ones start"),
                         |ui| {
-                            ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| self.model_picker(ui));
+                            // The controls cell lays out right to left, so the effort chip goes first to land on the right.
+                            self.effort_chip(ui);
+                            self.model_chip(ui);
                         },
                     );
                 });

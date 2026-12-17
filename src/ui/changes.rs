@@ -60,7 +60,10 @@ impl App {
             self.git_job = None;
         }
 
-        if self.show_changes && !self.show_settings && self.git_project.is_some() && self.changes_job.is_none() && self.git_job.is_none() {
+        // Polling git spawns several processes; skip it while the window is in the background. A refresh is
+        // already due when focus returns.
+        let focused = ctx.input(|i| i.viewport().focused != Some(false));
+        if focused && self.show_changes && !self.show_settings && self.git_project.is_some() && self.changes_job.is_none() && self.git_job.is_none() {
             let interval = Duration::from_secs(2);
             let delay = self.changes_at.map_or(Duration::ZERO, |at| interval.saturating_sub(at.elapsed()));
             if delay.is_zero() {

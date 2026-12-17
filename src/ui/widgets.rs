@@ -5,7 +5,8 @@ pub fn breathe(ctx: &egui::Context) -> f32 {
     if ctx.global_style().animation_time == 0.0 {
         return 1.0;
     }
-    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    // A 3.2 s fade reads smooth at 10 fps; 20 fps doubled the full-frame cost of every busy minute.
+    ctx.request_repaint_after(std::time::Duration::from_millis(100));
     let ph = (ctx.input(|i| i.time) as f32 % 3.2) / 1.6;
     0.45 + 0.55 * egui::emath::easing::sin_in_out(if ph < 1.0 { ph } else { 2.0 - ph })
 }

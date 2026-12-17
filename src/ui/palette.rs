@@ -202,9 +202,15 @@ impl App {
                     let (down, up, enter) = ui.ctx().input_mut(|i| {
                         (i.consume_key(M::NONE, Key::ArrowDown), i.consume_key(M::NONE, Key::ArrowUp), i.consume_key(M::NONE, Key::Enter))
                     });
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut palette.query).id(input_id).hint_text(hint).desired_width(f32::INFINITY),
-                    );
+                    // Same field as the sidebar filter: tinted, padded, a hairline instead of a bright ring when focused.
+                    let pad = ((32.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
+                    let edit = ui.scope(|ui| {
+                        ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, p().line);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut palette.query).id(input_id).hint_text(hint).background_color(p().tint)
+                                .margin(egui::Margin::symmetric(10, pad)).desired_width(f32::INFINITY),
+                        )
+                    }).inner;
                     ui.memory_mut(|m| m.request_focus(input_id));
                     let reset_scroll = palette.results.is_none() || edit.changed();
                     let empty = if matches!(palette.mode, Mode::Commands | Mode::Threads) {
