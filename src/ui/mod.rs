@@ -159,6 +159,7 @@ pub struct App {
     commit_msg: String,
     git_note: Option<(String, Result<String, String>)>,
     terminal: Option<crate::terminal::Terminal>,
+    parked_terminals: HashMap<String, crate::terminal::Terminal>,
     terminal_job: Option<(String, Job<crate::terminal::Terminal>)>,
     quitting: bool,
     quit_shortcut: QuitShortcut,
@@ -174,12 +175,6 @@ pub struct App {
     /// Screen rects of buttons the scripted driver can click, refreshed every frame.
     hot: std::collections::HashMap<&'static str, egui::Rect>,
     diag: Diag,
-}
-
-/// `fox-1a2b` from the thread's animal name and id: a readable, unique branch name.
-fn worktree_name(name: &str, id: &str) -> String {
-    let word: String = name.split_whitespace().last().unwrap_or("thread").chars().filter(char::is_ascii_alphanumeric).collect();
-    format!("{}-{}", if word.is_empty() { "thread" } else { &word }, &id[..id.len().min(4)])
 }
 
 impl App {
@@ -248,6 +243,7 @@ impl App {
             commit_msg: String::new(),
             git_note: None,
             terminal: None,
+            parked_terminals: HashMap::new(),
             terminal_job: None,
             quitting: false,
             quit_shortcut: QuitShortcut::default(),
@@ -338,6 +334,18 @@ impl App {
         self.pastes.clear();
     }
 
+    fn provider_enabled(&mut self) -> bool {
+        let enabled = {
+            let st = self.core.lock();
+            let provider = self.thread.as_deref().and_then(|id| st.thread(id)).map_or(self.provider, |t| t.provider);
+            st.settings.prefs(provider).enabled
+        };
+        if !enabled {
+            self.toast("Enable the provider in Settings before sending.");
+        }
+        enabled
+    }
+
     fn send(&mut self) {
         self.sync_draft();
         if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
@@ -354,44 +362,39 @@ impl App {
         // leo's own commands run here and never reach the agent.
         let command = text.strip_prefix('/').map(|t| t.split_once(char::is_whitespace).unwrap_or((t, "")));
         if let Some((name, arg)) = command.filter(|(name, _)| crate::skills::LEO_COMMANDS.iter().any(|(n, _)| n == name)) {
-            match self.thread.clone() {
-                Some(id) => self.leo_command(&id, name, arg.trim()),
-                None => self.toast("Start a thread first, then use /".to_string() + name),
+            let Some(id) = self.thread.clone() else {
+                self.toast(format!("Start a thread first, then use /{name}"));
+                return;
+            };
+            if self.core.lock().thread(&id).is_some_and(|t| t.worktree_pending) {
+                self.toast("The worktree must be ready before running this command.");
+                return;
             }
+            if matches!(name, "leo:review" | "leo:btw") && !self.provider_enabled() {
+                return;
+            }
+            self.leo_command(&id, name, arg.trim());
             self.clear_draft();
             return;
         }
+        if !self.provider_enabled() {
+            return;
+        }
         let images = composer::take_images(self.draft_key());
-        let fresh = self.thread.is_none();
         let id = match &self.thread {
             Some(t) => t.clone(),
             None => {
                 let t = self.core.new_thread(&project, self.provider, &self.model, None);
                 let effort = self.effort.clone();
-                self.core.edit(&t, |x| x.effort = Some(effort));
+                self.core.edit(&t, |x| {
+                    x.effort = Some(effort);
+                    x.worktree_pending = self.worktree;
+                });
                 self.thread = Some(t.clone());
                 t
             }
         };
-        if fresh && self.worktree {
-            // A worktree per session lets several run side by side; git runs off the UI thread. The turn
-            // starts now, so the message shows and later sends queue behind it instead of racing ahead.
-            let (core, repo) = (self.core.clone(), self.core.lock().project(&project).map(|p| p.path.clone()).unwrap_or_default());
-            let name = worktree_name(&self.core.lock().thread(&id).map(|t| t.name.clone()).unwrap_or_default(), &id);
-            let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-            let start = self.core.prepare_send(&id, &text, images);
-            std::thread::spawn(move || {
-                match crate::git::add_worktree(&repo, &name) {
-                    Ok((path, _)) => core.edit(&id, |t| t.cwd = Some(path)),
-                    Err(e) => core.edit(&id, |t| t.items.push(Item::new(Kind::Notice, format!("No worktree ({e}); working in the project folder")))),
-                }
-                if let Some(start) = start {
-                    core.launch_turn(&id, start);
-                }
-            });
-        } else {
-            self.core.send_with(&id, &text, images);
-        }
+        self.core.send_with(&id, &text, images);
         self.clear_draft();
         self.focus_composer = true;
     }
@@ -419,6 +422,9 @@ impl App {
         }
         let text = composer::expand_pastes(self.draft.trim(), &self.pastes);
         let Some(id) = self.thread.clone().filter(|_| !text.is_empty()) else { return };
+        if !self.provider_enabled() {
+            return;
+        }
         match self.core.steer(&id, &text) {
             Ok(()) => {
                 self.clear_draft();
@@ -891,6 +897,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.terminal = None;
+        self.parked_terminals.clear();
         self.core.shutdown();
     }
 }
@@ -1115,6 +1122,32 @@ mod tests {
     }
 
     #[test]
+    fn disabled_provider_keeps_the_draft_and_images() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        app.select_project(project.clone());
+        app.sync_draft();
+        app.provider = Provider::Codex;
+        app.core.update(|st| st.settings.codex.enabled = false);
+        app.draft = "keep me".into();
+        composer::add_image(&project, "screen.png".into());
+        app.send();
+        let images = composer::take_images(Some(&project));
+        assert_eq!(app.draft, "keep me");
+        assert_eq!(images, [PathBuf::from("screen.png")]);
+        assert!(app.thread.is_none());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.open_thread(project, id);
+        app.sync_draft();
+        app.draft = "keep this too".into();
+        app.steer();
+        assert_eq!(app.draft, "keep this too");
+    }
+
+    #[test]
     fn parallel_drafts_keep_pasted_content_private() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
@@ -1139,12 +1172,6 @@ mod tests {
         app.open_thread(project, first.clone());
         app.send();
         assert_eq!(app.core.lock().thread(&first).unwrap().queue, ["private"]);
-    }
-
-    #[test]
-    fn worktree_names_are_branch_safe() {
-        assert_eq!(worktree_name("🦊 fox", "1a2b3c"), "fox-1a2b");
-        assert_eq!(worktree_name("🐝", "9f"), "thread-9f");
     }
 
     #[test]

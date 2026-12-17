@@ -323,6 +323,8 @@ pub struct Thread {
     /// Working directory override (an isolated worker's git worktree); the project path when unset.
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub worktree_pending: bool,
     /// Delegation tier this worker was started at, if any.
     #[serde(default)]
     pub tier: Option<String>,
@@ -449,6 +451,7 @@ impl Thread {
             model: self.model.clone(),
             effort: self.effort.clone(),
             cwd: self.cwd.clone(),
+            worktree_pending: self.worktree_pending,
             tier: self.tier.clone(),
             status: self.status,
             session: self.session.clone(),
@@ -788,6 +791,7 @@ mod tests {
                 model: "default".into(),
                 effort: None,
                 cwd: None,
+                worktree_pending: false,
                 tier: None,
                 status: Status::Idle,
                 session: None,
@@ -835,6 +839,7 @@ mod tests {
                 model: "default".into(),
                 effort: None,
                 cwd: None,
+                worktree_pending: false,
                 tier: None,
                 status: Status::Idle,
                 session: None,

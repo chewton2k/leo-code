@@ -654,6 +654,7 @@ mod tests {
             handoff: None,
             harness: Default::default(),
             cwd: None,
+            worktree_pending: false,
             rev: 0,
             items: vec![Item::new(Kind::User, "hi"), Item::new(Kind::Approval { request: "7".into(), answer: Some(true) }, "Run")],
             loaded: true,

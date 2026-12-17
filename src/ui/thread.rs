@@ -746,7 +746,7 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_secs_f64((8.0 - (now - at)).max(0.0)));
             }
         }
-        if ui.add(button("Fork")).clicked()
+        if ui.add_enabled(!t.worktree_pending, button("Fork")).on_disabled_hover_text("Waiting for the worktree").clicked()
             && let Some(id) = self.core.fork(&t.id, &item.id)
         {
             self.thread = Some(id);

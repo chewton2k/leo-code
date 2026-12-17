@@ -4,8 +4,11 @@ impl App {
     /// The focused thread's own directory (an isolated worker's worktree), else the project path.
     fn git_dir(&self) -> Option<String> {
         let st = self.core.lock();
-        let dir = self.thread.as_ref().and_then(|id| st.thread(id)).map(|t| thread_dir(&st, t)).filter(|d| !d.is_empty());
-        dir.or_else(|| self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.path.clone()))
+        if let Some(id) = &self.thread {
+            let t = st.thread(id)?;
+            return (!t.worktree_pending).then(|| thread_dir(&st, t)).filter(|dir| !dir.is_empty());
+        }
+        self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.path.clone())
     }
 
     pub(super) fn update_git(&mut self, ctx: &egui::Context) {
@@ -185,6 +188,7 @@ impl App {
             if files.is_empty() {
                 let (text, color) = match &changes {
                     Some(Err(e)) => (e.as_str(), p().muted),
+                    None if self.git_project.is_none() && self.git_thread.is_some() => ("Worktree unavailable", p().muted),
                     None if self.changes_job.is_some() => ("Checking for changes…", p().faint),
                     _ if self.git_thread.is_some() => ("No changes in this thread", p().faint),
                     _ => ("No changes", p().faint),
@@ -399,6 +403,12 @@ impl App {
     }
 
     pub(super) fn reap_terminal(&mut self) -> bool {
+        if !self.parked_terminals.is_empty() {
+            let st = self.core.lock();
+            self.parked_terminals.retain(|path, shell| {
+                !shell.exited() && (st.projects.iter().any(|p| p.path == *path) || st.threads.iter().any(|t| t.cwd.as_ref() == Some(path)))
+            });
+        }
         let Some(terminal) = self.terminal.as_mut() else {
             return false;
         };
@@ -406,7 +416,7 @@ impl App {
             return false;
         }
         let terminal = self.terminal.take().unwrap();
-        let close = self.show_terminal && terminal.cwd == self.terminal_path();
+        let close = self.show_terminal && self.terminal_path().as_ref() == Some(&terminal.cwd);
         if close {
             let pending_command = self.terminal_cmd.take().is_some();
             if let Some(error) = terminal.startup_error() {
@@ -420,13 +430,34 @@ impl App {
         close
     }
 
-    fn terminal_path(&self) -> String {
-        self.project_path().unwrap_or_else(|| std::env::var("HOME").ok().filter(|home| !home.is_empty()).unwrap_or_else(|| "/".into()))
+    fn terminal_path(&self) -> Option<String> {
+        if self.project.is_some() || self.thread.is_some() {
+            return self.git_dir();
+        }
+        Some(std::env::var("HOME").ok().filter(|home| !home.is_empty()).unwrap_or_else(|| "/".into()))
     }
 
     pub(super) fn terminal_drawer(&mut self, ui: &mut Ui) {
         let path = self.terminal_path();
-        if self.terminal.as_ref().is_none_or(|t| t.cwd != path) {
+        if self.terminal.as_ref().is_some_and(|shell| Some(&shell.cwd) != path.as_ref())
+            && let Some(shell) = self.terminal.take()
+            && !shell.failed_to_start()
+        {
+            self.parked_terminals.insert(shell.cwd.clone(), shell);
+        }
+        let Some(path) = path else {
+            if self.terminal_cmd.take().is_some() {
+                self.toast("Select an available project before signing in or out.");
+            }
+            egui::Panel::bottom("terminal").show(ui, |ui| {
+                ui.label("Terminal unavailable until the worktree is ready.");
+            });
+            return;
+        };
+        if self.terminal.is_none() {
+            self.terminal = self.parked_terminals.remove(&path);
+        }
+        if self.terminal.is_none() {
             if self.terminal_job.as_ref().is_none_or(|(cwd, _)| cwd != &path) {
                 let ctx = ui.ctx().clone();
                 let cwd = path.clone();
@@ -634,6 +665,25 @@ fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_and_changes_follow_the_selected_worktree() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.open_thread(project, id.clone());
+        app.core.edit(&id, |t| t.cwd = Some("/repo/.leo/worktrees/fox".into()));
+        assert_eq!(app.terminal_path().as_deref(), Some("/repo/.leo/worktrees/fox"));
+        assert_eq!(app.git_dir(), app.terminal_path());
+        app.core.edit(&id, |t| {
+            t.cwd = None;
+            t.worktree_pending = true;
+        });
+        assert!(app.git_dir().is_none() && app.terminal_path().is_none());
+    }
 
     #[test]
     fn worker_publishes_before_repainting() {
