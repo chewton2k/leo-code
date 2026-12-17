@@ -159,7 +159,6 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         if prefs.lead_cache_1h {
             settings["promptCacheTtl"] = json!("1h");
         }
-        settings["idleCompaction"] = json!(prefs.compact_cold);
         // Leads keep the user's own settings, rtk hook included; without rtk they get leo's.
         if !rtk && let Some(command) = crate::compact::hook_command() {
             settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]});
@@ -167,10 +166,6 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     }
     if let Some(command) = crate::compact::hook_command_for("claude-output") {
         settings["hooks"]["PostToolUse"] = json!([{"matcher": "^Bash$", "hooks": [{"type": "command", "command": command, "timeout": 10}]}]);
-    }
-    // Claude refuses a window under 100k; leo's own between-turn check covers lower shares.
-    if let Some(at) = prefs.compact_at(t) {
-        a.extend(["--autocompact".into(), at.max(100_000).to_string()]);
     }
     // Leads delegate only through leo (the tool is `Agent`, once `Task`); scouts cannot edit.
     let denied = if !t.is_worker() {
@@ -690,7 +685,6 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 core.edit_turn(id, turn, |t| {
                     t.reset_context();
                     t.context_tokens = post;
-                    t.compact_floor = post;
                     t.items.push(Item::new(Kind::Notice, format!("Compacted {} → {} tokens", kilo(pre), kilo(post))));
                 });
             }
@@ -1343,7 +1337,6 @@ mod tests {
             context_tokens: 0,
             context_window: 0,
             context: Default::default(),
-            compact_floor: 0,
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
@@ -1623,25 +1616,6 @@ mod tests {
     }
 
     #[test]
-    fn autocompact_floors_at_100k_and_skips_off_and_excluded_workers() {
-        let lead = Thread { parent: None, model: "claude-opus-5-5[1m]".into(), ..worker() };
-        let small = Thread { model: "claude-sonnet-4-1".into(), ..lead.clone() };
-        let flag = |t: &Thread, pct: u8, workers: bool| {
-            let prefs = Settings { auto_compact_pct: pct, auto_compact_workers: workers, ..Settings::default() };
-            let a = args(t, &prefs, None, None, false);
-            a.iter().position(|x| x == "--autocompact").map(|i| a[i + 1].clone())
-        };
-        assert_eq!(flag(&lead, 0, true), None);
-        assert_eq!(flag(&lead, 50, true).as_deref(), Some("500000"));
-        assert_eq!(flag(&small, 50, true).as_deref(), Some("100000"));
-        assert_eq!(flag(&small, 40, true).as_deref(), Some("100000"));
-        assert_eq!(flag(&small, 80, true).as_deref(), Some("160000"));
-        let w = Thread { parent: Some("lead".into()), ..small };
-        assert_eq!(flag(&w, 80, true).as_deref(), Some("160000"));
-        assert_eq!(flag(&w, 80, false), None);
-    }
-
-    #[test]
     fn steer_writes_a_user_message_only_into_a_ready_turn() {
         use std::io::Read;
         let dir = TestDir::new();
@@ -1661,22 +1635,20 @@ mod tests {
     }
 
     #[test]
-    fn lead_args_follow_cache_and_compaction_settings_and_pass_effort() {
+    fn lead_args_follow_cache_settings_and_pass_effort() {
         let mut t = worker();
         t.parent = None;
-        let mut prefs = Settings { lead_cache_1h: true, compact_cold: true, ..Settings::default() };
+        let mut prefs = Settings { lead_cache_1h: true, ..Settings::default() };
         let a = args(&t, &prefs, None, None, true);
         assert!(!a.contains(&"--strict-mcp-config".to_string()));
         assert!(a.windows(2).any(|w| w == ["--effort", "medium"]));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert_eq!(settings["promptCacheTtl"], "1h");
-        assert_eq!(settings["idleCompaction"], true);
+        assert!(settings.get("idleCompaction").is_none());
         prefs.lead_cache_1h = false;
-        prefs.compact_cold = false;
         let a = args(&t, &prefs, None, None, true);
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert!(settings.get("promptCacheTtl").is_none());
-        assert_eq!(settings["idleCompaction"], false);
     }
 
     #[test]

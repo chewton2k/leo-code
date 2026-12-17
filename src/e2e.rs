@@ -30,6 +30,7 @@ fn env() -> Env {
     std::fs::create_dir_all(&repo).unwrap();
     std::process::Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap();
     let core = Core::new(Store::open(data.clone()), || {});
+    core.update(|st| st.settings.task_routing = true);
     crate::mcp::start(&core, data.join("mcp")).unwrap();
     let project = core.open_project(repo.to_str().unwrap());
     Env { core, project, dirs: vec![data, repo] }
