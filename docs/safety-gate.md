@@ -1,0 +1,11 @@
+# Safety gate
+
+Leo checks commands and edits submitted to its safety gate. With **Run without asking** enabled, actions marked Ask run automatically. Block rules still apply.
+
+| Verdict | What happens | Examples |
+| --- | --- | --- |
+| Block | Never runs; the agent is told why and keeps going | `sudo`, `curl ... \| sh`, `dd if=`, `diskutil`, `shutdown`, `launchctl`, `gh repo delete`, `rm -rf ~` or outside the project, reading `~/.ssh`, editing `~/.zshrc` |
+| Ask | Waits for you to approve | `git push --force`, `git reset --hard`, `git rebase`, `git clean -f`, `rm -rf` inside the project, `find -delete`, `DROP TABLE`, `npm publish`, edits outside the project or to `.git/hooks`, `.env`, `.claude`, `.codex` |
+| Allow | Runs | everything else: `cargo test`, `git status`, `git push -u origin feature`, `rm -rf node_modules` and other well-known cache folders by bare name |
+
+The gate is a lexical scan, not a shell parser. Treat it as a backstop, not a guarantee. The provider sandboxes are the stronger boundary.

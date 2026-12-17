@@ -664,12 +664,6 @@ impl App {
                     setting(ui, true, |ui| label_with_note(ui, "Keep lead cache warm for 1 hour", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
                         switch(ui, "Keep lead cache warm for 1 hour", &mut next.lead_cache_1h);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Compact long threads when the cache goes cold", "Summarizes the conversation before your next message so a cold cache doesn't re-bill the whole history."), |ui| {
-                        switch(ui, "Compact long threads when the cache goes cold", &mut next.compact_cold);
-                        ui.add_enabled_ui(next.compact_cold, |ui| {
-                            choice(ui, &mut next.compact_tokens, &[(50_000, "50k"), (100_000, "100k"), (200_000, "200k")]);
-                        });
-                    });
                     setting(ui, false, |ui| label_with_note(ui, "Let agents manage their context", "Agents can summarize earlier events and retrieve the originals by tag."), |ui| {
                         switch(ui, "Let agents manage their context", &mut next.agent_context);
                     });
@@ -679,52 +673,46 @@ impl App {
                     setting(ui, false, |ui| label_with_note(ui, "Run without asking", "Catastrophic or work-losing commands are refused and the agent is told why; everything else runs. Off: those wait for you."), |ui| {
                         switch(ui, "Run without asking", &mut next.autonomous);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Auto-compact at", "Compacts a thread once its context passes this share of the model's window. Claude can't compact below 100k tokens on its own; leo compacts between turns either way."), |ui| {
-                        choice(ui, &mut next.auto_compact_pct, &[(0, "Off"), (50, "50%"), (60, "60%"), (70, "70%"), (80, "80%"), (90, "90%")]);
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Include workers", "Workers auto-compact at the same share"), |ui| {
-                        ui.add_enabled_ui(next.auto_compact_pct > 0, |ui| switch(ui, "Include workers", &mut next.auto_compact_workers));
-                    });
                 });
-                section(ui, "Delegation", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Workers per thread", "How many agents one thread can run at once"), |ui| {
-                        choice(ui, &mut next.max_workers, &[(2, "2"), (4, "4"), (8, "8")]);
+                section(ui, "Workers", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Choose models by task", "Workers use this thread’s model and effort by default. Enable to allow other models and plans, including retries after usage limits."), |ui| {
+                        switch(ui, "Choose models by task", &mut next.task_routing);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Move work to Claude", "When your Codex plan has this much allowance left"), |ui| {
-                        choice(ui, &mut next.codex_fallback, &[(80, "20% left"), (90, "10% left"), (0, "Never")]);
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Agents running at once", ""), |ui| {
+                    setting(ui, false, |ui| label_with_note(ui, "Agents running at once", "Across all projects and threads"), |ui| {
                         choice(ui, &mut next.max_procs, &[(4, "4"), (10, "10"), (20, "20")]);
                     });
                 });
+                let default_provider = next.provider();
                 section(ui, "Worker profiles", |ui| {
                     let mut add = false;
-                    setting(ui, true, |ui| label_with_note(ui, "Profiles", "Presets agents pick by name: leo.delegate({ profile })"), |ui| add = ui.button("Add profile").clicked());
+                    setting(ui, true, |ui| label_with_note(ui, "Profiles", "Save instructions and permissions for repeat tasks."), |ui| add = ui.button("Add profile").clicked());
                     if add {
                         next.profiles.push(crate::state::Profile { name: format!("profile-{}", next.profiles.len() + 1), ..Default::default() });
                     }
                     let mut remove = None;
                     for (i, prof) in next.profiles.iter_mut().enumerate() {
-                        let efforts = prof.provider.unwrap_or(Provider::Claude).efforts();
+                        let efforts = prof.provider.unwrap_or(default_provider).efforts();
                         let (name, provider, model, effort, scout) = (&mut prof.name, &mut prof.provider, &mut prof.model, &mut prof.effort, &mut prof.scout);
                         setting(ui, false, |ui| { ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(180.0)); }, |ui| {
                             if ui.button("Remove").clicked() {
                                 remove = Some(i);
                             }
                         });
-                        setting(ui, false, |ui| label_with_note(ui, "Provider", ""), |ui| {
-                            choice(ui, provider, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex")]);
-                        });
-                        let mut text = model.clone().unwrap_or_default();
-                        setting(ui, false, |ui| label_with_note(ui, "Model", "Blank: leo picks by tier"), |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut text).hint_text("Default").desired_width(160.0));
-                        });
-                        *model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
-                        let mut options: Vec<(Option<String>, &str)> = vec![(None, "Auto")];
-                        options.extend(efforts.iter().map(|e| (Some(e.to_string()), *e)));
-                        setting(ui, false, |ui| label_with_note(ui, "Effort", ""), |ui| {
-                            choice(ui, effort, &options);
-                        });
+                        if next.task_routing {
+                            setting(ui, false, |ui| label_with_note(ui, "Provider", ""), |ui| {
+                                choice(ui, provider, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex")]);
+                            });
+                            let mut text = model.clone().unwrap_or_default();
+                            setting(ui, false, |ui| label_with_note(ui, "Model", "Blank: leo picks by tier"), |ui| {
+                                ui.add(egui::TextEdit::singleline(&mut text).hint_text("Default").desired_width(160.0));
+                            });
+                            *model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
+                            let mut options: Vec<(Option<String>, &str)> = vec![(None, "Auto")];
+                            options.extend(efforts.iter().map(|e| (Some(e.to_string()), *e)));
+                            setting(ui, false, |ui| label_with_note(ui, "Effort", ""), |ui| {
+                                choice(ui, effort, &options);
+                            });
+                        }
                         setting(ui, false, |ui| label_with_note(ui, "Read-only", "No edits; shell limited to reading"), |ui| {
                             switch(ui, "Read-only", scout);
                         });
@@ -735,32 +723,36 @@ impl App {
                         next.profiles.remove(i);
                     }
                 });
+                if next.task_routing && (next.codex.enabled || next.claude.enabled) {
+                    let forced = match (next.claude.enabled, next.codex.enabled) {
+                        (true, false) => Some(Provider::Claude),
+                        (false, true) => Some(Provider::Codex),
+                        _ => None,
+                    };
+                    section(ui, "Default models by task", |ui| {
+                        for (i, (tier, label, use_for)) in [
+                            ("small", "Small", "Search, renames, running tests"),
+                            ("medium", "Medium", "Normal multi-file work, the default"),
+                            ("large", "Large", "Design, hard bugs, anything that failed"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let picked = crate::mcp::codex_tier_model(&self.core, tier);
+                            let st = self.core.lock();
+                            let (provider, model, effort) = crate::mcp::route(tier, forced, &picked).expect("known tier");
+                            let model = format!("{} · {}", model_label(&st, model), effort_label(effort));
+                            drop(st);
+                            setting(ui, i == 0, |ui| label_with_note(ui, label, use_for), |ui| {
+                                ui.add(provider_logo(provider, 14.0));
+                                ui.add(egui::Label::new(RichText::new(model).color(p().muted)).truncate());
+                            });
+                        }
+                    });
+                }
                 if next != self.core.lock().settings {
                     self.core.save_settings(next);
                 }
-
-                section(ui, "Tiers", |ui| {
-                    for (i, (tier, label, use_for)) in [
-                        ("small", "Small", "Search, renames, running tests"),
-                        ("medium", "Medium", "Normal multi-file work, the default"),
-                        ("large", "Large", "Design, hard bugs, anything that failed"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let picked = crate::mcp::codex_tier_model(&self.core, tier);
-                        let st = self.core.lock();
-                        let (provider, model, effort) = crate::mcp::route(tier, None, &picked).expect("known tier");
-                        let model = format!("{} · {}", model_label(&st, model), effort_label(effort));
-                        drop(st);
-                        setting(ui, i == 0, |ui| label_with_note(ui, label, use_for), |ui| {
-                            ui.add(provider_logo(provider, 14.0));
-                            ui.add(egui::Label::new(RichText::new(model).color(p().muted)).truncate());
-                        });
-                    }
-                });
-                ui.add_space(8.0);
-                ui.label(RichText::new("Agents choose the tier when they hand off work; leo picks the model. Small work moves to Claude when your Codex window is nearly used.").size(12.0).color(p().faint));
                 self.recent_runs(ui);
 
                         }

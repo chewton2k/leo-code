@@ -385,15 +385,7 @@ impl App {
                 let notes = ui.data(|d| d.get_temp::<Vec<DiffNote>>(store)).unwrap_or_default();
                 let (other, enabled) = {
                     let st = self.core.lock();
-                    let other = match self.thread.as_ref().and_then(|id| st.thread(id).map(|t| t.provider)) {
-                        Some(Provider::Codex) => Provider::Claude,
-                        _ => Provider::Codex,
-                    };
-                    // Same rule as delegation: a nearly spent or disabled Codex hands the review to Claude.
-                    let spent = st.codex_limits.as_ref().is_some_and(|l| {
-                        st.settings.codex_fallback > 0 && l.used_percent >= f64::from(st.settings.codex_fallback)
-                    });
-                    let other = if other == Provider::Codex && (spent || !st.settings.codex.enabled) { Provider::Claude } else { other };
+                    let other = self.thread.as_ref().and_then(|id| st.thread(id)).map_or_else(|| st.settings.provider(), |t| t.provider);
                     (other, st.settings.prefs(other).enabled)
                 };
                 if !notes.is_empty() {
@@ -495,12 +487,16 @@ impl App {
             self.toast("Enable the review provider in Settings first.");
             return false;
         }
-        let model = match provider {
-            Provider::Claude => crate::mcp::route("medium", Some(Provider::Claude), "").expect("known tier").1.to_string(),
-            Provider::Codex => crate::codex::codex_model(&self.core, "mid"),
+        let (model, effort) = {
+            let st = self.core.lock();
+            if let Some(t) = self.thread.as_ref().and_then(|id| st.thread(id)).filter(|t| t.provider == provider) {
+                (t.model.clone(), t.effort.clone())
+            } else {
+                (st.settings.model.clone(), Some(st.settings.effort.clone()))
+            }
         };
         let id = self.core.new_thread(&project, provider, &model, None);
-        self.core.edit(&id, |t| t.effort = Some("medium".into()));
+        self.core.edit(&id, |t| t.effort = effort);
         // An explicit cwd makes the thread own the worktree and delete it with the thread.
         let project_path = self.project_path();
         let prompt = match self.git_project.as_deref().filter(|path| Some(*path) != project_path.as_deref()) {

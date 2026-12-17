@@ -185,7 +185,19 @@ pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
 pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let galleys: Vec<_> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted)).collect();
     let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 24.0).collect();
-    let (track, resp) = ui.allocate_exact_size(egui::vec2(widths.iter().sum::<f32>() + 6.0, 32.0), Sense::hover());
+    let total = widths.iter().sum::<f32>() + 6.0;
+    if total > ui.available_width() {
+        let mut changed = false;
+        egui::ComboBox::from_id_salt(ui.next_auto_id())
+            .selected_text(options.iter().find(|(v, _)| v == value).map_or("Choose", |(_, label)| *label))
+            .show_ui(ui, |ui| {
+                for (v, label) in options {
+                    changed |= ui.selectable_value(value, v.clone(), *label).changed();
+                }
+            });
+        return changed;
+    }
+    let (track, resp) = ui.allocate_exact_size(egui::vec2(total, 32.0), Sense::hover());
     ui.painter().rect_filled(track, 10, p().tint);
     let mut changed = false;
     let mut x = track.left() + 3.0;
@@ -223,6 +235,30 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_choices_do_not_cover_the_setting_description() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for width in [340.0, 540.0, 760.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 500.0))),
+                ..Default::default()
+            };
+            let mut label = egui::Rect::NOTHING;
+            let mut control = egui::Rect::NOTHING;
+            let _ = ctx.run_ui(input, |ui| {
+                setting(ui, true, |ui| {
+                    label = ui.add(egui::Label::new("A long settings description with enough text to wrap across multiple lines. ".repeat(2)).wrap()).rect;
+                }, |ui| {
+                    control = ui.scope(|ui| {
+                        choice(ui, &mut 1, &[(0, "Automatic"), (1, "Medium"), (2, "High"), (3, "Extra high"), (4, "Maximum")]);
+                    }).response.rect;
+                });
+            });
+            assert!(control.is_positive() && !label.intersects(control) && control.right() <= width + 1.0, "{width} {label:?} {control:?}");
+        }
+    }
 
     #[test]
     fn reduced_motion_disables_pulses_and_switches_back() {
@@ -286,18 +322,18 @@ pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), righ
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
     }
     let width = ui.available_width();
-    let controls_width = 232.0;
+    let controls_width = 248.0;
     let controls_layout = Layout::right_to_left(Align::Center).with_main_wrap(true);
-    if width < 480.0 {
+    if width < 520.0 {
         ui.add_space(10.0);
-        ui.horizontal(lead);
-        ui.add_space(6.0);
+        ui.vertical(lead);
+        ui.add_space(10.0);
         ui.horizontal_wrapped(right);
         ui.add_space(10.0);
     } else {
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
-            ui.set_min_height(56.0);
-            let lead_width = width - controls_width;
+            let lead_width = width - controls_width - ui.spacing().item_spacing.x;
             centred(ui, lead_width, Layout::top_down(Align::Min), |ui| {
                 ui.horizontal(lead);
             });
@@ -306,6 +342,7 @@ pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), righ
                 ui.with_layout(controls_layout, right);
             });
         });
+        ui.add_space(12.0);
     }
 }
 

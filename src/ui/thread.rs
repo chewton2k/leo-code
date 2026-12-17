@@ -437,13 +437,15 @@ impl App {
 
         egui::Popup::from_toggle_button_response(&response)
             .id(response.id.with(&t.id))
+            .frame(egui::Frame::popup(&ui.style()).inner_margin(16))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 let (usage, limits) = {
                     let st = self.core.lock();
                     (st.usage_with_workers(&t.id), plan_limits(&st, t.provider))
                 };
-                ui.set_width(280.0);
+                ui.set_width(300.0);
+                ui.spacing_mut().item_spacing.y = 9.0;
                 ui.label(RichText::new("Context").color(p().text));
                 ui.label(tag(&format!("{} of {} tokens", compact(t.context_tokens), compact(t.effective_context_window()))));
                 let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
@@ -451,7 +453,7 @@ impl App {
                 ui.separator();
                 ui.label(RichText::new("Billed").color(p().text));
                 ui.add(egui::Label::new(tag(&format!(
-                    "For this thread incl. workers: {} in, {} read from cache{}, {} out over {} turns",
+                    "{} input · {} cached{}\n{} output · {} turns including workers",
                     compact(usage.input), compact(usage.cached),
                     self.core.last_cache_pct(&t.id).map_or_else(String::new, |n| format!(" (last turn {n}%)")), compact(usage.output), usage.turns
                 ))).wrap());
@@ -589,12 +591,12 @@ impl App {
                         ui.set_max_width(width);
                         ui.visuals_mut().widgets.inactive.fg_stroke.color = if hovered { p().faint } else { Color32::TRANSPARENT };
                         ui.spacing_mut().interact_size.y = 20.0;
-                        ui.spacing_mut().item_spacing.y = 10.0;
+                        ui.spacing_mut().item_spacing.y = 12.0;
                         ui.visuals_mut().widgets.noninteractive.fg_stroke.color = ink;
                         ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, p().line);
                         ui.visuals_mut().code_bg_color = p().code_bg;
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(15.5));
-                        ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(19.0));
+                        ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(18.0));
                         let markdown = egui::ScrollArea::horizontal().id_salt(&item.id).min_scrolled_width(0.0).show(ui, |ui| {
                             ui.set_max_width((ui.available_width() - 32.0).max(0.0));
                             // CommonMark centres its copy button at (right - icon_width / 2 - pad.x, top + 2 * pad.y): 8 pt inside the block corner.
@@ -617,7 +619,7 @@ impl App {
                         let caret = if self.expanded.contains(&key) != self.details { icon::CARET_DOWN } else { icon::CARET_RIGHT };
                         let button = egui::Button::new((
                             ico(caret).color(p().muted),
-                            RichText::new(activity_summary(t.provider, run)).font(medium(13.0)).color(p().text).atom_shrink(true),
+                            RichText::new(activity_summary(t.provider, run)).font(medium(13.0)).color(p().muted).atom_shrink(true),
                         ))
                         .frame(false)
                         .truncate();
@@ -1291,6 +1293,7 @@ fn copy_button(ui: &mut Ui, item: &Item, area: egui::Rect) {
         Some(_) => (icon::CHECK, p().good),
         None => (icon::COPY, if resp.hovered() { p().muted } else { p().faint }),
     };
+    ui.painter().rect_filled(rect, 4, p().page);
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,

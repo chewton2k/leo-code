@@ -361,9 +361,6 @@ pub struct Thread {
     pub context_window: u64,
     #[serde(default)]
     pub context: AgentContext,
-    /// Context left right after the last compaction, so a large base prompt doesn't compact every turn.
-    #[serde(default)]
-    pub compact_floor: u64,
     /// Files this thread edited, project-relative where possible; Bash writes are not seen.
     #[serde(default)]
     pub touched_paths: Vec<String>,
@@ -413,7 +410,6 @@ impl Thread {
         self.context.collapses.clear();
         self.context.rebuilding = 0;
         self.context_tokens = 0;
-        self.compact_floor = 0;
     }
 
     /// Queue a message with its images, keeping `queue_images` aligned with `queue`.
@@ -467,7 +463,6 @@ impl Thread {
             context_tokens: self.context_tokens,
             context_window: self.context_window,
             context: Default::default(),
-            compact_floor: self.compact_floor,
             touched_paths: self.touched_paths.iter().take(50).cloned().collect(),
             change_trees: Default::default(),
             scout: self.scout,
@@ -533,27 +528,16 @@ pub struct Settings {
     pub auto_continue: bool,
     /// Close idle agent processes after this many minutes; their next message resumes them.
     pub idle_minutes: u64,
-    /// Most workers one thread may run at once.
-    pub max_workers: usize,
-    /// Codex plan percentage at which small and medium work moves to Claude; 0 never moves it.
-    pub codex_fallback: u8,
+    pub task_routing: bool,
     /// Plan percentage at which to warn once per window; 0 never warns.
     pub usage_warn: u8,
     pub claude: ProviderPrefs,
     pub codex: ProviderPrefs,
     /// Lead Claude threads ask for the 1-hour prompt cache instead of 5 minutes.
     pub lead_cache_1h: bool,
-    /// Compact a long thread whose prompt cache went cold before sending to it.
-    pub compact_cold: bool,
     pub agent_context: bool,
     /// Agents may take screenshots and post clicks and keys through leo_run.
     pub computer_use: bool,
-    /// Context size at which a cold thread is compacted first.
-    pub compact_tokens: u64,
-    /// Share of the model's context window at which a thread compacts; 0 never does.
-    pub auto_compact_pct: u8,
-    /// Whether workers auto-compact too.
-    pub auto_compact_workers: bool,
     /// Most provider processes leo runs at once; further delegations wait.
     pub max_procs: usize,
     /// Nothing waits for a person: hard checks block, every other ask runs.
@@ -606,18 +590,13 @@ impl Default for Settings {
             terse_replies: true,
             auto_continue: true,
             idle_minutes: 10,
-            max_workers: 4,
-            codex_fallback: 90,
+            task_routing: false,
             usage_warn: 90,
             claude: ProviderPrefs::default(),
             codex: ProviderPrefs::default(),
             lead_cache_1h: true,
-            compact_cold: true,
             agent_context: true,
             computer_use: false,
-            compact_tokens: 100_000,
-            auto_compact_pct: 0,
-            auto_compact_workers: true,
             max_procs: 10,
             autonomous: true,
             profiles: vec![],
@@ -636,14 +615,6 @@ pub fn context_window(provider: Provider, model: &str) -> u64 {
 }
 
 impl Settings {
-    /// Token count at which `t` should auto-compact; `None` when off, or for a worker with workers excluded.
-    pub fn compact_at(&self, t: &Thread) -> Option<u64> {
-        let window = t.effective_context_window();
-        // After a compaction, wait for another tenth of the window before compacting again.
-        (self.auto_compact_pct > 0 && (self.auto_compact_workers || !t.is_worker()))
-            .then(|| (window * u64::from(self.auto_compact_pct) / 100).max(t.compact_floor + window / 10))
-    }
-
     pub fn provider(&self) -> Provider {
         if self.model.starts_with("claude") { Provider::Claude } else { Provider::Codex }
     }
@@ -809,7 +780,6 @@ mod tests {
                 context_tokens: 0,
                 context_window: 0,
                 context: Default::default(),
-                compact_floor: 0,
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
@@ -857,7 +827,6 @@ mod tests {
                 context_tokens: 0,
                 context_window: 0,
                 context: Default::default(),
-                compact_floor: 0,
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,

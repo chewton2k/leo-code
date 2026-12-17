@@ -210,28 +210,21 @@ const API: &str = r#"declare const leo: {
   status(id: string): Result;
   /** Start a worker on this project and return its id. Only leads can delegate.
    *  The worker sees only `task`. State the objective, scope, output and acceptance check.
-   *  Use small only for checkable mechanical work (searches, renames, test runs).
-   *  Medium is for normal multi-file work. Use large for design, unknown-cause
-   *  debugging, security-sensitive work, or work a smaller tier already failed.
-   *  Omit tier and leo picks one from the task text (tier_source: "suggested" on the Result).
+   *  {routing}
    *  Put an `Acceptance:` or `Check:` line in the task; without one the Result carries suggestion: "add an acceptance check".
    *  Unless pack: false, leo appends hints (likely files, outlines, git diff --stat) to the worker's
    *  first message and lists the files as pack_files on the Result; verify them before relying on them.
    *  Workers should look for an existing helper (leo.symbols, leo.similar) before adding one; the hints list likely ones.
    *  If the task names a file another running worker's pack also holds, the Result carries
    *  predicted_overlap and a suggestion that includes "isolate: true".
-   *  The lead runs the acceptance check after the worker returns. On failure, retry once with
-   *  a fresh worker and omit tier: leo then runs it one tier up when the task is mostly the same as
-   *  the failed or low-confidence worker's (tier_source: "escalated"). Workers never run above your own model (tier_capped on the Result
-   *  says when leo lowered one); one scout at a time may go one tier higher, as an advisor for review or research.
    *  Replace the transcript with a short verified summary of files touched, the error and what was tried.
    *  A key reuses a still-active worker under this lead. isolate: true runs the worker in its
    *  own git worktree and branch (see branch on its Result), for workers that edit files in
    *  parallel; you merge their branches afterwards with git. scout: true makes a read-only
    *  worker (no edits, shell limited to ls, cat, rg, grep, head, tail, wc, find, git status/log/diff/show).
-   *  profile: "name" applies a preset from Settings > Agents (provider, model, effort, read-only, instructions); options you pass win.
+   *  profile: "name" applies a preset from Settings > Agents.
    *  {provider_hint} */
-  delegate(o: { task: string; tier?: "small" | "medium" | "large"; key?: string; isolate?: boolean; scout?: boolean; pack?: boolean; profile?: string{provider_option} }): string;
+  delegate(o: { task: string;{tier_option} key?: string; isolate?: boolean; scout?: boolean; pack?: boolean; profile?: string{provider_option} }): string;
   /** Block until the worker finishes, needs a newly reported approval, or `seconds` pass.
    *  The default is 600 seconds, limited by the remaining tool deadline.
    *  With {format: "json"}, json holds the worker's final text parsed as JSON when it parses. */
@@ -277,12 +270,26 @@ declare function print(...values: unknown[]): void;"#;
 /// `worker` threads cannot delegate, so their text leaves out the API from `delegate` through `cancel`.
 fn tool_definition(settings: &Settings, worker: bool) -> Value {
     let (option, hint) = match (settings.claude.enabled, settings.codex.enabled) {
-        (true, true) => ("; provider?: \"claude\" | \"codex\"", "If Codex hits a usage or rate limit, pass provider: \"claude\" on retry."),
+        (true, true) if !settings.task_routing => ("", ""),
+        (true, true) => ("; provider?: \"claude\" | \"codex\"", "Workers may retry on the other enabled provider after a usage limit."),
         (true, false) => ("; provider?: \"claude\"", ""),
         (false, true) => ("; provider?: \"codex\"", ""),
         (false, false) => ("", "Delegation is disabled in settings."),
     };
-    let mut api = API.replace("{provider_option}", option).replace("{provider_hint}", hint);
+    let (routing, tier_option) = if settings.task_routing {
+        (r#"Use small only for checkable mechanical work (searches, renames, test runs).
+   *  Medium is for normal multi-file work. Use large for design, unknown-cause
+   *  debugging, security-sensitive work, or work a smaller tier already failed.
+   *  Omit tier and leo picks one from the task text (tier_source: "suggested" on the Result).
+   *  The lead runs the acceptance check after the worker returns. On failure, retry once with
+   *  a fresh worker and omit tier: leo then runs it one tier up when the task is mostly the same as
+   *  the failed or low-confidence worker's (tier_source: "escalated"). Workers never run above your own model (tier_capped on the Result
+   *  says when leo lowered one); one scout at a time may go one tier higher, as an advisor for review or research."#, r#" tier?: "small" | "medium" | "large";"#)
+    } else {
+        ("Workers inherit your provider, model and effort. Profiles can supply instructions and read-only access. Verify each result.", "")
+    };
+    let mut api = API.replace("{provider_option}", option).replace("{provider_hint}", hint)
+        .replace("{routing}", routing).replace("{tier_option}", tier_option);
     if worker && let (Some(from), Some(to)) = (api.find("  /** Start a worker"), api.find("  /** The measured goal")) {
         api.replace_range(from..to, "");
     }
@@ -293,7 +300,7 @@ fn tool_definition(settings: &Settings, worker: bool) -> Value {
             "Skip delegation for trivial or single-step tasks. Favor read-heavy delegation over parallel writes. For long jobs, delegate \
              and return the ids, then wait in a later call. Filter and merge results in JavaScript. Check each result's overlaps \
              before merging workers that edited files. ",
-            "\n\nExample:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({ task: `List TODOs in ${f} as file:line. Read only that file. The lead will compare the list to rg -n TODO.`, tier: \"small\" }));\n\
+            "\n\nExample:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({ task: `List TODOs in ${f} as file:line. Read only that file. The lead will compare the list to rg -n TODO.` }));\n\
              const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${r.id}: ${r.status}`).join(\"\\n\");",
         )
     };
@@ -321,10 +328,6 @@ pub(crate) fn route<'a>(tier: &str, provider: Option<Provider>, codex_model: &'a
     })
 }
 
-fn use_claude_fallback(routed: Provider, forced: Option<Provider>, used_percent: Option<f64>, threshold: u8) -> bool {
-    threshold > 0 && routed == Provider::Codex && forced.is_none() && used_percent.is_some_and(|used| used >= threshold as f64)
-}
-
 /// The Codex model for a tier: the server's live pick, else the first listed id naming the tier.
 pub(crate) fn tier_model(tier: &str, live: String, listed: &[(String, String)]) -> String {
     let (_, _, names) = CODEX_TIERS[codex_tier_index(tier).expect("tier validated by route")];
@@ -348,11 +351,7 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>) -> Result<(
         (false, true) => Some(Provider::Codex),
         (false, false) => return Err("delegation is disabled in settings".into()),
     };
-    let (mut routed, _, _) = route(tier, forced, "default")?;
-    let used = st.codex_limits.as_ref().map(|limits| limits.used_percent);
-    if use_claude_fallback(routed, forced, used, st.settings.codex_fallback) {
-        routed = Provider::Claude;
-    }
+    let (routed, _, _) = route(tier, forced, "default")?;
     let redirect = provider
         .filter(|p| !st.settings.prefs(*p).enabled)
         .map(|p| format!("{} is disabled. Routed this worker to {}.", p.name(), routed.name()));
@@ -674,7 +673,7 @@ fn delegate(
     let mut worktree = None;
     let result: Result<_, HostError> = (|| loop {
         let mut keys = coordination.keys.lock().unwrap();
-        let (project, siblings, lead_provider, lead_model, busy_models) = {
+        let (project, siblings, lead_provider, lead_model, lead_effort, fixed, busy_models) = {
             let st = core.lock();
             let p = st.thread(parent).ok_or_else(|| "parent thread is gone".to_string())?;
             if p.is_worker() || p.depth >= MAX_DEPTH {
@@ -690,13 +689,6 @@ fn delegate(
                     .map(|p| format!("{} is disabled. Reusing the existing worker on {}.", p.name(), worker.provider.name()));
                 return Ok((worker.id.clone(), notice.into_iter().collect(), None));
             }
-            let max_workers = st.settings.max_workers.max(1);
-            if st.children(parent).filter(|c| c.busy()).count() >= max_workers {
-                return Err(HostError {
-                    message: format!("at most {max_workers} workers can run at once; wait for one first"),
-                    retryable: true,
-                });
-            }
             let busy = st.threads.iter().filter(|t| t.busy()).count();
             let max_procs = st.settings.max_procs;
             if busy >= max_procs {
@@ -708,18 +700,26 @@ fn delegate(
             // Isolated workers cannot collide with a shared-tree one, so only shared-tree siblings count.
             let siblings: Vec<(String, String)> =
                 st.children(parent).filter(|c| c.busy() && c.cwd.is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
-            let busy_models: Vec<_> = st.children(parent).filter(|c| c.busy()).map(|c| (c.provider, c.model.clone())).collect();
-            (p.project.clone(), siblings, p.provider, p.model.clone(), busy_models)
+            let busy_models: Vec<_> = st.children(parent).filter(|c| st.settings.task_routing && c.busy()).map(|c| (c.provider, c.model.clone())).collect();
+            let fixed = !st.settings.task_routing;
+            if fixed && !st.settings.prefs(p.provider).enabled {
+                return Err(format!("{} is disabled in settings", p.provider.name()).into());
+            }
+            (p.project.clone(), siblings, p.provider, p.model.clone(), p.effort.clone(), fixed, busy_models)
         };
-        let lead = model_rank(core, lead_provider, &lead_model);
+        let lead = if fixed { None } else { model_rank(core, lead_provider, &lead_model) };
         // Check while dispatch is serialized, including after any asynchronous worktree preparation.
         let advising = lead.is_some_and(|lead| busy_models.iter().any(|(p, m)| model_rank(core, *p, m).is_some_and(|rank| rank > lead)));
         let advisor = scout && !advising;
         let capped = cap_tier(&asked, lead, advisor);
         let tier = capped.unwrap_or(&asked);
-        let (prov, model, effort, redirect) = worker_route(core, tier, provider)?;
+        let (prov, model, effort, redirect) = if fixed {
+            (lead_provider, lead_model.clone(), "", None)
+        } else {
+            worker_route(core, tier, provider)?
+        };
         // A profile's model and effort apply only on the provider it was written for.
-        let routed_profile = profile.filter(|p| profile_provider(p).is_none_or(|w| w == prov));
+        let routed_profile = profile.filter(|p| !fixed && profile_provider(p).is_none_or(|w| w == prov));
         let allowed = |m: &str| {
             lead.is_none_or(|rank| model_rank(core, prov, m).is_some_and(|worker| worker <= rank + usize::from(advisor)))
         };
@@ -763,22 +763,22 @@ fn delegate(
         let overlap = if isolate || found.is_empty() { vec![] } else { predict_overlap(&named, &found, &others) };
         let child = core.new_thread(&project, prov, &model, Some(parent));
         core.edit(&child, |t| {
-            t.effort = Some(effort.into());
-            t.tier = Some(tier.into());
+            t.effort = if fixed { lead_effort } else { Some(effort.into()) };
+            t.tier = (!fixed).then(|| tier.into());
             t.cwd = worktree.take().map(|(path, _)| path);
             t.scout = scout;
             t.harness.task = task.to_string();
         });
-        core.log_event("delegate", parent, json!({"child": child, "provider": prov.name(), "tier": tier, "isolate": isolate, "has_check": check.is_some()}));
-        if tier_source == "escalated" {
+        core.log_event("delegate", parent, json!({"child": child, "provider": prov.name(), "tier": (!fixed).then_some(tier), "isolate": isolate, "has_check": check.is_some()}));
+        if !fixed && tier_source == "escalated" {
             core.log_event("escalated", parent, json!({"child": child, "tier": tier}));
         }
         core.edit(parent, |t| {
             let mut i = Item::new(Kind::Child { thread: child.clone() }, task.lines().next().unwrap_or(task));
-            i.detail = format!("{} · {tier}", prov.name());
+            i.detail = if fixed { prov.name().into() } else { format!("{} · {tier}", prov.name()) };
             t.items.push(i);
         });
-        let mut meta = json!({"tier_source": tier_source});
+        let mut meta = if fixed { json!({}) } else { json!({"tier_source": tier_source}) };
         let mut notices: Vec<String> = redirect.into_iter().collect();
         if let Some(asked_model) = profile_model.filter(|_| profile_capped) {
             meta["model_capped"] = json!({"asked": asked_model, "ran": model});
@@ -1630,6 +1630,7 @@ mod tests {
     #[test]
     fn first_message_carries_the_pack_for_both_providers() {
         let (c, _dir) = core();
+        c.update(|st| st.settings.task_routing = true);
         let repo = repo(&[("src/lib.rs", "pub fn build_index() {}\n")]);
         for provider in [Provider::Claude, Provider::Codex] {
             let lead = lead_in(&c, &repo);
@@ -1662,6 +1663,7 @@ mod tests {
     #[test]
     fn a_profile_shapes_the_worker_and_explicit_options_win() {
         let (c, _dir) = core();
+        c.update(|st| st.settings.task_routing = true);
         let lead = parent(&c, 0);
         let reviewer = Profile {
             name: "reviewer".into(),
@@ -1699,6 +1701,7 @@ mod tests {
     #[test]
     fn delegation_creates_and_reuses_an_isolated_worker_with_status_metadata() {
         let (c, dir) = core();
+        c.update(|st| st.settings.task_routing = true);
         let repo = repo(&[("src/lib.rs", "pub fn build_index() {}\n")]);
         let lead = lead_in(&c, &repo);
         assert!(c.mcp.set(Endpoint { port: 0, tokens: Mutex::default(), coordination: Arc::default(), dir: dir.0.join("mcp") }).is_ok());
@@ -1948,7 +1951,7 @@ mod tests {
         let lead = parent(&c, 0);
         c.edit(&lead, |t| t.model = "claude-sonnet-5-5".into());
         c.update(|st| {
-            st.settings.max_workers = 5;
+            st.settings.task_routing = true;
             st.settings.profiles = [("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-2")]
                 .into_iter()
                 .map(|(name, model)| Profile { name: name.into(), model: Some(model.into()), ..Profile::default() })
@@ -2022,14 +2025,24 @@ mod tests {
     }
 
     #[test]
-    fn codex_quota_fallback_respects_provider_override() {
-        use Provider::{Claude, Codex};
-        assert!(use_claude_fallback(Codex, None, Some(90.0), 90));
-        assert!(!use_claude_fallback(Codex, None, Some(89.9), 90));
-        assert!(!use_claude_fallback(Codex, None, None, 90));
-        assert!(!use_claude_fallback(Codex, Some(Codex), Some(100.0), 90));
-        assert!(!use_claude_fallback(Claude, None, Some(100.0), 90));
-        assert!(!use_claude_fallback(Codex, None, Some(100.0), 0), "0 turns the fallback off");
+    fn code_mode_workers_follow_the_lead_even_with_an_override() {
+        let (c, _dir) = core();
+        for (provider, other) in [(Provider::Claude, Provider::Codex), (Provider::Codex, Provider::Claude)] {
+            let lead = parent(&c, 0);
+            c.edit(&lead, |t| {
+                t.provider = provider;
+                t.model = "selected".into();
+                t.effort = Some("high".into());
+            });
+            for _ in 0..5 {
+                let code = format!("return leo.delegate({{task: '{TASK}', provider: '{}', tier: 'small', pack: false}})", other.name());
+                let id = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
+                let st = c.lock();
+                let worker = st.thread(&id).unwrap();
+                assert!(worker.tier.is_none());
+                assert_eq!((worker.provider, worker.model.as_str(), worker.effort.as_deref()), (provider, "selected", Some("high")));
+            }
+        }
     }
 
     #[test]
@@ -2084,6 +2097,8 @@ mod tests {
         assert!(handle(&c, &t, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
         let list = handle(&c, &t, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
         assert_eq!(list["result"]["tools"][0]["name"], "leo_run");
+        let description = list["result"]["tools"][0]["description"].as_str().unwrap();
+        assert!(description.contains("Workers inherit") && !description.contains("tier?:") && !description.contains("provider?:"));
         let bad = handle(&c, &t, &json!({"jsonrpc": "2.0", "id": 3, "method": "nope"})).unwrap();
         assert_eq!(bad["error"]["code"], -32601);
     }
@@ -2120,13 +2135,13 @@ mod tests {
         let e = run(&c, &worker, "return leo.delegate({task: T})").unwrap_err();
         assert!(e.contains("depth limit"), "{e}");
         assert!(run(&c, &t, "return leo.status('someone-else')").unwrap_err().contains("not one of your workers"));
-        for _ in 0..Settings::default().max_workers {
+        for _ in 0..Settings::default().max_procs {
             let child = c.new_thread(&project, Provider::Codex, "default", Some(&t));
             c.edit(&child, |x| x.status = Status::Running);
         }
         for (code, message, retryable) in [
             ("leo.delegate({task: T, tier: 'huge'})", "unknown tier", false),
-            ("leo.delegate({task: T})", "at most", true),
+            ("leo.delegate({task: T})", "already running", true),
             ("leo.status('someone-else')", "not one of your workers", false),
         ] {
             let script = format!("try {{ {code} }} catch (e) {{ return [e.message, e.retryable] }}");
@@ -2209,7 +2224,7 @@ mod tests {
         let child = c.new_thread(&project, Provider::Claude, "default", Some(&lead));
         let other_child = c.new_thread(&project, Provider::Claude, "default", Some(&other));
         c.update(|st| {
-            st.settings.max_workers = 1;
+            st.settings.max_procs = 2;
             st.thread_mut(&child).unwrap().status = Status::Running;
             st.thread_mut(&other_child).unwrap().status = Status::Running;
         });
@@ -2218,14 +2233,14 @@ mod tests {
         assert!(c.mcp.set(Endpoint { port: 0, tokens: Mutex::default(), coordination, dir: dir.0.join("mcp") }).is_ok());
         let script = "return leo.delegate({task: T, key: 'same'})";
         assert_eq!(run(&c, &lead, script).unwrap(), child);
-        assert!(run(&c, &other, script).unwrap_err().contains("at most"));
+        assert!(run(&c, &other, script).unwrap_err().contains("already running"));
         c.update(|st| st.settings.codex.enabled = false);
         let redirect = run(&c, &lead, "return leo.delegate({task: T, key: 'same', provider: 'codex'})").unwrap();
         assert_eq!(redirect, format!("codex is disabled. Reusing the existing worker on claude.\n{child}"));
         c.turn_done(&child, None);
         let replacement = c.new_thread(&project, Provider::Claude, "default", Some(&lead));
         c.edit(&replacement, |t| t.status = Status::Running);
-        assert!(run(&c, &lead, script).unwrap_err().contains("at most"));
+        assert!(run(&c, &lead, script).unwrap_err().contains("already running"));
     }
 
     #[test]
@@ -2337,7 +2352,7 @@ mod tests {
         let port = endpoint.port;
         use std::io::{Read, Write};
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
-        let request = |token: &str| {
+        let request = |token: &str, body: &str| {
             let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             write!(stream, "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -2345,9 +2360,12 @@ mod tests {
             stream.read_to_string(&mut out).unwrap();
             out
         };
-        let revoked = request(&token);
+        let revoked = request(&token, body);
         assert!(revoked.starts_with("HTTP/1.1 401"), "{revoked}");
-        let valid = request(&other_token);
+        let valid = request(&other_token, body);
         assert!(valid.starts_with("HTTP/1.1 200") && valid.contains(r#""name":"leo_run""#), "{valid}");
+        let code = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"leo_run","arguments":{"code":"return [2,3,4].map(n => n*n).join('-')"}}}"#;
+        let output = request(&endpoint.token_for(&parent(&c, 0)), code);
+        assert!(output.starts_with("HTTP/1.1 200") && output.contains(r#""text":"4-9-16""#), "{output}");
     }
 }

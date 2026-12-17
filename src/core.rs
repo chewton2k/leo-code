@@ -31,7 +31,6 @@ impl TurnEnd {
 pub(crate) type TurnStart = (Provider, u64, String, Vec<String>);
 
 /// Codex's prompt cache lifetime is not documented; 10 minutes is an assumption.
-const CODEX_CACHE_SECS: i64 = 600;
 const STALL: Duration = Duration::from_secs(600);
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(2);
 const CHECKPOINT_ITEMS: usize = 50;
@@ -45,14 +44,6 @@ const RETRY_DELAYS: [u64; 3] = [5, 20, 60];
 /// How long a running thread may stay silent before it gets a notice (`LEO_STALL_SECS` overrides).
 pub(crate) fn stall_limit() -> Duration {
     std::env::var("LEO_STALL_SECS").ok().and_then(|s| s.parse().ok()).map_or(STALL, Duration::from_secs)
-}
-
-fn cache_ttl(t: &Thread, s: &Settings) -> i64 {
-    match t.provider {
-        Provider::Claude if s.lead_cache_1h && !t.is_worker() => 3600,
-        Provider::Claude => 300,
-        Provider::Codex => CODEX_CACHE_SECS,
-    }
 }
 
 /// A turn's cache-read share (percent) and, when it fell under 20% from over 60% on a prompt over 20k tokens, the input re-read at full price.
@@ -456,17 +447,6 @@ struct Retry {
     waiting: bool,
 }
 
-/// Whether the prompt cache went cold on a big idle thread, so compacting first is cheaper.
-pub(crate) fn should_compact(t: &Thread, s: &Settings, now: i64) -> bool {
-    s.compact_cold
-        && !t.is_worker()
-        && !t.busy()
-        && t.session.is_some()
-        && t.last_active > 0
-        && now - t.last_active > cache_ttl(t, s)
-        && t.context_tokens >= s.compact_tokens
-}
-
 struct ChangeTurn {
     turn: u64,
     dir: String,
@@ -486,7 +466,7 @@ pub struct Core {
     pub(crate) codex_starting: Mutex<()>,
     pub mcp: OnceLock<crate::mcp::Endpoint>,
     focus: Mutex<Option<String>>,
-    /// Thread -> the turn that is a cold-cache compaction. Locked innermost, after `state`.
+    /// Thread -> the turn that is a manual compaction. Locked innermost, after `state`.
     compacting: Mutex<HashMap<String, u64>>,
     /// Active worktree comparisons, locked after `state`.
     change_turns: Mutex<HashMap<String, ChangeTurn>>,
@@ -818,7 +798,6 @@ impl Core {
                 context_tokens: 0,
                 context_window: 0,
                 context: Default::default(),
-                compact_floor: 0,
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
@@ -1127,16 +1106,25 @@ impl Core {
         })
     }
 
+    fn start_request(&self, t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
+        let compact = t.provider == Provider::Codex && text == "/compact" && images.is_empty();
+        let start = begin_turn_with(t, text, images);
+        if compact {
+            self.compacting.lock().unwrap().insert(t.id.clone(), t.turn);
+        }
+        self.log_turn_start(t, compact);
+        start
+    }
+
     pub(crate) fn prepare_send(&self, thread: &str, text: &str, images: Vec<String>) -> Option<TurnStart> {
         let text = text.trim().to_string();
         if text.is_empty() && images.is_empty() {
             return None;
         }
         self.ensure_loaded(thread);
-        let now = unix_now();
         self.update(|st| {
             let t = st.thread(thread)?;
-            let (provider, compact) = (t.provider, should_compact(t, &st.settings, now));
+            let provider = t.provider;
             let enabled = st.settings.prefs(provider).enabled;
             let t = st.thread_mut(thread)?;
             if !enabled {
@@ -1162,29 +1150,8 @@ impl Core {
             let start = if t.busy() && waiting.is_none() {
                 t.queue_insert(t.queue.len(), text, images);
                 None
-            } else if compact {
-                let mins = (now - t.last_active) / 60;
-                let tokens = t.context_tokens / 1000;
-                t.items.push(Item::new(
-                    Kind::Notice,
-                    format!("The cache went cold after {mins} min. Compacting about {tokens}k tokens before sending."),
-                ));
-                t.queue_insert(0, text, images);
-                let start = start_turn(t, "/compact".into());
-                self.log_event("compact", thread, json!({"idle_min": mins, "tokens": t.context_tokens}));
-                self.log_turn_start(t, true);
-                self.compacting.lock().unwrap().insert(thread.to_string(), t.turn);
-                self.save_thread(t);
-                Some(start)
             } else {
-                // Claude runs a typed /compact itself; Codex needs thread/compact/start.
-                // shortcut: a /compact queued behind a busy turn still goes to Codex as text; route the queue pop too if that matters.
-                let codex_compact = provider == Provider::Codex && text == "/compact" && images.is_empty();
-                let start = begin_turn_with(t, text, images);
-                if codex_compact {
-                    self.compacting.lock().unwrap().insert(thread.to_string(), t.turn);
-                }
-                self.log_turn_start(t, codex_compact);
+                let start = self.start_request(t, text, images);
                 self.save_thread(t);
                 Some(start)
             };
@@ -1489,7 +1456,6 @@ impl Core {
                     t.harness.pokes = 0;
                     self.cancel_measure(t);
                     t.items.push(Item::new(Kind::Notice, "Resuming automatically"));
-                    // A cold-cache compaction can delay the scheduled send by another turn.
                     let start = begin_turn_with(t, text, images);
                     self.log_turn_start(t, false);
                     self.save_thread(t);
@@ -2335,8 +2301,8 @@ impl Core {
             let (claude_on, codex_on) = (st.settings.claude.enabled, st.settings.codex.enabled);
             let codex_reset = st.codex_limits.as_ref().and_then(|l| l.resets_at);
             let listed = if codex_on { st.codex_models.clone() } else { vec![] };
+            let task_routing = st.settings.task_routing;
             let mut codex_spent = false;
-            let compact_at = st.thread(thread).and_then(|t| st.settings.compact_at(t));
             let (children_busy, auto_continue) = (st.children(thread).any(Thread::busy), st.settings.auto_continue);
             let t = st.thread_mut(thread).unwrap();
             // A provider may report completion while the MCP response is still being written.
@@ -2410,7 +2376,6 @@ impl Core {
                     t.handoff = Some(rebuilt_context(t));
                     t.session = None;
                     t.context_tokens = 0;
-                    t.compact_floor = 0;
                     t.items.push(Item::new(Kind::Notice, format!("Context rebuilt by the agent: {rebuilding} events collapsed")));
                     let prompt = turn_prompt(t, "Continue the task from where you left off.");
                     let start = start_turn(t, prompt);
@@ -2423,18 +2388,7 @@ impl Core {
                     t.last_turn_stopped = false;
                     // A worker's answer outlives the compaction turn that follows it.
                     t.final_text = if compacted && text.is_none() { t.final_text.take() } else { text.map(|s| truncate(&s, FINAL_CAP)) };
-                    if !compacted && t.session.is_some() && compact_at.is_some_and(|at| t.context_tokens >= at) {
-                        let window = t.effective_context_window();
-                        let pct = t.context_tokens * 100 / window;
-                        t.items.push(Item::new(Kind::Notice, format!("Context at {pct}% of the window; compacting.")));
-                        let kept = t.final_text.take();
-                        let start = start_turn(t, "/compact".into());
-                        t.final_text = kept;
-                        self.log_event("compact", thread, json!({"auto_pct": pct, "tokens": t.context_tokens}));
-                        self.log_turn_start(t, true);
-                        self.compacting.lock().unwrap().insert(thread.to_string(), t.turn);
-                        Some(start)
-                    } else if t.queue.is_empty() {
+                    if t.queue.is_empty() {
                         // A compaction that just finished still owes the turn before it its follow-up.
                         let next = if asking || rebuilding > 0 { FollowUp::None } else { follow_up(t, children_busy, auto_continue, unix_now()) };
                         let start = self.follow(t, next);
@@ -2450,9 +2404,8 @@ impl Core {
                         start
                     } else {
                         let (text, images) = t.queue_take(0);
-                        let start = begin_turn_with(t, text, images);
+                        let start = self.start_request(t, text, images);
                         t.items.last_mut().unwrap().promoted_turn = Some(t.turn);
-                        self.log_turn_start(t, false);
                         Some(start)
                     }
                 }
@@ -2462,6 +2415,7 @@ impl Core {
                     if t.is_worker()
                         && t.provider == Provider::Codex
                         && claude_on
+                        && task_routing
                         && t.routed_note.is_none()
                         && usage_spent(&why) =>
                 {
@@ -2486,6 +2440,7 @@ impl Core {
                     if t.is_worker()
                         && t.provider == Provider::Claude
                         && codex_on
+                        && task_routing
                         && t.routed_note.is_none()
                         && usage_spent(&why) =>
                 {
@@ -3246,6 +3201,7 @@ pub(crate) mod tests {
     fn codex_worker_out_of_quota_moves_to_claude() {
         let dir = TestDir::new();
         let (core, lead) = thread(&dir);
+        core.update(|st| st.settings.task_routing = true);
         let project = core.lock().thread(&lead).unwrap().project.clone();
         let worker = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
         core.edit(&worker, |t| {
@@ -3472,6 +3428,7 @@ pub(crate) mod tests {
     fn claude_worker_out_of_quota_moves_to_codex_once() {
         let dir = TestDir::new();
         let (core, lead) = thread(&dir);
+        core.update(|st| st.settings.task_routing = true);
         core.update(|st| st.codex_models = vec![("luna-9".into(), "Luna".into())]);
         let worker = tiered_worker(&core, &lead, Provider::Claude);
         assert!(core.finish_turn(&worker, 1, TurnEnd::Completed(None)).is_none());
@@ -3495,9 +3452,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn worker_limits_keep_the_selected_provider_by_default() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        for provider in [Provider::Claude, Provider::Codex] {
+            let worker = tiered_worker(&core, &lead, provider);
+            assert!(core.finish_turn(&worker, 1, TurnEnd::Failed("Usage limit reached".into())).is_none());
+            assert_eq!(core.lock().thread(&worker).unwrap().provider, provider);
+        }
+    }
+
+    #[test]
     fn quota_reroute_needs_the_other_provider_and_runs_once_either_way() {
         let dir = TestDir::new();
         let (core, lead) = thread(&dir);
+        core.update(|st| st.settings.task_routing = true);
         core.update(|st| st.settings.codex.enabled = false);
         let worker = tiered_worker(&core, &lead, Provider::Claude);
         assert!(core.finish_turn(&worker, 1, TurnEnd::Failed("Usage limit reached: x".into())).is_none());
@@ -3749,33 +3718,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn compacts_only_big_threads_whose_cache_went_cold() {
+    fn queued_manual_compaction_runs_only_when_requested() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
-        let mut s = Settings::default();
-        let mut t = core.lock().thread(&id).unwrap().summary();
-        (t.provider, t.session, t.last_active, t.context_tokens) = (Provider::Claude, Some("s".into()), 1000, 150_000);
-        assert!(!should_compact(&t, &s, 1000 + 3600), "warm under the 1 h lead cache");
-        assert!(should_compact(&t, &s, 1000 + 3601));
-        s.lead_cache_1h = false;
-        assert!(should_compact(&t, &s, 1000 + 301) && !should_compact(&t, &s, 1000 + 300));
-        t.provider = Provider::Codex;
-        assert!(!should_compact(&t, &s, 1000 + CODEX_CACHE_SECS) && should_compact(&t, &s, 1000 + CODEX_CACHE_SECS + 1));
-        let cold = 1000 + 7200;
-        t.context_tokens = 99_999;
-        assert!(!should_compact(&t, &s, cold), "small thread");
-        t.context_tokens = 100_000;
-        s.compact_cold = false;
-        assert!(!should_compact(&t, &s, cold));
-        s.compact_cold = true;
-        t.parent = Some("lead".into());
-        assert!(!should_compact(&t, &s, cold), "worker");
-        t.parent = None;
-        t.status = Status::Running;
-        assert!(!should_compact(&t, &s, cold), "busy");
-        t.status = Status::Idle;
-        t.last_active = 0;
-        assert!(!should_compact(&t, &s, cold), "never ran");
+        core.edit(&id, |t| {
+            t.session = Some("existing".into());
+            t.context_tokens = 260_000;
+            t.last_active = unix_now() - 7200;
+        });
+        let first = core.prepare_send(&id, "continue", vec![]).unwrap();
+        assert_eq!(first.2, "continue");
+        assert!(core.compacting.lock().unwrap().is_empty());
+        assert!(core.prepare_send(&id, "/compact", vec![]).is_none());
+        let next = core.finish_turn(&id, first.1, TurnEnd::Completed(None)).unwrap();
+        assert_eq!(core.compacting.lock().unwrap().get(&id), Some(&next.1));
+        assert!(core.finish_turn(&id, next.1, TurnEnd::Completed(None)).is_none());
+        assert!(core.compacting.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -4379,7 +4337,6 @@ pub(crate) mod tests {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let at = unix_now() + 3600;
-        core.update(|st| st.settings.compact_cold = true);
         core.edit(&id, |t| {
             (t.status, t.resume_at, t.resume_text) = (Status::Failed, Some(at), Some("go".into()));
             t.last_active = at - 7200;
@@ -4389,10 +4346,6 @@ pub(crate) mod tests {
             request.attachments = vec!["shot.png".into()];
             t.items.push(request);
         });
-        {
-            let st = core.lock();
-            assert!(should_compact(st.thread(&id).unwrap(), &st.settings, at));
-        }
         core.checkpoint(&id);
         core.store.flush();
         core.collect_garbage(Duration::ZERO);
@@ -4465,22 +4418,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn auto_compact_uses_the_reported_window_and_waits_after_a_compaction() {
-        let dir = TestDir::new();
-        let (core, id) = thread(&dir);
-        let mut settings = core.lock().settings.clone();
-        settings.auto_compact_pct = 50;
-        let mut t = core.lock().thread(&id).unwrap().summary();
-        t.provider = Provider::Claude;
-        t.model = "claude-opus-5-5".into();
-        assert_eq!(settings.compact_at(&t), Some(500_000), "table window until the provider reports one");
-        t.context_window = 200_000;
-        assert_eq!(settings.compact_at(&t), Some(100_000), "the reported window wins");
-        t.compact_floor = 150_000;
-        assert_eq!(settings.compact_at(&t), Some(170_000), "a big base prompt waits for another tenth of the window");
-    }
-
-    #[test]
     fn context_windows_by_provider_and_model() {
         let w = |p, m| context_window(p, m);
         assert_eq!(w(Provider::Claude, "claude-opus-5-5"), 1_000_000);
@@ -4489,72 +4426,6 @@ pub(crate) mod tests {
         assert_eq!(w(Provider::Claude, "default"), 1_000_000);
         assert_eq!(w(Provider::Claude, "claude-sonnet-4-5"), 200_000);
         assert_eq!(w(Provider::Codex, "gpt-6.2-sol"), 272_000);
-    }
-
-    /// An idle Codex lead with a session whose last turn just ended, 50% auto-compact, and `tokens` of context.
-    fn near_full(core: &Arc<Core>, id: &str, tokens: u64) -> u64 {
-        core.update(|st| st.settings.auto_compact_pct = 50);
-        core.edit(id, |t| {
-            t.session = Some("s".into());
-            t.context_tokens = tokens;
-        });
-        failed_lead(core, id, Provider::Codex)
-    }
-
-    #[test]
-    fn auto_compact_starts_at_the_threshold_not_below_and_drains_the_queue_after() {
-        let dir = TestDir::new();
-        let (core, id) = thread(&dir);
-        let turn = near_full(&core, &id, 135_999);
-        assert_eq!(core.finish_turn(&id, turn, TurnEnd::Completed(None)), None, "below 50% of 272k");
-
-        let turn = near_full(&core, &id, 100_000);
-        core.edit(&id, |t| {
-            t.context_window = 200_000;
-            t.queue.push("next".into());
-        });
-        let start = core.finish_turn(&id, turn, TurnEnd::Completed(None));
-        assert_eq!(start, Some((Provider::Codex, turn + 1, "/compact".into(), vec![])));
-        assert_eq!(core.compacting.lock().unwrap().get(&id), Some(&(turn + 1)));
-        {
-            let st = core.lock();
-            let t = st.thread(&id).unwrap();
-            assert_eq!((t.status, t.queue.clone()), (Status::Running, vec!["next".to_string()]));
-            assert!(t.items.iter().any(|i| i.text == "Context at 50% of the window; compacting."));
-        }
-        // The compaction turn does not trigger itself, even with the context still over; the queue then drains.
-        let after = core.finish_turn(&id, turn + 1, TurnEnd::Completed(None));
-        assert_eq!(after, Some((Provider::Codex, turn + 2, "next".into(), vec![])));
-        assert!(core.compacting.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn auto_compact_is_off_by_default_and_can_skip_workers() {
-        let dir = TestDir::new();
-        let (core, id) = thread(&dir);
-        let turn = near_full(&core, &id, 270_000);
-        core.update(|st| st.settings.auto_compact_pct = 0);
-        assert_eq!(core.finish_turn(&id, turn, TurnEnd::Completed(None)), None, "off");
-
-        let project = core.lock().thread(&id).unwrap().project.clone();
-        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&id));
-        core.update(|st| (st.settings.auto_compact_pct, st.settings.auto_compact_workers) = (50, false));
-        core.edit(&worker, |t| {
-            t.session = Some("w".into());
-            t.context_tokens = 270_000;
-            begin_turn(t, "task".into());
-        });
-        assert_eq!(core.finish_turn(&worker, 1, TurnEnd::Completed(Some("answer".into()))), None, "workers excluded");
-
-        core.update(|st| st.settings.auto_compact_workers = true);
-        core.edit(&worker, |t| {
-            begin_turn(t, "again".into());
-        });
-        let start = core.finish_turn(&worker, 2, TurnEnd::Completed(Some("answer".into())));
-        assert_eq!(start, Some((Provider::Codex, 3, "/compact".into(), vec![])));
-        assert_eq!(core.lock().thread(&worker).unwrap().final_text.as_deref(), Some("answer"), "the answer waits through the compaction");
-        core.finish_turn(&worker, 3, TurnEnd::Completed(None));
-        assert_eq!(core.lock().thread(&worker).unwrap().final_text.as_deref(), Some("answer"));
     }
 
     #[test]
@@ -4591,6 +4462,7 @@ pub(crate) mod tests {
     fn a_reroute_does_not_list_its_own_task_in_the_handoff() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
+        core.update(|st| st.settings.task_routing = true);
         let project = core.lock().thread(&id).unwrap().project.clone();
         let worker = core.new_thread(&project, Provider::Codex, "default", Some(&id));
         core.edit(&worker, |t| {
