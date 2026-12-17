@@ -829,8 +829,11 @@ impl eframe::App for App {
         let started = Instant::now();
         self.hot.clear();
         let ctx = ui.ctx().clone();
-        let theme = self.core.lock().settings.theme.clone();
-        crate::theme::follow_system(&ctx, &theme);
+        let (theme, reduce_motion) = {
+            let st = self.core.lock();
+            (st.settings.theme.clone(), st.settings.reduce_motion)
+        };
+        crate::theme::follow_system(&ctx, &theme, reduce_motion);
         self.sync_draft();
         let was_settings = self.show_settings;
         let stop_shortcut = self.shortcuts(ui);

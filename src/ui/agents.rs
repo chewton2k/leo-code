@@ -133,9 +133,7 @@ impl App {
                         let response = ui.interact(rect, ui.id().with(("open-agent", &agent.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                         let label = format!("{}{}, {}, {}, {}", agent.title, if agent.unread { ", unread" } else { "" }, agent.label, agent.detail, agent.activity);
                         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_str()));
-                        if response.hovered() || response.has_focus() {
-                            ui.painter().rect_filled(rect, 8, p().soft());
-                        }
+                        ui.painter().rect_filled(rect, 8, row_fill(ui, &response, false));
                         if response.has_focus() {
                             ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
                         }

@@ -616,8 +616,8 @@ impl App {
                         let key = format!("tools:{}:{}", self.details, item.id);
                         let caret = if self.expanded.contains(&key) != self.details { icon::CARET_DOWN } else { icon::CARET_RIGHT };
                         let button = egui::Button::new((
-                            ico(caret).color(p().tool),
-                            RichText::new(activity_summary(t.provider, run)).font(medium(13.0)).color(p().tool).atom_shrink(true),
+                            ico(caret).color(p().muted),
+                            RichText::new(activity_summary(t.provider, run)).font(medium(13.0)).color(p().text).atom_shrink(true),
                         ))
                         .frame(false)
                         .truncate();
@@ -815,7 +815,7 @@ impl App {
         let key = format!("tool:{}:{}", self.details, item.id);
         let open = self.expanded.contains(&key) != self.details;
         let ink = arrive(ui, item, p().muted, old);
-        let color = if tool_failed(provider, item) { p().bad } else { p().tool };
+        let color = if tool_failed(provider, item) { p().bad } else { p().muted };
         let title = if open { &item.text } else { item.text.lines().next().unwrap_or("") };
         let title = RichText::new(title).font(mono(12.5)).color(ink);
         let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
@@ -1342,18 +1342,20 @@ impl RowHeights {
     }
 }
 
-/// Fades a new item from muted ink to its resting colour over 600 ms.
 fn arrive(ui: &Ui, item: &Item, to: Color32, old: bool) -> Color32 {
+    if ui.style().animation_time == 0.0 {
+        return to;
+    }
     let now = ui.input(|i| i.time);
     let open = ui.data(|d| d.get_temp::<f64>(egui::Id::new("arrive-open"))).unwrap_or(f64::MAX);
     let id = ui.make_persistent_id(("arrive", &item.id));
     let seen = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || if old || now <= open + 0.1 { f64::NEG_INFINITY } else { now }));
-    let t = ((now - seen) / 0.6) as f32;
+    let t = ((now - seen) / 0.20) as f32;
     if t >= 1.0 {
         return to;
     }
     ui.ctx().request_repaint();
-    p().faint.lerp_to_gamma(to, t)
+    p().muted.lerp_to_gamma(to, egui::emath::easing::cubic_out(t))
 }
 
 /// The file a Read, Edit or Write row names, if its summary holds one.

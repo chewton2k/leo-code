@@ -36,21 +36,21 @@ impl App {
             }
             self.changes_job = None;
         }
-        if let Some((path, owner, message, result)) =
+        if let Some((path, owner, message, mut result)) =
             self.git_job.as_ref().and_then(|(path, owner, msg, slot)| slot.lock().unwrap().take().map(|result| (path, *owner, msg, result)))
         {
-            if result.is_ok() && let Some(message) = message {
-                if owner == notes_id(&self.git_project, &self.git_thread) {
-                    if message == &self.commit_msg {
-                        self.commit_msg.clear();
+            if let (Err(error), Some(message)) = (&mut result, message) {
+                let mut restore = |draft: &mut String| {
+                    if draft.is_empty() {
+                        draft.clone_from(message);
+                    } else {
+                        error.push_str(&format!("\nUncommitted message: {message}"));
                     }
+                };
+                if owner == notes_id(&self.git_project, &self.git_thread) {
+                    restore(&mut self.commit_msg);
                 } else {
-                    ctx.data_mut(|d| {
-                        let key = owner.with("commit");
-                        if d.get_temp::<String>(key).as_ref() == Some(message) {
-                            d.remove::<String>(key);
-                        }
-                    });
+                    ctx.data_mut(|d| restore(d.get_temp_mut_or_default::<String>(owner.with("commit"))));
                 }
             }
             if self.git_project.as_ref() == Some(path) {
@@ -101,6 +101,10 @@ impl App {
             && let Some(path) = self.git_project.clone()
         {
             let cwd = path.clone();
+            if message.is_some() {
+                self.commit_msg.clear();
+            }
+            self.git_note = None;
             let commit = message.clone();
             // Discard a refresh that started before this Git action.
             self.changes_at = None;
@@ -410,13 +414,20 @@ impl App {
                 }
                 ui.horizontal_wrapped(|ui| {
                     let idle = self.git_job.is_none() && self.git_project.is_some();
-                    let label = format!("Commit {} file{}", committable.len(), if committable.len() == 1 { "" } else { "s" });
-                    let commit = ui.add_enabled(idle && !committable.is_empty(), primary_button(&label));
+                    let pending = self.git_job.as_ref().filter(|(_, owner, ..)| *owner == store).map(|(_, _, msg, _)| msg.is_some());
+                    let committing = pending == Some(true);
+                    let label = if committing {
+                        "Committing…".into()
+                    } else {
+                        format!("Commit {} file{}", committable.len(), if committable.len() == 1 { "" } else { "s" })
+                    };
+                    let commit = ui.add_enabled(idle && !committable.is_empty() && !self.commit_msg.trim().is_empty(), primary_button(&label));
                     self.hot.insert("commit", commit.rect);
                     if commit.clicked() {
                         self.start_git_action(ui.ctx(), Some(self.commit_msg.clone()), committable.to_vec());
                     }
-                    let pr = egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().muted), "Create PR"));
+                    let label = if pending == Some(false) { "Creating PR…" } else { "Create PR" };
+                    let pr = egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().muted), label));
                     if ui.add_enabled(idle, pr).clicked() {
                         self.start_git_action(ui.ctx(), None, vec![]);
                     }
@@ -456,7 +467,7 @@ impl App {
                         Err(e) => (e.as_str(), p().danger),
                     };
                     egui::ScrollArea::vertical().max_height(88.0).min_scrolled_height(0.0).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
+                        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).selectable(true).wrap());
                     });
                 }
             },
@@ -808,6 +819,40 @@ mod tests {
         app.open_thread(project, a);
         app.update_git(&ctx);
         assert_eq!(app.commit_msg, "Only for A");
+    }
+
+    #[test]
+    fn failed_commit_restores_only_its_own_draft_and_preserves_new_typing() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let a = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let b = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let ctx = egui::Context::default();
+        for next in ["", "New message"] {
+            app.open_thread(project.clone(), a.clone());
+            app.update_git(&ctx);
+            app.commit_msg = "Keep me".into();
+            app.start_git_action(&ctx, Some(app.commit_msg.clone()), vec![]);
+            assert!(app.commit_msg.is_empty());
+            app.commit_msg = next.into();
+            app.open_thread(project.clone(), b.clone());
+            let until = Instant::now() + Duration::from_secs(3);
+            while app.git_job.is_some() && Instant::now() < until {
+                app.update_git(&ctx);
+                std::thread::yield_now();
+            }
+            assert!(app.git_job.is_none());
+            assert!(app.commit_msg.is_empty());
+            app.open_thread(project.clone(), a.clone());
+            app.update_git(&ctx);
+            assert_eq!(app.commit_msg, if next.is_empty() { "Keep me" } else { next });
+            if !next.is_empty() {
+                assert!(app.git_note.as_ref().unwrap().1.as_ref().unwrap_err().contains("Keep me"));
+            }
+        }
     }
 
     #[test]

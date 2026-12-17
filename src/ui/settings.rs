@@ -616,6 +616,13 @@ impl App {
                             }
                         },
                     );
+                    setting(ui, false, |ui| label_with_note(ui, "Reduce motion", "Skip transitions and pulsing activity indicators"), |ui| {
+                        let mut reduce_motion = saved.reduce_motion;
+                        if switch(ui, "Reduce motion", &mut reduce_motion) {
+                            let current = self.core.lock().settings.clone();
+                            self.core.save_settings(crate::state::Settings { reduce_motion, ..current });
+                        }
+                    });
                 });
 
                 section(ui, "Replies", |ui| {

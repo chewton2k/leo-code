@@ -212,6 +212,9 @@ impl Driver {
         if self.done {
             return;
         }
+        raw.events.clear();
+        raw.modifiers = Modifiers::NONE;
+        raw.focused = true;
         if let Some(pos) = self.pending_release.take() {
             raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
             return;

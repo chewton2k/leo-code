@@ -521,6 +521,7 @@ pub struct Settings {
     pub effort: String,
     /// "system", "light" or "dark".
     pub theme: String,
+    pub reduce_motion: bool,
     /// System notification when an agent finishes or needs you while leo is in the background.
     pub notify: bool,
     /// Keep the Mac awake while any agent works.
@@ -598,6 +599,7 @@ impl Default for Settings {
             model: "claude-opus-5-5".into(),
             effort: "high".into(),
             theme: "system".into(),
+            reduce_motion: false,
             notify: true,
             keep_awake: true,
             auto_update: true,

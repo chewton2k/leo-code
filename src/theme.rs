@@ -27,7 +27,6 @@ pub struct Palette {
     pub agent: Color32,
     pub accent: Color32,
     pub prompt: Color32,
-    pub tool: Color32,
     pub good: Color32,
     pub bad: Color32,
     pub danger: Color32,
@@ -48,9 +47,8 @@ const DARK: Palette = Palette {
     faint: Color32::from_rgb(0x9c, 0x98, 0x8f),
     line: Color32::from_rgb(0x34, 0x32, 0x2f),
     agent: Color32::from_rgb(0xb4, 0xcf, 0xe7),
-    accent: Color32::from_rgb(0x4a, 0xb5, 0xac),
-    prompt: Color32::from_rgb(0x28, 0x26, 0x38),
-    tool: Color32::from_rgb(0xb0, 0x9a, 0xd8),
+    accent: Color32::from_rgb(0xdf, 0xcf, 0xba),
+    prompt: Color32::from_rgb(0x34, 0x30, 0x2a),
     good: Color32::from_rgb(0x8d, 0xb8, 0x98),
     bad: Color32::from_rgb(0xd4, 0x9a, 0x91),
     danger: Color32::from_rgb(0xff, 0x6b, 0x61),
@@ -71,9 +69,8 @@ const LIGHT: Palette = Palette {
     faint: Color32::from_rgb(0x69, 0x68, 0x63),
     line: Color32::from_rgb(0xdc, 0xd9, 0xd1),
     agent: Color32::from_rgb(0x3f, 0x6d, 0x97),
-    accent: Color32::from_rgb(0x17, 0x78, 0x72),
-    prompt: Color32::from_rgb(0xee, 0xec, 0xf7),
-    tool: Color32::from_rgb(0x6b, 0x52, 0xab),
+    accent: Color32::from_rgb(0x54, 0x47, 0x38),
+    prompt: Color32::from_rgb(0xec, 0xe6, 0xdc),
     good: Color32::from_rgb(0x3a, 0x6f, 0x4c),
     bad: Color32::from_rgb(0xa1, 0x4a, 0x41),
     danger: Color32::from_rgb(0xbd, 0x2e, 0x27),
@@ -93,7 +90,7 @@ impl Palette {
     /// Ink at a low alpha, for pressed and selected fills.
     pub fn soft(&self) -> Color32 {
         let c = self.accent;
-        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), if self.dark { 42 } else { 30 })
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), if self.dark { 33 } else { 27 })
     }
 }
 
@@ -184,7 +181,7 @@ pub fn install(ctx: &egui::Context) {
 }
 
 /// Switch palettes when the system appearance changes; cheap to call every frame.
-pub fn follow_system(ctx: &egui::Context, choice: &str) {
+pub fn follow_system(ctx: &egui::Context, choice: &str, reduce_motion: bool) {
     let env = std::env::var("LEO_THEME").ok();
     let light = match env.as_deref().unwrap_or(choice) {
         "light" => true,
@@ -193,6 +190,10 @@ pub fn follow_system(ctx: &egui::Context, choice: &str) {
     };
     if light != IS_LIGHT.load(Ordering::Relaxed) {
         apply(ctx, light);
+    }
+    let duration = if reduce_motion { 0.0 } else { 0.15 };
+    if ctx.global_style().animation_time != duration {
+        ctx.all_styles_mut(|s| s.animation_time = duration);
     }
 }
 

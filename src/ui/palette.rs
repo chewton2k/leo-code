@@ -116,8 +116,15 @@ impl App {
             .map(|(cmd, label, keys)| (cmd, label.to_string(), keys.to_owned()))
             .chain(st.threads.iter().rev().filter(|t| !t.archived).filter_map(|t| {
                 let project = st.project(&t.project).filter(|p| !p.archived)?;
-                (subsequence(&t.title, query) || subsequence(&project.name, query))
-                    .then(|| (Cmd::Thread(t.project.clone(), t.id.clone()), t.title.clone(), project.name.clone()))
+                let draft = mode == Mode::Threads && (composer::has_images(Some(&t.id)) || if self.draft_owner.as_ref() == Some(&t.id) {
+                    !self.draft.trim().is_empty()
+                } else {
+                    self.drafts.get(&Some(t.id.clone())).is_some_and(|(text, _)| !text.trim().is_empty())
+                });
+                (subsequence(&t.title, query) || subsequence(&project.name, query) || draft && subsequence("draft", query)).then(|| {
+                    let detail = if draft { format!("Draft · {}", project.name) } else { project.name.clone() };
+                    (Cmd::Thread(t.project.clone(), t.id.clone()), t.title.clone(), detail)
+                })
             }))
             .collect()
     }
@@ -152,7 +159,7 @@ impl App {
     pub(super) fn palette_ui(&mut self, ctx: &egui::Context) {
         let Some(mut palette) = self.palette.take() else { return };
         let hint = match palette.mode {
-            Mode::Threads => "Filter by thread or project",
+            Mode::Threads => "Find a thread, project or draft",
             Mode::Commands => "Search actions, projects and threads",
             Mode::Files => "Find a file to add to your draft",
             Mode::Symbols => "Find a symbol to add to your draft",
@@ -275,9 +282,13 @@ mod tests {
         let chip = "[Pasted 50 lines]";
         app.draft = chip.into();
         app.pastes.insert(chip.into(), "private".into());
+        let rows = app.palette_items(Mode::Threads, "draft");
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0].0, Cmd::Thread(_, id) if id == &first));
         app.run_palette(Cmd::Thread(project.clone(), second));
         app.run_palette(Cmd::Insert("@src/main.rs".into()));
         assert_eq!(app.draft, "@src/main.rs");
+        assert_eq!(app.palette_items(Mode::Threads, "draft").len(), 2);
         assert!(app.pastes.is_empty());
         app.run_palette(Cmd::Thread(project, first));
         app.run_palette(Cmd::Insert("@src/lib.rs".into()));

@@ -58,7 +58,11 @@ impl App {
             .fade_in(false)
             .show(ctx, |ui| {
                 for (index, toast) in self.toasts.iter().enumerate() {
-                    let progress = (toast.born.elapsed().as_secs_f32() / ENTRANCE.as_secs_f32()).min(1.0);
+                    let progress = if ui.style().animation_time == 0.0 {
+                        1.0
+                    } else {
+                        egui::emath::easing::cubic_out((toast.born.elapsed().as_secs_f32() / ENTRANCE.as_secs_f32()).min(1.0))
+                    };
                     if progress < 1.0 {
                         ctx.request_repaint();
                     }
