@@ -100,17 +100,21 @@ impl App {
             let key = ui.make_persistent_id("agent-section");
             let mut filter = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or_default();
             let names = ["Needs you", "Working", "Finished"];
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut filter, 0, "All");
-                for (i, rows) in sections.iter().enumerate() {
-                    ui.selectable_value(&mut filter, i + 1, format!("{}  {}", names[i], rows.len()));
-                }
-            });
-            ui.data_mut(|d| d.insert_temp(key, filter));
-            ui.add_space(8.0);
             if filter > 0 && sections[filter - 1].is_empty() {
-                ui.label(RichText::new("No agents in this view.").color(p().muted));
+                filter = 0;
             }
+            if sections.iter().filter(|rows| !rows.is_empty()).count() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut filter, 0, "All");
+                    for (i, rows) in sections.iter().enumerate().filter(|(_, rows)| !rows.is_empty()) {
+                        ui.selectable_value(&mut filter, i + 1, format!("{}  {}", names[i], rows.len()));
+                    }
+                });
+                ui.add_space(8.0);
+            } else {
+                filter = 0;
+            }
+            ui.data_mut(|d| d.insert_temp(key, filter));
             egui::ScrollArea::vertical().id_salt(("agents-overview", filter)).auto_shrink(false).show(ui, |ui| {
                 for (i, rows) in sections.into_iter().enumerate() {
                     if rows.is_empty() || (filter > 0 && filter != i + 1) {

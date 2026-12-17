@@ -138,7 +138,7 @@ pub struct App {
     git_thread: Option<String>,
     changes_at: Option<Instant>,
     changes_job: Option<(String, Job<Result<crate::git::ChangeView, String>>)>,
-    git_job: Option<(String, Option<String>, Job<Result<String, String>>)>,
+    git_job: Option<(String, egui::Id, Option<String>, Job<Result<String, String>>)>,
     providers: Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>,
     terminal_cmd: Option<String>,
     focus_composer: bool,
@@ -160,7 +160,7 @@ pub struct App {
     shot_write: Option<Job<std::io::Result<()>>>,
     changes: Option<Result<crate::git::ChangeView, String>>,
     commit_msg: String,
-    git_note: Option<(String, Result<String, String>)>,
+    git_note: Option<(egui::Id, Result<String, String>)>,
     terminal: Option<crate::terminal::Terminal>,
     parked_terminals: HashMap<String, crate::terminal::Terminal>,
     terminal_job: Option<(String, Job<crate::terminal::Terminal>)>,
@@ -540,7 +540,9 @@ impl App {
         if !terminal_focused && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::CTRL, Key::O))) {
             self.details = !self.details;
         }
-        if enter && !self.show_agents {
+        if enter && !self.show_agents && !self.show_settings && !terminal_focused
+            && ctx.memory(|m| m.focused()).is_none_or(|id| self.draft_key().is_some_and(|key| id == composer::draft_id().with(key)))
+        {
             let busy = self.thread.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(|t| t.busy()));
             if busy {
                 self.steer();
@@ -1201,6 +1203,32 @@ mod tests {
         app.open_thread(project, first.clone());
         app.send();
         assert_eq!(app.core.lock().thread(&first).unwrap().queue, ["private"]);
+    }
+
+    #[test]
+    fn command_enter_does_not_send_from_another_editor() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.open_thread(project, id.clone());
+        app.sync_draft();
+        app.draft = "unfinished".into();
+        app.core.edit(&id, |t| t.status = Status::Stopping);
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            ui.text_edit_singleline(&mut app.commit_msg).request_focus();
+        });
+        let enter = egui::Event::Key {
+            key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND,
+        };
+        let _ = ctx.run_ui(egui::RawInput { events: vec![enter], ..Default::default() }, |ui| {
+            app.shortcuts(ui);
+        });
+        assert_eq!(app.draft, "unfinished");
+        assert!(app.core.lock().thread(&id).unwrap().queue.is_empty());
     }
 
     #[test]
