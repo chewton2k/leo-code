@@ -1,7 +1,83 @@
 use super::*;
 use egui::Modifiers as M;
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Commands,
+    Files,
+    Symbols,
+}
+
+type Entry = (Cmd, String, String);
+
+pub(super) struct Palette {
+    pub mode: Mode,
+    query: String,
+    sel: usize,
+    root: Option<String>,
+    changed: Instant,
+    job: Option<(Instant, Job<Vec<Entry>>)>,
+    results: Option<Vec<Entry>>,
+}
+
+impl Palette {
+    pub fn new(mode: Mode) -> Self {
+        Self { mode, query: String::new(), sel: 0, root: None, changed: Instant::now(), job: None, results: None }
+    }
+
+    fn search(&mut self, ctx: &egui::Context, root: Option<String>, edited: bool) -> &'static str {
+        if edited || self.root != root {
+            self.root = root;
+            self.changed = Instant::now();
+            self.results = None;
+            self.sel = 0;
+        }
+        let Some(root) = &self.root else { return "Open a project or wait for its worktree" };
+        if self.query.trim().is_empty() && self.mode == Mode::Symbols {
+            return "Type a symbol name to find its definition";
+        }
+        if self.results.is_some() {
+            return "No matches";
+        }
+        if let Some((started, job)) = &self.job {
+            let Some(rows) = job.lock().unwrap().take() else { return "Searching…" };
+            let current = *started == self.changed;
+            self.job = None;
+            if current {
+                self.results = Some(rows);
+                return "No matches";
+            }
+        }
+        let delay = Duration::from_millis(120).saturating_sub(self.changed.elapsed());
+        if delay.is_zero() {
+            let (mode, root, query) = (self.mode, root.clone(), self.query.trim().to_owned());
+            self.job = Some((self.changed, spawn_job(ctx, move || references(mode, &root, &query))));
+        } else {
+            ctx.request_repaint_after(delay);
+        }
+        "Searching…"
+    }
+}
+
+fn references(mode: Mode, root: &str, query: &str) -> Vec<Entry> {
+    if mode == Mode::Files {
+        let files = crate::graph::files(root);
+        return composer::matching_files(&files, &query.to_lowercase(), 32)
+            .map(|path| {
+                let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+                (Cmd::Insert(composer::file_reference(path)), file.into(), dir.into())
+            })
+            .collect();
+    }
+    crate::graph::symbols(root, query, 32).into_iter().map(|s| {
+        let text = format!("{}({} at line {}) ", composer::file_reference(&s.path), s.name, s.line);
+        (Cmd::Insert(text), s.name, format!("{}:{}", s.path, s.line))
+    }).collect()
+}
+
 enum Cmd {
+    Search(Mode),
+    Insert(String),
     Thread(String, String),
     NewThread,
     OpenProject,
@@ -21,29 +97,40 @@ impl App {
     /// Actions first, then live threads (newest first, project name faint), filtered by `query`.
     fn palette_items(&self, query: &str) -> Vec<(Cmd, String, String)> {
         let actions = [
-            (Cmd::NewThread, "New thread"),
-            (Cmd::OpenProject, "Open project"),
-            (Cmd::Settings, "Settings"),
-            (Cmd::Changes, "Toggle Changes"),
-            (Cmd::Terminal, "Toggle Terminal"),
-            (Cmd::Waiting, "Jump to thread that needs you"),
-            (Cmd::Agents, "Agents overview"),
+            (Cmd::NewThread, "New thread", "⌘N"),
+            (Cmd::Search(Mode::Files), "Add file to draft", "⌘P"),
+            (Cmd::Search(Mode::Symbols), "Add symbol to draft", "⇧⌘O"),
+            (Cmd::Agents, "Agents overview", "⇧⌘A"),
+            (Cmd::Waiting, "Jump to thread that needs you", "⌘J"),
+            (Cmd::Changes, "Toggle Changes and checkpoints", "⌘D"),
+            (Cmd::Terminal, "Toggle Terminal", "⌃`"),
+            (Cmd::OpenProject, "Open project", "⌘O"),
+            (Cmd::Settings, "Settings", "⌘,"),
         ];
         let st = self.core.lock();
-        let out: Vec<_> = actions
-            .into_iter()
-            .map(|(cmd, label)| (cmd, label.to_string(), String::new()))
-            .chain(st.threads.iter().rev().filter(|t| !t.archived).map(|t| {
-                let project = st.project(&t.project).map(|p| p.name.clone()).unwrap_or_default();
-                (Cmd::Thread(t.project.clone(), t.id.clone()), t.title.clone(), project)
+        actions.into_iter().filter(|(_, label, _)| subsequence(label, query))
+            .map(|(cmd, label, keys)| (cmd, label.to_string(), keys.to_owned()))
+            .chain(st.threads.iter().rev().filter(|t| !t.archived).filter_map(|t| {
+                let project = st.project(&t.project).filter(|p| !p.archived)?;
+                (subsequence(&t.title, query) || subsequence(&project.name, query))
+                    .then(|| (Cmd::Thread(t.project.clone(), t.id.clone()), t.title.clone(), project.name.clone()))
             }))
-            .filter(|(_, label, _)| subsequence(label, query))
-            .collect();
-        out
+            .collect()
     }
 
     fn run_palette(&mut self, cmd: Cmd) {
         match cmd {
+            Cmd::Search(mode) => self.palette = Some(Palette::new(mode)),
+            Cmd::Insert(text) => {
+                self.show_agents = false;
+                self.show_settings = false;
+                self.sync_draft();
+                if !self.draft.is_empty() && !self.draft.ends_with(char::is_whitespace) {
+                    self.draft.push(' ');
+                }
+                self.draft.push_str(&text);
+                self.focus_composer = true;
+            }
             Cmd::Thread(project, id) => {
                 self.open_thread(project, id);
             }
@@ -58,65 +145,143 @@ impl App {
     }
 
     pub(super) fn palette_ui(&mut self, ctx: &egui::Context) {
-        let Some((mut query, mut sel)) = self.palette.take() else { return };
-        let input_id = egui::Id::new("palette-query");
+        let Some(mut palette) = self.palette.take() else { return };
+        let hint = match palette.mode {
+            Mode::Commands => "Search actions, projects and threads",
+            Mode::Files => "Find a file to add to your draft",
+            Mode::Symbols => "Find a symbol to add to your draft",
+        };
+        let input_id = egui::Id::new(("palette-query", hint));
+        let heading = match palette.mode {
+            Mode::Commands => "Command palette",
+            Mode::Files => "Project files",
+            Mode::Symbols => "Project symbols",
+        };
         let mut run = None;
         let area = egui::Area::new(egui::Id::new("palette"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 96.0))
             .show(ctx, |ui| {
                 Frame::new().fill(p().raised).shadow(pop()).corner_radius(14).inner_margin(12).show(ui, |ui| {
-                    ui.set_width(440.0);
+                    ui.set_width((ctx.content_rect().width() - 56.0).clamp(180.0, 520.0));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(heading).font(medium(14.0)).color(p().text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            keycap(ui, "esc");
+                            ui.label(tag("Close"));
+                        });
+                    });
+                    ui.add_space(6.0);
                     // Taken before the text field sees them: it would otherwise move its cursor or drop focus.
                     let (down, up, enter) = ui.ctx().input_mut(|i| {
                         (i.consume_key(M::NONE, Key::ArrowDown), i.consume_key(M::NONE, Key::ArrowUp), i.consume_key(M::NONE, Key::Enter))
                     });
                     let edit = ui.add(
-                        egui::TextEdit::singleline(&mut query).id(input_id).hint_text("Search threads and actions").desired_width(f32::INFINITY),
+                        egui::TextEdit::singleline(&mut palette.query).id(input_id).hint_text(hint).desired_width(f32::INFINITY),
                     );
                     ui.memory_mut(|m| m.request_focus(input_id));
-                    if edit.changed() {
-                        sel = 0;
+                    let empty = if palette.mode == Mode::Commands {
+                        if edit.changed() || palette.results.is_none() {
+                            palette.results = Some(self.palette_items(&palette.query));
+                            palette.sel = 0;
+                        }
+                        "No matches"
+                    } else {
+                        palette.search(ctx, self.git_dir(), edit.changed())
+                    };
+                    let items = palette.results.as_deref().unwrap_or_default();
+                    let mut sel = palette.sel;
+                    if !items.is_empty() {
+                        if down { sel = (sel + 1) % items.len(); }
+                        if up { sel = (sel + items.len() - 1) % items.len(); }
                     }
-                    let items = self.palette_items(&query);
-                    if down {
-                        sel += 1;
-                    }
-                    if up {
-                        sel = sel.saturating_sub(1);
-                    }
-                    sel = sel.min(items.len().saturating_sub(1));
+                    palette.sel = sel;
                     ui.add_space(8.0);
                     if items.is_empty() {
-                        ui.label(RichText::new("No matches").color(p().faint));
+                        ui.label(RichText::new(empty).color(p().faint));
                     }
                     let mut pick = enter.then_some(sel);
-                    egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+                    let height = (items.len() as f32 * (32.0 + ui.spacing().item_spacing.y)).min((ctx.content_rect().height() - 240.0).clamp(80.0, 360.0));
+                    egui::ScrollArea::vertical().id_salt(heading).min_scrolled_height(height).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                         for (i, (_, label, project)) in items.iter().enumerate() {
                             let r = row(ui, label, i == sel, 0.0, |ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.add(egui::Label::new(RichText::new(project).size(12.0).color(p().faint)).truncate());
+                                    if palette.mode == Mode::Commands && !matches!(items[i].0, Cmd::Thread(..)) {
+                                        keycap(ui, project);
+                                    } else {
+                                        ui.add_sized([ui.available_width() * 0.48, 18.0], egui::Label::new(RichText::new(project).size(12.0).color(p().muted)).truncate());
+                                    }
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         ui.add(egui::Label::new(RichText::new(label).color(p().text)).truncate());
                                     });
                                 });
                             });
-                            if i == sel && (down || up) {
+                            if i == 0 {
+                                self.hot.insert("palette-first", r.rect);
+                            }
+                            if i == sel && (down || up || edit.changed()) {
                                 r.scroll_to_me(None);
                             }
-                            if r.clicked() {
+                            if r.on_hover_text(format!("{label}  {project}")).clicked() {
                                 pick = Some(i);
                             }
                         }
                     });
-                    run = pick.and_then(|i| items.into_iter().nth(i)).map(|(cmd, ..)| cmd);
+                    if !items.is_empty() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            keycap(ui, "↑↓");
+                            ui.label(tag("Navigate"));
+                            keycap(ui, "↵");
+                            ui.label(tag(if palette.mode == Mode::Commands { "Select" } else { "Add to draft" }));
+                        });
+                    }
+                    if let Some(i) = pick.filter(|i| *i < items.len()) {
+                        run = palette.results.as_mut().map(|rows| rows.remove(i).0);
+                    }
                 });
             });
         let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| !area.response.rect.contains(pos)));
         if let Some(cmd) = run {
             self.run_palette(cmd);
         } else if !outside {
-            self.palette = Some((query, sel));
+            self.palette = Some(palette);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_results_rank_names_before_directories_and_preserve_spaces() {
+        let files = ["probe/a.rs", "src/PROBE.rs", "src/probe test.rs"].map(String::from);
+        assert_eq!(composer::matching_files(&files, "probe", 2).collect::<Vec<_>>(), ["src/PROBE.rs", "src/probe test.rs"]);
+        assert_eq!(composer::file_reference(&files[2]), "\"src/probe test.rs\" ");
+    }
+
+    #[test]
+    fn typing_after_results_arrive_can_start_the_next_lookup() {
+        let mut palette = Palette::new(Mode::Files);
+        palette.root = Some("repo".into());
+        palette.job = Some((palette.changed, Arc::new(Mutex::new(Some(vec![])))));
+        let ctx = egui::Context::default();
+        palette.search(&ctx, Some("repo".into()), false);
+        assert!(palette.results.is_some() && palette.job.is_none());
+        palette.query = "main".into();
+        palette.search(&ctx, Some("repo".into()), true);
+        assert!(palette.results.is_none() && palette.job.is_none());
+    }
+
+    #[test]
+    fn switching_roots_discards_old_search_results() {
+        let mut search = Palette::new(Mode::Files);
+        search.root = Some("old".into());
+        let rows = vec![(Cmd::Insert("@old".into()), "old".into(), String::new())];
+        search.job = Some((search.changed - Duration::from_secs(1), Arc::new(Mutex::new(Some(rows)))));
+        let ctx = egui::Context::default();
+        search.search(&ctx, Some("new".into()), false);
+        assert!(search.results.is_none() && search.job.is_none());
     }
 }

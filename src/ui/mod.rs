@@ -34,6 +34,9 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
     ("⌃`", "Terminal"),
     ("⌘,", "Settings"),
     ("⌘K", "Command palette"),
+    ("⌘P", "Add a file to the draft"),
+    ("⇧⌘O", "Add a symbol to the draft"),
+    ("⇧⌘A", "Agents overview"),
     ("⌘Q", "Hold or press twice to quit"),
     ("⌘B", "Toggle sidebar"),
     ("⌘F", "Filter threads and projects"),
@@ -121,7 +124,7 @@ pub struct App {
     settings_tab: usize,
     show_shortcuts: bool,
     /// Command palette: (query, selected row) while open.
-    palette: Option<(String, usize)>,
+    palette: Option<palette::Palette>,
     sidebar_hidden: bool,
     /// Turn last viewed per thread this session; a finished turn beyond it is unread.
     seen_turn: std::collections::HashMap<String, u64>,
@@ -277,6 +280,7 @@ impl App {
             self.terminal = None;
         }
         self.show_agents = false;
+        self.show_settings = false;
         self.project = Some(id);
         self.thread = None;
         self.composing = false;
@@ -304,6 +308,7 @@ impl App {
         drop(st);
         self.show_archive = false;
         self.show_agents = false;
+        self.show_settings = false;
         self.thread = None;
         self.composing = true;
         self.focus_composer = true;
@@ -444,10 +449,22 @@ impl App {
             self.show_shortcuts = !self.show_shortcuts;
             return false;
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::K))) {
+        if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::A))) {
             self.show_shortcuts = false;
-            self.palette = if self.palette.is_some() { None } else { Some(Default::default()) };
+            self.palette = None;
+            self.toggle_agents();
             return false;
+        }
+        for (mods, key, mode) in [
+            (M::COMMAND, Key::K, palette::Mode::Commands),
+            (M::COMMAND, Key::P, palette::Mode::Files),
+            (M::COMMAND | M::SHIFT, Key::O, palette::Mode::Symbols),
+        ] {
+            if ctx.input_mut(|i| i.consume_shortcut(&K::new(mods, key))) {
+                self.show_shortcuts = false;
+                self.palette = self.palette.as_ref().is_none_or(|p| p.mode != mode).then(|| palette::Palette::new(mode));
+                return false;
+            }
         }
         if self.show_shortcuts || self.palette.is_some() {
             if ctx.input_mut(|i| {
@@ -653,8 +670,9 @@ impl App {
     }
 
     fn toggle_changes(&mut self) {
-        let was_hidden = self.show_agents && !self.show_settings;
+        let was_hidden = self.show_agents || self.show_settings;
         self.show_agents = false;
+        self.show_settings = false;
         self.show_changes = was_hidden || !self.show_changes;
         if self.show_changes && self.changes_job.is_none() {
             self.changes_at = None;
@@ -675,6 +693,9 @@ impl crate::driver::Host for App {
         };
         self.model = model.to_string();
         true
+    }
+    fn draft(&self) -> &str {
+        &self.draft
     }
     fn set_commit_message(&mut self, text: &str) {
         self.commit_msg = text.to_string();
@@ -801,6 +822,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let started = Instant::now();
         self.hot.clear();
         let ctx = ui.ctx().clone();
         let theme = self.core.lock().settings.theme.clone();
@@ -892,6 +914,7 @@ impl eframe::App for App {
             }
         }
         self.ui_passes = self.ui_passes.saturating_add(1);
+        self.diag.record_ui(started.elapsed());
         self.screenshot(&ctx);
     }
 
@@ -1119,6 +1142,12 @@ mod tests {
         assert!(!app.show_agents && app.show_changes);
         app.toggle_changes();
         assert!(!app.show_changes);
+        app.show_settings = true;
+        app.toggle_changes();
+        assert!(app.show_changes && !app.show_settings);
+        app.show_settings = true;
+        app.new_thread();
+        assert!(app.composing && !app.show_settings);
     }
 
     #[test]

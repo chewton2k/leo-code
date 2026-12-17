@@ -185,7 +185,7 @@ fn skill_rows(list: &[skills::Skill], q: &str) -> Vec<Hit> {
         .collect()
 }
 
-fn file_rows(list: &[String], q: &str) -> Vec<Hit> {
+pub(super) fn matching_files<'a>(list: &'a [String], q: &str, limit: usize) -> impl Iterator<Item = &'a str> {
     let mut v: Vec<(u8, &String)> = list
         .iter()
         .filter_map(|f| {
@@ -193,17 +193,25 @@ fn file_rows(list: &[String], q: &str) -> Vec<Hit> {
             Some((skills::rank(name, q).or_else(|| skills::rank(f, q).map(|r| r + 3))?, f))
         })
         .collect();
-    v.sort_by_key(|(r, f)| (*r, f.len()));
-    v.into_iter()
-        .take(MENU_ROWS)
-        .map(|(_, f)| {
+    let key = |(rank, path): &(u8, &String)| (*rank, path.len());
+    if v.len() > limit {
+        v.select_nth_unstable_by(limit, |a, b| key(a).cmp(&key(b)).then_with(|| a.1.cmp(b.1)));
+        v.truncate(limit);
+    }
+    v.sort_unstable_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.1.cmp(b.1)));
+    v.into_iter().map(|(_, f)| f.as_str())
+}
+
+fn file_rows(list: &[String], q: &str) -> Vec<Hit> {
+    matching_files(list, q, MENU_ROWS)
+        .map(|f| {
             let (dir, name) = f.rsplit_once('/').unwrap_or(("", f));
             Hit { name: name.into(), hint: dir.into(), tag: "", insert: file_reference(f) }
         })
         .collect()
 }
 
-fn file_reference(path: &str) -> String {
+pub(super) fn file_reference(path: &str) -> String {
     if path.chars().any(char::is_whitespace) {
         // Both providers receive the full path as text when an @ mention would split it.
         format!("{} ", serde_json::Value::String(path.to_owned()))

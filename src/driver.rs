@@ -29,6 +29,7 @@ pub enum Step {
     Sleep(f64),
     Shot(String),
     Expect(String),
+    ExpectDraft(String),
     ExpectThreads(usize),
     ExpectChildren(usize),
     ExpectStatus(String),
@@ -65,7 +66,7 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
                 match parts.as_slice() {
                     ["children", n, s] => Step::Wait("children".into(), n.parse().map_err(|_| bad())?, s.parse().map_err(|_| bad())?),
-                    [what @ ("idle" | "settled" | "approval" | "busy" | "stopping"), s] => Step::Wait((*what).into(), 0, s.parse().map_err(|_| bad())?),
+                    [what @ ("idle" | "settled" | "approval" | "busy" | "stopping" | "results"), s] => Step::Wait((*what).into(), 0, s.parse().map_err(|_| bad())?),
                     _ => return Err(bad()),
                 }
             }
@@ -73,6 +74,7 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
             "allow-until-idle" => Step::AllowUntilIdle(rest.parse().map_err(|_| bad())?),
             "shot" => Step::Shot(rest.into()),
             "expect" => Step::Expect(rest.into()),
+            "expect-draft" if !rest.is_empty() => Step::ExpectDraft(rest.into()),
             "expect-threads" => Step::ExpectThreads(rest.parse().map_err(|_| bad())?),
             "expect-children" => Step::ExpectChildren(rest.parse().map_err(|_| bad())?),
             "expect-status" => match rest {
@@ -127,6 +129,7 @@ fn key(s: &str) -> Option<(Key, Modifiers)> {
 pub trait Host {
     fn open_dir(&mut self, dir: &str);
     fn set_provider(&mut self, provider: &str, model: &str) -> bool;
+    fn draft(&self) -> &str;
     fn set_commit_message(&mut self, text: &str);
     fn hot(&self) -> &HashMap<&'static str, Rect>;
     /// (selected thread status as text, its live child count, total threads)
@@ -283,6 +286,7 @@ impl Driver {
                     "approval" => status == "waiting",
                     "busy" => status == "running" || status == "waiting",
                     "stopping" => status == "stopping",
+                    "results" => host.hot().contains_key("palette-first"),
                     "children" => children >= *n,
                     _ => true,
                 };
@@ -352,6 +356,9 @@ impl Driver {
                 };
                 self.log(&step, &result);
             }
+            Step::ExpectDraft(text) => {
+                self.log(&step, if host.draft().contains(text) { "ok" } else { "FAIL draft missing expected text" });
+            }
             Step::ExpectThreads(n) => {
                 let (_, _, total) = host.observe();
                 self.log(&step, &if total >= *n { format!("ok ({total})") } else { format!("FAIL {total} threads") });
@@ -413,5 +420,7 @@ mod tests {
         assert!(parse("expect-children many").is_err());
         assert_eq!(parse("select Create a.py").unwrap(), vec![Step::Select("Create a.py".into())]);
         assert!(parse("select").is_err());
+        assert!(parse("expect-draft").is_err());
+        assert_eq!(parse("expect-draft @src/app.rs").unwrap(), [Step::ExpectDraft("@src/app.rs".into())]);
     }
 }
