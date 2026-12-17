@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="330" viewBox="0 0 760 330" role="img" aria-label="Agent task: Leo Code 13.2 s, 364 MiB, 49.7k new input and 1.4k output tokens; T3 Code 20.0 s, 532 MiB, 108.7k and 2.7k; Orca 24.5 s, 825 MiB, 88.2k and 2.2k" font-family="-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif">
+<rect width="760" height="330" rx="12" fill="#181715"/>
+<text x="28" y="40" font-size="15" font-weight="600" fill="#ededed">Time to finish</text>
+<text x="360" y="40" font-size="12" font-weight="600" fill="#b4cfe7" text-anchor="end">1.5× faster</text>
+<text x="28" y="58" font-size="12" fill="#9c988f">seconds, send to final reply</text>
+<text x="28" y="88" font-size="13" fill="#ededed" font-weight="600">Leo Code</text>
+<rect x="108" y="76" width="98.1" height="16" rx="3" fill="#b4cfe7"/>
+<text x="214.1" y="88" font-size="13" font-weight="600" fill="#b4cfe7">13.2 s</text>
+<text x="28" y="116" font-size="13" fill="#9c988f" font-weight="400">T3 Code</text>
+<rect x="108" y="104" width="148.6" height="16" rx="3" fill="#4a4844"/>
+<text x="264.6" y="116" font-size="13" font-weight="600" fill="#ededed">20.0 s</text>
+<text x="28" y="144" font-size="13" fill="#9c988f" font-weight="400">Orca</text>
+<rect x="108" y="132" width="182.0" height="16" rx="3" fill="#4a4844"/>
+<text x="298.0" y="144" font-size="13" font-weight="600" fill="#ededed">24.5 s</text>
+<text x="400" y="40" font-size="15" font-weight="600" fill="#ededed">Peak memory</text>
+<text x="732" y="40" font-size="12" font-weight="600" fill="#b4cfe7" text-anchor="end">1.5× less</text>
+<text x="400" y="58" font-size="12" fill="#9c988f">MiB, Activity Monitor basis</text>
+<text x="400" y="88" font-size="13" fill="#ededed" font-weight="600">Leo Code</text>
+<rect x="480" y="76" width="80.3" height="16" rx="3" fill="#b4cfe7"/>
+<text x="568.3" y="88" font-size="13" font-weight="600" fill="#b4cfe7">364 MiB</text>
+<text x="400" y="116" font-size="13" fill="#9c988f" font-weight="400">T3 Code</text>
+<rect x="480" y="104" width="117.4" height="16" rx="3" fill="#4a4844"/>
+<text x="605.4" y="116" font-size="13" font-weight="600" fill="#ededed">532 MiB</text>
+<text x="400" y="144" font-size="13" fill="#9c988f" font-weight="400">Orca</text>
+<rect x="480" y="132" width="182.0" height="16" rx="3" fill="#4a4844"/>
+<text x="670.0" y="144" font-size="13" font-weight="600" fill="#ededed">825 MiB</text>
+<text x="28" y="190" font-size="15" font-weight="600" fill="#ededed">New input tokens</text>
+<text x="360" y="190" font-size="12" font-weight="600" fill="#b4cfe7" text-anchor="end">1.8× fewer</text>
+<text x="28" y="208" font-size="12" fill="#9c988f">uncached input, incl. cache writes</text>
+<text x="28" y="238" font-size="13" fill="#ededed" font-weight="600">Leo Code</text>
+<rect x="108" y="226" width="83.2" height="16" rx="3" fill="#b4cfe7"/>
+<text x="199.2" y="238" font-size="13" font-weight="600" fill="#b4cfe7">49.7k</text>
+<text x="28" y="266" font-size="13" fill="#9c988f" font-weight="400">T3 Code</text>
+<rect x="108" y="254" width="182.0" height="16" rx="3" fill="#4a4844"/>
+<text x="298.0" y="266" font-size="13" font-weight="600" fill="#ededed">108.7k</text>
+<text x="28" y="294" font-size="13" fill="#9c988f" font-weight="400">Orca</text>
+<rect x="108" y="282" width="147.7" height="16" rx="3" fill="#4a4844"/>
+<text x="263.7" y="294" font-size="13" font-weight="600" fill="#ededed">88.2k</text>
+<text x="400" y="190" font-size="15" font-weight="600" fill="#ededed">Output tokens</text>
+<text x="732" y="190" font-size="12" font-weight="600" fill="#b4cfe7" text-anchor="end">1.5× fewer</text>
+<text x="400" y="208" font-size="12" fill="#9c988f">lead and worker combined</text>
+<text x="400" y="238" font-size="13" fill="#ededed" font-weight="600">Leo Code</text>
+<rect x="480" y="226" width="96.5" height="16" rx="3" fill="#b4cfe7"/>
+<text x="584.5" y="238" font-size="13" font-weight="600" fill="#b4cfe7">1.4k</text>
+<text x="400" y="266" font-size="13" fill="#9c988f" font-weight="400">T3 Code</text>
+<rect x="480" y="254" width="182.0" height="16" rx="3" fill="#4a4844"/>
+<text x="670.0" y="266" font-size="13" font-weight="600" fill="#ededed">2.7k</text>
+<text x="400" y="294" font-size="13" fill="#9c988f" font-weight="400">Orca</text>
+<rect x="480" y="282" width="148.9" height="16" rx="3" fill="#4a4844"/>
+<text x="636.9" y="294" font-size="13" font-weight="600" fill="#ededed">2.2k</text>
+</svg>
