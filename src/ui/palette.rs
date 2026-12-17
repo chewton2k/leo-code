@@ -194,6 +194,7 @@ impl App {
                         egui::TextEdit::singleline(&mut palette.query).id(input_id).hint_text(hint).desired_width(f32::INFINITY),
                     );
                     ui.memory_mut(|m| m.request_focus(input_id));
+                    let reset_scroll = palette.results.is_none() || edit.changed();
                     let empty = if matches!(palette.mode, Mode::Commands | Mode::Threads) {
                         if edit.changed() || palette.results.is_none() {
                             palette.results = Some(self.palette_items(palette.mode, &palette.query));
@@ -216,8 +217,16 @@ impl App {
                     }
                     let mut pick = enter.then_some(sel);
                     let height = (items.len() as f32 * (32.0 + ui.spacing().item_spacing.y)).min((ctx.content_rect().height() - 240.0).clamp(80.0, 360.0));
-                    egui::ScrollArea::vertical().id_salt(heading).min_scrolled_height(height).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
-                        for (i, (_, label, project)) in items.iter().enumerate() {
+                    let scroll = egui::ScrollArea::vertical().id_salt(heading).min_scrolled_height(height).max_height(height).auto_shrink([false, true]);
+                    let scroll = if reset_scroll { scroll.vertical_scroll_offset(0.0) } else { scroll };
+                    scroll.show_rows(ui, 32.0, items.len(), |ui, rows| {
+                        if !items.is_empty() && (down || up || edit.changed()) {
+                            let offset = (sel as f32 - rows.start as f32) * (32.0 + ui.spacing().item_spacing.y);
+                            let pos = ui.max_rect().min + egui::vec2(0.0, offset);
+                            ui.scroll_to_rect(egui::Rect::from_min_size(pos, egui::vec2(ui.available_width(), 32.0)), None);
+                        }
+                        for i in rows {
+                            let (_, label, project) = &items[i];
                             let r = row(ui, label, i == sel, 0.0, |ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if palette.mode == Mode::Commands && !matches!(items[i].0, Cmd::Thread(..)) {
@@ -232,9 +241,6 @@ impl App {
                             });
                             if i == 0 {
                                 self.hot.insert("palette-first", r.rect);
-                            }
-                            if i == sel && (down || up || edit.changed()) {
-                                r.scroll_to_me(None);
                             }
                             if r.on_hover_text(format!("{label}  {project}")).clicked() {
                                 pick = Some(i);
@@ -294,6 +300,34 @@ mod tests {
         app.run_palette(Cmd::Insert("@src/lib.rs".into()));
         assert_eq!(app.draft, format!("{chip} @src/lib.rs"));
         assert_eq!(app.pastes[chip], "private");
+    }
+
+    #[test]
+    fn switcher_wraps_to_the_last_thread_and_scrolls_it_into_view() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let mut palette = Palette::new(Mode::Threads);
+        palette.results = Some((0..500).map(|i| (Cmd::Thread("p".into(), i.to_string()), format!("Item {i}"), "repo".into())).collect());
+        app.palette = Some(palette);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut frame = |time, key| {
+            let mut input = egui::RawInput { time: Some(time), ..Default::default() };
+            if let Some(key) = key {
+                input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: M::NONE });
+            }
+            ctx.run_ui(input, |_| app.palette_ui(&ctx))
+        };
+        frame(0.0, None);
+        frame(0.1, Some(Key::ArrowUp));
+        frame(0.2, None);
+        for i in 3..10 { frame(i as f64 * 0.1, None); }
+        let output = frame(1.0, None);
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Item 499" && s.clip_rect.contains(t.pos))));
+        frame(1.1, Some(Key::Enter));
+        assert_eq!(app.thread.as_deref(), Some("499"));
     }
 
     #[test]
