@@ -622,7 +622,7 @@ impl App {
                         .frame(false)
                         .truncate();
                         let response = ui.add(button);
-                        self.hot.insert("tool-group", response.rect);
+                        self.hot.entry("tool-group-first").or_insert(response.rect);
                         self.toggle_expanded(&key, response.clicked()) != self.details
                     };
                     if open {
@@ -820,10 +820,12 @@ impl App {
         let title = RichText::new(title).font(mono(12.5)).color(ink);
         let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
         // egui otherwise applies truncation to the leading icon, which is also text.
-        let button =
-            egui::Button::new((ico(caret).color(color), ico(tool_icon(&item.text)).color(color), title.atom_shrink(true))).frame(false);
+        let glyph = tool_icon(&item.text);
+        let button = egui::Button::new((ico(caret).color(color), ico(glyph).color(color), title.atom_shrink(true))).frame(false);
         let resp = ui.add(if open { button.wrap() } else { button.truncate() });
-        self.hot.insert("tool-row", resp.rect);
+        if glyph == icon::TERMINAL {
+            self.hot.entry(if open { "command-open" } else { "command-closed" }).or_insert(resp.rect);
+        }
         self.toggle_expanded(&key, resp.clicked());
         // With a diff the input JSON is redundant; the output follows it after a blank line.
         let output = if item.diff.is_empty() { item.detail.as_str() } else { item.detail.split_once("\n\n").map_or("", |(_, out)| out) };

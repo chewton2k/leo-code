@@ -463,11 +463,11 @@ fn native_checkpoint_round_trip() {
             t.items.push(prompt);
             for (name, result) in [
                 ("Read src/ui/mod.rs", "Keyboard shortcuts"),
-                ("Read src/ui/palette.rs", "Command palette"),
                 (
                     "$ cargo test --locked ui::palette -- --test-threads=2",
                     "running 2 tests\ntest palette_search ... ok\ntest keyboard_selection ... ok",
                 ),
+                ("Read src/ui/palette.rs", "Command palette"),
             ] {
                 let mut tool = Item::new(Kind::Tool, name);
                 tool.detail = result.into();
@@ -499,16 +499,16 @@ shot switcher
 key enter
 sleep 0.3
 expect-draft-exact Preserve keyboard focus
-click tool-group
-click tool-row
+click tool-group-first
+click command-closed
 sleep 0.3
 shot tools
-click tool-row
-click tool-group
+click command-open
+click tool-group-first
 key ctrl+o
-click tool-group
-click tool-group
-click tool-row
+click tool-group-first
+click tool-group-first
+click command-open
 key ctrl+o
 key cmd+d
 click checkpoints

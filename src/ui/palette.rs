@@ -262,6 +262,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inserting_after_a_thread_switch_preserves_the_other_drafts_paste() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let first = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let second = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.open_thread(project.clone(), first.clone());
+        app.sync_draft();
+        let chip = "[Pasted 50 lines]";
+        app.draft = chip.into();
+        app.pastes.insert(chip.into(), "private".into());
+        app.run_palette(Cmd::Thread(project.clone(), second));
+        app.run_palette(Cmd::Insert("@src/main.rs".into()));
+        assert_eq!(app.draft, "@src/main.rs");
+        assert!(app.pastes.is_empty());
+        app.run_palette(Cmd::Thread(project, first));
+        app.run_palette(Cmd::Insert("@src/lib.rs".into()));
+        assert_eq!(app.draft, format!("{chip} @src/lib.rs"));
+        assert_eq!(app.pastes[chip], "private");
+    }
+
+    #[test]
     fn file_results_rank_names_before_directories_and_preserve_spaces() {
         let files = ["probe/a.rs", "src/PROBE.rs", "src/probe test.rs"].map(String::from);
         assert_eq!(composer::matching_files(&files, "probe", 2).collect::<Vec<_>>(), ["src/PROBE.rs", "src/probe test.rs"]);
