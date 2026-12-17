@@ -28,6 +28,11 @@ impl<T: Send + Sync + 'static> Slots<T> {
         Self(Mutex::new(BTreeMap::new()))
     }
 
+    fn peek(&self, key: &str) -> Option<Arc<Vec<T>>> {
+        let slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        slots.get(key).filter(|entry| entry.0.is_some()).map(|entry| entry.1.clone())
+    }
+
     pub fn get(&'static self, key: &str, load: impl FnOnce() -> Vec<T> + Send + 'static, wake: impl FnOnce() + Send + 'static) -> Arc<Vec<T>> {
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let e = m.entry(key.to_string()).or_insert_with(|| (None, Arc::new(Vec::new()), false));
@@ -45,6 +50,21 @@ impl<T: Send + Sync + 'static> Slots<T> {
 }
 
 static SLOTS: Slots<Skill> = Slots::new();
+
+pub fn known(project_dir: &str, provider: Provider, wake: impl FnOnce() + Send + 'static) -> Arc<Vec<Skill>> {
+    let key = format!("{}\0{project_dir}", provider.name());
+    if let Some(list) = SLOTS.peek(&key) {
+        return list;
+    }
+    let local = format!("local\0{key}");
+    if let Some(list) = SLOTS.peek(&local) {
+        return list;
+    }
+    let dir = project_dir.to_owned();
+    SLOTS.get(&local, move || {
+        load(Path::new(&dir), std::env::var_os("HOME").map(PathBuf::from).as_deref(), provider, None)
+    }, wake)
+}
 
 /// The cached list for a project and provider; empty until the first load lands, then `wake` is called.
 pub fn cached(core: Arc<Core>, project_dir: &str, provider: Provider, wake: impl FnOnce() + Send + 'static) -> Arc<Vec<Skill>> {
@@ -272,6 +292,23 @@ mod tests {
             [("compact", "built-in"), ("statusline", "codex"), ("humanizer", "codex"), ("leo:goal", "leo"), ("leo:until", "leo"), ("leo:review", "leo"), ("leo:btw", "leo")]
         );
         assert_eq!(load(Path::new("/nonexistent-leo"), None, Provider::Claude, None).len(), 2 + LEO_COMMANDS.len());
+    }
+
+    #[test]
+    fn passive_skill_lookup_uses_local_files_then_reuses_menu_results() {
+        let project = Tmp::new();
+        project.put(".agents/skills/offline/SKILL.md", "---\nname: offline\ndescription: local\n---");
+        let dir = project.0.to_str().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        known(dir, Provider::Codex, move || tx.send(()).unwrap());
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(known(dir, Provider::Codex, || unreachable!()).iter().any(|s| s.name == "offline"));
+        let key = format!("{}\0{dir}", Provider::Codex.name());
+        assert!(SLOTS.peek(&key).is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        SLOTS.get(&key, || vec![built_in("synced", "")], move || tx.send(()).unwrap());
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(known(dir, Provider::Codex, || unreachable!())[0].name, "synced");
     }
 
     #[test]

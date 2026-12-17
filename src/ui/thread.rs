@@ -139,10 +139,17 @@ impl App {
             self.load_transcript(ui.ctx(), &id);
         }
         {
-            let st = self.core.lock();
-            match self.thread.as_ref().and_then(|id| st.thread(id)) {
+            let mut st = self.core.lock();
+            // Not `thread_mut`: copying must not bump the revision it is keyed on.
+            match self.thread.as_ref().and_then(|id| st.threads.iter_mut().find(|t| &t.id == id)) {
                 Some(t) if !matches!(&self.focused, Some((rev, f)) if f.id == t.id && *rev == t.rev && f.loaded == t.loaded) => {
-                    self.focused = Some((t.rev, t.clone()))
+                    match &mut self.focused {
+                        Some((rev, f)) => {
+                            t.copy_into(f);
+                            *rev = t.rev;
+                        }
+                        None => self.focused = Some((t.rev, t.clone())),
+                    }
                 }
                 None => self.focused = None,
                 _ => {}
@@ -480,15 +487,13 @@ impl App {
         let mut rows: RowHeights = ui.data_mut(|d| d.remove_temp(cache_id)).unwrap_or_default();
         let width = ui.available_width().round() as u32;
         if rows.width != width {
-            rows.width = width;
-            rows.by_id.clear();
-            rows.guessed.clear();
+            rows = RowHeights { width, known: rows.known, ..Default::default() };
         }
         let view = ui.clip_rect();
         let known = rows.known;
         let (root, provider) = self.menu_scope(Some(t));
         let ctx = ui.ctx().clone();
-        let skills = crate::skills::cached(self.core.clone(), &root, provider, move || ctx.request_repaint());
+        let skills = std::cell::LazyCell::new(|| crate::skills::known(&root, provider, move || ctx.request_repaint()));
         // Built only when a user message is drawn, not every frame.
         let names = std::cell::LazyCell::new(|| skills.iter().map(|skill| skill.name.as_str()).collect::<std::collections::HashSet<_>>());
         let (mut index, mut skipped, mut above) = (0, 0.0_f32, 0.0_f32);
@@ -509,7 +514,9 @@ impl App {
                 // Rows above may still be estimates, so this repeats each frame until the row is drawn at the top.
                 ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), top), egui::vec2(1.0, 1.0)), Some(Align::TOP));
             }
-            if top + estimate < view.top() - view.height() || top > view.bottom() + view.height() {
+            // Half a screen of measured rows on each side keeps scrolling steady; a full screen laid out 3 screens a frame.
+            let margin = view.height() * 0.5;
+            if top + estimate < view.top() - margin || top > view.bottom() + margin {
                 skipped += estimate;
                 continue;
             }
@@ -1174,7 +1181,7 @@ impl App {
                     }
                     let (emoji, name) = c.as_ref().map_or(("", ""), |(_, _, name, ..)| name.split_once(' ').unwrap_or(("", name)));
                     ui.add_space(8.0);
-                    ui.label(tag(&format!("{name} · {}", item.detail)));
+                    ui.label(tag(&if item.detail.is_empty() { name.to_string() } else { format!("{name} · {}", item.detail) }));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.label(ico(icon::GIT_FORK).color(p().muted));
                         if !emoji.is_empty() {
@@ -1317,31 +1324,33 @@ struct RowHeights {
     known: usize,
     n: u32,
     avg: f32,
-    by_id: std::collections::HashMap<String, f32>,
     /// An unmeasured row keeps its first guess. Following the moving mean, every new row would resize all the
     /// skipped space above the viewport at once and push the transcript off screen.
-    guessed: std::collections::HashMap<String, f32>,
+    by_id: std::collections::HashMap<String, (f32, bool)>,
 }
 
 impl RowHeights {
     fn estimate(&mut self, id: &str) -> f32 {
-        if let Some(&h) = self.by_id.get(id).or_else(|| self.guessed.get(id)) {
+        if let Some(&(h, _)) = self.by_id.get(id) {
             return h;
         }
         let guess = if self.n == 0 { 72.0 } else { self.avg };
-        self.guessed.insert(id.to_owned(), guess);
+        self.by_id.insert(id.to_owned(), (guess, false));
         guess
     }
 
     fn measure(&mut self, id: &str, height: f32) {
-        match self.by_id.get_mut(id) {
-            Some(h) => *h = height,
-            None => {
-                self.by_id.insert(id.to_owned(), height);
-                self.n += 1;
-                self.avg += (height - self.avg) / self.n as f32;
+        if let Some((value, measured)) = self.by_id.get_mut(id) {
+            *value = height;
+            if *measured {
+                return;
             }
+            *measured = true;
+        } else {
+            self.by_id.insert(id.to_owned(), (height, true));
         }
+        self.n += 1;
+        self.avg += (height - self.avg) / self.n as f32;
     }
 }
 
@@ -1515,6 +1524,41 @@ mod tests {
             let output = ctx.run_ui(Default::default(), |ui| app.tool_row(ui, Provider::Claude, &tool, true));
             assert_eq!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "+last")), expected);
             app.toggle_expanded(&format!("tool-diff:{}", tool.id), true);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_transcript_frames() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let mut thread = app.core.lock().thread(&id).unwrap().clone();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for count in [100, 3000] {
+            thread.items = (0..count).map(|_| Item::new(Kind::Assistant, "Review the **changes** and run the tests.")).collect();
+            let mut samples = Vec::new();
+            for i in 0..55 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))),
+                    ..Default::default()
+                };
+                let start = std::time::Instant::now();
+                let output = ctx.run_ui(input, |ui| {
+                    egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| app.transcript(ui, &thread));
+                });
+                let elapsed = start.elapsed().as_micros();
+                if i >= 5 {
+                    assert!(output.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Text(_))));
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_unstable();
+            eprintln!("{count} messages median {} us p95 {} us", samples[24], samples[47]);
         }
     }
 

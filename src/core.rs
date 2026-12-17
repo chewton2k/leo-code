@@ -727,6 +727,22 @@ impl Core {
         });
     }
 
+    pub(crate) fn reap_claude(&self, limit: Duration) {
+        let st = self.lock();
+        let focus = self.focus.lock().unwrap();
+        self.claude.lock().unwrap().retain(|id, proc| {
+            let thread = st.thread(id);
+            let unattended = thread.is_some_and(|t| {
+                t.is_worker() && t.session.is_some() && t.status == Status::Idle && focus.as_deref() != Some(id.as_str())
+            });
+            if proc.can_reap(limit, unattended, thread.is_some_and(Thread::busy)) {
+                kill_group(proc.pid);
+                return false;
+            }
+            true
+        });
+    }
+
     pub fn set_focus(&self, thread: Option<&str>) {
         let mut f = self.focus.lock().unwrap();
         if f.as_deref() != thread {
@@ -2332,9 +2348,15 @@ impl Core {
                 }
                 other => other,
             };
-            let (ms, tin, tout, tcached) = match self.started.lock().unwrap().remove(thread).filter(|(n, ..)| *n == turn) {
-                Some((_, at, u)) => (at.elapsed().as_millis() as u64, t.usage.input.saturating_sub(u.input), t.usage.output.saturating_sub(u.output), t.usage.cached.saturating_sub(u.cached)),
-                None => (0, 0, 0, 0),
+            let (ms, tin, tout, tcached, writes) = match self.started.lock().unwrap().remove(thread).filter(|(n, ..)| *n == turn) {
+                Some((_, at, u)) => (
+                    at.elapsed().as_millis() as u64,
+                    t.usage.input.saturating_sub(u.input),
+                    t.usage.output.saturating_sub(u.output),
+                    t.usage.cached.saturating_sub(u.cached),
+                    t.usage.claude_cache_writes.saturating_sub(u.claude_cache_writes),
+                ),
+                None => (0, 0, 0, 0, 0),
             };
             // A compaction rebuilds the prompt on purpose, so its turn neither warns nor sets the baseline.
             if !compacted {
@@ -2352,6 +2374,7 @@ impl Core {
             let run = json!({
                 "turn": turn, "end": end.kind(), "worker": t.is_worker(), "provider": t.provider.name(), "model": t.model,
                 "effort": t.effort, "tier": t.tier, "tokens_in": tin, "tokens_cached": tcached, "tokens_out": tout, "duration_ms": ms,
+                "claude_cache_writes": writes,
                 "confidence_first": trail.first(), "confidence_last": trail.last(), "spiked": spike.is_some(),
             });
             self.log_event("turn_end", thread, run);
@@ -2396,10 +2419,15 @@ impl Core {
                         if start.is_none()
                             && t.is_worker()
                             && t.provider == Provider::Claude
+                            && t.session.is_some()
                             && focus.as_deref() != Some(thread)
-                            && let Some(proc) = self.claude.lock().unwrap().remove(thread)
                         {
-                            kill_group(proc.pid);
+                            let mut processes = self.claude.lock().unwrap();
+                            if processes.get(thread).is_some_and(|p| !p.has_background())
+                                && let Some(proc) = processes.remove(thread)
+                            {
+                                kill_group(proc.pid);
+                            }
                         }
                         start
                     } else {
@@ -2954,6 +2982,14 @@ pub(crate) fn unix_now() -> i64 {
 }
 
 fn start_time(pid: u32) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(info) = crate::mac::process_info(pid) {
+        return format!("mac:{}:{}", info.pbsd.pbi_start_tvsec, info.pbsd.pbi_start_tvusec);
+    }
+    ps_start_time(pid)
+}
+
+fn ps_start_time(pid: u32) -> String {
     Command::new("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
         .output()
@@ -2965,7 +3001,11 @@ fn start_time(pid: u32) -> String {
 /// when its leader is the same process we started: same PID and same start time.
 fn sweep(procs: &[(u32, String)]) {
     for (pid, started) in procs {
-        if !started.is_empty() && start_time(*pid) == *started {
+        if started.is_empty() {
+            continue;
+        }
+        let current = if started.starts_with("mac:") { start_time(*pid) } else { ps_start_time(*pid) };
+        if current == *started {
             kill_group(*pid);
         }
     }
@@ -3018,6 +3058,12 @@ pub(crate) mod tests {
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].0, pid);
         assert!(!recorded[0].1.is_empty());
+        #[cfg(target_os = "macos")]
+        {
+            assert!(recorded[0].1.starts_with("mac:"));
+            assert!(crate::mac::process_info(std::process::id()).unwrap().ptinfo.pti_resident_size > 0);
+            sweep(&[(pid, "mac:1:1".into())]);
+        }
         sweep(&[(pid, "wrong start time".into())]);
         std::thread::sleep(Duration::from_millis(50));
         assert!(process.0.try_wait().unwrap().is_none());
@@ -3038,8 +3084,15 @@ pub(crate) mod tests {
     pub(crate) struct TestDir(pub(crate) std::path::PathBuf);
 
     impl TestDir {
-        pub(crate) fn new() -> Self {
-            Self(std::env::temp_dir().join(format!("leo-core-{}", uuid::Uuid::new_v4())))
+        pub(crate) fn new() -> Arc<Self> {
+            Arc::new(Self(std::env::temp_dir().join(format!("leo-core-{}", uuid::Uuid::new_v4()))))
+        }
+
+        pub(crate) fn core(self: &Arc<Self>) -> Arc<Core> {
+            let owner = self.clone();
+            Core::new(Store::open(self.0.clone()), move || {
+                let _ = &owner;
+            })
         }
     }
 
@@ -3065,8 +3118,8 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn thread(dir: &TestDir) -> (Arc<Core>, String) {
-        let core = Core::new(Store::open(dir.0.clone()), || {});
+    pub(crate) fn thread(dir: &Arc<TestDir>) -> (Arc<Core>, String) {
+        let core = dir.core();
         let project = core.open_project("/tmp");
         let id = core.new_thread(&project, Provider::Codex, "default", None);
         (core, id)
@@ -4190,6 +4243,30 @@ pub(crate) mod tests {
         core.edit(id, |t| (t.usage.input, t.usage.output) = (t.usage.input + tokens.0, t.usage.output + tokens.1));
         let turn = core.lock().thread(id).unwrap().turn;
         core.finish_turn(id, turn, TurnEnd::Completed(None));
+    }
+
+    #[test]
+    fn turn_end_counts_only_new_cache_writes_without_double_billing_input() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.provider = Provider::Claude;
+            t.usage.input = 100;
+            t.usage.claude_cache_writes = 90;
+            begin_turn(t, "private".into());
+            core.log_turn_start(t, false);
+            t.usage.input += 20;
+            t.usage.claude_cache_writes += 16;
+            t.usage.cached += 80;
+        });
+        core.finish_turn(&id, 1, TurnEnd::Completed(None));
+        core.store.flush();
+        let logs = core.store.read_logs(1);
+        let end = logs.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|e| e["event"] == "turn_end").unwrap();
+        assert_eq!(end["claude_cache_writes"], 16);
+        assert_eq!(end["tokens_in"], 20);
+        assert_eq!(core.last_cache_pct(&id), Some(80));
+        assert!(!logs.contains("private"));
     }
 
     #[test]

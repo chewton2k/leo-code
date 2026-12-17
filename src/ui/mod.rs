@@ -140,7 +140,7 @@ pub struct App {
     changes_at: Option<Instant>,
     changes_job: Option<(String, Job<Result<crate::git::ChangeView, String>>)>,
     git_job: Option<(String, egui::Id, Option<String>, Job<Result<String, String>>)>,
-    providers: Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>,
+    providers: Option<ProviderChecks>,
     terminal_cmd: Option<String>,
     focus_composer: bool,
     escape_text_edit: Option<egui::Id>,
@@ -811,14 +811,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::mac::hide_app();
         }
-        let pending = self
-            .core
-            .lock()
-            .threads
-            .iter()
-            .flat_map(|t| &t.items)
-            .filter(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))
-            .count();
+        let pending = pending_approvals(&self.core.lock());
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.diag.frame(ctx.input(|i| i.unstable_dt));
         self.watch_agents(focused);
@@ -855,7 +848,6 @@ impl eframe::App for App {
         }
         if self.show_settings && !was_settings {
             self.providers = Default::default();
-            check_providers(&self.providers, &ctx);
         }
         if let Some(text) = self.diag.take_copy() {
             ctx.copy_text(text);
@@ -1029,17 +1021,21 @@ impl App {
             let waiting: std::collections::HashSet<String> =
                 st.threads.iter().filter(|t| t.status == Status::WaitingApproval).map(|t| t.id.clone()).collect();
             let stopping: HashSet<String> = st.threads.iter().filter(|t| t.status == Status::Stopping).map(|t| t.id.clone()).collect();
+            // Busy threads plus the few that just stopped; hashing every thread id each frame cost more than the rest.
+            let just_stopped = self.seen_busy.iter().filter(|id| !busy.contains(*id)).filter_map(|id| st.thread(id));
             let names: std::collections::HashMap<_, _> = st
                 .threads
                 .iter()
-                .filter(|t| busy.contains(&t.id) || self.seen_busy.contains(&t.id))
+                .filter(|t| t.busy())
+                .chain(just_stopped)
                 .map(|t| {
                     let stopped = t.items.last().is_some_and(|item| matches!(item.kind, Kind::Notice) && item.text == "Stopped");
                     (t.id.clone(), (t.name.clone(), t.title.clone(), t.status, stopped))
                 })
                 .collect();
-            (busy, waiting, stopping, names, st.settings.clone())
+            (busy, waiting, stopping, names, (st.settings.notify, st.settings.keep_awake))
         };
+        let (notify_enabled, keep_awake) = settings;
         for (id, (_, title, status, stopped)) in &names {
             if *status != Status::Idle || !self.seen_busy.contains(id) || busy.contains(id) {
                 continue;
@@ -1060,7 +1056,7 @@ impl App {
                 self.toast_with_action(format!("“{title}” needs you"), "Open", ToastAction::OpenThread(id));
             }
         }
-        if settings.notify && !focused && !self.first_frame {
+        if notify_enabled && !focused && !self.first_frame {
             for id in self.seen_busy.difference(&busy) {
                 if let Some((name, title, status, _)) = names.get(id) {
                     notify(title, &format!("{name} {}", if *status == Status::Failed { "stopped with an error" } else { "finished" }));
@@ -1073,12 +1069,12 @@ impl App {
             }
         }
         for text in self.core.take_usage_warnings() {
-            if settings.notify && !focused {
+            if notify_enabled && !focused {
                 notify("Plan usage", &text);
             }
             self.toast(text);
         }
-        let want_awake = settings.keep_awake && !busy.is_empty();
+        let want_awake = keep_awake && !busy.is_empty();
         if want_awake && self.awake.is_none() {
             // caffeinate exits by itself if leo dies (-w), so it can never outlive us.
             let (stop, until_stopped) = std::sync::mpsc::channel();
@@ -1101,9 +1097,68 @@ impl App {
     }
 }
 
+/// Unanswered approvals, for the Dock badge. Only busy threads can hold one: a finished turn expires them.
+fn pending_approvals(st: &crate::state::State) -> usize {
+    st.threads.iter().filter(|t| t.busy()).flat_map(|t| &t.items).filter(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_badge_counts_unanswered_approvals_of_busy_threads() {
+        let mut st = crate::state::State::default();
+        let thread = |status, answer| {
+            let mut t: crate::state::Thread = serde_json::from_value(serde_json::json!({"id": "t", "name": "n", "project": "p",
+                "parent": null, "title": "", "provider": "claude", "model": "default", "effort": null, "status": "Idle",
+                "session": null, "depth": 0, "final_text": null, "usage": {"input": 0, "cached": 0, "output": 0, "turns": 0}})).unwrap();
+            t.status = status;
+            t.items = vec![Item::new(Kind::Approval { request: "r".into(), answer }, "Run"), Item::new(Kind::Approval { request: "q".into(), answer: None }, "Edit")];
+            t
+        };
+        st.threads = vec![thread(Status::WaitingApproval, None), thread(Status::Running, Some(true)), thread(Status::Idle, None)];
+        assert_eq!(pending_approvals(&st), 3);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_frame_bookkeeping() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let projects: Vec<_> = (0..20).map(|i| {
+            let path = dir.0.join(format!("p{i}"));
+            std::fs::create_dir_all(&path).unwrap();
+            app.core.open_project(&path.to_string_lossy())
+        }).collect();
+        for i in 0..500 {
+            let id = app.core.new_thread(&projects[i % 20], Provider::Claude, "default", None);
+            app.core.edit(&id, |t| {
+                t.title = format!("Thread number {i} with a reasonably long title");
+                t.touched_paths = (0..50).map(|n| format!("src/module_{n}/file.rs")).collect();
+                t.items = (0..200).map(|n| Item::new(if n % 2 == 0 { Kind::User } else { Kind::Assistant }, "Some message text ".repeat(10))).collect();
+                if i % 50 == 0 { t.status = Status::Running; }
+            });
+        }
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let time = |f: &mut dyn FnMut()| {
+            let mut samples: Vec<u128> = (0..std::env::var("BENCH_N").ok().and_then(|n| n.parse().ok()).unwrap_or(60)).map(|_| { let s = std::time::Instant::now(); f(); s.elapsed().as_micros() }).collect();
+            samples.sort_unstable();
+            samples[30]
+        };
+        let sidebar = time(&mut || {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 900.0))), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| app.sidebar(ui));
+        });
+        let summaries = time(&mut || { std::hint::black_box(app.core.lock().threads.iter().map(|t| t.list_entry()).collect::<Vec<_>>()); });
+        eprintln!("BENCH summaries {summaries}");
+        let pending = time(&mut || { std::hint::black_box(pending_approvals(&app.core.lock())); });
+        let watch = time(&mut || app.watch_agents(true));
+        eprintln!("BENCH 500 threads x 200 items, median us: sidebar frame {sidebar}, pending scan {pending}, watch_agents {watch}");
+    }
 
     #[test]
     fn completion_toasts_are_only_for_threads_outside_the_current_view() {

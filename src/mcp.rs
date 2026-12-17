@@ -177,7 +177,11 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
             "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "leo", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "Use leo_run to hand self-contained subtasks to worker agents in parallel; one script can delegate, wait and summarize.",
+            "instructions": if core.lock().thread(thread).is_some_and(Thread::is_worker) {
+                "Use leo_run for project queries and context usage."
+            } else {
+                "Use leo_run to hand self-contained subtasks to worker agents in parallel; one script can delegate, wait and summarize."
+            },
         })),
         "ping" => Ok(json!({})),
         "tools/list" => {
@@ -200,14 +204,38 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
 }
 
 const API: &str = r#"declare const leo: {
-  /** Consider collapsing only once usage reaches 85%; originals stay retrievable with leo.context.get(tag). */
+{CONTEXT}{WORKER_CONTROL}  /** The measured goal (/leo:goal) of this thread, or of one of your workers if you pass its id; null when none. Read-only. */
+  goal(id?: string): { cmd: string; max: boolean; target: number | null; objective: string; history: number[] } | null;
+  /** Symbols defined in one project file (path relative to the project root, or this worker's worktree). */
+  outline(path: string): Symbol[];
+  /** Symbols whose name matches the query (exact, prefix, substring, then subsequence). limit defaults to 20. */
+  symbols(query: string, limit?: number): Symbol[];
+  /** Functions that resemble `text` (a body, a signature or a description) or the function defined at `at` (a line leo.symbols returned), best first.
+   *  score is 0 to 1; why lists up to 5 shared words. Tests and the query itself are left out. limit defaults to 20. Use it before writing a helper. */
+  similar(o: { text?: string; at?: { path: string; line: number }; limit?: number }): (Symbol & { score: number; why: string[] })[];
+  /** Pairs of non-test functions (40+ tokens each) whose bodies are alike, largest first, at most 50. min is the token Jaccard, default 0.8. A cleanup tool. */
+  dupes(o?: { min?: number }): { a: Symbol; b: Symbol; score: number; tokens: number }[];
+  /** Whole-word occurrences of a name outside its definition lines. limit defaults to 20.
+   *  Prints a warning if the scan runs out of its byte budget. */
+  refs(name: string, limit?: number): { path: string; line: number; text: string }[];
+  /** A compact map of the project: folders with file counts, then top-level symbols of central files. budget is characters (default 4000). */
+  map(budget?: number): string;
+{COMPUTER}
+};
+type Symbol = { name: string; kind: string; path: string; line: number; signature: string };
+{WORKER_RESULT}// Errors thrown by leo methods have a boolean retryable property.
+declare function print(...values: unknown[]): void;"#;
+
+const CONTEXT_API: &str = r#"  /** Consider collapsing only once usage reaches 85%; originals stay retrievable with leo.context.get(tag). */
   context: {
     usage(): { tokens: number; window: number; percent: number };
     events(from?: number | string, to?: number | string): { tag: string; kind: string; chars: number; preview: string }[]; // inclusive, up to 200 events
     collapse(from: number | string, to: number | string, summary: string): string; // returns "from..to"; after this call returns, leo restarts the turn with your summary
     get(tag: string): string; // original event or inclusive range, up to 20,000 characters
   };
-  status(id: string): Result;
+"#;
+
+const WORKER_CONTROL_API: &str = r#"  status(id: string): Result;
   /** Start a worker on this project and return its id. Only leads can delegate.
    *  The worker sees only `task`. State the objective, scope, output and acceptance check.
    *  {routing}
@@ -236,39 +264,23 @@ const API: &str = r#"declare const leo: {
   send(id: string, text: string): void;
   /** Stop a worker and its own workers. */
   cancel(id: string): void;
-  /** The measured goal (/leo:goal) of this thread, or of one of your workers if you pass its id; null when none. Read-only. */
-  goal(id?: string): { cmd: string; max: boolean; target: number | null; objective: string; history: number[] } | null;
-  /** Symbols defined in one project file (path relative to the project root, or this worker's worktree). */
-  outline(path: string): Symbol[];
-  /** Symbols whose name matches the query (exact, prefix, substring, then subsequence). limit defaults to 20. */
-  symbols(query: string, limit?: number): Symbol[];
-  /** Functions that resemble `text` (a body, a signature or a description) or the function defined at `at` (a line leo.symbols returned), best first.
-   *  score is 0 to 1; why lists up to 5 shared words. Tests and the query itself are left out. limit defaults to 20. Use it before writing a helper. */
-  similar(o: { text?: string; at?: { path: string; line: number }; limit?: number }): (Symbol & { score: number; why: string[] })[];
-  /** Pairs of non-test functions (40+ tokens each) whose bodies are alike, largest first, at most 50. min is the token Jaccard, default 0.8. A cleanup tool. */
-  dupes(o?: { min?: number }): { a: Symbol; b: Symbol; score: number; tokens: number }[];
-  /** Whole-word occurrences of a name outside its definition lines. limit defaults to 20.
-   *  Prints a warning if the scan runs out of its byte budget. */
-  refs(name: string, limit?: number): { path: string; line: number; text: string }[];
-  /** A compact map of the project: folders with file counts, then top-level symbols of central files. budget is characters (default 4000). */
-  map(budget?: number): string;
-  /** Use this Mac (Settings > Agents > Let agents use this Mac). screenshot() saves a PNG of the main display; look at it with your image tool (Read or view_image).
+"#;
+
+const COMPUTER_API: &str = r#"  /** Use this Mac (Settings > Agents > Let agents use this Mac). screenshot() saves a PNG of the main display; look at it with your image tool (Read or view_image).
    *  x, y are screen points from the top-left: screenshot pixels / scale. scroll is in lines, positive dy scrolls down. key takes "cmd+shift+t", "return", "escape", "tab", "up", "a". */
-  computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };
-};
-type Symbol = { name: string; kind: string; path: string; line: number; signature: string };
-type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
+  computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };"#;
+
+const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
 // confidence and spike: the worker's `confidence: N` trail and whether it jumped without a check; a first value under 60 adds "verify" to suggestion.
 // plan (workers that keep a todo plan): steps done of total; a finished worker with open steps may have quit early.
 // dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
 // touched lists files the worker edited (Bash writes are not seen). overlaps lists files another of your workers also edited; check it before merging and serialize or reconcile those.
 // diff_stat (finished workers that edited files): git diff --stat of the touched paths in the worker's directory.
 // added_lines, removed_lines, added_symbols (same workers): lines changed since HEAD in the touched paths (new files count whole) and the symbol names they gained. Committed work no longer shows.
-// Errors thrown by leo methods have a boolean retryable property.
-declare function print(...values: unknown[]): void;"#;
+"#;
 
 /// `worker` threads cannot delegate, so their text leaves out the API from `delegate` through `cancel`.
-fn tool_definition(settings: &Settings, worker: bool) -> Value {
+pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
     let (option, hint) = match (settings.claude.enabled, settings.codex.enabled) {
         (true, true) if !settings.task_routing => ("", ""),
         (true, true) => ("; provider?: \"claude\" | \"codex\"", "Workers may retry on the other enabled provider after a usage limit."),
@@ -288,13 +300,22 @@ fn tool_definition(settings: &Settings, worker: bool) -> Value {
     } else {
         ("Workers inherit your provider, model and effort. Profiles can supply instructions and read-only access. Verify each result.", "")
     };
-    let mut api = API.replace("{provider_option}", option).replace("{provider_hint}", hint)
-        .replace("{routing}", routing).replace("{tier_option}", tier_option);
-    if worker && let (Some(from), Some(to)) = (api.find("  /** Start a worker"), api.find("  /** The measured goal")) {
-        api.replace_range(from..to, "");
-    }
+    let context = if settings.agent_context {
+        CONTEXT_API
+    } else {
+        "  context: { usage(): { tokens: number; window: number; percent: number } };\n"
+    };
+    let api = API
+        .replace("{CONTEXT}", context)
+        .replace("{WORKER_CONTROL}", if worker { "" } else { WORKER_CONTROL_API })
+        .replace("{WORKER_RESULT}", if worker { "" } else { WORKER_RESULT_API })
+        .replace("{COMPUTER}", if settings.computer_use { COMPUTER_API } else { "" })
+        .replace("{provider_option}", option)
+        .replace("{provider_hint}", hint)
+        .replace("{routing}", routing)
+        .replace("{tier_option}", tier_option);
     let (lead, example) = if worker {
-        ("", "")
+        ("Query this project or check context usage. ", "")
     } else {
         (
             "Skip delegation for trivial or single-step tasks. Favor read-heavy delegation over parallel writes. For long jobs, delegate \
@@ -307,12 +328,12 @@ fn tool_definition(settings: &Settings, worker: bool) -> Value {
     json!({
         "name": "leo_run",
         "description": format!(
-            "Run a short JavaScript program to manage your context or coordinate workers. {lead}Returned \
+            "Run a short JavaScript program. {lead}Returned \
              text and print() output share a {RETURN_CAP}-byte cap, extended for context reads. JavaScript has no filesystem or network access.\n\n{api}{example}"
         ),
         "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "description": "JavaScript function body; use `return` for the result"}}, "required": ["code"]},
         // Claude Code defers MCP tools behind tool search; delegation is leo's core move, so keep it loaded.
-        "_meta": {"anthropic/alwaysLoad": true},
+        "_meta": {"anthropic/alwaysLoad": !worker},
     })
 }
 
@@ -1414,13 +1435,12 @@ const print = (...xs) => __print(xs.map(x => typeof x === 'string' ? x : JSON.st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Store;
 
     use crate::core::tests::TestDir;
 
-    fn core() -> (Arc<Core>, TestDir) {
+    fn core() -> (Arc<Core>, Arc<TestDir>) {
         let dir = TestDir::new();
-        (Core::new(Store::open(dir.0.clone()), || {}), dir)
+        (dir.core(), dir)
     }
 
     const TASK: &str = "Rename the helper in src/lib.rs to build_index and update its callers; check with cargo test.";
@@ -1547,7 +1567,7 @@ mod tests {
     }
 
     /// A git repo with the given files committed, removed with the returned guard.
-    fn repo(files: &[(&str, &str)]) -> TestDir {
+    fn repo(files: &[(&str, &str)]) -> Arc<TestDir> {
         let dir = TestDir::new();
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(&dir.0).output().unwrap();
@@ -2085,6 +2105,30 @@ mod tests {
             assert_eq!((provider, picked.as_str(), actual_effort), (Provider::Codex, model, effort));
         }
         assert!(c.codex.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn code_mode_description_tracks_available_tools() {
+        let description = |worker, computer_use| {
+            let settings = Settings { computer_use, ..Settings::default() };
+            tool_definition(&settings, worker)["description"].as_str().unwrap().to_owned()
+        };
+        for worker in [false, true] {
+            let base = description(worker, false);
+            assert!(!base.contains("computer:"));
+            assert!(!base.contains("{WORKER_") && !base.contains("{COMPUTER}"));
+            assert!(description(worker, true).contains("computer:"));
+            assert!(base.contains("usage()") && base.contains("outline("));
+            let settings = Settings { agent_context: false, ..Settings::default() };
+            let disabled = tool_definition(&settings, worker);
+            assert_eq!(disabled["_meta"]["anthropic/alwaysLoad"], !worker);
+            let lean = disabled["description"].as_str().unwrap();
+            assert!(lean.contains("usage()") && !lean.contains("collapse(") && !lean.contains("events(") && !lean.contains("get(tag"));
+            assert!(base.contains("collapse(") && lean.len() < base.len());
+            assert!(base.len() <= if worker { 2800 } else { 7500 }, "{} bytes", base.len());
+            assert_eq!(base.contains("status(id:"), !worker);
+            assert_eq!(base.contains("type Result ="), !worker);
+        }
     }
 
     #[test]
