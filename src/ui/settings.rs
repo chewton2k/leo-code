@@ -82,7 +82,11 @@ impl Diag {
         let (slot, ctx) = (self.rss_kb.clone(), ctx.clone());
         std::thread::spawn(move || {
             MACOS.get_or_init(|| run_text("sw_vers", &["-productVersion"]));
-            *slot.lock().unwrap() = run_text("ps", &["-o", "rss=", "-p", &std::process::id().to_string()]).parse().ok();
+            #[cfg(target_os = "macos")]
+            let rss = crate::mac::process_info(std::process::id()).map(|info| info.ptinfo.pti_resident_size / 1024);
+            #[cfg(not(target_os = "macos"))]
+            let rss = run_text("ps", &["-o", "rss=", "-p", &std::process::id().to_string()]).parse().ok();
+            *slot.lock().unwrap() = rss;
             ctx.request_repaint();
         });
     }
@@ -126,9 +130,7 @@ fn cli(program: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String
     Some((out.status.success(), text))
 }
 
-pub(super) fn check_providers(slot: &Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>, ctx: &egui::Context) {
-    check_provider_paths(slot, ctx, [String::new(), String::new()]);
-}
+pub(super) type ProviderChecks = Arc<Mutex<Option<[ProviderInfo; 2]>>>;
 
 const PROVIDERS: [(Provider, &str); 2] = [(Provider::Claude, "Claude Code"), (Provider::Codex, "Codex")];
 
@@ -139,7 +141,7 @@ fn override_binary(path: &str) -> Option<PathBuf> {
     Some(binary)
 }
 
-fn check_provider_paths(slot: &Arc<Mutex<Option<[ProviderInfo; 2]>>>, ctx: &egui::Context, [claude, codex]: [String; 2]) {
+fn check_provider_paths(slot: &ProviderChecks, ctx: &egui::Context, [claude, codex]: [String; 2]) {
     let slot = slot.clone();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
@@ -292,7 +294,20 @@ fn auth_command(binary: &Path, args: &str) -> String {
 }
 
 impl App {
+    fn provider_checks(&mut self, ctx: &egui::Context) -> ProviderChecks {
+        self.providers.get_or_insert_with(|| {
+            let slot = Arc::default();
+            let paths = {
+                let st = self.core.lock();
+                [st.settings.claude.path.clone(), st.settings.codex.path.clone()]
+            };
+            check_provider_paths(&slot, ctx, paths);
+            slot
+        }).clone()
+    }
+
     fn providers_page(&mut self, ui: &mut Ui) {
+        let providers = self.provider_checks(ui.ctx());
         let ctx = ui.ctx();
         let hook = egui::Id::new("provider-cli-path-hook");
         if !ctx.data(|d| d.get_temp::<bool>(hook).unwrap_or(false)) {
@@ -313,7 +328,7 @@ impl App {
             (st.settings.clone(), st.codex_models.clone())
         };
         let mut next = saved.clone();
-        let info = self.providers.lock().unwrap().clone();
+        let info = providers.lock().unwrap().clone();
         let needs_refresh = info.as_ref().is_some_and(|info| info[0].path != saved.claude.path || info[1].path != saved.codex.path);
         for (i, (provider, name)) in PROVIDERS.into_iter().enumerate() {
             let (prefs, other_enabled) = match provider {
@@ -427,8 +442,8 @@ impl App {
         }
         let check_again = ui.add_enabled(info.is_some(), egui::Button::new("Check again")).clicked();
         if needs_refresh || check_again {
-            *self.providers.lock().unwrap() = None;
-            check_provider_paths(&self.providers, ui.ctx(), [saved.claude.path, saved.codex.path]);
+            *providers.lock().unwrap() = None;
+            check_provider_paths(&providers, ui.ctx(), [saved.claude.path, saved.codex.path]);
         }
         if saved.codex.enabled && codex_models.is_empty() && (!self.models_requested || check_again) {
             self.models_requested = true;
@@ -502,6 +517,7 @@ impl App {
     }
 
     fn diagnostics(&mut self, ui: &mut Ui, dir: &Path) {
+        let providers = self.provider_checks(ui.ctx());
         self.diag.poll(ui.ctx());
         let (total, loaded, running) = {
             let st = self.core.lock();
@@ -539,7 +555,7 @@ impl App {
                 text += &format!("{label}: {value}\n");
             }
             text += &format!("Data folder: {}\n", dir.display());
-            let info = self.providers.lock().unwrap().clone();
+            let info = providers.lock().unwrap().clone();
             for (i, (_, name)) in PROVIDERS.into_iter().enumerate() {
                 let note = match info.as_ref().map(|info| &info[i]) {
                     None => "checking".to_string(),
@@ -842,6 +858,34 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_checks_wait_for_the_provider_page_and_reuse_the_result() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = Core::new(store, || {});
+        core.update(|st| {
+            st.settings.claude.path = "/bin/echo".into();
+            st.settings.codex.path = "/bin/echo".into();
+            st.settings.codex.enabled = false;
+        });
+        let mut app = App::new(core, lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let _ = ctx.run_ui(Default::default(), |ui| app.settings_page(ui));
+        assert!(app.providers.is_none());
+        app.settings_tab = 1;
+        let _ = ctx.run_ui(Default::default(), |ui| app.settings_page(ui));
+        let slot = app.providers.clone().unwrap();
+        assert!(Arc::ptr_eq(&slot, &app.provider_checks(&ctx)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while slot.lock().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(slot.lock().unwrap().as_ref().unwrap().iter().all(|p| p.path == "/bin/echo"));
+    }
 
     #[test]
     fn ui_profile_uses_only_recent_passes() {

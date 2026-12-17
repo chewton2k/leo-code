@@ -3,6 +3,17 @@ mod imp {
     use objc2_app_kit::NSApplication;
     use objc2_foundation::{MainThreadMarker, NSString};
 
+    pub fn process_info(pid: u32) -> Option<libc::proc_taskallinfo> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskallinfo>::zeroed();
+        let size = std::mem::size_of::<libc::proc_taskallinfo>() as i32;
+        let read = unsafe { libc::proc_pidinfo(pid.try_into().ok()?, libc::PROC_PIDTASKALLINFO, 0, info.as_mut_ptr().cast(), size) };
+        if read != size {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        (info.pbsd.pbi_pid == pid && info.pbsd.pbi_start_tvsec != 0).then_some(info)
+    }
+
     pub fn hide_app() {
         if let Some(mtm) = MainThreadMarker::new() {
             NSApplication::sharedApplication(mtm).hide(None);

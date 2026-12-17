@@ -235,7 +235,7 @@ impl App {
     }
 
     /// The popup for the `/` or `@` word at the cursor, unless it was dismissed or nothing matches.
-    fn menu(&self, ui: &Ui, root: &str, skills: &[skills::Skill], edit_id: egui::Id) -> Option<Menu> {
+    fn menu(&self, ui: &Ui, root: &str, provider: Provider, edit_id: egui::Id) -> Option<Menu> {
         let dismissed = egui::Id::new("composer-menu-dismissed");
         let end = self.cursor(ui.ctx(), edit_id);
         let Some((trigger, start, query)) = token(&self.draft, end) else {
@@ -247,7 +247,9 @@ impl App {
         }
         let q = query.to_lowercase();
         let rows = if trigger == '/' {
-            skill_rows(skills, &q)
+            let ctx = ui.ctx().clone();
+            let list = skills::cached(self.core.clone(), root, provider, move || ctx.request_repaint());
+            skill_rows(&list, &q)
         } else {
             let dir = root.to_owned();
             let ctx = ui.ctx().clone();
@@ -479,9 +481,7 @@ impl App {
                 let focused = ui.memory(|m| m.has_focus(edit_id));
                 let had_text_escape = self.escape_text_edit == Some(edit_id);
                 let (root, provider) = self.menu_scope(t);
-                let ctx = ui.ctx().clone();
-                let skills = skills::cached(self.core.clone(), &root, provider, move || ctx.request_repaint());
-                if let Some(m) = (focused || had_text_escape).then(|| self.menu(ui, &root, &skills, edit_id)).flatten() {
+                if let Some(m) = (focused || had_text_escape).then(|| self.menu(ui, &root, provider, edit_id)).flatten() {
                     let (up, down, pick, esc) = ui.input_mut(|i| {
                         (
                             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
@@ -518,7 +518,11 @@ impl App {
                     self.prompt_history(ui, t, edit_id);
                 }
                 self.draft_images(ui);
-                let names = skills.iter().map(|skill| skill.name.as_str()).collect();
+                let skills = self.draft.contains('/').then(|| {
+                    let ctx = ui.ctx().clone();
+                    skills::known(&root, provider, move || ctx.request_repaint())
+                });
+                let names = skills.iter().flat_map(|list| list.iter()).map(|skill| skill.name.as_str()).collect();
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
                     let mut job = skill_layout(buf.as_str(), &names, false, p().text, width);
                     job.keep_trailing_whitespace = true;
@@ -550,7 +554,7 @@ impl App {
                 egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit));
                 self.dropped(ui, t, edit_id);
                 self.pasted(ui, t, edit_id);
-                shown = focused.then(|| self.menu(ui, &root, &skills, edit_id)).flatten();
+                shown = focused.then(|| self.menu(ui, &root, provider, edit_id)).flatten();
                 if queue_on_enter {
                     self.send();
                 }

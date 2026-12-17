@@ -2982,6 +2982,14 @@ pub(crate) fn unix_now() -> i64 {
 }
 
 fn start_time(pid: u32) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(info) = crate::mac::process_info(pid) {
+        return format!("mac:{}:{}", info.pbsd.pbi_start_tvsec, info.pbsd.pbi_start_tvusec);
+    }
+    ps_start_time(pid)
+}
+
+fn ps_start_time(pid: u32) -> String {
     Command::new("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
         .output()
@@ -2993,7 +3001,11 @@ fn start_time(pid: u32) -> String {
 /// when its leader is the same process we started: same PID and same start time.
 fn sweep(procs: &[(u32, String)]) {
     for (pid, started) in procs {
-        if !started.is_empty() && start_time(*pid) == *started {
+        if started.is_empty() {
+            continue;
+        }
+        let current = if started.starts_with("mac:") { start_time(*pid) } else { ps_start_time(*pid) };
+        if current == *started {
             kill_group(*pid);
         }
     }
@@ -3046,6 +3058,12 @@ pub(crate) mod tests {
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].0, pid);
         assert!(!recorded[0].1.is_empty());
+        #[cfg(target_os = "macos")]
+        {
+            assert!(recorded[0].1.starts_with("mac:"));
+            assert!(crate::mac::process_info(std::process::id()).unwrap().ptinfo.pti_resident_size > 0);
+            sweep(&[(pid, "mac:1:1".into())]);
+        }
         sweep(&[(pid, "wrong start time".into())]);
         std::thread::sleep(Duration::from_millis(50));
         assert!(process.0.try_wait().unwrap().is_none());

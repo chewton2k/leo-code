@@ -486,7 +486,7 @@ impl App {
         let known = rows.known;
         let (root, provider) = self.menu_scope(Some(t));
         let ctx = ui.ctx().clone();
-        let skills = crate::skills::cached(self.core.clone(), &root, provider, move || ctx.request_repaint());
+        let skills = std::cell::LazyCell::new(|| crate::skills::known(&root, provider, move || ctx.request_repaint()));
         // Built only when a user message is drawn, not every frame.
         let names = std::cell::LazyCell::new(|| skills.iter().map(|skill| skill.name.as_str()).collect::<std::collections::HashSet<_>>());
         let (mut index, mut skipped, mut above) = (0, 0.0_f32, 0.0_f32);

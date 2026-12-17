@@ -140,7 +140,7 @@ pub struct App {
     changes_at: Option<Instant>,
     changes_job: Option<(String, Job<Result<crate::git::ChangeView, String>>)>,
     git_job: Option<(String, egui::Id, Option<String>, Job<Result<String, String>>)>,
-    providers: Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>,
+    providers: Option<ProviderChecks>,
     terminal_cmd: Option<String>,
     focus_composer: bool,
     escape_text_edit: Option<egui::Id>,
@@ -855,7 +855,6 @@ impl eframe::App for App {
         }
         if self.show_settings && !was_settings {
             self.providers = Default::default();
-            check_providers(&self.providers, &ctx);
         }
         if let Some(text) = self.diag.take_copy() {
             ctx.copy_text(text);

@@ -401,21 +401,21 @@ fn left(deadline: Instant) -> Duration {
 /// `cwd` when it is the top folder of a Git work tree; Git names paths relative to it.
 /// shortcut: a folder inside a larger repository gets no undo, since a restore would reach files outside it
 /// and threads elsewhere in that repository; limit snapshots to a pathspec if such projects need undo.
-fn toplevel(cwd: &str, deadline: Instant) -> Result<String, String> {
-    let prefix = git_timed(cwd, &["rev-parse", "--show-prefix"], left(deadline))?;
-    if !prefix.trim().is_empty() {
+fn toplevel(cwd: &str, deadline: Instant) -> Result<(String, PathBuf), String> {
+    let paths = git_timed(cwd, &["rev-parse", "--show-prefix", "--git-path", "index"], left(deadline))?;
+    let index = paths.strip_prefix('\n').and_then(|s| s.strip_suffix('\n'));
+    let Some(index) = index.filter(|s| !s.is_empty() && !s.contains('\n')) else {
         return Err("undo needs the folder to be the top of its Git repository".into());
-    }
-    Ok(cwd.to_string())
+    };
+    Ok((cwd.to_string(), Path::new(cwd).join(index)))
 }
 
 /// A tree of every tracked and every unignored file in `root`, built in `index`.
-fn write_tree(root: &str, index: &Path, deadline: Instant) -> Result<String, String> {
+fn write_tree(root: &str, real: &Path, index: &Path, deadline: Instant) -> Result<String, String> {
     let run = |args: &[&str]| git_timed_at(root, args, left(deadline), None, Some(index));
     // A copy of the person's index keeps tracked files that .gitignore matches and its stat cache, so
     // unchanged files are not hashed again; HEAD is the fallback.
-    let real = git_timed(root, &["rev-parse", "--git-path", "index"], left(deadline))?;
-    if std::fs::copy(Path::new(root).join(real.trim()), index).is_err() {
+    if std::fs::copy(real, index).is_err() {
         match git_timed(root, &["rev-parse", "--verify", "-q", "HEAD"], left(deadline)) {
             Ok(_) => {
                 run(&["read-tree", "HEAD"])?;
@@ -431,8 +431,8 @@ fn write_tree(root: &str, index: &Path, deadline: Instant) -> Result<String, Str
 /// The folder's files now as a Git tree id, for undo; the person's index is untouched.
 pub fn snapshot(cwd: &str, limit: Duration) -> Result<String, String> {
     let deadline = Instant::now() + limit;
-    let root = toplevel(cwd, deadline)?;
-    write_tree(&root, &TempIndex::new()?.file(), deadline)
+    let (root, real) = toplevel(cwd, deadline)?;
+    write_tree(&root, &real, &TempIndex::new()?.file(), deadline)
 }
 
 /// (tree, unix seconds it was taken) of a stored snapshot; old ones are a bare tree id.
@@ -564,7 +564,7 @@ fn tree_changes(root: &str, old: &str, new: &str, added: bool, deadline: Instant
 
 /// (root, index holding the current files, their tree), once `snap` is known to still exist.
 fn current(cwd: &str, snap: &str, deadline: Instant) -> Result<(String, TempIndex, String), String> {
-    let root = toplevel(cwd, deadline)?;
+    let (root, real) = toplevel(cwd, deadline)?;
     let snap = split_snap(snap).0;
     let gone = || "the snapshot for this message is gone from Git".to_string();
     if snap.is_empty() || !snap.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -572,7 +572,7 @@ fn current(cwd: &str, snap: &str, deadline: Instant) -> Result<(String, TempInde
     }
     git_timed(&root, &["cat-file", "-e", &format!("{snap}^{{tree}}")], left(deadline)).map_err(|_| gone())?;
     let index = TempIndex::new()?;
-    let now = write_tree(&root, &index.file(), deadline)?;
+    let now = write_tree(&root, &real, &index.file(), deadline)?;
     Ok((root, index, now))
 }
 
@@ -630,7 +630,7 @@ fn restore_checked(cwd: &str, snap: &str, key: &str, expected: Option<&str>) -> 
 /// Put the folder back to the files the newest undo replaced; the files before are kept at a new ref.
 /// Same return as `restore`.
 pub fn redo(cwd: &str, key: &str, expected: &str) -> Result<(usize, String, String), String> {
-    let root = toplevel(cwd, Instant::now() + ACTION_TIMEOUT)?;
+    let (root, _) = toplevel(cwd, Instant::now() + ACTION_TIMEOUT)?;
     let listing = git_timed(&root, &["for-each-ref", "--format=%(refname) %(objectname)", &format!("refs/leo/undo/{key}")], ACTION_TIMEOUT)?;
     restore_checked(cwd, &latest_undo(&listing, key).ok_or("nothing to redo")?, key, Some(expected))
 }
@@ -751,6 +751,24 @@ mod tests {
         let view = thread_changes(cwd, &Default::default(), Some(&before), &["agent.txt".into(), "before.txt".into()]).unwrap();
         assert_eq!(view.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["agent.txt"]);
         assert!(view.committable.is_empty());
+    }
+
+    #[test]
+    fn snapshot_uses_the_linked_worktree_index() {
+        let temp = TestDir::new();
+        let main = repo(&temp);
+        let cwd = main.to_str().unwrap();
+        initial_commit(cwd);
+        let linked = temp.0.join("linked checkout");
+        let path = linked.to_str().unwrap();
+        git(cwd, &["worktree", "add", "--detach", path, "HEAD"]).unwrap();
+        std::fs::write(linked.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(linked.join("tracked.log"), "staged").unwrap();
+        git(path, &["add", "-f", "tracked.log"]).unwrap();
+        std::fs::write(linked.join("tracked.log"), "edited").unwrap();
+        let tree = snapshot(path, READ_TIMEOUT).unwrap();
+        assert_eq!(git(path, &["show", &format!("{tree}:tracked.log")]).unwrap(), "edited");
+        assert_eq!(git(path, &["show", ":tracked.log"]).unwrap(), "staged");
     }
 
     #[test]
