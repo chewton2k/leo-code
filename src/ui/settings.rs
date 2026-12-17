@@ -669,7 +669,7 @@ impl App {
                     setting(ui, false, |ui| label_with_note(ui, "Keep the Mac awake", "Only while an agent is working, so long runs aren't cut off by sleep"), |ui| {
                         switch(ui, "Keep the Mac awake", &mut next.keep_awake);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Close idle agents after", "Frees their memory; the next message picks up where they left off"), |ui| {
+                    setting(ui, false, |ui| label_with_note(ui, "Close idle agents after", "Frees their memory; the next message picks up where they left off. Codex closes after 2 min"), |ui| {
                         choice(ui, &mut next.idle_minutes, &[(5, "5 min"), (10, "10 min"), (30, "30 min")]);
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Plan usage warning", "Warns once per plan window when allowance is low"), |ui| {

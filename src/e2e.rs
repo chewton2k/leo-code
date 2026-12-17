@@ -296,6 +296,7 @@ fn price_fixture() -> [(&'static str, &'static str); 2] {
 struct ResourceSamples {
     count: usize,
     peak_kib: [u64; 5],
+    footprint_kib: [u64; 5],
     cpu: [f64; 5],
 }
 
@@ -305,28 +306,30 @@ impl ResourceSamples {
         let mut usage = HashMap::new();
         for line in table.lines() {
             let mut fields = line.split_whitespace();
-            let Some((pid, parent, memory, cpu)) = (|| {
+            let Some((pid, parent, memory, cpu, footprint)) = (|| {
                 Some((
                     fields.next()?.parse::<u32>().ok()?,
                     fields.next()?.parse::<u32>().ok()?,
                     fields.next()?.parse::<u64>().ok()?,
                     fields.next()?.parse::<f64>().ok()?,
+                    fields.next()?.parse::<u64>().ok()?,
                 ))
             })() else { continue };
             if pid != sampler {
                 children.entry(parent).or_insert_with(Vec::new).push(pid);
-                usage.insert(pid, (memory, cpu));
+                usage.insert(pid, (memory, cpu, footprint));
             }
         }
         if !usage.contains_key(&root) {
             return;
         }
-        let mut rss = [0; 5];
+        let (mut rss, mut footprints) = ([0; 5], [0; 5]);
         let mut pending = vec![root];
         while let Some(pid) = pending.pop() {
             let role = if pid == root { 0 } else { roles.get(&pid).copied().unwrap_or(4) };
-            let (memory, cpu) = usage[&pid];
+            let (memory, cpu, footprint) = usage[&pid];
             rss[role] += memory;
+            footprints[role] += footprint;
             self.cpu[role] += cpu;
             if let Some(group) = children.remove(&pid) {
                 pending.extend(group);
@@ -334,6 +337,9 @@ impl ResourceSamples {
         }
         if rss.iter().sum::<u64>() > self.peak_kib.iter().sum::<u64>() {
             self.peak_kib = rss;
+        }
+        if footprints.iter().sum::<u64>() > self.footprint_kib.iter().sum::<u64>() {
+            self.footprint_kib = footprints;
         }
         self.count += 1;
     }
@@ -344,6 +350,14 @@ impl ResourceSamples {
         let sampler = ps.id();
         let output = ps.wait_with_output().unwrap();
         assert!(output.status.success());
+        // ps has no footprint column; Activity Monitor's Memory is phys_footprint, which leaves out shared binary pages.
+        let table: String = std::str::from_utf8(&output.stdout).unwrap().lines().map(|line| {
+            let pid = line.split_whitespace().next().and_then(|p| p.parse::<i32>().ok()).unwrap_or(0);
+            let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+            let read = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, info.as_mut_ptr().cast()) };
+            let footprint = if read == 0 { unsafe { info.assume_init() }.ri_phys_footprint / 1024 } else { 0 };
+            format!("{line} {footprint}\n")
+        }).collect();
         let mut roles = HashMap::new();
         for (id, proc) in core.claude.lock().unwrap().iter() {
             roles.insert(proc.pid, if id == lead { 1 } else { 2 });
@@ -351,13 +365,14 @@ impl ResourceSamples {
         if let Some(server) = core.codex.lock().unwrap().as_ref() {
             roles.insert(server.pid, 3);
         }
-        self.record(std::str::from_utf8(&output.stdout).unwrap(), std::process::id(), sampler, &roles);
+        self.record(&table, std::process::id(), sampler, &roles);
     }
 
     fn report(&self) -> serde_json::Value {
         json!({
             "samples": self.count, "roles": ["leo_harness", "claude_lead", "claude_workers", "codex_shared", "other_descendants"],
             "peak_rss_kib": self.peak_kib.iter().sum::<u64>(), "rss_kib_at_peak": self.peak_kib,
+            "peak_footprint_kib": self.footprint_kib.iter().sum::<u64>(), "footprint_kib_at_peak": self.footprint_kib,
             "mean_sampled_cpu_pct": (self.count > 0).then(|| self.cpu.map(|cpu| cpu / self.count as f64))
         })
     }
@@ -376,17 +391,19 @@ fn resource_sampler_sees_the_local_harness() {
 fn resource_samples_keep_one_peak_and_exclude_sampler_and_unrelated_processes() {
     let mut samples = ResourceSamples::default();
     let roles = HashMap::from([(11, 1), (12, 2), (13, 3)]);
-    samples.record("11 10 100 90", 10, 15, &roles);
+    samples.record("11 10 100 90 1", 10, 15, &roles);
     assert!(samples.report()["mean_sampled_cpu_pct"].is_null());
     samples.record(
-        "14 12 5 2\n12 10 50 10\n10 1 20 3\n11 10 30 5\n13 10 10 1\n15 10 900 90\n16 1 800 80\nbad row",
+        "14 12 5 2 1\n12 10 50 10 40\n10 1 20 3 15\n11 10 30 5 20\n13 10 10 1 8\n15 10 900 90 900\n16 1 800 80 800\nbad row",
         10, 15, &roles,
     );
-    samples.record("10 1 80 5\n11 10 5 3", 10, 15, &roles);
+    samples.record("10 1 80 5 70\n11 10 5 3 4", 10, 15, &roles);
     let report = samples.report();
     assert_eq!(report["samples"], 2);
     assert_eq!(report["peak_rss_kib"], 115);
     assert_eq!(report["rss_kib_at_peak"], json!([20, 30, 50, 10, 5]));
+    assert_eq!(report["peak_footprint_kib"], 84);
+    assert_eq!(report["footprint_kib_at_peak"], json!([15, 20, 40, 8, 1]));
     assert_eq!(report["mean_sampled_cpu_pct"], json!([4.0, 4.0, 5.0, 0.5, 1.0]));
 }
 

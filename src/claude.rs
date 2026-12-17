@@ -1067,7 +1067,8 @@ pub fn start_reaper(core: &Arc<Core>) {
             core.reap_claude(limit);
             core.collect_garbage(Duration::from_secs(300));
             core.check_stalls(crate::core::stall_limit());
-            crate::codex::reap_idle(&core, limit);
+            // Codex keeps its turn-time memory (hundreds of MiB) until the process exits, and restarting it costs under a second.
+            crate::codex::reap_idle(&core, limit.min(Duration::from_secs(120)));
         }
     });
 }
