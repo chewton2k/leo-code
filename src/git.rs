@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -276,18 +276,38 @@ pub fn commit(cwd: &str, message: &str, paths: &[String]) -> Result<String, Stri
     git(cwd, &["log", "-1", "--format=%h %s"]).map(|s| s.trim().to_string())
 }
 
+fn exclude_worktrees(path: &Path) -> std::io::Result<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut old = Vec::new();
+    match options.open(path) {
+        Ok(mut file) => {
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("expected a regular file"));
+            }
+            file.read_to_end(&mut old)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    if old.split(|&b| b == b'\n').any(|line| line == b".leo/" || line == b".leo/\r") {
+        return Ok(());
+    }
+    let mut file = options.append(true).create(true).open(path)?;
+    file.write_all(if old.is_empty() || old.ends_with(b"\n") { b".leo/\n" } else { b"\n.leo/\n" })
+}
+
 /// A new worktree on branch `leo/<name>` under `<repo>/.leo/worktrees/`; returns (path, branch).
 pub fn add_worktree(repo: &str, name: &str) -> Result<(String, String), String> {
     // Keep `.leo/` out of status without touching the tracked .gitignore.
     let exclude = git(repo, &["rev-parse", "--git-path", "info/exclude"]).map(|p| std::path::Path::new(repo).join(p.trim()))?;
-    let old = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if !old.lines().any(|l| l == ".leo/") {
-        if let Some(dir) = exclude.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let sep = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
-        std::fs::write(&exclude, format!("{old}{sep}.leo/\n")).map_err(|e| format!("could not update .git/info/exclude: {e}"))?;
-    }
+    exclude_worktrees(&exclude).map_err(|e| format!("could not update .git/info/exclude: {e}"))?;
     let path = format!("{}/.leo/worktrees/{name}", repo.trim_end_matches('/'));
     let branch = format!("leo/{name}");
     git(repo, &["worktree", "add", &path, "-b", &branch])?;
@@ -825,18 +845,38 @@ mod tests {
     }
 
     #[test]
+    fn parallel_worktree_setup_adds_one_rule_and_refuses_symlinks() {
+        let temp = TestDir::new();
+        let path = temp.0.join("info/exclude");
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| exclude_worktrees(&path).unwrap());
+            }
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b".leo/\n");
+        let link = temp.0.join("link");
+        std::fs::write(&path, b"keep").unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(exclude_worktrees(&link).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    }
+
+    #[test]
     fn worktree_add_and_remove() {
         let temp = TestDir::new();
         let dir = repo(&temp);
         let d = dir.to_str().unwrap();
         initial_commit(d);
+        let exclude = dir.join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, b"# \xff\nlocal.log").unwrap();
         let (path, branch) = add_worktree(d, "fox-1").unwrap();
         assert_eq!(branch, "leo/fox-1");
         assert!(std::path::Path::new(&path).join(".git").exists());
         std::fs::write(std::path::Path::new(&path).join("w.txt"), "x").unwrap();
         assert!(changes(d).unwrap().is_empty(), ".leo/ must not show in status");
         add_worktree(d, "fox-2").unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join(".git/info/exclude")).unwrap().matches(".leo/").count(), 1);
+        assert_eq!(std::fs::read(&exclude).unwrap(), b"# \xff\nlocal.log\n.leo/\n");
         assert!(add_worktree(d, "fox-1").is_err(), "branch already exists");
         remove_worktree(d, &path).unwrap();
         assert!(!std::path::Path::new(&path).exists());
