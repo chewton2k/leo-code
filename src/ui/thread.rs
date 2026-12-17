@@ -139,10 +139,17 @@ impl App {
             self.load_transcript(ui.ctx(), &id);
         }
         {
-            let st = self.core.lock();
-            match self.thread.as_ref().and_then(|id| st.thread(id)) {
+            let mut st = self.core.lock();
+            // Not `thread_mut`: copying must not bump the revision it is keyed on.
+            match self.thread.as_ref().and_then(|id| st.threads.iter_mut().find(|t| &t.id == id)) {
                 Some(t) if !matches!(&self.focused, Some((rev, f)) if f.id == t.id && *rev == t.rev && f.loaded == t.loaded) => {
-                    self.focused = Some((t.rev, t.clone()))
+                    match &mut self.focused {
+                        Some((rev, f)) => {
+                            t.copy_into(f);
+                            *rev = t.rev;
+                        }
+                        None => self.focused = Some((t.rev, t.clone())),
+                    }
                 }
                 None => self.focused = None,
                 _ => {}

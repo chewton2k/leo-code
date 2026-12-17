@@ -84,7 +84,7 @@ pub enum Kind {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
     pub kind: Kind,
@@ -437,8 +437,29 @@ impl Thread {
     pub(crate) fn active_turn(&self, turn: u64) -> bool {
         self.turn == turn && self.busy()
     }
-    /// Everything but the transcript, for lists drawn every frame.
+    /// Makes `out` equal to this thread, copying again only the items that differ. The UI keeps a copy of the
+    /// open thread and refreshes it on every streamed delta, when usually just the last item changed.
+    pub fn copy_into(&mut self, out: &mut Thread) {
+        let items = std::mem::take(&mut self.items);
+        let mut copied = std::mem::take(&mut out.items);
+        *out = self.clone();
+        self.items = items;
+        copied.truncate(self.items.len());
+        for (i, item) in self.items.iter().enumerate() {
+            match copied.get_mut(i) {
+                Some(old) if old == item => {}
+                Some(old) => old.clone_from(item),
+                None => copied.push(item.clone()),
+            }
+        }
+        out.items = copied;
+    }
+    /// Everything but the transcript, for the provider adapters.
     pub fn summary(&self) -> Thread {
+        Thread { touched_paths: self.touched_paths.iter().take(50).cloned().collect(), ..self.list_entry() }
+    }
+    /// The summary without touched paths, for lists drawn every frame.
+    pub fn list_entry(&self) -> Thread {
         Thread {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -465,7 +486,7 @@ impl Thread {
             context_tokens: self.context_tokens,
             context_window: self.context_window,
             context: Default::default(),
-            touched_paths: self.touched_paths.iter().take(50).cloned().collect(),
+            touched_paths: Vec::new(),
             change_trees: Default::default(),
             scout: self.scout,
             routed_note: self.routed_note.clone(),
@@ -750,6 +771,56 @@ pub fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn long_thread(n: usize) -> Thread {
+        let mut t: Thread = serde_json::from_value(serde_json::json!({"id": "t", "name": "🐙 octopus", "project": "p", "parent": null,
+            "title": "Long", "provider": "claude", "model": "default", "effort": null, "status": "Running", "session": null, "depth": 0,
+            "final_text": null, "usage": {"input": 0, "cached": 0, "output": 0, "turns": 0}})).unwrap();
+        t.items = (0..n).map(|i| Item {
+            id: i.to_string(), kind: if i % 2 == 0 { Kind::User } else { Kind::Assistant },
+            text: format!("Reply {i}.\n\n- one `x_{i}`\n- two\n\n```rust\nfn f{i}() {{}}\n```"), detail: "d".repeat(200), done: true,
+            attachments: vec![], approval_generation: None, promoted_turn: None, snapshot: None, diff: String::new(),
+        }).collect();
+        t
+    }
+
+    #[test]
+    fn copy_into_matches_a_full_clone_after_any_edit() {
+        let mut live = long_thread(6);
+        let mut copy = live.clone();
+        live.items[5].text.push_str(" streamed");
+        live.items[1].kind = Kind::Approval { request: "r".into(), answer: Some(true) };
+        live.items.push(Item { id: "new".into(), ..live.items[0].clone() });
+        live.title = "Renamed".into();
+        live.copy_into(&mut copy);
+        assert_eq!(copy.items, live.items);
+        assert_eq!(copy.title, "Renamed");
+        live.items.truncate(2);
+        live.copy_into(&mut copy);
+        assert_eq!(copy.items, live.items);
+        assert_eq!(live.items.len(), 2, "the live thread keeps its items");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_open_thread_refresh() {
+        let mut live = long_thread(3000);
+        let mut copy = live.clone();
+        let runs = 200;
+        let start = std::time::Instant::now();
+        for i in 0..runs {
+            live.items[2999].text.push_str(&i.to_string());
+            copy = std::hint::black_box(live.clone());
+        }
+        let clone = start.elapsed() / runs;
+        let start = std::time::Instant::now();
+        for i in 0..runs {
+            live.items[2999].text.push_str(&i.to_string());
+            live.copy_into(&mut copy);
+        }
+        let incremental = start.elapsed() / runs;
+        println!("BENCH refresh 3000-item thread after one delta: full clone {clone:?}, copy_into {incremental:?}");
+    }
 
     #[test]
     fn names_are_unique_per_project() {

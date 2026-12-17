@@ -270,7 +270,7 @@ impl App {
                 let (projects, threads): (Vec<Project>, Vec<Thread>) = {
                     let st = self.core.lock();
                     let threads = st.threads.iter().map(|t| {
-                        let mut summary = t.summary();
+                        let mut summary = t.list_entry();
                         // The sidebar needs to know whether an answer exists without copying its text.
                         summary.final_text = t.final_text.as_ref().map(|_| String::new());
                         summary
@@ -579,6 +579,21 @@ impl App {
         let rename_id = egui::Id::new(RENAME);
         let edit_id = rename_id.with(&t.id);
         let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &t.id).map(|(_, title)| title);
+        let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 32.0));
+        if draft.is_none()
+            && !ui.is_rect_visible(slot)
+            && !ui.memory(|m| m.has_focus(ui.next_auto_id()))
+            && !egui::Popup::is_any_open(ui.ctx())
+        {
+            // Scrolled out of view: hold the row's place and both auto ids `row` takes (row and content), so the rows
+            // after it keep their ids, and skip the rest. Laying out hundreds of hidden rows cost most of a frame.
+            ui.allocate_space(slot.size());
+            ui.skip_ahead_auto_ids(1);
+            for c in all.iter().filter(|c| c.parent.as_deref() == Some(&t.id)) {
+                self.thread_row(ui, c, all, level + 1, false);
+            }
+            return;
+        }
         let mut title_rect = None;
         let mut edit = None;
         let unread = !t.archived && !selected && self.thread_unread(t);
@@ -706,6 +721,41 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_draws_only_rows_in_view_and_keeps_their_place() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(crate::core::Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        for i in 0..200 {
+            let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+            app.core.edit(&id, |t| t.title = format!("Row {i:03}"));
+        }
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let titles = |height: f32, app: &mut App| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, height))), ..Default::default() };
+            let mut rows: Vec<(String, f32)> = Vec::new();
+            for _ in 0..3 {
+                let output = ctx.run_ui(input.clone(), |ui| app.sidebar(ui));
+                rows = output.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("Row ") => Some((t.galley.text().to_string(), t.pos.y)),
+                    _ => None,
+                }).collect();
+            }
+            rows
+        };
+        let short = titles(600.0, &mut app);
+        let tall = titles(8000.0, &mut app);
+        assert!(!short.is_empty() && short.len() < 30, "only rows in view are drawn: {}", short.len());
+        assert_eq!(tall.len(), 200);
+        for (title, y) in &short {
+            let full = tall.iter().find(|(t, _)| t == title).unwrap();
+            assert!((full.1 - y).abs() < 0.5, "{title} moved from {} to {y}", full.1);
+        }
+    }
 
     #[test]
     fn working_modal_survives_escape() {

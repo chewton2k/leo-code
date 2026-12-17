@@ -456,23 +456,26 @@ impl App {
         struct Runs {
             slot: Arc<Mutex<Option<Vec<serde_json::Value>>>>,
             rows: Vec<serde_json::Value>,
-            at: Option<Instant>,
+            /// Worker turns started and workers idle when the logs were last read: rows are only added when a turn ends.
+            read_at: Option<(usize, u64, usize)>,
         }
         let id = egui::Id::new("recent-worker-runs");
         let mut runs = ui.data(|d| d.get_temp::<Runs>(id)).unwrap_or_default();
         if let Some(rows) = runs.slot.lock().unwrap().take() {
             runs.rows = rows;
         }
-        let left = runs.at.map_or(Duration::ZERO, |at| Duration::from_secs(10).saturating_sub(at.elapsed()));
-        if left.is_zero() {
-            runs.at = Some(Instant::now());
+        let turns = {
+            let st = self.core.lock();
+            let workers = st.threads.iter().filter(|t| t.is_worker());
+            (workers.clone().count(), workers.clone().map(|t| t.turn).sum::<u64>(), workers.filter(|t| !t.busy()).count())
+        };
+        if runs.read_at != Some(turns) {
+            runs.read_at = Some(turns);
             let (core, slot, ctx) = (self.core.clone(), runs.slot.clone(), ui.ctx().clone());
             std::thread::spawn(move || {
                 *slot.lock().unwrap() = Some(core.recent_runs(12));
                 ctx.request_repaint();
             });
-        } else {
-            ui.request_repaint_after(left);
         }
         let rows: Vec<_> = {
             let st = self.core.lock();

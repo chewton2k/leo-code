@@ -581,7 +581,8 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 }
                 let mut i = Item::new(Kind::Tool, tool_summary(&name, &input));
                 i.id = tid.clone();
-                i.detail = serde_json::to_string_pretty(&input).unwrap_or_default();
+                // Capped now, not only at the result: a Write's input is the whole file, held and checkpointed until then.
+                i.detail = truncate(&serde_json::to_string_pretty(&input).unwrap_or_default(), 8192);
                 i.diff = edit_diff(&name, &input);
                 i.done = false;
                 core.edit_turn(id, turn, |t| match t.item_mut(&tid) {
