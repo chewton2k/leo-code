@@ -91,6 +91,13 @@ enum Cmd {
 }
 
 fn subsequence(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if hay.is_ascii() && needle.is_ascii() {
+        let mut bytes = hay.bytes();
+        return needle.bytes().all(|c| bytes.any(|h| h.eq_ignore_ascii_case(&c)));
+    }
     let mut hay = hay.chars().flat_map(char::to_lowercase);
     needle.chars().flat_map(char::to_lowercase).all(|c| hay.any(|h| h == c))
 }
@@ -112,16 +119,21 @@ impl App {
             (Cmd::Settings, "Settings", "⌘,"),
         ];
         let st = self.core.lock();
+        let matches_draft = mode == Mode::Threads && subsequence("draft", query);
         actions.into_iter().filter(|(_, label, _)| mode == Mode::Commands && subsequence(label, query))
             .map(|(cmd, label, keys)| (cmd, label.to_string(), keys.to_owned()))
             .chain(st.threads.iter().rev().filter(|t| !t.archived).filter_map(|t| {
                 let project = st.project(&t.project).filter(|p| !p.archived)?;
+                let matches = subsequence(&t.title, query) || subsequence(&project.name, query);
+                if !matches && !matches_draft {
+                    return None;
+                }
                 let draft = mode == Mode::Threads && (composer::has_images(Some(&t.id)) || if self.draft_owner.as_ref() == Some(&t.id) {
                     !self.draft.trim().is_empty()
                 } else {
-                    self.drafts.get(&Some(t.id.clone())).is_some_and(|(text, _)| !text.trim().is_empty())
+                    !self.drafts.is_empty() && self.drafts.get(&Some(t.id.clone())).is_some_and(|(text, _)| !text.trim().is_empty())
                 });
-                (subsequence(&t.title, query) || subsequence(&project.name, query) || draft && subsequence("draft", query)).then(|| {
+                (matches || draft).then(|| {
                     let detail = if draft { format!("Draft · {}", project.name) } else { project.name.clone() };
                     (Cmd::Thread(t.project.clone(), t.id.clone()), t.title.clone(), detail)
                 })
@@ -185,7 +197,7 @@ impl App {
                             ui.label(tag("Close"));
                         });
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                     // Taken before the text field sees them: it would otherwise move its cursor or drop focus.
                     let (down, up, enter) = ui.ctx().input_mut(|i| {
                         (i.consume_key(M::NONE, Key::ArrowDown), i.consume_key(M::NONE, Key::ArrowUp), i.consume_key(M::NONE, Key::Enter))
@@ -200,7 +212,11 @@ impl App {
                             palette.results = Some(self.palette_items(palette.mode, &palette.query));
                             palette.sel = 0;
                         }
-                        "No matches"
+                        match (palette.mode, palette.query.trim().is_empty()) {
+                            (Mode::Threads, true) => "No threads yet. Close this panel and press ⌘N to start one.",
+                            (Mode::Threads, false) => "No matching threads. Try a project name or “draft”.",
+                            _ => "No matching commands or threads.",
+                        }
                     } else {
                         palette.search(ctx, self.git_dir(), edit.changed())
                     };
@@ -213,7 +229,9 @@ impl App {
                     palette.sel = sel;
                     ui.add_space(8.0);
                     if items.is_empty() {
-                        ui.label(RichText::new(empty).color(p().faint));
+                        ui.add_space(8.0);
+                        ui.add(egui::Label::new(RichText::new(empty).color(p().muted)).wrap());
+                        ui.add_space(8.0);
                     }
                     let mut pick = enter.then_some(sel);
                     let height = (items.len() as f32 * (32.0 + ui.spacing().item_spacing.y)).min((ctx.content_rect().height() - 240.0).clamp(80.0, 360.0));
@@ -232,7 +250,10 @@ impl App {
                                     if palette.mode == Mode::Commands && !matches!(items[i].0, Cmd::Thread(..)) {
                                         keycap(ui, project);
                                     } else {
-                                        ui.add_sized([ui.available_width() * 0.48, 18.0], egui::Label::new(RichText::new(project).size(12.0).color(p().muted)).truncate());
+                                        ui.add_sized(
+                                            [ui.available_width() * 0.34, 18.0],
+                                            egui::Label::new(RichText::new(project).size(12.0).color(p().muted)).truncate(),
+                                        );
                                     }
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         ui.add(egui::Label::new(RichText::new(label).color(p().text)).truncate());
@@ -248,12 +269,20 @@ impl App {
                         }
                     });
                     if !items.is_empty() {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let wide = ui.available_width() >= 310.0;
                             keycap(ui, "↑↓");
                             ui.label(tag("Navigate"));
                             keycap(ui, "↵");
                             ui.label(tag(if matches!(palette.mode, Mode::Commands | Mode::Threads) { "Select" } else { "Add to draft" }));
+                            if wide && items.len() > 1 {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(tag(&format!("{} of {}", sel + 1, items.len())));
+                                });
+                            }
                         });
                     }
                     if let Some(i) = pick.filter(|i| *i < items.len()) {
@@ -273,6 +302,14 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_preserves_order_case_and_unicode() {
+        assert!(subsequence("Keyboard", "KbD"));
+        assert!(!subsequence("Keyboard", "dbk"));
+        assert!(subsequence("Éditeur 東京", "é東"));
+        assert!(subsequence("Review", ""));
+    }
 
     #[test]
     fn inserting_after_a_thread_switch_preserves_the_other_drafts_paste() {
@@ -326,6 +363,7 @@ mod tests {
         for i in 3..10 { frame(i as f64 * 0.1, None); }
         let output = frame(1.0, None);
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Item 499" && s.clip_rect.contains(t.pos))));
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "500 of 500" && s.clip_rect.contains(t.pos))));
         frame(1.1, Some(Key::Enter));
         assert_eq!(app.thread.as_deref(), Some("499"));
     }

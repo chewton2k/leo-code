@@ -5,6 +5,7 @@ use crate::core::Core;
 use crate::state::*;
 use crate::store::Store;
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -278,10 +279,8 @@ fn eval_medium_add_function() {
     });
 }
 
-#[test]
-#[ignore]
-fn eval_medium_fix_stated_cause() {
-    let files = [
+fn price_fixture() -> [(&'static str, &'static str); 2] {
+    [
         (
             "prices.py",
             "def to_cents(text):\n    text = text.strip().lstrip(\"$\")\n    dollars, _, cents = text.partition(\".\")\n    return int(dollars) * 100 + int(cents or 0)\n",
@@ -290,7 +289,179 @@ fn eval_medium_fix_stated_cause() {
             "test_prices.py",
             "import unittest\nfrom prices import to_cents\n\n\nclass T(unittest.TestCase):\n    def test_cases(self):\n        self.assertEqual(to_cents(\"$1,234.50\"), 123450)\n        self.assertEqual(to_cents(\"$5\"), 500)\n        self.assertEqual(to_cents(\"$0.5\"), 50)\n        self.assertEqual(to_cents(\"$7.05\"), 705)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
         ),
-    ];
+    ]
+}
+
+#[derive(Default)]
+struct ResourceSamples {
+    count: usize,
+    peak_kib: [u64; 5],
+    cpu: [f64; 5],
+}
+
+impl ResourceSamples {
+    fn record(&mut self, table: &str, root: u32, sampler: u32, roles: &HashMap<u32, usize>) {
+        let mut children = HashMap::new();
+        let mut usage = HashMap::new();
+        for line in table.lines() {
+            let mut fields = line.split_whitespace();
+            let Some((pid, parent, memory, cpu)) = (|| {
+                Some((
+                    fields.next()?.parse::<u32>().ok()?,
+                    fields.next()?.parse::<u32>().ok()?,
+                    fields.next()?.parse::<u64>().ok()?,
+                    fields.next()?.parse::<f64>().ok()?,
+                ))
+            })() else { continue };
+            if pid != sampler {
+                children.entry(parent).or_insert_with(Vec::new).push(pid);
+                usage.insert(pid, (memory, cpu));
+            }
+        }
+        if !usage.contains_key(&root) {
+            return;
+        }
+        let mut rss = [0; 5];
+        let mut pending = vec![root];
+        while let Some(pid) = pending.pop() {
+            let role = if pid == root { 0 } else { roles.get(&pid).copied().unwrap_or(4) };
+            let (memory, cpu) = usage[&pid];
+            rss[role] += memory;
+            self.cpu[role] += cpu;
+            if let Some(group) = children.remove(&pid) {
+                pending.extend(group);
+            }
+        }
+        if rss.iter().sum::<u64>() > self.peak_kib.iter().sum::<u64>() {
+            self.peak_kib = rss;
+        }
+        self.count += 1;
+    }
+
+    fn capture(&mut self, core: &Core, lead: &str) {
+        use std::process::{Command, Stdio};
+        let ps = Command::new("ps").args(["-axo", "pid=,ppid=,rss=,%cpu="]).env("LC_ALL", "C").stdout(Stdio::piped()).spawn().unwrap();
+        let sampler = ps.id();
+        let output = ps.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let mut roles = HashMap::new();
+        for (id, proc) in core.claude.lock().unwrap().iter() {
+            roles.insert(proc.pid, if id == lead { 1 } else { 2 });
+        }
+        if let Some(server) = core.codex.lock().unwrap().as_ref() {
+            roles.insert(server.pid, 3);
+        }
+        self.record(std::str::from_utf8(&output.stdout).unwrap(), std::process::id(), sampler, &roles);
+    }
+
+    fn report(&self) -> serde_json::Value {
+        json!({
+            "samples": self.count, "roles": ["leo_harness", "claude_lead", "claude_workers", "codex_shared", "other_descendants"],
+            "peak_rss_kib": self.peak_kib.iter().sum::<u64>(), "rss_kib_at_peak": self.peak_kib,
+            "mean_sampled_cpu_pct": (self.count > 0).then(|| self.cpu.map(|cpu| cpu / self.count as f64))
+        })
+    }
+}
+
+#[test]
+fn resource_sampler_sees_the_local_harness() {
+    let dir = crate::core::tests::TestDir::new();
+    let mut samples = ResourceSamples::default();
+    samples.capture(&dir.core(), "fixture");
+    assert_eq!(samples.count, 1);
+    assert!(samples.peak_kib[0] > 0);
+}
+
+#[test]
+fn resource_samples_keep_one_peak_and_exclude_sampler_and_unrelated_processes() {
+    let mut samples = ResourceSamples::default();
+    let roles = HashMap::from([(11, 1), (12, 2), (13, 3)]);
+    samples.record("11 10 100 90", 10, 15, &roles);
+    assert!(samples.report()["mean_sampled_cpu_pct"].is_null());
+    samples.record(
+        "14 12 5 2\n12 10 50 10\n10 1 20 3\n11 10 30 5\n13 10 10 1\n15 10 900 90\n16 1 800 80\nbad row",
+        10, 15, &roles,
+    );
+    samples.record("10 1 80 5\n11 10 5 3", 10, 15, &roles);
+    let report = samples.report();
+    assert_eq!(report["samples"], 2);
+    assert_eq!(report["peak_rss_kib"], 115);
+    assert_eq!(report["rss_kib_at_peak"], json!([20, 30, 50, 10, 5]));
+    assert_eq!(report["mean_sampled_cpu_pct"], json!([4.0, 4.0, 5.0, 0.5, 1.0]));
+}
+
+#[test]
+#[ignore]
+fn benchmark_agent_startup() {
+    let (provider, model) = match std::env::var("LEO_BENCH_PROVIDER").as_deref() {
+        Ok("claude") => (Provider::Claude, SONNET),
+        Ok("codex") => (Provider::Codex, "default"),
+        _ => return,
+    };
+    let e = fixture(&price_fixture());
+    e.core.update(|st| {
+        st.settings.task_routing = false;
+        st.settings.auto_continue = false;
+        st.settings.max_procs = 2;
+    });
+    let lead = e.core.new_thread(&e.project, provider, model, None);
+    let mut times = [[None; 5]; 2];
+    let mut samples = ResourceSamples::default();
+    let done = std::thread::scope(|scope| {
+        let (stop, rx) = std::sync::mpsc::channel::<()>();
+        let (samples, core, id) = (&mut samples, &e.core, &lead);
+        scope.spawn(move || loop {
+            samples.capture(core, id);
+            if rx.recv_timeout(Duration::from_millis(250)) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                break;
+            }
+        });
+        let start = std::time::Instant::now();
+        e.core.send(&lead, "First say 'Starting'. Use leo_run to delegate exactly one worker with this task: First say 'Working'. Fix to_cents in prices.py for thousands separators and single-digit fractions. Edit only prices.py. Run python3 -m unittest and report results. Wait for the worker, report its result, and stop. Do not retry or do the work yourself.");
+        let done = e.core.wait_until(Duration::from_secs(180), |st| {
+            let now = start.elapsed().as_millis();
+            let main = st.thread(&lead).unwrap();
+            for (row, t) in times.iter_mut().zip(std::iter::once(main).chain(st.children(&lead))) {
+                let text = t.items.iter().any(|i| i.kind == Kind::Assistant && !i.text.trim().is_empty());
+                let tool = t.items.iter().any(|i| i.kind == Kind::Tool);
+                for (slot, present) in row.iter_mut().zip([true, t.session.is_some(), text, tool, t.turn > 0 && !t.busy()]) {
+                    if present {
+                        slot.get_or_insert(now);
+                    }
+                }
+            }
+            !main.busy() && st.children(&lead).all(|t| !t.busy())
+        });
+        drop(stop);
+        done
+    });
+    let st = e.core.lock();
+    let usage = st.usage_with_workers(&lead);
+    let agents: Vec<_> = st.thread(&lead).into_iter().chain(st.children(&lead)).map(|t| {
+        let definition = crate::mcp::tool_definition(&st.settings, t.is_worker());
+        json!({
+            "status": format!("{:?}", t.status), "model": t.model, "usage": t.usage,
+            "cache_read_pct": e.core.last_cache_pct(&t.id),
+            "leo_tool_description_bytes": definition["description"].as_str().unwrap().len(),
+            "user_text_bytes": t.items.iter().filter(|i| i.kind == Kind::User).map(|i| i.text.len()).sum::<usize>(),
+            "tools": t.items.iter().filter(|i| i.kind == Kind::Tool).count()
+        })
+    }).collect();
+    let success = st.thread(&lead).into_iter().chain(st.children(&lead)).all(|t| t.status == Status::Idle);
+    drop(st);
+    let pass = done && sh(&e.dirs[1], UNITTEST).0 && sh(&e.dirs[1], "git diff --quiet HEAD -- test_prices.py").0;
+    println!(
+        "BENCH {}",
+        json!({"provider":provider.name(),"agents":agents,"total":usage,"resources":samples.report(),
+            "times_ms_creation_session_text_tool_end":times,"tests_pass":pass})
+    );
+    assert!(done && success && pass && agents.len() == 2);
+}
+
+#[test]
+#[ignore]
+fn eval_medium_fix_stated_cause() {
+    let files = price_fixture();
     let task = "`python3 -m unittest` fails in this repo. The cause: to_cents in prices.py does not strip thousands commas, and treats a one-digit cents part like .5 as 5 cents instead of 50. Fix prices.py only. Acceptance: `python3 -m unittest` passes and test_prices.py is unchanged.";
     eval("eval_medium_fix_stated_cause", "medium", 1, &files, task, |r| {
         let (ok, out) = sh(r, UNITTEST);

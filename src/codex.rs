@@ -44,7 +44,7 @@ pub struct Server {
     loaded: Mutex<HashSet<String>>,
     shell_hook: OnceLock<Value>,
     models: OnceLock<HashMap<&'static str, String>>,
-    pid: u32,
+    pub(crate) pid: u32,
     last_used: Mutex<std::time::Instant>,
     /// Codex thread id -> waiter for the end of a `thread/compact/start`.
     compacting: Mutex<HashMap<String, mpsc::Sender<Result<(), String>>>>,
@@ -349,8 +349,11 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
         return Ok(None);
     }
-    let loaded = t.session.as_ref().is_some_and(|sid| srv.loaded.lock().unwrap().contains(sid));
-    let user_servers = if t.is_worker() && !loaded { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
+    if let Some(sid) = t.session.as_ref().filter(|sid| srv.loaded.lock().unwrap().contains(*sid)).cloned() {
+        core.checkpoint(id);
+        return Ok(Some((srv, t, sid)));
+    }
+    let user_servers = if t.is_worker() { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
     let mut params = thread_params(&t, &cwd, core.mcp.get(), &user_servers);
     set_reply_style(&mut params, core.lock().settings.terse_replies);
     if !t.scout
@@ -359,7 +362,6 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         params["config"]["hooks"] = hook.clone();
     }
     let codex_id = match &t.session {
-        Some(sid) if loaded => sid.clone(),
         Some(sid) => {
             params["threadId"] = json!(sid);
             match request_thread(core, &srv, "thread/resume", params.clone()) {
@@ -1425,6 +1427,33 @@ mod tests {
 
     fn active(srv: &Server, session: &str, id: &str, number: u64, request: u64) {
         srv.turns.lock().unwrap().insert(session.into(), ActiveTurn { leo_id: id.into(), number, request, ..ActiveTurn::default() });
+    }
+
+    #[test]
+    fn loaded_worker_reuses_server_without_setup_requests() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, mut reader) = fake_server();
+        srv.models.get_or_init(HashMap::new);
+        srv.loaded.lock().unwrap().insert("warm".into());
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        core.edit(&id, |t| {
+            t.parent = Some("lead".into());
+            t.session = Some("warm".into());
+            t.turn = 2;
+            t.status = Status::Running;
+            t.usage.seen = [10, 4, 2];
+        });
+        assert!(open(&core, &id, 1).unwrap().is_none());
+        let (reused, _, session) = open(&core, &id, 2).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&reused, &srv));
+        assert_eq!(session, "warm");
+        assert_eq!(core.lock().thread(&id).unwrap().usage.seen, [10, 4, 2]);
+        core.codex.lock().unwrap().take();
+        drop((reused, srv));
+        let mut written = String::new();
+        reader.read_to_string(&mut written).unwrap();
+        assert!(written.is_empty());
     }
 
     #[test]

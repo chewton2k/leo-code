@@ -78,6 +78,17 @@ struct ProcTurn {
 }
 
 impl Proc {
+    pub(crate) fn has_background(&self) -> bool {
+        !self.background.lock().unwrap().running.is_empty()
+    }
+
+    pub(crate) fn can_reap(&self, limit: Duration, unattended: bool, busy: bool) -> bool {
+        let idle = self.last_used.lock().unwrap().elapsed();
+        let timeout = if unattended { limit.min(Duration::from_secs(30)) } else { limit };
+        should_reap(idle, timeout, busy)
+            && !self.background.lock().unwrap().running.values().any(|task| task.is_some() || idle < limit)
+    }
+
     /// Running background tasks. The CLI needs its own task ID to stop one.
     pub(crate) fn background_list(&self) -> Vec<BgTask> {
         let background = self.background.lock().unwrap();
@@ -699,9 +710,10 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 core.edit_turn(id, turn, |t| t.context_tokens = tokens);
                 core.warn_context(id, turn);
             }
-            Ev::Usage { input, cached, output } => {
+            Ev::Usage { input, writes, cached, output } => {
                 core.edit_turn(id, turn, |t| {
                     t.usage.input = t.usage.input.saturating_add(input);
+                    t.usage.claude_cache_writes = t.usage.claude_cache_writes.saturating_add(writes);
                     t.usage.cached = t.usage.cached.saturating_add(cached);
                     t.usage.output = t.usage.output.saturating_add(output);
                     t.usage.turns = t.usage.turns.saturating_add(1);
@@ -739,7 +751,7 @@ pub enum Ev {
     BackgroundStarted { task: String, tool: String, description: String },
     BackgroundEnded { task: Option<String>, tool: Option<String> },
     Permission { request: String, name: String, input: Value },
-    Usage { input: u64, cached: u64, output: u64 },
+    Usage { input: u64, writes: u64, cached: u64, output: u64 },
     ContextTokens(u64),
     /// The model's context window from the result's `modelUsage`; 0 when absent.
     Window(u64),
@@ -913,6 +925,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 Ev::Window(window.unwrap_or_default()),
                 Ev::Usage {
                     input: tokens("input_tokens").saturating_add(tokens("cache_creation_input_tokens")),
+                    writes: tokens("cache_creation_input_tokens"),
                     cached: tokens("cache_read_input_tokens"),
                     output: tokens("output_tokens"),
                 },
@@ -1051,31 +1064,10 @@ pub fn start_reaper(core: &Arc<Core>) {
             }
             swept = Instant::now();
             let limit = Duration::from_secs(core.lock().settings.idle_minutes.max(1) * 60);
-            let idle: Vec<(String, u32)> = {
-                let st = core.lock();
-                core.claude
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(id, p)| should_reap(p.last_used.lock().unwrap().elapsed(), limit, st.thread(id).is_some_and(|t| t.busy())))
-                    .map(|(id, p)| (id.clone(), p.pid))
-                    .collect()
-            };
+            core.reap_claude(limit);
             core.collect_garbage(Duration::from_secs(300));
             core.check_stalls(crate::core::stall_limit());
             crate::codex::reap_idle(&core, limit);
-            for (id, pid) in idle {
-                // Re-check under both locks: a send may have reused this process since the snapshot.
-                let st = core.lock();
-                let mut map = core.claude.lock().unwrap();
-                let still_idle = map.get(&id).is_some_and(|p| {
-                    p.pid == pid && should_reap(p.last_used.lock().unwrap().elapsed(), limit, st.thread(&id).is_some_and(|t| t.busy()))
-                });
-                if still_idle {
-                    map.remove(&id);
-                    kill_group(pid);
-                }
-            }
         }
     });
 }
@@ -1239,7 +1231,7 @@ mod tests {
         let result = fixture().into_iter().find(|v| v["type"] == "result").unwrap();
         let evs = events(&result);
         assert_eq!(evs[0], Ev::Window(1_000_000), "the window comes from modelUsage");
-        assert_eq!(evs[1], Ev::Usage { input: 24_757, cached: 77_826, output: 294 });
+        assert_eq!(evs[1], Ev::Usage { input: 24_757, writes: 24_753, cached: 77_826, output: 294 });
     }
 
     #[test]
@@ -1649,6 +1641,43 @@ mod tests {
         let a = args(&t, &prefs, None, None, true);
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert!(settings.get("promptCacheTtl").is_none());
+    }
+
+    #[test]
+    fn idle_worker_releases_only_when_resumable_unwatched_and_quiet() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (proc, _reader) = live_proc(&core, &id, true);
+        core.edit(&id, |t| t.parent = Some("lead".into()));
+        let retained = || {
+            core.reap_claude(IDLE_REAP);
+            core.claude.lock().unwrap().contains_key(&id)
+        };
+        handle(&core, &id, &proc, &json!({"type":"result", "subtype":"success", "result":"done"}));
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Idle);
+        *proc.last_used.lock().unwrap() = Instant::now() - Duration::from_secs(45);
+        assert!(retained(), "no session to resume");
+        core.set_focus(Some(&id));
+        core.edit(&id, |t| t.session = Some("saved".into()));
+        assert!(retained());
+        core.set_focus(None);
+        for status in [Status::Running, Status::WaitingApproval, Status::Stopping] {
+            core.edit(&id, |t| t.status = status);
+            assert!(retained());
+        }
+        core.edit(&id, |t| t.status = Status::Idle);
+        proc.background.lock().unwrap().running.insert("shell".into(), None);
+        assert!(retained());
+        *proc.last_used.lock().unwrap() = Instant::now() - IDLE_REAP;
+        assert!(proc.can_reap(IDLE_REAP, true, false));
+        proc.background.lock().unwrap().running.insert("shell".into(), Some("job".into()));
+        assert!(retained());
+        proc.background.lock().unwrap().end(Some("job"), None);
+        *proc.last_used.lock().unwrap() = Instant::now() - Duration::from_secs(45);
+        assert!(!retained());
+        let st = core.lock();
+        let argv = args(st.thread(&id).unwrap(), &st.settings, None, None, false);
+        assert!(argv.windows(2).any(|a| a == ["--resume", "saved"]));
     }
 
     #[test]

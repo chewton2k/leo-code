@@ -1,6 +1,7 @@
 //! Provider hooks reduce shell output before it enters the model context.
 
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
@@ -202,22 +203,22 @@ fn run(argv: &[OsString]) -> i32 {
 
 /// Shorten command output. A failing command keeps every distinct line.
 pub fn compact(output: &str, success: bool) -> String {
-    let plain = strip_ansi(output);
-    let mut lines: Vec<String> = Vec::new();
+    let plain = if output.contains('\x1b') { Cow::Owned(strip_ansi(output)) } else { Cow::Borrowed(output) };
+    let mut lines = Vec::new();
     let mut rest = plain.lines().filter(|l| !(success && noise(l))).peekable();
     while let Some(line) = rest.next() {
         let mut count = 1;
         while rest.next_if_eq(&line).is_some() {
             count += 1;
         }
-        lines.push(line.to_string());
+        lines.push(Cow::Borrowed(line));
         if count > 1 {
-            lines.push(format!("(repeated {count} times)"));
+            lines.push(Cow::Owned(format!("(repeated {count} times)")));
         }
     }
     if success && lines.len() > MAX_LINES {
         let omitted = lines.len() - 2 * KEEP;
-        lines.splice(KEEP..lines.len() - KEEP, [format!("[... {omitted} lines omitted ...]")]);
+        lines.splice(KEEP..lines.len() - KEEP, [Cow::Owned(format!("[... {omitted} lines omitted ...]"))]);
     }
     let mut out = lines.join("\n");
     if !lines.is_empty() && plain.ends_with('\n') {

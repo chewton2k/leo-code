@@ -480,9 +480,7 @@ impl App {
         let mut rows: RowHeights = ui.data_mut(|d| d.remove_temp(cache_id)).unwrap_or_default();
         let width = ui.available_width().round() as u32;
         if rows.width != width {
-            rows.width = width;
-            rows.by_id.clear();
-            rows.guessed.clear();
+            rows = RowHeights { width, known: rows.known, ..Default::default() };
         }
         let view = ui.clip_rect();
         let known = rows.known;
@@ -1317,31 +1315,33 @@ struct RowHeights {
     known: usize,
     n: u32,
     avg: f32,
-    by_id: std::collections::HashMap<String, f32>,
     /// An unmeasured row keeps its first guess. Following the moving mean, every new row would resize all the
     /// skipped space above the viewport at once and push the transcript off screen.
-    guessed: std::collections::HashMap<String, f32>,
+    by_id: std::collections::HashMap<String, (f32, bool)>,
 }
 
 impl RowHeights {
     fn estimate(&mut self, id: &str) -> f32 {
-        if let Some(&h) = self.by_id.get(id).or_else(|| self.guessed.get(id)) {
+        if let Some(&(h, _)) = self.by_id.get(id) {
             return h;
         }
         let guess = if self.n == 0 { 72.0 } else { self.avg };
-        self.guessed.insert(id.to_owned(), guess);
+        self.by_id.insert(id.to_owned(), (guess, false));
         guess
     }
 
     fn measure(&mut self, id: &str, height: f32) {
-        match self.by_id.get_mut(id) {
-            Some(h) => *h = height,
-            None => {
-                self.by_id.insert(id.to_owned(), height);
-                self.n += 1;
-                self.avg += (height - self.avg) / self.n as f32;
+        if let Some((value, measured)) = self.by_id.get_mut(id) {
+            *value = height;
+            if *measured {
+                return;
             }
+            *measured = true;
+        } else {
+            self.by_id.insert(id.to_owned(), (height, true));
         }
+        self.n += 1;
+        self.avg += (height - self.avg) / self.n as f32;
     }
 }
 
@@ -1515,6 +1515,41 @@ mod tests {
             let output = ctx.run_ui(Default::default(), |ui| app.tool_row(ui, Provider::Claude, &tool, true));
             assert_eq!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "+last")), expected);
             app.toggle_expanded(&format!("tool-diff:{}", tool.id), true);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_transcript_frames() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let mut thread = app.core.lock().thread(&id).unwrap().clone();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for count in [100, 3000] {
+            thread.items = (0..count).map(|_| Item::new(Kind::Assistant, "Review the **changes** and run the tests.")).collect();
+            let mut samples = Vec::new();
+            for i in 0..55 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))),
+                    ..Default::default()
+                };
+                let start = std::time::Instant::now();
+                let output = ctx.run_ui(input, |ui| {
+                    egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| app.transcript(ui, &thread));
+                });
+                let elapsed = start.elapsed().as_micros();
+                if i >= 5 {
+                    assert!(output.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Text(_))));
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_unstable();
+            eprintln!("{count} messages median {} us p95 {} us", samples[24], samples[47]);
         }
     }
 
