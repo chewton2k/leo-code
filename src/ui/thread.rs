@@ -363,16 +363,6 @@ impl App {
                             1 => "1 overlap".to_string(),
                             n => format!("{n} overlaps"),
                         });
-                        let spent = t.and_then(|t| {
-                            let st = self.core.lock();
-                            let usage = st.usage_with_workers(&t.id);
-                            let plan = plan_limits(&st, t.provider).into_iter().next();
-                            let tokens = (usage.turns > 0).then(|| format!("{} in · {} out", compact(usage.input.saturating_add(usage.cached)), compact(usage.output)));
-                            let plan = plan.map(|(window, remaining, _)| format!("{window} {remaining:.0}% left"));
-                            let parts: Vec<String> = tokens.into_iter().chain(plan).collect();
-                            (!parts.is_empty()).then(|| parts.join(" · "))
-                        });
-                        let spent_width = spent.as_deref().map_or(0.0, |s| tag_width(s) + gap);
                         let model_width = model.as_deref().map_or(0.0, |s| tag_width(s) + 13.0 + 2.0 * gap);
                         let usage_width = percent.as_deref().map_or(0.0, |s| 48.0 + tag_width(s) + 2.0 * gap);
                         let swarm_width = swarm.as_deref().map_or(0.0, |s| tag_width(s) + gap) + overlap.as_deref().map_or(0.0, |s| tag_width(s) + gap);
@@ -382,13 +372,11 @@ impl App {
                         let show_model = fits(model_width);
                         let show_swarm = show_model && fits(model_width + swarm_width);
                         let show_usage = show_swarm && fits(model_width + swarm_width + usage_width);
-                        let show_spent = show_usage && fits(model_width + swarm_width + usage_width + spent_width);
                         let show_overlap = show_swarm;
                         let title_width = (width
                             - if show_model { model_width } else { 0.0 }
                             - if show_swarm { swarm_width } else { 0.0 }
-                            - if show_usage { usage_width } else { 0.0 }
-                            - if show_spent { spent_width } else { 0.0 })
+                            - if show_usage { usage_width } else { 0.0 })
                         .max(min_title_width)
                         .min(width);
                         ui.allocate_ui(egui::vec2(title_width, ui.spacing().interact_size.y), |ui| {
@@ -418,10 +406,6 @@ impl App {
                             }
                             if show_usage && let (Some(pct), Some(label)) = (context, percent) {
                                 self.usage_popover(ui, t, pct, label);
-                            }
-                            if let Some(spent) = spent.filter(|_| show_spent) {
-                                ui.add(egui::Label::new(tag(&spent)).truncate())
-                                    .on_hover_text("Tokens this session, workers included, and how much of your plan is left");
                             }
                         }
                     });
