@@ -184,6 +184,7 @@ impl App {
             Mode::Symbols => "Project symbols",
         };
         let mut run = None;
+        let mut close = false;
         let area = egui::Area::new(egui::Id::new("palette"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 96.0))
@@ -194,7 +195,7 @@ impl App {
                         ui.label(RichText::new(heading).font(medium(14.0)).color(p().text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             keycap(ui, "esc");
-                            ui.label(tag("Close"));
+                            close = ui.add(egui::Button::new(tag("Close")).frame_when_inactive(false)).clicked();
                         });
                     });
                     ui.add_space(10.0);
@@ -243,6 +244,8 @@ impl App {
                     let height = (items.len() as f32 * (32.0 + ui.spacing().item_spacing.y)).min((ctx.content_rect().height() - 240.0).clamp(80.0, 360.0));
                     let scroll = egui::ScrollArea::vertical().id_salt(heading).min_scrolled_height(height).max_height(height).auto_shrink([false, true]);
                     let scroll = if reset_scroll { scroll.vertical_scroll_offset(0.0) } else { scroll };
+                    let moved = !up && !down && !enter && !edit.changed() && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+                    let mut hovered = None;
                     scroll.show_rows(ui, 32.0, items.len(), |ui, rows| {
                         if !items.is_empty() && (down || up || edit.changed()) {
                             let offset = (sel as f32 - rows.start as f32) * (32.0 + ui.spacing().item_spacing.y);
@@ -269,11 +272,18 @@ impl App {
                             if i == 0 {
                                 self.hot.insert("palette-first", r.rect);
                             }
+                            if moved && r.hovered() {
+                                hovered = Some(i);
+                            }
                             if r.on_hover_text(format!("{label}  {project}")).clicked() {
                                 pick = Some(i);
                             }
                         }
                     });
+                    if let Some(i) = hovered {
+                        sel = i;
+                        palette.sel = i;
+                    }
                     if !items.is_empty() {
                         ui.add_space(4.0);
                         ui.separator();
@@ -299,7 +309,7 @@ impl App {
         let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| !area.response.rect.contains(pos)));
         if let Some(cmd) = run {
             self.run_palette(cmd);
-        } else if !outside {
+        } else if !outside && !close {
             self.palette = Some(palette);
         }
     }

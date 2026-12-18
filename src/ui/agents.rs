@@ -60,6 +60,7 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
         if t.context_tokens > 0 {
             detail.push_str(&format!(" · {}% context", t.context_percent()));
         }
+        let unread = section == 2 && t.final_text.is_some() && t.turn > seen_turn.get(&t.id).copied().unwrap_or_default();
         sections[section].push(AgentRow {
             id: t.id.clone(),
             title: t.title.clone(),
@@ -69,7 +70,7 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
             color: status_color(t),
             label,
             last_active: t.last_active,
-            unread: section == 2 && t.final_text.is_some() && t.turn > seen_turn.get(&t.id).copied().unwrap_or_default(),
+            unread,
         });
     }
     for rows in &mut sections {
@@ -142,9 +143,10 @@ impl App {
                         content.horizontal(|ui| {
                             dot(ui, agent.color);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(agent.label).size(12.0).color(p().muted));
+                                let status = RichText::new(agent.label);
+                                ui.label(if agent.unread { status.font(medium(12.0)).color(p().text) } else { status.size(12.0).color(p().muted) });
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    let title = RichText::new(&agent.title).color(p().text);
+                                    let title = RichText::new(&agent.title).color(if i == 2 && !agent.unread { p().muted } else { p().text });
                                     let title = if agent.unread { title.font(medium(14.0)) } else { title };
                                     ui.add(egui::Label::new(title).truncate());
                                 });

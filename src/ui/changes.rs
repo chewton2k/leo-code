@@ -165,15 +165,19 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let refresh = egui::Button::new("Refresh").frame(false);
-                if ui.add_enabled(self.changes_job.is_none() && self.git_job.is_none(), refresh).clicked() {
+                let refresh = egui::Button::new(ico(icon::ARROW_CLOCKWISE).color(p().muted)).frame(false);
+                let refresh = ui.add_enabled(self.changes_job.is_none() && self.git_job.is_none(), refresh);
+                refresh.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, refresh.enabled(), "Refresh changes"));
+                if refresh.on_hover_text("Refresh changes").on_disabled_hover_text("Waiting for Git").clicked() {
                     self.refresh_changes(ui.ctx());
                 }
                 let folders = || groups.iter().map(|g| g.0).filter(|dir| !dir.is_empty());
                 if folders().next().is_some() {
                     let all = folders().all(|dir| folded(ui, store, dir));
                     let (glyph, tip) = if all { (icon::ARROWS_OUT_LINE_VERTICAL, "Expand all") } else { (icon::ARROWS_IN_LINE_VERTICAL, "Collapse all") };
-                    if ui.add(egui::Button::new(ico(glyph).color(p().muted)).frame(false)).on_hover_text(tip).clicked() {
+                    let toggle = ui.add(egui::Button::new(ico(glyph).color(p().muted)).frame(false));
+                    toggle.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+                    if toggle.on_hover_text(tip).clicked() {
                         folders().for_each(|dir| {
                             ui.data_mut(|d| d.insert_temp(store.with(("folder", dir)), !all));
                         });
@@ -316,7 +320,7 @@ impl App {
                 let checkpoints = ui.selectable_value(&mut expanded, true, "Checkpoints");
                 self.hot.insert("checkpoints", checkpoints.rect);
                 ui.data_mut(|d| d.insert_temp(open, expanded));
-                let review = ui.add_enabled(available && enabled, egui::Button::new("Review ▾").frame(false))
+                let review = ui.add_enabled(available && enabled, egui::Button::new(("Review", ico(icon::CARET_DOWN).color(p().faint))).frame(false))
                     .on_disabled_hover_text(if enabled { "Wait for the current operation to finish" } else { "Enable this provider in Settings" });
                 egui::Popup::menu(&review).show(|ui| {
                     let last = crate::core::last_request(&t.items).is_some_and(|i| i.snapshot.is_some());
@@ -427,7 +431,14 @@ impl App {
                     } else {
                         format!("Commit {} file{}", committable.len(), if committable.len() == 1 { "" } else { "s" })
                     };
-                    let commit = ui.add_enabled(idle && !committable.is_empty() && !self.commit_msg.trim().is_empty(), primary_button(&label));
+                    let commit = ui.add_enabled(idle && !committable.is_empty() && !self.commit_msg.trim().is_empty(), primary_button(&label))
+                        .on_disabled_hover_text(if !idle {
+                            "Waiting for Git"
+                        } else if committable.is_empty() {
+                            "No changes to commit"
+                        } else {
+                            "Write a commit message first"
+                        });
                     self.hot.insert("commit", commit.rect);
                     if commit.clicked() {
                         self.start_git_action(ui.ctx(), Some(self.commit_msg.clone()), committable.to_vec());
@@ -591,7 +602,7 @@ impl App {
                 self.toast("Select an available project before signing in or out.");
             }
             egui::Panel::bottom("terminal").show(ui, |ui| {
-                ui.label("Terminal unavailable until the worktree is ready.");
+                ui.label(RichText::new("Terminal unavailable until the worktree is ready.").color(p().faint));
             });
             return;
         };
@@ -722,7 +733,7 @@ fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
                 let (fg, bg) = diff_colors(line);
                 let rect = Frame::new()
                     .fill(bg)
-                    .inner_margin(Margin::symmetric(16, 0))
+                    .inner_margin(Margin { left: 24, right: 16, top: 2, bottom: 2 })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.add(egui::Label::new(RichText::new(line).font(mono(12.0)).color(fg)).extend());
@@ -732,12 +743,15 @@ fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
                 let (old, new) = file.nums.get(idx).copied().unwrap_or((0, 0));
                 let (number, new_side) = if new > 0 { (new, true) } else { (old, false) };
                 let text = line.get(1..).unwrap_or("").trim();
-                if number > 0 && ui.rect_contains_pointer(rect) {
-                    let plus = egui::Rect::from_min_size(rect.left_top(), egui::vec2(16.0, rect.height()));
+                if number > 0 && ui.is_rect_visible(rect) {
+                    let plus = rect.with_max_x(rect.left() + 22.0);
                     let hit = ui.interact(plus, ui.id().with(("add-note", idx)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let color = if hit.hovered() { p().text } else { p().muted };
-                    ui.painter().text(plus.center(), egui::Align2::CENTER_CENTER, "+", mono(13.0), color);
-                    if hit.clicked() {
+                    if hit.hovered() || hit.has_focus() || ui.rect_contains_pointer(rect) {
+                        let color = if hit.hovered() || hit.has_focus() { p().text } else { p().muted };
+                        ui.painter().text(plus.center(), egui::Align2::CENTER_CENTER, icon::PLUS, icon_font(12.0), color);
+                    }
+                    hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Add comment on line {number}")));
+                    if hit.on_hover_text("Add comment").clicked() {
                         draft = Some(DiffDraft { path: file.path.clone(), idx, note: String::new(), fresh: true });
                     }
                 }
@@ -749,7 +763,9 @@ fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
                     Frame::new().fill(p().raised).inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
                         ui.set_width(width - 32.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false)).on_hover_text("Remove").clicked() {
+                            let delete = ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false).min_size(egui::vec2(24.0, 24.0)));
+                            delete.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Remove comment"));
+                            if delete.on_hover_text("Remove comment").clicked() {
                                 remove = Some(i);
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

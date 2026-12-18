@@ -1,5 +1,6 @@
 use super::*;
 use crate::skills;
+use egui::AtomExt as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -474,7 +475,10 @@ impl App {
                 // Ordinary typing can return to an unfocused draft without taking Escape from the app.
                 let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
                 let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
+                let preview_id = edit_id.with("md-preview");
+                let mut preview = ui.data(|d| d.get_temp::<bool>(preview_id)).unwrap_or(false);
                 if !terminal_focused && (self.focus_composer || typing && ui.memory(|m| m.focused().is_none())) {
+                    preview = false;
                     ui.memory_mut(|m| m.request_focus(edit_id));
                     self.focus_composer = false;
                 }
@@ -549,93 +553,43 @@ impl App {
                     .desired_rows(2)
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY);
-                let footer_height = 32.0;
+                let single_row_width = if busy { 710.0 } else { 560.0 };
+                let stacked = ui.available_width() < single_row_width;
+                let footer_height = if stacked { 64.0 + ui.spacing().item_spacing.y } else { 32.0 };
                 let edit_height = (ui.available_height() - footer_height - ui.spacing().item_spacing.y).clamp(0.0, 168.0);
-                egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit));
+                if preview {
+                    egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if self.draft.trim().is_empty() {
+                            ui.label(RichText::new("Nothing to preview").font(writing(15.0)).color(p().faint));
+                        } else {
+                            let text = super::thread::hard_breaks(&expand_pastes(&self.draft, &self.pastes));
+                            super::thread::markdown(ui, &mut self.md, "draft-preview", &text, p().text, false);
+                        }
+                    });
+                } else {
+                    egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit));
+                }
                 self.dropped(ui, t, edit_id);
                 self.pasted(ui, t, edit_id);
                 shown = focused.then(|| self.menu(ui, &root, provider, edit_id)).flatten();
                 if queue_on_enter {
                     self.send();
                 }
+                if stacked {
+                    ui.horizontal(|ui| self.footer_controls(ui, t));
+                }
                 ui.horizontal(|ui| {
-                    ui.set_min_height(footer_height);
+                    ui.set_min_height(32.0);
+                    self.draft_tools(ui, t, edit_id, &mut preview);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let has_images = has_images(self.draft_key());
-                        let has_draft = !self.draft.trim().is_empty() || has_images;
-                        if let Some(t) = t.filter(|t| t.busy()) {
-                            let stopping = t.status == Status::Stopping;
-                            let label = if stopping { "Stopping…" } else { "Stop" };
-                            let stop = ui.add_enabled(
-                                !stopping,
-                                egui::Button::new((ico(icon::STOP).color(p().muted), label)).min_size(egui::vec2(0.0, 28.0)),
-                            );
-                            self.stop_prompt(t, &stop, !stopping && stop_shortcut);
-                            keycap(ui, "esc");
-                            if !has_draft {
-                                ui.add_enabled(false, primary_button("Queue"));
-                            } else {
-                                if !has_images && ui.button("Send now").on_hover_text("Delivered after the agent's current step").clicked() {
-                                    self.steer();
-                                }
-                                if ui.add(primary_button("Queue")).clicked() {
-                                    self.send();
-                                }
-                            }
-                        } else {
-                            if !has_draft || t.is_some_and(|t| !t.loaded) {
-                                ui.add_enabled(false, primary_button("Send"));
-                            } else if ui.add(primary_button("Send")).clicked() {
-                                self.send();
-                            }
-                            keycap(ui, "⌘↵");
+                        self.footer_actions(ui, t, stop_shortcut);
+                        if !stacked {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.footer_controls(ui, t));
                         }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let attach = ui.add(egui::Button::new(ico(icon::PAPERCLIP)).frame_when_inactive(false).min_size(egui::vec2(28.0, 28.0))).on_hover_text("Attach files or images");
-                            attach.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Attach files or images"));
-                            if attach.clicked()
-                                && let Some(paths) = rfd::FileDialog::new().set_title("Attach files or images").pick_files()
-                            {
-                                self.attach(ui.ctx(), t, edit_id, paths);
-                                self.focus_composer = true;
-                                ui.ctx().request_repaint();
-                            }
-                            if let Some(t) = t {
-                                // The picker edits the draft's choice, so it borrows those fields for this thread and gives them back.
-                                let effort = t.effort.clone().filter(|e| t.provider.efforts().contains(&e.as_str())).unwrap_or_else(|| "high".into());
-                                let draft = (self.provider, std::mem::replace(&mut self.model, t.model.clone()), std::mem::replace(&mut self.effort, effort.clone()));
-                                self.provider = t.provider;
-                                ui.add_enabled_ui(!t.busy(), |ui| self.model_picker(ui)).response.on_disabled_hover_text("Change the model after this turn");
-                                let picked = (self.provider, std::mem::replace(&mut self.model, draft.1), std::mem::replace(&mut self.effort, draft.2));
-                                self.provider = draft.0;
-                                if (picked.0, picked.1.as_str(), picked.2.as_str()) != (t.provider, t.model.as_str(), effort.as_str()) {
-                                    // An untouched effort stays the provider's default rather than becoming the "high" shown for it.
-                                    let keep = t.effort.is_none() && picked.2 == effort;
-                                    self.core.set_model(&t.id, picked.0, &picked.1, (!keep).then_some(picked.2.as_str()));
-                                }
-                                if t.parent.is_none() {
-                                    let mut plan = t.scout;
-                                    ui.add_enabled_ui(!t.busy(), |ui| {
-                                        segmented(ui, &mut plan, &[(false, "Build"), (true, "Plan")], Some("Plan mode: read-only until you turn it off"))
-                                    });
-                                    if plan != t.scout {
-                                        self.core.set_plan_mode(&t.id, plan);
-                                    }
-                                }
-                                if let Some(branch) = t.cwd.as_deref().and_then(|c| c.split("/.leo/worktrees/").nth(1)) {
-                                    ui.label(ico(icon::GIT_BRANCH).color(p().faint)).on_hover_text("This thread works in its own git worktree");
-                                    ui.add(egui::Label::new(tag(&format!("leo/{branch}"))).truncate());
-                                }
-                            } else {
-                                segmented(
-                                    ui, &mut self.worktree, &[(false, "Local"), (true, "Worktree")],
-                                    Some("Run this thread in its own git worktree and branch, so sessions don't collide"),
-                                );
-                                self.model_picker(ui);
-                            }
-                        });
                     });
                 });
+                ui.data_mut(|d| d.insert_temp(preview_id, preview && !self.draft.is_empty()));
             });
         let rect = frame.response.rect;
         if ui.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -646,6 +600,105 @@ impl App {
             if let Some(i) = self.menu_popup(ui.ctx(), &m, rect) {
                 self.splice(ui.ctx(), edit_id, m.start, m.end, &m.rows[i].insert);
             }
+        }
+    }
+
+    fn footer_actions(&mut self, ui: &mut Ui, t: Option<&Thread>, stop_shortcut: bool) {
+        let has_images = has_images(self.draft_key());
+        let has_draft = !self.draft.trim().is_empty() || has_images;
+        let tight = ui.available_width() < 330.0;
+        if let Some(t) = t.filter(|t| t.busy()) {
+            let stopping = t.status == Status::Stopping;
+            let label = if stopping { "Stopping…" } else { "Stop" };
+            let content = if tight && !stopping { egui::Button::new(ico(icon::STOP).color(p().muted)) } else { egui::Button::new((ico(icon::STOP).color(p().muted), label)) };
+            let stop = ui.add_enabled(!stopping, content.min_size(egui::vec2(28.0, 28.0))).on_hover_text("Stop (esc)");
+            stop.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !stopping, label));
+            self.stop_prompt(t, &stop, !stopping && stop_shortcut);
+            if !tight {
+                keycap(ui, "esc");
+            }
+            if !has_draft {
+                ui.add_enabled(false, primary_button("Queue")).on_disabled_hover_text("Write a message to queue");
+            } else {
+                if !has_images && ui.button("Send now").on_hover_text("Delivered after the agent's current step").clicked() {
+                    self.steer();
+                }
+                if ui.add(primary_button("Queue")).clicked() {
+                    self.send();
+                }
+            }
+        } else {
+            if t.is_some_and(|t| !t.loaded) {
+                ui.add_enabled(false, primary_button("Send")).on_disabled_hover_text("Loading this thread…");
+            } else if !has_draft {
+                ui.add_enabled(false, primary_button("Send")).on_disabled_hover_text("Write a message to send");
+            } else if ui.add(primary_button("Send")).clicked() {
+                self.send();
+            }
+            if !tight {
+                keycap(ui, "⌘↵");
+            }
+        }
+    }
+
+    fn plan_toggle(&mut self, ui: &mut Ui, t: &Thread) {
+        if t.parent.is_some() {
+            return;
+        }
+        let mut plan = t.scout;
+        ui.add_enabled_ui(!t.busy(), |ui| {
+            segmented(ui, &mut plan, &[(false, "Build"), (true, "Plan")], Some("Plan mode: read-only until you turn it off"))
+        });
+        if plan != t.scout {
+            self.core.set_plan_mode(&t.id, plan);
+        }
+    }
+
+    fn draft_tools(&mut self, ui: &mut Ui, t: Option<&Thread>, edit_id: egui::Id, preview: &mut bool) {
+        let attach = ui.add(egui::Button::new(ico(icon::PAPERCLIP)).frame_when_inactive(false).min_size(egui::vec2(28.0, 28.0))).on_hover_text("Attach files or images");
+        attach.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Attach files or images"));
+        if attach.clicked()
+            && let Some(paths) = rfd::FileDialog::new().set_title("Attach files or images").pick_files()
+        {
+            self.attach(ui.ctx(), t, edit_id, paths);
+            self.focus_composer = true;
+            ui.ctx().request_repaint();
+        }
+        let (tip, glyph) = if *preview { ("Back to editing", icon::PENCIL_SIMPLE) } else { ("Preview Markdown", icon::EYE) };
+        let button = egui::Button::selectable(*preview, ico(glyph)).min_size(egui::vec2(28.0, 28.0));
+        let toggle = ui.add_enabled(!self.draft.is_empty(), button).on_hover_text(tip).on_disabled_hover_text("Write something to preview");
+        toggle.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, toggle.enabled(), *preview, tip));
+        if toggle.clicked() {
+            *preview = !*preview;
+            self.focus_composer = !*preview;
+        }
+    }
+
+    fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
+        if let Some(t) = t {
+            self.plan_toggle(ui, t);
+            // The picker edits the draft's choice, so it borrows those fields for this thread and gives them back.
+            let effort = t.effort.clone().filter(|e| t.provider.efforts().contains(&e.as_str())).unwrap_or_else(|| "high".into());
+            let draft = (self.provider, std::mem::replace(&mut self.model, t.model.clone()), std::mem::replace(&mut self.effort, effort.clone()));
+            self.provider = t.provider;
+            ui.add_enabled_ui(!t.busy(), |ui| self.model_picker(ui)).response.on_disabled_hover_text("Change the model after this turn");
+            let picked = (self.provider, std::mem::replace(&mut self.model, draft.1), std::mem::replace(&mut self.effort, draft.2));
+            self.provider = draft.0;
+            if (picked.0, picked.1.as_str(), picked.2.as_str()) != (t.provider, t.model.as_str(), effort.as_str()) {
+                // An untouched effort stays the provider's default rather than becoming the "high" shown for it.
+                let keep = t.effort.is_none() && picked.2 == effort;
+                self.core.set_model(&t.id, picked.0, &picked.1, (!keep).then_some(picked.2.as_str()));
+            }
+            if ui.available_width() >= 48.0 && let Some(branch) = t.cwd.as_deref().and_then(|c| c.split("/.leo/worktrees/").nth(1)) {
+                ui.label(ico(icon::GIT_BRANCH).color(p().faint)).on_hover_text("This thread works in its own git worktree");
+                ui.add(egui::Label::new(tag(&format!("leo/{branch}"))).truncate());
+            }
+        } else {
+            segmented(
+                ui, &mut self.worktree, &[(false, "Local"), (true, "Worktree")],
+                Some("Run this thread in its own git worktree and branch, so sessions don't collide"),
+            );
+            self.model_picker(ui);
         }
     }
 
@@ -880,7 +933,7 @@ impl App {
         };
         let button = egui::Button::new((
             provider_logo(self.provider, 14.0),
-            RichText::new(label).color(p().text),
+            RichText::new(&label).color(p().text).atom_shrink(true),
             ico(icon::CARET_DOWN).color(p().muted),
         ))
         .truncate();
@@ -916,7 +969,7 @@ impl App {
                 ui.label(RichText::new("No providers enabled").color(p().muted));
             }
         });
-        if menu.0.clicked() && codex_enabled {
+        if menu.0.on_hover_text(label).clicked() && codex_enabled {
             crate::codex::load_models(&self.core);
         }
     }
