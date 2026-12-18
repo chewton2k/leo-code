@@ -764,7 +764,7 @@ impl App {
                     for (i, prof) in next.profiles.iter_mut().enumerate() {
                         let efforts = prof.provider.unwrap_or(default_provider).efforts();
                         let (name, provider, model, effort, scout) = (&mut prof.name, &mut prof.provider, &mut prof.model, &mut prof.effort, &mut prof.scout);
-                        setting(ui, false, |ui| { ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(180.0)); }, |ui| {
+                        setting(ui, false, |ui| { ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(ui.available_width().clamp(80.0, 180.0))); }, |ui| {
                             if ui.button("Remove").clicked() {
                                 remove = Some(i);
                             }
@@ -775,7 +775,7 @@ impl App {
                             });
                             let mut text = model.clone().unwrap_or_default();
                             setting(ui, false, |ui| label_with_note(ui, "Model", "Blank: leo picks by tier"), |ui| {
-                                ui.add(egui::TextEdit::singleline(&mut text).hint_text("Default").desired_width(160.0));
+                                ui.add(egui::TextEdit::singleline(&mut text).hint_text("Default").desired_width(ui.available_width().clamp(80.0, 160.0)));
                             });
                             *model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
                             let mut options: Vec<(Option<String>, &str)> = vec![(None, "Auto")];

@@ -409,12 +409,14 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.add_space(4.0);
-                    let caret = ui.add(
+                    let caret = ui.add_sized(
+                        [24.0, 24.0],
                         egui::Label::new(
                             ico(if folded { icon::CARET_RIGHT } else { icon::CARET_DOWN }).size(12.0).color(p().faint),
                         )
                         .sense(Sense::click()),
                     );
+                    caret.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if folded { "Expand project" } else { "Collapse project" }));
                     let label = if let Some(name) = &mut draft {
                         ui.add(
                             egui::TextEdit::singleline(name)
@@ -631,14 +633,6 @@ impl App {
                 });
             });
         });
-        if archive {
-            self.core.set_archived(&t.id, !t.archived);
-            if !t.archived {
-                self.toast_with_action(format!("Archived “{}”", t.title), "Undo", ToastAction::Unarchive(t.id.clone()));
-            }
-        } else if resp.clicked() {
-            self.open_thread(t.project.clone(), t.id.clone());
-        }
         if let Some((edit, title)) = edit.zip(draft) {
             if edit.lost_focus() {
                 if ui.input(|input| input.key_pressed(Key::Enter)) {
@@ -662,7 +656,7 @@ impl App {
                 ui.close();
             }
             if ui.button(if t.archived { "Unarchive" } else { "Archive" }).clicked() {
-                self.core.set_archived(&t.id, !t.archived);
+                archive = true;
                 ui.close();
             }
             if ui.button("Delete").clicked() {
@@ -670,6 +664,14 @@ impl App {
                 ui.close();
             }
         });
+        if archive {
+            self.core.set_archived(&t.id, !t.archived);
+            if !t.archived {
+                self.toast_with_action(format!("Archived “{}”", t.title), "Undo", ToastAction::Unarchive(t.id.clone()));
+            }
+        } else if resp.clicked() {
+            self.open_thread(t.project.clone(), t.id.clone());
+        }
         if rename {
             ui.data_mut(|data| data.insert_temp(rename_id, (t.id.clone(), t.title.clone())));
             ui.memory_mut(|memory| memory.request_focus(edit_id));
