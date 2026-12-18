@@ -217,7 +217,7 @@ pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, option
     for (i, w) in widths.iter().enumerate() {
         segs.push(egui::Rect::from_min_size(egui::pos2(x, track.top() + 3.0), egui::vec2(*w, height - 6.0)));
         x += w;
-        hits.push(ui.interact(segs[i], resp.id.with(i), Sense::click()));
+        hits.push(ui.interact(segs[i].with_min_y(track.top()).with_max_y(track.bottom()), resp.id.with(i), Sense::click()));
         if hits[i].clicked() && *value != options[i].0 {
             *value = options[i].0.clone();
             changed = true;
@@ -467,12 +467,16 @@ pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
         .min_size(egui::vec2(0.0, 28.0))
 }
 
-pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, on: bool) -> egui::Response {
-    let b = egui::Button::new((ico(glyph).color(p().muted), RichText::new(text).color(p().text)))
+pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, on: bool, compact: bool) -> egui::Response {
+    let icon = ico(glyph).color(p().muted);
+    let b = if compact { egui::Button::new(icon) } else { egui::Button::new((icon, RichText::new(text).color(p().text))) };
+    let b = b
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(8))
         .min_size(egui::vec2(0.0, 28.0))
         .frame_when_inactive(on);
     // A fill override would also hide hover and press, so only the on state sets one.
-    ui.add(if on { b.fill(p().soft()) } else { b })
+    let response = ui.add(if on { b.fill(p().soft()) } else { b });
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), on, text));
+    response.on_hover_text(text)
 }
