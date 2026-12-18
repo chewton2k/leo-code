@@ -23,13 +23,8 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 iconset="$tmp/leo.iconset"
-png="$tmp/icon-mark.svg.png"
+png=assets/icon.png
 mkdir "$iconset"
-qlmanage -t -s 1024 -o "$tmp" assets/icon-mark.svg >/dev/null
-if [[ ! -f "$png" ]]; then
-    printf 'Quick Look did not render assets/icon-mark.svg to PNG.\n' >&2
-    exit 1
-fi
 
 for size in 16 32 128 256 512; do
     retina=$((size * 2))

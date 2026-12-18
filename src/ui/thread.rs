@@ -543,7 +543,9 @@ impl App {
                                 let label = RichText::new("sent mid-turn").font(mono(11.0)).color(p().faint);
                                 let label_width = if steered { ui.painter().layout_no_wrap("sent mid-turn".into(), mono(11.0), p().faint).size().x } else { 0.0 };
                                 let images_width = (item.attachments.len() as f32 * 72.0).min(width);
-                                ui.set_width(galley.size().x.max(label_width).max(images_width).min(width));
+                                let rich = is_markdown(&item.text);
+                                let text_width = galley.size().x + if rich { 32.0 } else { 0.0 };
+                                ui.set_width(text_width.max(label_width).max(images_width).min(width));
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     if !item.attachments.is_empty() {
@@ -553,7 +555,10 @@ impl App {
                                             }
                                         });
                                     }
-                                    if !item.text.is_empty() {
+                                    if rich {
+                                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, writing(15.0));
+                                        markdown(ui, &mut self.md, &item.id, &hard_breaks(&item.text), ink, hovered);
+                                    } else if !item.text.is_empty() {
                                         ui.add(egui::Label::new(galley));
                                     }
                                     if steered {
@@ -576,7 +581,6 @@ impl App {
                     }
                 }
                 Kind::Assistant => {
-                    // Markdown rows must be text height, or list bullets sit above their line.
                     let width = ui.available_width();
                     let ink = arrive(ui, item, p().text, old);
                     // CommonMark draws its copy button inside each code block; it shows only while the message is hovered.
@@ -584,22 +588,9 @@ impl App {
                     let hovered = ui.data(|d| d.get_temp::<egui::Rect>(rect_id)).is_some_and(|r| ui.rect_contains_pointer(r));
                     let message = ui.scope(|ui| {
                         ui.set_max_width(width);
-                        ui.visuals_mut().widgets.inactive.fg_stroke.color = if hovered { p().faint } else { Color32::TRANSPARENT };
-                        ui.spacing_mut().interact_size.y = 20.0;
-                        ui.spacing_mut().item_spacing.y = 10.0;
-                        ui.visuals_mut().widgets.noninteractive.fg_stroke.color = ink;
-                        ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, p().line);
-                        ui.visuals_mut().code_bg_color = p().code_bg;
                         // The agents speak in the serif, as Felix does in leo notes.
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(16.5));
-                        ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(20.0));
-                        let markdown = egui::ScrollArea::horizontal().id_salt(&item.id).min_scrolled_width(0.0).show(ui, |ui| {
-                            ui.set_max_width((ui.available_width() - 32.0).max(0.0));
-                            // CommonMark centres its copy button at (right - icon_width / 2 - pad.x, top + 2 * pad.y): 8 pt inside the block corner.
-                            ui.spacing_mut().button_padding = egui::vec2(8.0, 3.5);
-                            egui_commonmark::CommonMarkViewer::new().show(ui, &mut self.md, &item.text);
-                        });
-                        debug_assert!(markdown.inner_rect.width() <= width + 1.0);
+                        markdown(ui, &mut self.md, &item.id, &item.text, ink, hovered);
                     });
                     ui.data_mut(|d| d.insert_temp(rect_id, message.response.rect));
                     copy_button(
@@ -1405,9 +1396,63 @@ fn goal_chip(g: &crate::state::Goal, measuring: bool) -> String {
     }
 }
 
+fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool) {
+    let width = ui.available_width();
+    ui.visuals_mut().widgets.inactive.fg_stroke.color = if hovered { p().faint } else { Color32::TRANSPARENT };
+    // Markdown rows must be text height, or list bullets sit above their line.
+    ui.spacing_mut().interact_size.y = 20.0;
+    ui.spacing_mut().item_spacing.y = 10.0;
+    ui.visuals_mut().widgets.noninteractive.fg_stroke.color = ink;
+    ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, p().line);
+    ui.visuals_mut().code_bg_color = p().code_bg;
+    ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(20.0));
+    let area = egui::ScrollArea::horizontal().id_salt(id).min_scrolled_width(0.0).show(ui, |ui| {
+        ui.set_max_width((ui.available_width() - 32.0).max(0.0));
+        // CommonMark centres its copy button at (right - icon_width / 2 - pad.x, top + 2 * pad.y): 8 pt inside the block corner.
+        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.5);
+        egui_commonmark::CommonMarkViewer::new().show(ui, cache, text);
+    });
+    debug_assert!(area.inner_rect.width() <= width + 1.0);
+}
+
+fn is_markdown(text: &str) -> bool {
+    text.contains("**")
+        || text.contains('`')
+        || text.lines().any(|line| {
+            let line = line.trim_start();
+            let numbered = line.trim_start_matches(|c: char| c.is_ascii_digit());
+            ["- ", "* ", "+ ", "> ", "# ", "## ", "### ", "|"].iter().any(|mark| line.starts_with(mark))
+                || (numbered.len() < line.len() && numbered.starts_with(". "))
+        })
+}
+
+fn hard_breaks(text: &str) -> String {
+    let mut fenced = false;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let fence = line.trim_start().starts_with("```");
+            fenced ^= fence;
+            if fenced || fence || line.trim().is_empty() { line.to_string() } else { format!("{line}  ") }
+        })
+        .collect();
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_markdown_is_detected_and_keeps_its_line_breaks() {
+        for text in ["- [ ] ship it", "1. one", "## Plan", "run `ls`", "**now**"] {
+            assert!(is_markdown(text), "{text}");
+        }
+        for text in ["fix the dock icon", "/review -v", "2024 was fine", "<div>"] {
+            assert!(!is_markdown(text), "{text}");
+        }
+        assert_eq!(hard_breaks("a\nb\n\n```\nc\n```"), "a  \nb  \n\n```\nc\n```");
+    }
 
     #[test]
     fn long_command_keeps_the_following_message_and_attachment_visible() {
