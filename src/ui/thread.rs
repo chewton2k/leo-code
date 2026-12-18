@@ -440,10 +440,29 @@ impl App {
                     let st = self.core.lock();
                     (st.usage_with_workers(&t.id), plan_limits(&st, t.provider))
                 };
-                ui.set_width(280.0);
-                ui.label(RichText::new("Context").color(p().text));
-                ui.label(tag(&format!("{} of {} tokens", compact(t.context_tokens), compact(t.effective_context_window()))));
-                let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
+                ui.set_width(300.0);
+                if limits.is_empty() {
+                    ui.label(tag("No usage limits reported yet"));
+                }
+                let now = crate::core::unix_now();
+                for (window, remaining, reset) in limits {
+                    let name = match window.as_str() {
+                        "5h" => "Session",
+                        "7d" => "Weekly",
+                        other => other,
+                    };
+                    let (bar, response) = usage_row(ui, name, &format!("{remaining:.0}% left"));
+                    plan_bar(ui, bar, remaining);
+                    if let Some(even) = even_pace_left(&window, reset, now) {
+                        let x = bar.left() + bar.width() * (even / 100.0) as f32;
+                        ui.painter().vline(x, bar.center().y - 5.0..=bar.center().y + 5.0, Stroke::new(1.0, p().text));
+                    }
+                    if let Some(at) = reset {
+                        response.on_hover_text(format!("Resets {}. The mark is where an even pace would be.", clock(at)));
+                    }
+                }
+                ui.separator();
+                let (bar, _) = usage_row(ui, "Context", &format!("{} / {}", compact(t.context_tokens), compact(t.effective_context_window())));
                 usage_bar(ui, bar, percent);
                 ui.separator();
                 if let Some((input, cached, output)) = self.core.last_turn_tokens(&t.id) {
@@ -457,18 +476,6 @@ impl App {
                     compact(usage.input), compact(usage.cached),
                     self.core.last_cache_pct(&t.id).map_or_else(String::new, |n| format!(" (last turn {n}%)")), compact(usage.output), usage.turns
                 ))).wrap());
-                ui.separator();
-                ui.label(RichText::new("Limits").color(p().text));
-                if limits.is_empty() {
-                    ui.label(tag("No usage limits reported yet"));
-                }
-                for (window, remaining, reset) in limits {
-                    let reset = reset.map(|at| format!(" · resets {}", clock(at))).unwrap_or_default();
-                    let color = if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().faint };
-                    ui.label(tag(&format!("{window} · {remaining:.0}% left{reset}")).color(color));
-                    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
-                    plan_bar(ui, bar, remaining);
-                }
             });
     }
 
@@ -1401,6 +1408,26 @@ fn goal_chip(g: &crate::state::Goal, measuring: bool) -> String {
     }
 }
 
+fn usage_row(ui: &mut Ui, name: &str, value: &str) -> (egui::Rect, egui::Response) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{name} {value}")));
+    let y = rect.center().y;
+    ui.painter().text(egui::pos2(rect.left(), y), egui::Align2::LEFT_CENTER, name, mono(12.0), p().faint);
+    ui.painter().text(egui::pos2(rect.right(), y), egui::Align2::RIGHT_CENTER, value, mono(12.0), p().text);
+    let bar = egui::Rect::from_min_max(egui::pos2(rect.left() + 68.0, y - 2.0), egui::pos2(rect.right() - 96.0, y + 2.0));
+    (bar, response)
+}
+
+fn even_pace_left(window: &str, reset: Option<i64>, now: i64) -> Option<f64> {
+    let length = match window {
+        "5h" => 5 * 3600,
+        w if w.starts_with("7d") || w.starts_with("seven day") => 7 * 86_400,
+        _ => return None,
+    };
+    let left = reset? - now;
+    (0..=length).contains(&left).then(|| 100.0 * left as f64 / length as f64)
+}
+
 fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool) {
     let width = ui.available_width();
     ui.visuals_mut().widgets.inactive.fg_stroke.color = if hovered { p().faint } else { Color32::TRANSPARENT };
@@ -1447,6 +1474,14 @@ fn hard_breaks(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn even_pace_follows_the_time_left_in_a_window() {
+        assert_eq!(even_pace_left("5h", Some(9_000), 0), Some(50.0));
+        assert_eq!(even_pace_left("7d", Some(604_800), 0), Some(100.0));
+        assert_eq!(even_pace_left("5h", Some(-1), 0), None);
+        assert_eq!(even_pace_left("plan", Some(60), 0), None);
+    }
 
     #[test]
     fn typed_markdown_is_detected_and_keeps_its_line_breaks() {
