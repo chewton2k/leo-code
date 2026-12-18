@@ -504,6 +504,7 @@ pub struct Core {
     started: Mutex<HashMap<String, (u64, Instant, Usage)>>,
     /// Thread -> its latest turn's cache-read share of the prompt, in percent. Locked innermost.
     cache_hit: Mutex<HashMap<String, u64>>,
+    last_turn: Mutex<HashMap<String, (u64, u64, u64)>>,
     /// (receiver, path) -> when a peer notice about it was last steered in. Locked innermost.
     peer_notes: Mutex<HashMap<(String, String), Instant>>,
     /// Thread -> (turn, duplicate notes sent that turn, symbols already noted); see `take_dupe_note`. Locked innermost.
@@ -573,6 +574,7 @@ impl Core {
             lines: Mutex::new(HashMap::new()),
             started: Mutex::new(HashMap::new()),
             cache_hit: Mutex::new(HashMap::new()),
+            last_turn: Mutex::default(),
             peer_notes: Mutex::new(HashMap::new()),
             dupe_notes: Mutex::new(HashMap::new()),
             usage_warned: Mutex::default(),
@@ -673,6 +675,10 @@ impl Core {
     /// One line in the event log: `thread` may be empty; never pass prompt text or tokens.
     pub fn log_event(&self, event: &str, thread: &str, extra: Value) {
         self.store.log(event, thread, extra);
+    }
+
+    pub fn last_turn_tokens(&self, thread: &str) -> Option<(u64, u64, u64)> {
+        self.last_turn.lock().unwrap().get(thread).copied()
     }
 
     /// The share of the thread's latest turn's prompt that was read from cache, in percent.
@@ -2329,6 +2335,9 @@ impl Core {
                 Some((_, at, u)) => (at.elapsed().as_millis() as u64, t.usage.input.saturating_sub(u.input), t.usage.output.saturating_sub(u.output), t.usage.cached.saturating_sub(u.cached)),
                 None => (0, 0, 0, 0),
             };
+            if tin + tout + tcached > 0 {
+                self.last_turn.lock().unwrap().insert(thread.to_string(), (tin, tcached, tout));
+            }
             // A compaction rebuilds the prompt on purpose, so its turn neither warns nor sets the baseline.
             if !compacted {
                 let mut hits = self.cache_hit.lock().unwrap();
