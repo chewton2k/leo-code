@@ -189,7 +189,7 @@ enum ResizePanel {
 }
 
 fn panel_size_range(minimum: f32, preferred_max: f32, space: f32, reserve: f32) -> std::ops::RangeInclusive<f32> {
-    let max = preferred_max.min((space - reserve).max(0.0));
+    let max = preferred_max.min((space - reserve).max(minimum)).min(space);
     minimum.min(max)..=max
 }
 
@@ -1216,8 +1216,8 @@ mod tests {
     #[test]
     fn panel_size_range_respects_limits_and_reserves_transcript_space() {
         assert_eq!(panel_size_range(200.0, 560.0, 1200.0, 360.0), 200.0..=560.0);
-        assert_eq!(panel_size_range(200.0, 560.0, 500.0, 360.0), 140.0..=140.0);
-        assert_eq!(panel_size_range(140.0, 620.0, 240.0, 300.0), 0.0..=0.0);
+        assert_eq!(panel_size_range(200.0, 560.0, 500.0, 360.0), 200.0..=200.0);
+        assert_eq!(panel_size_range(140.0, 620.0, 240.0, 300.0), 140.0..=140.0);
     }
 
     #[test]
