@@ -63,7 +63,10 @@ fn git_timed(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String
 fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path>, index: Option<&Path>) -> Result<String, String> {
     let (&subcommand, args) = args.split_first().ok_or("Missing Git subcommand")?;
     let mut command = Command::new("git");
-    command.args(["--no-optional-locks", "--literal-pathspecs", "-c", "core.quotePath=false"]).env("GIT_TERMINAL_PROMPT", "0");
+    command.args(["--no-optional-locks", "-c", "core.quotePath=false"]).env("GIT_TERMINAL_PROMPT", "0");
+    if subcommand != "check-ignore" {
+        command.arg("--literal-pathspecs");
+    }
     if subcommand != "config" {
         command.args(["-c", "core.fsmonitor=false"]);
     }
@@ -316,6 +319,108 @@ pub fn add_worktree(repo: &str, name: &str) -> Result<(String, String), String> 
 
 pub fn remove_worktree(repo: &str, path: &str) -> Result<(), String> {
     git(repo, &["worktree", "remove", "--force", path]).map(drop)
+}
+
+pub(crate) fn managed_worktree(repo: &str, path: &str) -> Option<String> {
+    let branch = managed_branch(repo, path)?;
+    std::fs::symlink_metadata(path).ok()?.is_dir().then_some(branch)
+}
+
+fn managed_branch(repo: &str, path: &str) -> Option<String> {
+    let path = Path::new(path);
+    let root = Path::new(repo).join(".leo/worktrees");
+    let name = path.file_name()?.to_str()?;
+    (path.parent() == Some(root.as_path())
+        && [root.parent()?, root.as_path()].into_iter().all(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())))
+        .then(|| format!("leo/{name}"))
+}
+
+pub(crate) fn clean_worktree_head(repo: &str, path: &str) -> Option<String> {
+    let branch = managed_worktree(repo, path)?;
+    let dir = worktree_git_dir(repo, path).ok()?;
+    let read = |args: &[&str]| git_timed_at(path, args, READ_TIMEOUT, Some(&dir), None).ok();
+    if read(&["symbolic-ref", "--short", "HEAD"])?.trim_end() != branch
+        || worktree_counts(repo, path).ok()? != (0, 0)
+        || !read(&["ls-files", "--others", "--ignored", "--exclude-standard"])?.is_empty()
+        || read(&["ls-files", "-v"])?.lines().any(|line| !line.starts_with("H "))
+    {
+        return None;
+    }
+    Some(read(&["rev-parse", "HEAD"])?.trim_end().to_owned())
+}
+
+pub(crate) fn remove_clean_worktree(repo: &str, path: &str, head: &str) -> Result<(), String> {
+    let branch = managed_worktree(repo, path).ok_or("Not a leo worktree")?;
+    if clean_worktree_head(repo, path).as_deref() != Some(head) {
+        return Err("Worktree changed during cleanup".into());
+    }
+    git(repo, &["worktree", "remove", "--", path])?;
+    if git(repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).is_ok_and(|oid| oid.trim_end() == head) {
+        let _ = git(repo, &["branch", "-d", "--", &branch]);
+    }
+    Ok(())
+}
+
+pub(crate) fn restore_worktree(repo: &str, path: &str, head: &str) -> Result<(), String> {
+    let branch = managed_branch(repo, path).ok_or("Invalid worktree path")?;
+    if head.len() < 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid worktree commit".into());
+    }
+    let reference = format!("refs/heads/{branch}");
+    if let Ok(oid) = git(repo, &["rev-parse", "--verify", &reference]) {
+        if oid.trim_end() != head {
+            return Err(format!("{branch} changed since its worktree was cleaned up"));
+        }
+        git(repo, &["worktree", "add", "--", path, &branch]).map(drop)
+    } else {
+        git(repo, &["worktree", "add", "-b", &branch, "--", path, head]).map(drop)
+    }
+}
+
+pub(crate) fn remove_undo_refs(repo: &str, thread: &str) -> Result<(), String> {
+    let prefix = format!("refs/leo/undo/{thread}");
+    let refs = git(repo, &["for-each-ref", "--format=%(refname)", &prefix])?;
+    for reference in refs.lines() {
+        git(repo, &["update-ref", "-d", reference])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_build_files(repo: &str, path: &str) {
+    if managed_worktree(repo, path).is_none() {
+        return;
+    }
+    let Ok(dir) = worktree_git_dir(repo, path) else { return };
+    if dir.join("locked").exists() {
+        return;
+    }
+    for name in ["target", "node_modules"] {
+        let folder = Path::new(path).join(name);
+        let read = |args: &[&str]| git_timed_at(path, args, READ_TIMEOUT, Some(&dir), None);
+        if std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir())
+            && read(&["check-ignore", "--", &format!("{name}/")]).is_ok()
+            && contains_git_dir(&folder).is_ok_and(|found| !found)
+            && read(&["ls-files", "--cached", "--others", "--exclude-standard", "--", name]).is_ok_and(|out| out.is_empty())
+        {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+}
+
+fn contains_git_dir(folder: &Path) -> std::io::Result<bool> {
+    let mut dirs = vec![folder.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_name() == ".git" {
+                return Ok(true);
+            }
+            if entry.file_type()?.is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn worktree_git_dir(repo: &str, path: &str) -> Result<PathBuf, String> {

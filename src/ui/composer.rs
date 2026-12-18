@@ -614,9 +614,12 @@ impl App {
                                     self.core.set_model(&t.id, picked.0, &picked.1, (!keep).then_some(picked.2.as_str()));
                                 }
                                 if t.parent.is_none() {
-                                    let plan = ui.add_enabled_ui(!t.busy(), |ui| toggle_button(ui, icon::LIST_CHECKS, "Plan", t.scout));
-                                    if plan.inner.on_hover_text("Plan mode: read-only until you turn it off").clicked() {
-                                        self.core.set_plan_mode(&t.id, !t.scout);
+                                    let mut plan = t.scout;
+                                    ui.add_enabled_ui(!t.busy(), |ui| {
+                                        segmented(ui, &mut plan, &[(false, "Build"), (true, "Plan")], Some("Plan mode: read-only until you turn it off"))
+                                    });
+                                    if plan != t.scout {
+                                        self.core.set_plan_mode(&t.id, plan);
                                     }
                                 }
                                 if let Some(branch) = t.cwd.as_deref().and_then(|c| c.split("/.leo/worktrees/").nth(1)) {
@@ -624,12 +627,10 @@ impl App {
                                     ui.add(egui::Label::new(tag(&format!("leo/{branch}"))).truncate());
                                 }
                             } else {
-                                if toggle_button(ui, icon::GIT_BRANCH, "Worktree", self.worktree)
-                                    .on_hover_text("Run this thread in its own git worktree and branch, so sessions don't collide")
-                                    .clicked()
-                                {
-                                    self.worktree = !self.worktree;
-                                }
+                                segmented(
+                                    ui, &mut self.worktree, &[(false, "Local"), (true, "Worktree")],
+                                    Some("Run this thread in its own git worktree and branch, so sessions don't collide"),
+                                );
                                 self.model_picker(ui);
                             }
                         });

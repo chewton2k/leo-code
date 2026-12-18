@@ -184,8 +184,15 @@ pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
 
 /// A segmented control: a `tint` track with a `raised` pill that slides to the chosen option; true when the value changed.
 pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    segmented(ui, value, options, None)
+}
+
+pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: Option<&str>) -> bool {
+    let compact = tooltip.is_some();
+    let height = if compact { 24.0 } else { 32.0 };
+    let padding = if compact { 12.0 } else { 24.0 };
     let galleys: Vec<_> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted)).collect();
-    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 24.0).collect();
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + padding).collect();
     let total = widths.iter().sum::<f32>() + 6.0;
     if total > ui.available_width() {
         let mut changed = false;
@@ -198,14 +205,17 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
             });
         return changed;
     }
-    let (track, resp) = ui.allocate_exact_size(egui::vec2(total, 32.0), Sense::hover());
+    let (track, resp) = ui.allocate_exact_size(egui::vec2(total, height), Sense::hover());
+    if let Some(tooltip) = tooltip {
+        resp.clone().on_hover_text(tooltip).on_disabled_hover_text(tooltip);
+    }
     ui.painter().rect_filled(track, 10, p().tint);
     let mut changed = false;
     let mut x = track.left() + 3.0;
     let mut segs = vec![];
     let mut hits = vec![];
     for (i, w) in widths.iter().enumerate() {
-        segs.push(egui::Rect::from_min_size(egui::pos2(x, track.top() + 3.0), egui::vec2(*w, 26.0)));
+        segs.push(egui::Rect::from_min_size(egui::pos2(x, track.top() + 3.0), egui::vec2(*w, height - 6.0)));
         x += w;
         hits.push(ui.interact(segs[i], resp.id.with(i), Sense::click()));
         if hits[i].clicked() && *value != options[i].0 {
@@ -220,7 +230,7 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
             px = ui.ctx().animate_value_with_time(resp.id, px, duration);
             pw = ui.ctx().animate_value_with_time(resp.id.with("w"), pw, duration);
         }
-        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, 26.0)), 8, p().raised);
+        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, height - 6.0)), 8, p().raised);
     }
     for (i, (v, label)) in options.iter().enumerate() {
         hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, *label));

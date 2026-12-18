@@ -3,7 +3,9 @@ use crate::store::Store;
 use crate::{claude, codex};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +33,8 @@ impl TurnEnd {
 pub(crate) type TurnStart = (Provider, u64, String, Vec<String>);
 
 /// Codex's prompt cache lifetime is not documented; 10 minutes is an assumption.
+const CODEX_CACHE_SECS: i64 = 600;
+const STORAGE_IDLE: i64 = 7 * 86_400;
 const STALL: Duration = Duration::from_secs(600);
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(2);
 const CHECKPOINT_ITEMS: usize = 50;
@@ -461,6 +465,9 @@ pub struct Core {
     pub changed: Condvar,
     repaint: Box<dyn Fn() + Send + Sync>,
     store: Store,
+    worktree_cleanup: Mutex<()>,
+    closing: AtomicBool,
+    process_start: Mutex<()>,
     pub(crate) claude: Mutex<HashMap<String, Arc<claude::Proc>>>,
     pub(crate) codex: Mutex<Option<Arc<codex::Server>>>,
     pub(crate) codex_starting: Mutex<()>,
@@ -496,8 +503,9 @@ pub struct Core {
 impl Core {
     pub fn new(store: Store, repaint: impl Fn() + Send + Sync + 'static) -> Arc<Core> {
         let mut st = store.load();
+        st.procs.retain(|(pid, started)| group_alive(*pid) && !started.is_empty() && start_time(*pid) == *started);
         sweep(&st.procs);
-        st.procs.clear();
+        store.sweep_attachments(&st);
         for i in 0..st.threads.len() {
             if st.threads[i].name.is_empty() {
                 let project = st.threads[i].project.clone();
@@ -540,6 +548,9 @@ impl Core {
             changed: Condvar::new(),
             repaint: Box::new(repaint),
             store,
+            worktree_cleanup: Mutex::new(()),
+            closing: AtomicBool::new(false),
+            process_start: Mutex::new(()),
             claude: Mutex::new(HashMap::new()),
             codex: Mutex::new(None),
             codex_starting: Mutex::new(()),
@@ -769,6 +780,118 @@ impl Core {
                 self.store.forget(&t.id);
             }
         }
+        let before = st.procs.len();
+        st.procs.retain(|(pid, _)| group_alive(*pid));
+        if st.procs.len() != before {
+            self.store.save_meta(&st);
+        }
+        drop(st);
+        self.clean_worktrees(unix_now(), false);
+    }
+
+    pub(crate) fn reconcile_storage(&self, started: SystemTime) {
+        for (repo, path) in self.storage_worktrees() {
+            let _cleanup = self.worktree_cleanup.lock().unwrap();
+            if self.lock().threads.iter().any(|t| t.cwd.as_deref() == Some(path.as_str()))
+                || !std::fs::symlink_metadata(&path).and_then(|m| m.modified()).is_ok_and(|at| at < started)
+            {
+                continue;
+            }
+            if let Some(head) = crate::git::clean_worktree_head(&repo, &path) {
+                let _ = crate::git::remove_clean_worktree(&repo, &path, &head);
+            }
+        }
+        self.clean_worktrees(unix_now(), false);
+    }
+
+    fn storage_worktrees(&self) -> Vec<(String, String)> {
+        let repos: HashSet<_> = self.lock().projects.iter().map(|p| p.path.clone()).collect();
+        let mut paths = Vec::new();
+        for repo in repos {
+            let root = Path::new(&repo).join(".leo/worktrees");
+            for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if let Some(path) = path.to_str()
+                    && crate::git::managed_worktree(&repo, path).is_some()
+                {
+                    paths.push((repo.clone(), path.to_owned()));
+                }
+            }
+        }
+        paths.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+        paths
+    }
+
+    pub(crate) fn storage_usage(&self) -> (Option<u64>, Vec<(String, Option<u64>)>) {
+        (self.store.disk_usage(), self.storage_worktrees().into_iter().map(|(_, path)| {
+            let size = crate::store::disk_usage(Path::new(&path)).ok();
+            (path, size)
+        }).collect())
+    }
+
+    pub(crate) fn clean_worktrees(&self, now: i64, manual: bool) {
+        let paths: HashSet<_> = {
+            let st = self.lock();
+            st.threads.iter().filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect()
+        };
+        for (repo, path) in paths {
+            let _cleanup = self.worktree_cleanup.lock().unwrap();
+            let (reclaim, clear) = {
+                let st = self.lock();
+                let claude = self.claude.lock().unwrap();
+                let mut threads = st.threads.iter().filter(|t| t.cwd.as_deref() == Some(path.as_str())).peekable();
+                if threads.peek().is_none() || threads.clone().any(|t| {
+                    t.busy() || t.harness.measuring || claude.contains_key(&t.id)
+                        || t.parent.as_deref().and_then(|id| st.thread(id)).is_some_and(Thread::busy)
+                        || st.descendants(&t.id).iter().any(|id| st.thread(id).is_some_and(Thread::busy))
+                }) {
+                    continue;
+                }
+                let old = |t: &Thread| t.last_active > 0 && t.last_active <= now.saturating_sub(STORAGE_IDLE);
+                let finished = |t: &Thread| t.is_worker() && old(t) && t.status == Status::Idle
+                    && !t.last_turn_stopped && (t.turn > 0 || t.final_text.is_some());
+                (
+                    !manual && threads.clone().all(|t| t.archived || finished(t)),
+                    manual || (st.settings.auto_clear_build_files && threads.all(old)),
+                )
+            };
+            if clear {
+                crate::git::clear_build_files(&repo, &path);
+            }
+            if reclaim && let Some(head) = crate::git::clean_worktree_head(&repo, &path) {
+                {
+                    let mut st = self.lock();
+                    st.reclaimed_worktrees.insert(path.clone(), head.clone());
+                    self.store.save_meta(&st);
+                }
+                if !self.store.worktree_reclaim_saved(&path, &head) {
+                    continue;
+                }
+                if let Err(error) = crate::git::remove_clean_worktree(&repo, &path, &head) {
+                    self.log_event("worktree_remove", "", json!({"path": path, "error": error}));
+                }
+                (self.repaint)();
+            }
+        }
+    }
+
+    fn restore_thread_worktree(&self, thread: &str) -> Result<(), String> {
+        let (repo, path, head) = {
+            let st = self.lock();
+            let Some((repo, path, head)) = st.thread(thread).and_then(|t| {
+                let path = t.cwd.as_ref()?;
+                Some((&st.project(&t.project)?.path, path, st.reclaimed_worktrees.get(path)?))
+            }) else { return Ok(()) };
+            (repo.clone(), path.clone(), head.clone())
+        };
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::git::restore_worktree(&repo, &path, &head)?,
+            _ => { crate::git::worktree_git_dir(&repo, &path)?; }
+        }
+        let mut st = self.lock();
+        st.reclaimed_worktrees.remove(&path);
+        self.store.save_meta(&st);
+        Ok(())
     }
 
     pub fn open_project(&self, path: &str) -> String {
@@ -1037,10 +1160,19 @@ impl Core {
             let result = if cmd == REVIEW {
                 Check::Review(core.review_goal(&id, token))
             } else {
-                Check::Metric(run_metric(&cmd, &dir, METRIC_TIMEOUT, |pid| match core.metrics.lock().unwrap().get_mut(&id) {
-                    Some(run) if run.0 == token => run.1 = pid,
-                    _ => kill_group(pid),
-                }))
+                let mut group = None;
+                let result = run_metric(&cmd, &dir, METRIC_TIMEOUT, |pid| {
+                    group = Some(pid);
+                    core.add_pid(pid);
+                    match core.metrics.lock().unwrap().get_mut(&id) {
+                        Some(run) if run.0 == token => run.1 = pid,
+                        _ => kill_group(pid),
+                    }
+                });
+                if let Some(pid) = group {
+                    core.remove_pid(pid);
+                }
+                Check::Metric(result)
             };
             // An idle thread's transcript may have been dropped while the metric ran.
             core.ensure_loaded(&id);
@@ -1534,7 +1666,15 @@ impl Core {
     pub(crate) fn launch_turn(self: &Arc<Self>, thread: &str, (provider, turn, text, images): TurnStart) {
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
-            if !core.prepare_worktree(&id, turn) {
+            let prepared = {
+                let _cleanup = core.worktree_cleanup.lock().unwrap();
+                core.restore_thread_worktree(&id).map(|()| core.prepare_worktree(&id, turn))
+            };
+            let prepared = prepared.unwrap_or_else(|error| {
+                core.end_turn(&id, turn, TurnEnd::SendFailed(format!("Could not restore the worktree: {error}")));
+                false
+            });
+            if !prepared {
                 return;
             }
             let compact = core.compacting.lock().unwrap().get(&id) == Some(&turn);
@@ -1640,7 +1780,8 @@ impl Core {
 
     /// How many files undoing to message `item` would change. Runs git: call it off the UI thread.
     pub fn undo_count(&self, thread: &str, item: &str) -> Result<usize, String> {
-        self.undo_target(thread, item)
+        let _cleanup = self.worktree_cleanup.lock().unwrap();
+        self.restore_thread_worktree(thread).and_then(|()| self.undo_target(thread, item))
             .and_then(|(dir, snap)| crate::git::undo_count(&dir, &snap))
             .inspect_err(|e| self.notice(thread, format!("Could not undo: {e}")))
     }
@@ -1648,7 +1789,8 @@ impl Core {
     /// Put the folder's files back to how they were before message `item`; a notice says how it went.
     /// Runs git: call it off the UI thread.
     pub fn undo(&self, thread: &str, item: &str) {
-        match self.undo_target(thread, item).and_then(|(dir, snap)| crate::git::restore(&dir, &snap, thread)) {
+        let _cleanup = self.worktree_cleanup.lock().unwrap();
+        match self.restore_thread_worktree(thread).and_then(|()| self.undo_target(thread, item)).and_then(|(dir, snap)| crate::git::restore(&dir, &snap, thread)) {
             Ok((n, root, saved)) => {
                 let mut notice = Item::new(Kind::Notice, format!(
                     "{UNDONE} ({n} files). The agent still remembers later turns. To recover the previous files: git -C \"{root}\" restore --source={saved} -- ."
@@ -1667,6 +1809,7 @@ impl Core {
 
     /// Put the files back as the last undo found them, once nothing is running in the folder. Runs git: call it off the UI thread.
     pub fn redo(&self, thread: &str, notice: &str) {
+        let _cleanup = self.worktree_cleanup.lock().unwrap();
         let dir = if self.can_undo(thread) {
             let st = self.lock();
             st.thread(thread).and_then(|t| {
@@ -1676,7 +1819,7 @@ impl Core {
         } else {
             Err("Wait until nothing is running in this folder".to_string())
         };
-        let text = match dir.and_then(|(dir, expected)| crate::git::redo(&dir, thread, &expected)) {
+        let text = match self.restore_thread_worktree(thread).and(dir).and_then(|(dir, expected)| crate::git::redo(&dir, thread, &expected)) {
             Ok((n, root, saved)) => format!("Redone: files are back as before the undo ({n} files). Undo again: git -C \"{root}\" restore --source={saved} -- ."),
             Err(e) => format!("Could not redo: {e}"),
         };
@@ -1965,13 +2108,17 @@ impl Core {
             self.cancel(id);
         }
         self.unlanded(&tops)?;
-        self.remove_project_anyway(project);
+        self.remove_project_inner(project, false);
         Ok(())
     }
 
     pub fn remove_project_anyway(self: &Arc<Self>, project: &str) {
+        self.remove_project_inner(project, true);
+    }
+
+    fn remove_project_inner(self: &Arc<Self>, project: &str, force: bool) {
         for id in self.project_tops(project) {
-            self.delete_anyway(&id);
+            self.delete_inner(&id, force);
         }
         self.update(|st| {
             st.threads.retain(|t| t.project != project);
@@ -2032,39 +2179,57 @@ impl Core {
         self.unlanded(&tops)?;
         self.cancel(thread);
         self.unlanded(&tops)?;
-        self.delete_anyway(thread);
+        self.delete_inner(thread, false);
         Ok(())
     }
 
     /// `delete` without the unlanded-work check.
     pub fn delete_anyway(self: &Arc<Self>, thread: &str) {
+        self.delete_inner(thread, true);
+    }
+
+    fn delete_inner(self: &Arc<Self>, thread: &str, force: bool) {
         self.cancel(thread);
-        let worktrees = self.update(|st| {
+        let (worktrees, undo_refs) = self.update(|st| {
             let mut ids = st.descendants(thread);
             ids.push(thread.to_string());
             if let Some(endpoint) = self.mcp.get() {
                 endpoint.revoke(thread, &ids);
             }
-            let worktrees: Vec<_> = st
-                .threads
-                .iter()
-                .filter(|t| ids.contains(&t.id))
-                .filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?)))
-                .collect();
+            let worktrees: HashSet<_> = st.threads.iter().filter(|t| ids.contains(&t.id))
+                .filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect();
+            let undo_refs: Vec<_> = st.threads.iter().filter(|t| ids.contains(&t.id))
+                .filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.id.clone()))).collect();
             st.threads.retain(|t| !ids.contains(&t.id));
             for id in &ids {
                 self.store.remove_items(id);
             }
+            let worktrees: Vec<_> = worktrees.into_iter().filter(|(_, path)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect();
+            for (_, path) in &worktrees {
+                st.reclaimed_worktrees.remove(path);
+            }
             self.store.save_meta(st);
-            // A fork or side question may still work in the same worktree.
-            worktrees.into_iter().filter(|(_, path)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect::<Vec<_>>()
+            (worktrees, undo_refs)
         });
         // Removing a large worktree takes a while; the UI calls this, so do it off its thread.
-        if !worktrees.is_empty() {
+        if !worktrees.is_empty() || !undo_refs.is_empty() {
             let (core, thread) = (self.clone(), thread.to_string());
             std::thread::spawn(move || {
+                let _cleanup = core.worktree_cleanup.lock().unwrap();
+                for (repo, id) in undo_refs {
+                    if let Err(error) = crate::git::remove_undo_refs(&repo, &id) {
+                        core.log_event("undo_ref_remove", &id, json!({"error": error}));
+                    }
+                }
                 for (repo, path) in worktrees {
-                    if let Err(error) = crate::git::remove_worktree(&repo, &path) {
+                    let result = if force {
+                        if !Path::new(&path).exists() { continue }
+                        crate::git::remove_worktree(&repo, &path)
+                    } else {
+                        let Some(head) = crate::git::clean_worktree_head(&repo, &path) else { continue };
+                        crate::git::remove_clean_worktree(&repo, &path, &head)
+                    };
+                    if let Err(error) = result {
                         core.log_event("worktree_remove", &thread, json!({"path": path, "error": error}));
                     }
                 }
@@ -2561,14 +2726,18 @@ impl Core {
     pub fn add_pid(&self, pid: u32) {
         let started = start_time(pid);
         self.update(|st| {
+            st.procs.retain(|(p, _)| *p != pid);
             st.procs.push((pid, started));
+            if self.closing.load(Ordering::Acquire) && group_alive(pid) {
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            }
             self.store.save_meta(st);
         });
     }
 
     pub fn remove_pid(&self, pid: u32) {
         self.update(|st| {
-            st.procs.retain(|(p, _)| *p != pid);
+            st.procs.retain(|(p, _)| *p != pid || group_alive(pid));
             self.store.save_meta(st);
         });
     }
@@ -2581,17 +2750,45 @@ impl Core {
     }
 
     pub fn shutdown(&self) {
-        let pids = {
+        let records = {
+            let _starting = self.process_start.lock().unwrap();
+            self.closing.store(true, Ordering::Release);
             let mut st = self.lock();
             for t in &mut st.threads {
                 self.save_thread(t);
             }
-            std::mem::take(&mut st.procs)
+            st.procs.clone()
         };
-        for (pid, _) in pids {
-            kill_group(pid);
+        let pids: Vec<_> = records.into_iter().filter_map(|(pid, started)| {
+            if !group_alive(pid) {
+                return None;
+            }
+            let current = start_time(pid);
+            (started.is_empty() || current.is_empty() || current == started).then_some(pid)
+        }).collect();
+        for &pid in &pids {
+            if group_alive(pid) {
+                unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+            }
         }
-        self.store.save_meta(&self.lock());
+        let deadline = Instant::now() + Duration::from_millis(1800);
+        while Instant::now() < deadline && pids.iter().copied().any(group_alive) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for &pid in &pids {
+            if group_alive(pid) {
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline && pids.iter().copied().any(group_alive) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        {
+            let mut st = self.lock();
+            st.procs.retain(|(pid, _)| group_alive(*pid));
+            self.store.save_meta(&st);
+        }
         self.store.flush();
     }
 }
@@ -2891,6 +3088,10 @@ pub fn spawn(
     for (k, v) in envs {
         cmd.env(k, v);
     }
+    let starting = core.process_start.lock().unwrap();
+    if core.closing.load(Ordering::Acquire) {
+        return Err("Leo is shutting down".into());
+    }
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             format!("`{program}` was not found on your PATH. Install it and sign in, then send again")
@@ -2899,6 +3100,7 @@ pub fn spawn(
         }
     })?;
     core.add_pid(child.id());
+    drop(starting);
     // Drain stderr so a full pipe can never block the child; keep its tail for failure notices.
     let tail = Arc::new(Mutex::new(String::new()));
     if let Some(mut err) = child.stderr.take() {
@@ -2960,6 +3162,14 @@ fn stderr_excerpt(raw: &str) -> Option<String> {
     Some(lines[at..lines.len().min(at + 2)].join(" ").chars().take(512).collect())
 }
 
+fn group_alive(pid: u32) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let result = unsafe { libc::kill(-(pid as i32), 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
 pub fn kill_group(pid: u32) {
     unsafe {
         libc::kill(-(pid as i32), libc::SIGTERM);
@@ -2967,7 +3177,9 @@ pub fn kill_group(pid: u32) {
     // Whatever ignored SIGTERM is killed; harmless if the group is gone.
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(5));
-        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        if group_alive(pid) {
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        }
     });
 }
 
@@ -3395,6 +3607,143 @@ pub(crate) mod tests {
         let (path, _) = crate::git::add_worktree(repo.to_str().unwrap(), "fox-1").unwrap();
         core.edit(&worker, |t| t.cwd = Some(path.clone()));
         (core, lead, worker, path)
+    }
+
+    #[test]
+    fn shutdown_kills_a_group_that_ignores_sigterm() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        struct Reap(Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = TestDir::new();
+        let (core, _) = thread(&dir);
+        let mut proc = Reap(Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; echo ready; exec /bin/sleep 60"])
+            .stdout(Stdio::piped()).process_group(0).spawn().unwrap());
+        let mut ready = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(proc.0.stdout.take().unwrap()), &mut ready).unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let pid = proc.0.id();
+        core.add_pid(pid);
+        core.shutdown();
+        assert_eq!(proc.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+        core.shutdown();
+        assert!(core.store.load().procs.is_empty());
+    }
+
+    #[test]
+    fn retired_worktree_is_reclaimed_and_restored_at_its_original_commit() {
+        let dir = TestDir::new();
+        let (core, _, worker, path) = isolated_worker(&dir);
+        let repo = dir.0.join("repo");
+        let now = unix_now();
+        core.edit(&worker, |t| t.archived = true);
+        core.clean_worktrees(now, false);
+        assert!(!Path::new(&path).exists());
+        assert!(!repo.join(".git/refs/heads/leo/fox-1").exists());
+        assert!(core.store.load().reclaimed_worktrees.contains_key(&path));
+        git_in(&repo, &["commit", "-qm", "new project tip", "--allow-empty"]);
+        core.restore_thread_worktree(&worker).unwrap();
+        assert_eq!(crate::git::worktree_counts(repo.to_str().unwrap(), &path), Ok((0, 0)));
+        let log = Command::new("git").args(["log", "-1", "--format=%s"]).current_dir(&path).output().unwrap();
+        assert_eq!(log.stdout, b"init\n");
+        core.edit(&worker, |t| {
+            t.archived = false;
+            t.turn = 1;
+            t.last_active = now - STORAGE_IDLE;
+        });
+        core.clean_worktrees(now, false);
+        assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    fn cleanup_preserves_dirty_and_ahead_worktrees() {
+        let dir = TestDir::new();
+        let (core, _, worker, path) = isolated_worker(&dir);
+        let folder = Path::new(&path);
+        core.edit(&worker, |t| t.archived = true);
+        std::fs::write(folder.join("work"), "save me").unwrap();
+        core.clean_worktrees(unix_now(), false);
+        assert_eq!(std::fs::read_to_string(folder.join("work")).unwrap(), "save me");
+        git_in(folder, &["add", "work"]);
+        git_in(folder, &["commit", "-qm", "unmerged"]);
+        core.clean_worktrees(unix_now(), false);
+        assert!(folder.is_dir());
+        assert!(!core.lock().reclaimed_worktrees.contains_key(&path));
+    }
+
+    #[test]
+    fn startup_retries_clean_orphans_and_preserves_dirty_ones() {
+        let dir = TestDir::new();
+        let (core, _, _, referenced) = isolated_worker(&dir);
+        let repo = dir.0.join("repo");
+        let (orphan, _) = crate::git::add_worktree(repo.to_str().unwrap(), "orphan").unwrap();
+        let (dirty, _) = crate::git::add_worktree(repo.to_str().unwrap(), "dirty").unwrap();
+        std::fs::write(Path::new(&dirty).join("work"), "keep").unwrap();
+        git_in(&repo, &["worktree", "lock", &orphan]);
+        let started = SystemTime::now() + Duration::from_secs(1);
+        core.reconcile_storage(started);
+        assert!(Path::new(&orphan).exists());
+        git_in(&repo, &["worktree", "unlock", &orphan]);
+        core.reconcile_storage(started);
+        assert!(!Path::new(&orphan).exists());
+        assert!(Path::new(&dirty).exists());
+        assert!(Path::new(&referenced).exists());
+    }
+
+    #[test]
+    fn deleting_threads_removes_modern_and_legacy_undo_refs() {
+        let dir = TestDir::new();
+        let (core, lead, worker, path) = isolated_worker(&dir);
+        let repo = dir.0.join("repo");
+        let legacy = format!("refs/leo/undo/{lead}");
+        let modern = format!("refs/leo/undo/{worker}/1");
+        let other = format!("refs/leo/undo/{worker}-other/1");
+        for reference in [&legacy, &modern, &other] {
+            git_in(&repo, &["update-ref", reference, "HEAD"]);
+        }
+        core.delete(&lead).unwrap();
+        assert!(gone(&path));
+        let refs = Command::new("git").args(["for-each-ref", "--format=%(refname)", "refs/leo/undo"])
+            .current_dir(repo).output().unwrap();
+        assert_eq!(String::from_utf8(refs.stdout).unwrap().trim(), other);
+    }
+
+    #[test]
+    fn idle_build_cleanup_respects_setting_age_ignore_and_tracked_files() {
+        let dir = TestDir::new();
+        let (core, _, worker, path) = isolated_worker(&dir);
+        let folder = Path::new(&path);
+        for name in ["target", "node_modules"] {
+            std::fs::create_dir(folder.join(name)).unwrap();
+            std::fs::write(folder.join(name).join("file"), "contents").unwrap();
+        }
+        let repo = dir.0.join("repo");
+        let exclude = repo.join(".git/info/exclude");
+        std::fs::write(&exclude, ".leo/\n/target/\n").unwrap();
+        let now = unix_now();
+        core.edit(&worker, |t| t.last_active = now - STORAGE_IDLE + 1);
+        core.clean_worktrees(now, false);
+        assert!(folder.join("target/file").exists());
+        core.edit(&worker, |t| t.last_active -= 1);
+        core.update(|st| st.settings.auto_clear_build_files = false);
+        core.clean_worktrees(now, false);
+        assert!(folder.join("target/file").exists());
+        core.update(|st| st.settings.auto_clear_build_files = true);
+        core.clean_worktrees(now, false);
+        assert!(!folder.join("target").exists());
+        assert!(folder.join("node_modules/file").exists());
+
+        git_in(folder, &["add", "node_modules/file"]);
+        std::fs::write(&exclude, ".leo/\n/node_modules/\n").unwrap();
+        core.clean_worktrees(now, true);
+        assert!(folder.join("node_modules/file").exists());
+        assert!(core.storage_usage().1.iter().any(|(p, size)| p == &path && size.is_some_and(|bytes| bytes > 0)));
     }
 
     fn gone(path: &str) -> bool {

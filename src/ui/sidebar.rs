@@ -159,12 +159,9 @@ impl App {
         if self.sidebar_hidden && !self.show_settings {
             return;
         }
-        egui::Panel::left("sidebar")
-            .show_separator_line(false)
-            .exact_size(248.0)
-            .resizable(false)
-            .frame(Frame::new().fill(p().ground).inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 12 }))
-            .show(ui, |ui| {
+        let frame = Frame::new().fill(p().ground).inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 12 });
+        ResizePanel::Sidebar
+            .show(ui, self.core.clone(), frame, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 // The leo mark is the one living mark: it breathes (opacity only) while any agent works.
                 let working = self.core.lock().threads.iter().any(|t| t.busy());

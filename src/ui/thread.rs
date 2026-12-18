@@ -1321,6 +1321,188 @@ fn copy_button(ui: &mut Ui, item: &Item, area: egui::Rect) {
     }
 }
 
+enum MarkdownBlock<'a> {
+    Text(&'a str),
+    Table(Vec<Vec<&'a str>>),
+}
+
+fn table_cells(line: &str) -> Vec<&str> {
+    let line = line.trim();
+    let mut cells = Vec::new();
+    let mut start = usize::from(line.starts_with('|'));
+    let mut escaped = false;
+    for (i, c) in line.char_indices().skip(start) {
+        if c == '|' && !escaped {
+            cells.push(line[start..i].trim());
+            start = i + 1;
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    if start < line.len() {
+        cells.push(line[start..].trim());
+    }
+    cells
+}
+
+fn table_paragraph(line: &str) -> bool {
+    let line = line.trim_start();
+    let word = line.split_ascii_whitespace().next().unwrap_or_default();
+    let list = matches!(word, "-" | "+" | "*") || word.strip_suffix(['.', ')'])
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    !word.is_empty() && !list && !word.starts_with(['>', '#', '<'])
+        && !word.starts_with("```") && !word.starts_with("~~~")
+        && !['-', '*', '_'].into_iter().any(|marker| {
+            let mut chars = line.chars().filter(|c| !c.is_whitespace());
+            chars.by_ref().take(3).filter(|&c| c == marker).count() == 3 && chars.all(|c| c == marker)
+        })
+}
+
+fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
+    if !text.contains('|') {
+        return vec![MarkdownBlock::Text(text)];
+    }
+    let mut offset = 0;
+    let mut lines = text.split_inclusive('\n').map(|line| {
+        let start = offset;
+        offset += line.len();
+        (start, line)
+    }).peekable();
+    let mut blocks = Vec::new();
+    let mut rest = 0;
+    let mut fence = None;
+    while let Some((start, line)) = lines.next() {
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        let marker = trimmed.as_bytes().first().copied().unwrap_or_default();
+        let run = trimmed.bytes().take_while(|&b| b == marker).count();
+        if let Some((open, count)) = fence {
+            if indent < 4 && marker == open && run >= count && trimmed[run..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if indent < 4 && matches!(marker, b'`' | b'~') && run >= 3 {
+            if marker == b'~' || !trimmed[run..].contains('`') {
+                fence = Some((marker, run));
+                continue;
+            }
+        }
+        if indent != 0 || trimmed.starts_with('\t') || !table_paragraph(line) {
+            continue;
+        }
+        let Some(&(_, separator)) = lines.peek() else { break };
+        if !line.contains('|') && !separator.contains('|') {
+            continue;
+        }
+        let separator = table_cells(separator);
+        if separator.is_empty() || !separator.iter().all(|cell| {
+            let dashes = cell.strip_prefix(':').unwrap_or(cell);
+            let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+            !dashes.is_empty() && dashes.bytes().all(|b| b == b'-')
+        }) {
+            continue;
+        }
+        let header = table_cells(line);
+        if header.len() != separator.len() {
+            continue;
+        }
+        if !text[rest..start].trim().is_empty() {
+            blocks.push(MarkdownBlock::Text(&text[rest..start]));
+        }
+        lines.next();
+        let mut rows = vec![header];
+        while let Some(&(_, line)) = lines.peek() {
+            if !table_paragraph(line) {
+                break;
+            }
+            rows.push(table_cells(line));
+            lines.next();
+        }
+        blocks.push(MarkdownBlock::Table(rows));
+        rest = lines.peek().map_or(text.len(), |&(start, _)| start);
+    }
+    if !text[rest..].trim().is_empty() {
+        blocks.push(MarkdownBlock::Text(&text[rest..]));
+    }
+    blocks
+}
+
+fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text: &str, width: f32) {
+    for (index, block) in markdown_blocks(text).into_iter().enumerate() {
+        match block {
+            MarkdownBlock::Text(text) => {
+                egui::ScrollArea::horizontal().id_salt(("markdown", index)).min_scrolled_width(0.0).show(ui, |ui| {
+                    ui.set_max_width(width);
+                    egui_commonmark::CommonMarkViewer::new().show(ui, cache, text);
+                });
+            }
+            MarkdownBlock::Table(rows) => {
+                ui.push_id(("table", index), |ui| markdown_table(ui, cache, &rows, width));
+            }
+        }
+    }
+}
+
+fn markdown_table(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, rows: &[Vec<&str>], width: f32) {
+    let columns = rows[0].len();
+    let id = ui.id().with("columns");
+    let equal = 1.0 / columns as f32;
+    let mut widths = ui.data(|d| d.get_temp::<Vec<f32>>(id))
+        .filter(|widths| widths.len() == columns)
+        .unwrap_or_else(|| vec![equal; columns]);
+    let start = ui.next_widget_position();
+    let padding = (width * equal * 0.12).min(6.0);
+    let mut edges = vec![start.x];
+    for fraction in widths.iter().take(columns - 1) {
+        edges.push(edges.last().copied().unwrap_or(start.x) + width * fraction);
+    }
+    edges.push(start.x + width);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for (row, cells) in rows.iter().enumerate() {
+        let y = ui.next_widget_position().y;
+        let mut height = ui.text_style_height(&egui::TextStyle::Body);
+        for (column, cell) in cells.iter().take(columns).enumerate() {
+            let left = edges[column] + padding;
+            let right = (edges[column + 1] - padding).max(left);
+            let rect = egui::Rect::from_min_max(egui::pos2(left, y + 4.0), egui::pos2(right, y + 4.0));
+            let mut cell_ui = ui.new_child(egui::UiBuilder::new().id_salt((row, column)).max_rect(rect).layout(Layout::top_down(Align::Min)));
+            let clip = ui.clip_rect();
+            cell_ui.set_clip_rect(egui::Rect::from_min_max(egui::pos2(left, clip.top()), egui::pos2(right, clip.bottom())).intersect(clip));
+            cell_ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            if !cell.is_empty() {
+                egui_commonmark::CommonMarkViewer::new().show(&mut cell_ui, cache, &format!("&#8203;{cell}"));
+            }
+            height = height.max(cell_ui.min_rect().height());
+        }
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height + 8.0), Sense::hover());
+        ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(if row == 0 { 2.0 } else { 1.0 }, p().line));
+    }
+    let bottom = ui.next_widget_position().y;
+    for (column, &x) in edges.iter().enumerate().skip(1).take(columns - 1) {
+        let top = egui::pos2(x, start.y);
+        let end = egui::pos2(x, bottom);
+        let handle = egui::Rect::from_min_max(top, end).expand2(egui::vec2(padding.min(3.0), 0.0));
+        let response = ui.interact(handle, id.with(column), Sense::click_and_drag()).on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::DragValue, response.enabled(), format!("Resize table column {column}")));
+        let ink = if response.hovered() || response.dragged() || response.has_focus() { p().muted } else { p().line };
+        ui.painter().line_segment([top, end], Stroke::new(1.0, ink));
+        let keyboard = if response.has_focus() {
+            ui.input(|i| (u8::from(i.key_pressed(egui::Key::ArrowRight)) as f32 - u8::from(i.key_pressed(egui::Key::ArrowLeft)) as f32) * 8.0)
+        } else {
+            0.0
+        };
+        let delta = response.drag_delta().x + keyboard;
+        if delta != 0.0 && width > 0.0 {
+            let min = equal * 0.5;
+            let change = (delta / width).clamp((min - widths[column - 1]).min(0.0), (widths[column] - min).max(0.0));
+            widths[column - 1] += change;
+            widths[column] -= change;
+            ui.data_mut(|d| d.insert_temp(id, widths.clone()));
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// Laid-out row heights for one thread at one column width; unmeasured rows are estimated by the mean.
 #[derive(Clone, Default)]
 struct RowHeights {
@@ -1495,13 +1677,9 @@ fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str,
     ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, p().line);
     ui.visuals_mut().code_bg_color = p().code_bg;
     ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(18.0));
-    let area = egui::ScrollArea::horizontal().id_salt(id).min_scrolled_width(0.0).show(ui, |ui| {
-        ui.set_max_width((ui.available_width() - 32.0).max(0.0));
-        // CommonMark centres its copy button at (right - icon_width / 2 - pad.x, top + 2 * pad.y): 8 pt inside the block corner.
-        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.5);
-        egui_commonmark::CommonMarkViewer::new().show(ui, cache, text);
-    });
-    debug_assert!(area.inner_rect.width() <= width + 1.0);
+    // CommonMark centres its copy button at (right - icon_width / 2 - pad.x, top + 2 * pad.y): 8 pt inside the block corner.
+    ui.spacing_mut().button_padding = egui::vec2(8.0, 3.5);
+    ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0)));
 }
 
 fn is_markdown(text: &str) -> bool {
@@ -1549,6 +1727,27 @@ mod tests {
             assert!(!is_markdown(text), "{text}");
         }
         assert_eq!(hard_breaks("a\nb\n\n```\nc\n```"), "a  \nb  \n\n```\nc\n```");
+    }
+
+    #[test]
+    fn splits_pipe_tables_without_splitting_fenced_code() {
+        let code = "Intro\n\n````md\n```\n| fake |\n| --- |\n````\n\n";
+        let first = "| **Name** | `Value` |\n| :--- | ---: |\n| a\\|b | [link](https://example.com) |\n";
+        let second = "| Only |\n| --- |\nText row\n";
+        let text = format!("{code}{first}\nBetween\n\n{second}\nAfter");
+        let blocks = markdown_blocks(&text);
+        let [MarkdownBlock::Text(before), MarkdownBlock::Table(first), MarkdownBlock::Text(between),
+            MarkdownBlock::Table(second), MarkdownBlock::Text(after)] = blocks.as_slice() else {
+            panic!("expected alternating text and tables");
+        };
+        assert_eq!(*before, code);
+        assert_eq!(first[0], ["**Name**", "`Value`"]);
+        assert_eq!(first[1], [r"a\|b", "[link](https://example.com)"]);
+        assert_eq!(between.trim(), "Between");
+        assert_eq!(second[0], ["Only"]);
+        assert_eq!(second[1], ["Text row"]);
+        assert_eq!(after.trim(), "After");
+        assert!(matches!(markdown_blocks("| A | B |\n| --- |").as_slice(), [MarkdownBlock::Text(_)]));
     }
 
     #[test]

@@ -65,11 +65,6 @@ impl Terminal {
             return;
         };
         let size = ui.available_size();
-        let rect = egui::Rect::from_min_size(ui.cursor().min, size);
-        let (pressed, pos) = ui.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos()));
-        if pressed && let Some(p) = pos {
-            self.focused = rect.contains(p);
-        }
         let take_focus = self.focused && allow_keyboard && !egui::Popup::is_any_open(ui.ctx())
             && ui.memory(|m| m.top_modal_layer().is_none());
         let palette = ColorPalette {
