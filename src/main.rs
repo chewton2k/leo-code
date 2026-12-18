@@ -80,7 +80,10 @@ fn main() -> eframe::Result {
             let dir = store::Store::default_dir();
             let store = store::Store::open(dir.clone());
             let lock = store.lock()?;
+            let started = std::time::SystemTime::now();
             let core = core::Core::new(store, move || ctx.request_repaint());
+            let cleanup = core.clone();
+            std::thread::spawn(move || cleanup.reconcile_storage(started));
             if let Err(e) = mcp::start(&core, dir.join("mcp")) {
                 eprintln!("leo: {e}");
             }

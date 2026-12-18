@@ -18,6 +18,7 @@ enum Job {
     /// Cut the file to the given length, then append: keeps the finished prefix, replaces the in-flight tail.
     Splice(PathBuf, u64, Vec<u8>),
     Remove(PathBuf),
+    SweepAttachments(HashSet<std::ffi::OsString>),
     Flush(mpsc::Sender<()>),
 }
 
@@ -165,6 +166,12 @@ impl Store {
                         Job::Remove(path) => {
                             let _ = fs::remove_file(&path);
                             failed.remove(&path);
+                            continue;
+                        }
+                        Job::SweepAttachments(referenced) => {
+                            if let Err(error) = sweep_attachments(&root, referenced, SystemTime::now() - Duration::from_secs(86_400)) {
+                                append(&log_path(&root, now_ms()), &log_line(now_ms(), "attachment_cleanup", "", json!({"error": error.to_string()})));
+                            }
                             continue;
                         }
                         Job::Flush(done) => {
@@ -353,17 +360,64 @@ impl Store {
 
     /// Queued behind any pending write of the same file, so the delete wins.
     pub fn remove_items(&self, thread: &str) {
-        // Pasted images live in leo's own attachments folder; files people picked elsewhere stay.
-        let pasted = self.dir.join("attachments");
-        for path in self.read_items(thread).iter().flat_map(|i| &i.attachments).filter(|p| Path::new(p).parent() == Some(pasted.as_path())) {
-            let _ = fs::remove_file(path);
-        }
         self.forget(thread);
         let _ = self.tx.send(Job::Remove(self.thread_path(thread)));
     }
 
+    pub(crate) fn sweep_attachments(&self, st: &State) {
+        let queued = st.threads.iter().flat_map(|t| t.queue_images.iter().flatten())
+            .filter_map(|path| Path::new(path).file_name().map(ToOwned::to_owned)).collect();
+        let _ = self.tx.send(Job::SweepAttachments(queued));
+    }
+
+    pub(crate) fn worktree_reclaim_saved(&self, path: &str, head: &str) -> bool {
+        self.flush();
+        fs::read(self.dir.join("state.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<State>(&bytes).ok())
+            .is_some_and(|st| st.reclaimed_worktrees.get(path).is_some_and(|saved| saved == head))
+    }
+
+    pub(crate) fn disk_usage(&self) -> Option<u64> {
+        disk_usage(&self.dir).ok()
+    }
+
     fn thread_path(&self, id: &str) -> PathBuf {
         self.dir.join("threads").join(format!("{id}.jsonl"))
+    }
+}
+
+fn sweep_attachments(root: &Path, mut referenced: HashSet<std::ffi::OsString>, cutoff: SystemTime) -> std::io::Result<()> {
+    let attachments = root.join("attachments");
+    if !fs::symlink_metadata(&attachments).is_ok_and(|m| m.is_dir()) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(root.join("threads"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "jsonl") {
+            for line in BufReader::new(fs::File::open(path)?).lines() {
+                let item: Item = serde_json::from_str(&line?)?;
+                referenced.extend(item.attachments.iter().filter_map(|path| Path::new(path).file_name().map(ToOwned::to_owned)));
+            }
+        }
+    }
+    for entry in fs::read_dir(attachments)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry.metadata()?.modified()? < cutoff
+            && !referenced.contains(&entry.file_name())
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn disk_usage(path: &Path) -> std::io::Result<u64> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        fs::read_dir(path)?.try_fold(0u64, |sum, entry| Ok(sum.saturating_add(disk_usage(&entry?.path())?)))
+    } else {
+        Ok(metadata.len())
     }
 }
 
@@ -407,6 +461,42 @@ mod tests {
 
     fn open(dir: &TestDir) -> Store {
         Store::open(PathBuf::from(dir.file("scratch", b"")).with_file_name("data"))
+    }
+
+    #[test]
+    fn attachment_sweep_keeps_references_recent_drafts_and_everything_on_bad_transcripts() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let attachment = || Store::save_attachment(&store.dir, b"image").unwrap();
+        let referenced = attachment();
+        let queued = attachment();
+        let unused = attachment();
+        let recent = attachment();
+        for path in [&referenced, &queued, &unused] {
+            fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(90_000)).unwrap();
+        }
+        let mut st = State::default();
+        st.threads.push(serde_json::from_value(json!({
+            "id": "queued", "name": "queued", "project": "p", "parent": null,
+            "title": "", "provider": "codex", "model": "default", "status": "Idle"
+        })).unwrap());
+        st.threads[0].queue_images = vec![vec![queued.to_string_lossy().into_owned()]];
+        let mut item = Item::new(Kind::User, "image");
+        item.attachments.push(referenced.to_string_lossy().into_owned());
+        store.save_items("unlisted", &[item]);
+        store.flush();
+        let bad = store.thread_path("broken");
+        fs::write(&bad, b"not JSON").unwrap();
+        store.sweep_attachments(&st);
+        store.flush();
+        assert!(unused.exists());
+        fs::remove_file(bad).unwrap();
+        store.sweep_attachments(&st);
+        store.flush();
+        assert!(!unused.exists());
+        for path in [referenced, queued, recent] {
+            assert!(path.exists());
+        }
     }
 
     #[test]

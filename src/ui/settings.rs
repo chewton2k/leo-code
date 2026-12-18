@@ -577,6 +577,55 @@ impl App {
         }
     }
 
+    fn storage_section(&self, ui: &mut Ui, auto_clear: &mut bool) {
+        type Usage = (Option<u64>, Vec<(String, Option<u64>)>);
+        type Storage = Arc<Mutex<(std::time::Instant, bool, Option<Usage>)>>;
+
+        let id = egui::Id::new("settings_storage");
+        let cache = ui.ctx().data_mut(|data| data.get_temp_mut_or_insert_with::<Storage>(id, || {
+            Arc::new(Mutex::new((std::time::Instant::now(), false, None)))
+        }).clone());
+        let (scanned, pending, usage) = cache.lock().unwrap().clone();
+        let mut clear = false;
+        section(ui, "Storage", |ui| {
+            setting(ui, true, |ui| label_with_note(ui, "Clear idle build files automatically", "After 7 days, removes ignored target and node_modules folders in idle worktrees."), |ui| {
+                switch(ui, "Clear idle build files automatically", auto_clear);
+            });
+            setting(ui, false, |ui| label_with_note(ui, "Worktree build files", "Clears ignored build folders in idle worktrees."), |ui| {
+                clear = ui.add_enabled_ui(!pending, |ui| ui.button("Clear build files").clicked()).inner;
+            });
+            let size = |bytes: Option<u64>| match bytes {
+                Some(bytes) if bytes >= 1 << 30 => format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64),
+                Some(bytes) => format!("{:.1} MiB", bytes as f64 / (1u64 << 20) as f64),
+                None => "Unavailable".into(),
+            };
+            if let Some((data, worktrees)) = &usage {
+                ui.label(format!("Leo data · {}", size(*data)));
+                for (path, bytes) in worktrees {
+                    ui.label(format!("{path} · {}", size(*bytes)));
+                }
+            } else {
+                ui.label("Calculating storage…");
+            }
+        });
+        let refresh = Duration::from_secs(30);
+        if !pending && (clear || usage.is_none() || scanned.elapsed() >= refresh) {
+            cache.lock().unwrap().1 = true;
+            let core = self.core.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                if clear {
+                    core.clean_worktrees(crate::core::unix_now(), true);
+                }
+                let usage = core.storage_usage();
+                *cache.lock().unwrap() = (std::time::Instant::now(), false, Some(usage));
+                ctx.request_repaint();
+            });
+        } else if !pending {
+            ui.ctx().request_repaint_after(refresh.saturating_sub(scanned.elapsed()));
+        }
+    }
+
     pub(super) fn settings_page(&mut self, ui: &mut Ui) {
         // The header and its hairline match the thread header: 52 pt, no row gap under it.
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
@@ -647,9 +696,9 @@ impl App {
                 });
 
                 section(ui, "Replies", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Short replies", "Agents answer in tight bullets, no filler"), |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Reply style", "Applies to both agents"), |ui| {
                         let mut terse_replies = saved.terse_replies;
-                        if switch(ui, "Short replies", &mut terse_replies) {
+                        if choice(ui, &mut terse_replies, &[(true, "Short"), (false, "Standard")]) {
                             let current = self.core.lock().settings.clone();
                             self.core.save_settings(crate::state::Settings { terse_replies, ..current });
                         }
@@ -667,6 +716,7 @@ impl App {
                         1 => self.providers_page(ui),
                         2 => {
                 let mut next = self.core.lock().settings.clone();
+                self.storage_section(ui, &mut next.auto_clear_build_files);
                 section(ui, "While agents work", |ui| {
                     setting(ui, true, |ui| label_with_note(ui, "Notify me", "When an agent finishes or needs you while leo is in the background"), |ui| {
                         switch(ui, "Notify me", &mut next.notify);
@@ -682,8 +732,8 @@ impl App {
                     });
                 });
                 section(ui, "Prompt cache", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Keep lead cache warm for 1 hour", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
-                        switch(ui, "Keep lead cache warm for 1 hour", &mut next.lead_cache_1h);
+                    setting(ui, true, |ui| label_with_note(ui, "Lead cache duration", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
+                        choice(ui, &mut next.lead_cache_1h, &[(false, "5 min"), (true, "1 hour")]);
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Let agents manage their context", "Agents can summarize earlier events and retrieve the originals by tag."), |ui| {
                         switch(ui, "Let agents manage their context", &mut next.agent_context);
@@ -691,8 +741,8 @@ impl App {
                     setting(ui, false, |ui| label_with_note(ui, "Let agents use this Mac", "Screenshots, clicks and typing through leo_run. Leo Code needs Screen Recording and Accessibility permission."), |ui| {
                         switch(ui, "Let agents use this Mac", &mut next.computer_use);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Run without asking", "Catastrophic or work-losing commands are refused and the agent is told why; everything else runs. Off: those wait for you."), |ui| {
-                        switch(ui, "Run without asking", &mut next.autonomous);
+                    setting(ui, false, |ui| label_with_note(ui, "Command approvals", "Risky commands are blocked. Other commands can run freely or wait for your approval when required."), |ui| {
+                        choice(ui, &mut next.autonomous, &[(false, "Ask first"), (true, "Run freely")]);
                     });
                 });
                 section(ui, "Workers", |ui| {
@@ -734,8 +784,8 @@ impl App {
                                 choice(ui, effort, &options);
                             });
                         }
-                        setting(ui, false, |ui| label_with_note(ui, "Read-only", "No edits; shell limited to reading"), |ui| {
-                            switch(ui, "Read-only", scout);
+                        setting(ui, false, |ui| label_with_note(ui, "Worker access", ""), |ui| {
+                            choice(ui, scout, &[(true, "Read only"), (false, "Read and edit")]);
                         });
                         ui.add(egui::TextEdit::multiline(&mut prof.instructions).hint_text("Instructions for this worker").desired_rows(3).desired_width(f32::INFINITY));
                         ui.add_space(10.0);

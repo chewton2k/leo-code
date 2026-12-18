@@ -120,7 +120,6 @@ pub struct App {
     model: String,
     effort: String,
     show_agents: bool,
-    show_archive: bool,
     show_settings: bool,
     settings_tab: usize,
     show_shortcuts: bool,
@@ -147,6 +146,7 @@ pub struct App {
     models_requested: bool,
     show_changes: bool,
     show_terminal: bool,
+    terminal_wants_focus: bool,
     expanded: HashSet<String>,
     md: egui_commonmark::CommonMarkCache,
     /// The focused thread as of `rev`, re-cloned only when it changes.
@@ -181,6 +181,63 @@ pub struct App {
     diag: Diag,
 }
 
+#[derive(Clone, Copy)]
+enum ResizePanel {
+    Sidebar,
+    Changes,
+    Terminal,
+}
+
+fn panel_size_range(minimum: f32, preferred_max: f32, space: f32, reserve: f32) -> std::ops::RangeInclusive<f32> {
+    let max = preferred_max.min((space - reserve).max(minimum)).min(space);
+    minimum.min(max)..=max
+}
+
+impl ResizePanel {
+    fn show(self, ui: &mut Ui, core: Arc<Core>, frame: Frame, contents: impl FnOnce(&mut Ui)) {
+        let width = ui.available_width();
+        let height = ui.available_height();
+        let (id, panel, default, range, setting): (_, _, _, _, fn(&mut Settings) -> &mut Option<f32>) = match self {
+            Self::Sidebar => ("sidebar", egui::Panel::left("sidebar"), 248.0,
+                panel_size_range(200.0, (width - 560.0).clamp(248.0, 420.0), width, 360.0), |s| &mut s.sidebar_width),
+            Self::Changes => ("changes", egui::Panel::right("changes"), (width * 0.34).clamp(280.0, 380.0),
+                panel_size_range(200.0, 560.0, width, 360.0), |s| &mut s.changes_width),
+            Self::Terminal => ("terminal", egui::Panel::bottom("terminal"), (height * 0.36).clamp(140.0, 300.0),
+                panel_size_range(140.0, 620.0, height, 300.0), |s| &mut s.terminal_height),
+        };
+        let id = egui::Id::new(id);
+        let handle = ui.read_response(id.with("__resize"));
+        let reset = handle.as_ref().is_some_and(|r| r.double_clicked());
+        let released = handle.as_ref().is_some_and(|r| r.drag_stopped());
+        let saved = *setting(&mut core.lock().settings);
+        let axis = matches!(self, Self::Terminal) as usize;
+        ui.data_mut(|d| d.remove::<egui::panel::PanelState>(id));
+        let response = panel
+            .resizable(true)
+            .show_separator_line(false)
+            .default_size(if reset { default } else { saved.unwrap_or(default) })
+            .size_range(range.clone())
+            .frame(frame)
+            .show(ui, |ui| {
+                if axis == 0 {
+                    ui.set_min_width(ui.available_width());
+                } else {
+                    ui.set_min_height(ui.available_height());
+                }
+                contents(ui);
+            });
+        if reset || released {
+            let size = response.response.rect.size()[axis].clamp(*range.start(), *range.end());
+            let next = (!reset).then_some(size);
+            if next != saved {
+                let mut settings = core.lock().settings.clone();
+                *setting(&mut settings) = next;
+                core.save_settings(settings);
+            }
+        }
+    }
+}
+
 impl App {
     pub fn new(core: Arc<Core>, lock: std::fs::File, restart: Arc<Mutex<Option<PathBuf>>>) -> Self {
         let st = core.lock();
@@ -209,7 +266,6 @@ impl App {
             model: settings.model.clone(),
             effort: settings.effort.clone(),
             show_agents: false,
-            show_archive: false,
             show_settings: false,
             settings_tab: 0,
             show_shortcuts: false,
@@ -234,6 +290,7 @@ impl App {
             models_requested: false,
             show_changes: false,
             show_terminal: false,
+            terminal_wants_focus: true,
             expanded: HashSet::new(),
             md: Default::default(),
             focused: None,
@@ -271,7 +328,6 @@ impl App {
     fn open_project(&mut self) {
         if let Some(dir) = rfd::FileDialog::new().set_title("Open project").pick_folder() {
             let id = self.core.open_project(&dir.to_string_lossy());
-            self.show_archive = false;
             self.select_project(id);
         }
     }
@@ -289,9 +345,6 @@ impl App {
     }
 
     fn open_thread(&mut self, project: String, thread: String) {
-        let st = self.core.lock();
-        self.show_archive = st.project(&project).is_some_and(|p| p.archived) || st.thread(&thread).is_some_and(|t| t.archived);
-        drop(st);
         self.show_agents = false;
         self.show_settings = false;
         self.project = Some(project);
@@ -307,7 +360,6 @@ impl App {
             self.terminal = None;
         }
         drop(st);
-        self.show_archive = false;
         self.show_agents = false;
         self.show_settings = false;
         self.thread = None;
@@ -608,7 +660,7 @@ impl App {
             .threads
             .iter()
             .rev()
-            .filter(|t| &t.project == project && (closed || t.archived) == self.show_archive)
+            .filter(|t| &t.project == project && (!query.is_empty() || !(closed || t.archived)))
             .collect();
         let visible = sidebar::matching_threads(&scope, &st.projects, &query);
         let threads: Vec<_> = scope.iter().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).collect();
@@ -859,6 +911,7 @@ impl eframe::App for App {
         if self.show_changes && !self.show_settings && !self.show_agents && !overlay {
             self.changes_panel(ui);
         }
+        let was_terminal = self.show_terminal;
         if self.show_terminal && (!self.show_agents || self.show_settings) {
             self.terminal_drawer(ui);
         }
@@ -874,7 +927,7 @@ impl eframe::App for App {
         if self.draft_key() != self.draft_owner.as_deref() {
             ctx.request_repaint();
         }
-        if self.show_changes != was_changes {
+        if self.show_changes != was_changes || self.show_terminal != was_terminal {
             ctx.request_repaint();
         }
         if self.first_frame {
@@ -1158,6 +1211,13 @@ mod tests {
         let pending = time(&mut || { std::hint::black_box(pending_approvals(&app.core.lock())); });
         let watch = time(&mut || app.watch_agents(true));
         eprintln!("BENCH 500 threads x 200 items, median us: sidebar frame {sidebar}, pending scan {pending}, watch_agents {watch}");
+    }
+
+    #[test]
+    fn panel_size_range_respects_limits_and_reserves_transcript_space() {
+        assert_eq!(panel_size_range(200.0, 560.0, 1200.0, 360.0), 200.0..=560.0);
+        assert_eq!(panel_size_range(200.0, 560.0, 500.0, 360.0), 200.0..=200.0);
+        assert_eq!(panel_size_range(140.0, 620.0, 240.0, 300.0), 140.0..=140.0);
     }
 
     #[test]

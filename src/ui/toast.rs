@@ -10,7 +10,7 @@ pub(super) struct Toast {
 
 pub(super) enum ToastAction {
     OpenThread(String),
-    Restart(PathBuf),
+    Restart(PathBuf), Unarchive(String),
 }
 
 impl Toast {
@@ -100,7 +100,7 @@ impl App {
                         self.show_shortcuts = false;
                     }
                 }
-                Some((_, ToastAction::Restart(bundle))) => self.restart_into(ctx, bundle),
+                Some((_, ToastAction::Restart(bundle))) => self.restart_into(ctx, bundle), Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),
                 None => {}
             }
             ctx.request_repaint();

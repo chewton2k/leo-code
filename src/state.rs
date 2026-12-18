@@ -513,6 +513,8 @@ pub struct State {
     #[serde(default)]
     pub procs: Vec<(u32, String)>,
     #[serde(default)]
+    pub reclaimed_worktrees: std::collections::HashMap<String, String>,
+    #[serde(default)]
     pub settings: Settings,
     /// Codex models as (id, display name), from the app-server's `model/list`; kept so the
     /// picker can show them without starting Codex.
@@ -545,6 +547,10 @@ pub struct Settings {
     /// Keep the Mac awake while any agent works.
     pub keep_awake: bool,
     pub auto_update: bool,
+    pub sidebar_width: Option<f32>,
+    pub changes_width: Option<f32>,
+    pub terminal_height: Option<f32>,
+    pub auto_clear_build_files: bool,
     /// Ask agents of both providers for short replies.
     pub terse_replies: bool,
     /// Agents keep going at turn end while their plan has open steps.
@@ -610,6 +616,10 @@ impl Default for Settings {
             notify: true,
             keep_awake: true,
             auto_update: true,
+            sidebar_width: None,
+            changes_width: None,
+            terminal_height: None,
+            auto_clear_build_files: true,
             terse_replies: true,
             auto_continue: true,
             idle_minutes: 10,

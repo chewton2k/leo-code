@@ -124,13 +124,7 @@ impl App {
     }
 
     pub(super) fn changes_panel(&mut self, ui: &mut Ui) {
-        let width = (ui.available_width() * 0.34).clamp(280.0, 380.0);
-        egui::Panel::right("changes")
-            .show_separator_line(false)
-            .exact_size(width)
-            .resizable(false)
-            .frame(Frame::new().fill(p().ground))
-            .show(ui, |ui| self.changes_content(ui));
+        ResizePanel::Changes.show(ui, self.core.clone(), Frame::new().fill(p().ground), |ui| self.changes_content(ui));
     }
 
     pub(super) fn changes_overlay(&mut self, ctx: &egui::Context, bottom: f32) {
@@ -278,6 +272,23 @@ impl App {
                                     .on_hover_text(&f.path);
                             });
                         });
+                    });
+                    let root = self.git_dir();
+                    resp.context_menu(|ui| {
+                        menu_rows(ui);
+                        if ui.button("Copy path").clicked() {
+                            ui.ctx().copy_text(f.path.clone());
+                            ui.close();
+                        }
+                        if let Some(root) = &root
+                            && ui.button("Show in Finder").clicked()
+                        {
+                            let path = format!("{root}/{}", f.path);
+                            std::thread::spawn(move || {
+                                let _ = std::process::Command::new("open").arg("-R").arg(path).status();
+                            });
+                            ui.close();
+                        }
                     });
                     if resp.clicked() && !self.expanded.remove(&key) {
                         self.expanded.insert(key.clone());
@@ -524,8 +535,11 @@ impl App {
         let was_hidden = self.show_agents && !self.show_settings;
         self.show_agents = false;
         self.show_terminal = was_hidden || !self.show_terminal;
-        if self.show_terminal && self.terminal.as_ref().is_some_and(|terminal| terminal.failed_to_start()) {
-            self.terminal = None;
+        if self.show_terminal {
+            self.terminal_wants_focus = true;
+            if self.terminal.as_ref().is_some_and(|terminal| terminal.failed_to_start()) {
+                self.terminal = None;
+            }
         }
     }
 
@@ -601,13 +615,13 @@ impl App {
         } else {
             self.terminal_job = None;
         }
-        let height = (ui.available_height() * 0.36).clamp(140.0, 300.0);
-        egui::Panel::bottom("terminal")
-            .show_separator_line(false)
-            .exact_size(height)
-            .resizable(false)
-            .frame(Frame::new().fill(p().ground).stroke(Stroke::new(1.0, p().line)).inner_margin(Margin::symmetric(16, 8)))
-            .show(ui, |ui| {
+        let frame = Frame::new().fill(p().ground).stroke(Stroke::new(1.0, p().line)).inner_margin(Margin::symmetric(16, 8));
+        ResizePanel::Terminal
+            .show(ui, self.core.clone(), frame, |ui| {
+                if ui.input(|i| i.pointer.any_pressed()) {
+                    let rect = ui.max_rect() + frame.total_margin();
+                    self.terminal_wants_focus = ui.ctx().rect_contains_pointer(ui.layer_id(), rect);
+                }
                 let short_path = tilde(&path, &std::env::var("HOME").unwrap_or_default());
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -624,6 +638,7 @@ impl App {
                     });
                 });
                 if let Some(t) = self.terminal.as_mut().filter(|t| t.cwd == path) {
+                    t.focused = self.terminal_wants_focus;
                     let mut command_failed = false;
                     if let Some(cmd) = self.terminal_cmd.take() {
                         if t.failed_to_start() {
