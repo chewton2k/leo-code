@@ -189,8 +189,8 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
 
 pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: Option<&str>) -> bool {
     let compact = tooltip.is_some();
-    let height = if compact { 24.0 } else { 32.0 };
-    let padding = if compact { 12.0 } else { 24.0 };
+    let height = if compact { ui.spacing().interact_size.y } else { 32.0 };
+    let padding = if compact { 16.0 } else { 24.0 };
     let galleys: Vec<_> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted)).collect();
     let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + padding).collect();
     let total = widths.iter().sum::<f32>() + 6.0;

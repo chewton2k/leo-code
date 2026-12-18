@@ -474,7 +474,10 @@ impl App {
                 // Ordinary typing can return to an unfocused draft without taking Escape from the app.
                 let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
                 let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
+                let preview_id = edit_id.with("md-preview");
+                let mut preview = ui.data(|d| d.get_temp::<bool>(preview_id)).unwrap_or(false);
                 if !terminal_focused && (self.focus_composer || typing && ui.memory(|m| m.focused().is_none())) {
+                    preview = false;
                     ui.memory_mut(|m| m.request_focus(edit_id));
                     self.focus_composer = false;
                 }
@@ -551,7 +554,24 @@ impl App {
                     .desired_width(f32::INFINITY);
                 let footer_height = 32.0;
                 let edit_height = (ui.available_height() - footer_height - ui.spacing().item_spacing.y).clamp(0.0, 168.0);
-                egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit));
+                if preview {
+                    let shown = egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if self.draft.trim().is_empty() {
+                            ui.label(RichText::new("Nothing to preview").font(writing(15.0)).color(p().faint));
+                        } else {
+                            let text = super::thread::hard_breaks(&expand_pastes(&self.draft, &self.pastes));
+                            super::thread::markdown(ui, &mut self.md, "draft-preview", &text, p().text, false);
+                        }
+                    });
+                    let back = ui.interact(shown.inner_rect, edit_id.with("md-back"), Sense::click()).on_hover_text("Click to keep editing");
+                    if back.clicked() {
+                        preview = false;
+                        self.focus_composer = true;
+                    }
+                } else {
+                    egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit));
+                }
                 self.dropped(ui, t, edit_id);
                 self.pasted(ui, t, edit_id);
                 shown = focused.then(|| self.menu(ui, &root, provider, edit_id)).flatten();
@@ -600,6 +620,13 @@ impl App {
                                 self.focus_composer = true;
                                 ui.ctx().request_repaint();
                             }
+                            let (tip, glyph) = if preview { ("Back to editing", icon::PENCIL_SIMPLE) } else { ("Preview Markdown", icon::EYE) };
+                            let toggle = ui.add_enabled(!self.draft.is_empty(), egui::Button::selectable(preview, ico(glyph)).min_size(egui::vec2(28.0, 28.0))).on_hover_text(tip);
+                            toggle.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, toggle.enabled(), preview, tip));
+                            if toggle.clicked() {
+                                preview = !preview;
+                                self.focus_composer = !preview;
+                            }
                             if let Some(t) = t {
                                 // The picker edits the draft's choice, so it borrows those fields for this thread and gives them back.
                                 let effort = t.effort.clone().filter(|e| t.provider.efforts().contains(&e.as_str())).unwrap_or_else(|| "high".into());
@@ -636,6 +663,7 @@ impl App {
                         });
                     });
                 });
+                ui.data_mut(|d| d.insert_temp(preview_id, preview && !self.draft.is_empty()));
             });
         let rect = frame.response.rect;
         if ui.input(|i| !i.raw.hovered_files.is_empty()) {
