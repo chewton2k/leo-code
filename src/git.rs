@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -276,18 +276,38 @@ pub fn commit(cwd: &str, message: &str, paths: &[String]) -> Result<String, Stri
     git(cwd, &["log", "-1", "--format=%h %s"]).map(|s| s.trim().to_string())
 }
 
+fn exclude_worktrees(path: &Path) -> std::io::Result<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut old = Vec::new();
+    match options.open(path) {
+        Ok(mut file) => {
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("expected a regular file"));
+            }
+            file.read_to_end(&mut old)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    if old.split(|&b| b == b'\n').any(|line| line == b".leo/" || line == b".leo/\r") {
+        return Ok(());
+    }
+    let mut file = options.append(true).create(true).open(path)?;
+    file.write_all(if old.is_empty() || old.ends_with(b"\n") { b".leo/\n" } else { b"\n.leo/\n" })
+}
+
 /// A new worktree on branch `leo/<name>` under `<repo>/.leo/worktrees/`; returns (path, branch).
 pub fn add_worktree(repo: &str, name: &str) -> Result<(String, String), String> {
     // Keep `.leo/` out of status without touching the tracked .gitignore.
     let exclude = git(repo, &["rev-parse", "--git-path", "info/exclude"]).map(|p| std::path::Path::new(repo).join(p.trim()))?;
-    let old = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if !old.lines().any(|l| l == ".leo/") {
-        if let Some(dir) = exclude.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let sep = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
-        std::fs::write(&exclude, format!("{old}{sep}.leo/\n")).map_err(|e| format!("could not update .git/info/exclude: {e}"))?;
-    }
+    exclude_worktrees(&exclude).map_err(|e| format!("could not update .git/info/exclude: {e}"))?;
     let path = format!("{}/.leo/worktrees/{name}", repo.trim_end_matches('/'));
     let branch = format!("leo/{name}");
     git(repo, &["worktree", "add", &path, "-b", &branch])?;
@@ -381,21 +401,21 @@ fn left(deadline: Instant) -> Duration {
 /// `cwd` when it is the top folder of a Git work tree; Git names paths relative to it.
 /// shortcut: a folder inside a larger repository gets no undo, since a restore would reach files outside it
 /// and threads elsewhere in that repository; limit snapshots to a pathspec if such projects need undo.
-fn toplevel(cwd: &str, deadline: Instant) -> Result<String, String> {
-    let prefix = git_timed(cwd, &["rev-parse", "--show-prefix"], left(deadline))?;
-    if !prefix.trim().is_empty() {
+fn toplevel(cwd: &str, deadline: Instant) -> Result<(String, PathBuf), String> {
+    let paths = git_timed(cwd, &["rev-parse", "--show-prefix", "--git-path", "index"], left(deadline))?;
+    let index = paths.strip_prefix('\n').and_then(|s| s.strip_suffix('\n'));
+    let Some(index) = index.filter(|s| !s.is_empty() && !s.contains('\n')) else {
         return Err("undo needs the folder to be the top of its Git repository".into());
-    }
-    Ok(cwd.to_string())
+    };
+    Ok((cwd.to_string(), Path::new(cwd).join(index)))
 }
 
 /// A tree of every tracked and every unignored file in `root`, built in `index`.
-fn write_tree(root: &str, index: &Path, deadline: Instant) -> Result<String, String> {
+fn write_tree(root: &str, real: &Path, index: &Path, deadline: Instant) -> Result<String, String> {
     let run = |args: &[&str]| git_timed_at(root, args, left(deadline), None, Some(index));
     // A copy of the person's index keeps tracked files that .gitignore matches and its stat cache, so
     // unchanged files are not hashed again; HEAD is the fallback.
-    let real = git_timed(root, &["rev-parse", "--git-path", "index"], left(deadline))?;
-    if std::fs::copy(Path::new(root).join(real.trim()), index).is_err() {
+    if std::fs::copy(real, index).is_err() {
         match git_timed(root, &["rev-parse", "--verify", "-q", "HEAD"], left(deadline)) {
             Ok(_) => {
                 run(&["read-tree", "HEAD"])?;
@@ -411,8 +431,8 @@ fn write_tree(root: &str, index: &Path, deadline: Instant) -> Result<String, Str
 /// The folder's files now as a Git tree id, for undo; the person's index is untouched.
 pub fn snapshot(cwd: &str, limit: Duration) -> Result<String, String> {
     let deadline = Instant::now() + limit;
-    let root = toplevel(cwd, deadline)?;
-    write_tree(&root, &TempIndex::new()?.file(), deadline)
+    let (root, real) = toplevel(cwd, deadline)?;
+    write_tree(&root, &real, &TempIndex::new()?.file(), deadline)
 }
 
 /// (tree, unix seconds it was taken) of a stored snapshot; old ones are a bare tree id.
@@ -544,7 +564,7 @@ fn tree_changes(root: &str, old: &str, new: &str, added: bool, deadline: Instant
 
 /// (root, index holding the current files, their tree), once `snap` is known to still exist.
 fn current(cwd: &str, snap: &str, deadline: Instant) -> Result<(String, TempIndex, String), String> {
-    let root = toplevel(cwd, deadline)?;
+    let (root, real) = toplevel(cwd, deadline)?;
     let snap = split_snap(snap).0;
     let gone = || "the snapshot for this message is gone from Git".to_string();
     if snap.is_empty() || !snap.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -552,7 +572,7 @@ fn current(cwd: &str, snap: &str, deadline: Instant) -> Result<(String, TempInde
     }
     git_timed(&root, &["cat-file", "-e", &format!("{snap}^{{tree}}")], left(deadline)).map_err(|_| gone())?;
     let index = TempIndex::new()?;
-    let now = write_tree(&root, &index.file(), deadline)?;
+    let now = write_tree(&root, &real, &index.file(), deadline)?;
     Ok((root, index, now))
 }
 
@@ -610,7 +630,7 @@ fn restore_checked(cwd: &str, snap: &str, key: &str, expected: Option<&str>) -> 
 /// Put the folder back to the files the newest undo replaced; the files before are kept at a new ref.
 /// Same return as `restore`.
 pub fn redo(cwd: &str, key: &str, expected: &str) -> Result<(usize, String, String), String> {
-    let root = toplevel(cwd, Instant::now() + ACTION_TIMEOUT)?;
+    let (root, _) = toplevel(cwd, Instant::now() + ACTION_TIMEOUT)?;
     let listing = git_timed(&root, &["for-each-ref", "--format=%(refname) %(objectname)", &format!("refs/leo/undo/{key}")], ACTION_TIMEOUT)?;
     restore_checked(cwd, &latest_undo(&listing, key).ok_or("nothing to redo")?, key, Some(expected))
 }
@@ -734,6 +754,24 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_uses_the_linked_worktree_index() {
+        let temp = TestDir::new();
+        let main = repo(&temp);
+        let cwd = main.to_str().unwrap();
+        initial_commit(cwd);
+        let linked = temp.0.join("linked checkout");
+        let path = linked.to_str().unwrap();
+        git(cwd, &["worktree", "add", "--detach", path, "HEAD"]).unwrap();
+        std::fs::write(linked.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(linked.join("tracked.log"), "staged").unwrap();
+        git(path, &["add", "-f", "tracked.log"]).unwrap();
+        std::fs::write(linked.join("tracked.log"), "edited").unwrap();
+        let tree = snapshot(path, READ_TIMEOUT).unwrap();
+        assert_eq!(git(path, &["show", &format!("{tree}:tracked.log")]).unwrap(), "edited");
+        assert_eq!(git(path, &["show", ":tracked.log"]).unwrap(), "staged");
+    }
+
+    #[test]
     fn undo_restores_files_and_leaves_ignored_files_and_the_index_alone() {
         let temp = TestDir::new();
         let dir = repo(&temp);
@@ -825,18 +863,38 @@ mod tests {
     }
 
     #[test]
+    fn parallel_worktree_setup_adds_one_rule_and_refuses_symlinks() {
+        let temp = TestDir::new();
+        let path = temp.0.join("info/exclude");
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| exclude_worktrees(&path).unwrap());
+            }
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b".leo/\n");
+        let link = temp.0.join("link");
+        std::fs::write(&path, b"keep").unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(exclude_worktrees(&link).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    }
+
+    #[test]
     fn worktree_add_and_remove() {
         let temp = TestDir::new();
         let dir = repo(&temp);
         let d = dir.to_str().unwrap();
         initial_commit(d);
+        let exclude = dir.join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, b"# \xff\nlocal.log").unwrap();
         let (path, branch) = add_worktree(d, "fox-1").unwrap();
         assert_eq!(branch, "leo/fox-1");
         assert!(std::path::Path::new(&path).join(".git").exists());
         std::fs::write(std::path::Path::new(&path).join("w.txt"), "x").unwrap();
         assert!(changes(d).unwrap().is_empty(), ".leo/ must not show in status");
         add_worktree(d, "fox-2").unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join(".git/info/exclude")).unwrap().matches(".leo/").count(), 1);
+        assert_eq!(std::fs::read(&exclude).unwrap(), b"# \xff\nlocal.log\n.leo/\n");
         assert!(add_worktree(d, "fox-1").is_err(), "branch already exists");
         remove_worktree(d, &path).unwrap();
         assert!(!std::path::Path::new(&path).exists());

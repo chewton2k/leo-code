@@ -2,7 +2,11 @@ use super::*;
 
 /// Opacity of a breathing mark: 0.45 to 1 and back, 1.6 s each way. Asks for repaints, so call it only while something is busy.
 pub fn breathe(ctx: &egui::Context) -> f32 {
-    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    if ctx.global_style().animation_time == 0.0 {
+        return 1.0;
+    }
+    // A 3.2 s fade reads smooth at 10 fps; 20 fps doubled the full-frame cost of every busy minute.
+    ctx.request_repaint_after(std::time::Duration::from_millis(100));
     let ph = (ctx.input(|i| i.time) as f32 % 3.2) / 1.6;
     0.45 + 0.55 * egui::emath::easing::sin_in_out(if ph < 1.0 { ph } else { 2.0 - ph })
 }
@@ -129,7 +133,18 @@ pub(super) fn clock(secs: i64) -> String {
 pub(super) const REVIEW_PROMPT: &str = "Review the uncommitted changes in this repository (run `git diff HEAD` and `git status`). List concrete bugs, risky changes and missing tests, most severe first, with file:line. Do not edit files.";
 
 pub(super) fn tag(s: &str) -> RichText {
-    RichText::new(s).font(mono(12.0)).color(p().faint)
+    RichText::new(s).font(medium(12.5)).color(p().muted)
+}
+
+pub(super) fn row_fill(ui: &Ui, resp: &egui::Response, selected: bool) -> Color32 {
+    let active = selected || resp.is_pointer_button_down_on();
+    let hover = resp.hovered() || resp.has_focus();
+    if ui.style().animation_time == 0.0 {
+        return if active { p().soft() } else if hover { p().wash } else { Color32::TRANSPARENT };
+    }
+    let wash = ui.ctx().animate_bool_responsive(resp.id.with("hover"), hover);
+    let selection = ui.ctx().animate_bool_responsive(resp.id.with("selection"), active);
+    p().wash.gamma_multiply(wash).lerp_to_gamma(p().soft(), selection)
 }
 
 /// A full-width 32px row; returns the click response.
@@ -137,8 +152,7 @@ pub(super) fn row(ui: &mut Ui, label: &str, selected: bool, indent: f32, content
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, resp.enabled(), selected, label));
-    let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
-    let bg = if selected || resp.is_pointer_button_down_on() { p().soft() } else { p().wash.gamma_multiply(hover) };
+    let bg = row_fill(ui, &resp, selected);
     ui.painter().rect_filled(rect, 8, bg);
     if resp.has_focus() {
         ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
@@ -157,7 +171,7 @@ pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
         *on = !*on;
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, resp.enabled(), *on, label));
-    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.24);
+    let t = if ui.style().animation_time == 0.0 { u8::from(*on) as f32 } else { ui.ctx().animate_bool(resp.id, *on) };
     let track = if *on { p().text } else { p().tint };
     ui.painter().rect_filled(rect, 11, track);
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
@@ -172,7 +186,19 @@ pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
 pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let galleys: Vec<_> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted)).collect();
     let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 24.0).collect();
-    let (track, resp) = ui.allocate_exact_size(egui::vec2(widths.iter().sum::<f32>() + 6.0, 32.0), Sense::hover());
+    let total = widths.iter().sum::<f32>() + 6.0;
+    if total > ui.available_width() {
+        let mut changed = false;
+        egui::ComboBox::from_id_salt(ui.next_auto_id())
+            .selected_text(options.iter().find(|(v, _)| v == value).map_or("Choose", |(_, label)| *label))
+            .show_ui(ui, |ui| {
+                for (v, label) in options {
+                    changed |= ui.selectable_value(value, v.clone(), *label).changed();
+                }
+            });
+        return changed;
+    }
+    let (track, resp) = ui.allocate_exact_size(egui::vec2(total, 32.0), Sense::hover());
     ui.painter().rect_filled(track, 10, p().tint);
     let mut changed = false;
     let mut x = track.left() + 3.0;
@@ -188,8 +214,12 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
         }
     }
     if let Some(sel) = options.iter().position(|(v, _)| *v == *value) {
-        let px = ui.ctx().animate_value_with_time(resp.id, segs[sel].left(), 0.24);
-        let pw = ui.ctx().animate_value_with_time(resp.id.with("w"), widths[sel], 0.24);
+        let (mut px, mut pw) = (segs[sel].left(), widths[sel]);
+        let duration = ui.style().animation_time;
+        if duration > 0.0 {
+            px = ui.ctx().animate_value_with_time(resp.id, px, duration);
+            pw = ui.ctx().animate_value_with_time(resp.id.with("w"), pw, duration);
+        }
         ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, 26.0)), 8, p().raised);
     }
     for (i, (v, label)) in options.iter().enumerate() {
@@ -206,6 +236,40 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_choices_do_not_cover_the_setting_description() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for width in [340.0, 540.0, 760.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 500.0))),
+                ..Default::default()
+            };
+            let mut label = egui::Rect::NOTHING;
+            let mut control = egui::Rect::NOTHING;
+            let _ = ctx.run_ui(input, |ui| {
+                setting(ui, true, |ui| {
+                    label = ui.add(egui::Label::new("A long settings description with enough text to wrap across multiple lines. ".repeat(2)).wrap()).rect;
+                }, |ui| {
+                    control = ui.scope(|ui| {
+                        choice(ui, &mut 1, &[(0, "Automatic"), (1, "Medium"), (2, "High"), (3, "Extra high"), (4, "Maximum")]);
+                    }).response.rect;
+                });
+            });
+            assert!(control.is_positive() && !label.intersects(control) && control.right() <= width + 1.0, "{width} {label:?} {control:?}");
+        }
+    }
+
+    #[test]
+    fn reduced_motion_disables_pulses_and_switches_back() {
+        let ctx = egui::Context::default();
+        crate::theme::follow_system(&ctx, "system", true);
+        assert_eq!(ctx.global_style().animation_time, 0.0);
+        assert_eq!(breathe(&ctx), 1.0);
+        crate::theme::follow_system(&ctx, "system", false);
+        assert!(ctx.global_style().animation_time > 0.0);
+    }
 
     #[test]
     fn compact_switches_precision_at_the_rounded_boundary() {
@@ -259,18 +323,18 @@ pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), righ
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
     }
     let width = ui.available_width();
-    let controls_width = 232.0;
+    let controls_width = 248.0;
     let controls_layout = Layout::right_to_left(Align::Center).with_main_wrap(true);
-    if width < 480.0 {
+    if width < 520.0 {
         ui.add_space(10.0);
-        ui.horizontal(lead);
-        ui.add_space(6.0);
+        ui.vertical(lead);
+        ui.add_space(10.0);
         ui.horizontal_wrapped(right);
         ui.add_space(10.0);
     } else {
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
-            ui.set_min_height(56.0);
-            let lead_width = width - controls_width;
+            let lead_width = width - controls_width - ui.spacing().item_spacing.x;
             centred(ui, lead_width, Layout::top_down(Align::Min), |ui| {
                 ui.horizontal(lead);
             });
@@ -279,6 +343,7 @@ pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), righ
                 ui.with_layout(controls_layout, right);
             });
         });
+        ui.add_space(12.0);
     }
 }
 
@@ -378,8 +443,8 @@ pub(super) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, O
 
 pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).color(p().page))
-        .fill(p().text)
-        .corner_radius(CornerRadius::same(6))
+        .fill(p().accent)
+        .corner_radius(CornerRadius::same(8))
         .min_size(egui::vec2(0.0, 28.0))
 }
 

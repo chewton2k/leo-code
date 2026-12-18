@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="196" viewBox="0 0 760 196" role="img" aria-label="Launch: Leo Code 110 MiB and 616 ms; T3 Code 924 MiB and 668 ms; Orca 698 MiB and 3,519 ms; Jcode 132 MiB and 847 ms" font-family="-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif">
+<rect width="760" height="196" rx="12" fill="#181715"/>
+<text x="28" y="40" font-size="15" font-weight="600" fill="#ededed">Memory after launch</text>
+<text x="360" y="40" font-size="12" font-weight="600" fill="#b4cfe7" text-anchor="end">1.2× less</text>
+<text x="28" y="58" font-size="12" fill="#9c988f">MiB, process-tree RSS</text>
+<text x="28" y="88" font-size="13" fill="#ededed" font-weight="600">Leo Code</text>
+<rect x="108" y="76" width="21.8" height="16" rx="3" fill="#b4cfe7"/>
+<text x="137.8" y="88" font-size="13" font-weight="600" fill="#b4cfe7">110 MiB</text>
+<text x="28" y="116" font-size="13" fill="#9c988f" font-weight="400">T3 Code</text>
+<rect x="108" y="104" width="182.0" height="16" rx="3" fill="#4a4844"/>
+<text x="298.0" y="116" font-size="13" font-weight="600" fill="#ededed">924 MiB</text>
+<text x="28" y="144" font-size="13" fill="#9c988f" font-weight="400">Orca</text>
+<rect x="108" y="132" width="137.5" height="16" rx="3" fill="#4a4844"/>
+<text x="253.5" y="144" font-size="13" font-weight="600" fill="#ededed">698 MiB</text>
+<text x="28" y="172" font-size="13" fill="#9c988f" font-weight="400">Jcode ¹</text>
+<rect x="108" y="160" width="26.1" height="16" rx="3" fill="#4a4844"/>
+<text x="142.1" y="172" font-size="13" font-weight="600" fill="#ededed">132 MiB</text>
+<text x="400" y="40" font-size="15" font-weight="600" fill="#ededed">Time to first window</text>
+<text x="732" y="40" font-size="12" font-weight="600" fill="#b4cfe7" text-anchor="end">fastest</text>
+<text x="400" y="58" font-size="12" fill="#9c988f">milliseconds</text>
+<text x="400" y="88" font-size="13" fill="#ededed" font-weight="600">Leo Code</text>
+<rect x="480" y="76" width="31.9" height="16" rx="3" fill="#b4cfe7"/>
+<text x="519.9" y="88" font-size="13" font-weight="600" fill="#b4cfe7">616 ms</text>
+<text x="400" y="116" font-size="13" fill="#9c988f" font-weight="400">T3 Code</text>
+<rect x="480" y="104" width="34.5" height="16" rx="3" fill="#4a4844"/>
+<text x="522.5" y="116" font-size="13" font-weight="600" fill="#ededed">668 ms</text>
+<text x="400" y="144" font-size="13" fill="#9c988f" font-weight="400">Orca</text>
+<rect x="480" y="132" width="182.0" height="16" rx="3" fill="#4a4844"/>
+<text x="670.0" y="144" font-size="13" font-weight="600" fill="#ededed">3,519 ms</text>
+<text x="400" y="172" font-size="13" fill="#9c988f" font-weight="400">Jcode ¹</text>
+<rect x="480" y="160" width="43.8" height="16" rx="3" fill="#4a4844"/>
+<text x="531.8" y="172" font-size="13" font-weight="600" fill="#ededed">847 ms</text>
+</svg>

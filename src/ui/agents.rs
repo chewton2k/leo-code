@@ -4,10 +4,27 @@ struct AgentRow {
     id: String,
     title: String,
     project: String,
-    project_name: String,
+    detail: String,
+    activity: String,
+    color: Color32,
     label: &'static str,
     last_active: i64,
     unread: bool,
+}
+
+fn activity(t: &Thread) -> String {
+    if t.worktree_pending {
+        return if t.busy() { "Preparing worktree" } else { "Worktree unavailable" }.into();
+    }
+    let step = t.harness.plan.iter().find(|s| s.status == StepStatus::Active);
+    let summary = match t.status {
+        Status::Failed => t.items.last().filter(|i| i.kind == Kind::Notice).map(|i| &i.text),
+        Status::WaitingApproval => t.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| &i.text),
+        Status::Running => step.map(|s| &s.text).or_else(|| t.items.last().filter(|i| i.kind == Kind::Tool && !i.done).map(|i| &i.text)),
+        Status::Idle if !t.last_turn_stopped && !t.harness.measuring => t.final_text.as_ref(),
+        _ => None,
+    };
+    summary.unwrap_or(&t.harness.task).chars().take(160).take_while(|&c| !matches!(c, '\n' | '\r')).collect()
 }
 
 fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow>; 3] {
@@ -26,11 +43,30 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
             Status::Idle if t.final_text.is_some() => (2, "Result ready"),
             Status::Idle => continue,
         };
+        let provider = match t.provider {
+            Provider::Claude => "Claude",
+            Provider::Codex => "Codex",
+        };
+        let mut detail = format!("{project_name} · {provider}");
+        if t.is_worker() {
+            detail.push_str(" worker");
+        }
+        if let Some((done, total)) = t.harness.progress() {
+            detail.push_str(&format!(" · {done}/{total} steps"));
+        }
+        if !t.queue.is_empty() {
+            detail.push_str(&format!(" · {} queued", t.queue.len()));
+        }
+        if t.context_tokens > 0 {
+            detail.push_str(&format!(" · {}% context", t.context_percent()));
+        }
         sections[section].push(AgentRow {
             id: t.id.clone(),
             title: t.title.clone(),
             project: t.project.clone(),
-            project_name: (*project_name).into(),
+            detail,
+            activity: activity(t),
+            color: status_color(t),
             label,
             last_active: t.last_active,
             unread: section == 2 && t.final_text.is_some() && t.turn > seen_turn.get(&t.id).copied().unwrap_or_default(),
@@ -61,31 +97,63 @@ impl App {
                 ui.label(RichText::new("Agent activity across your projects will appear here.").color(p().muted));
                 return;
             }
-            egui::ScrollArea::vertical().id_salt("agents-overview").auto_shrink(false).show(ui, |ui| {
-                for (name, rows) in ["Needs you", "Working", "Finished"].into_iter().zip(sections) {
-                    if rows.is_empty() {
+            let key = ui.make_persistent_id("agent-section");
+            let mut filter = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or_default();
+            let names = ["Needs you", "Working", "Finished"];
+            if filter > 0 && sections[filter - 1].is_empty() {
+                filter = 0;
+            }
+            if sections.iter().filter(|rows| !rows.is_empty()).count() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut filter, 0, "All");
+                    for (i, rows) in sections.iter().enumerate().filter(|(_, rows)| !rows.is_empty()) {
+                        ui.selectable_value(&mut filter, i + 1, format!("{}  {}", names[i], rows.len()));
+                    }
+                });
+                ui.add_space(8.0);
+            } else {
+                filter = 0;
+            }
+            ui.data_mut(|d| d.insert_temp(key, filter));
+            egui::ScrollArea::vertical().id_salt(("agents-overview", filter)).auto_shrink(false).show(ui, |ui| {
+                for (i, rows) in sections.into_iter().enumerate() {
+                    if rows.is_empty() || (filter > 0 && filter != i + 1) {
                         continue;
                     }
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(format!("{name} ({})", rows.len())).font(medium(14.0)).color(p().text));
+                    if filter == 0 {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(names[i]).font(medium(14.0)).color(p().text));
+                    }
                     for agent in rows {
-                        let detail = format!("{} · {}", agent.project_name, agent.label);
-                        let label = if agent.unread {
-                            format!("{}, {detail}, unread", agent.title)
-                        } else {
-                            format!("{}, {detail}", agent.title)
-                        };
-                        let response = ui.push_id(&agent.id, |ui| row(ui, &label, false, 0.0, |ui| {
-                            let detail_width = ui.available_width() * 0.45;
+                        let height = if agent.activity.is_empty() { 52.0 } else { 72.0 };
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
+                        if !ui.is_rect_visible(rect) {
+                            continue;
+                        }
+                        let response = ui.interact(rect, ui.id().with(("open-agent", &agent.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let label = format!("{}{}, {}, {}, {}", agent.title, if agent.unread { ", unread" } else { "" }, agent.label, agent.detail, agent.activity);
+                        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_str()));
+                        ui.painter().rect_filled(rect, 8, row_fill(ui, &response, false));
+                        if response.has_focus() {
+                            ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                        }
+                        let mut content = ui.new_child(egui::UiBuilder::new().id_salt(&agent.id).max_rect(rect.shrink2(egui::vec2(8.0, 5.0))));
+                        content.spacing_mut().item_spacing.y = 2.0;
+                        content.horizontal(|ui| {
+                            dot(ui, agent.color);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_sized([detail_width, 16.0], egui::Label::new(RichText::new(detail).size(12.0).color(p().muted)).truncate());
+                                ui.label(RichText::new(agent.label).size(12.0).color(p().muted));
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     let title = RichText::new(&agent.title).color(p().text);
                                     let title = if agent.unread { title.font(medium(14.0)) } else { title };
                                     ui.add(egui::Label::new(title).truncate());
                                 });
                             });
-                        })).inner;
+                        });
+                        if !agent.activity.is_empty() {
+                            content.add(egui::Label::new(RichText::new(&agent.activity).size(13.0).color(p().text)).truncate());
+                        }
+                        content.add(egui::Label::new(RichText::new(&agent.detail).size(12.0).color(p().muted)).truncate());
                         self.hot.entry("agent-first").or_insert(response.rect);
                         if response.on_hover_text(label).clicked() {
                             self.open_thread(agent.project, agent.id);
@@ -124,11 +192,25 @@ mod tests {
             ],
             ..State::default()
         };
+        st.threads[1].harness.plan = vec![
+            Step { text: "Read".into(), status: StepStatus::Done },
+            Step { text: "Build".into(), status: StepStatus::Active },
+        ];
+        st.threads[1].queue.push("Follow up".into());
+        st.threads[1].context_window = 100;
+        st.threads[1].context_tokens = 65;
         st.threads[2].last_turn_stopped = true;
         st.threads[5].archived = true;
         let [needs, working, finished] = agent_sections(&st, &HashMap::from([("stopped".into(), 1)]));
         assert_eq!(needs.iter().map(|r| (r.id.as_str(), r.project.as_str())).collect::<Vec<_>>(), [("approval", "two")]);
         assert_eq!(working.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["running"]);
+        assert_eq!(working[0].activity, "Build");
+        assert_eq!(working[0].detail, "one · Codex · 1/2 steps · 1 queued · 65% context");
+        assert_eq!(finished[0].activity, "result");
+        st.threads[1].worktree_pending = true;
+        assert_eq!(activity(&st.threads[1]), "Preparing worktree");
+        st.threads[1].status = Status::Failed;
+        assert_eq!(activity(&st.threads[1]), "Worktree unavailable");
         assert_eq!(finished.iter().map(|r| (r.label, r.unread)).collect::<Vec<_>>(), [("Result ready", true), ("Stopped", false)]);
     }
 }

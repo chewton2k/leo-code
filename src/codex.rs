@@ -44,7 +44,7 @@ pub struct Server {
     loaded: Mutex<HashSet<String>>,
     shell_hook: OnceLock<Value>,
     models: OnceLock<HashMap<&'static str, String>>,
-    pid: u32,
+    pub(crate) pid: u32,
     last_used: Mutex<std::time::Instant>,
     /// Codex thread id -> waiter for the end of a `thread/compact/start`.
     compacting: Mutex<HashMap<String, mpsc::Sender<Result<(), String>>>>,
@@ -295,7 +295,7 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
     config
 }
 
-fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, compact_at: Option<u64>, user_servers: &[String]) -> Value {
+fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String]) -> Value {
     let mut p = json!({
         "cwd": cwd,
         // Commands run in Codex's OS sandbox without asking; Codex asks only to leave the sandbox,
@@ -314,9 +314,6 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, comp
     p["config"]["permissions"] = json!({"leo": {"extends": if t.scout { ":read-only" } else { ":workspace" }, "filesystem": files}});
     if t.model != "default" {
         p["model"] = json!(t.model);
-    }
-    if let Some(at) = compact_at {
-        p["config"]["model_auto_compact_token_limit"] = json!(at);
     }
     p
 }
@@ -339,22 +336,25 @@ fn user_mcp_servers(srv: &Server, cwd: &str) -> Result<Vec<String>, String> {
 
 /// Start the shared server if needed and open the thread's Codex session in it.
 fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, Thread, String)>, String> {
-    let (t, cwd, compact_at) = {
+    let (t, cwd) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(number)) else { return Ok(None) };
         let cwd = thread_dir(&st, t);
         if cwd.is_empty() {
             return Err("project is gone".into());
         }
-        (t.summary(), cwd, st.settings.compact_at(t))
+        (t.summary(), cwd)
     };
     let srv = ensure(core, true)?;
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
         return Ok(None);
     }
-    let loaded = t.session.as_ref().is_some_and(|sid| srv.loaded.lock().unwrap().contains(sid));
-    let user_servers = if t.is_worker() && !loaded { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
-    let mut params = thread_params(&t, &cwd, core.mcp.get(), compact_at, &user_servers);
+    if let Some(sid) = t.session.as_ref().filter(|sid| srv.loaded.lock().unwrap().contains(*sid)).cloned() {
+        core.checkpoint(id);
+        return Ok(Some((srv, t, sid)));
+    }
+    let user_servers = if t.is_worker() { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
+    let mut params = thread_params(&t, &cwd, core.mcp.get(), &user_servers);
     set_reply_style(&mut params, core.lock().settings.terse_replies);
     if !t.scout
         && let Some(hook) = srv.shell_hook.get()
@@ -362,7 +362,6 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         params["config"]["hooks"] = hook.clone();
     }
     let codex_id = match &t.session {
-        Some(sid) if loaded => sid.clone(),
         Some(sid) => {
             params["threadId"] = json!(sid);
             match request_thread(core, &srv, "thread/resume", params.clone()) {
@@ -1431,6 +1430,33 @@ mod tests {
     }
 
     #[test]
+    fn loaded_worker_reuses_server_without_setup_requests() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, mut reader) = fake_server();
+        srv.models.get_or_init(HashMap::new);
+        srv.loaded.lock().unwrap().insert("warm".into());
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        core.edit(&id, |t| {
+            t.parent = Some("lead".into());
+            t.session = Some("warm".into());
+            t.turn = 2;
+            t.status = Status::Running;
+            t.usage.seen = [10, 4, 2];
+        });
+        assert!(open(&core, &id, 1).unwrap().is_none());
+        let (reused, _, session) = open(&core, &id, 2).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&reused, &srv));
+        assert_eq!(session, "warm");
+        assert_eq!(core.lock().thread(&id).unwrap().usage.seen, [10, 4, 2]);
+        core.codex.lock().unwrap().take();
+        drop((reused, srv));
+        let mut written = String::new();
+        reader.read_to_string(&mut written).unwrap();
+        assert!(written.is_empty());
+    }
+
+    #[test]
     fn turn_start_rechecks_local_turn_before_writing() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -1743,6 +1769,7 @@ mod tests {
             model: "default".into(),
             effort: None,
             cwd: None,
+            worktree_pending: false,
             tier: None,
             status: Status::Idle,
             session: None,
@@ -1758,7 +1785,6 @@ mod tests {
             context_tokens: 0,
             context_window: 0,
             context: Default::default(),
-            compact_floor: 0,
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
@@ -1985,10 +2011,10 @@ mod tests {
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(t.status == Status::Running && t.items.iter().any(|i| i.text.contains("read-only")));
-        assert_eq!(thread_params(t, "/tmp", None, None, &[])["config"]["permissions"]["leo"]["extends"], ":read-only");
+        assert_eq!(thread_params(t, "/tmp", None, &[])["config"]["permissions"]["leo"]["extends"], ":read-only");
         let mut plain = t.clone();
         plain.scout = false;
-        let p = thread_params(&plain, "/tmp", None, None, &[]);
+        let p = thread_params(&plain, "/tmp", None, &[]);
         assert_eq!(p["config"]["default_permissions"], "leo");
         assert_eq!(p["config"]["permissions"]["leo"]["extends"], ":workspace");
         assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".claude"], "read");
@@ -2018,12 +2044,11 @@ mod tests {
     }
 
     #[test]
-    fn auto_compact_limit_reaches_the_thread_config() {
+    fn provider_controls_auto_compaction() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let t = core.lock().thread(&id).unwrap().clone();
-        assert!(thread_params(&t, "/tmp", None, None, &[])["config"].get("model_auto_compact_token_limit").is_none());
-        assert_eq!(thread_params(&t, "/tmp", None, Some(136_000), &[])["config"]["model_auto_compact_token_limit"], 136_000);
+        assert!(thread_params(&t, "/tmp", None, &[])["config"].get("model_auto_compact_token_limit").is_none());
     }
 
     #[test]

@@ -21,6 +21,11 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - run: cargo test --locked -- --test-threads=2
+      - name: Verify thread switching, checkpoint recovery and workspace navigation
+        run: |
+          cargo build --locked --bin leo-code
+          LEO_SIZE=820x650 LEO_THEME=light cargo test --locked native_checkpoint_round_trip -- --ignored --test-threads=2
+          LEO_THEME=dark bash usertest/workspace.sh
 
   # An unsigned-for-release app per pull request, so UI changes can be clicked before merge.
   app:

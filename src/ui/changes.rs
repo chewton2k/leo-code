@@ -2,15 +2,26 @@ use super::*;
 
 impl App {
     /// The focused thread's own directory (an isolated worker's worktree), else the project path.
-    fn git_dir(&self) -> Option<String> {
+    pub(super) fn git_dir(&self) -> Option<String> {
         let st = self.core.lock();
-        let dir = self.thread.as_ref().and_then(|id| st.thread(id)).map(|t| thread_dir(&st, t)).filter(|d| !d.is_empty());
-        dir.or_else(|| self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.path.clone()))
+        if let Some(id) = &self.thread {
+            let t = st.thread(id)?;
+            return (!t.worktree_pending).then(|| thread_dir(&st, t)).filter(|dir| !dir.is_empty());
+        }
+        self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.path.clone())
     }
 
     pub(super) fn update_git(&mut self, ctx: &egui::Context) {
         let path = self.git_dir();
         if path != self.git_project || self.thread != self.git_thread {
+            let previous = notes_id(&self.git_project, &self.git_thread).with("commit");
+            let next = notes_id(&path, &self.thread).with("commit");
+            ctx.data_mut(|data| {
+                if !self.commit_msg.is_empty() {
+                    data.insert_temp(previous, std::mem::take(&mut self.commit_msg));
+                }
+                self.commit_msg = data.remove_temp::<String>(next).unwrap_or_default();
+            });
             self.git_project = path;
             self.git_thread = self.thread.clone();
             self.changes = None;
@@ -25,20 +36,34 @@ impl App {
             }
             self.changes_job = None;
         }
-        if let Some((path, message, result)) =
-            self.git_job.as_ref().and_then(|(path, msg, slot)| slot.lock().unwrap().take().map(|result| (path, msg, result)))
+        if let Some((path, owner, message, mut result)) =
+            self.git_job.as_ref().and_then(|(path, owner, msg, slot)| slot.lock().unwrap().take().map(|result| (path, *owner, msg, result)))
         {
-            if self.git_project.as_ref() == Some(path) {
-                if result.is_ok() && message.as_ref() == Some(&self.commit_msg) {
-                    self.commit_msg.clear();
+            if let (Err(error), Some(message)) = (&mut result, message) {
+                let mut restore = |draft: &mut String| {
+                    if draft.is_empty() {
+                        draft.clone_from(message);
+                    } else {
+                        error.push_str(&format!("\nUncommitted message: {message}"));
+                    }
+                };
+                if owner == notes_id(&self.git_project, &self.git_thread) {
+                    restore(&mut self.commit_msg);
+                } else {
+                    ctx.data_mut(|d| restore(d.get_temp_mut_or_default::<String>(owner.with("commit"))));
                 }
+            }
+            if self.git_project.as_ref() == Some(path) {
                 self.changes_at = None;
             }
-            self.git_note = Some((path.clone(), result));
+            self.git_note = Some((owner, result));
             self.git_job = None;
         }
 
-        if self.show_changes && !self.show_settings && self.git_project.is_some() && self.changes_job.is_none() && self.git_job.is_none() {
+        // Polling git spawns several processes; skip it while the window is in the background. A refresh is
+        // already due when focus returns.
+        let focused = ctx.input(|i| i.viewport().focused != Some(false));
+        if focused && self.show_changes && !self.show_settings && self.git_project.is_some() && self.changes_job.is_none() && self.git_job.is_none() {
             let interval = Duration::from_secs(2);
             let delay = self.changes_at.map_or(Duration::ZERO, |at| interval.saturating_sub(at.elapsed()));
             if delay.is_zero() {
@@ -79,11 +104,16 @@ impl App {
             && let Some(path) = self.git_project.clone()
         {
             let cwd = path.clone();
+            if message.is_some() {
+                self.commit_msg.clear();
+            }
+            self.git_note = None;
             let commit = message.clone();
             // Discard a refresh that started before this Git action.
             self.changes_at = None;
             self.git_job = Some((
                 path,
+                notes_id(&self.git_project, &self.git_thread),
                 message,
                 spawn_job(ctx, move || match commit {
                     Some(message) => crate::git::commit(&cwd, &message, &paths),
@@ -178,6 +208,18 @@ impl App {
                 });
             });
         });
+        if self.git_project.is_some() && self.git_thread == self.thread {
+            let focused = self.focused.take();
+            let thread = focused.as_ref().map(|(_, t)| t).filter(|t| {
+                Some(&t.id) == self.thread.as_ref() && t.loaded && !t.archived && !t.is_worker() && !t.worktree_pending
+            });
+            let history = thread.is_some_and(|t| self.review_tools(ui, t, store));
+            self.focused = focused;
+            if history {
+                self.changes = changes;
+                return;
+            }
+        }
         self.changes_footer(ui, files, committable);
 
         egui::ScrollArea::vertical().min_scrolled_height(0.0).auto_shrink(false).show(ui, |ui| {
@@ -185,6 +227,7 @@ impl App {
             if files.is_empty() {
                 let (text, color) = match &changes {
                     Some(Err(e)) => (e.as_str(), p().muted),
+                    None if self.git_project.is_none() && self.git_thread.is_some() => ("Worktree unavailable", p().muted),
                     None if self.changes_job.is_some() => ("Checking for changes…", p().faint),
                     _ if self.git_thread.is_some() => ("No changes in this thread", p().faint),
                     _ => ("No changes", p().faint),
@@ -248,6 +291,82 @@ impl App {
         self.changes = changes;
     }
 
+    fn review_tools(&mut self, ui: &mut Ui, t: &Thread, store: egui::Id) -> bool {
+        let open = store.with("checkpoints");
+        let mut expanded = ui.data(|d| d.get_temp::<bool>(open)).unwrap_or(false);
+        let (enabled, available) = {
+            let st = self.core.lock();
+            let Some(current) = st.thread(&t.id).filter(|t| !t.archived && !t.worktree_pending) else { return false };
+            (st.settings.prefs(current.provider).enabled, self.git_job.is_none() && !current.busy())
+        };
+        Frame::new().inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut expanded, false, "Files");
+                let checkpoints = ui.selectable_value(&mut expanded, true, "Checkpoints");
+                self.hot.insert("checkpoints", checkpoints.rect);
+                ui.data_mut(|d| d.insert_temp(open, expanded));
+                let review = ui.add_enabled(available && enabled, egui::Button::new("Review ▾").frame(false))
+                    .on_disabled_hover_text(if enabled { "Wait for the current operation to finish" } else { "Enable this provider in Settings" });
+                egui::Popup::menu(&review).show(|ui| {
+                    let last = crate::core::last_request(&t.items).is_some_and(|i| i.snapshot.is_some());
+                    for (label, scope) in [("Uncommitted changes", ""), ("Last turn", "last"), ("Current branch", "branch")] {
+                        if ui.add_enabled(enabled && available && (scope != "last" || last), egui::Button::new(label))
+                            .on_disabled_hover_text("No checkpoint for the last turn").clicked()
+                        {
+                            self.core.review(&t.id, scope);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            if !expanded {
+                return;
+            }
+            ui.add_space(10.0);
+            let snapshots = checkpoints(&t.items);
+            if snapshots.is_empty() {
+                ui.label(tag("No saved checkpoints in this thread"));
+                return;
+            }
+            let can_restore = available && self.core.can_undo(&t.id);
+            let hint = if can_restore {
+                "Undo affects all files in this folder, including edits made outside this thread."
+            } else {
+                "Wait for work in this folder to finish before restoring files."
+            };
+            ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(p().muted)).wrap());
+            let selection = open.with("selection");
+            let mut selected = ui.data(|d| d.get_temp::<String>(selection));
+            egui::ScrollArea::vertical().id_salt(open).max_height(128.0).show_rows(ui, 32.0, snapshots.len(), |ui, range| {
+                for index in range {
+                    let item = snapshots[index];
+                    let title = item.text.trim().lines().next().unwrap_or("Image attachment");
+                    let label = format!("{}  {}", snapshots.len() - index, title.chars().take(120).collect::<String>());
+                    let current = selected.as_ref() == Some(&item.id);
+                    let response = row(ui, &label, current, 0.0, |ui| {
+                        ui.add(egui::Label::new(label.as_str()).truncate());
+                    }).on_hover_text(label.as_str());
+                    if index == 0 {
+                        self.hot.insert("checkpoint-first", response.rect);
+                    }
+                    if response.clicked() {
+                        selected = Some(item.id.clone());
+                        ui.data_mut(|d| d.insert_temp(selection, item.id.clone()));
+                    }
+                }
+            });
+            if let Some(index) = snapshots.iter().position(|i| Some(&i.id) == selected.as_ref()) {
+                let item = snapshots[index];
+                ui.add_space(8.0);
+                ui.label(tag(&format!("Before prompt {}", snapshots.len() - index)));
+                ui.add_enabled_ui(can_restore, |ui| {
+                    ui.horizontal_wrapped(|ui| self.user_actions(ui, t, item, true));
+                });
+            }
+        });
+        expanded
+    }
+
     fn changes_footer(&mut self, ui: &mut Ui, files: &[FileChange], committable: &[String]) {
         let available = ui.available_rect_before_wrap();
         let margin = Margin::symmetric(16, 12);
@@ -260,23 +379,17 @@ impl App {
                 ui.painter().hline(available.x_range(), r.top() - f32::from(margin.top), Stroke::new(1.0, p().line));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.commit_msg)
+                        .id(notes_id(&self.git_project, &self.git_thread).with("commit-edit"))
                         .hint_text(RichText::new("Commit message").color(p().muted))
                         .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(12, 8)),
                 );
                 let store = notes_id(&self.git_project, &self.git_thread);
                 let notes = ui.data(|d| d.get_temp::<Vec<DiffNote>>(store)).unwrap_or_default();
-                let other = {
+                let (other, enabled) = {
                     let st = self.core.lock();
-                    let other = match self.thread.as_ref().and_then(|id| st.thread(id).map(|t| t.provider)) {
-                        Some(Provider::Codex) => Provider::Claude,
-                        _ => Provider::Codex,
-                    };
-                    // Same rule as delegation: a nearly spent or disabled Codex hands the review to Claude.
-                    let spent = st.codex_limits.as_ref().is_some_and(|l| {
-                        st.settings.codex_fallback > 0 && l.used_percent >= f64::from(st.settings.codex_fallback)
-                    });
-                    if other == Provider::Codex && (spent || !st.settings.codex.enabled) { Provider::Claude } else { other }
+                    let other = self.thread.as_ref().and_then(|id| st.thread(id)).map_or_else(|| st.settings.provider(), |t| t.provider);
+                    (other, st.settings.prefs(other).enabled)
                 };
                 if !notes.is_empty() {
                     let label = format!("Send {} comment{}", notes.len(), if notes.len() == 1 { "" } else { "s" });
@@ -296,22 +409,29 @@ impl App {
                 }
                 ui.horizontal_wrapped(|ui| {
                     let idle = self.git_job.is_none() && self.git_project.is_some();
-                    let label = format!("Commit {} file{}", committable.len(), if committable.len() == 1 { "" } else { "s" });
-                    let commit = ui.add_enabled(idle && !committable.is_empty(), primary_button(&label));
+                    let pending = self.git_job.as_ref().filter(|(_, owner, ..)| *owner == store).map(|(_, _, msg, _)| msg.is_some());
+                    let committing = pending == Some(true);
+                    let label = if committing {
+                        "Committing…".into()
+                    } else {
+                        format!("Commit {} file{}", committable.len(), if committable.len() == 1 { "" } else { "s" })
+                    };
+                    let commit = ui.add_enabled(idle && !committable.is_empty() && !self.commit_msg.trim().is_empty(), primary_button(&label));
                     self.hot.insert("commit", commit.rect);
                     if commit.clicked() {
                         self.start_git_action(ui.ctx(), Some(self.commit_msg.clone()), committable.to_vec());
                     }
-                    let pr = egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().muted), "Create PR"));
+                    let label = if pending == Some(false) { "Creating PR…" } else { "Create PR" };
+                    let pr = egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().muted), label));
                     if ui.add_enabled(idle, pr).clicked() {
                         self.start_git_action(ui.ctx(), None, vec![]);
                     }
                 });
                 let label = format!("Review with {}", if other == Provider::Codex { "Codex" } else { "Claude" });
                 let review = ui.add_enabled(
-                    !files.is_empty(),
+                    !files.is_empty() && enabled,
                     egui::Button::new((provider_logo(other, 14.0), label)).min_size(egui::vec2(ui.available_width(), 28.0)),
-                );
+                ).on_disabled_hover_text(if enabled { "No changes to review" } else { "Enable this provider in Settings" });
                 self.hot.insert("review", review.rect);
                 if review.clicked() {
                     let prompt = {
@@ -334,15 +454,15 @@ impl App {
                     };
                     self.send_to_focused_or_new(&prompt, other, false);
                 }
-                if let Some((path, note)) = &self.git_note
-                    && self.git_project.as_ref() == Some(path)
+                if let Some((owner, note)) = &self.git_note
+                    && *owner == store
                 {
                     let (text, color) = match note {
                         Ok(t) => (t.as_str(), p().muted),
                         Err(e) => (e.as_str(), p().danger),
                     };
                     egui::ScrollArea::vertical().max_height(88.0).min_scrolled_height(0.0).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
+                        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).selectable(true).wrap());
                     });
                 }
             },
@@ -355,6 +475,9 @@ impl App {
     /// Sends to the focused thread when `reuse`, otherwise (or with no focus) starts a new one on `provider`.
     fn send_to_focused_or_new(&mut self, text: &str, provider: Provider, reuse: bool) -> bool {
         if reuse && let Some(id) = self.thread.clone() {
+            if !self.provider_enabled() {
+                return false;
+            }
             if self.transcript_unloaded(&id) {
                 self.toast("Wait for the transcript to finish loading");
                 return false;
@@ -363,12 +486,20 @@ impl App {
             return true;
         }
         let Some(project) = self.project.clone() else { return false };
-        let model = match provider {
-            Provider::Claude => crate::mcp::route("medium", Some(Provider::Claude), "").expect("known tier").1.to_string(),
-            Provider::Codex => crate::codex::codex_model(&self.core, "mid"),
+        if !self.core.lock().settings.prefs(provider).enabled {
+            self.toast("Enable the review provider in Settings first.");
+            return false;
+        }
+        let (model, effort) = {
+            let st = self.core.lock();
+            if let Some(t) = self.thread.as_ref().and_then(|id| st.thread(id)).filter(|t| t.provider == provider) {
+                (t.model.clone(), t.effort.clone())
+            } else {
+                (st.settings.model.clone(), Some(st.settings.effort.clone()))
+            }
         };
         let id = self.core.new_thread(&project, provider, &model, None);
-        self.core.edit(&id, |t| t.effort = Some("medium".into()));
+        self.core.edit(&id, |t| t.effort = effort);
         // An explicit cwd makes the thread own the worktree and delete it with the thread.
         let project_path = self.project_path();
         let prompt = match self.git_project.as_deref().filter(|path| Some(*path) != project_path.as_deref()) {
@@ -399,6 +530,12 @@ impl App {
     }
 
     pub(super) fn reap_terminal(&mut self) -> bool {
+        if !self.parked_terminals.is_empty() {
+            let st = self.core.lock();
+            self.parked_terminals.retain(|path, shell| {
+                !shell.exited() && (st.projects.iter().any(|p| p.path == *path) || st.threads.iter().any(|t| t.cwd.as_ref() == Some(path)))
+            });
+        }
         let Some(terminal) = self.terminal.as_mut() else {
             return false;
         };
@@ -406,7 +543,7 @@ impl App {
             return false;
         }
         let terminal = self.terminal.take().unwrap();
-        let close = self.show_terminal && terminal.cwd == self.terminal_path();
+        let close = self.show_terminal && self.terminal_path().as_ref() == Some(&terminal.cwd);
         if close {
             let pending_command = self.terminal_cmd.take().is_some();
             if let Some(error) = terminal.startup_error() {
@@ -420,13 +557,34 @@ impl App {
         close
     }
 
-    fn terminal_path(&self) -> String {
-        self.project_path().unwrap_or_else(|| std::env::var("HOME").ok().filter(|home| !home.is_empty()).unwrap_or_else(|| "/".into()))
+    fn terminal_path(&self) -> Option<String> {
+        if self.project.is_some() || self.thread.is_some() {
+            return self.git_dir();
+        }
+        Some(std::env::var("HOME").ok().filter(|home| !home.is_empty()).unwrap_or_else(|| "/".into()))
     }
 
     pub(super) fn terminal_drawer(&mut self, ui: &mut Ui) {
         let path = self.terminal_path();
-        if self.terminal.as_ref().is_none_or(|t| t.cwd != path) {
+        if self.terminal.as_ref().is_some_and(|shell| Some(&shell.cwd) != path.as_ref())
+            && let Some(shell) = self.terminal.take()
+            && !shell.failed_to_start()
+        {
+            self.parked_terminals.insert(shell.cwd.clone(), shell);
+        }
+        let Some(path) = path else {
+            if self.terminal_cmd.take().is_some() {
+                self.toast("Select an available project before signing in or out.");
+            }
+            egui::Panel::bottom("terminal").show(ui, |ui| {
+                ui.label("Terminal unavailable until the worktree is ready.");
+            });
+            return;
+        };
+        if self.terminal.is_none() {
+            self.terminal = self.parked_terminals.remove(&path);
+        }
+        if self.terminal.is_none() {
             if self.terminal_job.as_ref().is_none_or(|(cwd, _)| cwd != &path) {
                 let ctx = ui.ctx().clone();
                 let cwd = path.clone();
@@ -511,6 +669,12 @@ struct DiffDraft {
     idx: usize,
     note: String,
     fresh: bool,
+}
+
+fn checkpoints(items: &[Item]) -> Vec<&Item> {
+    items.iter().rev().filter(|item| {
+        item.kind == Kind::User && item.snapshot.is_some() && item.detail != crate::core::STEER_DETAIL && item.detail != crate::core::AUTO_DETAIL
+    }).collect()
 }
 
 fn folded(ui: &Ui, store: egui::Id, dir: &str) -> bool {
@@ -634,6 +798,152 @@ fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_drafts_follow_the_selected_thread() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let a = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let b = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let ctx = egui::Context::default();
+        app.open_thread(project.clone(), a.clone());
+        app.update_git(&ctx);
+        app.commit_msg = "Only for A".into();
+        app.open_thread(project.clone(), b);
+        app.update_git(&ctx);
+        assert!(app.commit_msg.is_empty());
+        app.open_thread(project, a);
+        app.update_git(&ctx);
+        assert_eq!(app.commit_msg, "Only for A");
+    }
+
+    #[test]
+    fn failed_commit_restores_only_its_own_draft_and_preserves_new_typing() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let a = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let b = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let ctx = egui::Context::default();
+        for next in ["", "New message"] {
+            app.open_thread(project.clone(), a.clone());
+            app.update_git(&ctx);
+            app.commit_msg = "Keep me".into();
+            app.start_git_action(&ctx, Some(app.commit_msg.clone()), vec![]);
+            assert!(app.commit_msg.is_empty());
+            app.commit_msg = next.into();
+            app.open_thread(project.clone(), b.clone());
+            let until = Instant::now() + Duration::from_secs(3);
+            while app.git_job.is_some() && Instant::now() < until {
+                app.update_git(&ctx);
+                std::thread::yield_now();
+            }
+            assert!(app.git_job.is_none());
+            assert!(app.commit_msg.is_empty());
+            app.open_thread(project.clone(), a.clone());
+            app.update_git(&ctx);
+            assert_eq!(app.commit_msg, if next.is_empty() { "Keep me" } else { next });
+            if !next.is_empty() {
+                assert!(app.git_note.as_ref().unwrap().1.as_ref().unwrap_err().contains("Keep me"));
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_provider_does_not_consume_review_comments() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.open_thread(project, id);
+        app.core.update(|st| st.settings.codex.enabled = false);
+        assert!(!app.send_to_focused_or_new("comment", Provider::Claude, true));
+        assert!(!app.send_to_focused_or_new("review", Provider::Codex, false));
+        assert_eq!(app.core.lock().threads.len(), 1);
+    }
+
+    #[test]
+    fn opening_an_agent_reveals_its_saved_checkpoints() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.core.edit(&id, |t| {
+            t.status = Status::Running;
+            let mut prompt = Item::new(Kind::User, "inspect the workspace");
+            prompt.snapshot = Some("tree@123".into());
+            t.items.push(prompt);
+        });
+        app.toggle_agents();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let frame = |app: &mut App, events| {
+            app.hot.clear();
+            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                if app.show_agents {
+                    app.agents_page(ui);
+                } else {
+                    let thread = app.core.lock().thread(app.thread.as_ref().unwrap()).unwrap().clone();
+                    app.review_tools(ui, &thread, ui.id());
+                }
+            });
+        };
+        for target in ["agent-first", "checkpoints", "checkpoint-first"] {
+            frame(&mut app, vec![]);
+            let pos = app.hot[target].center();
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                frame(&mut app, vec![egui::Event::PointerMoved(pos), button]);
+            }
+        }
+        assert_eq!(app.thread, Some(id));
+        assert!(!app.show_agents && app.draft.is_empty());
+    }
+
+    #[test]
+    fn checkpoints_only_offer_saved_user_turns_newest_first() {
+        let mut first = Item::new(Kind::User, "first");
+        first.snapshot = Some("tree@123".into());
+        let mut steer = first.clone();
+        steer.detail = crate::core::STEER_DETAIL.into();
+        let mut automatic = first.clone();
+        automatic.detail = crate::core::AUTO_DETAIL.into();
+        let mut notice = first.clone();
+        notice.kind = Kind::Notice;
+        let mut last = Item::new(Kind::User, "last");
+        last.snapshot = Some("tree@456".into());
+        let items = [first, steer, automatic, notice, Item::new(Kind::User, "unsaved"), last];
+        assert_eq!(checkpoints(&items).iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["last", "first"]);
+        assert!(checkpoints(&[]).is_empty());
+    }
+
+    #[test]
+    fn terminal_and_changes_follow_the_selected_worktree() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.open_thread(project, id.clone());
+        app.core.edit(&id, |t| t.cwd = Some("/repo/.leo/worktrees/fox".into()));
+        assert_eq!(app.terminal_path().as_deref(), Some("/repo/.leo/worktrees/fox"));
+        assert_eq!(app.git_dir(), app.terminal_path());
+        app.core.edit(&id, |t| {
+            t.cwd = None;
+            t.worktree_pending = true;
+        });
+        assert!(app.git_dir().is_none() && app.terminal_path().is_none());
+    }
 
     #[test]
     fn worker_publishes_before_repainting() {

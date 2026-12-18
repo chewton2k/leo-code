@@ -1,5 +1,10 @@
 /target
-/docs/
+/docs/*
+!/docs/data-privacy.md
+!/docs/orchestration.md
+!/docs/safety-gate.md
+!/docs/testing.md
+!/docs/token-saving.md
 /reports/
 /research_notes/
 /report.md

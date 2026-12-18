@@ -84,7 +84,7 @@ pub enum Kind {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
     pub kind: Kind,
@@ -189,6 +189,8 @@ pub struct Project {
 pub struct Usage {
     /// Input tokens excluding cache reads.
     pub input: u64,
+    #[serde(default)]
+    pub claude_cache_writes: u64,
     pub cached: u64,
     pub output: u64,
     pub turns: u64,
@@ -323,6 +325,8 @@ pub struct Thread {
     /// Working directory override (an isolated worker's git worktree); the project path when unset.
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub worktree_pending: bool,
     /// Delegation tier this worker was started at, if any.
     #[serde(default)]
     pub tier: Option<String>,
@@ -359,9 +363,6 @@ pub struct Thread {
     pub context_window: u64,
     #[serde(default)]
     pub context: AgentContext,
-    /// Context left right after the last compaction, so a large base prompt doesn't compact every turn.
-    #[serde(default)]
-    pub compact_floor: u64,
     /// Files this thread edited, project-relative where possible; Bash writes are not seen.
     #[serde(default)]
     pub touched_paths: Vec<String>,
@@ -411,7 +412,6 @@ impl Thread {
         self.context.collapses.clear();
         self.context.rebuilding = 0;
         self.context_tokens = 0;
-        self.compact_floor = 0;
     }
 
     /// Queue a message with its images, keeping `queue_images` aligned with `queue`.
@@ -437,8 +437,29 @@ impl Thread {
     pub(crate) fn active_turn(&self, turn: u64) -> bool {
         self.turn == turn && self.busy()
     }
-    /// Everything but the transcript, for lists drawn every frame.
+    /// Makes `out` equal to this thread, copying again only the items that differ. The UI keeps a copy of the
+    /// open thread and refreshes it on every streamed delta, when usually just the last item changed.
+    pub fn copy_into(&mut self, out: &mut Thread) {
+        let items = std::mem::take(&mut self.items);
+        let mut copied = std::mem::take(&mut out.items);
+        *out = self.clone();
+        self.items = items;
+        copied.truncate(self.items.len());
+        for (i, item) in self.items.iter().enumerate() {
+            match copied.get_mut(i) {
+                Some(old) if old == item => {}
+                Some(old) => old.clone_from(item),
+                None => copied.push(item.clone()),
+            }
+        }
+        out.items = copied;
+    }
+    /// Everything but the transcript, for the provider adapters.
     pub fn summary(&self) -> Thread {
+        Thread { touched_paths: self.touched_paths.iter().take(50).cloned().collect(), ..self.list_entry() }
+    }
+    /// The summary without touched paths, for lists drawn every frame.
+    pub fn list_entry(&self) -> Thread {
         Thread {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -449,6 +470,7 @@ impl Thread {
             model: self.model.clone(),
             effort: self.effort.clone(),
             cwd: self.cwd.clone(),
+            worktree_pending: self.worktree_pending,
             tier: self.tier.clone(),
             status: self.status,
             session: self.session.clone(),
@@ -464,8 +486,7 @@ impl Thread {
             context_tokens: self.context_tokens,
             context_window: self.context_window,
             context: Default::default(),
-            compact_floor: self.compact_floor,
-            touched_paths: self.touched_paths.iter().take(50).cloned().collect(),
+            touched_paths: Vec::new(),
             change_trees: Default::default(),
             scout: self.scout,
             routed_note: self.routed_note.clone(),
@@ -518,6 +539,7 @@ pub struct Settings {
     pub effort: String,
     /// "system", "light" or "dark".
     pub theme: String,
+    pub reduce_motion: bool,
     /// System notification when an agent finishes or needs you while leo is in the background.
     pub notify: bool,
     /// Keep the Mac awake while any agent works.
@@ -529,27 +551,16 @@ pub struct Settings {
     pub auto_continue: bool,
     /// Close idle agent processes after this many minutes; their next message resumes them.
     pub idle_minutes: u64,
-    /// Most workers one thread may run at once.
-    pub max_workers: usize,
-    /// Codex plan percentage at which small and medium work moves to Claude; 0 never moves it.
-    pub codex_fallback: u8,
+    pub task_routing: bool,
     /// Plan percentage at which to warn once per window; 0 never warns.
     pub usage_warn: u8,
     pub claude: ProviderPrefs,
     pub codex: ProviderPrefs,
     /// Lead Claude threads ask for the 1-hour prompt cache instead of 5 minutes.
     pub lead_cache_1h: bool,
-    /// Compact a long thread whose prompt cache went cold before sending to it.
-    pub compact_cold: bool,
     pub agent_context: bool,
     /// Agents may take screenshots and post clicks and keys through leo_run.
     pub computer_use: bool,
-    /// Context size at which a cold thread is compacted first.
-    pub compact_tokens: u64,
-    /// Share of the model's context window at which a thread compacts; 0 never does.
-    pub auto_compact_pct: u8,
-    /// Whether workers auto-compact too.
-    pub auto_compact_workers: bool,
     /// Most provider processes leo runs at once; further delegations wait.
     pub max_procs: usize,
     /// Nothing waits for a person: hard checks block, every other ask runs.
@@ -595,24 +606,20 @@ impl Default for Settings {
             model: "claude-opus-5-5".into(),
             effort: "high".into(),
             theme: "system".into(),
+            reduce_motion: false,
             notify: true,
             keep_awake: true,
             auto_update: true,
             terse_replies: true,
             auto_continue: true,
             idle_minutes: 10,
-            max_workers: 4,
-            codex_fallback: 90,
+            task_routing: false,
             usage_warn: 90,
             claude: ProviderPrefs::default(),
             codex: ProviderPrefs::default(),
             lead_cache_1h: true,
-            compact_cold: true,
             agent_context: true,
             computer_use: false,
-            compact_tokens: 100_000,
-            auto_compact_pct: 0,
-            auto_compact_workers: true,
             max_procs: 10,
             autonomous: true,
             profiles: vec![],
@@ -631,14 +638,6 @@ pub fn context_window(provider: Provider, model: &str) -> u64 {
 }
 
 impl Settings {
-    /// Token count at which `t` should auto-compact; `None` when off, or for a worker with workers excluded.
-    pub fn compact_at(&self, t: &Thread) -> Option<u64> {
-        let window = t.effective_context_window();
-        // After a compaction, wait for another tenth of the window before compacting again.
-        (self.auto_compact_pct > 0 && (self.auto_compact_workers || !t.is_worker()))
-            .then(|| (window * u64::from(self.auto_compact_pct) / 100).max(t.compact_floor + window / 10))
-    }
-
     pub fn provider(&self) -> Provider {
         if self.model.starts_with("claude") { Provider::Claude } else { Provider::Codex }
     }
@@ -676,6 +675,7 @@ impl State {
         let mut sum = Usage::default();
         for t in std::iter::once(thread.to_string()).chain(self.descendants(thread)).filter_map(|id| self.thread(&id)) {
             sum.input = sum.input.saturating_add(t.usage.input);
+            sum.claude_cache_writes = sum.claude_cache_writes.saturating_add(t.usage.claude_cache_writes);
             sum.cached = sum.cached.saturating_add(t.usage.cached);
             sum.output = sum.output.saturating_add(t.usage.output);
             sum.turns = sum.turns.saturating_add(t.usage.turns);
@@ -772,6 +772,56 @@ pub fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    fn long_thread(n: usize) -> Thread {
+        let mut t: Thread = serde_json::from_value(serde_json::json!({"id": "t", "name": "🐙 octopus", "project": "p", "parent": null,
+            "title": "Long", "provider": "claude", "model": "default", "effort": null, "status": "Running", "session": null, "depth": 0,
+            "final_text": null, "usage": {"input": 0, "cached": 0, "output": 0, "turns": 0}})).unwrap();
+        t.items = (0..n).map(|i| Item {
+            id: i.to_string(), kind: if i % 2 == 0 { Kind::User } else { Kind::Assistant },
+            text: format!("Reply {i}.\n\n- one `x_{i}`\n- two\n\n```rust\nfn f{i}() {{}}\n```"), detail: "d".repeat(200), done: true,
+            attachments: vec![], approval_generation: None, promoted_turn: None, snapshot: None, diff: String::new(),
+        }).collect();
+        t
+    }
+
+    #[test]
+    fn copy_into_matches_a_full_clone_after_any_edit() {
+        let mut live = long_thread(6);
+        let mut copy = live.clone();
+        live.items[5].text.push_str(" streamed");
+        live.items[1].kind = Kind::Approval { request: "r".into(), answer: Some(true) };
+        live.items.push(Item { id: "new".into(), ..live.items[0].clone() });
+        live.title = "Renamed".into();
+        live.copy_into(&mut copy);
+        assert_eq!(copy.items, live.items);
+        assert_eq!(copy.title, "Renamed");
+        live.items.truncate(2);
+        live.copy_into(&mut copy);
+        assert_eq!(copy.items, live.items);
+        assert_eq!(live.items.len(), 2, "the live thread keeps its items");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_open_thread_refresh() {
+        let mut live = long_thread(3000);
+        let mut copy = live.clone();
+        let runs = 200;
+        let start = std::time::Instant::now();
+        for i in 0..runs {
+            live.items[2999].text.push_str(&i.to_string());
+            copy = std::hint::black_box(live.clone());
+        }
+        let clone = start.elapsed() / runs;
+        let start = std::time::Instant::now();
+        for i in 0..runs {
+            live.items[2999].text.push_str(&i.to_string());
+            live.copy_into(&mut copy);
+        }
+        let incremental = start.elapsed() / runs;
+        println!("BENCH refresh 3000-item thread after one delta: full clone {clone:?}, copy_into {incremental:?}");
+    }
+
     #[test]
     fn names_are_unique_per_project() {
         let mut st = State::default();
@@ -788,6 +838,7 @@ mod tests {
                 model: "default".into(),
                 effort: None,
                 cwd: None,
+                worktree_pending: false,
                 tier: None,
                 status: Status::Idle,
                 session: None,
@@ -803,7 +854,6 @@ mod tests {
                 context_tokens: 0,
                 context_window: 0,
                 context: Default::default(),
-                compact_floor: 0,
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
@@ -835,13 +885,14 @@ mod tests {
                 model: "default".into(),
                 effort: None,
                 cwd: None,
+                worktree_pending: false,
                 tier: None,
                 status: Status::Idle,
                 session: None,
                 depth: 0,
                 final_text: None,
                 last_turn_stopped: false,
-                usage: Usage { input: n, cached: n * 2, output: n * 3, turns: 1, ..Default::default() },
+                usage: Usage { input: n, claude_cache_writes: n - 1, cached: n * 2, output: n * 3, turns: 1, ..Default::default() },
                 turn: 0,
                 archived: false,
                 queue: vec![],
@@ -850,7 +901,6 @@ mod tests {
                 context_tokens: 0,
                 context_window: 0,
                 context: Default::default(),
-                compact_floor: 0,
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
@@ -866,6 +916,7 @@ mod tests {
             });
         }
         let u = st.usage_with_workers("lead");
+        assert_eq!(u.claude_cache_writes, 108);
         assert_eq!((u.input, u.cached, u.output, u.turns), (111, 222, 333, 3));
         assert_eq!(st.usage_with_workers("w2").input, 100);
         assert_eq!(st.usage_with_workers("gone").input, 0);

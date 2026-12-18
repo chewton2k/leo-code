@@ -29,6 +29,7 @@ pub(super) struct Diag {
     rss_kb: Arc<Mutex<Option<u64>>>,
     at: Option<Instant>,
     dts: std::collections::VecDeque<f32>,
+    ui_times: std::collections::VecDeque<Duration>,
     copy: Option<Job<String>>,
 }
 
@@ -57,6 +58,19 @@ impl Diag {
         }
     }
 
+    pub(super) fn record_ui(&mut self, elapsed: Duration) {
+        if self.ui_times.len() == 120 {
+            self.ui_times.pop_front();
+        }
+        self.ui_times.push_back(elapsed);
+    }
+
+    fn ui_p95(&self) -> Option<Duration> {
+        let mut samples = self.ui_times.iter().copied().collect::<Vec<_>>();
+        samples.sort_unstable();
+        samples.get((samples.len() * 95).div_ceil(100).checked_sub(1)?).copied()
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         let every = Duration::from_secs(5);
         let left = self.at.map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()));
@@ -68,7 +82,11 @@ impl Diag {
         let (slot, ctx) = (self.rss_kb.clone(), ctx.clone());
         std::thread::spawn(move || {
             MACOS.get_or_init(|| run_text("sw_vers", &["-productVersion"]));
-            *slot.lock().unwrap() = run_text("ps", &["-o", "rss=", "-p", &std::process::id().to_string()]).parse().ok();
+            #[cfg(target_os = "macos")]
+            let rss = crate::mac::process_info(std::process::id()).map(|info| info.ptinfo.pti_resident_size / 1024);
+            #[cfg(not(target_os = "macos"))]
+            let rss = run_text("ps", &["-o", "rss=", "-p", &std::process::id().to_string()]).parse().ok();
+            *slot.lock().unwrap() = rss;
             ctx.request_repaint();
         });
     }
@@ -112,9 +130,7 @@ fn cli(program: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String
     Some((out.status.success(), text))
 }
 
-pub(super) fn check_providers(slot: &Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>, ctx: &egui::Context) {
-    check_provider_paths(slot, ctx, [String::new(), String::new()]);
-}
+pub(super) type ProviderChecks = Arc<Mutex<Option<[ProviderInfo; 2]>>>;
 
 const PROVIDERS: [(Provider, &str); 2] = [(Provider::Claude, "Claude Code"), (Provider::Codex, "Codex")];
 
@@ -125,7 +141,7 @@ fn override_binary(path: &str) -> Option<PathBuf> {
     Some(binary)
 }
 
-fn check_provider_paths(slot: &Arc<Mutex<Option<[ProviderInfo; 2]>>>, ctx: &egui::Context, [claude, codex]: [String; 2]) {
+fn check_provider_paths(slot: &ProviderChecks, ctx: &egui::Context, [claude, codex]: [String; 2]) {
     let slot = slot.clone();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
@@ -278,7 +294,20 @@ fn auth_command(binary: &Path, args: &str) -> String {
 }
 
 impl App {
+    fn provider_checks(&mut self, ctx: &egui::Context) -> ProviderChecks {
+        self.providers.get_or_insert_with(|| {
+            let slot = Arc::default();
+            let paths = {
+                let st = self.core.lock();
+                [st.settings.claude.path.clone(), st.settings.codex.path.clone()]
+            };
+            check_provider_paths(&slot, ctx, paths);
+            slot
+        }).clone()
+    }
+
     fn providers_page(&mut self, ui: &mut Ui) {
+        let providers = self.provider_checks(ui.ctx());
         let ctx = ui.ctx();
         let hook = egui::Id::new("provider-cli-path-hook");
         if !ctx.data(|d| d.get_temp::<bool>(hook).unwrap_or(false)) {
@@ -299,7 +328,7 @@ impl App {
             (st.settings.clone(), st.codex_models.clone())
         };
         let mut next = saved.clone();
-        let info = self.providers.lock().unwrap().clone();
+        let info = providers.lock().unwrap().clone();
         let needs_refresh = info.as_ref().is_some_and(|info| info[0].path != saved.claude.path || info[1].path != saved.codex.path);
         for (i, (provider, name)) in PROVIDERS.into_iter().enumerate() {
             let (prefs, other_enabled) = match provider {
@@ -413,8 +442,8 @@ impl App {
         }
         let check_again = ui.add_enabled(info.is_some(), egui::Button::new("Check again")).clicked();
         if needs_refresh || check_again {
-            *self.providers.lock().unwrap() = None;
-            check_provider_paths(&self.providers, ui.ctx(), [saved.claude.path, saved.codex.path]);
+            *providers.lock().unwrap() = None;
+            check_provider_paths(&providers, ui.ctx(), [saved.claude.path, saved.codex.path]);
         }
         if saved.codex.enabled && codex_models.is_empty() && (!self.models_requested || check_again) {
             self.models_requested = true;
@@ -427,23 +456,26 @@ impl App {
         struct Runs {
             slot: Arc<Mutex<Option<Vec<serde_json::Value>>>>,
             rows: Vec<serde_json::Value>,
-            at: Option<Instant>,
+            /// Worker turns started and workers idle when the logs were last read: rows are only added when a turn ends.
+            read_at: Option<(usize, u64, usize)>,
         }
         let id = egui::Id::new("recent-worker-runs");
         let mut runs = ui.data(|d| d.get_temp::<Runs>(id)).unwrap_or_default();
         if let Some(rows) = runs.slot.lock().unwrap().take() {
             runs.rows = rows;
         }
-        let left = runs.at.map_or(Duration::ZERO, |at| Duration::from_secs(10).saturating_sub(at.elapsed()));
-        if left.is_zero() {
-            runs.at = Some(Instant::now());
+        let turns = {
+            let st = self.core.lock();
+            let workers = st.threads.iter().filter(|t| t.is_worker());
+            (workers.clone().count(), workers.clone().map(|t| t.turn).sum::<u64>(), workers.filter(|t| !t.busy()).count())
+        };
+        if runs.read_at != Some(turns) {
+            runs.read_at = Some(turns);
             let (core, slot, ctx) = (self.core.clone(), runs.slot.clone(), ui.ctx().clone());
             std::thread::spawn(move || {
                 *slot.lock().unwrap() = Some(core.recent_runs(12));
                 ctx.request_repaint();
             });
-        } else {
-            ui.request_repaint_after(left);
         }
         let rows: Vec<_> = {
             let st = self.core.lock();
@@ -488,6 +520,7 @@ impl App {
     }
 
     fn diagnostics(&mut self, ui: &mut Ui, dir: &Path) {
+        let providers = self.provider_checks(ui.ctx());
         self.diag.poll(ui.ctx());
         let (total, loaded, running) = {
             let st = self.core.lock();
@@ -505,7 +538,8 @@ impl App {
             ("Memory", memory),
             ("Threads", format!("{total} total · {loaded} loaded · {running} running")),
             ("Agent processes", format!("{claude} Claude · Codex server {}", if codex { "up" } else { "down" })),
-            ("Frame time", frame),
+            ("Frame interval", frame),
+            ("UI pass · p95", self.diag.ui_p95().map_or_else(|| "Measuring".into(), |d| format!("{:.2} ms", d.as_secs_f64() * 1000.0))),
         ];
         let mut copy = false;
         section(ui, "Diagnostics", |ui| {
@@ -524,7 +558,7 @@ impl App {
                 text += &format!("{label}: {value}\n");
             }
             text += &format!("Data folder: {}\n", dir.display());
-            let info = self.providers.lock().unwrap().clone();
+            let info = providers.lock().unwrap().clone();
             for (i, (_, name)) in PROVIDERS.into_iter().enumerate() {
                 let note = match info.as_ref().map(|info| &info[i]) {
                     None => "checking".to_string(),
@@ -571,7 +605,9 @@ impl App {
                         true,
                         |ui| label_with_note(ui, "Model and effort", "Each thread keeps its own; this is where new ones start"),
                         |ui| {
-                            ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| self.model_picker(ui));
+                            // The controls cell lays out right to left, so the effort chip goes first to land on the right.
+                            self.effort_chip(ui);
+                            self.model_chip(ui);
                         },
                     );
                 });
@@ -601,6 +637,13 @@ impl App {
                             }
                         },
                     );
+                    setting(ui, false, |ui| label_with_note(ui, "Reduce motion", "Skip transitions and pulsing activity indicators"), |ui| {
+                        let mut reduce_motion = saved.reduce_motion;
+                        if switch(ui, "Reduce motion", &mut reduce_motion) {
+                            let current = self.core.lock().settings.clone();
+                            self.core.save_settings(crate::state::Settings { reduce_motion, ..current });
+                        }
+                    });
                 });
 
                 section(ui, "Replies", |ui| {
@@ -631,7 +674,7 @@ impl App {
                     setting(ui, false, |ui| label_with_note(ui, "Keep the Mac awake", "Only while an agent is working, so long runs aren't cut off by sleep"), |ui| {
                         switch(ui, "Keep the Mac awake", &mut next.keep_awake);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Close idle agents after", "Frees their memory; the next message picks up where they left off"), |ui| {
+                    setting(ui, false, |ui| label_with_note(ui, "Close idle agents after", "Frees their memory; the next message picks up where they left off. Codex closes after 2 min"), |ui| {
                         choice(ui, &mut next.idle_minutes, &[(5, "5 min"), (10, "10 min"), (30, "30 min")]);
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Plan usage warning", "Warns once per plan window when allowance is low"), |ui| {
@@ -642,12 +685,6 @@ impl App {
                     setting(ui, true, |ui| label_with_note(ui, "Keep lead cache warm for 1 hour", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
                         switch(ui, "Keep lead cache warm for 1 hour", &mut next.lead_cache_1h);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Compact long threads when the cache goes cold", "Summarizes the conversation before your next message so a cold cache doesn't re-bill the whole history."), |ui| {
-                        switch(ui, "Compact long threads when the cache goes cold", &mut next.compact_cold);
-                        ui.add_enabled_ui(next.compact_cold, |ui| {
-                            choice(ui, &mut next.compact_tokens, &[(50_000, "50k"), (100_000, "100k"), (200_000, "200k")]);
-                        });
-                    });
                     setting(ui, false, |ui| label_with_note(ui, "Let agents manage their context", "Agents can summarize earlier events and retrieve the originals by tag."), |ui| {
                         switch(ui, "Let agents manage their context", &mut next.agent_context);
                     });
@@ -657,52 +694,46 @@ impl App {
                     setting(ui, false, |ui| label_with_note(ui, "Run without asking", "Catastrophic or work-losing commands are refused and the agent is told why; everything else runs. Off: those wait for you."), |ui| {
                         switch(ui, "Run without asking", &mut next.autonomous);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Auto-compact at", "Compacts a thread once its context passes this share of the model's window. Claude can't compact below 100k tokens on its own; leo compacts between turns either way."), |ui| {
-                        choice(ui, &mut next.auto_compact_pct, &[(0, "Off"), (50, "50%"), (60, "60%"), (70, "70%"), (80, "80%"), (90, "90%")]);
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Include workers", "Workers auto-compact at the same share"), |ui| {
-                        ui.add_enabled_ui(next.auto_compact_pct > 0, |ui| switch(ui, "Include workers", &mut next.auto_compact_workers));
-                    });
                 });
-                section(ui, "Delegation", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Workers per thread", "How many agents one thread can run at once"), |ui| {
-                        choice(ui, &mut next.max_workers, &[(2, "2"), (4, "4"), (8, "8")]);
+                section(ui, "Workers", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Choose models by task", "Workers use this thread’s model and effort by default. Enable to allow other models and plans, including retries after usage limits."), |ui| {
+                        switch(ui, "Choose models by task", &mut next.task_routing);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Move work to Claude", "When your Codex plan has this much allowance left"), |ui| {
-                        choice(ui, &mut next.codex_fallback, &[(80, "20% left"), (90, "10% left"), (0, "Never")]);
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Agents running at once", ""), |ui| {
+                    setting(ui, false, |ui| label_with_note(ui, "Agents running at once", "Across all projects and threads"), |ui| {
                         choice(ui, &mut next.max_procs, &[(4, "4"), (10, "10"), (20, "20")]);
                     });
                 });
+                let default_provider = next.provider();
                 section(ui, "Worker profiles", |ui| {
                     let mut add = false;
-                    setting(ui, true, |ui| label_with_note(ui, "Profiles", "Presets agents pick by name: leo.delegate({ profile })"), |ui| add = ui.button("Add profile").clicked());
+                    setting(ui, true, |ui| label_with_note(ui, "Profiles", "Save instructions and permissions for repeat tasks."), |ui| add = ui.button("Add profile").clicked());
                     if add {
                         next.profiles.push(crate::state::Profile { name: format!("profile-{}", next.profiles.len() + 1), ..Default::default() });
                     }
                     let mut remove = None;
                     for (i, prof) in next.profiles.iter_mut().enumerate() {
-                        let efforts = prof.provider.unwrap_or(Provider::Claude).efforts();
+                        let efforts = prof.provider.unwrap_or(default_provider).efforts();
                         let (name, provider, model, effort, scout) = (&mut prof.name, &mut prof.provider, &mut prof.model, &mut prof.effort, &mut prof.scout);
                         setting(ui, false, |ui| { ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(180.0)); }, |ui| {
                             if ui.button("Remove").clicked() {
                                 remove = Some(i);
                             }
                         });
-                        setting(ui, false, |ui| label_with_note(ui, "Provider", ""), |ui| {
-                            choice(ui, provider, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex")]);
-                        });
-                        let mut text = model.clone().unwrap_or_default();
-                        setting(ui, false, |ui| label_with_note(ui, "Model", "Blank: leo picks by tier"), |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut text).hint_text("Default").desired_width(160.0));
-                        });
-                        *model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
-                        let mut options: Vec<(Option<String>, &str)> = vec![(None, "Auto")];
-                        options.extend(efforts.iter().map(|e| (Some(e.to_string()), *e)));
-                        setting(ui, false, |ui| label_with_note(ui, "Effort", ""), |ui| {
-                            choice(ui, effort, &options);
-                        });
+                        if next.task_routing {
+                            setting(ui, false, |ui| label_with_note(ui, "Provider", ""), |ui| {
+                                choice(ui, provider, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex")]);
+                            });
+                            let mut text = model.clone().unwrap_or_default();
+                            setting(ui, false, |ui| label_with_note(ui, "Model", "Blank: leo picks by tier"), |ui| {
+                                ui.add(egui::TextEdit::singleline(&mut text).hint_text("Default").desired_width(160.0));
+                            });
+                            *model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
+                            let mut options: Vec<(Option<String>, &str)> = vec![(None, "Auto")];
+                            options.extend(efforts.iter().map(|e| (Some(e.to_string()), *e)));
+                            setting(ui, false, |ui| label_with_note(ui, "Effort", ""), |ui| {
+                                choice(ui, effort, &options);
+                            });
+                        }
                         setting(ui, false, |ui| label_with_note(ui, "Read-only", "No edits; shell limited to reading"), |ui| {
                             switch(ui, "Read-only", scout);
                         });
@@ -713,32 +744,36 @@ impl App {
                         next.profiles.remove(i);
                     }
                 });
+                if next.task_routing && (next.codex.enabled || next.claude.enabled) {
+                    let forced = match (next.claude.enabled, next.codex.enabled) {
+                        (true, false) => Some(Provider::Claude),
+                        (false, true) => Some(Provider::Codex),
+                        _ => None,
+                    };
+                    section(ui, "Default models by task", |ui| {
+                        for (i, (tier, label, use_for)) in [
+                            ("small", "Small", "Search, renames, running tests"),
+                            ("medium", "Medium", "Normal multi-file work, the default"),
+                            ("large", "Large", "Design, hard bugs, anything that failed"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let picked = crate::mcp::codex_tier_model(&self.core, tier);
+                            let st = self.core.lock();
+                            let (provider, model, effort) = crate::mcp::route(tier, forced, &picked).expect("known tier");
+                            let model = format!("{} · {}", model_label(&st, model), effort_label(effort));
+                            drop(st);
+                            setting(ui, i == 0, |ui| label_with_note(ui, label, use_for), |ui| {
+                                ui.add(provider_logo(provider, 14.0));
+                                ui.add(egui::Label::new(RichText::new(model).color(p().muted)).truncate());
+                            });
+                        }
+                    });
+                }
                 if next != self.core.lock().settings {
                     self.core.save_settings(next);
                 }
-
-                section(ui, "Tiers", |ui| {
-                    for (i, (tier, label, use_for)) in [
-                        ("small", "Small", "Search, renames, running tests"),
-                        ("medium", "Medium", "Normal multi-file work, the default"),
-                        ("large", "Large", "Design, hard bugs, anything that failed"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let picked = crate::mcp::codex_tier_model(&self.core, tier);
-                        let st = self.core.lock();
-                        let (provider, model, effort) = crate::mcp::route(tier, None, &picked).expect("known tier");
-                        let model = format!("{} · {}", model_label(&st, model), effort_label(effort));
-                        drop(st);
-                        setting(ui, i == 0, |ui| label_with_note(ui, label, use_for), |ui| {
-                            ui.add(provider_logo(provider, 14.0));
-                            ui.add(egui::Label::new(RichText::new(model).color(p().muted)).truncate());
-                        });
-                    }
-                });
-                ui.add_space(8.0);
-                ui.label(RichText::new("Agents choose the tier when they hand off work; leo picks the model. Small work moves to Claude when your Codex window is nearly used.").size(12.0).color(p().faint));
                 self.recent_runs(ui);
 
                         }
@@ -828,6 +863,44 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_checks_wait_for_the_provider_page_and_reuse_the_result() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = Core::new(store, || {});
+        core.update(|st| {
+            st.settings.claude.path = "/bin/echo".into();
+            st.settings.codex.path = "/bin/echo".into();
+            st.settings.codex.enabled = false;
+        });
+        let mut app = App::new(core, lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let _ = ctx.run_ui(Default::default(), |ui| app.settings_page(ui));
+        assert!(app.providers.is_none());
+        app.settings_tab = 1;
+        let _ = ctx.run_ui(Default::default(), |ui| app.settings_page(ui));
+        let slot = app.providers.clone().unwrap();
+        assert!(Arc::ptr_eq(&slot, &app.provider_checks(&ctx)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while slot.lock().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(slot.lock().unwrap().as_ref().unwrap().iter().all(|p| p.path == "/bin/echo"));
+    }
+
+    #[test]
+    fn ui_profile_uses_only_recent_passes() {
+        let mut diag = Diag::default();
+        assert_eq!(diag.ui_p95(), None);
+        for ms in (1..=140).rev() {
+            diag.record_ui(Duration::from_millis(ms));
+        }
+        assert_eq!(diag.ui_p95(), Some(Duration::from_millis(114)));
+    }
 
     #[test]
     fn auth_command_quotes_the_executable() {

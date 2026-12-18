@@ -604,11 +604,15 @@ mod tests {
     fn old_state_loads_with_agent_context_enabled_and_no_collapses() {
         let dir = TestDir::new();
         let store = open(&dir);
-        fs::write(store.dir.join("state.json"), br#"{"projects":[],"settings":{"compact_cold":false},"threads":[{
+        fs::write(store.dir.join("state.json"), br#"{"projects":[],"settings":{"compact_cold":true,"auto_compact_pct":60,"auto_compact_workers":true,"codex_fallback":90},"threads":[{
             "id":"old","project":"p","title":"old","provider":"codex","model":"default","status":"Idle"
         }]}"#).unwrap();
         let st = store.load();
-        assert!(st.notice.is_none() && st.settings.agent_context && !st.settings.compact_cold);
+        assert!(st.notice.is_none() && st.settings.agent_context && !st.settings.task_routing);
+        let saved = serde_json::to_value(&st.settings).unwrap();
+        for key in ["compact_cold", "auto_compact_pct", "auto_compact_workers", "codex_fallback"] {
+            assert!(saved.get(key).is_none());
+        }
         assert_eq!(st.threads[0].last_active, 0);
         assert_eq!(st.threads[0].context.start, 0);
         assert!(st.threads[0].context.collapses.is_empty());
@@ -644,7 +648,6 @@ mod tests {
             context_tokens: 0,
             context_window: 0,
             context: Default::default(),
-            compact_floor: 0,
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
@@ -654,6 +657,7 @@ mod tests {
             handoff: None,
             harness: Default::default(),
             cwd: None,
+            worktree_pending: false,
             rev: 0,
             items: vec![Item::new(Kind::User, "hi"), Item::new(Kind::Approval { request: "7".into(), answer: Some(true) }, "Run")],
             loaded: true,

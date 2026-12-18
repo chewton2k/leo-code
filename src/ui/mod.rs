@@ -34,6 +34,10 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
     ("⌃`", "Terminal"),
     ("⌘,", "Settings"),
     ("⌘K", "Command palette"),
+    ("⌘T", "Switch thread"),
+    ("⌘P", "Add a file to the draft"),
+    ("⇧⌘O", "Add a symbol to the draft"),
+    ("⇧⌘A", "Agents overview"),
     ("⌘Q", "Hold or press twice to quit"),
     ("⌘B", "Toggle sidebar"),
     ("⌘F", "Filter threads and projects"),
@@ -107,7 +111,7 @@ pub struct App {
     details: bool,
     draft: String,
     /// Unsent drafts keyed by thread, or by project for a new thread.
-    drafts: HashMap<Option<String>, String>,
+    drafts: HashMap<Option<String>, (String, HashMap<String, String>)>,
     draft_owner: Option<String>,
     /// Large pastes shown as chips in the draft, chip text to full text; expanded on send.
     pastes: HashMap<String, String>,
@@ -121,7 +125,7 @@ pub struct App {
     settings_tab: usize,
     show_shortcuts: bool,
     /// Command palette: (query, selected row) while open.
-    palette: Option<(String, usize)>,
+    palette: Option<palette::Palette>,
     sidebar_hidden: bool,
     /// Turn last viewed per thread this session; a finished turn beyond it is unread.
     seen_turn: std::collections::HashMap<String, u64>,
@@ -135,8 +139,8 @@ pub struct App {
     git_thread: Option<String>,
     changes_at: Option<Instant>,
     changes_job: Option<(String, Job<Result<crate::git::ChangeView, String>>)>,
-    git_job: Option<(String, Option<String>, Job<Result<String, String>>)>,
-    providers: Arc<std::sync::Mutex<Option<[ProviderInfo; 2]>>>,
+    git_job: Option<(String, egui::Id, Option<String>, Job<Result<String, String>>)>,
+    providers: Option<ProviderChecks>,
     terminal_cmd: Option<String>,
     focus_composer: bool,
     escape_text_edit: Option<egui::Id>,
@@ -157,8 +161,9 @@ pub struct App {
     shot_write: Option<Job<std::io::Result<()>>>,
     changes: Option<Result<crate::git::ChangeView, String>>,
     commit_msg: String,
-    git_note: Option<(String, Result<String, String>)>,
+    git_note: Option<(egui::Id, Result<String, String>)>,
     terminal: Option<crate::terminal::Terminal>,
+    parked_terminals: HashMap<String, crate::terminal::Terminal>,
     terminal_job: Option<(String, Job<crate::terminal::Terminal>)>,
     quitting: bool,
     quit_shortcut: QuitShortcut,
@@ -174,12 +179,6 @@ pub struct App {
     /// Screen rects of buttons the scripted driver can click, refreshed every frame.
     hot: std::collections::HashMap<&'static str, egui::Rect>,
     diag: Diag,
-}
-
-/// `fox-1a2b` from the thread's animal name and id: a readable, unique branch name.
-fn worktree_name(name: &str, id: &str) -> String {
-    let word: String = name.split_whitespace().last().unwrap_or("thread").chars().filter(char::is_ascii_alphanumeric).collect();
-    format!("{}-{}", if word.is_empty() { "thread" } else { &word }, &id[..id.len().min(4)])
 }
 
 impl App {
@@ -248,6 +247,7 @@ impl App {
             commit_msg: String::new(),
             git_note: None,
             terminal: None,
+            parked_terminals: HashMap::new(),
             terminal_job: None,
             quitting: false,
             quit_shortcut: QuitShortcut::default(),
@@ -281,6 +281,7 @@ impl App {
             self.terminal = None;
         }
         self.show_agents = false;
+        self.show_settings = false;
         self.project = Some(id);
         self.thread = None;
         self.composing = false;
@@ -308,6 +309,7 @@ impl App {
         drop(st);
         self.show_archive = false;
         self.show_agents = false;
+        self.show_settings = false;
         self.thread = None;
         self.composing = true;
         self.focus_composer = true;
@@ -324,17 +326,30 @@ impl App {
         }
         let owner = self.draft_key().map(str::to_owned);
         let text = std::mem::take(&mut self.draft);
+        let pastes = std::mem::take(&mut self.pastes);
         if !text.is_empty() {
-            self.drafts.insert(self.draft_owner.take(), text);
+            self.drafts.insert(self.draft_owner.take(), (text, pastes));
         }
-        self.draft = self.drafts.remove(&owner).unwrap_or_default();
+        (self.draft, self.pastes) = self.drafts.remove(&owner).unwrap_or_default();
         self.draft_owner = owner;
         self.image_previews.clear();
     }
 
     fn clear_draft(&mut self) {
-        let draft = std::mem::take(&mut self.draft);
-        self.pastes.retain(|chip, _| !draft.contains(chip.as_str()));
+        self.draft.clear();
+        self.pastes.clear();
+    }
+
+    fn provider_enabled(&mut self) -> bool {
+        let enabled = {
+            let st = self.core.lock();
+            let provider = self.thread.as_deref().and_then(|id| st.thread(id)).map_or(self.provider, |t| t.provider);
+            st.settings.prefs(provider).enabled
+        };
+        if !enabled {
+            self.toast("Enable the provider in Settings before sending.");
+        }
+        enabled
     }
 
     fn send(&mut self) {
@@ -353,44 +368,39 @@ impl App {
         // leo's own commands run here and never reach the agent.
         let command = text.strip_prefix('/').map(|t| t.split_once(char::is_whitespace).unwrap_or((t, "")));
         if let Some((name, arg)) = command.filter(|(name, _)| crate::skills::LEO_COMMANDS.iter().any(|(n, _)| n == name)) {
-            match self.thread.clone() {
-                Some(id) => self.leo_command(&id, name, arg.trim()),
-                None => self.toast("Start a thread first, then use /".to_string() + name),
+            let Some(id) = self.thread.clone() else {
+                self.toast(format!("Start a thread first, then use /{name}"));
+                return;
+            };
+            if self.core.lock().thread(&id).is_some_and(|t| t.worktree_pending) {
+                self.toast("The worktree must be ready before running this command.");
+                return;
             }
+            if matches!(name, "leo:review" | "leo:btw") && !self.provider_enabled() {
+                return;
+            }
+            self.leo_command(&id, name, arg.trim());
             self.clear_draft();
             return;
         }
+        if !self.provider_enabled() {
+            return;
+        }
         let images = composer::take_images(self.draft_key());
-        let fresh = self.thread.is_none();
         let id = match &self.thread {
             Some(t) => t.clone(),
             None => {
                 let t = self.core.new_thread(&project, self.provider, &self.model, None);
                 let effort = self.effort.clone();
-                self.core.edit(&t, |x| x.effort = Some(effort));
+                self.core.edit(&t, |x| {
+                    x.effort = Some(effort);
+                    x.worktree_pending = self.worktree;
+                });
                 self.thread = Some(t.clone());
                 t
             }
         };
-        if fresh && self.worktree {
-            // A worktree per session lets several run side by side; git runs off the UI thread. The turn
-            // starts now, so the message shows and later sends queue behind it instead of racing ahead.
-            let (core, repo) = (self.core.clone(), self.core.lock().project(&project).map(|p| p.path.clone()).unwrap_or_default());
-            let name = worktree_name(&self.core.lock().thread(&id).map(|t| t.name.clone()).unwrap_or_default(), &id);
-            let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-            let start = self.core.prepare_send(&id, &text, images);
-            std::thread::spawn(move || {
-                match crate::git::add_worktree(&repo, &name) {
-                    Ok((path, _)) => core.edit(&id, |t| t.cwd = Some(path)),
-                    Err(e) => core.edit(&id, |t| t.items.push(Item::new(Kind::Notice, format!("No worktree ({e}); working in the project folder")))),
-                }
-                if let Some(start) = start {
-                    core.launch_turn(&id, start);
-                }
-            });
-        } else {
-            self.core.send_with(&id, &text, images);
-        }
+        self.core.send_with(&id, &text, images);
         self.clear_draft();
         self.focus_composer = true;
     }
@@ -418,6 +428,9 @@ impl App {
         }
         let text = composer::expand_pastes(self.draft.trim(), &self.pastes);
         let Some(id) = self.thread.clone().filter(|_| !text.is_empty()) else { return };
+        if !self.provider_enabled() {
+            return;
+        }
         match self.core.steer(&id, &text) {
             Ok(()) => {
                 self.clear_draft();
@@ -437,10 +450,23 @@ impl App {
             self.show_shortcuts = !self.show_shortcuts;
             return false;
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::K))) {
+        if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::A))) {
             self.show_shortcuts = false;
-            self.palette = if self.palette.is_some() { None } else { Some(Default::default()) };
+            self.palette = None;
+            self.toggle_agents();
             return false;
+        }
+        for (mods, key, mode) in [
+            (M::COMMAND, Key::K, palette::Mode::Commands),
+            (M::COMMAND, Key::T, palette::Mode::Threads),
+            (M::COMMAND, Key::P, palette::Mode::Files),
+            (M::COMMAND | M::SHIFT, Key::O, palette::Mode::Symbols),
+        ] {
+            if ctx.input_mut(|i| i.consume_shortcut(&K::new(mods, key))) {
+                self.show_shortcuts = false;
+                self.palette = self.palette.as_ref().is_none_or(|p| p.mode != mode).then(|| palette::Palette::new(mode));
+                return false;
+            }
         }
         if self.show_shortcuts || self.palette.is_some() {
             if ctx.input_mut(|i| {
@@ -516,7 +542,9 @@ impl App {
         if !terminal_focused && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::CTRL, Key::O))) {
             self.details = !self.details;
         }
-        if enter && !self.show_agents {
+        if enter && !self.show_agents && !self.show_settings && !terminal_focused
+            && ctx.memory(|m| m.focused()).is_none_or(|id| self.draft_key().is_some_and(|key| id == composer::draft_id().with(key)))
+        {
             let busy = self.thread.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(|t| t.busy()));
             if busy {
                 self.steer();
@@ -646,8 +674,9 @@ impl App {
     }
 
     fn toggle_changes(&mut self) {
-        let was_hidden = self.show_agents && !self.show_settings;
+        let was_hidden = self.show_agents || self.show_settings;
         self.show_agents = false;
+        self.show_settings = false;
         self.show_changes = was_hidden || !self.show_changes;
         if self.show_changes && self.changes_job.is_none() {
             self.changes_at = None;
@@ -668,6 +697,9 @@ impl crate::driver::Host for App {
         };
         self.model = model.to_string();
         true
+    }
+    fn draft(&self) -> &str {
+        &self.draft
     }
     fn set_commit_message(&mut self, text: &str) {
         self.commit_msg = text.to_string();
@@ -779,14 +811,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::mac::hide_app();
         }
-        let pending = self
-            .core
-            .lock()
-            .threads
-            .iter()
-            .flat_map(|t| &t.items)
-            .filter(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))
-            .count();
+        let pending = pending_approvals(&self.core.lock());
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.diag.frame(ctx.input(|i| i.unstable_dt));
         self.watch_agents(focused);
@@ -794,10 +819,14 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let started = Instant::now();
         self.hot.clear();
         let ctx = ui.ctx().clone();
-        let theme = self.core.lock().settings.theme.clone();
-        crate::theme::follow_system(&ctx, &theme);
+        let (theme, reduce_motion) = {
+            let st = self.core.lock();
+            (st.settings.theme.clone(), st.settings.reduce_motion)
+        };
+        crate::theme::follow_system(&ctx, &theme, reduce_motion);
         self.sync_draft();
         let was_settings = self.show_settings;
         let stop_shortcut = self.shortcuts(ui);
@@ -819,7 +848,6 @@ impl eframe::App for App {
         }
         if self.show_settings && !was_settings {
             self.providers = Default::default();
-            check_providers(&self.providers, &ctx);
         }
         if let Some(text) = self.diag.take_copy() {
             ctx.copy_text(text);
@@ -854,10 +882,10 @@ impl eframe::App for App {
             let paste_ctx = ctx.clone();
             let data_dir = crate::store::Store::default_dir();
             crate::mac::watch_paste(move |pasted| {
-                if !paste_ctx.memory(|m| m.has_focus(composer::draft_id())) {
+                let Some(owner) = paste_ctx.data(|d| d.get_temp::<String>(composer::draft_id())) else { return false };
+                if !paste_ctx.memory(|m| m.has_focus(composer::draft_id().with(&owner))) {
                     return false;
                 }
-                let Some(owner) = paste_ctx.data(|d| d.get_temp::<String>(composer::draft_id())) else { return false };
                 match pasted {
                     crate::mac::Pasted::File(path) => composer::paste_file(owner, path),
                     crate::mac::Pasted::Image(bytes) => {
@@ -885,11 +913,13 @@ impl eframe::App for App {
             }
         }
         self.ui_passes = self.ui_passes.saturating_add(1);
+        self.diag.record_ui(started.elapsed());
         self.screenshot(&ctx);
     }
 
     fn on_exit(&mut self) {
         self.terminal = None;
+        self.parked_terminals.clear();
         self.core.shutdown();
     }
 }
@@ -991,17 +1021,21 @@ impl App {
             let waiting: std::collections::HashSet<String> =
                 st.threads.iter().filter(|t| t.status == Status::WaitingApproval).map(|t| t.id.clone()).collect();
             let stopping: HashSet<String> = st.threads.iter().filter(|t| t.status == Status::Stopping).map(|t| t.id.clone()).collect();
+            // Busy threads plus the few that just stopped; hashing every thread id each frame cost more than the rest.
+            let just_stopped = self.seen_busy.iter().filter(|id| !busy.contains(*id)).filter_map(|id| st.thread(id));
             let names: std::collections::HashMap<_, _> = st
                 .threads
                 .iter()
-                .filter(|t| busy.contains(&t.id) || self.seen_busy.contains(&t.id))
+                .filter(|t| t.busy())
+                .chain(just_stopped)
                 .map(|t| {
                     let stopped = t.items.last().is_some_and(|item| matches!(item.kind, Kind::Notice) && item.text == "Stopped");
                     (t.id.clone(), (t.name.clone(), t.title.clone(), t.status, stopped))
                 })
                 .collect();
-            (busy, waiting, stopping, names, st.settings.clone())
+            (busy, waiting, stopping, names, (st.settings.notify, st.settings.keep_awake))
         };
+        let (notify_enabled, keep_awake) = settings;
         for (id, (_, title, status, stopped)) in &names {
             if *status != Status::Idle || !self.seen_busy.contains(id) || busy.contains(id) {
                 continue;
@@ -1022,7 +1056,7 @@ impl App {
                 self.toast_with_action(format!("“{title}” needs you"), "Open", ToastAction::OpenThread(id));
             }
         }
-        if settings.notify && !focused && !self.first_frame {
+        if notify_enabled && !focused && !self.first_frame {
             for id in self.seen_busy.difference(&busy) {
                 if let Some((name, title, status, _)) = names.get(id) {
                     notify(title, &format!("{name} {}", if *status == Status::Failed { "stopped with an error" } else { "finished" }));
@@ -1035,12 +1069,12 @@ impl App {
             }
         }
         for text in self.core.take_usage_warnings() {
-            if settings.notify && !focused {
+            if notify_enabled && !focused {
                 notify("Plan usage", &text);
             }
             self.toast(text);
         }
-        let want_awake = settings.keep_awake && !busy.is_empty();
+        let want_awake = keep_awake && !busy.is_empty();
         if want_awake && self.awake.is_none() {
             // caffeinate exits by itself if leo dies (-w), so it can never outlive us.
             let (stop, until_stopped) = std::sync::mpsc::channel();
@@ -1063,9 +1097,68 @@ impl App {
     }
 }
 
+/// Unanswered approvals, for the Dock badge. Only busy threads can hold one: a finished turn expires them.
+fn pending_approvals(st: &crate::state::State) -> usize {
+    st.threads.iter().filter(|t| t.busy()).flat_map(|t| &t.items).filter(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_badge_counts_unanswered_approvals_of_busy_threads() {
+        let mut st = crate::state::State::default();
+        let thread = |status, answer| {
+            let mut t: crate::state::Thread = serde_json::from_value(serde_json::json!({"id": "t", "name": "n", "project": "p",
+                "parent": null, "title": "", "provider": "claude", "model": "default", "effort": null, "status": "Idle",
+                "session": null, "depth": 0, "final_text": null, "usage": {"input": 0, "cached": 0, "output": 0, "turns": 0}})).unwrap();
+            t.status = status;
+            t.items = vec![Item::new(Kind::Approval { request: "r".into(), answer }, "Run"), Item::new(Kind::Approval { request: "q".into(), answer: None }, "Edit")];
+            t
+        };
+        st.threads = vec![thread(Status::WaitingApproval, None), thread(Status::Running, Some(true)), thread(Status::Idle, None)];
+        assert_eq!(pending_approvals(&st), 3);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_frame_bookkeeping() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let projects: Vec<_> = (0..20).map(|i| {
+            let path = dir.0.join(format!("p{i}"));
+            std::fs::create_dir_all(&path).unwrap();
+            app.core.open_project(&path.to_string_lossy())
+        }).collect();
+        for i in 0..500 {
+            let id = app.core.new_thread(&projects[i % 20], Provider::Claude, "default", None);
+            app.core.edit(&id, |t| {
+                t.title = format!("Thread number {i} with a reasonably long title");
+                t.touched_paths = (0..50).map(|n| format!("src/module_{n}/file.rs")).collect();
+                t.items = (0..200).map(|n| Item::new(if n % 2 == 0 { Kind::User } else { Kind::Assistant }, "Some message text ".repeat(10))).collect();
+                if i % 50 == 0 { t.status = Status::Running; }
+            });
+        }
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let time = |f: &mut dyn FnMut()| {
+            let mut samples: Vec<u128> = (0..std::env::var("BENCH_N").ok().and_then(|n| n.parse().ok()).unwrap_or(60)).map(|_| { let s = std::time::Instant::now(); f(); s.elapsed().as_micros() }).collect();
+            samples.sort_unstable();
+            samples[30]
+        };
+        let sidebar = time(&mut || {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 900.0))), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| app.sidebar(ui));
+        });
+        let summaries = time(&mut || { std::hint::black_box(app.core.lock().threads.iter().map(|t| t.list_entry()).collect::<Vec<_>>()); });
+        eprintln!("BENCH summaries {summaries}");
+        let pending = time(&mut || { std::hint::black_box(pending_approvals(&app.core.lock())); });
+        let watch = time(&mut || app.watch_agents(true));
+        eprintln!("BENCH 500 threads x 200 items, median us: sidebar frame {sidebar}, pending scan {pending}, watch_agents {watch}");
+    }
 
     #[test]
     fn completion_toasts_are_only_for_threads_outside_the_current_view() {
@@ -1111,12 +1204,91 @@ mod tests {
         assert!(!app.show_agents && app.show_changes);
         app.toggle_changes();
         assert!(!app.show_changes);
+        app.show_settings = true;
+        app.toggle_changes();
+        assert!(app.show_changes && !app.show_settings);
+        app.show_settings = true;
+        app.new_thread();
+        assert!(app.composing && !app.show_settings);
     }
 
     #[test]
-    fn worktree_names_are_branch_safe() {
-        assert_eq!(worktree_name("🦊 fox", "1a2b3c"), "fox-1a2b");
-        assert_eq!(worktree_name("🐝", "9f"), "thread-9f");
+    fn disabled_provider_keeps_the_draft_and_images() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        app.select_project(project.clone());
+        app.sync_draft();
+        app.provider = Provider::Codex;
+        app.core.update(|st| st.settings.codex.enabled = false);
+        app.draft = "keep me".into();
+        composer::add_image(&project, "screen.png".into());
+        app.send();
+        let images = composer::take_images(Some(&project));
+        assert_eq!(app.draft, "keep me");
+        assert_eq!(images, [PathBuf::from("screen.png")]);
+        assert!(app.thread.is_none());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.open_thread(project, id);
+        app.sync_draft();
+        app.draft = "keep this too".into();
+        app.steer();
+        assert_eq!(app.draft, "keep this too");
+    }
+
+    #[test]
+    fn parallel_drafts_keep_pasted_content_private() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let first = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let second = app.core.new_thread(&project, Provider::Codex, "default", None);
+        for id in [&first, &second] {
+            app.core.edit(id, |t| t.status = Status::Running);
+        }
+        let chip = "[Pasted 50 lines]";
+        app.open_thread(project.clone(), first.clone());
+        app.sync_draft();
+        app.draft = chip.into();
+        app.pastes.insert(chip.into(), "private".into());
+        app.open_thread(project.clone(), second.clone());
+        app.sync_draft();
+        app.draft = chip.into();
+        app.send();
+        assert_eq!(app.core.lock().thread(&second).unwrap().queue, [chip]);
+        app.open_thread(project, first.clone());
+        app.send();
+        assert_eq!(app.core.lock().thread(&first).unwrap().queue, ["private"]);
+    }
+
+    #[test]
+    fn command_enter_does_not_send_from_another_editor() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.open_thread(project, id.clone());
+        app.sync_draft();
+        app.draft = "unfinished".into();
+        app.core.edit(&id, |t| t.status = Status::Stopping);
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            ui.text_edit_singleline(&mut app.commit_msg).request_focus();
+        });
+        let enter = egui::Event::Key {
+            key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND,
+        };
+        let _ = ctx.run_ui(egui::RawInput { events: vec![enter], ..Default::default() }, |ui| {
+            app.shortcuts(ui);
+        });
+        assert_eq!(app.draft, "unfinished");
+        assert!(app.core.lock().thread(&id).unwrap().queue.is_empty());
     }
 
     #[test]

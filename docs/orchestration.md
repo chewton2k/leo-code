@@ -1,0 +1,25 @@
+# Orchestration
+
+A lead thread delegates through one tool, `leo_run`. The lead writes a short JavaScript program against a small `leo` API (`delegate`, `wait`, `waitAll`, `status`, `cancel`). It runs in an embedded QuickJS sandbox with no filesystem or network access. Only the program's result goes back into the lead's context — not the workers' tool calls or thinking.
+
+Only top-level threads can delegate.
+
+## Choosing a model
+
+By default, workers use the same provider, model and effort as their lead. A profile can supply instructions and read-only access. A provider request in a script or profile cannot switch your plan. A usage limit leaves the worker on the selected plan.
+
+Enable **Choose models by task** in Settings → Agents to let workers use other enabled models. With both providers enabled, small tasks default to Codex, medium tasks to Sonnet 5.5 and large tasks to Opus 5.5. The lead can specify a provider or profile. Workers normally stay at or below the lead’s model level. One read-only scout can go one level higher.
+
+With this option on, a worker that hits a usage limit can retry once on the other enabled provider. The retry includes the task and a summary of prior work. Leave the option off to keep work on one account.
+
+## Worktrees
+
+`isolate: true` runs a worker in its own git worktree and branch, for workers that edit files in parallel. The result carries the branch name and you merge with git.
+
+## Lean workers
+
+Workers see only their task. They start without your MCP servers or personal Claude settings, and their command output is compacted (see [Token saving](token-saving.md)).
+
+## Limits
+
+Before starting a worker, Leo counts busy agents across all projects. At the limit (4, 10 or 20 in Settings → Agents), the lead can retry once an agent finishes. Claude runs one process per active thread and closes it after 5, 10 or 30 idle minutes; the next message resumes it. All Codex threads share one `codex app-server`.
