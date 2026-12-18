@@ -342,6 +342,9 @@ impl App {
                     if toggle_button(ui, icon::GIT_DIFF, changes_label, self.show_changes).on_hover_text(changes).clicked() {
                         self.toggle_changes();
                     }
+                    if let Some(t) = t {
+                        self.agents_menu(ui, t, compact_actions);
+                    }
                     if self.details {
                         ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text("⌃O to turn off");
                     }
@@ -426,6 +429,61 @@ impl App {
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
         ui.add_space(8.0);
         ui.spacing_mut().item_spacing.y = item_spacing;
+    }
+
+    fn agents_menu(&mut self, ui: &mut Ui, t: &Thread, compact: bool) {
+        let agents: Vec<Thread> = {
+            let st = self.core.lock();
+            let mut root = t.id.clone();
+            while let Some(parent) = st.thread(&root).and_then(|t| t.parent.clone()) {
+                root = parent;
+            }
+            let mut ids = st.descendants(&root);
+            if ids.is_empty() {
+                return;
+            }
+            ids.insert(0, root);
+            ids.iter().filter_map(|id| st.thread(id)).map(Thread::list_entry).collect()
+        };
+        let count = agents.len() - 1;
+        let label = if compact { count.to_string() } else { format!("Agents {count}") };
+        let button = egui::Button::new((ico(icon::USERS_THREE).color(p().muted), RichText::new(label).color(p().text))).frame(false);
+        let response = ui.add(button).on_hover_text("Agents in this thread");
+        let mut open = None;
+        egui::Popup::menu(&response).show(|ui| {
+            ui.set_width(300.0);
+            let (finished, active): (Vec<_>, Vec<_>) = agents.iter().skip(1).partition(|a| !a.busy() && a.status != Status::Failed);
+            let mut agent_row = |ui: &mut Ui, agent: &Thread| {
+                let resp = row(ui, &agent.title, agent.id == t.id, 0.0, |ui| {
+                    dot(ui, status_color(agent));
+                    if agent.status == Status::WaitingApproval {
+                        ui.label(RichText::new("Needs you").size(12.0).color(p().agent));
+                    }
+                    ui.add(egui::Label::new(RichText::new(&agent.title).color(p().text)).truncate());
+                });
+                if resp.clicked() {
+                    open = Some((agent.project.clone(), agent.id.clone()));
+                    ui.close();
+                }
+            };
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                ui.label(tag("Lead"));
+                agent_row(ui, &agents[0]);
+                for agent in active {
+                    agent_row(ui, agent);
+                }
+                if !finished.is_empty() {
+                    egui::CollapsingHeader::new(tag(&format!("{} finished", finished.len()))).id_salt("finished-agents").show(ui, |ui| {
+                        for agent in finished {
+                            agent_row(ui, agent);
+                        }
+                    });
+                }
+            });
+        });
+        if let Some((project, id)) = open {
+            self.open_thread(project, id);
+        }
     }
 
     fn usage_popover(&self, ui: &mut Ui, t: &Thread, percent: f64, label: String) {

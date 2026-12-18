@@ -120,7 +120,6 @@ pub struct App {
     model: String,
     effort: String,
     show_agents: bool,
-    show_archive: bool,
     show_settings: bool,
     settings_tab: usize,
     show_shortcuts: bool,
@@ -267,7 +266,6 @@ impl App {
             model: settings.model.clone(),
             effort: settings.effort.clone(),
             show_agents: false,
-            show_archive: false,
             show_settings: false,
             settings_tab: 0,
             show_shortcuts: false,
@@ -330,7 +328,6 @@ impl App {
     fn open_project(&mut self) {
         if let Some(dir) = rfd::FileDialog::new().set_title("Open project").pick_folder() {
             let id = self.core.open_project(&dir.to_string_lossy());
-            self.show_archive = false;
             self.select_project(id);
         }
     }
@@ -348,9 +345,6 @@ impl App {
     }
 
     fn open_thread(&mut self, project: String, thread: String) {
-        let st = self.core.lock();
-        self.show_archive = st.project(&project).is_some_and(|p| p.archived) || st.thread(&thread).is_some_and(|t| t.archived);
-        drop(st);
         self.show_agents = false;
         self.show_settings = false;
         self.project = Some(project);
@@ -366,7 +360,6 @@ impl App {
             self.terminal = None;
         }
         drop(st);
-        self.show_archive = false;
         self.show_agents = false;
         self.show_settings = false;
         self.thread = None;
@@ -667,7 +660,7 @@ impl App {
             .threads
             .iter()
             .rev()
-            .filter(|t| &t.project == project && (closed || t.archived) == self.show_archive)
+            .filter(|t| &t.project == project && (!query.is_empty() || !(closed || t.archived)))
             .collect();
         let visible = sidebar::matching_threads(&scope, &st.projects, &query);
         let threads: Vec<_> = scope.iter().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).collect();
