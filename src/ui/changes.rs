@@ -273,6 +273,23 @@ impl App {
                             });
                         });
                     });
+                    let root = self.git_dir();
+                    resp.context_menu(|ui| {
+                        menu_rows(ui);
+                        if ui.button("Copy path").clicked() {
+                            ui.ctx().copy_text(f.path.clone());
+                            ui.close();
+                        }
+                        if let Some(root) = &root
+                            && ui.button("Show in Finder").clicked()
+                        {
+                            let path = format!("{root}/{}", f.path);
+                            std::thread::spawn(move || {
+                                let _ = std::process::Command::new("open").arg("-R").arg(path).status();
+                            });
+                            ui.close();
+                        }
+                    });
                     if resp.clicked() && !self.expanded.remove(&key) {
                         self.expanded.insert(key.clone());
                     }

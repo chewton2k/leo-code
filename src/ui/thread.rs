@@ -661,6 +661,22 @@ impl App {
                     if own {
                         ui.data_mut(|d| d.insert_temp(row_id, row.response.rect));
                     }
+                    let mut fork = false;
+                    area_menu(ui, row_id.with("menu"), row.response.rect, |ui| {
+                        if ui.button("Copy message").clicked() {
+                            ui.ctx().copy_text(item.text.clone());
+                            ui.close();
+                        }
+                        if own && ui.add_enabled(!t.worktree_pending, egui::Button::new("Fork from here")).clicked() {
+                            fork = true;
+                            ui.close();
+                        }
+                    });
+                    if fork && let Some(id) = self.core.fork(&t.id, &item.id) {
+                        self.thread = Some(id);
+                        self.sync_draft();
+                        self.recall(&item.text);
+                    }
                 }
                 Kind::Assistant => {
                     let width = ui.available_width();
@@ -675,6 +691,12 @@ impl App {
                         markdown(ui, &mut self.md, &item.id, &item.text, ink, hovered);
                     });
                     ui.data_mut(|d| d.insert_temp(rect_id, message.response.rect));
+                    area_menu(ui, rect_id.with("menu"), message.response.rect, |ui| {
+                        if ui.button("Copy message").clicked() {
+                            ui.ctx().copy_text(item.text.clone());
+                            ui.close();
+                        }
+                    });
                     copy_button(
                         ui,
                         item,

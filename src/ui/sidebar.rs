@@ -653,6 +653,10 @@ impl App {
             resp.double_clicked() && resp.interact_pointer_pos().is_some_and(|pos| title_rect.is_some_and(|rect| rect.contains(pos)));
         resp.context_menu(|ui| {
             menu_rows(ui);
+            if ui.button("Copy title").clicked() {
+                ui.ctx().copy_text(t.title.clone());
+                ui.close();
+            }
             if ui.button("Rename").clicked() {
                 rename = true;
                 ui.close();

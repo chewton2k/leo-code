@@ -402,6 +402,15 @@ pub(super) fn usage_bar(ui: &Ui, rect: egui::Rect, percent: f64) {
     meter(ui, rect, percent, percent >= 90.0);
 }
 
+
+pub(super) fn area_menu(ui: &mut Ui, id: egui::Id, area: egui::Rect, contents: impl FnOnce(&mut Ui)) {
+    let response = ui.interact(area, id, Sense::hover());
+    let open = (ui.rect_contains_pointer(area) && ui.input(|i| i.pointer.secondary_clicked())).then_some(egui::SetOpenCommand::Bool(true));
+    egui::Popup::menu(&response).at_pointer_fixed().open_memory(open).show(|ui| {
+        menu_rows(ui);
+        contents(ui);
+    });
+}
 pub(super) const LOW_PLAN_PERCENT: f64 = 10.0;
 
 pub(super) fn plan_bar(ui: &Ui, rect: egui::Rect, remaining: f64) {
