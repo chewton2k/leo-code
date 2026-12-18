@@ -916,8 +916,7 @@ impl App {
                 ui.label(RichText::new("No providers enabled").color(p().muted));
             }
         });
-        if menu.0.clicked() && codex_enabled && codex.is_empty() && !self.models_requested {
-            self.models_requested = true;
+        if menu.0.clicked() && codex_enabled {
             crate::codex::load_models(&self.core);
         }
     }
