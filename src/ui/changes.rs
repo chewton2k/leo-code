@@ -1,15 +1,52 @@
 use super::*;
+use std::collections::VecDeque;
+use std::time::SystemTime;
 
 const MAX_EDIT_BYTES: u64 = 1 << 20;
+const LARGE_EDIT_BYTES: usize = 200 * 1024;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(450);
 const AUTOSAVE_FOLLOWUP: Duration = Duration::from_millis(250);
+const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 const SAVED_BADGE_SECS: u64 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileSig {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+struct LoadedFile {
+    text: String,
+    sig: Option<FileSig>,
+}
+
+#[derive(Debug)]
+enum SaveErr {
+    Conflict,
+    Msg(String),
+}
+
+struct Draft {
+    saved: String,
+    buffer: String,
+    sig: Option<FileSig>,
+    conflict: bool,
+}
+
+struct PendingWrite {
+    root: String,
+    path: String,
+    expected: String,
+    text: String,
+    force: bool,
+}
 
 struct SaveJob {
     root: String,
     path: String,
     written: String,
-    slot: Job<Result<(), String>>,
+    result: Job<Result<Option<FileSig>, SaveErr>>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Active tab in the resizable right-hand panel.
@@ -20,6 +57,8 @@ pub(super) enum RightTab {
     Changes,
     Code,
 }
+
+type ReloadJob = (String, String, Job<Result<LoadedFile, String>>);
 
 /// State for the right-hand panel (Overview metadata, git Changes, and visual Code editor).
 #[derive(Default)]
@@ -37,14 +76,26 @@ pub(super) struct CodeEditor {
     pub(super) open_path: Option<String>,
     saved: String,
     pub(super) buffer: String,
-    /// Unsaved `(saved, buffer)` drafts kept per `(root, path)` so switching files/threads never loses edits.
-    drafts: HashMap<(String, String), (String, String)>,
+    disk_sig: Option<FileSig>,
+    conflict: bool,
+    /// Unsaved drafts kept per `(root, path)` so switching files/threads never loses edits.
+    drafts: HashMap<(String, String), Draft>,
+    pending_writes: VecDeque<PendingWrite>,
+    /// Files whose latest background save failed or hit an external conflict.
+    failed_saves: HashSet<(String, String)>,
     load_error: bool,
-    load_job: Option<(String, Job<Result<String, String>>)>,
+    load_job: Option<(String, Job<Result<LoadedFile, String>>)>,
     save_job: Option<SaveJob>,
+    watch_at: Option<Instant>,
+    watch_job: Option<(String, String, Job<Option<FileSig>>)>,
+    reload_job: Option<ReloadJob>,
+    reloaded_at: Option<Instant>,
     save_at: Option<Instant>,
     saved_at: Option<Instant>,
     note: Option<(bool, String)>,
+    line_count: usize,
+    gutter: String,
+    gutter_dirty: bool,
 }
 
 impl CodeEditor {
@@ -52,52 +103,177 @@ impl CodeEditor {
         self.open_path.is_some() && self.load_job.is_none() && !self.load_error && self.buffer != self.saved
     }
 
+    pub(super) fn has_attention(&self) -> bool {
+        self.conflict || !self.failed_saves.is_empty()
+    }
+
+    fn ensure_gutter(&mut self) {
+        if !self.gutter_dirty && self.line_count > 0 {
+            return;
+        }
+        let lines = self.buffer.bytes().filter(|&b| b == b'\n').count() + 1;
+        let digits = lines.to_string().len().max(2);
+        let mut g = String::with_capacity(lines * (digits + 1));
+        for n in 1..=lines {
+            use std::fmt::Write;
+            if n > 1 {
+                g.push('\n');
+            }
+            let _ = write!(g, "{n:>digits$}");
+        }
+        self.line_count = lines;
+        self.gutter = g;
+        self.gutter_dirty = false;
+    }
+
     fn stash_draft(&mut self) {
         if let (Some(root), Some(path)) = (self.root.clone(), self.open_path.clone()) {
             if self.is_dirty() {
-                self.drafts.insert((root, path), (self.saved.clone(), self.buffer.clone()));
+                self.drafts.insert(
+                    (root, path),
+                    Draft {
+                        saved: self.saved.clone(),
+                        buffer: self.buffer.clone(),
+                        sig: self.disk_sig.clone(),
+                        conflict: self.conflict,
+                    },
+                );
             } else {
                 self.drafts.remove(&(root, path));
             }
         }
     }
 
-    pub(super) fn flush_sync(&mut self) {
-        if self.is_dirty()
-            && let (Some(root), Some(path)) = (self.root.clone(), self.open_path.clone())
-            && write_editable_file(&root, &path, &self.buffer).is_ok()
-        {
-            self.saved = self.buffer.clone();
-            self.drafts.remove(&(root, path));
+    fn enqueue_write(&mut self, root: String, path: String, expected: String, text: String, force: bool) {
+        if let Some(existing) = self.pending_writes.iter_mut().find(|w| w.root == root && w.path == path) {
+            existing.text = text;
+            existing.force |= force;
+            return;
         }
-        for ((root, path), (_, buf)) in std::mem::take(&mut self.drafts) {
-            let _ = write_editable_file(&root, &path, &buf);
+        self.pending_writes.push_back(PendingWrite { root, path, expected, text, force });
+    }
+
+    fn pump_writes(&mut self, ctx: &egui::Context) {
+        if self.save_job.is_some() {
+            return;
+        }
+        let Some(req) = self.pending_writes.pop_front() else { return };
+        let result = Job::default();
+        let worker_slot = result.clone();
+        let ctx_bg = ctx.clone();
+        let root_job = req.root.clone();
+        let path_job = req.path.clone();
+        let expected_job = req.expected;
+        let text_job = req.text.clone();
+        let force_job = req.force;
+        let handle = std::thread::spawn(move || {
+            let expected = (!force_job).then_some(expected_job.as_str());
+            let res = write_editable_file(&root_job, &path_job, expected, &text_job);
+            *worker_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            ctx_bg.request_repaint();
+        });
+        self.save_job = Some(SaveJob {
+            root: req.root,
+            path: req.path,
+            written: req.text,
+            result,
+            handle: Some(handle),
+        });
+    }
+
+    pub(super) fn flush_sync(&mut self) {
+        // Wait for any in-flight background write first so it can never land after a newer flush_sync write.
+        if let Some(mut job) = self.save_job.take() {
+            if let Some(handle) = job.handle.take() {
+                let _ = handle.join();
+            }
+            if let Some(res) = job.result.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                self.apply_save_result(job.root, job.path, job.written, res);
+            }
+        }
+        if self.is_dirty()
+            && !self.conflict
+            && let (Some(root), Some(path)) = (self.root.clone(), self.open_path.clone())
+        {
+            self.enqueue_write(root, path, self.saved.clone(), self.buffer.clone(), false);
+        }
+        for ((root, path), draft) in std::mem::take(&mut self.drafts) {
+            if !draft.conflict {
+                self.enqueue_write(root, path, draft.saved, draft.buffer, false);
+            }
+        }
+        while let Some(w) = self.pending_writes.pop_front() {
+            let expected = (!w.force).then_some(w.expected.as_str());
+            let res = write_editable_file(&w.root, &w.path, expected, &w.text);
+            self.apply_save_result(w.root, w.path, w.text, res);
         }
     }
 
-    fn flush_current(&mut self, ctx: &egui::Context) -> bool {
-        if self.save_job.is_some() || !self.is_dirty() {
+    fn flush_current(&mut self, ctx: &egui::Context, force: bool) -> bool {
+        if !self.is_dirty() || (self.conflict && !force) {
             return false;
         }
         let (Some(root), Some(rel)) = (self.root.clone(), self.open_path.clone()) else { return false };
-        let text = self.buffer.clone();
         self.save_at = None;
-        let write_text = text.clone();
-        let root_job = root.clone();
-        let rel_job = rel.clone();
-        self.save_job = Some(SaveJob {
-            root,
-            path: rel,
-            written: text,
-            slot: spawn_job(ctx, move || write_editable_file(&root_job, &rel_job, &write_text)),
-        });
+        self.enqueue_write(root, rel, self.saved.clone(), self.buffer.clone(), force);
+        self.pump_writes(ctx);
         true
+    }
+
+    fn apply_save_result(&mut self, root: String, path: String, written: String, res: Result<Option<FileSig>, SaveErr>) -> bool {
+        let key = (root.clone(), path.clone());
+        let is_current = self.root.as_deref() == Some(root.as_str()) && self.open_path.as_deref() == Some(path.as_str());
+        match res {
+            Ok(new_sig) => {
+                self.failed_saves.remove(&key);
+                if is_current {
+                    self.saved = written;
+                    self.disk_sig = new_sig;
+                    self.conflict = false;
+                    self.saved_at = Some(Instant::now());
+                    self.reloaded_at = None;
+                    if self.buffer == self.saved {
+                        self.note = None;
+                        self.save_at = None;
+                        self.drafts.remove(&key);
+                    } else {
+                        self.save_at = Some(Instant::now() + AUTOSAVE_FOLLOWUP);
+                    }
+                } else if self.drafts.get(&key).is_some_and(|d| d.buffer == written) {
+                    self.drafts.remove(&key);
+                } else if let Some(d) = self.drafts.get_mut(&key) {
+                    d.saved = written;
+                    d.sig = new_sig;
+                    d.conflict = false;
+                }
+                true
+            }
+            Err(SaveErr::Conflict) => {
+                self.failed_saves.insert(key.clone());
+                if is_current {
+                    self.conflict = true;
+                    self.save_at = None;
+                    self.note = Some((true, "File changed on disk — choose Reload or Overwrite".into()));
+                } else if let Some(d) = self.drafts.get_mut(&key) {
+                    d.conflict = true;
+                }
+                false
+            }
+            Err(SaveErr::Msg(e)) => {
+                self.failed_saves.insert(key);
+                if is_current {
+                    self.save_at = None;
+                    self.note = Some((true, e));
+                }
+                false
+            }
+        }
     }
 
     fn reset_root(&mut self, ctx: &egui::Context, root: Option<String>) {
         if self.root != root {
             self.stash_draft();
-            self.flush_current(ctx);
+            self.flush_current(ctx, false);
             self.root = root;
             self.files.clear();
             self.files_loaded = false;
@@ -105,77 +281,142 @@ impl CodeEditor {
             self.open_path = None;
             self.saved.clear();
             self.buffer.clear();
+            self.disk_sig = None;
+            self.conflict = false;
             self.load_error = false;
             self.load_job = None;
+            self.watch_at = None;
+            self.watch_job = None;
+            self.reload_job = None;
+            self.reloaded_at = None;
             self.save_at = None;
             self.saved_at = None;
             self.note = None;
+            self.line_count = 0;
+            self.gutter.clear();
+            self.gutter_dirty = true;
         }
     }
 
-    fn poll(&mut self) -> bool {
-        if let Some((root, files)) = self.files_job.as_ref().and_then(|(r, slot)| slot.lock().unwrap().take().map(|f| (r, f))) {
+    fn poll(&mut self, ctx: &egui::Context) -> bool {
+        if let Some((root, files)) = self
+            .files_job
+            .as_ref()
+            .and_then(|(r, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|f| (r, f)))
+        {
             if self.root.as_ref() == Some(root) {
                 self.files = files;
                 self.files_loaded = true;
             }
             self.files_job = None;
         }
-        if let Some((path, res)) = self.load_job.as_ref().and_then(|(p, slot)| slot.lock().unwrap().take().map(|res| (p.clone(), res))) {
+        if let Some((path, res)) = self
+            .load_job
+            .as_ref()
+            .and_then(|(p, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|res| (p.clone(), res)))
+        {
             if self.open_path.as_deref() == Some(path.as_str()) {
                 match res {
-                    Ok(text) => {
-                        self.saved = text.clone();
-                        self.buffer = text;
+                    Ok(loaded) => {
+                        self.saved = loaded.text.clone();
+                        self.buffer = loaded.text;
+                        self.disk_sig = loaded.sig;
+                        self.conflict = false;
                         self.load_error = false;
                         self.save_at = None;
+                        self.watch_at = Some(Instant::now());
                         self.note = None;
+                        self.gutter_dirty = true;
                     }
                     Err(e) => {
                         self.saved.clear();
                         self.buffer.clear();
+                        self.disk_sig = None;
+                        self.conflict = false;
                         self.load_error = true;
                         self.save_at = None;
                         self.note = Some((true, e));
+                        self.gutter_dirty = true;
                     }
                 }
             }
             self.load_job = None;
         }
         let finished = self.save_job.as_ref().and_then(|job| {
-            job.slot.lock().unwrap().take().map(|res| (job.root.clone(), job.path.clone(), job.written.clone(), res))
+            job.result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .map(|res| (job.root.clone(), job.path.clone(), job.written.clone(), res))
         });
         let mut saved_ok = false;
         if let Some((root, path, written, res)) = finished {
-            let is_current = self.root.as_deref() == Some(root.as_str()) && self.open_path.as_deref() == Some(path.as_str());
-            match res {
-                Ok(()) => {
-                    saved_ok = true;
-                    if is_current {
-                        self.saved = written;
-                        self.saved_at = Some(Instant::now());
-                        if self.buffer == self.saved {
-                            self.note = None;
-                            self.save_at = None;
-                            self.drafts.remove(&(root, path));
-                        } else {
-                            self.save_at = Some(Instant::now() + AUTOSAVE_FOLLOWUP);
-                        }
-                    } else if self.drafts.get(&(root.clone(), path.clone())).is_some_and(|(_, buf)| buf == &written) {
-                        self.drafts.remove(&(root, path));
-                    }
-                }
-                Err(e) => {
-                    if is_current {
-                        self.save_at = None;
-                        self.note = Some((true, e));
-                    }
+            if let Some(mut job) = self.save_job.take()
+                && let Some(handle) = job.handle.take()
+            {
+                let _ = handle.join();
+            }
+            saved_ok = self.apply_save_result(root, path, written, res);
+            self.pump_writes(ctx);
+        }
+        if let Some((root, path, sig)) = self
+            .watch_job
+            .as_ref()
+            .and_then(|(r, p, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| (r.clone(), p.clone(), s)))
+        {
+            self.watch_job = None;
+            if self.root.as_deref() == Some(root.as_str())
+                && self.open_path.as_deref() == Some(path.as_str())
+                && sig.is_some()
+                && sig != self.disk_sig
+            {
+                if self.is_dirty() {
+                    self.conflict = true;
+                    self.save_at = None;
+                    self.failed_saves.insert((root, path));
+                    self.note = Some((true, "File changed on disk — choose Reload or Overwrite".into()));
+                } else if self.reload_job.is_none() && self.save_job.is_none() {
+                    let (r_job, p_job) = (root.clone(), path.clone());
+                    self.reload_job = Some((root, path, spawn_job(ctx, move || read_editable_file(&r_job, &p_job))));
                 }
             }
-            self.save_job = None;
+        }
+        if let Some((root, path, res)) = self
+            .reload_job
+            .as_ref()
+            .and_then(|(r, p, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|res| (r.clone(), p.clone(), res)))
+        {
+            self.reload_job = None;
+            if self.root.as_deref() == Some(root.as_str())
+                && self.open_path.as_deref() == Some(path.as_str())
+                && let Ok(loaded) = res
+            {
+                if !self.is_dirty() {
+                    if loaded.text != self.saved {
+                        self.saved = loaded.text.clone();
+                        self.buffer = loaded.text;
+                        self.gutter_dirty = true;
+                        self.reloaded_at = Some(Instant::now());
+                        self.saved_at = None;
+                    }
+                    self.disk_sig = loaded.sig;
+                    self.conflict = false;
+                    self.failed_saves.remove(&(root, path));
+                    self.note = None;
+                } else if loaded.text != self.saved {
+                    self.conflict = true;
+                    self.save_at = None;
+                    self.failed_saves.insert((root, path));
+                    self.note = Some((true, "File changed on disk — choose Reload or Overwrite".into()));
+                }
+            }
         }
         saved_ok
     }
+}
+
+fn file_sig(meta: &std::fs::Metadata) -> FileSig {
+    FileSig { len: meta.len(), modified: meta.modified().ok() }
 }
 
 fn resolve_inside(root: &str, rel: &str) -> Result<std::path::PathBuf, String> {
@@ -187,7 +428,13 @@ fn resolve_inside(root: &str, rel: &str) -> Result<std::path::PathBuf, String> {
     Ok(target)
 }
 
-fn read_editable_file(root: &str, rel: &str) -> Result<String, String> {
+fn stat_sig(root: &str, rel: &str) -> Option<FileSig> {
+    let path = resolve_inside(root, rel).ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    meta.is_file().then(|| file_sig(&meta))
+}
+
+fn read_editable_file(root: &str, rel: &str) -> Result<LoadedFile, String> {
     let path = resolve_inside(root, rel)?;
     let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
@@ -196,23 +443,31 @@ fn read_editable_file(root: &str, rel: &str) -> Result<String, String> {
     if meta.len() > MAX_EDIT_BYTES {
         return Err(format!("File is too large to edit inline ({} KB; limit 1024 KB)", meta.len() / 1024));
     }
+    let sig = Some(file_sig(&meta));
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     if bytes.contains(&0) {
         return Err("Binary file cannot be edited as text".into());
     }
-    String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8".into())
+    let text = String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8".to_string())?;
+    Ok(LoadedFile { text, sig })
 }
 
-fn write_editable_file(root: &str, rel: &str, text: &str) -> Result<(), String> {
+fn write_editable_file(root: &str, rel: &str, expected: Option<&str>, text: &str) -> Result<Option<FileSig>, SaveErr> {
     use std::io::Write;
-    let base = std::fs::canonicalize(root).map_err(|e| format!("Cannot open project root: {e}"))?;
-    let path = resolve_inside(root, rel)?;
-    let meta = std::fs::metadata(&path).map_err(|e| format!("Cannot stat {rel}: {e}"))?;
+    let base = std::fs::canonicalize(root).map_err(|e| SaveErr::Msg(format!("Cannot open project root: {e}")))?;
+    let path = resolve_inside(root, rel).map_err(SaveErr::Msg)?;
+    let meta = std::fs::metadata(&path).map_err(|e| SaveErr::Msg(format!("Cannot stat {rel}: {e}")))?;
     if !meta.is_file() {
-        return Err("Refused to overwrite a non-regular file".into());
+        return Err(SaveErr::Msg("Refused to overwrite a non-regular file".into()));
+    }
+    if let Some(expected_text) = expected {
+        let on_disk = std::fs::read(&path).map_err(|e| SaveErr::Msg(format!("Save failed: {e}")))?;
+        if on_disk != expected_text.as_bytes() {
+            return Err(SaveErr::Conflict);
+        }
     }
     let perms = meta.permissions();
-    let dir = path.parent().ok_or("Invalid file path")?;
+    let dir = path.parent().ok_or_else(|| SaveErr::Msg("Invalid file path".into()))?;
     let tmp = dir.join(format!(".leo-save-{}.tmp", uuid::Uuid::new_v4()));
     let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
@@ -227,9 +482,9 @@ fn write_editable_file(root: &str, rel: &str, text: &str) -> Result<(), String> 
     })();
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Save failed: {e}"));
+        return Err(SaveErr::Msg(format!("Save failed: {e}")));
     }
-    Ok(())
+    Ok(std::fs::metadata(&path).ok().map(|m| file_sig(&m)))
 }
 
 impl App {
@@ -244,21 +499,34 @@ impl App {
             return;
         }
         self.editor.stash_draft();
-        self.editor.flush_current(ctx);
+        self.editor.flush_current(ctx, false);
         self.editor.open_path = Some(rel.clone());
         self.editor.load_error = false;
         self.editor.save_at = None;
         self.editor.saved_at = None;
-        if let Some((saved, buffer)) = self.editor.drafts.remove(&(root.clone(), rel.clone())) {
-            self.editor.saved = saved;
-            self.editor.buffer = buffer;
+        self.editor.reloaded_at = None;
+        self.editor.watch_at = None;
+        self.editor.watch_job = None;
+        self.editor.reload_job = None;
+        self.editor.gutter_dirty = true;
+        if let Some(draft) = self.editor.drafts.remove(&(root.clone(), rel.clone())) {
+            self.editor.saved = draft.saved;
+            self.editor.buffer = draft.buffer;
+            self.editor.disk_sig = draft.sig;
+            self.editor.conflict = draft.conflict;
             self.editor.load_job = None;
-            self.editor.save_at = Some(Instant::now() + AUTOSAVE_FOLLOWUP);
-            self.editor.note = Some((false, "Restored draft — auto-saving…".into()));
+            if draft.conflict {
+                self.editor.note = Some((true, "File changed on disk — choose Reload or Overwrite".into()));
+            } else {
+                self.editor.save_at = Some(Instant::now() + AUTOSAVE_FOLLOWUP);
+                self.editor.note = Some((false, "Restored draft — auto-saving…".into()));
+            }
             return;
         }
         self.editor.saved.clear();
         self.editor.buffer.clear();
+        self.editor.disk_sig = None;
+        self.editor.conflict = false;
         self.editor.note = None;
         self.editor.load_job = Some((rel.clone(), spawn_job(ctx, move || read_editable_file(&root, &rel))));
     }
@@ -272,8 +540,11 @@ impl App {
             self.editor.branch_at = None;
             self.editor.branch_job = None;
         }
-        if let Some((path, branch)) =
-            self.editor.branch_job.as_ref().and_then(|(p, slot)| slot.lock().unwrap().take().map(|b| (p.clone(), b)))
+        if let Some((path, branch)) = self
+            .editor
+            .branch_job
+            .as_ref()
+            .and_then(|(p, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|b| (p.clone(), b)))
         {
             if self.editor.branch_root.as_deref() == Some(path.as_str()) {
                 self.editor.branch = branch;
@@ -511,20 +782,35 @@ impl App {
     }
 
     pub(super) fn tick_editor(&mut self, ctx: &egui::Context) {
-        if self.editor.poll() {
+        if self.editor.poll(ctx) {
             self.changes_at = None;
         }
-        if self.editor.is_dirty() && self.editor.save_job.is_none()
+        if self.editor.is_dirty() && !self.editor.conflict && self.editor.save_job.is_none()
             && let Some(at) = self.editor.save_at
         {
             let now = Instant::now();
             if now >= at {
-                if self.editor.flush_current(ctx) {
+                if self.editor.flush_current(ctx, false) {
                     self.changes_at = None;
                 }
             } else {
                 ctx.request_repaint_after(at - now);
             }
+        }
+        if let (Some(root), Some(path)) = (self.editor.root.clone(), self.editor.open_path.clone())
+            && self.editor.load_job.is_none()
+            && !self.editor.load_error
+            && self.editor.save_job.is_none()
+            && self.editor.watch_job.is_none()
+            && self.editor.reload_job.is_none()
+            && self.editor.disk_sig.is_some()
+            && !self.editor.conflict
+            && ctx.input(|i| i.viewport().focused != Some(false))
+            && self.editor.watch_at.is_none_or(|at| at.elapsed() >= WATCH_INTERVAL)
+        {
+            self.editor.watch_at = Some(Instant::now());
+            let (r_job, p_job) = (root.clone(), path.clone());
+            self.editor.watch_job = Some((root, path, spawn_job(ctx, move || stat_sig(&r_job, &p_job))));
         }
         if let Some(saved_at) = self.editor.saved_at {
             let left = Duration::from_secs(SAVED_BADGE_SECS).saturating_sub(saved_at.elapsed());
@@ -534,10 +820,18 @@ impl App {
                 ctx.request_repaint_after(left);
             }
         }
+        if let Some(reloaded_at) = self.editor.reloaded_at {
+            let left = Duration::from_secs(SAVED_BADGE_SECS).saturating_sub(reloaded_at.elapsed());
+            if left.is_zero() {
+                self.editor.reloaded_at = None;
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
     }
 
-    fn save_editor_file(&mut self, ctx: &egui::Context) {
-        if self.editor.flush_current(ctx) {
+    fn save_editor_file(&mut self, ctx: &egui::Context, force: bool) {
+        if self.editor.flush_current(ctx, force) {
             self.changes_at = None;
         }
     }
@@ -552,9 +846,10 @@ impl App {
         }
         if self.editor.open_path.is_some()
             && self.editor.is_dirty()
+            && !self.editor.conflict
             && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::S)))
         {
-            self.save_editor_file(&ctx);
+            self.save_editor_file(&ctx, false);
         }
         let Some(open_path) = self.editor.open_path.clone() else {
             let mut pick = None;
@@ -622,8 +917,11 @@ impl App {
         let dirty = self.editor.is_dirty();
         let loading = self.editor.load_job.is_some();
         let saving = self.editor.save_job.is_some();
+        let conflict = self.editor.conflict;
         let mut close_file = false;
         let mut revert_file = false;
+        let mut reload_disk = false;
+        let mut overwrite_disk = false;
         let mut changed = false;
         Frame::new().inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -633,13 +931,25 @@ impl App {
                 let label = if dirty { format!("• {open_path}") } else { open_path.clone() };
                 ui.add(egui::Label::new(RichText::new(label).font(mono(12.0)).color(p().text)).truncate()).on_hover_text(&open_path);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if dirty && ui.add_enabled(!saving && !loading, egui::Button::new("Revert").frame(false)).clicked() {
+                    if dirty && !conflict && ui.add_enabled(!saving && !loading, egui::Button::new("Revert").frame(false)).clicked() {
                         revert_file = true;
                     }
                 });
             });
         });
-        if let Some((is_err, note)) = &self.editor.note {
+        if conflict {
+            Frame::new().fill(p().tint).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Changed on disk").size(12.0).color(p().danger));
+                    if ui.small_button("Reload").clicked() {
+                        reload_disk = true;
+                    }
+                    if ui.small_button("Overwrite").clicked() {
+                        overwrite_disk = true;
+                    }
+                });
+            });
+        } else if let Some((is_err, note)) = &self.editor.note {
             Frame::new().inner_margin(Margin::symmetric(16, 2)).show(ui, |ui| {
                 ui.add(egui::Label::new(RichText::new(note).size(12.0).color(if *is_err { p().danger } else { p().faint })).wrap());
             });
@@ -647,33 +957,41 @@ impl App {
         if loading {
             Frame::new().inner_margin(16).show(ui, |ui| ui.label(RichText::new("Loading file…").color(p().muted)));
         } else if !self.editor.load_error {
-            let line_count = self.editor.buffer.bytes().filter(|&b| b == b'\n').count() + 1;
+            self.editor.ensure_gutter();
+            let line_count = self.editor.line_count;
             let byte_count = self.editor.buffer.len();
-            let digits = line_count.to_string().len().max(2);
-            let status = if saving {
+            let large_note = if byte_count >= LARGE_EDIT_BYTES {
+                format!(" · Large ({} KB)", byte_count / 1024)
+            } else {
+                String::new()
+            };
+            let status = if conflict {
+                " · Conflict"
+            } else if saving {
                 " · Saving…"
             } else if dirty && self.editor.save_at.is_some() {
                 " · Auto-saving…"
             } else if dirty {
                 " · Not saved"
+            } else if self.editor.reloaded_at.is_some() {
+                " · Reloaded"
             } else if self.editor.saved_at.is_some() {
                 " · Saved"
             } else {
                 ""
             };
-            let footer_text = format!("{line_count} lines · {byte_count} bytes{status}");
+            let footer_text = format!("{line_count} lines · {byte_count} bytes{large_note}{status}");
             egui::Panel::bottom("code-editor-footer")
                 .show_separator_line(true)
                 .frame(Frame::new().fill(p().ground).inner_margin(Margin::symmetric(12, 4)))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(footer_text).font(mono(11.0)).color(p().faint));
+                    ui.label(RichText::new(footer_text).font(mono(11.0)).color(if conflict { p().danger } else { p().faint }));
                 });
             Frame::new().fill(p().code_bg).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
                 egui::ScrollArea::both().id_salt(("code-editor", &open_path)).auto_shrink(false).show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        let gutter: String = (1..=line_count).map(|n| format!("{n:>digits$}\n")).collect();
                         let g = ui.add(
-                            egui::Label::new(RichText::new(gutter.trim_end_matches('\n')).font(mono(12.0)).color(p().faint))
+                            egui::Label::new(RichText::new(self.editor.gutter.as_str()).font(mono(12.0)).color(p().faint))
                                 .selectable(false),
                         );
                         ui.add_space(6.0);
@@ -696,34 +1014,62 @@ impl App {
             });
         }
         if changed {
-            self.editor.note = None;
-            self.editor.saved_at = None;
-            if self.editor.is_dirty() {
-                self.editor.save_at = Some(Instant::now() + AUTOSAVE_DELAY);
-                ctx.request_repaint_after(AUTOSAVE_DELAY);
-            } else {
-                self.editor.save_at = None;
+            self.editor.gutter_dirty = true;
+            if !self.editor.conflict {
+                self.editor.note = None;
+                self.editor.saved_at = None;
+                self.editor.reloaded_at = None;
+                if self.editor.is_dirty() {
+                    self.editor.save_at = Some(Instant::now() + AUTOSAVE_DELAY);
+                    ctx.request_repaint_after(AUTOSAVE_DELAY);
+                } else {
+                    self.editor.save_at = None;
+                }
             }
         }
-        if close_file {
+        if reload_disk {
+            if let Some(root) = self.editor.root.clone() {
+                self.editor.conflict = false;
+                self.editor.failed_saves.remove(&(root.clone(), open_path.clone()));
+                self.editor.drafts.remove(&(root.clone(), open_path.clone()));
+                self.editor.save_at = None;
+                self.editor.note = None;
+                let rel = open_path.clone();
+                self.editor.load_job = Some((open_path, spawn_job(&ctx, move || read_editable_file(&root, &rel))));
+            }
+        } else if overwrite_disk {
+            self.save_editor_file(&ctx, true);
+        } else if close_file {
             self.editor.stash_draft();
-            if self.editor.flush_current(&ctx) {
+            if self.editor.flush_current(&ctx, false) {
                 self.changes_at = None;
             }
             self.editor.open_path = None;
             self.editor.note = None;
             self.editor.load_error = false;
             self.editor.load_job = None;
+            self.editor.watch_job = None;
+            self.editor.reload_job = None;
+            self.editor.reloaded_at = None;
+            self.editor.disk_sig = None;
+            self.editor.conflict = false;
             self.editor.save_at = None;
             self.editor.saved_at = None;
             self.editor.saved.clear();
             self.editor.buffer.clear();
+            self.editor.line_count = 0;
+            self.editor.gutter.clear();
+            self.editor.gutter_dirty = true;
         } else if revert_file {
             self.editor.buffer = self.editor.saved.clone();
+            self.editor.gutter_dirty = true;
             self.editor.save_at = None;
             self.editor.saved_at = None;
+            self.editor.conflict = false;
             if let Some(root) = &self.editor.root {
-                self.editor.drafts.remove(&(root.clone(), open_path));
+                let key = (root.clone(), open_path);
+                self.editor.drafts.remove(&key);
+                self.editor.failed_saves.remove(&key);
             }
             self.editor.note = None;
         }
@@ -755,17 +1101,19 @@ impl App {
             self.changes_at = None;
             self.changes_job = None;
         }
-        if let Some((path, result)) =
-            self.changes_job.as_ref().and_then(|(path, slot)| slot.lock().unwrap().take().map(|result| (path, result)))
+        if let Some((path, result)) = self
+            .changes_job
+            .as_ref()
+            .and_then(|(path, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|result| (path, result)))
         {
             if self.git_project.as_ref() == Some(path) && self.changes_at.is_some() {
                 self.changes = Some(result);
             }
             self.changes_job = None;
         }
-        if let Some((path, owner, message, mut result)) =
-            self.git_job.as_ref().and_then(|(path, owner, msg, slot)| slot.lock().unwrap().take().map(|result| (path, *owner, msg, result)))
-        {
+        if let Some((path, owner, message, mut result)) = self.git_job.as_ref().and_then(|(path, owner, msg, slot)| {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|result| (path, *owner, msg, result))
+        }) {
             if let (Err(error), Some(message)) = (&mut result, message) {
                 let mut restore = |draft: &mut String| {
                     if draft.is_empty() {
@@ -916,7 +1264,12 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         let r_ov = ui.selectable_value(&mut self.editor.tab, RightTab::Overview, RichText::new("Overview").font(medium(13.0)));
                         let r_ch = ui.selectable_value(&mut self.editor.tab, RightTab::Changes, RichText::new("Changes").font(medium(13.0)));
-                        let r_co = ui.selectable_value(&mut self.editor.tab, RightTab::Code, RichText::new("Code").font(medium(13.0)));
+                        let code_label = if self.editor.has_attention() { "Code •" } else { "Code" };
+                        let code_color = if self.editor.has_attention() { p().danger } else { p().text };
+                        let r_co = ui.selectable_value(&mut self.editor.tab, RightTab::Code, RichText::new(code_label).font(medium(13.0)).color(code_color));
+                        if self.editor.has_attention() {
+                            r_co.clone().on_hover_text("A file has a save error or disk conflict");
+                        }
                         self.hot.insert("tab-overview", r_ov.rect);
                         self.hot.insert("tab-changes", r_ch.rect);
                         self.hot.insert("tab-code", r_co.rect);
@@ -1377,7 +1730,7 @@ impl App {
                 let cwd = path.clone();
                 self.terminal_job = Some((path.clone(), spawn_job(ui.ctx(), move || crate::terminal::Terminal::new(&ctx, &cwd))));
             }
-            let terminal = self.terminal_job.as_ref().and_then(|(_, slot)| slot.lock().unwrap().take());
+            let terminal = self.terminal_job.as_ref().and_then(|(_, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
             if let Some(terminal) = terminal {
                 self.terminal = Some(terminal);
                 self.terminal_job = None;
@@ -1626,18 +1979,65 @@ mod tests {
     }
 
     #[test]
+    fn code_editor_detects_conflict_queues_switches_and_caches_gutter() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let a = dir.0.join("a.rs");
+        let b = dir.0.join("b.rs");
+        std::fs::write(&a, "let a = 1;\n").unwrap();
+        std::fs::write(&b, "let b = 1;\n").unwrap();
+        let root = dir.0.to_str().unwrap();
+
+        // External modification returns Conflict without clobbering disk.
+        std::fs::write(&a, "agent edit\n").unwrap();
+        let res = write_editable_file(root, "a.rs", Some("let a = 1;\n"), "user edit\n");
+        assert!(matches!(res, Err(SaveErr::Conflict)));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "agent edit\n");
+        // Forced overwrite succeeds and returns a fresh signature.
+        let sig = write_editable_file(root, "a.rs", None, "user edit\n").unwrap();
+        assert!(sig.is_some());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "user edit\n");
+
+        // Rapid file switches flush sequentially through pending_writes.
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.editor.enqueue_write(root.into(), "a.rs".into(), "user edit\n".into(), "a2\n".into(), false);
+        app.editor.enqueue_write(root.into(), "b.rs".into(), "let b = 1;\n".into(), "b2\n".into(), false);
+        app.editor.enqueue_write(root.into(), "a.rs".into(), "wrong-later\n".into(), "a3\n".into(), false);
+        app.editor.flush_sync();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a3\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "b2\n");
+        assert!(!app.editor.has_attention());
+
+        // Cached gutter updates only when marked dirty.
+        app.editor.buffer = "one\ntwo\nthree\n".into();
+        app.editor.gutter_dirty = true;
+        app.editor.ensure_gutter();
+        assert_eq!(app.editor.line_count, 4);
+        assert_eq!(app.editor.gutter, " 1\n 2\n 3\n 4");
+        app.editor.buffer = "single".into();
+        app.editor.ensure_gutter();
+        assert_eq!(app.editor.line_count, 4);
+        app.editor.gutter_dirty = true;
+        app.editor.ensure_gutter();
+        assert_eq!(app.editor.line_count, 1);
+        assert_eq!(app.editor.gutter, " 1");
+    }
+
+    #[test]
     fn code_editor_saves_atomically_and_rejects_escape_and_binary() {
         let dir = crate::core::tests::TestDir::new();
         std::fs::create_dir_all(&dir.0).unwrap();
         let root = dir.0.to_str().unwrap();
         std::fs::write(dir.0.join("hello.rs"), "fn main() {}\n").unwrap();
         std::fs::write(dir.0.join("blob.bin"), b"\x00\x01\x02").unwrap();
-        assert_eq!(read_editable_file(root, "hello.rs").unwrap(), "fn main() {}\n");
-        write_editable_file(root, "hello.rs", "fn main() { println!(\"hi\"); }\n").unwrap();
-        assert_eq!(read_editable_file(root, "hello.rs").unwrap(), "fn main() { println!(\"hi\"); }\n");
-        assert!(read_editable_file(root, "blob.bin").unwrap_err().contains("Binary"));
+        assert_eq!(read_editable_file(root, "hello.rs").unwrap().text, "fn main() {}\n");
+        write_editable_file(root, "hello.rs", Some("fn main() {}\n"), "fn main() { println!(\"hi\"); }\n").unwrap();
+        assert_eq!(read_editable_file(root, "hello.rs").unwrap().text, "fn main() { println!(\"hi\"); }\n");
+        assert!(read_editable_file(root, "blob.bin").err().unwrap().contains("Binary"));
         assert!(read_editable_file(root, "../outside").is_err());
-        assert!(write_editable_file(root, "../outside", "nope").is_err());
+        assert!(write_editable_file(root, "../outside", None, "nope").is_err());
     }
 
     #[test]

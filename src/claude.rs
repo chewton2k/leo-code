@@ -1261,7 +1261,7 @@ mod tests {
     #[test]
     fn parses_latest_assistant_prompt_size() {
         let tokens =
-            fixture().iter().flat_map(events).filter_map(|ev| if let Ev::ContextTokens(tokens) = ev { Some(tokens) } else { None }).last();
+            fixture().iter().flat_map(events).filter_map(|ev| if let Ev::ContextTokens(tokens) = ev { Some(tokens) } else { None }).next_back();
         assert_eq!(tokens, Some(54_984));
     }
 

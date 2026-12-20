@@ -104,10 +104,8 @@ pub fn login_path() -> &'static str {
 }
 
 fn expand_home(path: &str, home: Option<&OsStr>) -> PathBuf {
-    if path == "~" || path.starts_with("~/") {
-        if let Some(home) = home {
-            return PathBuf::from(home).join(path.strip_prefix("~/").unwrap_or(""));
-        }
+    if (path == "~" || path.starts_with("~/")) && let Some(home) = home {
+        return PathBuf::from(home).join(path.strip_prefix("~/").unwrap_or(""));
     }
     PathBuf::from(path)
 }

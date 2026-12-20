@@ -49,6 +49,7 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
 ];
 
 type Job<T> = Arc<Mutex<Option<T>>>;
+type GitJob = (String, egui::Id, Option<String>, Job<Result<String, String>>);
 
 enum UpdateState {
     Checking,
@@ -92,7 +93,7 @@ fn spawn_job<T: Send + 'static>(ctx: &egui::Context, run: impl FnOnce() -> T + S
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let result = run();
-        *worker_slot.lock().unwrap() = Some(result);
+        *worker_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
         ctx.request_repaint();
     });
     slot
@@ -140,7 +141,7 @@ pub struct App {
     git_thread: Option<String>,
     changes_at: Option<Instant>,
     changes_job: Option<(String, Job<Result<crate::git::ChangeView, String>>)>,
-    git_job: Option<(String, egui::Id, Option<String>, Job<Result<String, String>>)>,
+    git_job: Option<GitJob>,
     providers: Option<ProviderChecks>,
     terminal_cmd: Option<String>,
     focus_composer: bool,

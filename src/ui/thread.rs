@@ -664,7 +664,7 @@ impl App {
 
         egui::Popup::from_toggle_button_response(&response)
             .id(response.id.with(&t.id))
-            .frame(egui::Frame::popup(&ui.style()).inner_margin(16))
+            .frame(egui::Frame::popup(ui.style()).inner_margin(16))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 let (usage, limits) = {
@@ -1968,11 +1968,9 @@ fn code_fence(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
         }
         return true;
     }
-    if indent < 4 && matches!(marker, b'`' | b'~') && run >= 3 {
-        if marker == b'~' || !trimmed[run..].contains('`') {
-            *fence = Some((marker, run));
-            return true;
-        }
+    if indent < 4 && matches!(marker, b'`' | b'~') && run >= 3 && (marker == b'~' || !trimmed[run..].contains('`')) {
+        *fence = Some((marker, run));
+        return true;
     }
     false
 }

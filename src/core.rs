@@ -264,8 +264,7 @@ fn last_number(out: &str) -> Option<f64> {
     let line = out.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
     line.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
         .filter_map(|w| w.trim_matches('.').parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .last()
+        .rfind(|v| v.is_finite())
 }
 
 /// The "Plan done" notice when `after` has every step Done and `before` did not.
@@ -458,6 +457,8 @@ struct ChangeTurn {
     ending: bool,
 }
 
+type DupeState = (u64, usize, HashSet<String>);
+
 pub struct Core {
     pub state: Mutex<State>,
     pub changed: Condvar,
@@ -493,7 +494,7 @@ pub struct Core {
     /// (receiver, path) -> when a peer notice about it was last steered in. Locked innermost.
     peer_notes: Mutex<HashMap<(String, String), Instant>>,
     /// Thread -> (turn, duplicate notes sent that turn, symbols already noted); see `take_dupe_note`. Locked innermost.
-    dupe_notes: Mutex<HashMap<String, (u64, usize, HashSet<String>)>>,
+    dupe_notes: Mutex<HashMap<String, DupeState>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
     usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
     /// Persistent per-project memory, swarm blackboard and outcome trajectories (Ruflo-inspired).
@@ -792,6 +793,7 @@ impl Core {
 
     /// Periodic disk housekeeping for long-running sessions (logs, recovery backups, orphaned attachments).
     pub(crate) fn housekeep(&self) {
+        self.memory.flush_dirty(&self.store);
         self.store.prune_old();
         let st = self.lock();
         self.store.sweep_attachments(&st);
@@ -1457,7 +1459,7 @@ impl Core {
     /// shortcut: "older than this turn" is approximated by skipping every file this thread touched, so a clone of a helper from a file it also edited is missed; compare against HEAD if that matters.
     fn nudge_dupes(&self, thread: &str, provider: Provider, turn: u64, cwd: &str, rels: &[String], touched: &[String]) {
         let spent = |seen: &HashMap<String, (u64, usize, HashSet<String>)>| seen.get(thread).is_some_and(|s| s.0 == turn && s.1 >= DUPE_NOTES);
-        if cwd.is_empty() || spent(&*self.dupe_notes.lock().unwrap()) {
+        if cwd.is_empty() || spent(&self.dupe_notes.lock().unwrap()) {
             return;
         }
         let new: Vec<_> = crate::mcp::added_symbols(cwd, rels).into_iter().filter(|s| matches!(s.kind, "fn" | "method")).collect();
@@ -2602,10 +2604,11 @@ impl Core {
             self.saved.lock().unwrap().remove(thread);
             let asking = t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. }));
             finish_thread(t);
-            if t.provider == Provider::Claude && matches!(end, TurnEnd::Failed(_) | TurnEnd::SendFailed(_) | TurnEnd::StopTimedOut) {
-                if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
-                    kill_group(proc.pid);
-                }
+            if t.provider == Provider::Claude
+                && matches!(end, TurnEnd::Failed(_) | TurnEnd::SendFailed(_) | TurnEnd::StopTimedOut)
+                && let Some(proc) = self.claude.lock().unwrap().remove(thread)
+            {
+                kill_group(proc.pid);
             }
             let rebuilding = std::mem::take(&mut t.context.rebuilding);
             let start = match end {
@@ -2823,6 +2826,7 @@ impl Core {
     }
 
     pub fn shutdown(&self) {
+        self.memory.flush_dirty(&self.store);
         let records = {
             let _starting = self.process_start.lock().unwrap();
             self.closing.store(true, Ordering::Release);
@@ -4115,8 +4119,7 @@ pub(crate) mod tests {
         core.store.flush();
         drop(core);
         let core = Core::new(Store::open(dir.0.clone()), || {});
-        let t = core.lock().thread(&id).unwrap().clone();
-        t
+        core.lock().thread(&id).unwrap().clone()
     }
 
     #[test]
@@ -4277,11 +4280,11 @@ pub(crate) mod tests {
         let (core, id) = thread(&dir);
         let shot = dir.file("a.png", b"png");
         let start = core.update(|st| begin_turn_with(st.thread_mut(&id).unwrap(), "look".into(), vec![shot.clone()]));
-        assert_eq!(start.3, [shot.clone()]);
+        assert_eq!(start.3, std::slice::from_ref(&shot));
         let item = core.lock().thread(&id).unwrap().items.last().unwrap().clone();
         assert_eq!((item.text.as_str(), item.attachments.clone()), ("look", vec![shot.clone()]));
         let back: Item = serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
-        assert_eq!(back.attachments, [shot.clone()]);
+        assert_eq!(back.attachments, std::slice::from_ref(&shot));
         // Sent while busy: queued with its image, then promoted with it.
         core.send_with(&id, "and this", vec![shot.clone().into()]);
         core.send(&id, "plain");
@@ -4290,11 +4293,11 @@ pub(crate) mod tests {
             let t = st.thread(&id).unwrap();
             assert_eq!((t.queue.clone(), t.queue_images.clone()), (vec!["and this".to_string(), "plain".into()], vec![vec![shot.clone()], vec![]]));
             let t: Thread = serde_json::from_str(&serde_json::to_string(t).unwrap()).unwrap();
-            assert_eq!(t.queue_images[0], [shot.clone()]);
+            assert_eq!(t.queue_images[0], std::slice::from_ref(&shot));
         }
         let next = core.finish_turn(&id, 1, TurnEnd::Completed(None)).unwrap();
         assert_eq!((next.2.as_str(), next.3.clone()), ("and this", vec![shot.clone()]));
-        assert_eq!(core.lock().thread(&id).unwrap().items.last().unwrap().attachments, [shot.clone()]);
+        assert_eq!(core.lock().thread(&id).unwrap().items.last().unwrap().attachments, std::slice::from_ref(&shot));
         let next = core.finish_turn(&id, 2, TurnEnd::Completed(None)).unwrap();
         assert_eq!((next.2.as_str(), next.3), ("plain", vec![]));
     }
@@ -4823,8 +4826,7 @@ pub(crate) mod tests {
             (t.provider, t.status) = (provider, Status::Idle);
             begin_turn(t, "go".into());
         });
-        let turn = core.lock().thread(id).unwrap().turn;
-        turn
+        core.lock().thread(id).unwrap().turn
     }
 
     #[test]
@@ -5397,8 +5399,8 @@ pub(crate) mod tests {
         let b_done = step("b", StepStatus::Done);
         assert_eq!(plan_done(&[a.clone(), b], &[a.clone(), b_done.clone()]), Some("Plan done · 2 steps".into()));
         assert_eq!(plan_done(&[a.clone(), b_done.clone()], &[a.clone(), b_done.clone()]), None, "already done");
-        assert_eq!(plan_done(&[], &[a.clone()]), Some("Plan done · 1 steps".into()));
-        assert_eq!(plan_done(&[a.clone()], &[]), None);
+        assert_eq!(plan_done(&[], std::slice::from_ref(&a)), Some("Plan done · 1 steps".into()));
+        assert_eq!(plan_done(std::slice::from_ref(&a), &[]), None);
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "go".into()));

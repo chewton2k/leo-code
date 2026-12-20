@@ -655,6 +655,7 @@ impl From<String> for HostError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn delegate(
     core: &Arc<Core>,
     coordination: &Coordination,
@@ -2517,7 +2518,7 @@ mod tests {
             assert!(reply.len() <= RETURN_CAP);
             let lines: Vec<_> = reply.lines().collect();
             assert_eq!(lines.len(), 2 * n);
-            for chunk in lines.chunks_exact(2) {
+            for chunk in lines.as_chunks::<2>().0 {
                 let retained = chunk[0].chars().count();
                 assert!(retained * 2 + chunk[1].len() + 1 >= RETURN_CAP / n - 2);
                 assert_eq!(chunk[1], format!("+{} more chars, use leo.status(id)", 3000 - retained));

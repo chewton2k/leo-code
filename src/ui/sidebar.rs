@@ -394,6 +394,7 @@ impl App {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn project_section(
         &mut self,
         ui: &mut Ui,

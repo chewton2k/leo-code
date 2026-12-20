@@ -123,10 +123,16 @@ struct ProjectMemory {
     trajectories: Vec<Trajectory>,
 }
 
+#[derive(Default)]
+struct MemoryState {
+    projects: HashMap<String, ProjectMemory>,
+    dirty_hits: std::collections::HashSet<String>,
+}
+
 /// Owned by `Core`; loads each project's memory lazily and persists through `Store`.
 #[derive(Default)]
 pub(crate) struct Memory {
-    projects: Mutex<HashMap<String, ProjectMemory>>,
+    state: Mutex<MemoryState>,
 }
 
 fn now_secs() -> i64 {
@@ -298,11 +304,35 @@ const TIER_NAMES: [&str; 3] = ["small", "medium", "large"];
 
 impl Memory {
     fn with_project<R>(&self, store: &Store, project: &str, f: impl FnOnce(&mut ProjectMemory) -> R) -> R {
-        let mut map = self.projects.lock().unwrap_or_else(|e| e.into_inner());
-        let mem = map.entry(project.to_string()).or_insert_with(|| load_project(store, project));
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mem = st.projects.entry(project.to_string()).or_insert_with(|| load_project(store, project));
         f(mem)
     }
 
+    fn with_project_and_dirty<R>(
+        &self,
+        store: &Store,
+        project: &str,
+        f: impl FnOnce(&mut ProjectMemory, &mut std::collections::HashSet<String>) -> R,
+    ) -> R {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let MemoryState { projects, dirty_hits } = &mut *st;
+        let mem = projects.entry(project.to_string()).or_insert_with(|| load_project(store, project));
+        f(mem, dirty_hits)
+    }
+
+    /// Persist projects whose hit counters were updated by reads without a subsequent write.
+    pub fn flush_dirty(&self, store: &Store) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dirty: Vec<String> = st.dirty_hits.drain().collect();
+        for project in dirty {
+            if let Some(mem) = st.projects.get(&project) {
+                persist(store, &project, mem);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn put(
         &self,
         store: &Store,
@@ -376,13 +406,13 @@ impl Memory {
     pub fn get(&self, store: &Store, project: &str, namespace: Option<&str>, key: &str, scope: &str) -> Result<Option<Entry>, String> {
         let ns = normalize_namespace(namespace)?;
         let scope_key = if ns == "swarm" { scope } else { "" };
-        Ok(self.with_project(store, project, |mem| {
+        Ok(self.with_project_and_dirty(store, project, |mem, dirty_hits| {
             let now = now_secs();
             prune_entries(mem, now);
             let e = mem.entries.iter_mut().find(|e| e.namespace == ns && e.key == key && e.scope == scope_key)?;
             e.hits = e.hits.saturating_add(1);
             let out = e.clone();
-            persist(store, project, mem);
+            dirty_hits.insert(project.to_string());
             Some(out)
         }))
     }
@@ -494,7 +524,7 @@ impl Memory {
         let q_set: HashSet<&str> = q_tokens.iter().map(String::as_str).collect();
         let q_tri = trigrams(q);
         let now = now_secs();
-        Ok(self.with_project(store, project, |mem| {
+        Ok(self.with_project_and_dirty(store, project, |mem, dirty_hits| {
             prune_entries(mem, now);
             let docs: Vec<(usize, Vec<String>)> = mem
                 .entries
@@ -578,7 +608,7 @@ impl Memory {
                 })
                 .collect();
             if !hits.is_empty() {
-                persist(store, project, mem);
+                dirty_hits.insert(project.to_string());
             }
             hits
         }))
@@ -789,7 +819,9 @@ impl Memory {
 
     pub fn clear(&self, store: &Store, project: &str) {
         // Insert an empty entry instead of removing so reads racing with async `Job::Remove` cannot resurrect old data.
-        self.projects.lock().unwrap_or_else(|e| e.into_inner()).insert(project.to_string(), ProjectMemory::default());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.dirty_hits.remove(project);
+        st.projects.insert(project.to_string(), ProjectMemory::default());
         store.remove_memory(project);
     }
 
@@ -827,6 +859,25 @@ mod tests {
 
     fn store(dir: &TestDir) -> Store {
         Store::open(std::path::PathBuf::from(dir.file("scratch", b"")).with_file_name("data"))
+    }
+
+    #[test]
+    fn search_batches_hits_until_flush_dirty() {
+        let dir = TestDir::new();
+        let s = store(&dir);
+        let mem = Memory::default();
+        mem.put(&s, "p", Some("patterns"), "k1", "alpha bravo charlie", vec![], "", false).unwrap();
+        s.flush();
+        let hits = mem.search(&s, "p", "alpha bravo", None, "", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(mem.state.lock().unwrap().dirty_hits.contains("p"));
+        mem.flush_dirty(&s);
+        assert!(!mem.state.lock().unwrap().dirty_hits.contains("p"));
+        s.flush();
+        let reloaded = Memory::default();
+        let got = reloaded.get(&s, "p", Some("patterns"), "k1", "").unwrap().unwrap();
+        // 1 hit from search() persisted by flush_dirty(), +1 hit from get() above.
+        assert_eq!(got.hits, 2);
     }
 
     #[test]

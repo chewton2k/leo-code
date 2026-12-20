@@ -1127,6 +1127,7 @@ fn changed_paths(item: &Value) -> String {
     changed_path_list(item).join(", ")
 }
 
+#[allow(clippy::needless_return)]
 fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
     match ev {
         Ev::Started { id: item_id, kind, text } => core.edit_turn(id, number, |t| match t.item_mut(&item_id) {
@@ -1919,7 +1920,7 @@ mod tests {
         core.update(|st| st.settings.autonomous = true);
         let (srv, reader) = fake_server();
         bound_turn(&core, &srv, &id);
-        let written = replies(&core, srv, reader, &[request.clone()]);
+        let written = replies(&core, srv, reader, std::slice::from_ref(&request));
         assert!(written.contains(r#""id":5"#) && written.contains("-32601"), "{written}");
         assert_eq!(core.lock().thread(&id).unwrap().status, Status::Running);
 

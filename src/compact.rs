@@ -117,7 +117,7 @@ fn clean_claude_output(input: &Value) -> Option<Value> {
         || response["isImage"] == true
         || response["interrupted"] == true
         || response["exitCode"].as_i64().is_some_and(|code| code != 0)
-        || response["stderr"].as_str()? != ""
+        || !response["stderr"].as_str()?.is_empty()
     {
         return None;
     }
