@@ -1,5 +1,17 @@
 use super::*;
 
+/// Opacity/motion progress (0..=1) for a short entrance animation; respects `reduce_motion` and stops repainting once settled.
+pub fn reveal(ctx: &egui::Context, started: Instant, duration_ms: u64) -> f32 {
+    if ctx.global_style().animation_time == 0.0 || duration_ms == 0 {
+        return 1.0;
+    }
+    let t = (started.elapsed().as_secs_f32() / (duration_ms as f32 / 1000.0)).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    egui::emath::easing::cubic_out(t)
+}
+
 /// Opacity of a breathing mark: 0.45 to 1 and back, 1.6 s each way. Asks for repaints, so call it only while something is busy.
 pub fn breathe(ctx: &egui::Context) -> f32 {
     if ctx.global_style().animation_time == 0.0 {
@@ -279,6 +291,10 @@ mod tests {
         assert_eq!(breathe(&ctx), 1.0);
         crate::theme::follow_system(&ctx, "system", false);
         assert!(ctx.global_style().animation_time > 0.0);
+        let p0 = reveal(&ctx, Instant::now(), 150);
+        assert!((0.0..=1.0).contains(&p0));
+        crate::theme::follow_system(&ctx, "system", true);
+        assert_eq!(reveal(&ctx, Instant::now(), 150), 1.0);
     }
 
     #[test]

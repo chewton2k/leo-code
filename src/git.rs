@@ -6,6 +6,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const DIFF_CAP: usize = 1 << 20;
+const READ_CAP: usize = 16 << 20;
 const PREVIEW_CAP: u64 = 64 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -31,11 +32,27 @@ fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
     git_timed(cwd, args, ACTION_TIMEOUT)
 }
 
+/// Current branch name, or `@<short-sha>` when HEAD is detached.
+pub fn current_branch(cwd: &str) -> Option<String> {
+    let branch = git_timed(cwd, &["branch", "--show-current"], READ_TIMEOUT).ok()?;
+    let trimmed = branch.trim();
+    if !trimmed.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    let head = git_timed(cwd, &["rev-parse", "--short", "HEAD"], READ_TIMEOUT).ok()?;
+    let short = head.trim();
+    (!short.is_empty()).then(|| format!("@{short}"))
+}
+
 pub fn can_auto_stage_or_commit(cwd: &str) -> bool {
     let limit = Duration::from_secs(5);
     if ["core.hooksPath", "core.fsmonitor"].into_iter().any(|key| {
         !matches!(git_timed(cwd, &["config", "--get", key], limit), Err(e) if e.is_empty())
     }) {
+        return false;
+    }
+    const LOCAL_EXEC_KEYS: &str = r"^(core\.(sshCommand|pager|editor)|credential\.helper|diff\.external|diff\..+\.(textconv|command)|filter\..+\.(clean|smudge|process)|sequence\.editor|merge\..+\.driver|gpg\.program)$";
+    if !matches!(git_timed(cwd, &["config", "--local", "--get-regexp", LOCAL_EXEC_KEYS], limit), Err(e) if e.is_empty()) {
         return false;
     }
     let Ok(hooks) = git_timed(cwd, &["rev-parse", "--path-format=absolute", "--git-path", "hooks"], limit) else { return false };
@@ -96,7 +113,7 @@ fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path
 
 fn timed(mut command: Command, cwd: &str, label: &str, limit: Duration, cap: Option<usize>) -> Result<Vec<u8>, String> {
     command.current_dir(cwd).env("PATH", crate::env::login_path());
-    let (status, mut stdout, stderr) = crate::env::run_capped(&mut command, limit, cap.unwrap_or(usize::MAX)).map_err(|e| match e.kind() {
+    let (status, mut stdout, stderr) = crate::env::run_capped(&mut command, limit, cap.unwrap_or(READ_CAP)).map_err(|e| match e.kind() {
         std::io::ErrorKind::TimedOut => format!("{label} took longer than {} s", limit.as_secs()),
         _ => format!("{label}: {e}"),
     })?;
@@ -270,12 +287,28 @@ pub fn commit(cwd: &str, message: &str, paths: &[String]) -> Result<String, Stri
     if paths.is_empty() {
         return Err("No changed files to commit".into());
     }
+    let mut already_args = vec!["diff", "--cached", "--name-only", "-z", "--"];
+    already_args.extend(paths.iter().map(String::as_str));
+    let already: HashSet<String> = git(cwd, &already_args)
+        .unwrap_or_default()
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
     let mut add = vec!["add", "-A", "--"];
     add.extend(paths.iter().map(String::as_str));
     git(cwd, &add)?;
     let mut commit = vec!["commit", "--only", "-m", message, "--"];
     commit.extend(paths.iter().map(String::as_str));
-    git(cwd, &commit)?;
+    if let Err(err) = git(cwd, &commit) {
+        let unstage: Vec<&str> = paths.iter().map(String::as_str).filter(|p| !already.contains(*p)).collect();
+        if !unstage.is_empty() {
+            let mut reset = vec!["reset", "-q", "HEAD", "--"];
+            reset.extend(unstage);
+            let _ = git(cwd, &reset);
+        }
+        return Err(err);
+    }
     git(cwd, &["log", "-1", "--format=%h %s"]).map(|s| s.trim().to_string())
 }
 
@@ -313,12 +346,12 @@ pub fn add_worktree(repo: &str, name: &str) -> Result<(String, String), String> 
     exclude_worktrees(&exclude).map_err(|e| format!("could not update .git/info/exclude: {e}"))?;
     let path = format!("{}/.leo/worktrees/{name}", repo.trim_end_matches('/'));
     let branch = format!("leo/{name}");
-    git(repo, &["worktree", "add", &path, "-b", &branch])?;
+    git(repo, &["worktree", "add", "-b", &branch, "--", &path])?;
     Ok((path, branch))
 }
 
 pub fn remove_worktree(repo: &str, path: &str) -> Result<(), String> {
-    git(repo, &["worktree", "remove", "--force", path]).map(drop)
+    git(repo, &["worktree", "remove", "--force", "--", path]).map(drop)
 }
 
 pub(crate) fn managed_worktree(repo: &str, path: &str) -> Option<String> {
@@ -841,6 +874,43 @@ mod tests {
         assert_eq!(git(d, &["show", "HEAD:other.txt"]).unwrap(), "old\n");
         assert_eq!(git(d, &["diff", "--cached", "--name-only"]).unwrap(), "other.txt\n");
         assert_eq!(changes(d).unwrap().iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["other.txt"]);
+    }
+
+    #[test]
+    fn failed_commit_unstages_only_newly_staged_paths() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let d = dir.to_str().unwrap();
+        std::fs::write(dir.join("a.txt"), "old\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "old\n").unwrap();
+        git(d, &["add", "-A"]).unwrap();
+        git(d, &["commit", "-qm", "init"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "new\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "new\n").unwrap();
+        git(d, &["add", "--", "b.txt"]).unwrap();
+        let hooks = dir.join("test-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\necho nope >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(d, &["config", "core.hooksPath", hooks.to_str().unwrap()]).unwrap();
+        assert!(commit(d, "will fail", &["a.txt".into(), "b.txt".into()]).is_err());
+        assert_eq!(git(d, &["diff", "--cached", "--name-only"]).unwrap(), "b.txt\n");
+    }
+
+    #[test]
+    fn current_branch_reports_branch_and_detached_head() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let d = dir.to_str().unwrap();
+        std::fs::write(dir.join("a.txt"), "hi\n").unwrap();
+        git(d, &["add", "-A"]).unwrap();
+        git(d, &["commit", "-qm", "init"]).unwrap();
+        git(d, &["checkout", "-qb", "feat/overview"]).unwrap();
+        assert_eq!(current_branch(d).as_deref(), Some("feat/overview"));
+        git(d, &["checkout", "-q", "--detach", "HEAD"]).unwrap();
+        let detached = current_branch(d).unwrap();
+        assert!(detached.starts_with('@') && detached.len() >= 5, "{detached}");
     }
 
     #[test]

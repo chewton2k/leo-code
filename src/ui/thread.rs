@@ -217,7 +217,7 @@ impl App {
             }
         }
         if let Some(t) = thread.filter(|t| t.loaded) {
-            self.lineage_overlay(ui, t, viewport, scroll.content_size.y);
+            self.lineage_popover(ui, t);
         }
         if let Some(t) = thread.filter(|t| t.loaded && !t.busy() && self.thread.as_ref() == Some(&t.id))
             && ui.input(|i| i.focused)
@@ -295,24 +295,56 @@ impl App {
             let (running, needs) = busy.fold((0, 0), |(r, n), t| (r + 1, n + usize::from(t.status == Status::WaitingApproval)));
             home_summary(running, needs)
         });
-        let path = self.project.as_ref().and_then(|id| self.core.lock().project(id).map(|pr| pr.path.clone())).unwrap_or_default();
-        let shown = tilde(&path, &std::env::var("HOME").unwrap_or_default());
-        ui.add_space((ui.available_height() * 0.25).max(24.0));
+        let (project_name, full_path) = self
+            .project
+            .as_ref()
+            .and_then(|id| self.core.lock().project(id).map(|pr| (pr.name.clone(), pr.path.clone())))
+            .unwrap_or_default();
+        let shown = tilde(&full_path, &std::env::var("HOME").unwrap_or_default());
+        ui.add_space((ui.available_height() * 0.22).max(24.0));
         ui.vertical_centered(|ui| {
+            blot(ui, 44.0, p().text);
+            ui.add_space(12.0);
             // ⌘N (or an empty open thread) asks the question; plain "nothing selected" is home and shows the swarm.
             let headline = home_line.unwrap_or_else(|| "What should we build?".into());
-            ui.label(RichText::new(headline).font(voice(20.0)).color(p().text));
-            ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(shown).color(p().faint)).truncate());
-            ui.add_space(12.0);
+            ui.label(RichText::new(headline).font(medium(22.0)).color(p().text));
+            if !project_name.is_empty() {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(&project_name).color(p().muted)).truncate())
+                    .on_hover_text(shown);
+            } else if !shown.is_empty() {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(shown).color(p().muted)).truncate());
+            }
+            ui.add_space(14.0);
             let word = egui::FontId::new(12.0, egui::TextStyle::Body.resolve(ui.style()).family);
             let width = |text: &str, font: egui::FontId| ui.painter().layout_no_wrap(text.into(), font, p().faint).size().x;
-            let total = width("⌘↵", mono(12.0)) + 8.0 + ui.spacing().item_spacing.x + width("to send", word);
+            let sep = ui.spacing().item_spacing.x;
+            let total = width("⌘↵", mono(12.0)) + 8.0 + sep + width("to send", word.clone());
+            let hints = [("⌘P", "File"), ("⇧⌘O", "Symbol"), ("⌘D", "Changes & Code"), ("⌘K", "Commands")];
+            let row_w: f32 = hints
+                .iter()
+                .map(|(k, l)| width(k, mono(12.0)) + 12.0 + sep + width(l, word.clone()))
+                .sum::<f32>()
+                + sep * 3.0;
             ui.horizontal(|ui| {
                 ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
                 keycap(ui, "⌘↵");
                 ui.label(RichText::new("to send").size(12.0).color(p().faint));
             });
+            ui.add_space(16.0);
+            if ui.available_width() >= row_w {
+                ui.horizontal(|ui| {
+                    ui.add_space(((ui.available_width() - row_w) / 2.0).max(0.0));
+                    for (i, (k, l)) in hints.iter().enumerate() {
+                        if i > 0 {
+                            ui.add_space(sep);
+                        }
+                        keycap(ui, k);
+                        ui.label(RichText::new(*l).size(12.0).color(p().faint));
+                    }
+                });
+            }
         });
     }
 
@@ -343,6 +375,9 @@ impl App {
                     if toggle_button(ui, icon::GIT_DIFF, &changes, self.show_changes, compact_actions).clicked() {
                         self.toggle_changes();
                     }
+                    if let Some(t) = t.filter(|t| t.loaded) {
+                        self.lineage_header_button(ui, t, compact_actions);
+                    }
                     if self.details {
                         ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text("⌃O to turn off");
                     }
@@ -364,6 +399,7 @@ impl App {
                                 Some(effort) => format!("{model} · {}", effort_label(effort)),
                             }
                         });
+                        let branch = self.poll_branch(ui.ctx()).map(str::to_string);
                         let context = t.map(|t| 100.0 * t.context_tokens as f64 / t.effective_context_window() as f64);
                         let percent = context.map(|pct| format!("{pct:.0}%"));
                         let swarm = t
@@ -375,18 +411,21 @@ impl App {
                             n => format!("{n} overlaps"),
                         });
                         let model_width = model.as_deref().map_or(0.0, |s| tag_width(s) + 13.0 + 2.0 * gap);
+                        let branch_width = branch.as_deref().map_or(0.0, |s| tag_width(s).min(150.0) + 18.0 + gap);
                         let usage_width = percent.as_deref().map_or(0.0, |s| 48.0 + tag_width(s) + 2.0 * gap);
                         let swarm_width = swarm.as_deref().map_or(0.0, |s| tag_width(s) + gap) + overlap.as_deref().map_or(0.0, |s| tag_width(s) + gap);
                         let min_title_width = 190.0;
-                        // Drop usage first, then swarm and overlap, then model.
+                        // Drop usage first, then branch, then swarm and overlap, then model.
                         let fits = |used: f32| width - used >= min_title_width;
                         let show_model = fits(model_width);
                         let show_swarm = show_model && fits(model_width + swarm_width);
-                        let show_usage = show_swarm && fits(model_width + swarm_width + usage_width);
+                        let show_branch = show_swarm && branch.is_some() && fits(model_width + swarm_width + branch_width);
+                        let show_usage = show_swarm && fits(model_width + swarm_width + if show_branch { branch_width } else { 0.0 } + usage_width);
                         let show_overlap = show_swarm;
                         let title_width = (width
                             - if show_model { model_width } else { 0.0 }
                             - if show_swarm { swarm_width } else { 0.0 }
+                            - if show_branch { branch_width } else { 0.0 }
                             - if show_usage { usage_width } else { 0.0 })
                         .max(min_title_width)
                         .min(width);
@@ -404,6 +443,19 @@ impl App {
                         if let (Some(t), Some(model)) = (t, model.filter(|_| show_model)) {
                             ui.add(provider_logo(t.provider, 13.0)).on_hover_text(t.provider.name());
                             ui.add(egui::Label::new(tag(&model)).truncate());
+                            if show_branch && let Some(branch) = &branch {
+                                let chip = ui
+                                    .scope(|ui| {
+                                        ui.set_max_width(150.0);
+                                        ui.add(egui::Button::new((ico(icon::GIT_BRANCH).color(p().faint), tag(branch))).truncate().frame(false))
+                                            .on_hover_text(format!("Branch {branch} — click for Overview"))
+                                    })
+                                    .inner;
+                                if chip.clicked() {
+                                    self.show_changes = true;
+                                    self.editor.tab = super::changes::RightTab::Overview;
+                                }
+                            }
                             if let Some(swarm) = swarm.filter(|_| show_swarm) {
                                 ui.add(egui::Label::new(tag(&swarm)).truncate());
                             }
@@ -429,59 +481,85 @@ impl App {
         ui.spacing_mut().item_spacing.y = item_spacing;
     }
 
-    fn lineage_overlay(&mut self, ui: &mut Ui, t: &Thread, viewport: egui::Rect, content_height: f32) {
-        if viewport.height() < 48.0 || viewport.width() < 100.0 {
+    pub(super) fn cancel_lineage_popover(&self, ctx: &egui::Context) -> bool {
+        let Some(open_id) = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new("lineage-open-id"))) else { return false };
+        if !ctx.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) {
+            return false;
+        }
+        if ctx.input(|i| i.events.iter().any(first_escape)) {
+            ctx.data_mut(|d| d.insert_temp(open_id, false));
+            return ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        }
+        false
+    }
+
+    pub(super) fn lineage_agents(&self, t: &Thread) -> Option<Vec<Thread>> {
+        let st = self.core.lock();
+        let mut root = t.id.clone();
+        while let Some(parent) = st.thread(&root).and_then(|t| t.parent.clone()) {
+            root = parent;
+        }
+        let mut ids = st.descendants(&root);
+        if ids.is_empty() {
+            return None;
+        }
+        ids.insert(0, root);
+        Some(ids.iter().filter_map(|id| st.thread(id)).map(Thread::list_entry).collect())
+    }
+
+    fn lineage_header_button(&mut self, ui: &mut Ui, t: &Thread, compact: bool) {
+        let Some(agents) = self.lineage_agents(t) else { return };
+        let id = egui::Id::new(("lineage", &agents[0].id));
+        let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        let attention = agents.iter().skip(1).any(|a| a.status == Status::WaitingApproval);
+        let count = agents.len() - 1;
+        let label = format!("Agents {count}");
+        let mut btn = toggle_button(ui, icon::ROBOT, &label, open, compact);
+        if attention && !open {
+            btn = btn.on_hover_text("An agent needs your approval");
+        }
+        let anchor_id = egui::Id::new("lineage-anchor");
+        ui.data_mut(|d| d.insert_temp(anchor_id, btn.rect));
+        if btn.clicked() {
+            open = !open;
+            ui.data_mut(|d| {
+                d.insert_temp(id, open);
+                if open {
+                    d.insert_temp(id.with("opened"), Instant::now());
+                    d.insert_temp(egui::Id::new("lineage-open-id"), id);
+                }
+            });
+        }
+    }
+
+    fn lineage_popover(&mut self, ui: &mut Ui, t: &Thread) {
+        let Some(agents) = self.lineage_agents(t) else { return };
+        let id = egui::Id::new(("lineage", &agents[0].id));
+        let mut expanded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        if !expanded {
             return;
         }
-        let agents: Vec<Thread> = {
-            let st = self.core.lock();
-            let mut root = t.id.clone();
-            while let Some(parent) = st.thread(&root).and_then(|t| t.parent.clone()) {
-                root = parent;
-            }
-            let mut ids = st.descendants(&root);
-            if ids.is_empty() {
-                return;
-            }
-            ids.insert(0, root);
-            ids.iter().filter_map(|id| st.thread(id)).map(Thread::list_entry).collect()
-        };
-        let id = egui::Id::new(("lineage", &agents[0].id));
-        let compact = viewport.width() < 680.0 || (viewport.width() < 1280.0 && viewport.height() - content_height < 404.0);
-        let initial = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(!compact);
-        let mut expanded = initial;
+        let Some(anchor) = ui.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("lineage-anchor"))) else { return };
         let (finished, active): (Vec<_>, Vec<_>) = agents.iter().skip(1).partition(|a| !a.busy() && a.status != Status::Failed);
         let mut history = !finished.is_empty() && ui.data(|d| d.get_temp::<bool>(id.with("history"))).unwrap_or(false);
-        let list_height = (viewport.height() - 184.0).clamp(32.0, 220.0);
+        let viewport = ui.ctx().content_rect();
+        let list_height = (viewport.height() - anchor.bottom() - 160.0).clamp(64.0, 260.0);
         let percent = 100.0 * t.context_tokens as f64 / t.effective_context_window() as f64;
         let mut open = None;
-        let can_expand = viewport.height() >= 222.0 && viewport.width() >= 264.0;
-        egui::Area::new(id.with((expanded && can_expand, history)))
-            .order(egui::Order::Middle)
-            .pivot(egui::Align2::RIGHT_BOTTOM)
-            .fixed_pos(viewport.right_bottom() - egui::vec2(10.0, 10.0))
+        let pos = egui::pos2(anchor.right().min(viewport.right() - 12.0), anchor.bottom() + 6.0);
+        let opened = ui.data(|d| d.get_temp::<Instant>(id.with("opened"))).unwrap_or_else(Instant::now);
+        let progress = reveal(ui.ctx(), opened, 140);
+        let pos = pos - egui::vec2(0.0, (1.0 - progress) * 6.0);
+        let resp = egui::Area::new(id.with(("popover", history)))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(pos)
+            .constrain_to(viewport.shrink(8.0))
+            .fade_in(false)
             .show(ui.ctx(), |ui| {
-                if !expanded || !can_expand {
-                    let attention = active.iter().any(|a| a.status == Status::WaitingApproval);
-                    let icon = ico(icon::ROBOT).color(if attention { p().agent } else { p().muted });
-                    let count = agents.len() - 1;
-                    let label = if viewport.width() < 420.0 { count.to_string() } else { format!("Agents {count}") };
-                    let button = egui::Button::new((icon, label, ico(icon::CARET_UP).color(p().muted)))
-                        .fill(p().raised).stroke(Stroke::new(1.0, p().line));
-                    let show = ui.add(button);
-                    let tip = if can_expand { "Show thread agents" } else { "Open agents overview" };
-                    show.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
-                    if show.on_hover_text(tip).clicked() {
-                        if can_expand {
-                            expanded = true;
-                        } else {
-                            self.toggle_agents();
-                        }
-                    }
-                    return;
-                }
+                ui.set_opacity(progress);
                 card(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(Margin::same(10)).shadow(lift()).show(ui, |ui| {
-                    ui.set_width(220.0);
+                    ui.set_width(248.0);
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.horizontal(|ui| {
                         if history {
@@ -495,9 +573,9 @@ impl App {
                             ui.label(tag("Lineage"));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let collapse = ui.add(egui::Button::new(ico(icon::CARET_DOWN).color(p().muted)).frame(false));
-                            collapse.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Collapse agents"));
-                            if collapse.on_hover_text("Collapse agents").clicked() {
+                            let close = ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false));
+                            close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close agents"));
+                            if close.on_hover_text("Close").clicked() {
                                 expanded = false;
                             }
                         });
@@ -512,6 +590,7 @@ impl App {
                         });
                         if resp.clicked() {
                             open = Some((agent.project.clone(), agent.id.clone()));
+                            expanded = false;
                         }
                     };
                     if !history {
@@ -541,12 +620,27 @@ impl App {
                     ui.separator();
                     let (bar, _) = usage_row(ui, "Context", &format!("{percent:.0}%"));
                     usage_bar(ui, bar.with_max_x(bar.right() + 48.0), percent);
+                    if row(ui, "Open Overview panel", false, 0.0, |ui| {
+                        ui.label(ico(icon::SIDEBAR_SIMPLE).color(p().muted));
+                        ui.label(RichText::new("Open Overview panel").color(p().text));
+                    })
+                    .clicked()
+                    {
+                        self.show_changes = true;
+                        self.editor.tab = super::changes::RightTab::Overview;
+                        expanded = false;
+                    }
                 });
             });
+        // Close when clicking outside the popover and header trigger, or on Escape.
+        let esc = ui.input(|i| i.key_pressed(Key::Escape));
+        let outside = ui.input(|i| i.pointer.any_pressed())
+            && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| !resp.response.rect.contains(p) && !anchor.contains(p));
+        if esc || outside {
+            expanded = false;
+        }
         ui.data_mut(|d| {
-            if expanded != initial {
-                d.insert_temp(id, expanded);
-            }
+            d.insert_temp(id, expanded);
             d.insert_temp(id.with("history"), history);
         });
         if let Some((project, id)) = open {
@@ -1811,7 +1905,7 @@ fn goal_chip(g: &crate::state::Goal, measuring: bool) -> String {
     }
 }
 
-fn usage_row(ui: &mut Ui, name: &str, value: &str) -> (egui::Rect, egui::Response) {
+pub(super) fn usage_row(ui: &mut Ui, name: &str, value: &str) -> (egui::Rect, egui::Response) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{name} {value}")));
     let y = rect.center().y;
@@ -2025,10 +2119,10 @@ mod tests {
         assert!(locate(&narrow, "Build").y < locate(&narrow, "Send").y);
         assert!(locate(&narrow, "Plan").x < locate(&narrow, "Default").x);
         for (width, button, expected) in [
+            (1340.0, "Agents 1", "Previous agents"),
             (1340.0, "Previous agents", "Check rendering"),
             (1340.0, icon::EYE, "Preview task"),
             (1340.0, icon::PENCIL_SIMPLE, "- [x] Preview task"),
-            (640.0, "Agents 1", "Check rendering"),
         ] {
             frame(width, vec![]);
             let pos = locate(&frame(width, vec![]), button);
@@ -2039,6 +2133,15 @@ mod tests {
             frame(width, vec![]);
             locate(&frame(width, vec![]), expected);
         }
+        // Narrow header shows the robot icon and still opens the popover on click.
+        frame(640.0, vec![]);
+        let pos = locate(&frame(640.0, vec![]), "Agents 1");
+        frame(640.0, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(640.0, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        frame(640.0, vec![]);
+        locate(&frame(640.0, vec![]), "Check rendering");
     }
 
     #[test]

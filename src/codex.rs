@@ -180,10 +180,8 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
                 dispatch(&core2, &srv, &v);
             }
         }
-        // Stdout closed: end the group (MCP servers, commands) before reaping, while the unreaped leader
-        // still reserves its pid, so a reused pid can never be hit.
-        crate::core::kill_group(pid);
-        let code = child.wait().ok().and_then(|s| s.code());
+        // Stdout closed: end the group (MCP servers, commands) and reap while the leader still reserves its pid.
+        let code = crate::core::kill_group_and_wait(&mut child);
         core2.log_event("proc_exit", "", json!({"program": "codex", "pid": pid, "code": code}));
         srv.closed.store(true, Ordering::Relaxed);
         server_exited(&core2, &srv, &stderr);
@@ -244,6 +242,9 @@ fn server_exited(core: &Arc<Core>, srv: &Arc<Server>, stderr: &Mutex<String>) {
         std::mem::take(&mut *turns)
     };
     for (_, tx) in srv.pending.lock().unwrap().drain() {
+        let _ = tx.send(Err("Codex stopped".into()));
+    }
+    for (_, tx) in srv.compacting.lock().unwrap().drain() {
         let _ = tx.send(Err("Codex stopped".into()));
     }
     for (_, turn) in turns {

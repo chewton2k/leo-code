@@ -1,0 +1,1014 @@
+//! Persistent per-project memory, swarm blackboard and outcome-based routing (Ruflo-inspired).
+//! Pure Rust, zero external dependencies, bounded size and sub-millisecond lexical/trigram search.
+
+use crate::store::Store;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const NAMESPACES: [&str; 5] = ["patterns", "decisions", "failures", "tasks", "swarm"];
+pub const DEFAULT_NAMESPACE: &str = "patterns";
+const MAX_ENTRIES: usize = 500;
+const MAX_TRAJECTORIES: usize = 300;
+const MAX_KEY_LEN: usize = 120;
+const MAX_VALUE_CHARS: usize = 2_000;
+const MAX_TAGS: usize = 8;
+const MAX_TAG_LEN: usize = 32;
+const SWARM_TTL_SECS: i64 = 86_400;
+const SCHEMA_VERSION: u32 = 1;
+
+const STOP: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "into", "are", "was", "were", "have", "has", "had",
+    "you", "your", "not", "but", "can", "will", "would", "should", "could", "what", "when", "where", "which",
+    "how", "why", "who", "then", "than", "them", "they", "its", "our", "also", "just", "like", "need", "want",
+    "please", "make", "use", "using", "used", "add", "fix", "get", "set", "all", "any", "out", "via", "per",
+    "file", "code", "update", "change", "check", "run",
+];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub namespace: String,
+    pub key: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Lead thread ID for ephemeral `swarm` entries; empty for project-wide namespaces.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
+    #[serde(default)]
+    pub pin: bool,
+    #[serde(default)]
+    pub hits: u32,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Trajectory {
+    pub task: String,
+    pub tier: String,
+    pub provider: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub spiked: bool,
+    #[serde(default)]
+    pub confidence_first: Option<u32>,
+    #[serde(default)]
+    pub confidence_last: Option<u32>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub tokens_in: u64,
+    #[serde(default)]
+    pub tokens_cached: u64,
+    #[serde(default)]
+    pub tokens_out: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touched: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub failure: String,
+    pub ts: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Hit {
+    pub namespace: String,
+    pub key: String,
+    pub value: String,
+    pub tags: Vec<String>,
+    pub pin: bool,
+    pub score: f32,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Stats {
+    pub entries: usize,
+    pub pinned: usize,
+    pub swarm: usize,
+    pub trajectories: usize,
+    pub ok_rate_pct: Option<u32>,
+    pub by_namespace: HashMap<String, usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InspectRow {
+    pub project_id: String,
+    pub project_name: String,
+    pub namespace: String,
+    pub key: String,
+    pub value: String,
+    pub scope: String,
+    pub pin: bool,
+    pub hits: u32,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Advice {
+    pub tier: String,
+    pub direction: String,
+    pub reason: String,
+    pub samples: usize,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ProjectMemory {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    entries: Vec<Entry>,
+    #[serde(default)]
+    trajectories: Vec<Trajectory>,
+}
+
+/// Owned by `Core`; loads each project's memory lazily and persists through `Store`.
+#[derive(Default)]
+pub(crate) struct Memory {
+    projects: Mutex<HashMap<String, ProjectMemory>>,
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+pub fn normalize_namespace(ns: Option<&str>) -> Result<&'static str, String> {
+    let raw = ns.unwrap_or(DEFAULT_NAMESPACE).trim().to_lowercase();
+    let ns = if raw.is_empty() { DEFAULT_NAMESPACE } else { raw.as_str() };
+    NAMESPACES.iter().copied().find(|n| *n == ns).ok_or_else(|| {
+        format!("unknown namespace {ns:?}; expected one of: {}", NAMESPACES.join(", "))
+    })
+}
+
+/// Reject values carrying high-confidence secret patterns so credentials never persist in memory.
+pub fn looks_secret(text: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN PGP PRIVATE KEY-----",
+        "AKIA",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "AIza",
+        "sk-ant-",
+        "sk-proj-",
+    ];
+    if PREFIXES.iter().any(|p| text.contains(p)) {
+        return true;
+    }
+    // Generic `sk-...` tokens (OpenAI/Anthropic-style, at least 24 chars after prefix).
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_')).any(|tok| {
+        tok.strip_prefix("sk-")
+            .is_some_and(|rest| rest.len() >= 24 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    })
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// Split prose, paths, `snake_case` and `camelCase` into lowercase search tokens.
+pub(crate) fn tokenize(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if cur.len() >= 2 && !STOP.contains(&cur.as_str()) {
+            out.push(std::mem::take(cur));
+        } else {
+            cur.clear();
+        }
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+                flush(&mut cur, &mut tokens);
+            }
+            cur.push(ch.to_ascii_lowercase());
+            prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        } else {
+            flush(&mut cur, &mut tokens);
+            prev_lower = false;
+        }
+    }
+    flush(&mut cur, &mut tokens);
+    tokens
+}
+
+fn trigrams(s: &str) -> HashSet<[u8; 3]> {
+    let bytes: Vec<u8> = s.to_lowercase().bytes().filter(|b| b.is_ascii_alphanumeric()).collect();
+    if bytes.len() < 3 {
+        return HashSet::new();
+    }
+    bytes.windows(3).map(|w| [w[0], w[1], w[2]]).collect()
+}
+
+fn trigram_jaccard(a: &HashSet<[u8; 3]>, b: &HashSet<[u8; 3]>) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f32;
+    let union = (a.len() + b.len()) as f32 - inter;
+    if union <= 0.0 { 0.0 } else { inter / union }
+}
+
+fn overlap_ratio(a: &[String], b: &[String]) -> f32 {
+    let sa: HashSet<&str> = a.iter().filter(|w| w.len() >= 4).map(String::as_str).collect();
+    let sb: HashSet<&str> = b.iter().filter(|w| w.len() >= 4).map(String::as_str).collect();
+    let denom = sa.len().min(sb.len());
+    if denom == 0 {
+        return 0.0;
+    }
+    sa.intersection(&sb).count() as f32 / denom as f32
+}
+
+fn scope_visible(entry: &Entry, ns: Option<&str>, scope: &str) -> bool {
+    if let Some(filter) = ns
+        && entry.namespace != filter
+    {
+        return false;
+    }
+    entry.namespace != "swarm" || (!scope.is_empty() && entry.scope == scope)
+}
+
+fn prune_entries(mem: &mut ProjectMemory, now: i64) {
+    mem.entries.retain(|e| e.namespace != "swarm" || now.saturating_sub(e.updated_at) < SWARM_TTL_SECS);
+    if mem.entries.len() <= MAX_ENTRIES {
+        return;
+    }
+    while mem.entries.len() > MAX_ENTRIES {
+        // Prefer evicting expired/unpinned entries with fewest hits, then oldest update.
+        let victim = mem
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.pin)
+            .min_by_key(|(_, e)| (e.namespace != "swarm", e.hits, e.updated_at))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        mem.entries.remove(victim);
+    }
+}
+
+fn load_project(store: &Store, project: &str) -> ProjectMemory {
+    let mut mem = match store.read_memory(project) {
+        Some(bytes) if !bytes.trim_ascii().is_empty() => match serde_json::from_slice::<ProjectMemory>(&bytes) {
+            Ok(mem) => mem,
+            Err(e) => {
+                store.quarantine_memory(project, &e.to_string());
+                ProjectMemory::default()
+            }
+        },
+        _ => ProjectMemory::default(),
+    };
+    mem.version = SCHEMA_VERSION;
+    prune_entries(&mut mem, now_secs());
+    if mem.trajectories.len() > MAX_TRAJECTORIES {
+        let drop_n = mem.trajectories.len() - MAX_TRAJECTORIES;
+        mem.trajectories.drain(..drop_n);
+    }
+    mem
+}
+
+fn persist(store: &Store, project: &str, mem: &ProjectMemory) {
+    if let Ok(bytes) = serde_json::to_vec(mem) {
+        store.save_memory(project, bytes);
+    }
+}
+
+fn tier_index(tier: &str) -> Option<usize> {
+    match tier {
+        "small" => Some(0),
+        "medium" => Some(1),
+        "large" => Some(2),
+        _ => None,
+    }
+}
+
+const TIER_NAMES: [&str; 3] = ["small", "medium", "large"];
+
+impl Memory {
+    fn with_project<R>(&self, store: &Store, project: &str, f: impl FnOnce(&mut ProjectMemory) -> R) -> R {
+        let mut map = self.projects.lock().unwrap_or_else(|e| e.into_inner());
+        let mem = map.entry(project.to_string()).or_insert_with(|| load_project(store, project));
+        f(mem)
+    }
+
+    pub fn put(
+        &self,
+        store: &Store,
+        project: &str,
+        namespace: Option<&str>,
+        key: &str,
+        value: &str,
+        tags: Vec<String>,
+        scope: &str,
+        pin: bool,
+    ) -> Result<Entry, String> {
+        let ns = normalize_namespace(namespace)?;
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || key.chars().count() > MAX_KEY_LEN {
+            return Err(format!("key must be 1 to {MAX_KEY_LEN} characters"));
+        }
+        if value.is_empty() {
+            return Err("value cannot be empty".into());
+        }
+        if looks_secret(value) || looks_secret(key) || tags.iter().any(|t| looks_secret(t)) {
+            return Err("refused to store content that looks like a secret or private key".into());
+        }
+        let value = clip_chars(value, MAX_VALUE_CHARS);
+        let tags: Vec<String> = tags
+            .into_iter()
+            .map(|t| clip_chars(t.trim(), MAX_TAG_LEN).to_lowercase())
+            .filter(|t| !t.is_empty())
+            .take(MAX_TAGS)
+            .collect();
+        let scope = if ns == "swarm" { scope.to_string() } else { String::new() };
+        let now = now_secs();
+        let entry = self.with_project(store, project, |mem| {
+            let entry = if let Some(existing) = mem.entries.iter_mut().find(|e| e.namespace == ns && e.key == key && e.scope == scope) {
+                existing.value = value;
+                existing.tags = tags;
+                existing.pin = pin;
+                existing.updated_at = now;
+                existing.clone()
+            } else {
+                let e = Entry {
+                    namespace: ns.to_string(),
+                    key: key.to_string(),
+                    value,
+                    tags,
+                    scope,
+                    pin,
+                    hits: 0,
+                    created_at: now,
+                    updated_at: now,
+                };
+                mem.entries.push(e.clone());
+                e
+            };
+            prune_entries(mem, now);
+            persist(store, project, mem);
+            entry
+        });
+        Ok(entry)
+    }
+
+    /// Returns whether an existing entry in this slot is pinned (so agent calls cannot overwrite/delete user-pinned notes).
+    pub fn is_pinned(&self, store: &Store, project: &str, namespace: Option<&str>, key: &str, scope: &str) -> bool {
+        let Ok(ns) = normalize_namespace(namespace) else { return false };
+        let scope_key = if ns == "swarm" { scope } else { "" };
+        self.with_project(store, project, |mem| {
+            mem.entries.iter().any(|e| e.namespace == ns && e.key == key && e.scope == scope_key && e.pin)
+        })
+    }
+
+    pub fn get(&self, store: &Store, project: &str, namespace: Option<&str>, key: &str, scope: &str) -> Result<Option<Entry>, String> {
+        let ns = normalize_namespace(namespace)?;
+        let scope_key = if ns == "swarm" { scope } else { "" };
+        Ok(self.with_project(store, project, |mem| {
+            let now = now_secs();
+            prune_entries(mem, now);
+            let e = mem.entries.iter_mut().find(|e| e.namespace == ns && e.key == key && e.scope == scope_key)?;
+            e.hits = e.hits.saturating_add(1);
+            let out = e.clone();
+            persist(store, project, mem);
+            Some(out)
+        }))
+    }
+
+    pub fn delete(&self, store: &Store, project: &str, namespace: Option<&str>, key: &str, scope: &str) -> Result<bool, String> {
+        let ns = normalize_namespace(namespace)?;
+        let scope_key = if ns == "swarm" { scope } else { "" };
+        Ok(self.with_project(store, project, |mem| {
+            let before = mem.entries.len();
+            mem.entries.retain(|e| !(e.namespace == ns && e.key == key && e.scope == scope_key));
+            let removed = mem.entries.len() < before;
+            if removed {
+                persist(store, project, mem);
+            }
+            removed
+        }))
+    }
+
+    pub fn set_pin(&self, store: &Store, project: &str, namespace: &str, key: &str, scope: &str, pin: bool) -> Result<bool, String> {
+        let ns = normalize_namespace(Some(namespace))?;
+        let scope_key = if ns == "swarm" { scope } else { "" };
+        Ok(self.with_project(store, project, |mem| {
+            let Some(entry) = mem.entries.iter_mut().find(|e| e.namespace == ns && e.key == key && e.scope == scope_key) else {
+                return false;
+            };
+            entry.pin = pin;
+            entry.updated_at = now_secs();
+            persist(store, project, mem);
+            true
+        }))
+    }
+
+    /// Cross-project view for Settings → Agents → Project memory inspector (includes `swarm` entries).
+    pub fn browse(&self, store: &Store, projects: &[(String, String)], query: &str, namespace: Option<&str>, limit: usize) -> Vec<InspectRow> {
+        let filter = namespace.and_then(|ns| normalize_namespace(Some(ns)).ok());
+        let q = query.trim().to_lowercase();
+        let now = now_secs();
+        let mut out = Vec::new();
+        for (project_id, project_name) in projects {
+            self.with_project(store, project_id, |mem| {
+                prune_entries(mem, now);
+                for e in &mem.entries {
+                    if filter.is_some_and(|ns| e.namespace != ns) {
+                        continue;
+                    }
+                    if !q.is_empty()
+                        && !e.key.to_lowercase().contains(&q)
+                        && !e.value.to_lowercase().contains(&q)
+                        && !e.tags.iter().any(|t| t.to_lowercase().contains(&q))
+                    {
+                        continue;
+                    }
+                    out.push(InspectRow {
+                        project_id: project_id.clone(),
+                        project_name: project_name.clone(),
+                        namespace: e.namespace.clone(),
+                        key: e.key.clone(),
+                        value: e.value.clone(),
+                        scope: e.scope.clone(),
+                        pin: e.pin,
+                        hits: e.hits,
+                        updated_at: e.updated_at,
+                    });
+                }
+            });
+        }
+        out.sort_by_key(|r| (!r.pin, std::cmp::Reverse(r.updated_at)));
+        out.truncate(limit.clamp(1, 200));
+        out
+    }
+
+    pub fn list(&self, store: &Store, project: &str, namespace: Option<&str>, scope: &str, limit: usize) -> Result<Vec<Entry>, String> {
+        let filter = match namespace {
+            Some(ns) if !ns.trim().is_empty() => Some(normalize_namespace(Some(ns))?),
+            _ => None,
+        };
+        let limit = limit.clamp(1, 100);
+        Ok(self.with_project(store, project, |mem| {
+            prune_entries(mem, now_secs());
+            let mut rows: Vec<Entry> = mem
+                .entries
+                .iter()
+                .filter(|e| scope_visible(e, filter, scope))
+                .cloned()
+                .collect();
+            rows.sort_by_key(|e| (!e.pin, std::cmp::Reverse(e.updated_at)));
+            rows.truncate(limit);
+            rows
+        }))
+    }
+
+    /// Hybrid IDF-weighted token + trigram similarity search with gentle recency decay.
+    pub fn search(&self, store: &Store, project: &str, query: &str, namespace: Option<&str>, scope: &str, limit: usize) -> Result<Vec<Hit>, String> {
+        let filter = match namespace {
+            Some(ns) if !ns.trim().is_empty() => Some(normalize_namespace(Some(ns))?),
+            _ => None,
+        };
+        let limit = limit.clamp(1, 50);
+        let q = query.trim();
+        if q.is_empty() {
+            return self.list(store, project, filter, scope, limit).map(|rows| {
+                rows.into_iter()
+                    .map(|e| Hit { namespace: e.namespace, key: e.key, value: e.value, tags: e.tags, pin: e.pin, score: 1.0, updated_at: e.updated_at })
+                    .collect()
+            });
+        }
+        let q_lower = q.to_lowercase();
+        let q_tokens = tokenize(q);
+        let q_set: HashSet<&str> = q_tokens.iter().map(String::as_str).collect();
+        let q_tri = trigrams(q);
+        let now = now_secs();
+        Ok(self.with_project(store, project, |mem| {
+            prune_entries(mem, now);
+            let docs: Vec<(usize, Vec<String>)> = mem
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| scope_visible(e, filter, scope))
+                .map(|(i, e)| {
+                    let mut toks = tokenize(&e.key);
+                    for t in &e.tags {
+                        toks.extend(tokenize(t));
+                    }
+                    toks.extend(tokenize(&e.value));
+                    (i, toks)
+                })
+                .collect();
+            if docs.is_empty() {
+                return vec![];
+            }
+            let n_docs = docs.len() as f32;
+            let mut df: HashMap<&str, usize> = HashMap::new();
+            for (_, toks) in &docs {
+                let unique: HashSet<&str> = toks.iter().map(String::as_str).collect();
+                for tok in unique {
+                    *df.entry(tok).or_insert(0) += 1;
+                }
+            }
+            let avg_len = (docs.iter().map(|(_, t)| t.len()).sum::<usize>() as f32 / n_docs).max(1.0);
+            let mut scored: Vec<(usize, f32)> = Vec::new();
+            for (idx, toks) in &docs {
+                let e = &mem.entries[*idx];
+                let mut tf: HashMap<&str, usize> = HashMap::new();
+                for t in toks {
+                    *tf.entry(t.as_str()).or_insert(0) += 1;
+                }
+                let doc_len = toks.len() as f32;
+                let mut bm25 = 0.0_f32;
+                for qt in &q_set {
+                    let f = *tf.get(qt).unwrap_or(&0) as f32;
+                    if f > 0.0 {
+                        let d = *df.get(qt).unwrap_or(&0) as f32;
+                        let idf = ((n_docs - d + 0.5) / (d + 0.5) + 1.0).ln();
+                        let denom = f + 1.2 * (1.0 - 0.75 + 0.75 * (doc_len / avg_len));
+                        bm25 += idf * (f * 2.2) / denom;
+                    }
+                }
+                let tri = trigram_jaccard(&q_tri, &trigrams(&format!("{} {} {}", e.key, e.tags.join(" "), e.value)));
+                let key_boost = if e.key.to_lowercase() == q_lower {
+                    3.0
+                } else if e.key.to_lowercase().contains(&q_lower) {
+                    1.2
+                } else {
+                    0.0
+                };
+                let raw = bm25 + tri * 2.0 + key_boost;
+                if raw <= 0.15 {
+                    continue;
+                }
+                let age_days = (now.saturating_sub(e.updated_at) as f32 / 86_400.0).max(0.0);
+                let recency = 1.0 / (1.0 + age_days / 30.0);
+                let pin_boost = if e.pin { 1.15 } else { 1.0 };
+                let score = raw * (0.75 + 0.25 * recency) * pin_boost;
+                scored.push((*idx, score));
+            }
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            scored.truncate(limit);
+            let max_score = scored.first().map_or(1.0, |(_, s)| s.max(0.001));
+            let hits: Vec<Hit> = scored
+                .into_iter()
+                .map(|(i, s)| {
+                    let e = &mut mem.entries[i];
+                    e.hits = e.hits.saturating_add(1);
+                    Hit {
+                        namespace: e.namespace.clone(),
+                        key: e.key.clone(),
+                        value: e.value.clone(),
+                        tags: e.tags.clone(),
+                        pin: e.pin,
+                        score: ((s / max_score) * 100.0).round() / 100.0,
+                        updated_at: e.updated_at,
+                    }
+                })
+                .collect();
+            if !hits.is_empty() {
+                persist(store, project, mem);
+            }
+            hits
+        }))
+    }
+
+    /// Raw (unnormalized) relevance search for internal `context_hints()` filtering.
+    fn search_raw(&self, store: &Store, project: &str, query: &str, namespaces: &[&str], limit: usize) -> Vec<(f32, Entry)> {
+        let q = query.trim();
+        if q.is_empty() {
+            return vec![];
+        }
+        let q_lower = q.to_lowercase();
+        let q_tokens = tokenize(q);
+        let q_set: HashSet<&str> = q_tokens.iter().map(String::as_str).collect();
+        let q_tri = trigrams(q);
+        let now = now_secs();
+        self.with_project(store, project, |mem| {
+            prune_entries(mem, now);
+            let docs: Vec<(usize, Vec<String>)> = mem
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| namespaces.contains(&e.namespace.as_str()))
+                .map(|(i, e)| {
+                    let mut toks = tokenize(&e.key);
+                    for t in &e.tags {
+                        toks.extend(tokenize(t));
+                    }
+                    toks.extend(tokenize(&e.value));
+                    (i, toks)
+                })
+                .collect();
+            if docs.is_empty() {
+                return vec![];
+            }
+            let n_docs = docs.len() as f32;
+            let mut df: HashMap<&str, usize> = HashMap::new();
+            for (_, toks) in &docs {
+                let unique: HashSet<&str> = toks.iter().map(String::as_str).collect();
+                for tok in unique {
+                    *df.entry(tok).or_insert(0) += 1;
+                }
+            }
+            let avg_len = (docs.iter().map(|(_, t)| t.len()).sum::<usize>() as f32 / n_docs).max(1.0);
+            let mut scored = Vec::new();
+            for (idx, toks) in &docs {
+                let e = &mem.entries[*idx];
+                let mut tf: HashMap<&str, usize> = HashMap::new();
+                for t in toks {
+                    *tf.entry(t.as_str()).or_insert(0) += 1;
+                }
+                let doc_len = toks.len() as f32;
+                let mut bm25 = 0.0_f32;
+                for qt in &q_set {
+                    let f = *tf.get(qt).unwrap_or(&0) as f32;
+                    if f > 0.0 {
+                        let d = *df.get(qt).unwrap_or(&0) as f32;
+                        let idf = ((n_docs - d + 0.5) / (d + 0.5) + 1.0).ln();
+                        let denom = f + 1.2 * (1.0 - 0.75 + 0.75 * (doc_len / avg_len));
+                        bm25 += idf * (f * 2.2) / denom;
+                    }
+                }
+                let tri = trigram_jaccard(&q_tri, &trigrams(&format!("{} {} {}", e.key, e.tags.join(" "), e.value)));
+                let key_boost = if e.key.to_lowercase() == q_lower {
+                    3.0
+                } else if e.key.to_lowercase().contains(&q_lower) {
+                    1.2
+                } else {
+                    0.0
+                };
+                let raw = bm25 + tri * 2.0 + key_boost;
+                if raw >= 0.65 {
+                    let age_days = (now.saturating_sub(e.updated_at) as f32 / 86_400.0).max(0.0);
+                    let recency = 1.0 / (1.0 + age_days / 30.0);
+                    let pin_boost = if e.pin { 1.15 } else { 1.0 };
+                    scored.push((*idx, raw * (0.75 + 0.25 * recency) * pin_boost));
+                }
+            }
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            scored.truncate(limit);
+            scored.into_iter().map(|(i, s)| (s, mem.entries[i].clone())).collect()
+        })
+    }
+
+    pub fn record_trajectory(&self, store: &Store, project: &str, mut traj: Trajectory) {
+        if project.is_empty() || traj.task.trim().is_empty() {
+            return;
+        }
+        // Scan secrets before clipping so tokens straddling the truncation boundary are still caught.
+        let task = traj.task.trim();
+        let failure = traj.failure.trim();
+        traj.task = if looks_secret(task) { "[redacted: secret pattern]".into() } else { clip_chars(task, 400) };
+        traj.failure = if looks_secret(failure) { "[redacted: secret pattern]".into() } else { clip_chars(failure, 240) };
+        traj.touched.truncate(12);
+        if traj.ts == 0 {
+            traj.ts = now_secs();
+        }
+        self.with_project(store, project, |mem| {
+            mem.trajectories.push(traj);
+            if mem.trajectories.len() > MAX_TRAJECTORIES {
+                let drop_n = mem.trajectories.len() - MAX_TRAJECTORIES;
+                mem.trajectories.drain(..drop_n);
+            }
+            persist(store, project, mem);
+        });
+    }
+
+    /// Outcome-based routing hint (SONA-lite): recommends stepping up after similar failures/spikes,
+    /// or stepping down when a cheaper tier repeatedly succeeded cleanly on similar tasks.
+    pub fn advise_tier(&self, store: &Store, project: &str, task: &str, baseline: &str) -> Option<Advice> {
+        let base_idx = tier_index(baseline)?;
+        let q_toks = tokenize(task);
+        if q_toks.is_empty() {
+            return None;
+        }
+        self.with_project(store, project, |mem| {
+            let similar: Vec<&Trajectory> = mem
+                .trajectories
+                .iter()
+                .filter(|t| overlap_ratio(&q_toks, &tokenize(&t.task)) >= 0.55)
+                .collect();
+            if similar.is_empty() {
+                return None;
+            }
+            // Escalate when the baseline tier struggled on similar tasks.
+            let at_base: Vec<&&Trajectory> = similar.iter().filter(|t| tier_index(&t.tier) == Some(base_idx)).collect();
+            let base_bad = at_base.iter().filter(|t| !t.ok || t.spiked).count();
+            if base_idx + 1 < TIER_NAMES.len() && base_bad > 0 && base_bad * 2 >= at_base.len() {
+                return Some(Advice {
+                    tier: TIER_NAMES[base_idx + 1].to_string(),
+                    direction: "up".into(),
+                    reason: format!("{base_bad}/{} similar {baseline} runs failed or spiked", at_base.len()),
+                    samples: at_base.len(),
+                });
+            }
+            // Step down only with strong clean evidence on the cheaper tier.
+            if base_idx > 0 {
+                let lower = TIER_NAMES[base_idx - 1];
+                let at_lower: Vec<&&Trajectory> = similar.iter().filter(|t| t.tier == lower).collect();
+                let all_clean = at_lower.len() >= 2
+                    && at_lower.iter().all(|t| t.ok && !t.spiked && t.confidence_last.is_none_or(|c| c >= 75));
+                if all_clean {
+                    return Some(Advice {
+                        tier: lower.to_string(),
+                        direction: "down".into(),
+                        reason: format!("{}/{} similar {lower} runs passed cleanly", at_lower.len(), at_lower.len()),
+                        samples: at_lower.len(),
+                    });
+                }
+            }
+            None
+        })
+    }
+
+    /// Compact project memory snippet for worker context packs, bounded to `budget_chars`.
+    pub fn context_hints(&self, store: &Store, project: &str, task: &str, budget_chars: usize) -> String {
+        if project.is_empty() || task.trim().is_empty() || budget_chars == 0 {
+            return String::new();
+        }
+        let mut out = String::new();
+        // Exclude ephemeral `swarm` namespace here; workers query `swarm` explicitly as needed.
+        let hits = self.search_raw(store, project, task, &["patterns", "decisions", "failures"], 3);
+        for (_, h) in hits {
+            let line = format!("- [{}] {}: {}\n", h.namespace, h.key, clip_chars(&h.value.replace('\n', " "), 180));
+            if out.len() + line.len() > budget_chars {
+                break;
+            }
+            out.push_str(&line);
+        }
+        let q_toks = tokenize(task);
+        let warning = self.with_project(store, project, |mem| {
+            mem.trajectories
+                .iter()
+                .rev()
+                .find(|t| (!t.ok || t.spiked) && !t.failure.is_empty() && overlap_ratio(&q_toks, &tokenize(&t.task)) >= 0.55)
+                .map(|t| format!("- [past {}] {}\n", if t.spiked { "spike" } else { "failure" }, clip_chars(&t.failure.replace('\n', " "), 180)))
+        });
+        if let Some(w) = warning
+            && out.len() + w.len() <= budget_chars
+        {
+            out.push_str(&w);
+        }
+        out.trim_end().to_string()
+    }
+
+    pub fn stats(&self, store: &Store, project: &str) -> Stats {
+        self.with_project(store, project, |mem| {
+            prune_entries(mem, now_secs());
+            let mut by_namespace = HashMap::new();
+            let (mut pinned, mut swarm) = (0, 0);
+            for e in &mem.entries {
+                *by_namespace.entry(e.namespace.clone()).or_insert(0) += 1;
+                if e.pin {
+                    pinned += 1;
+                }
+                if e.namespace == "swarm" {
+                    swarm += 1;
+                }
+            }
+            let total = mem.trajectories.len();
+            let ok_rate_pct = (total > 0).then(|| {
+                let ok = mem.trajectories.iter().filter(|t| t.ok && !t.spiked).count();
+                ((ok * 100) / total) as u32
+            });
+            Stats { entries: mem.entries.len(), pinned, swarm, trajectories: total, ok_rate_pct, by_namespace }
+        })
+    }
+
+    pub fn clear(&self, store: &Store, project: &str) {
+        // Insert an empty entry instead of removing so reads racing with async `Job::Remove` cannot resurrect old data.
+        self.projects.lock().unwrap_or_else(|e| e.into_inner()).insert(project.to_string(), ProjectMemory::default());
+        store.remove_memory(project);
+    }
+
+    /// Remove memory for a deleted project.
+    pub fn forget(&self, store: &Store, project: &str) {
+        self.clear(store, project);
+    }
+
+    pub fn aggregate_stats(&self, store: &Store, project_ids: &[String]) -> Stats {
+        let mut out = Stats::default();
+        let (mut ok_count, mut traj_total) = (0usize, 0usize);
+        for id in project_ids {
+            let s = self.stats(store, id);
+            out.entries += s.entries;
+            out.pinned += s.pinned;
+            out.swarm += s.swarm;
+            out.trajectories += s.trajectories;
+            for (k, v) in s.by_namespace {
+                *out.by_namespace.entry(k).or_insert(0) += v;
+            }
+            self.with_project(store, id, |mem| {
+                traj_total += mem.trajectories.len();
+                ok_count += mem.trajectories.iter().filter(|t| t.ok && !t.spiked).count();
+            });
+        }
+        out.ok_rate_pct = (traj_total > 0).then(|| ((ok_count * 100) / traj_total) as u32);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::tests::TestDir;
+
+    fn store(dir: &TestDir) -> Store {
+        Store::open(std::path::PathBuf::from(dir.file("scratch", b"")).with_file_name("data"))
+    }
+
+    #[test]
+    fn put_get_search_and_persist_round_trip() {
+        let dir = TestDir::new();
+        let s = store(&dir);
+        let mem = Memory::default();
+        mem.put(&s, "proj-1", Some("patterns"), "test-cmd", "Run cargo test -- --test-threads=2 for unit tests", vec!["rust".into()], "", true).unwrap();
+        mem.put(&s, "proj-1", Some("decisions"), "no-node", "Keep orchestration pure Rust in src/mcp.rs without Node.js", vec!["arch".into()], "", false).unwrap();
+        s.flush();
+
+        // Reload through a fresh Memory instance to prove disk persistence.
+        let reloaded = Memory::default();
+        let got = reloaded.get(&s, "proj-1", Some("patterns"), "test-cmd", "").unwrap().unwrap();
+        assert!(got.pin);
+        assert!(got.value.contains("cargo test"));
+        let hits = reloaded.search(&s, "proj-1", "test threads rust", None, "", 5).unwrap();
+        assert_eq!(hits[0].key, "test-cmd");
+        assert!(reloaded.delete(&s, "proj-1", Some("decisions"), "no-node", "").unwrap());
+        assert!(reloaded.get(&s, "proj-1", Some("decisions"), "no-node", "").unwrap().is_none());
+    }
+
+    #[test]
+    fn swarm_namespace_is_scoped_by_lead_thread() {
+        let dir = TestDir::new();
+        let s = store(&dir);
+        let mem = Memory::default();
+        mem.put(&s, "p", Some("swarm"), "finding-1", "Auth token parsing lives in src/auth.rs", vec![], "lead-a", false).unwrap();
+        assert!(mem.get(&s, "p", Some("swarm"), "finding-1", "lead-a").unwrap().is_some());
+        assert!(mem.get(&s, "p", Some("swarm"), "finding-1", "lead-b").unwrap().is_none());
+        assert_eq!(mem.search(&s, "p", "auth token", Some("swarm"), "lead-a", 5).unwrap().len(), 1);
+        assert!(mem.search(&s, "p", "auth token", Some("swarm"), "lead-b", 5).unwrap().is_empty());
+        assert!(mem.context_hints(&s, "p", "auth token", 500).is_empty());
+    }
+
+    #[test]
+    fn rejects_secrets_and_unknown_namespaces() {
+        let dir = TestDir::new();
+        let s = store(&dir);
+        let mem = Memory::default();
+        assert!(mem.put(&s, "p", Some("patterns"), "k", "ghp_1234567890abcdefghijklmnopqrstuv", vec![], "", false).is_err());
+        assert!(mem.put(&s, "p", Some("patterns"), "k", "sk-abcdefghijklmnopqrstuvwxyz123456", vec![], "", false).is_err());
+        assert!(mem.put(&s, "p", Some("patterns"), "k", "-----BEGIN PRIVATE KEY-----\n...", vec![], "", false).is_err());
+        assert!(mem.put(&s, "p", Some("bogus"), "k", "hello", vec![], "", false).is_err());
+        assert!(mem.put(&s, "p", Some("patterns"), "safe", "Use store.save_meta for state persistence", vec![], "", false).is_ok());
+    }
+
+    #[test]
+    fn adaptive_routing_escalates_and_steps_down_from_trajectories() {
+        let dir = TestDir::new();
+        let s = store(&dir);
+        let mem = Memory::default();
+        let t = |tier: &str, ok: bool, spiked: bool, conf: Option<u32>, failure: &str| Trajectory {
+            task: "Refactor codex rpc handshake timeout handling".into(),
+            tier: tier.into(),
+            provider: "claude".into(),
+            ok,
+            spiked,
+            confidence_first: conf,
+            confidence_last: conf,
+            duration_ms: 1000,
+            tokens_in: 100,
+            tokens_cached: 0,
+            tokens_out: 20,
+            touched: vec!["src/codex.rs".into()],
+            failure: failure.into(),
+            ts: now_secs(),
+        };
+        mem.record_trajectory(&s, "p", t("medium", false, false, Some(40), "deadlock on shutdown"));
+        let up = mem.advise_tier(&s, "p", "Refactor codex rpc handshake timeout logic", "medium").unwrap();
+        assert_eq!(up.tier, "large");
+        assert_eq!(up.direction, "up");
+        let hints = mem.context_hints(&s, "p", "codex rpc handshake timeout", 400);
+        assert!(hints.contains("deadlock on shutdown"));
+
+        // Separate task with clean small runs recommends stepping down from medium -> small.
+        let small_ok = |conf: u32| Trajectory {
+            task: "Update sidebar label copy in src/ui/sidebar.rs".into(),
+            tier: "small".into(),
+            provider: "codex".into(),
+            ok: true,
+            spiked: false,
+            confidence_first: Some(conf),
+            confidence_last: Some(conf),
+            duration_ms: 500,
+            tokens_in: 50,
+            tokens_cached: 0,
+            tokens_out: 10,
+            touched: vec!["src/ui/sidebar.rs".into()],
+            failure: String::new(),
+            ts: now_secs(),
+        };
+        mem.record_trajectory(&s, "p", small_ok(90));
+        mem.record_trajectory(&s, "p", small_ok(85));
+        let down = mem.advise_tier(&s, "p", "Update sidebar label copy in src/ui/sidebar.rs", "medium").unwrap();
+        assert_eq!(down.tier, "small");
+        assert_eq!(down.direction, "down");
+    }
+
+    #[test]
+    fn evicts_unpinned_entries_past_cap() {
+        let dir = TestDir::new();
+        let s = store(&dir);
+        let mem = Memory::default();
+        mem.put(&s, "p", Some("patterns"), "pinned", "keep me forever", vec![], "", true).unwrap();
+        for i in 0..MAX_ENTRIES + 10 {
+            mem.put(&s, "p", Some("tasks"), &format!("task-{i}"), "some completed summary", vec![], "", false).unwrap();
+        }
+        let stats = mem.stats(&s, "p");
+        assert_eq!(stats.entries, MAX_ENTRIES);
+        assert!(mem.get(&s, "p", Some("patterns"), "pinned", "").unwrap().is_some());
+    }
+
+    #[test]
+    fn trigram_fallback_matches_partial_or_typoed_queries() {
+        let dir = TestDir::new();
+        let s = store(&dir);
+        let mem = Memory::default();
+        mem.put(&s, "p", Some("patterns"), "worktree-cleanup", "Prune stale worktrees safely before deleting", vec![], "", false).unwrap();
+        let hits = mem.search(&s, "p", "worktre clenup", None, "", 5).unwrap();
+        assert_eq!(hits[0].key, "worktree-cleanup");
+    }
+
+    #[test]
+    fn browse_and_set_pin_work_across_projects() {
+        let dir = TestDir::new();
+        let s = store(&dir);
+        let mem = Memory::default();
+        mem.put(&s, "p1", Some("patterns"), "k1", "Alpha convention", vec!["ui".into()], "", false).unwrap();
+        mem.put(&s, "p2", Some("swarm"), "k2", "Beta finding", vec![], "lead-1", false).unwrap();
+        assert!(mem.set_pin(&s, "p1", "patterns", "k1", "", true).unwrap());
+        let rows = mem.browse(&s, &[("p1".into(), "One".into()), ("p2".into(), "Two".into())], "", None, 10);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].key, "k1");
+        assert!(rows[0].pin);
+        let filtered = mem.browse(&s, &[("p1".into(), "One".into()), ("p2".into(), "Two".into())], "beta", Some("swarm"), 10);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].key, "k2");
+    }
+
+    #[test]
+    fn secret_filter_catches_punctuation_tags_and_truncation_boundary() {
+        let dir = TestDir::new();
+        let s = store(&dir);
+        let mem = Memory::default();
+        assert!(looks_secret("bad key sk-abcdefghijklmnopqrstuvwxyz123456."));
+        assert!(mem.put(&s, "p", Some("patterns"), "k", "safe value", vec!["ghp_1234567890abcdef".into()], "", false).is_err());
+        let long_task = format!("{} sk-abcdefghijklmnopqrstuvwxyz123456", "a".repeat(385));
+        mem.record_trajectory(
+            &s,
+            "p",
+            Trajectory {
+                task: long_task,
+                tier: "medium".into(),
+                provider: "claude".into(),
+                ok: true,
+                spiked: false,
+                confidence_first: None,
+                confidence_last: None,
+                duration_ms: 1,
+                tokens_in: 1,
+                tokens_cached: 0,
+                tokens_out: 1,
+                touched: vec![],
+                failure: String::new(),
+                ts: now_secs(),
+            },
+        );
+        mem.with_project(&s, "p", |pm| {
+            assert_eq!(pm.trajectories[0].task, "[redacted: secret pattern]");
+        });
+    }
+
+    #[test]
+    fn clear_does_not_resurrect_before_async_remove() {
+        let dir = TestDir::new();
+        let s = store(&dir);
+        let mem = Memory::default();
+        mem.put(&s, "p", Some("patterns"), "k", "keep value", vec![], "", false).unwrap();
+        s.flush();
+        mem.clear(&s, "p");
+        // Immediately reading before flush must still see empty memory.
+        assert_eq!(mem.stats(&s, "p").entries, 0);
+    }
+}

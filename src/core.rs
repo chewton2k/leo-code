@@ -32,8 +32,6 @@ impl TurnEnd {
 /// Provider, turn number, prompt text, image paths.
 pub(crate) type TurnStart = (Provider, u64, String, Vec<String>);
 
-/// Codex's prompt cache lifetime is not documented; 10 minutes is an assumption.
-const CODEX_CACHE_SECS: i64 = 600;
 const STORAGE_IDLE: i64 = 7 * 86_400;
 const STALL: Duration = Duration::from_secs(600);
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(2);
@@ -464,7 +462,7 @@ pub struct Core {
     pub state: Mutex<State>,
     pub changed: Condvar,
     repaint: Box<dyn Fn() + Send + Sync>,
-    store: Store,
+    pub(crate) store: Store,
     worktree_cleanup: Mutex<()>,
     closing: AtomicBool,
     process_start: Mutex<()>,
@@ -498,6 +496,8 @@ pub struct Core {
     dupe_notes: Mutex<HashMap<String, (u64, usize, HashSet<String>)>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
     usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
+    /// Persistent per-project memory, swarm blackboard and outcome trajectories (Ruflo-inspired).
+    pub(crate) memory: crate::memory::Memory,
 }
 
 impl Core {
@@ -569,6 +569,7 @@ impl Core {
             peer_notes: Mutex::new(HashMap::new()),
             dupe_notes: Mutex::new(HashMap::new()),
             usage_warned: Mutex::default(),
+            memory: crate::memory::Memory::default(),
         });
         claude::start_reaper(&core);
         core
@@ -787,6 +788,13 @@ impl Core {
         }
         drop(st);
         self.clean_worktrees(unix_now(), false);
+    }
+
+    /// Periodic disk housekeeping for long-running sessions (logs, recovery backups, orphaned attachments).
+    pub(crate) fn housekeep(&self) {
+        self.store.prune_old();
+        let st = self.lock();
+        self.store.sweep_attachments(&st);
     }
 
     pub(crate) fn reconcile_storage(&self, started: SystemTime) {
@@ -1644,23 +1652,28 @@ impl Core {
             let name = worktree_name(&t.name, thread);
             (project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") })
         };
-        let path = match crate::git::add_worktree(&repo, &name) {
-            Ok((path, _)) => path,
+        let (path, branch) = match crate::git::add_worktree(&repo, &name) {
+            Ok(pair) => pair,
             Err(error) => {
                 self.finish_turn(thread, turn, TurnEnd::Failed(format!("Could not create worktree. Fix the Git error and retry.\n{error}")));
                 return false;
             }
         };
-        self.update(|st| {
+        let attached = self.update(|st| {
             let Some(t) = st.thread_mut_if(thread, |t| t.worktree_pending && t.turn == turn) else {
                 return false;
             };
-            t.cwd = Some(path);
+            t.cwd = Some(path.clone());
             t.worktree_pending = false;
             let launch = t.status == Status::Running;
             self.store.save_meta(st);
             launch
-        })
+        });
+        if !attached && self.lock().thread(thread).is_none_or(|t| t.cwd.as_deref() != Some(path.as_str())) {
+            let _ = crate::git::remove_worktree(&repo, &path);
+            let _ = Command::new("git").args(["-C", &repo, "branch", "-D", "--", &branch]).output();
+        }
+        attached
     }
 
     pub(crate) fn launch_turn(self: &Arc<Self>, thread: &str, (provider, turn, text, images): TurnStart) {
@@ -2125,6 +2138,7 @@ impl Core {
             st.projects.retain(|p| p.id != project);
             self.store.save_meta(st);
         });
+        self.memory.forget(&self.store, project);
     }
 
     fn project_tops(&self, project: &str) -> Vec<String> {
@@ -2481,7 +2495,8 @@ impl Core {
         let focus = self.focus.lock().unwrap().clone();
         // Read before the state lock: reap_idle takes the codex slot first, then the state.
         let live = crate::mcp::CODEX_TIERS.map(|(_, class, _)| crate::codex::codex_model(self, class));
-        self.update(|st| {
+        let mut recorded_traj = None;
+        let start = self.update(|st| {
             if !st.thread(thread).is_some_and(|t| t.active_turn(turn)) {
                 return None;
             }
@@ -2552,6 +2567,34 @@ impl Core {
                 "confidence_first": trail.first(), "confidence_last": trail.last(), "spiked": spike.is_some(),
             });
             self.log_event("turn_end", thread, run);
+            // Record finished initial worker turns for adaptive routing (skip fixed-mode and transient/quota outages).
+            let worker_traj = (!compacted && t.is_worker() && t.turn == 1).then(|| {
+                let tier = t.tier.clone()?;
+                let (ok, failure) = match &end {
+                    TurnEnd::Completed(_) => (true, String::new()),
+                    TurnEnd::Failed(why) | TurnEnd::SendFailed(why) if !transient(why, None) && !usage_spent(why) => (false, why.clone()),
+                    _ => return None,
+                };
+                Some((
+                    t.project.clone(),
+                    crate::memory::Trajectory {
+                        task: t.harness.task.clone(),
+                        tier,
+                        provider: t.provider.name().to_string(),
+                        ok,
+                        spiked: spike.is_some(),
+                        confidence_first: trail.first().copied(),
+                        confidence_last: trail.last().copied(),
+                        duration_ms: ms,
+                        tokens_in: tin,
+                        tokens_cached: tcached,
+                        tokens_out: tout,
+                        touched: t.touched_paths.iter().take(12).cloned().collect(),
+                        failure,
+                        ts: unix_now(),
+                    },
+                ))
+            }).flatten();
             // A compaction turn has no replies of its own, so the trail stays the last real turn's.
             if !compacted {
                 (t.harness.confidence, t.harness.spiked) = (trail, spike.is_some());
@@ -2697,8 +2740,38 @@ impl Core {
                 st.codex_limits = Some(Limits { used_percent: 100.0, ..st.codex_limits.clone().unwrap_or_default() });
             }
             self.store.save_meta(st);
+            recorded_traj = worker_traj;
             start
-        })
+        });
+        if let Some((project, traj)) = recorded_traj {
+            self.memory.record_trajectory(&self.store, &project, traj);
+        }
+        start
+    }
+
+    pub fn memory_stats(&self) -> crate::memory::Stats {
+        let project_ids: Vec<String> = self.lock().projects.iter().map(|p| p.id.clone()).collect();
+        self.memory.aggregate_stats(&self.store, &project_ids)
+    }
+
+    pub fn clear_memory(&self) {
+        let project_ids: Vec<String> = self.lock().projects.iter().map(|p| p.id.clone()).collect();
+        for id in project_ids {
+            self.memory.clear(&self.store, &id);
+        }
+    }
+
+    pub fn browse_memory(&self, query: &str, namespace: Option<&str>, limit: usize) -> Vec<crate::memory::InspectRow> {
+        let projects: Vec<(String, String)> = self.lock().projects.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+        self.memory.browse(&self.store, &projects, query, namespace, limit)
+    }
+
+    pub fn set_memory_pin(&self, project_id: &str, namespace: &str, key: &str, scope: &str, pin: bool) {
+        let _ = self.memory.set_pin(&self.store, project_id, namespace, key, scope, pin);
+    }
+
+    pub fn delete_memory(&self, project_id: &str, namespace: &str, key: &str, scope: &str) {
+        let _ = self.memory.delete(&self.store, project_id, Some(namespace), key, scope);
     }
 
     #[cfg(test)]
@@ -3171,16 +3244,50 @@ fn group_alive(pid: u32) -> bool {
 }
 
 pub fn kill_group(pid: u32) {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return;
+    }
+    // Capture start time before signaling so the delayed SIGKILL can never hit a reused pid.
+    let started = start_time(pid);
     unsafe {
         libc::kill(-(pid as i32), libc::SIGTERM);
     }
-    // Whatever ignored SIGTERM is killed; harmless if the group is gone.
+    if started.is_empty() {
+        return;
+    }
+    // Whatever ignored SIGTERM is killed only while the same process group leader is still alive.
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(5));
-        if group_alive(pid) {
+        if group_alive(pid) && start_time(pid) == started {
             unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
         }
     });
+}
+
+/// Signal the group, wait briefly for the leader to exit while it still reserves its pid,
+/// escalate to SIGKILL only if needed, then reap.
+pub fn kill_group_and_wait(child: &mut Child) -> Option<i32> {
+    let pid = child.id();
+    if pid > 1 && pid <= i32::MAX as u32 {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.code(),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                Ok(None) => {
+                    unsafe {
+                        libc::kill(-(pid as i32), libc::SIGKILL);
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    child.wait().ok().and_then(|s| s.code())
 }
 
 /// Mark every item finished and expire approvals nobody answered, so a stale card can never
