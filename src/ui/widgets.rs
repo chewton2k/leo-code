@@ -386,6 +386,11 @@ pub(super) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, O
                 (label, remaining(*used, *reset), *reset)
             })
             .collect(),
+        Provider::Agy => st
+            .agy_limits
+            .iter()
+            .map(|(label, used, reset)| (label.clone(), remaining(*used, *reset), *reset))
+            .collect(),
         Provider::Codex => st
             .codex_limits
             .iter()

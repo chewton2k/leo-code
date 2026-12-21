@@ -1,28 +1,54 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Claude,
     Codex,
+    Agy,
 }
 
 impl Provider {
+    pub const ALL: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Agy];
+
     pub fn name(self) -> &'static str {
         match self {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
+            Provider::Agy => "agy",
         }
     }
-    /// Effort levels each CLI accepts (`claude --effort`, Codex `reasoningEffort`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::Claude => "Claude Code",
+            Provider::Codex => "Codex",
+            Provider::Agy => "Antigravity",
+        }
+    }
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Provider::Claude => "Claude",
+            Provider::Codex => "Codex",
+            Provider::Agy => "AGY",
+        }
+    }
+    /// Effort levels each CLI accepts (`claude --effort`, Codex `reasoningEffort`, `agy --effort`).
     pub fn efforts(self) -> &'static [&'static str] {
         match self {
             Provider::Claude => &["low", "medium", "high", "xhigh", "max"],
             Provider::Codex => &["low", "medium", "high", "xhigh", "max", "ultra"],
+            Provider::Agy => &["low", "medium", "high", "xhigh", "max"],
         }
     }
 }
+
+/// Default Antigravity model aliases shown before `agy models` returns live entries.
+pub const AGY_MODELS: &[(&str, &str)] = &[
+    ("gemini-helium", "Gemini Helium"),
+    ("gemini-carbon", "Gemini Carbon"),
+    ("gemini-hydrogen", "Gemini Hydrogen"),
+];
 
 /// Claude Code models by id, with the name people know them by.
 pub const CLAUDE_MODELS: &[(&str, &str)] = &[
@@ -45,6 +71,8 @@ pub fn model_label(st: &State, id: &str) -> String {
         .find(|(m, _)| *m == alias)
         .map(|(_, label)| label.to_string())
         .or_else(|| st.codex_models.iter().find(|(m, _)| m == id).map(|(_, label)| label.clone()))
+        .or_else(|| st.agy_models.iter().find(|(m, _)| m == id).map(|(_, label)| label.clone()))
+        .or_else(|| AGY_MODELS.iter().find(|(m, _)| *m == id).map(|(_, label)| label.to_string()))
         .unwrap_or_else(|| if id == "default" { "Default".into() } else { id.to_string() })
 }
 
@@ -372,9 +400,12 @@ pub struct Thread {
     /// Read-only worker: no edits, shell limited to readers.
     #[serde(default)]
     pub scout: bool,
-    /// Why this worker moved to the other provider, shown on its card.
+    /// Why this worker moved to another provider, shown on its card.
     #[serde(default)]
     pub routed_note: Option<String>,
+    /// Providers already attempted on the current auto-switch chain to prevent ping-pong loops.
+    #[serde(skip)]
+    pub tried_providers: Vec<Provider>,
     /// Unix seconds at which a usage-limit failure is sent again (`resume_text`); cleared by any new turn.
     #[serde(default)]
     pub resume_at: Option<i64>,
@@ -490,6 +521,7 @@ impl Thread {
             change_trees: Default::default(),
             scout: self.scout,
             routed_note: self.routed_note.clone(),
+            tried_providers: Vec::new(),
             resume_at: self.resume_at,
             resume_text: None,
             handoff: None,
@@ -520,11 +552,15 @@ pub struct State {
     /// picker can show them without starting Codex.
     #[serde(default)]
     pub codex_models: Vec<(String, String)>,
+    #[serde(default)]
+    pub agy_models: Vec<(String, String)>,
     /// Latest Codex plan window, from `account/rateLimits/updated`. Not persisted.
     #[serde(skip)]
     pub codex_limits: Option<Limits>,
     #[serde(skip)]
     pub claude_limits: Vec<(String, f64, Option<i64>)>,
+    #[serde(skip)]
+    pub agy_limits: Vec<(String, f64, Option<i64>)>,
     /// One-time message for the user, e.g. that saved state had to be recovered.
     #[serde(skip)]
     pub notice: Option<String>,
@@ -562,6 +598,11 @@ pub struct Settings {
     pub usage_warn: u8,
     pub claude: ProviderPrefs,
     pub codex: ProviderPrefs,
+    pub agy: ProviderPrefs,
+    /// Ordered priority chain for default provider choice and automatic fallback on limits/errors.
+    pub provider_order: Vec<Provider>,
+    /// Automatically move to the next enabled provider in `provider_order` when a limit or send error hits.
+    pub auto_switch: bool,
     /// Lead Claude threads ask for the 1-hour prompt cache instead of 5 minutes.
     pub lead_cache_1h: bool,
     pub agent_context: bool,
@@ -627,6 +668,9 @@ impl Default for Settings {
             usage_warn: 90,
             claude: ProviderPrefs::default(),
             codex: ProviderPrefs::default(),
+            agy: ProviderPrefs { enabled: false, ..ProviderPrefs::default() },
+            provider_order: Provider::ALL.to_vec(),
+            auto_switch: false,
             lead_cache_1h: true,
             agent_context: true,
             computer_use: false,
@@ -644,17 +688,56 @@ pub fn context_window(provider: Provider, model: &str) -> u64 {
         Provider::Claude if model.contains("[1m]") || model == "default" || model.contains("-5-") => 1_000_000,
         Provider::Claude => 200_000,
         Provider::Codex => 272_000,
+        Provider::Agy => 1_000_000,
     }
 }
 
 impl Settings {
+    pub fn normalized_order(&self) -> Vec<Provider> {
+        let mut out = Vec::with_capacity(Provider::ALL.len());
+        for &p in &self.provider_order {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        for p in Provider::ALL {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    }
+    pub fn fallback_providers(&self, current: Provider, skip: &[Provider]) -> Vec<Provider> {
+        self.normalized_order()
+            .into_iter()
+            .filter(|&p| p != current && !skip.contains(&p) && self.prefs(p).enabled)
+            .collect()
+    }
     pub fn provider(&self) -> Provider {
-        if self.model.starts_with("claude") { Provider::Claude } else { Provider::Codex }
+        let inferred = if self.model.starts_with("claude") {
+            Provider::Claude
+        } else if self.model.starts_with("gemini") || self.model.starts_with("agy") {
+            Provider::Agy
+        } else {
+            Provider::Codex
+        };
+        if self.prefs(inferred).enabled {
+            return inferred;
+        }
+        self.normalized_order().into_iter().find(|&p| self.prefs(p).enabled).unwrap_or(inferred)
     }
     pub fn prefs(&self, provider: Provider) -> &ProviderPrefs {
         match provider {
             Provider::Claude => &self.claude,
             Provider::Codex => &self.codex,
+            Provider::Agy => &self.agy,
+        }
+    }
+    pub fn prefs_mut(&mut self, provider: Provider) -> &mut ProviderPrefs {
+        match provider {
+            Provider::Claude => &mut self.claude,
+            Provider::Codex => &mut self.codex,
+            Provider::Agy => &mut self.agy,
         }
     }
 }
@@ -868,6 +951,7 @@ mod tests {
                 change_trees: Default::default(),
                 scout: false,
                 routed_note: None,
+                tried_providers: Vec::new(),
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
@@ -915,6 +999,7 @@ mod tests {
                 change_trees: Default::default(),
                 scout: false,
                 routed_note: None,
+                tried_providers: Vec::new(),
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
@@ -943,6 +1028,20 @@ mod tests {
         assert_eq!((u.input, u.cached, u.output), (165, 30, 45));
         u.add_cumulative([4, 0, 2]); // totals fell without a reset: count them as new
         assert_eq!((u.input, u.output), (169, 47));
+    }
+
+    #[test]
+    fn provider_order_normalizes_and_computes_fallbacks() {
+        let mut s = Settings { provider_order: vec![Provider::Agy, Provider::Agy, Provider::Codex], ..Settings::default() };
+        s.agy.enabled = true;
+        assert_eq!(s.normalized_order(), vec![Provider::Agy, Provider::Codex, Provider::Claude]);
+        assert_eq!(s.fallback_providers(Provider::Agy, &[]), vec![Provider::Codex, Provider::Claude]);
+        s.codex.enabled = false;
+        assert_eq!(s.fallback_providers(Provider::Agy, &[]), vec![Provider::Claude]);
+        assert_eq!(s.fallback_providers(Provider::Agy, &[Provider::Claude]), Vec::<Provider>::new());
+        s.model = "claude-opus-5-5".into();
+        s.claude.enabled = false;
+        assert_eq!(s.provider(), Provider::Agy);
     }
 
     #[test]

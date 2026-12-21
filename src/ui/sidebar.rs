@@ -313,7 +313,7 @@ impl App {
                 let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
                 let limits: Vec<_> = {
                     let st = self.core.lock();
-                    [Provider::Claude, Provider::Codex].into_iter().flat_map(|pr| plan_limits(&st, pr).into_iter().map(move |l| (pr, l))).collect()
+                    Provider::ALL.into_iter().flat_map(|pr| plan_limits(&st, pr).into_iter().map(move |l| (pr, l))).collect()
                 };
                 let footer = limits.len() as f32 * 24.0 + if limits.is_empty() { 0.0 } else { 4.0 } + 52.0;
                 egui::ScrollArea::vertical().id_salt("projects").max_height((ui.available_height() - footer).max(0.0))

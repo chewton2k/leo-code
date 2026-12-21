@@ -87,6 +87,7 @@ enum Cmd {
     Settings,
     Changes,
     CodeEditor,
+    CodeWorkspace,
     Terminal,
     Details,
     Waiting,
@@ -117,6 +118,7 @@ impl App {
             (Cmd::Waiting, "Jump to thread that needs you", "⌘J"),
             (Cmd::Changes, "Toggle Changes and checkpoints", "⌘D"),
             (Cmd::CodeEditor, "Open Code editor", ""),
+            (Cmd::CodeWorkspace, "Open Code workspace (expanded)", ""),
             (Cmd::Details, "Toggle tool details and thinking", "⌃O"),
             (Cmd::Terminal, "Toggle Terminal", "⌃`"),
             (Cmd::OpenProject, "Open project", "⌘O"),
@@ -170,6 +172,13 @@ impl App {
                 self.show_settings = false;
                 self.show_changes = true;
                 self.editor.tab = changes::RightTab::Code;
+            }
+            Cmd::CodeWorkspace => {
+                self.show_agents = false;
+                self.show_settings = false;
+                self.show_changes = true;
+                self.editor.tab = changes::RightTab::Code;
+                self.editor.expanded = true;
             }
             Cmd::Details => self.details = !self.details,
             Cmd::Terminal => self.toggle_terminal(),

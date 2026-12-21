@@ -46,6 +46,7 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
         let provider = match t.provider {
             Provider::Claude => "Claude",
             Provider::Codex => "Codex",
+            Provider::Agy => "AGY",
         };
         let mut detail = format!("{project_name} · {provider}");
         if t.is_worker() {

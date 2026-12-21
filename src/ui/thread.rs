@@ -1884,7 +1884,7 @@ fn tool_failed(provider: Provider, item: &Item) -> bool {
         return false;
     }
     match provider {
-        Provider::Claude => item.detail.starts_with("[tool failed]\n"),
+        Provider::Claude | Provider::Agy => item.detail.starts_with("[tool failed]\n"),
         Provider::Codex => item.text.starts_with("$ ") && item
             .detail
             .lines()

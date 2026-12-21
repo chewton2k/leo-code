@@ -142,6 +142,7 @@ pub fn provider_logo(provider: crate::state::Provider, size: f32) -> egui::Image
     let img = match provider {
         crate::state::Provider::Claude => egui::Image::new(egui::include_image!("../assets/claude.svg")),
         crate::state::Provider::Codex => egui::Image::new(egui::include_image!("../assets/openai.svg")).tint(p().text),
+        crate::state::Provider::Agy => egui::Image::new(egui::include_image!("../assets/agy.svg")).tint(p().text),
     };
     img.fit_to_exact_size(egui::vec2(size, size))
 }

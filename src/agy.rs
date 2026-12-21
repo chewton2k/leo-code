@@ -1,0 +1,651 @@
+//! Antigravity (`agy`) CLI adapter: one `agy -p --input-format stream-json --output-format stream-json`
+//! process per active thread, mirroring `claude.rs` with `--resume`, `--model`, `--effort`, and live
+//! model/quota discovery via `agy models` and `agy usage`.
+
+use crate::core::{Core, TurnEnd, kill_group, kill_group_and_wait, process_start_time};
+use crate::state::{Item, Kind, Question, Settings, Status, Thread, thread_dir, truncate};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const CLI_TIMEOUT: Duration = Duration::from_secs(10);
+const MODEL_REFRESH_SECS: u64 = 300;
+
+pub struct AgyProc {
+    pub pid: u32,
+    stdin: Arc<Mutex<ChildStdin>>,
+    last_used: Arc<Mutex<Instant>>,
+    turn: Arc<Mutex<u64>>,
+    streaming: Arc<Mutex<Option<String>>>,
+}
+
+impl AgyProc {
+    fn write(&self, value: &Value) -> Result<(), String> {
+        let mut w = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let line = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        w.write_all(line.as_bytes()).and_then(|_| w.write_all(b"\n")).and_then(|_| w.flush()).map_err(|e| format!("could not write to agy: {e}"))
+    }
+}
+
+/// CLI arguments for an Antigravity headless stream-json session.
+pub fn args(t: &Thread, settings: &Settings, mcp_config: Option<&Path>) -> Vec<String> {
+    let mut out = vec![
+        "-p".into(),
+        "--input-format".into(),
+        "stream-json".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+    ];
+    if !t.model.is_empty() && t.model != "default" {
+        out.extend(["--model".into(), t.model.clone()]);
+    }
+    if let Some(effort) = t.effort.as_deref().filter(|e| !e.is_empty() && *e != "default") {
+        out.extend(["--effort".into(), effort.to_string()]);
+    }
+    if t.scout {
+        out.extend(["--mode".into(), "plan".into()]);
+    } else if settings.autonomous {
+        out.extend(["--mode".into(), "auto".into()]);
+    } else {
+        out.extend(["--mode".into(), "accept-edits".into()]);
+    }
+    if let Some(session) = t.session.as_deref().filter(|s| !s.is_empty()) {
+        out.extend(["--resume".into(), session.to_string()]);
+    }
+    if let Some(cfg) = mcp_config {
+        out.extend(["--settings".into(), cfg.display().to_string()]);
+    }
+    out
+}
+
+/// Normalized events parsed from an `agy` stream-json line.
+#[derive(Debug, PartialEq)]
+pub enum AgyEv {
+    Session(String),
+    TextDelta { id: String, text: String },
+    Text(String),
+    ThinkingDelta(String),
+    Thinking(String),
+    ToolUse { id: String, name: String, input: Value },
+    ToolResult { id: String, output: String, error: bool },
+    Usage { input: u64, cached: u64, output: u64, context: Option<u64> },
+    Result { ok: bool, text: String },
+    Error(String),
+}
+
+pub fn events(v: &Value) -> Vec<AgyEv> {
+    let mut out = Vec::new();
+    if let Some(sid) = v["session_id"].as_str().or_else(|| v["conversation_id"].as_str()).filter(|s| !s.is_empty()) {
+        out.push(AgyEv::Session(sid.to_string()));
+    }
+    let kind = v["type"].as_str().unwrap_or("");
+    match kind {
+        "system" | "init" => {}
+        "stream_event" => {
+            let ev = &v["event"];
+            if ev["type"] == "content_block_delta" {
+                let d = &ev["delta"];
+                match d["type"].as_str() {
+                    Some("text_delta") => {
+                        if let Some(t) = d["text"].as_str() {
+                            let id = format!("agy-{}", ev["index"].as_u64().unwrap_or(0));
+                            out.push(AgyEv::TextDelta { id, text: t.to_string() });
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(t) = d["thinking"].as_str() {
+                            out.push(AgyEv::ThinkingDelta(t.to_string()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "assistant" => {
+            if let Some(content) = v["message"]["content"].as_array() {
+                for block in content {
+                    match block["type"].as_str() {
+                        Some("text") => {
+                            if let Some(t) = block["text"].as_str() {
+                                out.push(AgyEv::Text(t.to_string()));
+                            }
+                        }
+                        Some("thinking") => {
+                            if let Some(t) = block["thinking"].as_str() {
+                                out.push(AgyEv::Thinking(t.to_string()));
+                            }
+                        }
+                        Some("tool_use") => {
+                            let id = block["id"].as_str().unwrap_or("").to_string();
+                            let name = block["name"].as_str().unwrap_or("tool").to_string();
+                            out.push(AgyEv::ToolUse { id, name, input: block["input"].clone() });
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Some(t) = v["text"].as_str().or_else(|| v["message"]["text"].as_str()) {
+                out.push(AgyEv::Text(t.to_string()));
+            }
+            if let Some(u) = v["message"]["usage"].as_object() {
+                let input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cached = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let ctx = Some(input.saturating_add(cached));
+                if input > 0 || cached > 0 || output > 0 {
+                    out.push(AgyEv::Usage { input, cached, output, context: ctx });
+                }
+            }
+        }
+        "user" => {
+            if let Some(content) = v["message"]["content"].as_array() {
+                for block in content.iter().filter(|b| b["type"] == "tool_result") {
+                    let id = block["tool_use_id"].as_str().unwrap_or("").to_string();
+                    let error = block["is_error"] == true;
+                    let output = match &block["content"] {
+                        Value::String(s) => s.clone(),
+                        Value::Array(arr) => arr.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                        other if !other.is_null() => other.to_string(),
+                        _ => String::new(),
+                    };
+                    out.push(AgyEv::ToolResult { id, output, error });
+                }
+            }
+        }
+        "result" => {
+            let is_err = v["is_error"] == true || v["subtype"] == "error";
+            let text = v["result"]
+                .as_str()
+                .or_else(|| v["error"].as_str())
+                .or_else(|| v["message"].as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(u) = v["usage"].as_object() {
+                let input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cached = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                if input > 0 || cached > 0 || output > 0 {
+                    out.push(AgyEv::Usage { input, cached, output, context: Some(input.saturating_add(cached)) });
+                }
+            }
+            out.push(AgyEv::Result { ok: !is_err, text });
+        }
+        "error" => {
+            let msg = v["error"].as_str().or_else(|| v["message"].as_str()).unwrap_or("Antigravity error");
+            out.push(AgyEv::Error(msg.to_string()));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Parse `agy models` stdout into `(id, display_name)` pairs.
+pub fn parse_models(text: &str) -> Vec<(String, String)> {
+    let mut models = Vec::new();
+    let trimmed = text.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        let items = v.as_array().or_else(|| v["models"].as_array());
+        if let Some(list) = items {
+            for item in list {
+                let id = item["id"].as_str().or_else(|| item["name"].as_str()).unwrap_or("").trim();
+                if !id.is_empty() {
+                    let label = item["display_name"].as_str().or_else(|| item["label"].as_str()).unwrap_or(id).trim();
+                    models.push((id.to_string(), label.to_string()));
+                }
+            }
+            return models;
+        }
+    }
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty()
+            || line.starts_with("Fetching")
+            || line.starts_with("Error:")
+            || line.starts_with("Available")
+            || line.starts_with("---")
+        {
+            continue;
+        }
+        let line = line.trim_start_matches(['*', '-', '•', ' ']);
+        if let Some((id, label)) = line.split_once('\t').or_else(|| line.split_once("  ")) {
+            let (id, label) = (id.trim(), label.trim());
+            if !id.is_empty() && !id.contains(' ') {
+                models.push((id.to_string(), if label.is_empty() { id.to_string() } else { label.to_string() }));
+            }
+        } else if !line.contains(' ') && line.chars().any(|c| c.is_ascii_alphanumeric()) {
+            models.push((line.to_string(), line.to_string()));
+        }
+    }
+    models
+}
+
+/// Parse `agy usage` percentages (best-effort; empty when signed out or unrecognized).
+pub fn parse_usage(text: &str) -> Vec<(String, f64, Option<i64>)> {
+    let mut limits = Vec::new();
+    if let Ok(v) = serde_json::from_str::<Value>(text.trim())
+        && let Some(arr) = v["windows"].as_array().or_else(|| v.as_array())
+    {
+        for w in arr {
+            let name = w["label"].as_str().or_else(|| w["window"].as_str()).unwrap_or("plan");
+            if let Some(used) = w["used_percent"].as_f64() {
+                let reset = w["resets_at"].as_i64();
+                limits.push((name.to_string(), used, reset));
+            }
+        }
+        return limits;
+    }
+    for line in text.lines() {
+        let lower = line.to_lowercase();
+        if let Some(pct_idx) = line.find('%') {
+            let before = line[..pct_idx].trim_end();
+            let num: String = before.chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>().chars().rev().collect();
+            if let Ok(val) = num.parse::<f64>() {
+                let label = if lower.contains("5h") || lower.contains("five") {
+                    "5h"
+                } else if lower.contains("week") || lower.contains("7d") {
+                    "7d"
+                } else if lower.contains("day") || lower.contains("daily") {
+                    "24h"
+                } else {
+                    "plan"
+                };
+                let used = if lower.contains("remaining") || lower.contains("left") { (100.0 - val).clamp(0.0, 100.0) } else { val.clamp(0.0, 100.0) };
+                limits.push((label.to_string(), used, None));
+            }
+        }
+    }
+    limits
+}
+
+/// Best-effort reset timestamp extraction from an AGY quota error message.
+pub(crate) fn reset_at(why: &str, now: i64) -> Option<i64> {
+    crate::claude::reset_at(why, now)
+}
+
+/// Fetch live models and quota off the UI thread; leaves fallback table intact when signed out.
+pub fn load_models(core: &Arc<Core>) {
+    let core = core.clone();
+    std::thread::spawn(move || {
+        let override_path = core.lock().settings.agy.path.clone();
+        let Some(binary) = crate::env::resolve("agy", &override_path) else { return };
+        if let Ok((out, stdout, _)) = crate::env::run_capped(
+            Command::new(&binary).arg("models").stdin(Stdio::null()),
+            CLI_TIMEOUT,
+            64 * 1024,
+        ) && out.success()
+        {
+            let text = String::from_utf8_lossy(&stdout);
+            let parsed = parse_models(&text);
+            if !parsed.is_empty() {
+                core.update(|st| st.agy_models = parsed);
+            }
+        }
+        if let Ok((out, stdout, _)) = crate::env::run_capped(
+            Command::new(&binary).arg("usage").stdin(Stdio::null()),
+            CLI_TIMEOUT,
+            32 * 1024,
+        ) && out.success()
+        {
+            let text = String::from_utf8_lossy(&stdout);
+            let limits = parse_usage(&text);
+            if !limits.is_empty() {
+                core.update(|st| st.agy_limits = limits);
+            }
+        }
+    });
+}
+
+fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>, String> {
+    if let Some(p) = core.agy.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned() {
+        *p.turn.lock().unwrap_or_else(|e| e.into_inner()) = turn;
+        return Ok(Some(p));
+    }
+    let (thread, settings, cwd) = {
+        let st = core.lock();
+        let Some(t) = st.thread(id) else { return Ok(None) };
+        (t.clone(), st.settings.clone(), thread_dir(&st, t))
+    };
+    let binary = crate::env::resolve("agy", &settings.agy.path)
+        .ok_or_else(|| "Antigravity CLI (`agy`) is not installed or not on PATH".to_string())?;
+    let argv = args(&thread, &settings, None);
+    let mut cmd = Command::new(&binary);
+    cmd.args(&argv)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !cwd.is_empty() && Path::new(&cwd).is_dir() {
+        cmd.current_dir(&cwd);
+    }
+    let mut child = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        cmd.spawn().map_err(|e| format!("could not start agy: {e}"))?
+    };
+    let pid = child.id();
+    let started = process_start_time(pid);
+    core.update(|st| st.procs.push((pid, started)));
+    let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("agy stdin missing")?));
+    let stdout = child.stdout.take().ok_or("agy stdout missing")?;
+    let stderr = child.stderr.take();
+    let proc = Arc::new(AgyProc {
+        pid,
+        stdin,
+        last_used: Arc::new(Mutex::new(Instant::now())),
+        turn: Arc::new(Mutex::new(turn)),
+        streaming: Arc::new(Mutex::new(None)),
+    });
+    core.agy.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), proc.clone());
+
+    let core_out = core.clone();
+    let tid = id.to_string();
+    let proc_out = proc.clone();
+    std::thread::spawn(move || {
+        let mut saw_result = false;
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
+            let cur_turn = *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner());
+            *proc_out.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            for ev in events(&v) {
+                match ev {
+                    AgyEv::Session(sid) => {
+                        core_out.edit_turn(&tid, cur_turn, |t| t.session = Some(sid));
+                    }
+                    AgyEv::TextDelta { id: item_id, text } => {
+                        *proc_out.streaming.lock().unwrap_or_else(|e| e.into_inner()) = Some(item_id.clone());
+                        core_out.edit_turn(&tid, cur_turn, |t| match t.item_mut(&item_id) {
+                            Some(i) => i.text.push_str(&text),
+                            None => {
+                                let mut i = Item::new(Kind::Assistant, text);
+                                i.id = item_id;
+                                i.done = false;
+                                t.items.push(i);
+                            }
+                        });
+                    }
+                    AgyEv::Text(full) => {
+                        let streamed = proc_out.streaming.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        core_out.edit_turn(&tid, cur_turn, |t| match streamed.and_then(|s| t.item_mut(&s).map(|i| i.id.clone())) {
+                            Some(sid) => {
+                                if let Some(i) = t.item_mut(&sid) {
+                                    i.text = full;
+                                    i.done = true;
+                                }
+                            }
+                            None => t.items.push(Item::new(Kind::Assistant, full)),
+                        });
+                    }
+                    AgyEv::ThinkingDelta(d) => {
+                        core_out.edit_turn(&tid, cur_turn, |t| match t.items.last_mut().filter(|i| i.kind == Kind::Thinking && !i.done) {
+                            Some(i) => i.text.push_str(&d),
+                            None => {
+                                let mut i = Item::new(Kind::Thinking, d);
+                                i.done = false;
+                                t.items.push(i);
+                            }
+                        });
+                    }
+                    AgyEv::Thinking(text) => {
+                        core_out.edit_turn(&tid, cur_turn, |t| match t.items.iter_mut().find(|i| i.kind == Kind::Thinking && !i.done) {
+                            Some(i) => {
+                                i.text = text;
+                                i.done = true;
+                            }
+                            None => t.items.push(Item::new(Kind::Thinking, text)),
+                        });
+                    }
+                    AgyEv::ToolUse { id: tool_id, name, input } => {
+                        let mut i = Item::new(Kind::Tool, crate::claude::tool_summary(&name, &input));
+                        i.id = tool_id.clone();
+                        i.detail = truncate(&serde_json::to_string_pretty(&input).unwrap_or_default(), 8192);
+                        i.done = false;
+                        core_out.edit_turn(&tid, cur_turn, |t| match t.item_mut(&tool_id) {
+                            Some(old) => *old = i,
+                            None => t.items.push(i),
+                        });
+                    }
+                    AgyEv::ToolResult { id: tool_id, output, error } => {
+                        core_out.edit_turn(&tid, cur_turn, |t| {
+                            if let Some(i) = t.item_mut(&tool_id) {
+                                i.done = true;
+                                if error {
+                                    let body = if output.is_empty() { i.detail.clone() } else { truncate(&output, 8192) };
+                                    i.detail = format!("[tool failed]\n{body}");
+                                } else if !output.is_empty() {
+                                    i.detail = truncate(&output, 8192);
+                                }
+                            }
+                        });
+                    }
+                    AgyEv::Usage { input, cached, output, context } => {
+                        core_out.edit_turn(&tid, cur_turn, |t| {
+                            t.usage.input = t.usage.input.saturating_add(input);
+                            t.usage.cached = t.usage.cached.saturating_add(cached);
+                            t.usage.output = t.usage.output.saturating_add(output);
+                            if let Some(c) = context.filter(|c| *c > 0) {
+                                t.context_tokens = c;
+                            }
+                        });
+                    }
+                    AgyEv::Result { ok, text } => {
+                        saw_result = true;
+                        let end = if ok {
+                            TurnEnd::Completed((!text.is_empty()).then_some(text))
+                        } else {
+                            TurnEnd::Failed(if text.is_empty() { "Antigravity turn failed".into() } else { text })
+                        };
+                        core_out.end_turn(&tid, cur_turn, end);
+                    }
+                    AgyEv::Error(msg) => {
+                        core_out.edit_turn(&tid, cur_turn, |t| t.items.push(Item::new(Kind::Notice, msg)));
+                    }
+                }
+            }
+        }
+        let err_tail = stderr
+            .map(|se| {
+                let mut buf = String::new();
+                BufReader::new(se).lines().take(20).for_each(|l| {
+                    if let Ok(line) = l {
+                        if !buf.is_empty() {
+                            buf.push('\n');
+                        }
+                        buf.push_str(&line);
+                    }
+                });
+                buf
+            })
+            .unwrap_or_default();
+        core_out.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
+        kill_group_and_wait(&mut child);
+        core_out.update(|st| st.procs.retain(|(p, _)| *p != pid));
+        if !saw_result {
+            let cur_turn = *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner());
+            let still_busy = core_out.lock().thread(&tid).is_some_and(|t| t.active_turn(cur_turn));
+            if still_busy {
+                let msg = if err_tail.trim().is_empty() {
+                    "Antigravity exited unexpectedly".to_string()
+                } else {
+                    truncate(err_tail.trim(), 1024)
+                };
+                core_out.end_turn(&tid, cur_turn, TurnEnd::Failed(msg));
+            }
+        }
+    });
+    Ok(Some(proc))
+}
+
+pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, _images: &[String]) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("empty message".into());
+    }
+    let Some(p) = ensure(core, id, turn)? else { return Ok(()) };
+    *p.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    p.write(&json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}))
+}
+
+pub fn steer(core: &Core, id: &str, turn: u64, text: &str) -> Result<(), String> {
+    let p = core.agy.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned().ok_or("Antigravity is not running this turn")?;
+    if !core.lock().thread(id).is_some_and(|t| t.active_turn(turn) && t.status != Status::Stopping) {
+        return Err("Antigravity is not accepting input for this turn".into());
+    }
+    p.write(&json!({"type": "user", "message": {"role": "user", "content": text}}))
+}
+
+pub fn interrupt(core: &Core, id: &str, turn: u64) {
+    let removed = {
+        let mut procs = core.agy.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = procs.get(id).is_some_and(|p| *p.turn.lock().unwrap_or_else(|e| e.into_inner()) == turn);
+        if matches { procs.remove(id) } else { None }
+    };
+    if let Some(p) = removed {
+        kill_group(p.pid);
+    }
+}
+
+pub fn answer(_core: &Core, _id: &str, _turn: u64, _request: &str, _allow: bool) {}
+pub fn answer_question(_core: &Core, _id: &str, _turn: u64, _request: &str, _asked: &[Question], _answers: &[Vec<String>]) {}
+
+pub fn start_reaper(core: &Arc<Core>) {
+    let weak = Arc::downgrade(core);
+    std::thread::spawn(move || {
+        let mut refreshed = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let Some(core) = weak.upgrade() else { break };
+            let limit = Duration::from_secs(core.lock().settings.idle_minutes.max(1) * 60);
+            let stale: Vec<AgyProc> = {
+                let mut procs = core.agy.lock().unwrap_or_else(|e| e.into_inner());
+                let st = core.lock();
+                let ids: Vec<String> = procs
+                    .iter()
+                    .filter(|(id, p)| {
+                        let busy = st.thread(id).is_some_and(Thread::busy);
+                        !busy && p.last_used.lock().unwrap_or_else(|e| e.into_inner()).elapsed() >= limit
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                ids.into_iter().filter_map(|id| procs.remove(&id)).map(|arc| AgyProc {
+                    pid: arc.pid,
+                    stdin: arc.stdin.clone(),
+                    last_used: arc.last_used.clone(),
+                    turn: arc.turn.clone(),
+                    streaming: arc.streaming.clone(),
+                }).collect()
+            };
+            for p in stale {
+                kill_group(p.pid);
+            }
+            if refreshed.elapsed() >= Duration::from_secs(MODEL_REFRESH_SECS) {
+                refreshed = Instant::now();
+                if core.lock().settings.agy.enabled {
+                    load_models(&core);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::state::Provider;
+    #[test]
+    fn args_include_model_effort_mode_and_resume() {
+        let mut t = Thread {
+            id: "t".into(),
+            name: String::new(),
+            project: "p".into(),
+            parent: None,
+            title: String::new(),
+            provider: Provider::Agy,
+            model: "gemini-helium".into(),
+            effort: Some("high".into()),
+            cwd: None,
+            worktree_pending: false,
+            tier: None,
+            status: Status::Idle,
+            session: Some("conv-42".into()),
+            depth: 0,
+            final_text: None,
+            last_turn_stopped: false,
+            usage: Default::default(),
+            turn: 0,
+            archived: false,
+            queue: vec![],
+            queue_images: vec![],
+            last_active: 0,
+            context_tokens: 0,
+            context_window: 0,
+            context: Default::default(),
+            touched_paths: vec![],
+            change_trees: Default::default(),
+            scout: false,
+            routed_note: None,
+            tried_providers: vec![],
+            resume_at: None,
+            resume_text: None,
+            handoff: None,
+            harness: Default::default(),
+            rev: 0,
+            items: vec![],
+            loaded: true,
+            touched: None,
+        };
+        let s = Settings { autonomous: true, ..Settings::default() };
+        let a = args(&t, &s, None);
+        assert!(a.contains(&"-p".to_string()));
+        assert!(a.windows(2).any(|w| w == ["--input-format", "stream-json"]));
+        assert!(a.windows(2).any(|w| w == ["--output-format", "stream-json"]));
+        assert!(a.windows(2).any(|w| w == ["--model", "gemini-helium"]));
+        assert!(a.windows(2).any(|w| w == ["--effort", "high"]));
+        assert!(a.windows(2).any(|w| w == ["--mode", "auto"]));
+        assert!(a.windows(2).any(|w| w == ["--resume", "conv-42"]));
+        t.scout = true;
+        assert!(args(&t, &s, None).windows(2).any(|w| w == ["--mode", "plan"]));
+    }
+
+    #[test]
+    fn parses_stream_json_events_models_and_usage() {
+        let line = json!({
+            "type": "assistant",
+            "session_id": "s-1",
+            "message": {
+                "content": [
+                    {"type": "thinking", "thinking": "checking"},
+                    {"type": "text", "text": "hello world"},
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "src/main.rs"}}
+                ],
+                "usage": {"input_tokens": 120, "cache_read_input_tokens": 40, "output_tokens": 25}
+            }
+        });
+        let evs = events(&line);
+        assert_eq!(evs[0], AgyEv::Session("s-1".into()));
+        assert!(evs.contains(&AgyEv::Thinking("checking".into())));
+        assert!(evs.contains(&AgyEv::Text("hello world".into())));
+        assert!(evs.contains(&AgyEv::Usage { input: 120, cached: 40, output: 25, context: Some(160) }));
+
+        let res = json!({"type": "result", "is_error": false, "result": "done"});
+        assert!(events(&res).contains(&AgyEv::Result { ok: true, text: "done".into() }));
+
+        let parsed = parse_models("Fetching available models...\n- gemini-helium\tGemini Helium\n- gemini-carbon  Gemini Carbon\n");
+        assert_eq!(parsed, vec![("gemini-helium".into(), "Gemini Helium".into()), ("gemini-carbon".into(), "Gemini Carbon".into())]);
+
+        let json_models = parse_models(r#"[{"id":"gemini-hydrogen","display_name":"Gemini Hydrogen"}]"#);
+        assert_eq!(json_models, vec![("gemini-hydrogen".into(), "Gemini Hydrogen".into())]);
+
+        let usage = parse_usage("5h window: 40% used\n7d window: 80% remaining\n");
+        assert_eq!(usage, vec![("5h".into(), 40.0, None), ("7d".into(), 20.0, None)]);
+    }
+}

@@ -345,6 +345,9 @@ pub(crate) fn route<'a>(tier: &str, provider: Option<Provider>, codex_model: &'a
         ("large", None | Some(Provider::Claude)) => (Provider::Claude, "claude-opus-5-5", "high"),
         ("small", Some(Provider::Claude)) => (Provider::Claude, "claude-haiku-5-5", "medium"),
         ("medium", None | Some(Provider::Claude)) => (Provider::Claude, "claude-sonnet-5-5", "medium"),
+        ("small", Some(Provider::Agy)) => (Provider::Agy, "gemini-hydrogen", "low"),
+        ("medium", Some(Provider::Agy)) => (Provider::Agy, "gemini-carbon", "medium"),
+        ("large", Some(Provider::Agy)) => (Provider::Agy, "gemini-helium", "high"),
         (t, _) => return Err(format!("unknown tier {t:?}; use small, medium or large")),
     })
 }
@@ -366,20 +369,27 @@ pub(crate) fn codex_tier_model(core: &Core, tier: &str) -> String {
 
 fn worker_route(core: &Core, tier: &str, provider: Option<Provider>) -> Result<(Provider, String, &'static str, Option<String>), String> {
     let st = core.lock();
-    let forced = match (st.settings.claude.enabled, st.settings.codex.enabled) {
-        (true, true) => provider,
-        (true, false) => Some(Provider::Claude),
-        (false, true) => Some(Provider::Codex),
-        (false, false) => return Err("delegation is disabled in settings".into()),
+    let enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled).collect();
+    if enabled.is_empty() {
+        return Err("delegation is disabled in settings".into());
+    }
+    let forced = match provider {
+        Some(p) if enabled.contains(&p) => Some(p),
+        _ if !st.settings.task_routing => Some(enabled[0]),
+        _ => {
+            let (preferred, _, _) = route(tier, None, "default")?;
+            if enabled.contains(&preferred) { Some(preferred) } else { Some(enabled[0]) }
+        }
     };
     let (routed, _, _) = route(tier, forced, "default")?;
     let redirect = provider
         .filter(|p| !st.settings.prefs(*p).enabled)
         .map(|p| format!("{} is disabled. Routed this worker to {}.", p.name(), routed.name()));
+    let agy_custom = (routed == Provider::Agy && !st.settings.agy.model.is_empty()).then(|| st.settings.agy.model.clone());
     drop(st);
     let picked = if routed == Provider::Codex { codex_tier_model(core, tier) } else { "default".into() };
     let (_, model, effort) = route(tier, Some(routed), &picked)?;
-    Ok((routed, model.into(), effort, redirect))
+    Ok((routed, agy_custom.unwrap_or_else(|| model.into()), effort, redirect))
 }
 
 /// Output of `git args` in `dir` (empty on failure), killed after GIT_TIMEOUT. Output past 64 KB is dropped.
@@ -588,6 +598,7 @@ fn lead_rank(provider: Provider, model: &str) -> Option<usize> {
     match provider {
         Provider::Claude => ["haiku", "sonnet", "opus", "fable"].iter().position(|n| m.contains(n)),
         Provider::Codex => CODEX_TIERS.iter().position(|(_, _, names)| names.iter().any(|n| m.contains(n))),
+        Provider::Agy => ["hydrogen", "carbon", "helium"].iter().position(|n| m.contains(n)),
     }
 }
 
