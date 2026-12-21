@@ -1,15 +1,17 @@
 use crate::state::{Item, Kind, State};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LOG_DAYS: u64 = 7;
+const BACKUP_DAYS: u64 = 30;
+const KEEP_BACKUPS: usize = 3;
 const TAIL: u64 = 64 * 1024;
 
 enum Job {
@@ -19,7 +21,56 @@ enum Job {
     Splice(PathBuf, u64, Vec<u8>),
     Remove(PathBuf),
     SweepAttachments(HashSet<std::ffi::OsString>),
+    Prune,
     Flush(mpsc::Sender<()>),
+}
+
+/// Bounded-growth writer queue: a new `Write` or `Remove` immediately drops older pending
+/// `Write`/`Splice` jobs for the same path so a stalled disk cannot pile up duplicate snapshots.
+struct WriteQueue {
+    inner: Mutex<VecDeque<Job>>,
+    ready: Condvar,
+    closed: AtomicBool,
+}
+
+impl WriteQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { inner: Mutex::new(VecDeque::new()), ready: Condvar::new(), closed: AtomicBool::new(false) })
+    }
+
+    fn send(&self, job: Job) {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &job {
+            Job::Write(path, _) | Job::Remove(path) => {
+                q.retain(|j| !matches!(j, Job::Write(p, _) | Job::Splice(p, _, _) if p == path));
+            }
+            Job::Prune => {
+                q.retain(|j| !matches!(j, Job::Prune));
+            }
+            _ => {}
+        }
+        q.push_back(job);
+        self.ready.notify_one();
+    }
+
+    fn recv_batch(&self) -> Option<Vec<Job>> {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while q.is_empty() {
+            if self.closed.load(Ordering::Relaxed) {
+                return None;
+            }
+            q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+        let mut batch = Vec::new();
+        while let Some(job) = q.pop_front() {
+            let flush = matches!(job, Job::Flush(_));
+            batch.push(job);
+            if flush {
+                break;
+            }
+        }
+        Some(batch)
+    }
 }
 
 /// A full write supersedes earlier writes and splices for its file within the batch.
@@ -48,7 +99,8 @@ fn splice(path: &Path, keep: u64, bytes: &[u8]) -> std::io::Result<()> {
         f.set_len(keep)?;
     }
     f.seek(SeekFrom::Start(keep))?;
-    f.write_all(bytes)
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 fn now_ms() -> u64 {
@@ -102,9 +154,9 @@ fn settled(i: &Item) -> bool {
 }
 
 fn feed(h: &mut DefaultHasher, i: &Item) {
-    (&i.id, &i.text, &i.detail, i.done, i.promoted_turn, &i.snapshot, &i.diff, std::mem::discriminant(&i.kind)).hash(h);
+    (&i.id, &i.text, &i.detail, i.done, &i.attachments, i.promoted_turn, &i.snapshot, &i.diff, std::mem::discriminant(&i.kind)).hash(h);
     match &i.kind {
-        Kind::Approval { answer, .. } => answer.hash(h),
+        Kind::Approval { request, answer } => (request, answer).hash(h),
         Kind::Child { thread } => thread.hash(h),
         _ => {}
     }
@@ -114,36 +166,34 @@ fn feed(h: &mut DefaultHasher, i: &Item) {
 /// order, so a slow disk never stalls the UI, which takes the same lock every frame.
 pub struct Store {
     dir: PathBuf,
-    tx: mpsc::Sender<Job>,
+    tx: Arc<WriteQueue>,
     /// Transcript path -> its finished prefix after queued writes. Locked innermost.
     disk: Arc<Mutex<HashMap<PathBuf, Disk>>>,
     meta_blocked: AtomicBool,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.tx.closed.store(true, Ordering::Relaxed);
+        self.tx.ready.notify_all();
+    }
 }
 
 impl Store {
     pub fn open(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(dir.join("threads"));
         let _ = fs::create_dir_all(dir.join("logs"));
-        let old = Duration::from_secs(LOG_DAYS * 86400);
-        for e in fs::read_dir(dir.join("logs")).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let aged = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > old);
-            if aged && name.starts_with("leo-") && name.ends_with(".jsonl") {
-                let _ = fs::remove_file(e.path());
-            }
-        }
-        let (tx, rx) = mpsc::channel();
+        let _ = fs::create_dir_all(dir.join("memory"));
+        prune_logs(&dir);
+        prune_state_backups(&dir);
+        let tx = WriteQueue::new();
+        let rx = Arc::clone(&tx);
         let root = dir.clone();
         let disk = Arc::new(Mutex::new(HashMap::new()));
         let writer_disk = Arc::clone(&disk);
         std::thread::spawn(move || {
             let mut failed = HashSet::new();
-            while let Ok(first) = rx.recv() {
-                let mut batch = vec![first];
-                while !matches!(batch.last(), Some(Job::Flush(_))) {
-                    let Ok(job) = rx.try_recv() else { break };
-                    batch.push(job);
-                }
+            while let Some(batch) = rx.recv_batch() {
                 for job in coalesce(batch) {
                     let (path, result) = match job {
                         Job::Write(path, bytes) => {
@@ -174,6 +224,11 @@ impl Store {
                             }
                             continue;
                         }
+                        Job::Prune => {
+                            prune_logs(&root);
+                            prune_state_backups(&root);
+                            continue;
+                        }
                         Job::Flush(done) => {
                             let _ = done.send(());
                             continue;
@@ -196,7 +251,14 @@ impl Store {
     /// One event line in today's `logs/leo-YYYYMMDD.jsonl`. Never pass prompt text or tokens.
     pub fn log(&self, event: &str, thread: &str, extra: Value) {
         let ms = now_ms();
-        let _ = self.tx.send(Job::Append(log_path(&self.dir, ms), log_line(ms, event, thread, extra)));
+        self.tx.send(Job::Append(log_path(&self.dir, ms), log_line(ms, event, thread, extra)));
+    }
+
+    /// Synchronous append for the panic hook so crashes in packaged builds appear in Diagnostics.
+    pub fn log_panic(dir: &Path, message: &str, location: &str) {
+        let _ = fs::create_dir_all(dir.join("logs"));
+        let ms = now_ms();
+        append(&log_path(dir, ms), &log_line(ms, "panic", "", json!({"message": message, "location": location})));
     }
 
     /// The event log of the last `days` days (today included), oldest first.
@@ -208,9 +270,13 @@ impl Store {
     /// Wait until every queued write is on disk.
     pub fn flush(&self) {
         let (done, wait) = mpsc::channel();
-        if self.tx.send(Job::Flush(done)).is_ok() {
-            let _ = wait.recv();
-        }
+        self.tx.send(Job::Flush(done));
+        let _ = wait.recv();
+    }
+
+    /// Queue periodic log and recovery-backup pruning on the background writer thread.
+    pub(crate) fn prune_old(&self) {
+        self.tx.send(Job::Prune);
     }
 
     /// Hold an exclusive lock on the data folder for the app's lifetime: a second leo would
@@ -314,7 +380,7 @@ impl Store {
         if !self.meta_blocked.load(Ordering::Relaxed)
             && let Ok(bytes) = serde_json::to_vec(st)
         {
-            let _ = self.tx.send(Job::Write(self.dir.join("state.json"), bytes));
+            self.tx.send(Job::Write(self.dir.join("state.json"), bytes));
         }
     }
 
@@ -350,7 +416,7 @@ impl Store {
             }
         }
         disk.insert(path.clone(), Disk { count: done, bytes, hash: h.finish() });
-        let _ = self.tx.send(if keep.is_some() { Job::Splice(path, offset, out) } else { Job::Write(path, out) });
+        self.tx.send(if keep.is_some() { Job::Splice(path, offset, out) } else { Job::Write(path, out) });
     }
 
     /// The next save of this thread rewrites its file (its transcript was dropped from memory and reloaded).
@@ -361,13 +427,13 @@ impl Store {
     /// Queued behind any pending write of the same file, so the delete wins.
     pub fn remove_items(&self, thread: &str) {
         self.forget(thread);
-        let _ = self.tx.send(Job::Remove(self.thread_path(thread)));
+        self.tx.send(Job::Remove(self.thread_path(thread)));
     }
 
     pub(crate) fn sweep_attachments(&self, st: &State) {
         let queued = st.threads.iter().flat_map(|t| t.queue_images.iter().flatten())
             .filter_map(|path| Path::new(path).file_name().map(ToOwned::to_owned)).collect();
-        let _ = self.tx.send(Job::SweepAttachments(queued));
+        self.tx.send(Job::SweepAttachments(queued));
     }
 
     pub(crate) fn worktree_reclaim_saved(&self, path: &str, head: &str) -> bool {
@@ -379,6 +445,37 @@ impl Store {
 
     pub(crate) fn disk_usage(&self) -> Option<u64> {
         disk_usage(&self.dir).ok()
+    }
+
+    pub(crate) fn read_memory(&self, project: &str) -> Option<Vec<u8>> {
+        fs::read(self.memory_path(project)?).ok()
+    }
+
+    pub(crate) fn save_memory(&self, project: &str, bytes: Vec<u8>) {
+        if let Some(path) = self.memory_path(project) {
+            self.tx.send(Job::Write(path, bytes));
+        }
+    }
+
+    pub(crate) fn remove_memory(&self, project: &str) {
+        if let Some(path) = self.memory_path(project) {
+            self.tx.send(Job::Remove(path));
+        }
+    }
+
+    pub(crate) fn quarantine_memory(&self, project: &str, error: &str) {
+        let Some(path) = self.memory_path(project) else { return };
+        let kept = self.dir.join("memory").join(format!("{project}.damaged-{}.json", now_ms() / 1000));
+        if let Err(e) = fs::rename(&path, &kept) {
+            self.log("store_error", "", json!({"file": format!("memory/{project}.json"), "error": format!("{error}; rename failed: {e}")}));
+        } else {
+            self.log("store_error", "", json!({"file": format!("memory/{project}.json"), "error": error, "moved_to": kept.file_name().map(|n| n.to_string_lossy().into_owned())}));
+        }
+    }
+
+    fn memory_path(&self, project: &str) -> Option<PathBuf> {
+        let safe = !project.is_empty() && project.len() <= 128 && project.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        safe.then(|| self.dir.join("memory").join(format!("{project}.json")))
     }
 
     fn thread_path(&self, id: &str) -> PathBuf {
@@ -410,6 +507,38 @@ fn sweep_attachments(root: &Path, mut referenced: HashSet<std::ffi::OsString>, c
         }
     }
     Ok(())
+}
+
+fn prune_logs(dir: &Path) {
+    let old = Duration::from_secs(LOG_DAYS * 86400);
+    for e in fs::read_dir(dir.join("logs")).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let aged = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > old);
+        if aged && name.starts_with("leo-") && name.ends_with(".jsonl") {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+fn prune_state_backups(dir: &Path) {
+    let old = Duration::from_secs(BACKUP_DAYS * 86400);
+    let mut backups: Vec<(SystemTime, PathBuf)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let is_backup = (name.starts_with("state.damaged-") || name.starts_with("state.unreadable-")) && name.ends_with(".json");
+            let modified = is_backup.then(|| e.metadata().and_then(|m| m.modified()).ok()).flatten()?;
+            Some((modified, e.path()))
+        })
+        .collect();
+    backups.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (modified, path) in backups.into_iter().skip(KEEP_BACKUPS) {
+        if modified.elapsed().is_ok_and(|age| age > old) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 pub(crate) fn disk_usage(path: &Path) -> std::io::Result<u64> {
@@ -669,6 +798,22 @@ mod tests {
     }
 
     #[test]
+    fn write_queue_coalesces_on_push_and_drops_removed_writes() {
+        let q = WriteQueue::new();
+        let a = PathBuf::from("a.json");
+        let b = PathBuf::from("b.json");
+        q.send(Job::Write(a.clone(), b"1".into()));
+        q.send(Job::Splice(a.clone(), 1, b"2".into()));
+        q.send(Job::Write(a.clone(), b"3".into()));
+        q.send(Job::Write(b.clone(), b"x".into()));
+        q.send(Job::Remove(b.clone()));
+        let batch = q.recv_batch().unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(matches!(&batch[0], Job::Write(p, bytes) if p == &a && bytes == b"3"));
+        assert!(matches!(&batch[1], Job::Remove(p) if p == &b));
+    }
+
+    #[test]
     fn tail_skips_the_cut_line_and_dates_are_utc() {
         let dir = TestDir::new();
         let store = open(&dir);
@@ -811,7 +956,7 @@ mod tests {
         fs::create_dir(&path).unwrap();
         items[0].text = "changed".into();
         store.save_items("t", &items);
-        store.tx.send(Job::Splice(path.clone(), 0, b"bad tail\n".to_vec())).unwrap();
+        store.tx.send(Job::Splice(path.clone(), 0, b"bad tail\n".to_vec()));
         store.flush();
         assert_eq!(fs::read(&original).unwrap(), original_bytes);
         assert_eq!(store.read_logs(1).lines().filter(|line| line.contains("store_error")).count(), 1);

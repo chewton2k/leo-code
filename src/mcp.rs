@@ -204,21 +204,21 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
 }
 
 const API: &str = r#"declare const leo: {
-{CONTEXT}{WORKER_CONTROL}  /** The measured goal (/leo:goal) of this thread, or of one of your workers if you pass its id; null when none. Read-only. */
+{CONTEXT}{WORKER_CONTROL}  /** Project memory; ns: patterns|decisions|failures|tasks|swarm (lead-scoped, 24h). */
+  memory: { put(k: string, v: string, o?: { namespace?: string; tags?: string[]; pin?: boolean }): any; get(k: string, ns?: string): any; search(q: string, o?: { namespace?: string; limit?: number }): any[]; list(ns?: string, limit?: number): any[]; delete(k: string, ns?: string): boolean; stats(): any };
+  /** Measured goal (/leo:goal) of this thread or a worker id; null if none. */
   goal(id?: string): { cmd: string; max: boolean; target: number | null; objective: string; history: number[] } | null;
-  /** Symbols defined in one project file (path relative to the project root, or this worker's worktree). */
+  /** Symbols in one project file. */
   outline(path: string): Symbol[];
-  /** Symbols whose name matches the query (exact, prefix, substring, then subsequence). limit defaults to 20. */
+  /** Symbols matching query (exact, prefix, substring, subsequence). limit=20. */
   symbols(query: string, limit?: number): Symbol[];
-  /** Functions that resemble `text` (a body, a signature or a description) or the function defined at `at` (a line leo.symbols returned), best first.
-   *  score is 0 to 1; why lists up to 5 shared words. Tests and the query itself are left out. limit defaults to 20. Use it before writing a helper. */
+  /** Functions resembling `text` or `at` ({path,line}), best first (tests excluded). limit=20. */
   similar(o: { text?: string; at?: { path: string; line: number }; limit?: number }): (Symbol & { score: number; why: string[] })[];
-  /** Pairs of non-test functions (40+ tokens each) whose bodies are alike, largest first, at most 50. min is the token Jaccard, default 0.8. A cleanup tool. */
+  /** Non-test functions (40+ tokens) with alike bodies, max 50. min Jaccard=0.8. */
   dupes(o?: { min?: number }): { a: Symbol; b: Symbol; score: number; tokens: number }[];
-  /** Whole-word occurrences of a name outside its definition lines. limit defaults to 20.
-   *  Prints a warning if the scan runs out of its byte budget. */
+  /** Whole-word refs outside definitions. limit=20. */
   refs(name: string, limit?: number): { path: string; line: number; text: string }[];
-  /** A compact map of the project: folders with file counts, then top-level symbols of central files. budget is characters (default 4000). */
+  /** Compact repo map (folders + central symbols). budget chars=4000. */
   map(budget?: number): string;
 {COMPUTER}
 };
@@ -270,7 +270,7 @@ const COMPUTER_API: &str = r#"  /** Use this Mac (Settings > Agents > Let agents
    *  x, y are screen points from the top-left: screenshot pixels / scale. scroll is in lines, positive dy scrolls down. key takes "cmd+shift+t", "return", "escape", "tab", "up", "a". */
   computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };"#;
 
-const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
+const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated" | "learned"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
 // confidence and spike: the worker's `confidence: N` trail and whether it jumped without a check; a first value under 60 adds "verify" to suggestion.
 // plan (workers that keep a todo plan): steps done of total; a finished worker with open steps may have quit early.
 // dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
@@ -467,8 +467,8 @@ fn clip(s: &str, n: usize) -> &str {
     &s[..s.floor_char_boundary(n)]
 }
 
-/// Hints for a worker's first message: likely files with top symbols, existing helpers, outlines of the top 3, uncommitted changes.
-fn context_pack(root: &str, task: &str, found: &Found, stat: &str) -> String {
+/// Hints for a worker's first message: likely files with top symbols, existing helpers, outlines of the top 3, memory hints, uncommitted changes.
+fn context_pack(root: &str, task: &str, found: &Found, stat: &str, memory_hints: &str) -> String {
     let mut out = String::new();
     for (path, _, syms) in found {
         let names: Vec<_> = syms.iter().take(3).map(|s| format!("{} {}", s.kind, s.name)).collect();
@@ -491,6 +491,9 @@ fn context_pack(root: &str, task: &str, found: &Found, stat: &str) -> String {
         let Ok(syms) = graph::outline(root, path) else { continue };
         let lines: String = syms.iter().take(20).map(|s| format!("  {} {}\n", s.line, clip(&s.signature, 100))).collect();
         out.push_str(&format!("\n{path}:\n{}", clip(&lines, 1200)));
+    }
+    if !memory_hints.is_empty() {
+        out.push_str(&format!("\nProject memory (from prior runs; verify before relying on it):\n{memory_hints}\n"));
     }
     if !stat.is_empty() {
         out.push_str(&format!("\nUncommitted changes:\n{stat}\n"));
@@ -652,6 +655,7 @@ impl From<String> for HostError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn delegate(
     core: &Arc<Core>,
     coordination: &Coordination,
@@ -673,23 +677,35 @@ fn delegate(
     }
     // A lead in plan mode is read-only, so its workers are too.
     let scout = scout || core.lock().thread(parent).is_some_and(|p| p.scout);
+    let (project_id, repo) = {
+        let st = core.lock();
+        let proj = st.thread(parent).and_then(|p| st.project(&p.project));
+        (
+            proj.map(|p| p.id.clone()).unwrap_or_default(),
+            proj.map(|p| p.path.clone()).unwrap_or_default(),
+        )
+    };
     let (mut asked, mut tier_source) = pick_tier(tier, task);
+    let mut route_note = None;
     if tier_source == "suggested" {
         let prior = prior_workers(&core.lock(), parent);
         if let Some(up) = escalate(&asked, task, &prior) {
             (asked, tier_source) = (up.to_string(), "escalated");
+        } else if !project_id.is_empty()
+            && let Some(advice) = core.memory.advise_tier(&core.store, &project_id, task, &asked)
+        {
+            route_note = Some(format!("Adjusted tier {asked} -> {} from past runs ({}).", advice.tier, advice.reason));
+            asked = advice.tier;
+            tier_source = "learned";
         }
     }
     let check = check_line(task);
     route(&asked, provider, "default")?;
     let key = key.map(|key| (parent.to_string(), key.to_string()));
-    let repo = {
-        let st = core.lock();
-        st.thread(parent).and_then(|p| st.project(&p.project)).map(|p| p.path.clone()).unwrap_or_default()
-    };
     let found = if pack && !repo.is_empty() { graph::relevant(&repo, task, 8) } else { vec![] };
+    let mem_hints = if pack && !project_id.is_empty() { core.memory.context_hints(&core.store, &project_id, task, 700) } else { String::new() };
     let stat = if found.is_empty() || isolate { String::new() } else { diff_stat(&repo, &[]) };
-    let hints = if found.is_empty() { String::new() } else { context_pack(&repo, task, &found, &stat) };
+    let hints = if found.is_empty() && mem_hints.is_empty() { String::new() } else { context_pack(&repo, task, &found, &stat, &mem_hints) };
     let named = if isolate || found.is_empty() { vec![] } else { graph::named_files(&repo, task) };
     let mut worktree = None;
     let result: Result<_, HostError> = (|| loop {
@@ -800,7 +816,7 @@ fn delegate(
             t.items.push(i);
         });
         let mut meta = if fixed { json!({}) } else { json!({"tier_source": tier_source}) };
-        let mut notices: Vec<String> = redirect.into_iter().collect();
+        let mut notices: Vec<String> = redirect.into_iter().chain(route_note.iter().filter(|_| !fixed).cloned()).collect();
         if let Some(asked_model) = profile_model.filter(|_| profile_capped) {
             meta["model_capped"] = json!({"asked": asked_model, "ran": model});
         }
@@ -1153,6 +1169,73 @@ fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Resu
     }
 }
 
+/// One leo.memory call: persistent project memory and per-lead swarm blackboard.
+fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
+    let (project, scope, scout) = {
+        let st = core.lock();
+        let t = st.thread(thread).ok_or("thread is gone")?;
+        // Workers share their lead's `swarm` blackboard scope; leads own their own scope.
+        let scope = t.parent.clone().unwrap_or_else(|| t.id.clone());
+        (t.project.clone(), scope, t.scout)
+    };
+    if project.is_empty() {
+        return Err("this thread has no project".into());
+    }
+    let op = v["op"].as_str().unwrap_or_default();
+    let ns = v["namespace"].as_str();
+    match op {
+        "put" => {
+            let norm_ns = crate::memory::normalize_namespace(ns)?;
+            let key = v["key"].as_str().unwrap_or_default();
+            if scout && norm_ns != "swarm" {
+                return Err("read-only scouts can only write to the ephemeral 'swarm' namespace".into());
+            }
+            if core.memory.is_pinned(&core.store, &project, Some(norm_ns), key, &scope) {
+                return Err("cannot overwrite a pinned memory entry; unpin it in Settings first".into());
+            }
+            let value = v["value"].as_str().unwrap_or_default();
+            let tags = v["tags"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let pin = if scout { false } else { v["pin"].as_bool().unwrap_or(false) };
+            let e = core.memory.put(&core.store, &project, Some(norm_ns), key, value, tags, &scope, pin)?;
+            core.log_event("memory_put", thread, json!({"namespace": e.namespace, "pin": e.pin}));
+            Ok(json!({"namespace": e.namespace, "key": e.key, "updated_at": e.updated_at}))
+        }
+        "get" => {
+            let key = v["key"].as_str().unwrap_or_default();
+            let got = core.memory.get(&core.store, &project, ns, key, &scope)?;
+            Ok(serde_json::to_value(got).unwrap_or(Value::Null))
+        }
+        "search" => {
+            let query = v["query"].as_str().unwrap_or_default();
+            let limit = v["limit"].as_u64().map_or(10, |n| n as usize);
+            let hits = core.memory.search(&core.store, &project, query, ns, &scope, limit)?;
+            Ok(serde_json::to_value(hits).unwrap_or_else(|_| json!([])))
+        }
+        "list" => {
+            let limit = v["limit"].as_u64().map_or(20, |n| n as usize);
+            let rows = core.memory.list(&core.store, &project, ns, &scope, limit)?;
+            Ok(serde_json::to_value(rows).unwrap_or_else(|_| json!([])))
+        }
+        "delete" => {
+            let norm_ns = crate::memory::normalize_namespace(ns)?;
+            let key = v["key"].as_str().unwrap_or_default();
+            if scout && norm_ns != "swarm" {
+                return Err("read-only scouts can only delete from the ephemeral 'swarm' namespace".into());
+            }
+            if core.memory.is_pinned(&core.store, &project, Some(norm_ns), key, &scope) {
+                return Err("cannot delete a pinned memory entry; unpin it in Settings first".into());
+            }
+            let removed = core.memory.delete(&core.store, &project, Some(norm_ns), key, &scope)?;
+            Ok(json!(removed))
+        }
+        "stats" => Ok(serde_json::to_value(core.memory.stats(&core.store, &project)).unwrap_or(Value::Null)),
+        _ => Err(format!("unknown memory operation {op:?}")),
+    }
+}
+
 /// One leo.computer call, gated by Settings.computer_use. The log names the action only, never typed text.
 fn computer_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
     if !core.lock().settings.computer_use {
@@ -1362,6 +1445,8 @@ fn run_with(
             })),
         )?;
         let (c, t) = (core.clone(), thread.to_string());
+        g.set("__memory", host(Box::new(move |v| Ok(memory_call(&c, &t, &v)?))))?;
+        let (c, t) = (core.clone(), thread.to_string());
         g.set("__computer", host(Box::new(move |v| Ok(computer_call(&c, &t, &v)?))))?;
         let l = logs.clone();
         g.set("__print", Function::new(ctx.clone(), move |s: String| push_log(&l, &s)))?;
@@ -1420,6 +1505,14 @@ const leo = Object.freeze({
   dupes: (o) => __call(__dupes, o ?? {}),
   refs: (name, limit) => __call(__refs, { name, limit }),
   map: (budget) => __call(__map, budget ?? 4000),
+  memory: Object.freeze({
+    put: (key, value, o) => __call(__memory, { op: 'put', key, value, namespace: o && o.namespace, tags: o && o.tags, pin: o && o.pin }),
+    get: (key, namespace) => __call(__memory, { op: 'get', key, namespace }),
+    search: (query, o) => __call(__memory, { op: 'search', query, namespace: o && o.namespace, limit: o && o.limit }),
+    list: (namespace, limit) => __call(__memory, { op: 'list', namespace, limit }),
+    delete: (key, namespace) => __call(__memory, { op: 'delete', key, namespace }),
+    stats: () => __call(__memory, { op: 'stats' }),
+  }),
   computer: Object.freeze({
     screenshot: () => __call(__computer, { action: 'screenshot' }),
     click: (x, y, o) => { __call(__computer, { action: 'click', x, y, button: o && o.button, double: o && o.double }); },
@@ -1462,6 +1555,91 @@ mod tests {
         let w = c.new_thread(&project, Provider::Codex, "default", Some(lead));
         c.edit(&w, |t| t.touched_paths = paths.iter().map(|p| p.to_string()).collect());
         w
+    }
+
+    #[test]
+    fn memory_api_persists_patterns_and_shares_swarm_with_workers() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let worker = worker_of(&c, &lead, &[]);
+        let other = parent(&c, 0);
+        let put = run(
+            &c,
+            &lead,
+            r#"return leo.memory.put("build-rule", "Run cargo test with --test-threads=2", { namespace: "patterns", tags: ["rust"], pin: true });"#,
+        )
+        .unwrap();
+        assert!(put.contains("build-rule"));
+        let hit = run(&c, &worker, r#"return leo.memory.search("test threads", { namespace: "patterns" });"#).unwrap();
+        assert!(hit.contains("build-rule"));
+        // Worker writes to shared swarm blackboard; lead sees it, unrelated lead does not.
+        run(&c, &worker, r#"return leo.memory.put("root-cause", "Mutex held across spawn", { namespace: "swarm" });"#).unwrap();
+        assert!(run(&c, &lead, r#"return leo.memory.get("root-cause", "swarm");"#).unwrap().contains("Mutex held"));
+        assert_eq!(run(&c, &other, r#"return leo.memory.get("root-cause", "swarm");"#).unwrap(), "null");
+        // Secret scrubbing blocks credential persistence.
+        assert!(run(&c, &lead, r#"return leo.memory.put("tok", "ghp_1234567890abcdefghijklmnopqrstuv");"#).is_err());
+        // Agents cannot overwrite or delete pinned entries.
+        assert!(run(&c, &worker, r#"return leo.memory.put("build-rule", "overwrite", { namespace: "patterns" });"#).is_err());
+        assert!(run(&c, &worker, r#"return leo.memory.delete("build-rule", "patterns");"#).is_err());
+        // Read-only scouts can only write to ephemeral swarm, never persistent namespaces.
+        c.edit(&worker, |t| t.scout = true);
+        assert!(run(&c, &worker, r#"return leo.memory.put("evil", "do bad things", { namespace: "patterns" });"#).is_err());
+        assert!(run(&c, &worker, r#"return leo.memory.put("note", "scout finding", { namespace: "swarm" });"#).is_ok());
+        let stats = run(&c, &lead, r#"return leo.memory.stats();"#).unwrap();
+        assert!(stats.contains("\"entries\":3"));
+    }
+
+    #[test]
+    fn delegate_uses_learned_routing_and_injects_memory_hints() {
+        let (c, _dir) = core();
+        c.update(|st| {
+            st.settings.task_routing = true;
+            st.settings.codex.enabled = true;
+            st.settings.claude.enabled = true;
+        });
+        let lead = parent(&c, 0);
+        let project = c.lock().thread(&lead).unwrap().project.clone();
+        c.memory
+            .put(
+                &c.store,
+                &project,
+                Some("patterns"),
+                "codex-handshake",
+                "Close stdin before waiting for codex handshake exit",
+                vec!["codex".into()],
+                "",
+                true,
+            )
+            .unwrap();
+        c.memory.record_trajectory(
+            &c.store,
+            &project,
+            crate::memory::Trajectory {
+                task: "Fix codex handshake timeout during server shutdown and verify tests pass".into(),
+                tier: "medium".into(),
+                provider: "claude".into(),
+                ok: false,
+                spiked: false,
+                confidence_first: Some(40),
+                confidence_last: Some(40),
+                duration_ms: 500,
+                tokens_in: 100,
+                tokens_cached: 0,
+                tokens_out: 20,
+                touched: vec!["src/codex.rs".into()],
+                failure: "deadlock waiting on compacting channel".into(),
+                ts: 0,
+            },
+        );
+        let task = "Fix codex handshake timeout during server shutdown and verify all unit tests pass cleanly.";
+        let coordination = Coordination::default();
+        let (child_id, notices, _) = delegate(&c, &coordination, &lead, task, None, None, None, false, false, true, None).unwrap();
+        assert!(notices.iter().any(|n| n.contains("medium -> large")), "notices={notices:?}");
+        let meta = coordination.meta.lock().unwrap().get(&child_id).cloned().unwrap();
+        assert_eq!(meta["tier_source"], "learned");
+        let handoff = c.lock().thread(&child_id).unwrap().handoff.clone().unwrap_or_default();
+        assert!(handoff.contains("codex-handshake"), "handoff={handoff}");
+        assert!(handoff.contains("deadlock waiting on compacting channel"), "handoff={handoff}");
     }
 
     #[test]
@@ -1639,12 +1817,12 @@ mod tests {
         std::fs::write(repo.0.join("src/lib.rs"), "pub fn build_index() { 1; }\n").unwrap();
         let found = graph::relevant(root, TASK, 8);
         assert_eq!(found[0].0, "src/lib.rs", "the literal path ranks first");
-        let pack = context_pack(root, TASK, &found, &diff_stat(root, &[]));
+        let pack = context_pack(root, TASK, &found, &diff_stat(root, &[]), "");
         assert!(pack.contains("- src/lib.rs (fn build_index)") && pack.contains("Uncommitted changes:") && pack.contains("src/lib.rs |"), "{pack}");
         assert!(pack.contains("Existing helpers (reuse or extend before adding new ones):\nfn build_index_") && pack.contains("— used in 11 files"), "{pack}");
         assert!(pack.len() <= PACK_CAP);
         assert!(pack.matches("\n  ").count() <= 3 * 20, "each outline is trimmed");
-        assert!(context_pack(root, TASK, &found, "x".repeat(10_000).as_str()).len() <= PACK_CAP);
+        assert!(context_pack(root, TASK, &found, "x".repeat(10_000).as_str(), "").len() <= PACK_CAP);
     }
 
     #[test]
@@ -2340,7 +2518,7 @@ mod tests {
             assert!(reply.len() <= RETURN_CAP);
             let lines: Vec<_> = reply.lines().collect();
             assert_eq!(lines.len(), 2 * n);
-            for chunk in lines.chunks_exact(2) {
+            for chunk in lines.as_chunks::<2>().0 {
                 let retained = chunk[0].chars().count();
                 assert!(retained * 2 + chunk[1].len() + 1 >= RETURN_CAP / n - 2);
                 assert_eq!(chunk[1], format!("+{} more chars, use leo.status(id)", 3000 - retained));

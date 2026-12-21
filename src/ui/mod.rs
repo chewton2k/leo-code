@@ -49,6 +49,7 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
 ];
 
 type Job<T> = Arc<Mutex<Option<T>>>;
+type GitJob = (String, egui::Id, Option<String>, Job<Result<String, String>>);
 
 enum UpdateState {
     Checking,
@@ -92,7 +93,7 @@ fn spawn_job<T: Send + 'static>(ctx: &egui::Context, run: impl FnOnce() -> T + S
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let result = run();
-        *worker_slot.lock().unwrap() = Some(result);
+        *worker_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
         ctx.request_repaint();
     });
     slot
@@ -132,18 +133,21 @@ pub struct App {
     seen_busy: std::collections::HashSet<String>,
     seen_stopping: HashSet<String>,
     seen_waiting: std::collections::HashSet<String>,
+    watch_sig: Option<(u64, usize, bool, bool)>,
+    last_pending: usize,
     awake: Option<std::sync::mpsc::Sender<()>>,
     shown: Option<String>,
     git_project: Option<String>,
     git_thread: Option<String>,
     changes_at: Option<Instant>,
     changes_job: Option<(String, Job<Result<crate::git::ChangeView, String>>)>,
-    git_job: Option<(String, egui::Id, Option<String>, Job<Result<String, String>>)>,
+    git_job: Option<GitJob>,
     providers: Option<ProviderChecks>,
     terminal_cmd: Option<String>,
     focus_composer: bool,
     escape_text_edit: Option<egui::Id>,
     models_requested: bool,
+    editor: changes::CodeEditor,
     show_changes: bool,
     show_terminal: bool,
     terminal_wants_focus: bool,
@@ -276,6 +280,8 @@ impl App {
             seen_busy: Default::default(),
             seen_stopping: HashSet::new(),
             seen_waiting: Default::default(),
+            watch_sig: None,
+            last_pending: 0,
             awake: None,
             shown: None,
             git_project: None,
@@ -288,6 +294,7 @@ impl App {
             focus_composer: true,
             escape_text_edit: None,
             models_requested: false,
+            editor: Default::default(),
             show_changes: false,
             show_terminal: false,
             terminal_wants_focus: true,
@@ -480,6 +487,9 @@ impl App {
         }
         let text = composer::expand_pastes(self.draft.trim(), &self.pastes);
         let Some(id) = self.thread.clone().filter(|_| !text.is_empty()) else { return };
+        if self.transcript_unloaded(&id) {
+            return;
+        }
         if !self.provider_enabled() {
             return;
         }
@@ -559,6 +569,7 @@ impl App {
         // Outside the input lock: reading the frame number takes the context lock again.
         let escape_taken = egui::Popup::is_any_open(ctx)
             || self.cancel_diff_draft(ctx)
+            || self.cancel_lineage_popover(ctx)
             || composer::menu_open(ctx)
             || (!self.show_settings && !self.sidebar_hidden && self.sidebar_wants_escape(ctx))
             || (!self.show_agents && self.find.is_some())
@@ -674,25 +685,55 @@ impl App {
         self.show_agents = false;
     }
 
-    fn shortcuts_overlay(&self, ctx: &egui::Context) {
+    fn shortcuts_overlay(&mut self, ctx: &egui::Context) {
+        let scrim_rect = ctx.content_rect();
+        let scrim = egui::Area::new(egui::Id::new("shortcuts-scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(scrim_rect.min)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(scrim_rect.size(), Sense::click());
+                ui.painter().rect_filled(scrim_rect, 0, Color32::from_black_alpha(54));
+                resp
+            })
+            .inner;
+        let mut close = scrim.clicked();
+        let max_h = (scrim_rect.height() - 96.0).max(160.0);
+        let fit_h = (SHORTCUTS.len() as f32 * 34.0).min(max_h);
         egui::Area::new(egui::Id::new("shortcuts-overlay"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 Frame::new().fill(p().raised).shadow(pop()).corner_radius(14).inner_margin(16).show(ui, |ui| {
-                    ui.label(RichText::new("Shortcuts").font(medium(16.0)).color(p().text));
-                    ui.add_space(8.0);
-                    egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 90.0).max(0.0)).show(ui, |ui| {
-                        egui::Grid::new("shortcut-keys").spacing([16.0, 8.0]).show(ui, |ui| {
-                            for &(keys, description) in SHORTCUTS {
-                                keycap(ui, keys);
-                                ui.label(RichText::new(description).color(p().text));
-                                ui.end_row();
+                    ui.set_width((scrim_rect.width() - 56.0).clamp(260.0, 480.0));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Shortcuts").font(medium(15.0)).color(p().text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            keycap(ui, "esc");
+                            if ui.add(egui::Button::new(tag("Close")).frame_when_inactive(false)).clicked() {
+                                close = true;
                             }
                         });
                     });
+                    ui.add_space(10.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("shortcut-keys-scroll")
+                        .min_scrolled_height(fit_h)
+                        .max_height(max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Grid::new("shortcut-keys").spacing([16.0, 6.0]).show(ui, |ui| {
+                                for &(keys, description) in SHORTCUTS {
+                                    keycap(ui, keys);
+                                    ui.label(RichText::new(description).color(p().text));
+                                    ui.end_row();
+                                }
+                            });
+                        });
                 });
             });
+        if close {
+            self.show_shortcuts = false;
+        }
     }
 
     fn toggle_settings(&mut self) {
@@ -863,10 +904,9 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::mac::hide_app();
         }
-        let pending = pending_approvals(&self.core.lock());
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.diag.frame(ctx.input(|i| i.unstable_dt));
-        self.watch_agents(focused);
+        let pending = self.watch_agents(focused);
         crate::mac::set_badge(if pending > 0 && !focused { Some(pending.to_string()) } else { None }.as_deref());
     }
 
@@ -906,6 +946,7 @@ impl eframe::App for App {
             self.toast("Diagnostics copied");
         }
         self.update_git(&ctx);
+        self.tick_editor(&ctx);
         let overlay = ctx.viewport_rect().width() < 900.0;
         let was_changes = self.show_changes;
         if self.show_changes && !self.show_settings && !self.show_agents && !overlay {
@@ -971,6 +1012,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.editor.flush_sync();
         self.terminal = None;
         self.parked_terminals.clear();
         self.core.shutdown();
@@ -1067,9 +1109,39 @@ impl App {
     }
 
     /// Notifications while leo is in the background, and keeping the Mac awake while agents work.
-    fn watch_agents(&mut self, focused: bool) {
-        let (busy, waiting, stopping, names, settings) = {
+    /// Returns the count of unanswered approvals so the Dock badge shares the same state lock.
+    fn watch_agents(&mut self, focused: bool) -> usize {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let visible = self.thread_view_visible();
+        let (busy, waiting, stopping, names, settings, pending, sig) = {
             let st = self.core.lock();
+            let mut h = DefaultHasher::new();
+            let mut busy_count = 0usize;
+            let mut all_seen = true;
+            let mut rev_mix = 0u64;
+            for t in &st.threads {
+                if t.busy() {
+                    busy_count += 1;
+                    if all_seen && !self.seen_busy.contains(&t.id) {
+                        all_seen = false;
+                    }
+                    rev_mix = rev_mix.wrapping_add(t.rev.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (t.status as u64));
+                }
+            }
+            (st.settings.notify, st.settings.keep_awake, self.first_frame, self.thread.as_deref()).hash(&mut h);
+            let sig = (h.finish() ^ rev_mix, busy_count, focused, visible);
+            if all_seen && busy_count == self.seen_busy.len() && self.watch_sig == Some(sig) {
+                let notify_enabled = st.settings.notify;
+                drop(st);
+                for text in self.core.take_usage_warnings() {
+                    if notify_enabled && !focused {
+                        notify("Plan usage", &text);
+                    }
+                    self.toast(text);
+                }
+                return self.last_pending;
+            }
+            let pending = pending_approvals(&st);
             let busy: std::collections::HashSet<String> = st.threads.iter().filter(|t| t.busy()).map(|t| t.id.clone()).collect();
             let waiting: std::collections::HashSet<String> =
                 st.threads.iter().filter(|t| t.status == Status::WaitingApproval).map(|t| t.id.clone()).collect();
@@ -1086,7 +1158,7 @@ impl App {
                     (t.id.clone(), (t.name.clone(), t.title.clone(), t.status, stopped))
                 })
                 .collect();
-            (busy, waiting, stopping, names, (st.settings.notify, st.settings.keep_awake))
+            (busy, waiting, stopping, names, (st.settings.notify, st.settings.keep_awake), pending, sig)
         };
         let (notify_enabled, keep_awake) = settings;
         for (id, (_, title, status, stopped)) in &names {
@@ -1147,6 +1219,9 @@ impl App {
         self.seen_busy = busy;
         self.seen_stopping = stopping;
         self.seen_waiting = waiting;
+        self.watch_sig = Some(sig);
+        self.last_pending = pending;
+        pending
     }
 }
 
@@ -1209,7 +1284,7 @@ mod tests {
         let summaries = time(&mut || { std::hint::black_box(app.core.lock().threads.iter().map(|t| t.list_entry()).collect::<Vec<_>>()); });
         eprintln!("BENCH summaries {summaries}");
         let pending = time(&mut || { std::hint::black_box(pending_approvals(&app.core.lock())); });
-        let watch = time(&mut || app.watch_agents(true));
+        let watch = time(&mut || { app.watch_agents(true); });
         eprintln!("BENCH 500 threads x 200 items, median us: sidebar frame {sidebar}, pending scan {pending}, watch_agents {watch}");
     }
 

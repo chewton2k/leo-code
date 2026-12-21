@@ -451,6 +451,187 @@ impl App {
         }
     }
 
+    fn memory_section(&self, ui: &mut Ui) {
+        type RowsSlot = Arc<Mutex<Option<(u64, Vec<crate::memory::InspectRow>)>>>;
+        #[derive(Clone, Default)]
+        struct MemCache {
+            seq: u64,
+            slot: Arc<Mutex<Option<(u64, crate::memory::Stats)>>>,
+            stats: Option<crate::memory::Stats>,
+            at: Option<Instant>,
+            open: bool,
+            query: String,
+            ns: Option<String>,
+            last_filter: Option<(String, Option<String>)>,
+            in_flight: bool,
+            pending_refresh: bool,
+            rows_slot: RowsSlot,
+            rows: Vec<crate::memory::InspectRow>,
+        }
+        let id = egui::Id::new("project-memory-stats");
+        let mut cache = ui.data(|d| d.get_temp::<MemCache>(id)).unwrap_or_default();
+        if let Some((seq, stats)) = cache.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && seq == cache.seq
+        {
+            cache.stats = Some(stats);
+            cache.in_flight = false;
+        }
+        if let Some((seq, rows)) = cache.rows_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && seq == cache.seq
+        {
+            cache.rows = rows;
+            cache.in_flight = false;
+        }
+        let next_seq = |cache: &mut MemCache| {
+            cache.seq = cache.seq.wrapping_add(1);
+            cache.seq
+        };
+        let poll_due = cache.at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        if poll_due || cache.pending_refresh {
+            if cache.in_flight {
+                cache.pending_refresh = true;
+            } else {
+                cache.at = Some(Instant::now());
+                cache.in_flight = true;
+                cache.pending_refresh = false;
+                let seq = next_seq(&mut cache);
+                let (core, s_slot, r_slot, ctx, q, ns, open) =
+                    (self.core.clone(), cache.slot.clone(), cache.rows_slot.clone(), ui.ctx().clone(), cache.query.clone(), cache.ns.clone(), cache.open);
+                std::thread::spawn(move || {
+                    *s_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, core.memory_stats()));
+                    if open {
+                        *r_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, core.browse_memory(&q, ns.as_deref(), 50)));
+                    }
+                    ctx.request_repaint();
+                });
+            }
+        }
+        let note = match &cache.stats {
+            None => "Checking local project memory…".to_string(),
+            Some(s) => {
+                let rate = s.ok_rate_pct.map_or("—".to_string(), |r| format!("{r}% clean"));
+                format!(
+                    "{} saved ({} pinned, {} swarm) · {} runs ({rate}) · stored locally with secret filtering",
+                    s.entries, s.pinned, s.swarm, s.trajectories
+                )
+            }
+        };
+        let has_data = cache.stats.as_ref().is_some_and(|s| s.entries > 0 || s.trajectories > 0);
+        let mut cleared = false;
+        let mut toggled = false;
+        let mut mutate_pin: Option<(crate::memory::InspectRow, bool)> = None;
+        let mut mutate_del: Option<crate::memory::InspectRow> = None;
+        section(ui, "Project memory", |ui| {
+            setting(
+                ui,
+                true,
+                |ui| label_with_note(ui, "Shared memory and adaptive routing", &note),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button(if cache.open { "Hide" } else { "Inspect" }).clicked() {
+                            cache.open = !cache.open;
+                            toggled = true;
+                        }
+                        if ui.add_enabled(has_data, egui::Button::new("Clear")).clicked() {
+                            cleared = true;
+                        }
+                    });
+                },
+            );
+            if cache.open {
+                ui.add_space(6.0);
+                ui.add(egui::TextEdit::singleline(&mut cache.query).hint_text("Search key, value, or tag…").desired_width(f32::INFINITY));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut cache.ns, None, "All");
+                    for ns in crate::memory::NAMESPACES {
+                        ui.selectable_value(&mut cache.ns, Some(ns.to_string()), ns);
+                    }
+                });
+                ui.add_space(6.0);
+                if cache.rows.is_empty() {
+                    ui.label(RichText::new("No matching memory entries.").size(12.0).color(p().faint));
+                } else {
+                    egui::ScrollArea::vertical().id_salt("memory-inspector-scroll").max_height(240.0).show(ui, |ui| {
+                        for row in &cache.rows {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Delete").clicked() {
+                                        mutate_del = Some(row.clone());
+                                    }
+                                    if ui.small_button(if row.pin { "Unpin" } else { "Pin" }).clicked() {
+                                        mutate_pin = Some((row.clone(), !row.pin));
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.label(RichText::new(format!("[{}]", row.namespace)).font(mono(11.0)).color(p().faint));
+                                        ui.add(egui::Label::new(RichText::new(&row.key).font(medium(12.0)).color(p().text)).truncate());
+                                        ui.add(egui::Label::new(RichText::new(&row.project_name).size(11.0).color(p().faint)).truncate());
+                                    });
+                                });
+                            });
+                            let preview: String = row.value.chars().take(160).collect::<String>().replace('\n', " ");
+                            ui.add(egui::Label::new(RichText::new(preview).size(12.0).color(p().muted)).wrap());
+                            ui.add_space(6.0);
+                        }
+                    });
+                }
+            }
+        });
+        let filter_now = (cache.query.clone(), cache.ns.clone());
+        if cache.open && (toggled || cache.last_filter.as_ref() != Some(&filter_now)) {
+            cache.last_filter = Some(filter_now);
+            if cache.in_flight {
+                cache.pending_refresh = true;
+            } else {
+                cache.in_flight = true;
+                let seq = next_seq(&mut cache);
+                let (core, r_slot, ctx, q, ns) = (self.core.clone(), cache.rows_slot.clone(), ui.ctx().clone(), cache.query.clone(), cache.ns.clone());
+                std::thread::spawn(move || {
+                    *r_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, core.browse_memory(&q, ns.as_deref(), 50)));
+                    ctx.request_repaint();
+                });
+            }
+        }
+        if let Some((row, pin)) = mutate_pin {
+            let seq = next_seq(&mut cache);
+            cache.in_flight = true;
+            let (core, s_slot, r_slot, ctx, q, ns) = (self.core.clone(), cache.slot.clone(), cache.rows_slot.clone(), ui.ctx().clone(), cache.query.clone(), cache.ns.clone());
+            std::thread::spawn(move || {
+                core.set_memory_pin(&row.project_id, &row.namespace, &row.key, &row.scope, pin);
+                *s_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, core.memory_stats()));
+                *r_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, core.browse_memory(&q, ns.as_deref(), 50)));
+                ctx.request_repaint();
+            });
+        }
+        if let Some(row) = mutate_del {
+            let seq = next_seq(&mut cache);
+            cache.in_flight = true;
+            let (core, s_slot, r_slot, ctx, q, ns) = (self.core.clone(), cache.slot.clone(), cache.rows_slot.clone(), ui.ctx().clone(), cache.query.clone(), cache.ns.clone());
+            std::thread::spawn(move || {
+                core.delete_memory(&row.project_id, &row.namespace, &row.key, &row.scope);
+                *s_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, core.memory_stats()));
+                *r_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, core.browse_memory(&q, ns.as_deref(), 50)));
+                ctx.request_repaint();
+            });
+        }
+        if cleared {
+            let seq = next_seq(&mut cache);
+            cache.in_flight = true;
+            cache.pending_refresh = false;
+            cache.stats = Some(crate::memory::Stats::default());
+            cache.rows.clear();
+            cache.at = Some(Instant::now());
+            let (core, slot, rows_slot, ctx) = (self.core.clone(), cache.slot.clone(), cache.rows_slot.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                core.clear_memory();
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, core.memory_stats()));
+                *rows_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, Vec::new()));
+                ctx.request_repaint();
+            });
+        }
+        ui.data_mut(|d| d.insert_temp(id, cache));
+    }
+
     fn recent_runs(&self, ui: &mut Ui) {
         #[derive(Clone, Default)]
         struct Runs {
@@ -824,6 +1005,7 @@ impl App {
                 if next != self.core.lock().settings {
                     self.core.save_settings(next);
                 }
+                self.memory_section(ui);
                 self.recent_runs(ui);
 
                         }

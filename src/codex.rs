@@ -180,10 +180,8 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
                 dispatch(&core2, &srv, &v);
             }
         }
-        // Stdout closed: end the group (MCP servers, commands) before reaping, while the unreaped leader
-        // still reserves its pid, so a reused pid can never be hit.
-        crate::core::kill_group(pid);
-        let code = child.wait().ok().and_then(|s| s.code());
+        // Stdout closed: end the group (MCP servers, commands) and reap while the leader still reserves its pid.
+        let code = crate::core::kill_group_and_wait(&mut child);
         core2.log_event("proc_exit", "", json!({"program": "codex", "pid": pid, "code": code}));
         srv.closed.store(true, Ordering::Relaxed);
         server_exited(&core2, &srv, &stderr);
@@ -244,6 +242,9 @@ fn server_exited(core: &Arc<Core>, srv: &Arc<Server>, stderr: &Mutex<String>) {
         std::mem::take(&mut *turns)
     };
     for (_, tx) in srv.pending.lock().unwrap().drain() {
+        let _ = tx.send(Err("Codex stopped".into()));
+    }
+    for (_, tx) in srv.compacting.lock().unwrap().drain() {
         let _ = tx.send(Err("Codex stopped".into()));
     }
     for (_, turn) in turns {
@@ -1126,6 +1127,7 @@ fn changed_paths(item: &Value) -> String {
     changed_path_list(item).join(", ")
 }
 
+#[allow(clippy::needless_return)]
 fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
     match ev {
         Ev::Started { id: item_id, kind, text } => core.edit_turn(id, number, |t| match t.item_mut(&item_id) {
@@ -1918,7 +1920,7 @@ mod tests {
         core.update(|st| st.settings.autonomous = true);
         let (srv, reader) = fake_server();
         bound_turn(&core, &srv, &id);
-        let written = replies(&core, srv, reader, &[request.clone()]);
+        let written = replies(&core, srv, reader, std::slice::from_ref(&request));
         assert!(written.contains(r#""id":5"#) && written.contains("-32601"), "{written}");
         assert_eq!(core.lock().thread(&id).unwrap().status, Status::Running);
 

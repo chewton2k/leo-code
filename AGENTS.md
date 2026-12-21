@@ -22,6 +22,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/claude.rs` | `claude -p` stream-json adapter, one process per active thread, idle reap, `--resume` |
 | `src/codex.rs` | one shared `codex app-server` (JSON-RPC stdio) for all Codex threads |
 | `src/mcp.rs` | loopback MCP endpoint with one Code Mode tool `leo_run` (QuickJS sandbox), tier routing, delegation limits |
+| `src/memory.rs` | bounded per-project memory, per-lead swarm blackboard, secret filter, outcome-based routing trajectories |
 | `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow |
 | `src/graph.rs` | built-in repository index, symbol queries, relevance ranking, repo maps |
 | `src/env.rs` | login-shell PATH and executable resolution |

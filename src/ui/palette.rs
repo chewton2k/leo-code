@@ -16,6 +16,7 @@ pub(super) struct Palette {
     query: String,
     sel: usize,
     root: Option<String>,
+    opened: Instant,
     changed: Instant,
     job: Option<(Instant, Job<Vec<Entry>>)>,
     results: Option<Vec<Entry>>,
@@ -23,7 +24,8 @@ pub(super) struct Palette {
 
 impl Palette {
     pub fn new(mode: Mode) -> Self {
-        Self { mode, query: String::new(), sel: 0, root: None, changed: Instant::now(), job: None, results: None }
+        let now = Instant::now();
+        Self { mode, query: String::new(), sel: 0, root: None, opened: now, changed: now, job: None, results: None }
     }
 
     fn search(&mut self, ctx: &egui::Context, root: Option<String>, edited: bool) -> &'static str {
@@ -84,6 +86,7 @@ enum Cmd {
     OpenProject,
     Settings,
     Changes,
+    CodeEditor,
     Terminal,
     Details,
     Waiting,
@@ -113,6 +116,7 @@ impl App {
             (Cmd::Agents, "Agents overview", "⇧⌘A"),
             (Cmd::Waiting, "Jump to thread that needs you", "⌘J"),
             (Cmd::Changes, "Toggle Changes and checkpoints", "⌘D"),
+            (Cmd::CodeEditor, "Open Code editor", ""),
             (Cmd::Details, "Toggle tool details and thinking", "⌃O"),
             (Cmd::Terminal, "Toggle Terminal", "⌃`"),
             (Cmd::OpenProject, "Open project", "⌘O"),
@@ -161,6 +165,12 @@ impl App {
             Cmd::OpenProject => self.open_project(),
             Cmd::Settings => self.toggle_settings(),
             Cmd::Changes => self.toggle_changes(),
+            Cmd::CodeEditor => {
+                self.show_agents = false;
+                self.show_settings = false;
+                self.show_changes = true;
+                self.editor.tab = changes::RightTab::Code;
+            }
             Cmd::Details => self.details = !self.details,
             Cmd::Terminal => self.toggle_terminal(),
             Cmd::Waiting => self.jump_waiting(),
@@ -185,10 +195,26 @@ impl App {
         };
         let mut run = None;
         let mut close = false;
+        let progress = reveal(ctx, palette.opened, 140);
+        let scrim_alpha = (54.0 * progress).round() as u8;
+        let scrim_rect = ctx.content_rect();
+        // Interactive scrim at Order::Middle so clicking outside never clicks through to controls underneath.
+        let scrim = egui::Area::new(egui::Id::new("palette-scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(scrim_rect.min)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(scrim_rect.size(), Sense::click());
+                ui.painter().rect_filled(scrim_rect, 0, Color32::from_black_alpha(scrim_alpha));
+                resp
+            })
+            .inner;
+        let y_offset = 96.0 - (1.0 - progress) * 10.0;
         let area = egui::Area::new(egui::Id::new("palette"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 96.0))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, y_offset))
+            .fade_in(false)
             .show(ctx, |ui| {
+                ui.set_opacity(progress);
                 Frame::new().fill(p().raised).shadow(pop()).corner_radius(14).inner_margin(12).show(ui, |ui| {
                     ui.set_width((ctx.content_rect().width() - 56.0).clamp(180.0, 520.0));
                     ui.horizontal(|ui| {
@@ -257,7 +283,9 @@ impl App {
                             let r = row(ui, label, i == sel, 0.0, |ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if palette.mode == Mode::Commands && !matches!(items[i].0, Cmd::Thread(..)) {
-                                        keycap(ui, project);
+                                        if !project.is_empty() {
+                                            keycap(ui, project);
+                                        }
                                     } else {
                                         ui.add_sized(
                                             [ui.available_width() * 0.34, 18.0],
@@ -306,7 +334,8 @@ impl App {
                     }
                 });
             });
-        let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| !area.response.rect.contains(pos)));
+        let outside = scrim.clicked()
+            || ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| !area.response.rect.contains(pos)));
         if let Some(cmd) = run {
             self.run_palette(cmd);
         } else if !outside && !close {

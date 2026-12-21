@@ -1,5 +1,17 @@
 use super::*;
 
+/// Opacity/motion progress (0..=1) for a short entrance animation; respects `reduce_motion` and stops repainting once settled.
+pub fn reveal(ctx: &egui::Context, started: Instant, duration_ms: u64) -> f32 {
+    if ctx.global_style().animation_time == 0.0 || duration_ms == 0 {
+        return 1.0;
+    }
+    let t = (started.elapsed().as_secs_f32() / (duration_ms as f32 / 1000.0)).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    egui::emath::easing::cubic_out(t)
+}
+
 /// Opacity of a breathing mark: 0.45 to 1 and back, 1.6 s each way. Asks for repaints, so call it only while something is busy.
 pub fn breathe(ctx: &egui::Context) -> f32 {
     if ctx.global_style().animation_time == 0.0 {
@@ -243,76 +255,6 @@ pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, option
     changed
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wide_choices_do_not_cover_the_setting_description() {
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        for width in [340.0, 540.0, 760.0] {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 500.0))),
-                ..Default::default()
-            };
-            let mut label = egui::Rect::NOTHING;
-            let mut control = egui::Rect::NOTHING;
-            let _ = ctx.run_ui(input, |ui| {
-                setting(ui, true, |ui| {
-                    label = ui.add(egui::Label::new("A long settings description with enough text to wrap across multiple lines. ".repeat(2)).wrap()).rect;
-                }, |ui| {
-                    control = ui.scope(|ui| {
-                        choice(ui, &mut 1, &[(0, "Automatic"), (1, "Medium"), (2, "High"), (3, "Extra high"), (4, "Maximum")]);
-                    }).response.rect;
-                });
-            });
-            assert!(control.is_positive() && !label.intersects(control) && control.right() <= width + 1.0, "{width} {label:?} {control:?}");
-        }
-    }
-
-    #[test]
-    fn reduced_motion_disables_pulses_and_switches_back() {
-        let ctx = egui::Context::default();
-        crate::theme::follow_system(&ctx, "system", true);
-        assert_eq!(ctx.global_style().animation_time, 0.0);
-        assert_eq!(breathe(&ctx), 1.0);
-        crate::theme::follow_system(&ctx, "system", false);
-        assert!(ctx.global_style().animation_time > 0.0);
-    }
-
-    #[test]
-    fn compact_switches_precision_at_the_rounded_boundary() {
-        assert_eq!(compact(99_949), "99.9k");
-        assert_eq!(compact(99_950), "100k");
-        assert_eq!(compact(99_950_000), "100M");
-        assert_eq!(compact(100_500), "100k");
-    }
-
-    #[test]
-    fn tilde_requires_a_home_directory_boundary() {
-        assert_eq!(tilde("/Users/bob", "/Users/bob"), "~");
-        assert_eq!(tilde("/Users/bob/src", "/Users/bob/"), "~/src");
-        assert_eq!(tilde("/Users/bob2/src", "/Users/bob"), "/Users/bob2/src");
-        assert_eq!(tilde("/Users/bob/src", ""), "/Users/bob/src");
-    }
-
-    #[test]
-    fn plan_limits_show_remaining_allowance_for_both_providers() {
-        let now = crate::core::unix_now();
-        let future = Some(now + 3600);
-        let past = Some(now - 1);
-        let mut st = State {
-            claude_limits: vec![("five_hour".into(), 75.0, future), ("seven_day".into(), 99.0, past)],
-            codex_limits: Some(Limits { used_percent: 92.0, window_mins: Some(300), resets_at: future }),
-            ..State::default()
-        };
-        assert_eq!(plan_limits(&st, Provider::Claude), [("5h".into(), 25.0, future), ("7d".into(), 100.0, past)]);
-        assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), 8.0, future)]);
-        st.codex_limits.as_mut().unwrap().used_percent = 102.0;
-        assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), 0.0, future)]);
-    }
-}
 
 /// A titled group of settings: one lifted panel, rows split by hairlines.
 pub(super) fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
@@ -479,4 +421,79 @@ pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, on: bool, comp
     let response = ui.add(if on { b.fill(p().soft()) } else { b });
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), on, text));
     response.on_hover_text(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_choices_do_not_cover_the_setting_description() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for width in [340.0, 540.0, 760.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 500.0))),
+                ..Default::default()
+            };
+            let mut label = egui::Rect::NOTHING;
+            let mut control = egui::Rect::NOTHING;
+            let _ = ctx.run_ui(input, |ui| {
+                setting(ui, true, |ui| {
+                    label = ui.add(egui::Label::new("A long settings description with enough text to wrap across multiple lines. ".repeat(2)).wrap()).rect;
+                }, |ui| {
+                    control = ui.scope(|ui| {
+                        choice(ui, &mut 1, &[(0, "Automatic"), (1, "Medium"), (2, "High"), (3, "Extra high"), (4, "Maximum")]);
+                    }).response.rect;
+                });
+            });
+            assert!(control.is_positive() && !label.intersects(control) && control.right() <= width + 1.0, "{width} {label:?} {control:?}");
+        }
+    }
+
+    #[test]
+    fn reduced_motion_disables_pulses_and_switches_back() {
+        let ctx = egui::Context::default();
+        crate::theme::follow_system(&ctx, "system", true);
+        assert_eq!(ctx.global_style().animation_time, 0.0);
+        assert_eq!(breathe(&ctx), 1.0);
+        crate::theme::follow_system(&ctx, "system", false);
+        assert!(ctx.global_style().animation_time > 0.0);
+        let p0 = reveal(&ctx, Instant::now(), 150);
+        assert!((0.0..=1.0).contains(&p0));
+        crate::theme::follow_system(&ctx, "system", true);
+        assert_eq!(reveal(&ctx, Instant::now(), 150), 1.0);
+    }
+
+    #[test]
+    fn compact_switches_precision_at_the_rounded_boundary() {
+        assert_eq!(compact(99_949), "99.9k");
+        assert_eq!(compact(99_950), "100k");
+        assert_eq!(compact(99_950_000), "100M");
+        assert_eq!(compact(100_500), "100k");
+    }
+
+    #[test]
+    fn tilde_requires_a_home_directory_boundary() {
+        assert_eq!(tilde("/Users/bob", "/Users/bob"), "~");
+        assert_eq!(tilde("/Users/bob/src", "/Users/bob/"), "~/src");
+        assert_eq!(tilde("/Users/bob2/src", "/Users/bob"), "/Users/bob2/src");
+        assert_eq!(tilde("/Users/bob/src", ""), "/Users/bob/src");
+    }
+
+    #[test]
+    fn plan_limits_show_remaining_allowance_for_both_providers() {
+        let now = crate::core::unix_now();
+        let future = Some(now + 3600);
+        let past = Some(now - 1);
+        let mut st = State {
+            claude_limits: vec![("five_hour".into(), 75.0, future), ("seven_day".into(), 99.0, past)],
+            codex_limits: Some(Limits { used_percent: 92.0, window_mins: Some(300), resets_at: future }),
+            ..State::default()
+        };
+        assert_eq!(plan_limits(&st, Provider::Claude), [("5h".into(), 25.0, future), ("7d".into(), 100.0, past)]);
+        assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), 8.0, future)]);
+        st.codex_limits.as_mut().unwrap().used_percent = 102.0;
+        assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), 0.0, future)]);
+    }
 }

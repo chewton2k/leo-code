@@ -213,7 +213,15 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         _ => None,
     };
     let a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), crate::env::resolve("rtk", "").is_some());
-    let (mut child, stderr) = spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())])?;
+    let (mut child, stderr) = match spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())]) {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Some(path) = cfg {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(e);
+        }
+    };
     core.log_event("proc_spawn", id, json!({"program": "claude", "pid": child.id()}));
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let proc = Arc::new(Proc {
@@ -248,10 +256,11 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
                 handle(&core2, &id2, &proc2, &v);
             }
         }
-        // Stdout closed: end the group (MCP servers, background tools) before reaping, while the unreaped
-        // leader still reserves its pid, so a reused pid can never be hit.
-        kill_group(proc2.pid);
-        let code = child.wait().ok().and_then(|s| s.code());
+        // Stdout closed: remove any unread MCP token file, then end the group and reap safely.
+        if let Some(path) = token_file.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        let code = crate::core::kill_group_and_wait(&mut child);
         core2.log_event("proc_exit", &id2, json!({"program": "claude", "pid": proc2.pid, "code": code}));
         core2.remove_pid(proc2.pid);
         let turn = {
@@ -277,7 +286,15 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         return Ok(None);
     }
     let init = json!({"type": "control_request", "request_id": uuid::Uuid::new_v4().to_string(), "request": {"subtype": "initialize"}});
-    proc.write(&init)?;
+    if let Err(e) = proc.write(&init) {
+        let mut map = core.claude.lock().unwrap();
+        if map.get(id).is_some_and(|p| Arc::ptr_eq(p, &proc)) {
+            map.remove(id);
+        }
+        drop(map);
+        kill_group(proc.pid);
+        return Err(e);
+    }
     Ok(Some(proc))
 }
 
@@ -1056,6 +1073,7 @@ pub fn start_reaper(core: &Arc<Core>) {
     let weak = Arc::downgrade(core);
     std::thread::spawn(move || {
         let mut swept = Instant::now();
+        let mut housekept = Instant::now();
         loop {
             std::thread::sleep(Duration::from_secs(5));
             let Some(core) = weak.upgrade() else { return };
@@ -1070,6 +1088,10 @@ pub fn start_reaper(core: &Arc<Core>) {
             core.check_stalls(crate::core::stall_limit());
             // Codex keeps its turn-time memory (hundreds of MiB) until the process exits, and restarting it costs under a second.
             crate::codex::reap_idle(&core, limit.min(Duration::from_secs(120)));
+            if housekept.elapsed() >= Duration::from_secs(86_400) {
+                housekept = Instant::now();
+                core.housekeep();
+            }
         }
     });
 }
@@ -1239,7 +1261,7 @@ mod tests {
     #[test]
     fn parses_latest_assistant_prompt_size() {
         let tokens =
-            fixture().iter().flat_map(events).filter_map(|ev| if let Ev::ContextTokens(tokens) = ev { Some(tokens) } else { None }).last();
+            fixture().iter().flat_map(events).filter_map(|ev| if let Ev::ContextTokens(tokens) = ev { Some(tokens) } else { None }).next_back();
         assert_eq!(tokens, Some(54_984));
     }
 

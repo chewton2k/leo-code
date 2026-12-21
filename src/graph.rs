@@ -784,7 +784,8 @@ pub fn relevant(root: &str, task: &str, limit: usize) -> Vec<(String, f32, Vec<S
         };
         let (tot, nf) = ix.files.values().filter(|e| !e.syms.is_empty()).fold((0, 0), |a, e| (a.0 + e.syms.len(), a.1 + 1));
         let avg = (tot as f32 / nf.max(1) as f32).max(1.0);
-        let rows: Vec<(&String, &Entry, HashSet<String>, HashMap<String, (u32, u32)>)> = ix
+        type FileMatch<'a> = (&'a String, &'a Entry, HashSet<String>, HashMap<String, (u32, u32)>);
+        let rows: Vec<FileMatch<'_>> = ix
             .files
             .iter()
             .map(|(p, e)| {
@@ -853,7 +854,7 @@ pub fn relevant(root: &str, task: &str, limit: usize) -> Vec<(String, f32, Vec<S
                 let mut m: Vec<(bool, f32, usize, &Sym)> = e
                     .syms
                     .iter()
-                    .filter(|y| hit(&y.name) || y.doc.as_deref().is_some_and(|d| hit(d)))
+                    .filter(|y| hit(&y.name) || y.doc.as_deref().is_some_and(&hit))
                     .filter_map(|y| {
                         let w = words(&y.name);
                         let k = w.iter().filter(|x| tw.contains(x)).count();

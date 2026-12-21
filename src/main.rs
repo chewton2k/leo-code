@@ -11,6 +11,7 @@ mod env;
 mod git;
 mod mac;
 mod mcp;
+mod memory;
 mod gate;
 mod graph;
 mod skills;
@@ -29,6 +30,18 @@ fn main() -> eframe::Result {
     if let Some(code) = compact::cli(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         std::process::exit(code);
     }
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("panic");
+        let loc = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        store::Store::log_panic(&store::Store::default_dir(), msg, &loc);
+        prev_hook(info);
+    }));
     let size = std::env::var("LEO_SIZE").ok().and_then(|s| {
         let (w, h) = s.split_once('x')?;
         Some([w.parse().ok()?, h.parse().ok()?])

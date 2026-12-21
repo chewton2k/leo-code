@@ -91,11 +91,22 @@ impl App {
 
     pub(super) fn agents_page(&mut self, ui: &mut Ui) {
         let sections = agent_sections(&self.core.lock(), &self.seen_turn);
-        Frame::new().inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
-            ui.heading("Agents");
-            ui.add_space(8.0);
+        Frame::new().inner_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
+            ui.set_height(52.0);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.label(RichText::new("Agents").font(medium(14.0)).color(p().text));
+            });
+        });
+        Frame::new().inner_margin(Margin::symmetric(24, 8)).show(ui, |ui| {
             if sections.iter().all(Vec::is_empty) {
-                ui.label(RichText::new("Agent activity across your projects will appear here.").color(p().muted));
+                ui.add_space((ui.available_height() * 0.28).max(32.0));
+                ui.vertical_centered(|ui| {
+                    blot(ui, 36.0, p().muted);
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Quiet desk right now").font(medium(18.0)).color(p().text));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Agent activity across your projects will appear here.").color(p().muted));
+                });
                 return;
             }
             let key = ui.make_persistent_id("agent-section");

@@ -100,9 +100,9 @@ fn key(s: &str) -> Option<(Key, Modifiers)> {
     let mut m = Modifiers::NONE;
     for part in mods.split('+').filter(|p| !p.is_empty()) {
         match part {
-            "cmd" => m = m | Modifiers::COMMAND,
-            "ctrl" => m = m | Modifiers::CTRL,
-            "shift" => m = m | Modifiers::SHIFT,
+            "cmd" => m |= Modifiers::COMMAND,
+            "ctrl" => m |= Modifiers::CTRL,
+            "shift" => m |= Modifiers::SHIFT,
             _ => return None,
         }
     }
@@ -306,8 +306,8 @@ impl Driver {
             Step::AllowUntilIdle(secs) => {
                 let (status, ..) = host.observe();
                 let allow = host.hot().get("allow").copied();
-                if status == "waiting" && waited > 1.0 && allow.is_some() && self.pending_release.is_none() {
-                    let pos = allow.unwrap().center();
+                if status == "waiting" && waited > 1.0 && let Some(rect) = allow && self.pending_release.is_none() {
+                    let pos = rect.center();
                     raw.events.push(Event::PointerMoved(pos));
                     raw.events.push(Event::PointerButton {
                         pos,

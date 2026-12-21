@@ -224,10 +224,22 @@ impl App {
                 {
                     self.open_project();
                 }
+                let (live_agents, waiting_agents) = {
+                    let st = self.core.lock();
+                    st.threads.iter().filter(|t| !t.archived && t.busy()).fold((0usize, 0usize), |(b, w), t| {
+                        (b + 1, w + usize::from(t.status == Status::WaitingApproval))
+                    })
+                };
                 let agents = row(ui, "Agents", self.show_agents, 0.0, |ui| {
-                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(p().faint)));
+                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(if live_agents > 0 { p().agent } else { p().faint })));
                     ui.label(RichText::new("Agents").color(if self.show_agents { p().text } else { p().muted }));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⇧⌘A"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        keycap(ui, "⇧⌘A");
+                        if live_agents > 0 {
+                            let badge = if waiting_agents > 0 { format!("{waiting_agents}!") } else { live_agents.to_string() };
+                            ui.label(RichText::new(badge).font(medium(11.5)).color(p().agent));
+                        }
+                    });
                 });
                 self.hot.insert("agents", agents.rect);
                 if agents.clicked() {
@@ -382,6 +394,7 @@ impl App {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn project_section(
         &mut self,
         ui: &mut Ui,
@@ -502,11 +515,17 @@ impl App {
         if folded {
             return;
         }
+        let archived_leads = all.iter().filter(|t| t.project == proj.id && t.parent.is_none() && t.archived).count();
         let leads: Vec<_> = project_threads.into_iter().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).rev().collect();
         if leads.is_empty() {
+            let empty_msg = if archived_leads > 0 && !filtering {
+                format!("No active threads · search for {archived_leads} archived")
+            } else {
+                "No threads yet".to_string()
+            };
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.add_space(8.0);
-                ui.label(RichText::new("No threads yet").color(p().faint));
+                ui.add(egui::Label::new(RichText::new(empty_msg).color(p().faint)).truncate());
             });
         }
         let now = crate::core::unix_now();

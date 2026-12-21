@@ -20,8 +20,10 @@ pub struct Skill {
     pub source: &'static str,
 }
 
+type SlotEntry<T> = (Option<Instant>, Arc<Vec<T>>, bool);
+
 /// A keyed list that loads on a spawned thread and serves the last result for `FRESH`, so the UI never waits.
-pub struct Slots<T>(Mutex<BTreeMap<String, (Option<Instant>, Arc<Vec<T>>, bool)>>);
+pub struct Slots<T>(Mutex<BTreeMap<String, SlotEntry<T>>>);
 
 impl<T: Send + Sync + 'static> Slots<T> {
     pub const fn new() -> Self {

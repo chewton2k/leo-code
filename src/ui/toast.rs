@@ -1,6 +1,6 @@
 use super::*;
 
-const ENTRANCE: Duration = Duration::from_millis(180);
+const MAX_TOASTS: usize = 3;
 
 pub(super) struct Toast {
     text: String,
@@ -21,7 +21,7 @@ impl Toast {
 
 impl App {
     pub(super) fn toast(&mut self, text: impl Into<String>) {
-        self.toasts.push(Toast { text: text.into(), action: None, born: Instant::now() });
+        self.push_toast(Toast { text: text.into(), action: None, born: Instant::now() });
     }
 
     pub(super) fn toast_quit_shortcut(&mut self) {
@@ -35,7 +35,15 @@ impl App {
     }
 
     pub(super) fn toast_with_action(&mut self, text: impl Into<String>, label: impl Into<String>, action: ToastAction) {
-        self.toasts.push(Toast { text: text.into(), action: Some((label.into(), action)), born: Instant::now() });
+        self.push_toast(Toast { text: text.into(), action: Some((label.into(), action)), born: Instant::now() });
+    }
+
+    fn push_toast(&mut self, toast: Toast) {
+        if self.toasts.len() >= MAX_TOASTS {
+            let drain = self.toasts.len() + 1 - MAX_TOASTS;
+            self.toasts.drain(..drain);
+        }
+        self.toasts.push(toast);
     }
 
     pub(super) fn draw_toasts(&mut self, ctx: &egui::Context) {
@@ -49,43 +57,41 @@ impl App {
             return;
         }
 
+        let max_width = (ctx.content_rect().width() - 32.0).clamp(160.0, 440.0);
         let mut clicked = None;
         egui::Area::new(egui::Id::new("toasts"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -96.0])
-            .default_size([ctx.content_rect().width().min(420.0), 0.0])
+            .constrain_to(ctx.content_rect().shrink(12.0))
             .layout(Layout::top_down(Align::Center))
             .fade_in(false)
             .show(ctx, |ui| {
+                ui.set_max_width(max_width);
+                ui.spacing_mut().item_spacing.y = 6.0;
                 for (index, toast) in self.toasts.iter().enumerate() {
-                    let progress = if ui.style().animation_time == 0.0 {
-                        1.0
-                    } else {
-                        egui::emath::easing::cubic_out((toast.born.elapsed().as_secs_f32() / ENTRANCE.as_secs_f32()).min(1.0))
-                    };
-                    if progress < 1.0 {
-                        ctx.request_repaint();
-                    }
+                    let progress = reveal(ctx, toast.born, 180);
                     ctx.request_repaint_after(toast.expires() - now);
 
                     let rise = (6.0 * progress).round() as i8;
                     ui.scope(|ui| {
                         ui.set_opacity(progress);
                         card(p().raised)
-                            .outer_margin(Margin { top: 16 - rise, bottom: rise, ..Margin::ZERO })
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .outer_margin(Margin { top: (6 - rise).max(0), bottom: rise, ..Margin::ZERO })
                             .shadow(pop())
                             .show(ui, |ui| {
-                                let text = egui::Label::new(RichText::new(&toast.text).color(p().text)).truncate();
-                                if let Some((label, _)) = &toast.action {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.set_max_width((max_width - 24.0).max(120.0));
+                                ui.set_height(ui.spacing().interact_size.y);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if let Some((label, _)) = &toast.action {
                                         if ui.button(RichText::new(label).color(p().text)).clicked() {
                                             clicked = Some(index);
                                         }
-                                        ui.add(text);
-                                    });
-                                } else {
-                                    ui.add(text);
-                                }
+                                        ui.add_space(6.0);
+                                    }
+                                    ui.add(egui::Label::new(RichText::new(&toast.text).color(p().text)).truncate())
+                                        .on_hover_text(&toast.text);
+                                });
                             });
                     });
                 }
@@ -120,5 +126,29 @@ mod tests {
 
         toast.action = Some(("Open".into(), ToastAction::OpenThread("thread".into())));
         assert_eq!(toast.expires() - born, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn action_toasts_are_capped_and_stay_compact() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        for i in 0..8 {
+            app.toast_with_action(format!("Archived “Thread {i} with a reasonably long title”"), "Undo", ToastAction::Unarchive(format!("t{i}")));
+        }
+        assert_eq!(app.toasts.len(), MAX_TOASTS);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 780.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| app.draw_toasts(ui.ctx()));
+        for shape in &out.shapes {
+            if let egui::Shape::Rect(r) = &shape.shape {
+                assert!(r.rect.height() < 180.0, "toast rect stretched unexpectedly: {:?}", r.rect);
+            }
+        }
     }
 }
