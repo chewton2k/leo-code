@@ -89,18 +89,17 @@ fn coalesce(batch: Vec<Job>) -> Vec<Job> {
         .collect()
 }
 
-fn splice(path: &Path, keep: u64, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = fs::OpenOptions::new().write(true).open(path)?;
-    let len = f.metadata()?.len();
-    if len < keep {
-        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "transcript prefix is missing"));
-    }
-    if len > keep {
+fn splice(path: &Path, keep: u64, mut tail: impl Read) -> std::io::Result<()> {
+    atomic_stage(path, |tmp| {
+        if fs::copy(path, tmp)? < keep {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "transcript prefix is missing"));
+        }
+        let mut f = fs::OpenOptions::new().write(true).open(tmp)?;
         f.set_len(keep)?;
-    }
-    f.seek(SeekFrom::Start(keep))?;
-    f.write_all(bytes)?;
-    f.sync_all()
+        f.seek(SeekFrom::Start(keep))?;
+        std::io::copy(&mut tail, &mut f)?;
+        Ok(f)
+    })
 }
 
 fn now_ms() -> u64 {
@@ -162,6 +161,14 @@ fn feed(h: &mut DefaultHasher, i: &Item) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct EditorDraft {
+    pub root: String,
+    pub path: String,
+    pub saved: String,
+    pub buffer: String,
+}
+
 /// Callers serialize under the state lock (fast); one writer thread does the fsync'd writes in
 /// order, so a slow disk never stalls the UI, which takes the same lock every frame.
 pub struct Store {
@@ -169,7 +176,9 @@ pub struct Store {
     tx: Arc<WriteQueue>,
     /// Transcript path -> its finished prefix after queued writes. Locked innermost.
     disk: Arc<Mutex<HashMap<PathBuf, Disk>>>,
+    damaged_blocked: Mutex<HashSet<PathBuf>>,
     meta_blocked: AtomicBool,
+    editor_drafts_blocked: AtomicBool,
 }
 
 impl Drop for Store {
@@ -206,7 +215,7 @@ impl Store {
                             if failed.contains(&path) {
                                 continue;
                             }
-                            let result = splice(&path, keep, &bytes).map_err(|e| e.to_string());
+                            let result = splice(&path, keep, bytes.as_slice()).map_err(|e| e.to_string());
                             (path, result)
                         }
                         Job::Append(path, bytes) => {
@@ -215,6 +224,7 @@ impl Store {
                         }
                         Job::Remove(path) => {
                             let _ = fs::remove_file(&path);
+                            remove_damaged_transcripts(&path);
                             failed.remove(&path);
                             continue;
                         }
@@ -245,7 +255,10 @@ impl Store {
                 }
             }
         });
-        Store { dir, tx, disk, meta_blocked: AtomicBool::new(false) }
+        Store {
+            dir, tx, disk, damaged_blocked: Mutex::default(), meta_blocked: AtomicBool::new(false),
+            editor_drafts_blocked: AtomicBool::new(false),
+        }
     }
 
     /// One event line in today's `logs/leo-YYYYMMDD.jsonl`. Never pass prompt text or tokens.
@@ -350,16 +363,49 @@ impl Store {
     /// A transcript from disk. Approvals still open in it belong to a provider process that no
     /// longer exists (threads waiting on one are never unloaded), so they come back expired.
     pub fn read_items(&self, thread: &str) -> Vec<Item> {
-        let mut items: Vec<Item> = match fs::File::open(self.thread_path(thread)) {
-            Ok(f) => BufReader::new(f).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Item>(&l).ok()).collect(),
-            Err(_) => vec![],
+        self.read_items_for_restart(thread).0
+    }
+
+    pub(crate) fn read_items_for_restart(&self, thread: &str) -> (Vec<Item>, bool) {
+        let path = self.thread_path(thread);
+        let mut bytes = Vec::new();
+        let read = match fs::File::open(&path) {
+            Ok(mut f) => f.read_to_end(&mut bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (vec![], false),
+            Err(e) => Err(e),
         };
-        for i in &mut items {
-            if let crate::state::Kind::Approval { answer: answer @ None, .. } = &mut i.kind {
-                *answer = Some(false);
+        let mut damaged = read.is_err();
+        let mut waiting = false;
+        let mut items: Vec<_> = bytes.split_inclusive(|b| *b == b'\n').filter_map(|line| {
+            match serde_json::from_slice::<Item>(line) {
+                Ok(mut item) => {
+                    if let Kind::Approval { answer: answer @ None, .. } = &mut item.kind {
+                        waiting = true;
+                        *answer = Some(false);
+                    }
+                    Some(item)
+                }
+                Err(_) => {
+                    damaged = true;
+                    None
+                }
             }
+        }).collect();
+        if damaged {
+            let mut blocked = self.damaged_blocked.lock().unwrap_or_else(|e| e.into_inner());
+            let notice = match keep_damaged_transcript(&path, read.is_ok().then_some(bytes.as_slice())) {
+                Ok(kept) => {
+                    blocked.remove(&path);
+                    format!("Part of this thread's history could not be read. The original was kept at {}.", kept.display())
+                }
+                Err(error) => {
+                    blocked.insert(path.clone());
+                    format!("Part of this thread's history could not be read. Saving this transcript is disabled to preserve {} ({error}).", path.display())
+                }
+            };
+            items.push(Item::new(Kind::Notice, notice));
         }
-        items
+        (items, waiting)
     }
 
     /// Items from the last ~64 KB of a transcript, so one line can be shown without reading the file.
@@ -388,6 +434,9 @@ impl Store {
     /// replaces just the in-flight tail after it, so a long transcript is not rewritten every checkpoint.
     pub fn save_items(&self, thread: &str, items: &[Item]) {
         let path = self.thread_path(thread);
+        if self.damaged_blocked.lock().unwrap_or_else(|e| e.into_inner()).contains(&path) {
+            return;
+        }
         let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         let done = items.iter().take_while(|i| settled(i)).count();
         let mut h = DefaultHasher::new();
@@ -428,6 +477,42 @@ impl Store {
     pub fn remove_items(&self, thread: &str) {
         self.forget(thread);
         self.tx.send(Job::Remove(self.thread_path(thread)));
+    }
+
+    pub(crate) fn load_editor_drafts(&self) -> Result<Vec<EditorDraft>, String> {
+        let path = self.dir.join("editor-drafts.json");
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => {
+                self.editor_drafts_blocked.store(true, Ordering::Relaxed);
+                return Err(format!("Could not read editor drafts at {} ({e}).", path.display()));
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(drafts) => Ok(drafts),
+            Err(error) => {
+                let kept = path.with_extension(format!("damaged-{}.json", uuid::Uuid::new_v4()));
+                match fs::rename(&path, &kept) {
+                    Ok(()) => Err(format!("Could not read editor drafts. The original was kept at {} ({error}).", kept.display())),
+                    Err(e) => {
+                        self.editor_drafts_blocked.store(true, Ordering::Relaxed);
+                        Err(format!("Could not read or move editor drafts at {} ({error}; {e}).", path.display()))
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn save_editor_drafts(&self, drafts: &[EditorDraft]) -> Result<(), String> {
+        if self.editor_drafts_blocked.load(Ordering::Relaxed) {
+            return Err("The previous editor recovery file could not be read or moved".into());
+        }
+        let path = self.dir.join("editor-drafts.json");
+        if drafts.is_empty() {
+            return remove_if_exists(&path).map_err(|e| e.to_string());
+        }
+        atomic_write(&path, &serde_json::to_vec(drafts).map_err(|e| e.to_string())?)
     }
 
     pub(crate) fn sweep_attachments(&self, st: &State) {
@@ -483,17 +568,63 @@ impl Store {
     }
 }
 
+fn keep_damaged_transcript(path: &Path, bytes: Option<&[u8]>) -> std::io::Result<PathBuf> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let Some(bytes) = bytes else {
+        let kept = path.with_file_name(format!("{stem}.damaged-{}.jsonl", uuid::Uuid::new_v4()));
+        fs::rename(path, &kept)?;
+        return Ok(kept);
+    };
+    let hash = bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3));
+    let mut collision = 0;
+    loop {
+        let kept = path.with_file_name(format!("{stem}.damaged-{hash:016x}-{collision}.jsonl"));
+        match fs::read(&kept) {
+            Ok(saved) if saved.as_slice() == bytes => return Ok(kept),
+            Ok(_) => collision += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                atomic_replace(&kept, bytes)?;
+                return Ok(kept);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn remove_damaged_transcripts(path: &Path) {
+    if path.extension().is_some_and(|ext| ext == "jsonl")
+        && let (Some(dir), Some(stem)) = (path.parent(), path.file_stem())
+    {
+        let prefix = format!("{}.damaged-", stem.to_string_lossy());
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&prefix) && name.ends_with(".jsonl") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn sweep_attachments(root: &Path, mut referenced: HashSet<std::ffi::OsString>, cutoff: SystemTime) -> std::io::Result<()> {
     let attachments = root.join("attachments");
     if !fs::symlink_metadata(&attachments).is_ok_and(|m| m.is_dir()) {
         return Ok(());
     }
+    let mut unreadable = String::new();
     for entry in fs::read_dir(root.join("threads"))? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "jsonl") {
-            for line in BufReader::new(fs::File::open(path)?).lines() {
-                let item: Item = serde_json::from_str(&line?)?;
-                referenced.extend(item.attachments.iter().filter_map(|path| Path::new(path).file_name().map(ToOwned::to_owned)));
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "jsonl") && !entry.file_type()?.is_dir() {
+            for line in BufReader::new(fs::File::open(path)?).split(b'\n') {
+                let line = line?;
+                let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+                    unreadable.push_str(&String::from_utf8_lossy(&line));
+                    continue;
+                };
+                if let Some(paths) = row.get("attachments").and_then(Value::as_array) {
+                    referenced.extend(paths.iter().filter_map(Value::as_str).filter_map(|path| Path::new(path).file_name().map(ToOwned::to_owned)));
+                }
             }
         }
     }
@@ -502,6 +633,7 @@ fn sweep_attachments(root: &Path, mut referenced: HashSet<std::ffi::OsString>, c
         if entry.file_type()?.is_file()
             && entry.metadata()?.modified()? < cutoff
             && !referenced.contains(&entry.file_name())
+            && !entry.file_name().to_str().is_some_and(|name| unreadable.contains(name))
         {
             fs::remove_file(entry.path())?;
         }
@@ -563,15 +695,25 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_stage(path, |tmp| {
+        let mut staged = fs::OpenOptions::new().write(true).create_new(true).open(tmp)?;
+        staged.write_all(bytes)?;
+        Ok(staged)
+    })
+}
+
+fn remove_if_exists(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn atomic_stage(path: &Path, stage: impl FnOnce(&Path) -> std::io::Result<fs::File>) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     // Reclaim an interrupted stage without following a link or touching the published file.
-    if let Err(error) = fs::remove_file(&tmp)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(error);
-    }
-    let mut staged = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    if let Err(error) = staged.write_all(bytes).and_then(|_| staged.sync_all()).and_then(|_| fs::rename(&tmp, path)) {
+    remove_if_exists(&tmp)?;
+    if let Err(error) = stage(&tmp).and_then(|file| file.sync_all()).and_then(|_| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
@@ -593,15 +735,69 @@ mod tests {
     }
 
     #[test]
-    fn attachment_sweep_keeps_references_recent_drafts_and_everything_on_bad_transcripts() {
+    fn splice_failure_leaves_the_original_and_cleans_the_stage() {
+        struct FailingTail;
+
+        impl Read for FailingTail {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("injected tail failure"))
+            }
+        }
+
+        let dir = TestDir::new();
+        let path = PathBuf::from(dir.file("t.jsonl", b"prefix\noriginal tail\n"));
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, b"stale").unwrap();
+        let tail = (&b"partial tail\n"[..]).chain(FailingTail);
+        assert!(splice(&path, 7, tail).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"prefix\noriginal tail\n");
+        assert!(!tmp.exists());
+        splice(&path, 7, &b"new tail\n"[..]).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"prefix\nnew tail\n");
+    }
+
+    #[test]
+    fn damaged_transcript_is_kept_once_and_good_rows_survive() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let path = store.thread_path("t");
+        let before = Item::new(Kind::User, "before");
+        let after = Item::new(Kind::Assistant, "after");
+        let mut original = serde_json::to_vec(&before).unwrap();
+        original.extend_from_slice(b"\ninvalid json\n\xff\n");
+        original.extend(serde_json::to_vec(&after).unwrap());
+        fs::write(&path, &original).unwrap();
+        let recovered = store.read_items("t");
+        assert_eq!(&recovered[..2], &[before, after]);
+        let [notice] = &recovered[2..] else { panic!("missing damage notice") };
+        assert_eq!(notice.kind, Kind::Notice);
+        assert_eq!(store.read_items("t")[2].text, notice.text);
+        let kept: Vec<_> = fs::read_dir(path.parent().unwrap()).unwrap().map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().to_str().unwrap().starts_with("t.damaged-")).collect();
+        assert_eq!(kept.len(), 1);
+        assert!(notice.text.contains(kept[0].file_name().unwrap().to_str().unwrap()));
+        assert_eq!(fs::read(&kept[0]).unwrap(), original);
+        store.save_items("t", &recovered);
+        store.flush();
+        assert_eq!(fs::read(&kept[0]).unwrap(), original);
+        store.remove_items("t");
+        store.flush();
+        assert!(!path.exists() && !kept[0].exists());
+        assert!(store.read_items("t").is_empty());
+    }
+
+    #[test]
+    fn attachment_sweep_keeps_references_in_damaged_transcripts_and_recent_drafts() {
         let dir = TestDir::new();
         let store = open(&dir);
         let attachment = || Store::save_attachment(&store.dir, b"image").unwrap();
         let referenced = attachment();
+        let damaged_ref = attachment();
         let queued = attachment();
+        let torn_ref = attachment();
         let unused = attachment();
         let recent = attachment();
-        for path in [&referenced, &queued, &unused] {
+        for path in [&referenced, &damaged_ref, &torn_ref, &queued, &unused] {
             fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(90_000)).unwrap();
         }
         let mut st = State::default();
@@ -614,16 +810,18 @@ mod tests {
         item.attachments.push(referenced.to_string_lossy().into_owned());
         store.save_items("unlisted", &[item]);
         store.flush();
-        let bad = store.thread_path("broken");
-        fs::write(&bad, b"not JSON").unwrap();
-        store.sweep_attachments(&st);
+        let mut item = Item::new(Kind::User, "damaged reference");
+        item.attachments.push(damaged_ref.to_string_lossy().into_owned());
+        let mut damaged = format!("{{\"attachments\":[\"{}\"\n", torn_ref.display()).into_bytes();
+        damaged.extend(serde_json::to_vec(&item).unwrap());
+        fs::write(store.thread_path("broken"), damaged).unwrap();
+        assert_eq!(store.read_items("broken")[1].kind, Kind::Notice);
+        store.save_items("broken", &[]);
         store.flush();
-        assert!(unused.exists());
-        fs::remove_file(bad).unwrap();
         store.sweep_attachments(&st);
         store.flush();
         assert!(!unused.exists());
-        for path in [referenced, queued, recent] {
+        for path in [referenced, damaged_ref, torn_ref, queued, recent] {
             assert!(path.exists());
         }
     }
@@ -910,19 +1108,16 @@ mod tests {
         assert_eq!(items[1].kind, Kind::Approval { request: "7".into(), answer: Some(true) });
     }
 
-    fn ino(store: &Store, id: &str) -> u64 {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(store.thread_path(id)).unwrap().ino()
-    }
-
     #[test]
-    fn finished_items_are_appended_not_rewritten() {
+    fn transcript_splices_leave_the_finished_prefix_and_previous_snapshot_intact() {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut items: Vec<Item> = vec![Item::new(Kind::User, "go")];
         store.save_items("t", &items);
         store.flush();
-        let first = ino(&store, "t");
+        let path = store.thread_path("t");
+        let mut previous = fs::File::open(&path).unwrap();
+        let prefix = fs::read(&path).unwrap();
         for n in 0..30 {
             items.push(Item::new(Kind::Assistant, format!("reply {n}")));
             let mut streaming = Item::new(Kind::Assistant, "partial");
@@ -935,7 +1130,10 @@ mod tests {
         }
         store.save_items("t", &items);
         store.flush();
-        assert_eq!(ino(&store, "t"), first, "no rewrite happened");
+        assert!(fs::read(&path).unwrap().starts_with(&prefix));
+        let mut old_snapshot = Vec::new();
+        previous.read_to_end(&mut old_snapshot).unwrap();
+        assert_eq!(old_snapshot, prefix);
         let back = store.read_items("t");
         assert_eq!(back.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>());
         assert_eq!((back.len(), back[30].text.as_str()), (31, "reply 29"));
@@ -972,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_finished_item_rewrites_the_file() {
+    fn a_changed_finished_item_is_persisted() {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut items = vec![Item::new(Kind::User, "go"), Item::new(Kind::Approval { request: "1".into(), answer: None }, "Run")];
@@ -981,17 +1179,15 @@ mod tests {
         items.push(Item::new(Kind::Assistant, "after"));
         store.save_items("t", &items);
         store.flush();
-        let first = ino(&store, "t");
         assert_eq!(store.read_items("t")[1].kind, Kind::Approval { request: "1".into(), answer: Some(true) });
         items.push(Item::new(Kind::Assistant, "more"));
         store.save_items("t", &items);
         store.flush();
-        assert_eq!(ino(&store, "t"), first, "answered before it was persisted, so it is appended after");
+        assert_eq!(store.read_items("t")[3].text, "more");
         items[1].kind = Kind::Approval { request: "1".into(), answer: Some(false) };
         items[0].text = "edited".into();
         store.save_items("t", &items);
         store.flush();
-        assert_ne!(ino(&store, "t"), first, "an edit to a persisted item rewrites");
         let back = store.read_items("t");
         assert_eq!(
             (back.len(), back[0].text.as_str(), &back[1].kind),

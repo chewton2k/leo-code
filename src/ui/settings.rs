@@ -901,6 +901,14 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(blurb).color(p().muted)).wrap());
                     match self.settings_tab {
                         0 => {
+                let saved = self.core.lock().settings.clone();
+                // The chips edit the composer's choice, so they borrow those fields for the default and give them back.
+                let draft = (
+                    self.provider,
+                    std::mem::replace(&mut self.model, saved.model.clone()),
+                    std::mem::replace(&mut self.effort, saved.effort.clone()),
+                );
+                self.provider = saved.provider();
                 section(ui, "New threads", |ui| {
                     setting(
                         ui,
@@ -913,9 +921,11 @@ impl App {
                         },
                     );
                 });
-                let saved = self.core.lock().settings.clone();
-                if saved.model != self.model || saved.effort != self.effort {
-                    self.core.save_settings(crate::state::Settings { model: self.model.clone(), effort: self.effort.clone(), ..saved.clone() });
+                let picked = (self.provider, std::mem::replace(&mut self.model, draft.1), std::mem::replace(&mut self.effort, draft.2));
+                self.provider = draft.0;
+                if picked.1 != saved.model || picked.2 != saved.effort {
+                    (self.provider, self.model, self.effort) = picked.clone();
+                    self.core.save_settings(crate::state::Settings { model: picked.1, effort: picked.2, ..saved.clone() });
                 }
 
                 section(ui, "Appearance", |ui| {
