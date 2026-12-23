@@ -64,7 +64,7 @@ python3 - "$DIR/long" "$PWD" <<'PY'
 import json, sys, uuid
 root, repo = sys.argv[1], sys.argv[2]
 t = {"id": "t1", "name": "🐙 octopus", "project": "p1", "parent": None, "title": "Long thread", "provider": "claude",
-     "model": "claude-opus-5-5", "effort": "high", "status": "Idle", "session": None, "depth": 0, "final_text": None,
+     "model": "claude-opus-5-6", "effort": "high", "status": "Idle", "session": None, "depth": 0, "final_text": None,
      "usage": {"input": 0, "cached": 0, "output": 0, "turns": 0}}
 json.dump({"projects": [{"id": "p1", "name": "repo", "path": repo}], "threads": [t]}, open(f"{root}/state.json", "w"))
 with open(f"{root}/threads/t1.jsonl", "w") as out:

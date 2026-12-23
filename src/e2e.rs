@@ -148,7 +148,7 @@ fn e2e_codex_steer_and_compact() {
 // ---- Routing eval: `bench/eval/run.sh` runs these and writes bench/eval/results.md ----
 // Each test builds a tiny git repo, asks a Sonnet lead to delegate, checks the result and prints one `EVAL {json}` line.
 
-const SONNET: &str = "claude-sonnet-5-5";
+const SONNET: &str = "claude-sonnet-5-6";
 const LEAD: &str = "You are the lead. Do not edit files yourself: do the work by delegating with the leo_run tool, and choose each worker's tier by the difficulty of its task. Check the result before you reply, then reply with one short sentence.";
 
 /// A fresh env whose repo holds `files` in one commit (worktrees need a commit; workers need an identity).
