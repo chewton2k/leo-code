@@ -17,6 +17,7 @@ const MAX_TAGS: usize = 8;
 const MAX_TAG_LEN: usize = 32;
 const SWARM_TTL_SECS: i64 = 86_400;
 const SCHEMA_VERSION: u32 = 1;
+pub(crate) const HINTS_HEADER: &str = "Project memory (from prior runs; verify before relying on it):";
 
 const STOP: &[&str] = &[
     "the", "and", "for", "with", "that", "this", "from", "into", "are", "was", "were", "have", "has", "had",
@@ -365,8 +366,11 @@ impl Memory {
             .collect();
         let scope = if ns == "swarm" { scope.to_string() } else { String::new() };
         let now = now_secs();
-        let entry = self.with_project(store, project, |mem| {
+        self.with_project(store, project, |mem| {
             let entry = if let Some(existing) = mem.entries.iter_mut().find(|e| e.namespace == ns && e.key == key && e.scope == scope) {
+                if existing.pin {
+                    return Err("cannot overwrite a pinned memory entry; unpin it in Settings first".to_string());
+                }
                 existing.value = value;
                 existing.tags = tags;
                 existing.pin = pin;
@@ -389,9 +393,8 @@ impl Memory {
             };
             prune_entries(mem, now);
             persist(store, project, mem);
-            entry
-        });
-        Ok(entry)
+            Ok(entry)
+        })
     }
 
     /// Returns whether an existing entry in this slot is pinned (so agent calls cannot overwrite/delete user-pinned notes).

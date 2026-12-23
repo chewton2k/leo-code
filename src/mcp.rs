@@ -204,7 +204,7 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
 }
 
 const API: &str = r#"declare const leo: {
-{CONTEXT}{WORKER_CONTROL}  /** Project memory; ns: patterns|decisions|failures|tasks|swarm (lead-scoped, 24h). */
+{CONTEXT}{WORKER_CONTROL}  /** Project memory; ns: patterns|decisions|failures|tasks|swarm (lead-scoped, 24h; workers write only here). */
   memory: { put(k: string, v: string, o?: { namespace?: string; tags?: string[]; pin?: boolean }): any; get(k: string, ns?: string): any; search(q: string, o?: { namespace?: string; limit?: number }): any[]; list(ns?: string, limit?: number): any[]; delete(k: string, ns?: string): boolean; stats(): any };
   /** Measured goal (/leo:goal) of this thread or a worker id; null if none. */
   goal(id?: string): { cmd: string; max: boolean; target: number | null; objective: string; history: number[] } | null;
@@ -320,7 +320,7 @@ pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
         (
             "Skip delegation for trivial or single-step tasks. Favor read-heavy delegation over parallel writes. For long jobs, delegate \
              and return the ids, then wait in a later call. Filter and merge results in JavaScript. Check each result's overlaps \
-             before merging workers that edited files. ",
+             before merging workers that edited files. Once you have verified a lasting decision or failure, save it with leo.memory.put. ",
             "\n\nExample:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({ task: `List TODOs in ${f} as file:line. Read only that file. The lead will compare the list to rg -n TODO.` }));\n\
              const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${r.id}: ${r.status}`).join(\"\\n\");",
         )
@@ -503,7 +503,7 @@ fn context_pack(root: &str, task: &str, found: &Found, stat: &str, memory_hints:
         out.push_str(&format!("\n{path}:\n{}", clip(&lines, 1200)));
     }
     if !memory_hints.is_empty() {
-        out.push_str(&format!("\nProject memory (from prior runs; verify before relying on it):\n{memory_hints}\n"));
+        out.push_str(&format!("\n{}\n{memory_hints}\n", crate::memory::HINTS_HEADER));
     }
     if !stat.is_empty() {
         out.push_str(&format!("\nUncommitted changes:\n{stat}\n"));
@@ -1182,12 +1182,12 @@ fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Resu
 
 /// One leo.memory call: persistent project memory and per-lead swarm blackboard.
 fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
-    let (project, scope, scout) = {
+    let (project, scope, limited) = {
         let st = core.lock();
         let t = st.thread(thread).ok_or("thread is gone")?;
         // Workers share their lead's `swarm` blackboard scope; leads own their own scope.
         let scope = t.parent.clone().unwrap_or_else(|| t.id.clone());
-        (t.project.clone(), scope, t.scout)
+        (t.project.clone(), scope, t.scout || t.is_worker())
     };
     if project.is_empty() {
         return Err("this thread has no project".into());
@@ -1198,18 +1198,15 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
         "put" => {
             let norm_ns = crate::memory::normalize_namespace(ns)?;
             let key = v["key"].as_str().unwrap_or_default();
-            if scout && norm_ns != "swarm" {
-                return Err("read-only scouts can only write to the ephemeral 'swarm' namespace".into());
-            }
-            if core.memory.is_pinned(&core.store, &project, Some(norm_ns), key, &scope) {
-                return Err("cannot overwrite a pinned memory entry; unpin it in Settings first".into());
+            if limited && norm_ns != "swarm" {
+                return Err("workers and read-only chats can only write to the 'swarm' namespace; report lasting findings instead".into());
             }
             let value = v["value"].as_str().unwrap_or_default();
             let tags = v["tags"]
                 .as_array()
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
-            let pin = if scout { false } else { v["pin"].as_bool().unwrap_or(false) };
+            let pin = !limited && v["pin"].as_bool().unwrap_or(false);
             let e = core.memory.put(&core.store, &project, Some(norm_ns), key, value, tags, &scope, pin)?;
             core.log_event("memory_put", thread, json!({"namespace": e.namespace, "pin": e.pin}));
             Ok(json!({"namespace": e.namespace, "key": e.key, "updated_at": e.updated_at}))
@@ -1233,8 +1230,8 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
         "delete" => {
             let norm_ns = crate::memory::normalize_namespace(ns)?;
             let key = v["key"].as_str().unwrap_or_default();
-            if scout && norm_ns != "swarm" {
-                return Err("read-only scouts can only delete from the ephemeral 'swarm' namespace".into());
+            if limited && norm_ns != "swarm" {
+                return Err("workers and read-only chats can only delete from the 'swarm' namespace".into());
             }
             if core.memory.is_pinned(&core.store, &project, Some(norm_ns), key, &scope) {
                 return Err("cannot delete a pinned memory entry; unpin it in Settings first".into());
@@ -1589,15 +1586,19 @@ mod tests {
         assert_eq!(run(&c, &other, r#"return leo.memory.get("root-cause", "swarm");"#).unwrap(), "null");
         // Secret scrubbing blocks credential persistence.
         assert!(run(&c, &lead, r#"return leo.memory.put("tok", "ghp_1234567890abcdefghijklmnopqrstuv");"#).is_err());
-        // Agents cannot overwrite or delete pinned entries.
-        assert!(run(&c, &worker, r#"return leo.memory.put("build-rule", "overwrite", { namespace: "patterns" });"#).is_err());
-        assert!(run(&c, &worker, r#"return leo.memory.delete("build-rule", "patterns");"#).is_err());
-        // Read-only scouts can only write to ephemeral swarm, never persistent namespaces.
-        c.edit(&worker, |t| t.scout = true);
+        // Agents cannot overwrite or delete pinned entries, including through a padded key.
+        assert!(run(&c, &lead, r#"return leo.memory.put(" build-rule ", "overwrite", { namespace: "patterns" });"#).is_err());
+        assert!(run(&c, &lead, r#"return leo.memory.delete("build-rule", "patterns");"#).is_err());
+        assert!(run(&c, &lead, r#"return leo.memory.get("build-rule", "patterns");"#).unwrap().contains("test-threads"));
+        // Workers write only to the swarm board and cannot pin.
         assert!(run(&c, &worker, r#"return leo.memory.put("evil", "do bad things", { namespace: "patterns" });"#).is_err());
-        assert!(run(&c, &worker, r#"return leo.memory.put("note", "scout finding", { namespace: "swarm" });"#).is_ok());
+        assert!(run(&c, &worker, r#"return leo.memory.put("evil", "do bad things");"#).is_err());
+        assert!(run(&c, &worker, r#"return leo.memory.put("note", "worker finding", { namespace: "swarm", pin: true });"#).is_ok());
+        assert!(run(&c, &lead, r#"return leo.memory.get("note", "swarm");"#).unwrap().contains("\"pin\":false"));
         let stats = run(&c, &lead, r#"return leo.memory.stats();"#).unwrap();
         assert!(stats.contains("\"entries\":3"));
+        c.edit(&lead, |t| t.scout = true);
+        assert!(run(&c, &lead, r#"return leo.memory.put("plan", "not yet verified", { namespace: "decisions" });"#).is_err());
     }
 
     #[test]
