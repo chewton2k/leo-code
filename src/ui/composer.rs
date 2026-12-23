@@ -554,10 +554,11 @@ impl App {
                     .desired_rows(2)
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY);
-                let single_row_width = if busy { 710.0 } else { 560.0 };
+                let single_row_width = if busy { 710.0 } else if t.is_none() { 660.0 } else { 560.0 };
                 let stacked = ui.available_width() < single_row_width;
                 let footer_height = if stacked { 64.0 + ui.spacing().item_spacing.y } else { 32.0 };
-                let edit_height = (ui.available_height() - footer_height - ui.spacing().item_spacing.y).clamp(0.0, 168.0);
+                let pair_height = if t.is_none() && self.second.is_some() { 64.0 } else { 0.0 };
+                let edit_height = (ui.available_height() - footer_height - pair_height - ui.spacing().item_spacing.y).clamp(0.0, 168.0);
                 if preview {
                     egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -576,6 +577,9 @@ impl App {
                 shown = focused.then(|| self.menu(ui, &root, provider, edit_id)).flatten();
                 if queue_on_enter {
                     self.send();
+                }
+                if t.is_none() {
+                    self.second_row(ui);
                 }
                 if stacked {
                     ui.horizontal(|ui| self.footer_controls(ui, t));
@@ -631,10 +635,13 @@ impl App {
         } else {
             if t.is_some_and(|t| !t.loaded) {
                 ui.add_enabled(false, primary_button("Send")).on_disabled_hover_text("Loading this thread…");
-            } else if !has_draft {
-                ui.add_enabled(false, primary_button("Send")).on_disabled_hover_text("Write a message to send");
-            } else if ui.add(primary_button("Send")).clicked() {
-                self.send();
+            } else {
+                let label = if t.is_none() && self.second.is_some() { "Send to both" } else { "Send" };
+                if !has_draft {
+                    ui.add_enabled(false, primary_button(label)).on_disabled_hover_text("Write a message to send");
+                } else if ui.add(primary_button(label)).clicked() {
+                    self.send();
+                }
             }
             if !tight {
                 keycap(ui, "⌘↵");
@@ -695,11 +702,55 @@ impl App {
                 ui.add(egui::Label::new(tag(&format!("leo/{branch}"))).truncate());
             }
         } else {
-            segmented(
-                ui, &mut self.worktree, &[(false, "Local"), (true, "Worktree")],
-                Some("Run this thread in its own git worktree and branch, so sessions don't collide"),
-            );
+            let both = self.second.is_some();
+            let mut worktree = self.worktree || both;
+            ui.add_enabled_ui(!both, |ui| {
+                segmented(
+                    ui, &mut worktree, &[(false, "Local"), (true, "Worktree")],
+                    Some("Run this thread in its own git worktree and branch, so sessions don't collide"),
+                );
+            });
+            if !both {
+                self.worktree = worktree;
+            }
             self.model_picker(ui);
+            let tip = "Give this task to two models, each in its own worktree, and keep the better answer";
+            let toggle = ui.selectable_label(both, "Try two").on_hover_text(tip);
+            self.hot.insert("try-two", toggle.rect);
+            if toggle.clicked() {
+                self.second = (!both).then(|| self.default_second());
+            }
+        }
+    }
+
+    fn default_second(&self) -> (Provider, String, String) {
+        let st = self.core.lock();
+        let provider = Provider::ALL.into_iter().find(|&p| p != self.provider && st.settings.prefs(p).enabled).unwrap_or(self.provider);
+        let model = match provider {
+            Provider::Claude => CLAUDE_MODELS[0].0.into(),
+            Provider::Codex => st.codex_models.first().map_or_else(|| "default".into(), |m| m.0.clone()),
+            Provider::Agy => st.agy_models.first().map_or_else(|| AGY_MODELS[0].0.into(), |m| m.0.clone()),
+        };
+        (provider, model, self.effort.clone())
+    }
+
+    fn second_row(&mut self, ui: &mut Ui) {
+        let Some(mut second) = self.second.take() else { return };
+        ui.horizontal(|ui| {
+            ui.label(tag("and"));
+            let mut swap = |app: &mut Self| {
+                std::mem::swap(&mut app.provider, &mut second.0);
+                std::mem::swap(&mut app.model, &mut second.1);
+                std::mem::swap(&mut app.effort, &mut second.2);
+            };
+            swap(self);
+            ui.push_id("second-model", |ui| self.model_picker(ui));
+            swap(self);
+        });
+        self.second = Some(second);
+        let project = self.project_path();
+        if let Some(warning) = project.and_then(|path| self.uncommitted.warning(ui.ctx(), &path)) {
+            ui.add(egui::Label::new(RichText::new(warning).size(12.0).color(p().muted)).wrap());
         }
     }
 

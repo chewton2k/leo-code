@@ -516,7 +516,12 @@ impl App {
             return;
         }
         let archived_leads = all.iter().filter(|t| t.project == proj.id && t.parent.is_none() && t.archived).count();
-        let leads: Vec<_> = project_threads.into_iter().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).rev().collect();
+        let mut leads: Vec<_> = project_threads.into_iter().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).rev().collect();
+        for i in 1..leads.len() {
+            if leads[i].pair.is_some() && leads[i].pair == leads[i - 1].pair {
+                leads.swap(i - 1, i);
+            }
+        }
         if leads.is_empty() {
             let empty_msg = if archived_leads > 0 && !filtering {
                 format!("No active threads · search for {archived_leads} archived")
@@ -529,12 +534,13 @@ impl App {
             });
         }
         let now = crate::core::unix_now();
-        let (older, recent): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| {
+        let stale = |t: &Thread| {
             !filtering && is_older(t, now) && self.thread.as_deref() != Some(t.id.as_str()) && !self.thread_unread(t) && agent_counts(&t.id, all) == (0, 0)
+        };
+        let (older, recent): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| {
+            stale(t) && all.iter().filter(|x| x.id != t.id && t.pair.is_some() && x.pair == t.pair).all(&stale)
         });
-        for t in recent {
-            self.thread_row(ui, t, all);
-        }
+        self.thread_rows(ui, &recent, all);
         if !older.is_empty() {
             egui::CollapsingHeader::new(RichText::new(format!("Show {} older", older.len())).size(12.0).color(p().muted))
                 .id_salt((&proj.id, "older-threads"))
@@ -542,15 +548,35 @@ impl App {
                     let glyph = if openness > 0.5 { icon::CARET_DOWN } else { icon::CARET_RIGHT };
                     ui.painter().text(response.rect.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(12.0), p().faint);
                 })
-                .show(ui, |ui| {
-                    for t in older {
-                        self.thread_row(ui, t, all);
-                    }
-                });
+                .show(ui, |ui| self.thread_rows(ui, &older, all));
         }
     }
 
-    fn thread_row(&mut self, ui: &mut Ui, t: &Thread, all: &[Thread]) {
+    fn thread_rows(&mut self, ui: &mut Ui, list: &[&Thread], all: &[Thread]) {
+        for (i, t) in list.iter().enumerate() {
+            let paired = t.pair.is_some() && list.iter().any(|x| x.id != t.id && x.pair == t.pair);
+            if paired && (i == 0 || list[i - 1].pair != t.pair) {
+                self.pair_row(ui, t);
+            }
+            self.thread_row(ui, t, all, paired);
+        }
+    }
+
+    fn pair_row(&mut self, ui: &mut Ui, t: &Thread) {
+        let Some(pair) = t.pair.clone() else { return };
+        let selected = !self.show_agents && self.compare.as_ref().is_some_and(|c| c.pair == pair);
+        let color = if selected { p().text } else { p().muted };
+        let resp = row(ui, &format!("Compare: {}", t.title), selected, 0.0, |ui| {
+            ui.add_sized([10.0, 16.0], egui::Label::new(ico(icon::GIT_FORK).size(13.0).color(p().faint)));
+            ui.add(egui::Label::new(RichText::new(&t.title).color(color)).truncate());
+        });
+        self.hot.insert("pair", resp.rect);
+        if resp.on_hover_text("Compare the two attempts").clicked() {
+            self.open_compare(t.project.clone(), pair);
+        }
+    }
+
+    fn thread_row(&mut self, ui: &mut Ui, t: &Thread, all: &[Thread], paired: bool) {
         let open = self.thread.as_deref().filter(|_| !self.show_agents);
         let selected = open.is_some_and(|open| {
             std::iter::successors(all.iter().find(|x| x.id == open), |x| all.iter().find(|p| Some(&p.id) == x.parent.as_ref()))
@@ -571,6 +597,7 @@ impl App {
             ui.skip_ahead_auto_ids(1);
             return;
         }
+        let model = paired.then(|| model_label(&self.core.lock(), &t.model));
         let mut title_rect = None;
         let mut edit = None;
         let mut archive = false;
@@ -592,7 +619,7 @@ impl App {
         };
         // The word is for wide rows only; narrower rows keep the dot and a tooltip.
         let wide = ui.available_width() >= 240.0;
-        let resp = row(ui, &t.title, selected, 0.0, |ui| {
+        let resp = row(ui, &t.title, selected, if paired { 16.0 } else { 0.0 }, |ui| {
             if draft.is_none() && !ui.is_rect_visible(ui.max_rect()) {
                 return;
             }
@@ -645,7 +672,7 @@ impl App {
                     if let Some(title) = &mut draft {
                         edit = Some(ui.add(egui::TextEdit::singleline(title).id(edit_id).desired_width(f32::INFINITY).text_color(color)));
                     } else {
-                        let title = RichText::new(&t.title).color(color);
+                        let title = RichText::new(model.as_deref().unwrap_or(&t.title)).color(color);
                         let title = if unread { title.font(medium(egui::TextStyle::Body.resolve(ui.style()).size)) } else { title };
                         title_rect = Some(ui.add(egui::Label::new(title).truncate()).rect);
                     }

@@ -958,6 +958,63 @@ impl Core {
         Ok(true)
     }
 
+    pub fn new_pair(&self, project: &str, choices: [(Provider, &str, &str); 2]) -> [String; 2] {
+        let pair = uuid::Uuid::new_v4().to_string();
+        choices.map(|(provider, model, effort)| {
+            let id = self.new_thread(project, provider, model, None);
+            self.edit(&id, |t| (t.pair, t.effort, t.worktree_pending) = (Some(pair.clone()), Some(effort.into()), true));
+            id
+        })
+    }
+
+    pub fn keep(self: &Arc<Self>, winner: &str) -> Result<(crate::git::Brought, Option<String>), String> {
+        let loser = self.lock().partner(winner).map(|t| t.id.clone()).ok_or("The other attempt is gone")?;
+        let brought = self.bring_worktree(winner)?;
+        if matches!(brought, crate::git::Brought::Conflicts(_)) {
+            return Ok((brought, None));
+        }
+        self.end_measuring(&loser);
+        self.cancel(&loser);
+        self.update(|st| {
+            if let Some(t) = st.thread_mut(winner) {
+                t.pair = None;
+            }
+            if let Some(t) = st.thread_mut(&loser) {
+                (t.pair, t.resume_at, t.resume_text) = (None, None, None);
+            }
+            self.store.save_meta(st);
+        });
+        self.set_archived(&loser, true);
+        let kept_folder = self.shelve_worktree(&loser).err();
+        Ok((brought, kept_folder))
+    }
+
+    fn shelve_worktree(&self, thread: &str) -> Result<(), String> {
+        let _cleanup = self.worktree_cleanup.lock().unwrap();
+        let (repo, path) = {
+            let st = self.lock();
+            let t = st.thread(thread).ok_or("The thread is gone")?;
+            let Some(path) = t.cwd.clone() else { return Ok(()) };
+            (st.project(&t.project).ok_or("The project is gone")?.path.clone(), path)
+        };
+        if !Path::new(&path).exists() {
+            return Ok(());
+        }
+        if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
+            kill_group(proc.pid);
+        }
+        let head = crate::git::commit_worktree(&repo, &path)?;
+        {
+            let mut st = self.lock();
+            st.reclaimed_worktrees.insert(path.clone(), head.clone());
+            self.store.save_meta(&st);
+        }
+        if !self.store.worktree_reclaim_saved(&path, &head) {
+            return Err("its saved commit could not be recorded".into());
+        }
+        crate::git::remove_saved_worktree(&repo, &path)
+    }
+
     pub fn open_project(&self, path: &str) -> String {
         self.update(|st| {
             if let Some(p) = st.projects.iter_mut().find(|p| p.path == path) {
@@ -1016,6 +1073,7 @@ impl Core {
                 resume_text: None,
                 handoff: None,
                 recall: None,
+                pair: None,
                 harness: Default::default(),
                 rev: 0,
                 items: vec![],
@@ -1715,9 +1773,11 @@ impl Core {
             let name = worktree_name(&t.name, thread);
             (project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") })
         };
+        let adding = self.worktree_cleanup.lock().unwrap();
         let (path, branch) = match crate::git::add_worktree(&repo, &name) {
             Ok(pair) => pair,
             Err(error) => {
+                drop(adding);
                 self.finish_turn(thread, turn, TurnEnd::Failed(format!("Could not create worktree. Fix the Git error and retry.\n{error}")));
                 return false;
             }
@@ -3902,6 +3962,42 @@ pub(crate) mod tests {
         core.edit(&worker, |t| t.status = Status::Idle);
         assert_eq!(core.bring_worktree(&worker), Ok(crate::git::Brought::Files(1)));
         assert_eq!(std::fs::read_to_string(dir.0.join("repo/work")).unwrap(), "done");
+    }
+
+    #[test]
+    fn keeping_one_of_two_attempts_brings_it_in_and_shelves_the_other() {
+        let dir = TestDir::new();
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let project = core.open_project(repo.to_str().unwrap());
+        let [winner, loser] = core.new_pair(&project, [(Provider::Claude, "default", "high"), (Provider::Codex, "default", "low")]);
+        let attempt = |id: &str, name: &str, text: &str| {
+            let (path, _) = crate::git::add_worktree(repo.to_str().unwrap(), name).unwrap();
+            std::fs::write(Path::new(&path).join("work"), text).unwrap();
+            core.edit(id, |t| (t.cwd, t.worktree_pending) = (Some(path.clone()), false));
+            path
+        };
+        let kept = attempt(&winner, "fox-1", "winner");
+        let other = attempt(&loser, "owl-1", "loser");
+
+        std::fs::write(repo.join("work"), "mine").unwrap();
+        assert_eq!(core.keep(&winner), Ok((crate::git::Brought::Conflicts(vec!["work".into()]), None)));
+        assert!(Path::new(&other).exists() && !core.lock().thread(&loser).unwrap().archived);
+        std::fs::remove_file(repo.join("work")).unwrap();
+
+        assert_eq!(core.keep(&winner), Ok((crate::git::Brought::Files(1), None)));
+        assert_eq!(std::fs::read_to_string(repo.join("work")).unwrap(), "winner");
+        assert!(Path::new(&kept).exists() && !Path::new(&other).exists());
+        {
+            let st = core.lock();
+            assert!(st.thread(&loser).unwrap().archived && !st.thread(&winner).unwrap().archived);
+            assert!(st.threads.iter().all(|t| t.pair.is_none()));
+        }
+        core.restore_thread_worktree(&loser).unwrap();
+        assert_eq!(std::fs::read_to_string(Path::new(&other).join("work")).unwrap(), "loser");
     }
 
     #[test]

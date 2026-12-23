@@ -106,6 +106,10 @@ impl App {
             self.agents_page(ui);
             return;
         }
+        if self.compare.is_some() {
+            self.compare_page(ui);
+            return;
+        }
         let Some(_) = &self.project else {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {

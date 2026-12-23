@@ -775,6 +775,46 @@ pub fn redo(cwd: &str, key: &str, expected: &str) -> Result<(usize, String, Stri
     restore_checked(cwd, &latest_undo(&listing, key).ok_or("nothing to redo")?, key, Some(expected))
 }
 
+pub fn uncommitted_count(cwd: &str) -> Result<usize, String> {
+    git_timed(cwd, &["status", "--porcelain", "--untracked-files=all"], READ_TIMEOUT).map(|s| s.lines().count())
+}
+
+pub fn worktree_changes(repo: &str, path: &str) -> Result<Vec<FileChange>, String> {
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let head = git_timed(path, &["rev-parse", "HEAD"], left(deadline))?;
+    let base = git_timed(repo, &["merge-base", "HEAD", head.trim()], left(deadline))?;
+    let tree = snapshot(path, left(deadline))?;
+    let args = ["diff", "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base.trim(), tree.as_str()];
+    git_timed(path, &args, left(deadline)).map(|diff| parse_diff(&diff))
+}
+
+pub(crate) fn commit_worktree(repo: &str, path: &str) -> Result<String, String> {
+    let branch = managed_worktree(repo, path).ok_or("it is not a leo worktree")?;
+    if git(path, &["symbolic-ref", "--short", "HEAD"])?.trim_end() != branch {
+        return Err(format!("it is no longer on {branch}"));
+    }
+    if git(path, &["ls-files", "-v"])?.lines().any(|line| !line.starts_with("H ")) {
+        return Err("it has files hidden from git status".into());
+    }
+    if git(path, &["ls-files", "-s"])?.lines().any(|line| line.starts_with("160000 "))
+        || git(path, &["ls-files", "--others", "--exclude-standard"])?.lines().any(|line| line.ends_with('/'))
+    {
+        return Err("it holds a submodule or another repository".into());
+    }
+    git(path, &["add", "-A"])?;
+    if !git(path, &["diff", "--cached", "--name-only"])?.is_empty() {
+        let identity = ["-c", "user.name=leo", "-c", "user.email=leo@localhost", "-c", "commit.gpgSign=false"];
+        let mut args = identity.to_vec();
+        args.extend(["commit", "--no-verify", "-q", "-m", "leo: saved attempt"]);
+        git(path, &args)?;
+    }
+    git(path, &["rev-parse", "HEAD"]).map(|head| head.trim().to_string())
+}
+
+pub(crate) fn remove_saved_worktree(repo: &str, path: &str) -> Result<(), String> {
+    git(repo, &["worktree", "remove", "--", path]).map(drop)
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Brought {
     Files(usize),
@@ -964,6 +1004,36 @@ mod tests {
 
     fn initial_commit(cwd: &str) {
         git(cwd, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+    }
+
+    #[test]
+    fn a_saved_attempt_shows_its_work_and_can_be_removed_and_restored() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let root = dir.to_str().unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(root, &["add", "a.txt"]).unwrap();
+        git(root, &["commit", "-qm", "init"]).unwrap();
+        let (tree, _) = add_worktree(root, "fox-1").unwrap();
+        std::fs::write(Path::new(&tree).join("a.txt"), "two\n").unwrap();
+        git(&tree, &["commit", "-qam", "agent"]).unwrap();
+        std::fs::write(Path::new(&tree).join("new.txt"), "added\n").unwrap();
+
+        let files = worktree_changes(root, &tree).unwrap();
+        let counts: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.added, f.removed)).collect();
+        assert_eq!(counts, [("a.txt", 1, 1), ("new.txt", 1, 0)]);
+        assert_eq!(uncommitted_count(&tree), Ok(1));
+
+        let head = commit_worktree(root, &tree).unwrap();
+        remove_saved_worktree(root, &tree).unwrap();
+        assert!(!Path::new(&tree).exists());
+        restore_worktree(root, &tree, &head).unwrap();
+        assert_eq!(std::fs::read_to_string(Path::new(&tree).join("new.txt")).unwrap(), "added\n");
+
+        std::fs::create_dir(Path::new(&tree).join("nested")).unwrap();
+        git(Path::new(&tree).join("nested").to_str().unwrap(), &["init", "-q", "--template="]).unwrap();
+        std::fs::write(Path::new(&tree).join("nested/f"), "x").unwrap();
+        assert!(commit_worktree(root, &tree).unwrap_err().contains("another repository"));
     }
 
     #[test]

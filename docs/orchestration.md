@@ -18,6 +18,8 @@ With this option on, a worker that hits a usage limit can retry once on the othe
 
 To copy a worktree's work into your project folder as uncommitted changes, open that thread's Changes panel and choose **Bring into my folder**. Nothing is written if it conflicts with your edits or would overwrite a file Git doesn't track. You can ask the agent to resolve a text conflict in its worktree. Later brings carry only what changed since the last one, so changes you discarded stay discarded.
 
+To compare two models on one task, turn on **Try two** in a new thread's composer. Each model gets its own thread and worktree, starting from your last commit. The pair's page shows both answers and their diffs. **Keep this one** brings that attempt into your folder, then stops and archives the other: its work is committed to its `leo/` branch and its worktree folder is removed, including ignored files such as build output.
+
 ## Lean workers
 
 Workers see only their task. They start without your MCP servers or personal Claude settings, and their command output is compacted (see [Token saving](token-saving.md)).

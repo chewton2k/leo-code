@@ -1948,7 +1948,7 @@ impl App {
                         self.expanded.insert(key.clone());
                     }
                     if self.expanded.contains(&key) {
-                        file_diff(ui, f, store);
+                        file_diff(ui, f, store, true);
                     }
                 }
             }
@@ -2198,8 +2198,9 @@ impl App {
     }
 
     pub(super) fn toggle_terminal(&mut self) {
-        let was_hidden = self.show_agents && !self.show_settings;
+        let was_hidden = self.page_open() && !self.show_settings;
         self.show_agents = false;
+        self.compare = None;
         self.show_terminal = was_hidden || !self.show_terminal;
         if self.show_terminal {
             self.terminal_wants_focus = true;
@@ -2376,7 +2377,7 @@ pub(super) fn diff_colors(line: &str) -> (Color32, Color32) {
     }
 }
 
-fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
+pub(super) fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id, commentable: bool) {
     const LINE_LIMIT: usize = 600;
     let draft_id = store.with("draft");
     let mut notes = ui.data(|d| d.get_temp::<Vec<DiffNote>>(store)).unwrap_or_default();
@@ -2398,7 +2399,7 @@ fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
                 let (old, new) = file.nums.get(idx).copied().unwrap_or((0, 0));
                 let (number, new_side) = if new > 0 { (new, true) } else { (old, false) };
                 let text = line.get(1..).unwrap_or("").trim();
-                if number > 0 && ui.is_rect_visible(rect) {
+                if commentable && number > 0 && ui.is_rect_visible(rect) {
                     let plus = rect.with_max_x(rect.left() + 22.0);
                     let hit = ui.interact(plus, ui.id().with(("add-note", idx)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     if hit.hovered() || hit.has_focus() || ui.rect_contains_pointer(rect) {
