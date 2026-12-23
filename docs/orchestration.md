@@ -16,7 +16,7 @@ With this option on, a worker that hits a usage limit can retry once on the othe
 
 `isolate: true` runs a worker in its own git worktree and branch, for workers that edit files in parallel. The result carries the branch name and you merge with git.
 
-To copy a worktree's work into your project folder as uncommitted changes, open that thread's Changes panel and choose **Bring into my folder**. Nothing is written if it conflicts with your edits; you can ask the agent to resolve the conflict in its worktree.
+To copy a worktree's work into your project folder as uncommitted changes, open that thread's Changes panel and choose **Bring into my folder**. Nothing is written if it conflicts with your edits or would overwrite a file Git doesn't track. You can ask the agent to resolve a text conflict in its worktree. Later brings carry only what changed since the last one, so changes you discarded stay discarded.
 
 ## Lean workers
 

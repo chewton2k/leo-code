@@ -912,8 +912,9 @@ impl Core {
         Ok(())
     }
 
-    /// The project folder and the thread's worktree. None for a reclaimed worktree, which had nothing left to bring.
-    fn worktree_to_bring(&self, thread: &str) -> Result<Option<(String, String)>, String> {
+    /// The project folder and the thread's worktree, restored if cleanup had removed it.
+    fn worktree_to_bring(&self, thread: &str) -> Result<(String, String), String> {
+        self.restore_thread_worktree(thread)?;
         let st = self.lock();
         let t = st.thread(thread).ok_or("The thread is gone")?;
         if t.busy() || st.descendants(thread).iter().any(|id| st.thread(id).is_some_and(Thread::busy)) {
@@ -921,36 +922,40 @@ impl Core {
         }
         let repo = &st.project(&t.project).ok_or("The project is gone")?.path;
         let path = t.cwd.as_ref().ok_or("This thread has no worktree")?;
-        if st.reclaimed_worktrees.contains_key(path) && !Path::new(path).exists() {
-            return Ok(None);
-        }
         crate::git::managed_worktree(repo, path).ok_or("This thread's worktree is missing")?;
-        Ok(Some((repo.clone(), path.clone())))
+        Ok((repo.clone(), path.clone()))
     }
 
     /// Add the thread's worktree changes to the project folder. Runs git: call it off the UI thread.
     pub fn bring_worktree(&self, thread: &str) -> Result<crate::git::Brought, String> {
         let _cleanup = self.worktree_cleanup.lock().unwrap();
-        match self.worktree_to_bring(thread)? {
-            Some((repo, path)) => crate::git::bring(&repo, &path, thread),
-            None => Ok(crate::git::Brought::Files(0)),
-        }
+        let (repo, path) = self.worktree_to_bring(thread)?;
+        crate::git::bring(&repo, &path, thread)
     }
 
-    /// Put the conflict in the thread's worktree and ask its agent to resolve it. Runs git: call it off the UI thread.
-    pub fn resolve_bring(self: &Arc<Self>, thread: &str) -> Result<(), String> {
+    /// Put the conflict in the thread's worktree and ask its agent to resolve it; false if none is left.
+    /// Runs git: call it off the UI thread.
+    pub fn resolve_bring(self: &Arc<Self>, thread: &str) -> Result<bool, String> {
+        {
+            let st = self.lock();
+            let provider = st.thread(thread).ok_or("The thread is gone")?.provider;
+            if !st.settings.prefs(provider).enabled {
+                return Err(format!("{} is turned off in Settings", provider.short_label()));
+            }
+        }
         let conflicts = {
             let _cleanup = self.worktree_cleanup.lock().unwrap();
-            let Some((repo, path)) = self.worktree_to_bring(thread)? else { return Ok(()) };
+            let (repo, path) = self.worktree_to_bring(thread)?;
             crate::git::merge_into_worktree(&repo, &path, thread)?
         };
-        if !conflicts.is_empty() {
-            self.send(thread, &format!(
-                "I want your changes in my project folder, but we changed the same lines. leo merged my work into your worktree. Resolve these files: {}. Keep what both of us intended, remove every conflict marker and edit nothing outside this worktree. A listed file without markers was deleted on one side and changed on the other: decide which is right and say so.",
-                conflicts.join(", ")
-            ));
+        if conflicts.is_empty() {
+            return Ok(false);
         }
-        Ok(())
+        self.send(thread, &format!(
+            "I want your changes in my project folder, but we changed the same lines. leo merged my work into your worktree. Resolve the conflict markers in: {}. Keep what both of us intended and edit nothing outside this worktree.",
+            conflicts.join(", ")
+        ));
+        Ok(true)
     }
 
     pub fn open_project(&self, path: &str) -> String {

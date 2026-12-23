@@ -805,8 +805,14 @@ fn git_answer(root: &str, args: &[&str], limit: Duration) -> Result<(bool, Strin
     }
 }
 
-/// Three-way merge of trees: (merged tree, conflicted paths). Conflicted files in the tree carry markers.
-fn merge_trees(root: &str, base: &str, ours: &str, theirs: &str, deadline: Instant) -> Result<(String, Vec<String>), String> {
+struct Merge {
+    tree: String,
+    clean: bool,
+    conflicts: Vec<String>,
+}
+
+/// Three-way merge of trees. Conflicted text files in the result carry markers.
+fn merge_trees(root: &str, base: &str, ours: &str, theirs: &str, deadline: Instant) -> Result<Merge, String> {
     let commit = |tree: &str, parent: Option<&str>| {
         let mut args = vec!["-c", "user.name=leo", "-c", "user.email=leo@localhost", "commit-tree", tree, "-m", "leo"];
         if let Some(parent) = parent {
@@ -816,51 +822,101 @@ fn merge_trees(root: &str, base: &str, ours: &str, theirs: &str, deadline: Insta
     };
     let base = commit(base, None)?;
     let (ours, theirs) = (commit(ours, Some(&base))?, commit(theirs, Some(&base))?);
-    let (_, out) = git_answer(root, &["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", &ours, &theirs], left(deadline))?;
+    let (clean, out) = git_answer(root, &["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", &ours, &theirs], left(deadline))?;
     let mut parts = out.split_terminator('\0').map(str::to_owned);
     let tree = parts.next().filter(|t| is_tree_id(t)).ok_or("git merge-tree returned no tree")?;
-    Ok((tree, parts.collect()))
+    Ok(Merge { tree, clean, conflicts: parts.collect() })
 }
 
-/// (base, project folder, worktree) trees for carrying work between the two.
+/// The files among `paths` in `tree` that hold the markers of a merge made here.
+fn marked(root: &str, tree: &str, paths: &[String], deadline: Instant) -> Result<Vec<String>, String> {
+    let mut args = vec!["grep", "-I", "-l", "-z", "-E", "^<{7,} [0-9a-f]{40}", tree, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let (_, found) = git_answer(root, &args, left(deadline))?;
+    Ok(found.split_terminator('\0').filter_map(|l| l.split_once(':').map(|(_, path)| path.to_owned())).collect())
+}
+
+/// (base, project folder, worktree) trees. The base is what the worktree's work is measured from: where it
+/// forked, updated with whatever has crossed between the two since.
 fn three_trees(root: &str, worktree: &str, thread: &str, deadline: Instant) -> Result<(String, String, String), String> {
     let run = |cwd: &str, args: &[&str]| git_timed(cwd, args, left(deadline)).map(|s| s.trim().to_string());
-    let folder = snapshot(root, left(deadline))?;
-    let work = snapshot(worktree, left(deadline))?;
-    let head = run(worktree, &["rev-parse", "HEAD"])?;
-    let fork = run(root, &["merge-base", "HEAD", &head])?;
-    let mut base = run(root, &["rev-parse", &format!("{fork}^{{tree}}")])?;
-    if let Ok(known) = run(root, &["rev-parse", "--verify", "-q", &format!("{}^{{tree}}", brought_ref(thread))]) {
-        let folder_still_has_it = merge_trees(root, &base, &folder, &known, deadline)? == (folder.clone(), vec![]);
-        if folder_still_has_it {
-            base = known;
+    for dir in [root, worktree] {
+        if !run(dir, &["ls-files", "-u"])?.is_empty() {
+            return Err(format!("Finish the merge or rebase in {dir} first"));
         }
     }
+    let folder = snapshot(root, left(deadline)).map_err(|e| e.replace("undo needs", "bringing changes needs"))?;
+    let work = snapshot(worktree, left(deadline))?;
+    let base = match run(root, &["rev-parse", "--verify", "-q", &format!("{}^{{tree}}", brought_ref(thread))]) {
+        Ok(agreed) => agreed,
+        Err(_) => {
+            let head = run(worktree, &["rev-parse", "HEAD"])?;
+            let fork = run(root, &["merge-base", "HEAD", &head])?;
+            run(root, &["rev-parse", &format!("{fork}^{{tree}}")])?
+        }
+    };
     Ok((base, folder, work))
+}
+
+/// `base` with `paths` taken from `from`.
+fn with_paths(root: &str, base: &str, from: &str, paths: &[String], deadline: Instant) -> Result<String, String> {
+    let temp = TempIndex::new()?;
+    let index = temp.file();
+    let run = |args: &[&str]| git_timed_at(root, args, left(deadline), None, Some(&index));
+    run(&["read-tree", base])?;
+    let mut args = vec!["reset", "-q", from, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    run(&args)?;
+    run(&["write-tree"]).map(|s| s.trim().to_string())
+}
+
+/// Write what differs between two trees into `folder`'s files, leaving its index alone. git refuses, writing
+/// nothing, if a file no longer matches `from` or something it does not know about is where a new one goes.
+fn apply(folder: &str, from: &str, to: &str, deadline: Instant) -> Result<(), String> {
+    let run = |args: &[&str]| git_timed(folder, args, left(deadline));
+    if run(&["diff-tree", "-r", "--no-renames", from, to])?.lines().any(|l| l.split(' ').take(2).any(|mode| mode.ends_with("160000"))) {
+        return Err("Submodule changes can't be brought over; update the submodule by hand".into());
+    }
+    // git apply stops part way at a folder it cannot empty, so look for one first.
+    let added = tree_changes(folder, from, to, true, deadline)?;
+    let folders: Vec<&str> = added.iter().map(String::as_str).filter(|p| std::fs::symlink_metadata(Path::new(folder).join(p)).is_ok_and(|m| m.is_dir())).collect();
+    if !folders.is_empty() {
+        let mut args = vec!["ls-files", "-o", "-z", "--"];
+        args.extend(folders.iter().copied());
+        if !run(&args)?.is_empty() {
+            return Err(format!("Nothing was changed: a folder with untracked files is in the way of {}", folders.join(", ")));
+        }
+    }
+    let temp = TempIndex::new()?;
+    let patch = temp.0.join("patch");
+    let patch = patch.to_str().ok_or("temporary patch: path is not UTF-8")?;
+    run(&["diff-tree", "-p", "-r", "--binary", "--no-renames", "--full-index", &format!("--output={patch}"), from, to])?;
+    run(&["apply", "--whitespace=nowarn", "--check", patch]).map_err(|e| format!("Nothing was changed: {e}"))?;
+    run(&["apply", "--whitespace=nowarn", patch]).map(drop)
 }
 
 /// Add the worktree's changes to the project folder as uncommitted changes. Nothing is written on a conflict.
 pub fn bring(root: &str, worktree: &str, thread: &str) -> Result<Brought, String> {
     let deadline = Instant::now() + ACTION_TIMEOUT;
     let (base, folder, work) = three_trees(root, worktree, thread, deadline)?;
-    let (merged, conflicts) = merge_trees(root, &base, &folder, &work, deadline)?;
-    if !conflicts.is_empty() {
-        return Ok(Brought::Conflicts(conflicts));
-    }
-    let changed = tree_changes(root, &folder, &merged, false, deadline)?;
-    if !changed.is_empty() {
-        let mut args = vec!["grep", "-l", "-E", "^<<<<<<< [0-9a-f]{40}", &merged, "--"];
-        args.extend(changed.iter().map(String::as_str));
-        let (marked, found) = git_answer(root, &args, left(deadline))?;
-        if marked {
-            let files: Vec<_> = found.lines().filter_map(|l| l.split_once(':').map(|(_, path)| path)).collect();
-            return Err(format!("Conflict markers are still in: {}", files.join(", ")));
+    let merge = merge_trees(root, &base, &folder, &work, deadline)?;
+    if !merge.clean {
+        if merge.conflicts.is_empty() {
+            return Err("Nothing was changed: these conflict in a way leo can't merge, such as a renamed folder".into());
         }
-        restore_checked(root, &merged, &format!("bring-{thread}"), Some(&folder)).map_err(|e| {
-            if e.starts_with("the folder changed") { "Your folder changed while bringing the changes in. Try again.".into() } else { e }
-        })?;
+        return Ok(Brought::Conflicts(merge.conflicts));
     }
-    git_timed(root, &["update-ref", &brought_ref(thread), &work], left(deadline))?;
+    let changed = tree_changes(root, &folder, &merge.tree, false, deadline)?;
+    if !changed.is_empty() {
+        let unresolved = marked(root, &merge.tree, &changed, deadline)?;
+        if !unresolved.is_empty() {
+            return Err(format!("Conflict markers are still in: {}", unresolved.join(", ")));
+        }
+        git_timed(root, &["update-ref", &format!("refs/leo/undo/bring-{thread}"), &folder], left(deadline))?;
+        apply(root, &folder, &merge.tree, deadline)?;
+        let agreed = with_paths(root, &base, &work, &changed, deadline)?;
+        git_timed(root, &["update-ref", &brought_ref(thread), &agreed], left(deadline))?;
+    }
     Ok(Brought::Files(changed.len()))
 }
 
@@ -869,12 +925,18 @@ pub fn bring(root: &str, worktree: &str, thread: &str) -> Result<Brought, String
 pub fn merge_into_worktree(root: &str, worktree: &str, thread: &str) -> Result<Vec<String>, String> {
     let deadline = Instant::now() + ACTION_TIMEOUT;
     let (base, folder, work) = three_trees(root, worktree, thread, deadline)?;
-    let (merged, conflicts) = merge_trees(root, &base, &folder, &work, deadline)?;
-    if !conflicts.is_empty() {
-        restore_checked(worktree, &merged, &format!("resolve-{thread}"), Some(&work))?;
-        git_timed(root, &["update-ref", &brought_ref(thread), &folder], left(deadline))?;
+    let merge = merge_trees(root, &base, &folder, &work, deadline)?;
+    if merge.clean {
+        return Ok(vec![]);
     }
-    Ok(conflicts)
+    let text = marked(root, &merge.tree, &merge.conflicts, deadline)?;
+    if text.is_empty() || text.len() < merge.conflicts.len() {
+        return Err(format!("Deleted, renamed or binary files can't be merged as text: {}. Change one side by hand and try again.", merge.conflicts.join(", ")));
+    }
+    git_timed(root, &["update-ref", &format!("refs/leo/undo/resolve-{thread}"), &work], left(deadline))?;
+    apply(worktree, &work, &merge.tree, deadline)?;
+    git_timed(root, &["update-ref", &brought_ref(thread), &folder], left(deadline))?;
+    Ok(merge.conflicts)
 }
 
 #[cfg(test)]
@@ -925,8 +987,8 @@ mod tests {
         assert_eq!(read(root), lines("mine", "again"));
 
         write(root, "a.txt", &lines("mine", "five"));
-        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Files(1)), "discarded changes can be brought again");
-        assert_eq!(read(root), lines("mine", "again"));
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Files(0)), "discarded changes stay discarded");
+        assert_eq!(read(root), lines("mine", "five"));
 
         write(root, "a.txt", &lines("mine", "theirs"));
         write(&tree, "a.txt", &lines("one", "third"));
@@ -941,6 +1003,32 @@ mod tests {
         write(&tree, "a.txt", &lines("mine", "both"));
         assert_eq!(bring(root, &tree, "t"), Ok(Brought::Files(1)));
         assert_eq!(read(root), lines("mine", "both"));
+    }
+
+    #[test]
+    fn bring_never_overwrites_what_git_does_not_track() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let root = dir.to_str().unwrap();
+        let read = |folder: &str, name: &str| std::fs::read_to_string(Path::new(folder).join(name)).unwrap_or_default();
+        std::fs::write(dir.join(".gitignore"), "secret\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(root, &["add", ".gitignore", "a.txt"]).unwrap();
+        git(root, &["commit", "-qm", "init"]).unwrap();
+        let (tree, _) = add_worktree(root, "fox-1").unwrap();
+        std::fs::write(Path::new(&tree).join("secret"), "agent\n").unwrap();
+        std::fs::write(Path::new(&tree).join("a.txt"), "two\n").unwrap();
+        git(&tree, &["add", "-f", "secret"]).unwrap();
+        std::fs::write(dir.join("secret"), "mine\n").unwrap();
+
+        assert!(bring(root, &tree, "t").unwrap_err().contains("secret"));
+        assert_eq!((read(root, "secret").as_str(), read(root, "a.txt").as_str()), ("mine\n", "one\n"));
+
+        std::fs::remove_file(dir.join("secret")).unwrap();
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Conflicts(vec!["a.txt".into()])), "deleted here, changed there");
+        assert!(merge_into_worktree(root, &tree, "t").unwrap_err().contains("a.txt"));
+        assert_eq!(read(&tree, "a.txt"), "two\n");
     }
 
     #[test]

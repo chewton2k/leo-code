@@ -1682,7 +1682,9 @@ impl App {
             (self.git_note, self.changes_at, self.bringing) = (None, None, true);
             self.git_job = Some((path, owner, None, spawn_job(ctx, move || {
                 if resolve {
-                    return core.resolve_bring(&thread).map(|()| "The agent is resolving the conflict".to_string());
+                    return core.resolve_bring(&thread).map(|asked| {
+                        if asked { "The agent is resolving the conflict" } else { "No conflict any more. Choose Bring into my folder again." }.to_string()
+                    });
                 }
                 Ok(match core.bring_worktree(&thread)? {
                     crate::git::Brought::Files(0) => "Your folder already has these changes".into(),
