@@ -969,6 +969,7 @@ impl Core {
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
+                recall: None,
                 harness: Default::default(),
                 rev: 0,
                 items: vec![],
@@ -1281,12 +1282,9 @@ impl Core {
 
     fn start_request(&self, t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
         let compact = t.provider == Provider::Codex && text == "/compact" && images.is_empty();
-        let first = !t.is_worker() && t.handoff.is_none() && !text.starts_with('/') && !t.items.iter().any(|i| i.kind == Kind::User);
-        if first {
+        if !t.is_worker() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
             let hints = self.memory.context_hints(&self.store, &t.project, &text, 700);
-            if !hints.is_empty() {
-                t.handoff = Some(format!("{}\n{hints}", crate::memory::HINTS_HEADER));
-            }
+            t.recall = (!hints.is_empty()).then(|| format!("{}\n{hints}", crate::memory::HINTS_HEADER));
         }
         let start = begin_turn_with(t, text, images);
         if compact {
@@ -3007,8 +3005,17 @@ fn review_last_request(dir: &str, base: &str, now: &str) -> String {
     format!("Review the changes since the last user turn: run `git diff {base} {now} --` in {dir}, then report bugs, risks and missing tests, most severe first, with file:line.")
 }
 
+fn replied(t: &Thread) -> bool {
+    t.items.iter().any(|i| i.kind == Kind::Assistant)
+}
+
 fn turn_prompt(t: &Thread, text: &str) -> String {
-    t.handoff.as_deref().map_or_else(|| text.to_string(), |h| format!("{h}\n\n{text}"))
+    let prompt = t.handoff.as_deref().map_or_else(|| text.to_string(), |h| format!("{h}\n\n{text}"));
+    match &t.recall {
+        // After the text, so a leading slash command or skill still reads as one.
+        Some(recall) if !text.starts_with('/') && !replied(t) => format!("{prompt}\n\n{recall}"),
+        _ => prompt,
+    }
 }
 
 fn rebuilt_context(t: &Thread) -> String {
@@ -5224,17 +5231,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_new_chat_gets_matching_project_notes_until_its_first_turn_completes() {
+    fn a_new_chat_gets_matching_project_notes_until_the_agent_replies() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let project = core.lock().thread(&id).unwrap().project.clone();
         core.memory.put(&core.store, &project, None, "parser-rule", "The parser keeps trailing commas", vec![], "", false).unwrap();
         let ask = "the parser drops trailing commas";
         let start = core.prepare_send(&id, ask, vec![]).unwrap();
-        assert!(start.2.contains("parser-rule") && start.2.ends_with(ask), "{}", start.2);
+        assert!(start.2.starts_with(ask) && start.2.contains("parser-rule"), "{}", start.2);
         assert_eq!(core.lock().thread(&id).unwrap().items.last().unwrap().text, ask);
-        assert!(core.finish_turn(&id, start.1, TurnEnd::Completed(None)).is_none());
-        assert_eq!(core.prepare_send(&id, ask, vec![]).unwrap().2, ask);
+        core.edit(&id, |t| t.status = Status::Idle);
+        assert_eq!(core.apply_switch(&id, Provider::Claude, "m", None), None);
+        let retry = core.prepare_send(&id, ask, vec![]).unwrap();
+        assert!(retry.2.contains("parser-rule"), "a switch before any reply keeps them: {}", retry.2);
+        core.edit(&id, |t| {
+            t.items.push(Item::new(Kind::Assistant, "done"));
+            t.status = Status::Idle;
+        });
+        assert!(!core.prepare_send(&id, ask, vec![]).unwrap().2.contains("parser-rule"));
     }
 
     #[test]

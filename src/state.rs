@@ -417,6 +417,8 @@ pub struct Thread {
     /// Local summary of the earlier conversation, prefixed to the next prompt after a provider or session change.
     #[serde(default)]
     pub handoff: Option<String>,
+    #[serde(default)]
+    pub recall: Option<String>,
     /// leo's own loop state: the agent's plan, a measured goal, a deadline and worker checks.
     #[serde(default)]
     pub harness: Harness,
@@ -528,6 +530,7 @@ impl Thread {
             resume_at: self.resume_at,
             resume_text: None,
             handoff: None,
+            recall: None,
             harness: self.harness.clone(),
             rev: self.rev,
             items: Vec::new(),
@@ -958,6 +961,7 @@ mod tests {
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
+                recall: None,
                 harness: Default::default(),
                 rev: 0,
                 items: vec![],
@@ -1006,6 +1010,7 @@ mod tests {
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
+                recall: None,
                 harness: Default::default(),
                 rev: 0,
                 items: vec![],

@@ -1182,12 +1182,12 @@ fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Resu
 
 /// One leo.memory call: persistent project memory and per-lead swarm blackboard.
 fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
-    let (project, scope, worker) = {
+    let (project, scope, limited) = {
         let st = core.lock();
         let t = st.thread(thread).ok_or("thread is gone")?;
         // Workers share their lead's `swarm` blackboard scope; leads own their own scope.
         let scope = t.parent.clone().unwrap_or_else(|| t.id.clone());
-        (t.project.clone(), scope, t.is_worker())
+        (t.project.clone(), scope, t.scout || t.is_worker())
     };
     if project.is_empty() {
         return Err("this thread has no project".into());
@@ -1198,15 +1198,15 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
         "put" => {
             let norm_ns = crate::memory::normalize_namespace(ns)?;
             let key = v["key"].as_str().unwrap_or_default();
-            if worker && norm_ns != "swarm" {
-                return Err("workers can only write to the 'swarm' namespace; report lasting findings to your lead".into());
+            if limited && norm_ns != "swarm" {
+                return Err("workers and read-only chats can only write to the 'swarm' namespace; report lasting findings instead".into());
             }
             let value = v["value"].as_str().unwrap_or_default();
             let tags = v["tags"]
                 .as_array()
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
-            let pin = !worker && v["pin"].as_bool().unwrap_or(false);
+            let pin = !limited && v["pin"].as_bool().unwrap_or(false);
             let e = core.memory.put(&core.store, &project, Some(norm_ns), key, value, tags, &scope, pin)?;
             core.log_event("memory_put", thread, json!({"namespace": e.namespace, "pin": e.pin}));
             Ok(json!({"namespace": e.namespace, "key": e.key, "updated_at": e.updated_at}))
@@ -1230,8 +1230,8 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
         "delete" => {
             let norm_ns = crate::memory::normalize_namespace(ns)?;
             let key = v["key"].as_str().unwrap_or_default();
-            if worker && norm_ns != "swarm" {
-                return Err("workers can only delete from the 'swarm' namespace".into());
+            if limited && norm_ns != "swarm" {
+                return Err("workers and read-only chats can only delete from the 'swarm' namespace".into());
             }
             if core.memory.is_pinned(&core.store, &project, Some(norm_ns), key, &scope) {
                 return Err("cannot delete a pinned memory entry; unpin it in Settings first".into());
@@ -1597,6 +1597,8 @@ mod tests {
         assert!(run(&c, &lead, r#"return leo.memory.get("note", "swarm");"#).unwrap().contains("\"pin\":false"));
         let stats = run(&c, &lead, r#"return leo.memory.stats();"#).unwrap();
         assert!(stats.contains("\"entries\":3"));
+        c.edit(&lead, |t| t.scout = true);
+        assert!(run(&c, &lead, r#"return leo.memory.put("plan", "not yet verified", { namespace: "decisions" });"#).is_err());
     }
 
     #[test]

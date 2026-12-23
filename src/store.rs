@@ -1089,6 +1089,7 @@ mod tests {
             resume_at: None,
             resume_text: None,
             handoff: None,
+            recall: None,
             harness: Default::default(),
             cwd: None,
             worktree_pending: false,
