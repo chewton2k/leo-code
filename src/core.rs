@@ -2716,7 +2716,7 @@ impl Core {
                             prefs.model.clone()
                         } else {
                             match next {
-                                Provider::Claude => "claude-opus-5-5".into(),
+                                Provider::Claude => "claude-opus-5-6".into(),
                                 Provider::Codex => listed.first().map(|(id, _)| id.clone()).unwrap_or_else(|| "default".into()),
                                 Provider::Agy => agy_listed.first().map(|(id, _)| id.clone()).unwrap_or_else(|| "gemini-helium".into()),
                             }
@@ -4053,7 +4053,7 @@ pub(crate) mod tests {
             st.settings.provider_order = vec![Provider::Claude, Provider::Agy, Provider::Codex];
             let t = st.thread_mut(&lead).unwrap();
             t.provider = Provider::Claude;
-            t.model = "claude-opus-5-5".into();
+            t.model = "claude-opus-5-6".into();
             begin_turn(t, "ship it".into());
         });
         assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Agy);
@@ -4887,11 +4887,11 @@ pub(crate) mod tests {
             t.status = Status::Failed;
             t.session = Some("old".into());
         });
-        let resend = core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-5", Some("medium"));
+        let resend = core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", Some("medium"));
         assert_eq!(resend, Some(("fix it".into(), vec!["shot.png".into()])));
         let st = core.lock();
         let t = st.thread(&id).unwrap();
-        assert_eq!((t.provider, t.model.as_str(), t.effort.as_deref(), t.session.clone()), (Provider::Claude, "claude-sonnet-5-5", Some("medium"), None));
+        assert_eq!((t.provider, t.model.as_str(), t.effort.as_deref(), t.session.clone()), (Provider::Claude, "claude-sonnet-5-6", Some("medium"), None));
         assert_eq!(t.items.last().unwrap().text, "Continuing with Claude");
     }
 
@@ -4903,7 +4903,7 @@ pub(crate) mod tests {
             t.status = Status::Running;
             t.session = Some("old".into());
         });
-        assert_eq!(core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-5", None), None);
+        assert_eq!(core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", None), None);
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert_eq!((t.provider, t.session.as_deref(), t.items.len()), (Provider::Codex, Some("old"), 0));
@@ -5045,7 +5045,7 @@ pub(crate) mod tests {
             t.status = Status::Failed;
             armed(t);
         });
-        core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-5", None);
+        core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", None);
         let st = core.lock();
         assert_eq!((st.thread(&id).unwrap().resume_at, st.thread(&id).unwrap().resume_text.clone()), (None, None));
     }
@@ -5070,7 +5070,7 @@ pub(crate) mod tests {
     #[test]
     fn context_windows_by_provider_and_model() {
         let w = |p, m| context_window(p, m);
-        assert_eq!(w(Provider::Claude, "claude-opus-5-5"), 1_000_000);
+        assert_eq!(w(Provider::Claude, "claude-opus-5-6"), 1_000_000);
         assert_eq!(w(Provider::Claude, "claude-haiku-5-5"), 1_000_000);
         assert_eq!(w(Provider::Claude, "claude-sonnet-4-5[1m]"), 1_000_000);
         assert_eq!(w(Provider::Claude, "default"), 1_000_000);

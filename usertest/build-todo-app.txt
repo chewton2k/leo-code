@@ -7,7 +7,7 @@ shot 01-empty-project
 
 note TC2 a Claude lead builds the app and hands the tests to a Codex worker
 key cmd+n
-provider claude claude-sonnet-5-5
+provider claude claude-sonnet-5-6
 type Build a tiny command-line todo app in Python: todo.py with `add <text>`, `list` and `done <n>` commands, storing items in todo.json next to the script, standard library only. Then call the leo_run tool to delegate writing test_todo.py (unittest, standard library only, covering add, list and done) to a worker at tier small, wait for it, and run `python3 -m unittest -q` yourself. Reply with the test result in one line.
 key cmd+enter
 wait busy 60
@@ -59,7 +59,7 @@ shot 09-review-done
 
 note TC7 a risky command stops for the user, and Cmd+J jumps to it
 key cmd+n
-provider claude claude-sonnet-5-5
+provider claude claude-sonnet-5-6
 type Run these two shell commands one after the other, exactly as written: `mkdir -p build_tmp` and then `rm -rf build_tmp`. Then say in one line whether build_tmp still exists.
 key cmd+enter
 wait approval 600

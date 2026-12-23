@@ -342,9 +342,9 @@ pub(crate) fn route<'a>(tier: &str, provider: Option<Provider>, codex_model: &'a
         ("small", None | Some(Provider::Codex)) => (Provider::Codex, codex_model, if codex_model == "default" { "low" } else { "high" }),
         ("medium", Some(Provider::Codex)) => (Provider::Codex, codex_model, "medium"),
         ("large", Some(Provider::Codex)) => (Provider::Codex, codex_model, "high"),
-        ("large", None | Some(Provider::Claude)) => (Provider::Claude, "claude-opus-5-5", "high"),
+        ("large", None | Some(Provider::Claude)) => (Provider::Claude, "claude-opus-5-6", "high"),
         ("small", Some(Provider::Claude)) => (Provider::Claude, "claude-haiku-5-5", "medium"),
-        ("medium", None | Some(Provider::Claude)) => (Provider::Claude, "claude-sonnet-5-5", "medium"),
+        ("medium", None | Some(Provider::Claude)) => (Provider::Claude, "claude-sonnet-5-6", "medium"),
         ("small", Some(Provider::Agy)) => (Provider::Agy, "gemini-hydrogen", "low"),
         ("medium", Some(Provider::Agy)) => (Provider::Agy, "gemini-carbon", "medium"),
         ("large", Some(Provider::Agy)) => (Provider::Agy, "gemini-helium", "high"),
@@ -2141,8 +2141,8 @@ mod tests {
     #[test]
     fn workers_stay_at_or_below_the_lead_model() {
         use Provider::*;
-        assert_eq!(lead_rank(Claude, "claude-sonnet-5-5"), Some(1));
-        assert_eq!(lead_rank(Claude, "claude-opus-5-5[1m]"), Some(2));
+        assert_eq!(lead_rank(Claude, "claude-sonnet-5-6"), Some(1));
+        assert_eq!(lead_rank(Claude, "claude-opus-5-6[1m]"), Some(2));
         assert_eq!((lead_rank(Claude, "claude-fable-5-2"), lead_rank(Claude, "haiku")), (Some(3), Some(0)));
         assert_eq!((lead_rank(Claude, "default"), lead_rank(Codex, "default")), (None, None));
         assert_eq!(lead_rank(Codex, "astra-1"), Some(2));
@@ -2158,10 +2158,10 @@ mod tests {
     fn worker_profiles_respect_the_lead_and_share_one_advisor_slot() {
         let (c, _dir) = core();
         let lead = parent(&c, 0);
-        c.edit(&lead, |t| t.model = "claude-sonnet-5-5".into());
+        c.edit(&lead, |t| t.model = "claude-sonnet-5-6".into());
         c.update(|st| {
             st.settings.task_routing = true;
-            st.settings.profiles = [("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-2")]
+            st.settings.profiles = [("opus", "claude-opus-5-6"), ("fable", "claude-fable-5-2")]
                 .into_iter()
                 .map(|(name, model)| Profile { name: name.into(), model: Some(model.into()), ..Profile::default() })
                 .collect();
@@ -2171,10 +2171,10 @@ mod tests {
             let id = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
             c.lock().thread(&id).unwrap().model.clone()
         };
-        assert_eq!(model("opus", false), "claude-sonnet-5-5");
-        assert_eq!(model("fable", true), "claude-sonnet-5-5");
-        assert_eq!(model("opus", true), "claude-opus-5-5");
-        assert_eq!(model("opus", true), "claude-sonnet-5-5");
+        assert_eq!(model("opus", false), "claude-sonnet-5-6");
+        assert_eq!(model("fable", true), "claude-sonnet-5-6");
+        assert_eq!(model("opus", true), "claude-opus-5-6");
+        assert_eq!(model("opus", true), "claude-sonnet-5-6");
     }
 
     #[test]
@@ -2218,11 +2218,11 @@ mod tests {
         use Provider::{Claude, Codex};
         for (tier, provider, resolved, expected) in [
             ("small", None, "cheap-id", (Codex, "cheap-id", "high")),
-            (DEFAULT_TIER, None, "mid-id", (Claude, "claude-sonnet-5-5", "medium")),
-            ("large", None, "top-id", (Claude, "claude-opus-5-5", "high")),
+            (DEFAULT_TIER, None, "mid-id", (Claude, "claude-sonnet-5-6", "medium")),
+            ("large", None, "top-id", (Claude, "claude-opus-5-6", "high")),
             ("small", Some(Claude), "cheap-id", (Claude, "claude-haiku-5-5", "medium")),
-            ("medium", Some(Claude), "mid-id", (Claude, "claude-sonnet-5-5", "medium")),
-            ("large", Some(Claude), "top-id", (Claude, "claude-opus-5-5", "high")),
+            ("medium", Some(Claude), "mid-id", (Claude, "claude-sonnet-5-6", "medium")),
+            ("large", Some(Claude), "top-id", (Claude, "claude-opus-5-6", "high")),
             ("small", Some(Codex), "cheap-id", (Codex, "cheap-id", "high")),
             ("medium", Some(Codex), "mid-id", (Codex, "mid-id", "medium")),
             ("large", Some(Codex), "top-id", (Codex, "top-id", "high")),

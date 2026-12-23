@@ -52,22 +52,25 @@ pub const AGY_MODELS: &[(&str, &str)] = &[
 
 /// Claude Code models by id, with the name people know them by.
 pub const CLAUDE_MODELS: &[(&str, &str)] = &[
-    ("claude-opus-5-5", "Opus 5.5"),
-    ("claude-sonnet-5-5", "Sonnet 5.5"),
+    ("claude-opus-5-6", "Opus 5.6"),
+    ("claude-sonnet-5-6", "Sonnet 5.6"),
     ("claude-haiku-5-5", "Haiku 5.5"),
     ("claude-fable-5-2", "Fable 5.2"),
 ];
 
+const EARLIER_CLAUDE_MODELS: &[(&str, &str)] = &[("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5")];
+
 /// Display name for a model id: Claude from the table, Codex from its app-server's model list.
 pub fn model_label(st: &State, id: &str) -> String {
     let alias = match id {
-        "opus" => "claude-opus-5-5",
-        "sonnet" => "claude-sonnet-5-5",
+        "opus" => "claude-opus-5-6",
+        "sonnet" => "claude-sonnet-5-6",
         "haiku" => "claude-haiku-5-5",
         other => other,
     };
     CLAUDE_MODELS
         .iter()
+        .chain(EARLIER_CLAUDE_MODELS)
         .find(|(m, _)| *m == alias)
         .map(|(_, label)| label.to_string())
         .or_else(|| st.codex_models.iter().find(|(m, _)| m == id).map(|(_, label)| label.clone()))
@@ -650,7 +653,7 @@ impl Default for ProviderPrefs {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            model: "claude-opus-5-5".into(),
+            model: "claude-opus-5-6".into(),
             effort: "high".into(),
             theme: "system".into(),
             reduce_motion: false,

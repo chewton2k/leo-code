@@ -913,7 +913,7 @@ impl App {
             let other = next_provider.map(|p| {
                 let prefs = settings.prefs(p);
                 let (fallback_model, fallback_effort) = match p {
-                    Provider::Claude => ("claude-sonnet-5-5", Some("medium")),
+                    Provider::Claude => ("claude-sonnet-5-6", Some("medium")),
                     Provider::Codex => (codex_models.first().map(|(id, _)| id.as_str()).unwrap_or("default"), None),
                     Provider::Agy => (agy_models.first().map(|(id, _)| id.as_str()).unwrap_or("gemini-helium"), Some("medium")),
                 };
