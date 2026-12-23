@@ -1773,11 +1773,9 @@ impl Core {
             let name = worktree_name(&t.name, thread);
             (project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") })
         };
-        let adding = self.worktree_cleanup.lock().unwrap();
         let (path, branch) = match crate::git::add_worktree(&repo, &name) {
             Ok(pair) => pair,
             Err(error) => {
-                drop(adding);
                 self.finish_turn(thread, turn, TurnEnd::Failed(format!("Could not create worktree. Fix the Git error and retry.\n{error}")));
                 return false;
             }
