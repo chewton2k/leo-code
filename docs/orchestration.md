@@ -16,6 +16,8 @@ With this option on, a worker that hits a usage limit can retry once on the othe
 
 `isolate: true` runs a worker in its own git worktree and branch, for workers that edit files in parallel. The result carries the branch name and you merge with git.
 
+To copy a worktree's work into your project folder as uncommitted changes, open that thread's Changes panel and choose **Bring into my folder**. Nothing is written if it conflicts with your edits; you can ask the agent to resolve the conflict in its worktree.
+
 ## Lean workers
 
 Workers see only their task. They start without your MCP servers or personal Claude settings, and their command output is compacted (see [Token saving](token-saving.md)).

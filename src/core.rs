@@ -912,6 +912,47 @@ impl Core {
         Ok(())
     }
 
+    /// The project folder and the thread's worktree. None for a reclaimed worktree, which had nothing left to bring.
+    fn worktree_to_bring(&self, thread: &str) -> Result<Option<(String, String)>, String> {
+        let st = self.lock();
+        let t = st.thread(thread).ok_or("The thread is gone")?;
+        if t.busy() || st.descendants(thread).iter().any(|id| st.thread(id).is_some_and(Thread::busy)) {
+            return Err("Wait for the agent to finish".into());
+        }
+        let repo = &st.project(&t.project).ok_or("The project is gone")?.path;
+        let path = t.cwd.as_ref().ok_or("This thread has no worktree")?;
+        if st.reclaimed_worktrees.contains_key(path) && !Path::new(path).exists() {
+            return Ok(None);
+        }
+        crate::git::managed_worktree(repo, path).ok_or("This thread's worktree is missing")?;
+        Ok(Some((repo.clone(), path.clone())))
+    }
+
+    /// Add the thread's worktree changes to the project folder. Runs git: call it off the UI thread.
+    pub fn bring_worktree(&self, thread: &str) -> Result<crate::git::Brought, String> {
+        let _cleanup = self.worktree_cleanup.lock().unwrap();
+        match self.worktree_to_bring(thread)? {
+            Some((repo, path)) => crate::git::bring(&repo, &path, thread),
+            None => Ok(crate::git::Brought::Files(0)),
+        }
+    }
+
+    /// Put the conflict in the thread's worktree and ask its agent to resolve it. Runs git: call it off the UI thread.
+    pub fn resolve_bring(self: &Arc<Self>, thread: &str) -> Result<(), String> {
+        let conflicts = {
+            let _cleanup = self.worktree_cleanup.lock().unwrap();
+            let Some((repo, path)) = self.worktree_to_bring(thread)? else { return Ok(()) };
+            crate::git::merge_into_worktree(&repo, &path, thread)?
+        };
+        if !conflicts.is_empty() {
+            self.send(thread, &format!(
+                "I want your changes in my project folder, but we changed the same lines. leo merged my work into your worktree. Resolve these files: {}. Keep what both of us intended, remove every conflict marker and edit nothing outside this worktree. A listed file without markers was deleted on one side and changed on the other: decide which is right and say so.",
+                conflicts.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
     pub fn open_project(&self, path: &str) -> String {
         self.update(|st| {
             if let Some(p) = st.projects.iter_mut().find(|p| p.path == path) {
@@ -1823,6 +1864,7 @@ impl Core {
         let _cleanup = self.worktree_cleanup.lock().unwrap();
         match self.restore_thread_worktree(thread).and_then(|()| self.undo_target(thread, item)).and_then(|(dir, snap)| crate::git::restore(&dir, &snap, thread)) {
             Ok((n, root, saved)) => {
+                let _ = crate::git::forget_brought(&root, thread);
                 let mut notice = Item::new(Kind::Notice, format!(
                     "{UNDONE} ({n} files). The agent still remembers later turns. To recover the previous files: git -C \"{root}\" restore --source={saved} -- ."
                 ));
@@ -3843,6 +3885,18 @@ pub(crate) mod tests {
         });
         core.clean_worktrees(now, false);
         assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    fn a_worktrees_changes_come_into_the_project_once_its_agent_is_idle() {
+        let dir = TestDir::new();
+        let (core, _, worker, path) = isolated_worker(&dir);
+        std::fs::write(Path::new(&path).join("work"), "done").unwrap();
+        core.edit(&worker, |t| t.status = Status::Running);
+        assert!(core.bring_worktree(&worker).is_err());
+        core.edit(&worker, |t| t.status = Status::Idle);
+        assert_eq!(core.bring_worktree(&worker), Ok(crate::git::Brought::Files(1)));
+        assert_eq!(std::fs::read_to_string(dir.0.join("repo/work")).unwrap(), "done");
     }
 
     #[test]

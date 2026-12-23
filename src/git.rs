@@ -411,8 +411,10 @@ pub(crate) fn restore_worktree(repo: &str, path: &str, head: &str) -> Result<(),
 }
 
 pub(crate) fn remove_undo_refs(repo: &str, thread: &str) -> Result<(), String> {
-    let prefix = format!("refs/leo/undo/{thread}");
-    let refs = git(repo, &["for-each-ref", "--format=%(refname)", &prefix])?;
+    let prefixes = [format!("refs/leo/undo/{thread}"), format!("refs/leo/undo/bring-{thread}"), format!("refs/leo/undo/resolve-{thread}"), brought_ref(thread)];
+    let mut args = vec!["for-each-ref", "--format=%(refname)"];
+    args.extend(prefixes.iter().map(String::as_str));
+    let refs = git(repo, &args)?;
     for reference in refs.lines() {
         git(repo, &["update-ref", "-d", reference])?;
     }
@@ -773,6 +775,108 @@ pub fn redo(cwd: &str, key: &str, expected: &str) -> Result<(usize, String, Stri
     restore_checked(cwd, &latest_undo(&listing, key).ok_or("nothing to redo")?, key, Some(expected))
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Brought {
+    Files(usize),
+    Conflicts(Vec<String>),
+}
+
+fn brought_ref(thread: &str) -> String {
+    format!("refs/leo/brought/{thread}")
+}
+
+pub(crate) fn forget_brought(cwd: &str, thread: &str) -> Result<(), String> {
+    git(cwd, &["update-ref", "-d", &brought_ref(thread)]).map(drop)
+}
+
+/// Git commands that answer with exit code 1: (exit code was 0, stdout).
+fn git_answer(root: &str, args: &[&str], limit: Duration) -> Result<(bool, String), String> {
+    let mut command = Command::new("git");
+    command
+        .args(["--no-optional-locks", "--literal-pathspecs", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("PATH", crate::env::login_path());
+    let (status, stdout, stderr) = crate::env::run_capped(&mut command, limit, READ_CAP).map_err(|e| format!("git {}: {e}", args[0]))?;
+    match status.code() {
+        Some(code @ (0 | 1)) => Ok((code == 0, String::from_utf8_lossy(&stdout).into_owned())),
+        _ => Err(String::from_utf8_lossy(&stderr).trim().to_string()),
+    }
+}
+
+/// Three-way merge of trees: (merged tree, conflicted paths). Conflicted files in the tree carry markers.
+fn merge_trees(root: &str, base: &str, ours: &str, theirs: &str, deadline: Instant) -> Result<(String, Vec<String>), String> {
+    let commit = |tree: &str, parent: Option<&str>| {
+        let mut args = vec!["-c", "user.name=leo", "-c", "user.email=leo@localhost", "commit-tree", tree, "-m", "leo"];
+        if let Some(parent) = parent {
+            args.extend(["-p", parent]);
+        }
+        git_timed(root, &args, left(deadline)).map(|s| s.trim().to_string())
+    };
+    let base = commit(base, None)?;
+    let (ours, theirs) = (commit(ours, Some(&base))?, commit(theirs, Some(&base))?);
+    let (_, out) = git_answer(root, &["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", &ours, &theirs], left(deadline))?;
+    let mut parts = out.split_terminator('\0').map(str::to_owned);
+    let tree = parts.next().filter(|t| is_tree_id(t)).ok_or("git merge-tree returned no tree")?;
+    Ok((tree, parts.collect()))
+}
+
+/// (base, project folder, worktree) trees for carrying work between the two.
+fn three_trees(root: &str, worktree: &str, thread: &str, deadline: Instant) -> Result<(String, String, String), String> {
+    let run = |cwd: &str, args: &[&str]| git_timed(cwd, args, left(deadline)).map(|s| s.trim().to_string());
+    let folder = snapshot(root, left(deadline))?;
+    let work = snapshot(worktree, left(deadline))?;
+    let head = run(worktree, &["rev-parse", "HEAD"])?;
+    let fork = run(root, &["merge-base", "HEAD", &head])?;
+    let mut base = run(root, &["rev-parse", &format!("{fork}^{{tree}}")])?;
+    if let Ok(known) = run(root, &["rev-parse", "--verify", "-q", &format!("{}^{{tree}}", brought_ref(thread))]) {
+        let folder_still_has_it = merge_trees(root, &base, &folder, &known, deadline)? == (folder.clone(), vec![]);
+        if folder_still_has_it {
+            base = known;
+        }
+    }
+    Ok((base, folder, work))
+}
+
+/// Add the worktree's changes to the project folder as uncommitted changes. Nothing is written on a conflict.
+pub fn bring(root: &str, worktree: &str, thread: &str) -> Result<Brought, String> {
+    let deadline = Instant::now() + ACTION_TIMEOUT;
+    let (base, folder, work) = three_trees(root, worktree, thread, deadline)?;
+    let (merged, conflicts) = merge_trees(root, &base, &folder, &work, deadline)?;
+    if !conflicts.is_empty() {
+        return Ok(Brought::Conflicts(conflicts));
+    }
+    let changed = tree_changes(root, &folder, &merged, false, deadline)?;
+    if !changed.is_empty() {
+        let mut args = vec!["grep", "-l", "-E", "^<<<<<<< [0-9a-f]{40}", &merged, "--"];
+        args.extend(changed.iter().map(String::as_str));
+        let (marked, found) = git_answer(root, &args, left(deadline))?;
+        if marked {
+            let files: Vec<_> = found.lines().filter_map(|l| l.split_once(':').map(|(_, path)| path)).collect();
+            return Err(format!("Conflict markers are still in: {}", files.join(", ")));
+        }
+        restore_checked(root, &merged, &format!("bring-{thread}"), Some(&folder)).map_err(|e| {
+            if e.starts_with("the folder changed") { "Your folder changed while bringing the changes in. Try again.".into() } else { e }
+        })?;
+    }
+    git_timed(root, &["update-ref", &brought_ref(thread), &work], left(deadline))?;
+    Ok(Brought::Files(changed.len()))
+}
+
+/// Merge the project folder's work into the worktree, conflict markers included, for its agent to resolve.
+/// Returns the conflicted paths.
+pub fn merge_into_worktree(root: &str, worktree: &str, thread: &str) -> Result<Vec<String>, String> {
+    let deadline = Instant::now() + ACTION_TIMEOUT;
+    let (base, folder, work) = three_trees(root, worktree, thread, deadline)?;
+    let (merged, conflicts) = merge_trees(root, &base, &folder, &work, deadline)?;
+    if !conflicts.is_empty() {
+        restore_checked(worktree, &merged, &format!("resolve-{thread}"), Some(&work))?;
+        git_timed(root, &["update-ref", &brought_ref(thread), &folder], left(deadline))?;
+    }
+    Ok(conflicts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,6 +896,51 @@ mod tests {
 
     fn initial_commit(cwd: &str) {
         git(cwd, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+    }
+
+    #[test]
+    fn brings_worktree_changes_in_without_touching_anything_on_a_conflict() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let root = dir.to_str().unwrap();
+        let write = |folder: &str, name: &str, text: &str| std::fs::write(Path::new(folder).join(name), text).unwrap();
+        let read = |folder: &str| std::fs::read_to_string(Path::new(folder).join("a.txt")).unwrap();
+        let lines = |first: &str, last: &str| format!("{first}\ntwo\nthree\nfour\n{last}\n");
+        write(root, "a.txt", &lines("one", "five"));
+        git(root, &["add", "a.txt"]).unwrap();
+        git(root, &["commit", "-qm", "init"]).unwrap();
+        let (tree, _) = add_worktree(root, "fox-1").unwrap();
+
+        write(&tree, "a.txt", &lines("one", "agent"));
+        write(&tree, "new.txt", "added\n");
+        write(root, "a.txt", &lines("mine", "five"));
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Files(2)));
+        assert_eq!(read(root), lines("mine", "agent"));
+        assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "added\n");
+        assert!(git(root, &["diff", "--cached", "--name-only"]).unwrap().is_empty(), "left uncommitted");
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Files(0)));
+
+        write(&tree, "a.txt", &lines("one", "again"));
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Files(1)), "a later tweak to a brought line is not a conflict");
+        assert_eq!(read(root), lines("mine", "again"));
+
+        write(root, "a.txt", &lines("mine", "five"));
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Files(1)), "discarded changes can be brought again");
+        assert_eq!(read(root), lines("mine", "again"));
+
+        write(root, "a.txt", &lines("mine", "theirs"));
+        write(&tree, "a.txt", &lines("one", "third"));
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Conflicts(vec!["a.txt".into()])));
+        assert_eq!(read(root), lines("mine", "theirs"));
+
+        assert_eq!(merge_into_worktree(root, &tree, "t"), Ok(vec!["a.txt".into()]));
+        assert!(read(&tree).contains("<<<<<<< "), "{}", read(&tree));
+        assert!(bring(root, &tree, "t").unwrap_err().contains("a.txt"));
+        assert_eq!(read(root), lines("mine", "theirs"));
+
+        write(&tree, "a.txt", &lines("mine", "both"));
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Files(1)));
+        assert_eq!(read(root), lines("mine", "both"));
     }
 
     #[test]
