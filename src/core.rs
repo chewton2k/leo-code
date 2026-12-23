@@ -1281,6 +1281,13 @@ impl Core {
 
     fn start_request(&self, t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
         let compact = t.provider == Provider::Codex && text == "/compact" && images.is_empty();
+        let first = !t.is_worker() && t.handoff.is_none() && !text.starts_with('/') && !t.items.iter().any(|i| i.kind == Kind::User);
+        if first {
+            let hints = self.memory.context_hints(&self.store, &t.project, &text, 700);
+            if !hints.is_empty() {
+                t.handoff = Some(format!("{}\n{hints}", crate::memory::HINTS_HEADER));
+            }
+        }
         let start = begin_turn_with(t, text, images);
         if compact {
             self.compacting.lock().unwrap().insert(t.id.clone(), t.turn);
@@ -5214,6 +5221,20 @@ pub(crate) mod tests {
             assert!(h.chars().count() <= HANDOFF_CAP && h.contains("request 99") && !h.contains("request 80"));
             assert!(h.ends_with("\n---"));
         });
+    }
+
+    #[test]
+    fn a_new_chat_gets_matching_project_notes_until_its_first_turn_completes() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        core.memory.put(&core.store, &project, None, "parser-rule", "The parser keeps trailing commas", vec![], "", false).unwrap();
+        let ask = "the parser drops trailing commas";
+        let start = core.prepare_send(&id, ask, vec![]).unwrap();
+        assert!(start.2.contains("parser-rule") && start.2.ends_with(ask), "{}", start.2);
+        assert_eq!(core.lock().thread(&id).unwrap().items.last().unwrap().text, ask);
+        assert!(core.finish_turn(&id, start.1, TurnEnd::Completed(None)).is_none());
+        assert_eq!(core.prepare_send(&id, ask, vec![]).unwrap().2, ask);
     }
 
     #[test]
