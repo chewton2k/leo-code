@@ -8,7 +8,7 @@ Only top-level threads can delegate.
 
 By default, workers use the same provider, model and effort as their lead. A profile can supply instructions and read-only access. A provider request in a script or profile cannot switch your plan. A usage limit leaves the worker on the selected plan.
 
-Enable **Choose models by task** in Settings → Agents to let workers use other enabled models. With both providers enabled, small tasks default to Codex, medium tasks to Sonnet 5.5 and large tasks to Opus 5.5. The lead can specify a provider or profile. Workers normally stay at or below the lead’s model level. One read-only scout can go one level higher.
+Enable **Choose models by task** in Settings → Agents to let workers use other enabled models. With both providers enabled, small tasks default to Codex, medium tasks to Sonnet 5.6 and large tasks to Opus 5.6. The lead can specify a provider or profile. Workers normally stay at or below the lead’s model level. One read-only scout can go one level higher.
 
 With this option on, a worker that hits a usage limit can retry once on the other enabled provider. The retry includes the task and a summary of prior work. Leave the option off to keep work on one account.
 
