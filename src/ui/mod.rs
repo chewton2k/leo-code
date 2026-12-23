@@ -16,6 +16,7 @@ mod composer;
 mod palette;
 mod settings;
 mod sidebar;
+mod syntax;
 mod thread;
 mod toast;
 mod widgets;
@@ -559,8 +560,12 @@ impl App {
             self.find.get_or_insert_with(Default::default).focused = false;
         }
         if !self.show_settings && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::F))) {
-            self.sidebar_hidden = false;
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new(sidebar::FILTER_EDIT)));
+            if self.show_changes && !self.show_agents && self.editor.tab == changes::RightTab::Code && self.editor.open_path.is_some() {
+                self.editor.open_find();
+            } else {
+                self.sidebar_hidden = false;
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new(sidebar::FILTER_EDIT)));
+            }
         }
         if ctx.input_mut(|i| i.consume_key(M::CTRL | M::SHIFT, Key::Tab)) {
             self.cycle_thread(ui, true);
@@ -792,6 +797,7 @@ impl crate::driver::Host for App {
         self.provider = match provider {
             "claude" => Provider::Claude,
             "codex" => Provider::Codex,
+            "agy" => Provider::Agy,
             _ => return false,
         };
         self.model = model.to_string();
@@ -953,9 +959,10 @@ impl eframe::App for App {
         }
         self.update_git(&ctx);
         self.tick_editor(&ctx);
+        let editor_workspace = self.editor.expanded && self.show_changes && !self.show_settings && !self.show_agents;
         let overlay = ctx.viewport_rect().width() < 900.0;
         let was_changes = self.show_changes;
-        if self.show_changes && !self.show_settings && !self.show_agents && !overlay {
+        if !editor_workspace && self.show_changes && !self.show_settings && !self.show_agents && !overlay {
             self.changes_panel(ui);
         }
         let was_terminal = self.show_terminal;
@@ -963,8 +970,14 @@ impl eframe::App for App {
             self.terminal_drawer(ui);
         }
         let changes_bottom = ui.available_rect_before_wrap().bottom();
-        egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| self.main(ui, stop_shortcut));
-        if self.show_changes && !self.show_settings && !self.show_agents && overlay {
+        egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| {
+            if editor_workspace {
+                self.expanded_editor_workspace(ui);
+            } else {
+                self.main(ui, stop_shortcut);
+            }
+        });
+        if !editor_workspace && self.show_changes && !self.show_settings && !self.show_agents && overlay {
             self.changes_overlay(&ctx, changes_bottom);
         }
         if self.show_shortcuts {

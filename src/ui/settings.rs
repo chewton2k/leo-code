@@ -130,9 +130,13 @@ fn cli(program: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String
     Some((out.status.success(), text))
 }
 
-pub(super) type ProviderChecks = Arc<Mutex<Option<[ProviderInfo; 2]>>>;
+pub(super) type ProviderChecks = Arc<Mutex<Option<[ProviderInfo; 3]>>>;
 
-const PROVIDERS: [(Provider, &str); 2] = [(Provider::Claude, "Claude Code"), (Provider::Codex, "Codex")];
+const PROVIDERS: [(Provider, &str); 3] = [
+    (Provider::Claude, "Claude Code"),
+    (Provider::Codex, "Codex"),
+    (Provider::Agy, "Antigravity"),
+];
 
 fn override_binary(path: &str) -> Option<PathBuf> {
     // An invalid override must never pass validation through the provider's PATH fallback.
@@ -141,12 +145,16 @@ fn override_binary(path: &str) -> Option<PathBuf> {
     Some(binary)
 }
 
-fn check_provider_paths(slot: &ProviderChecks, ctx: &egui::Context, [claude, codex]: [String; 2]) {
+fn check_provider_paths(slot: &ProviderChecks, ctx: &egui::Context, [claude, codex, agy]: [String; 3]) {
     let slot = slot.clone();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let info = [provider_info(Provider::Claude, claude), provider_info(Provider::Codex, codex)];
-        *slot.lock().unwrap() = Some(info);
+        let info = [
+            provider_info(Provider::Claude, claude),
+            provider_info(Provider::Codex, codex),
+            provider_info(Provider::Agy, agy),
+        ];
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
         ctx.request_repaint();
     });
 }
@@ -178,6 +186,16 @@ fn provider_info(provider: Provider, path: String) -> ProviderInfo {
                 info.signed_in = ok && status.to_lowercase().contains("logged in");
                 if info.signed_in {
                     info.how = if status.contains("ChatGPT") { "with ChatGPT" } else { "with an API key" }.into();
+                }
+            }
+        }
+        Provider::Agy => {
+            info.version = version.split_whitespace().last().unwrap_or("").into();
+            if let Some((ok, out)) = cli(&binary, &["models"], CLI_TIMEOUT) {
+                let lower = out.to_lowercase();
+                info.signed_in = ok && !lower.contains("please sign in");
+                if info.signed_in {
+                    info.how = "with your Antigravity account".into();
                 }
             }
         }
@@ -228,10 +246,7 @@ fn finish_cli_path_edits(ctx: &egui::Context, core: &Core) {
                 let Some(ok) = result.lock().unwrap().take() else { continue };
                 if ok {
                     let next = next.get_or_insert_with(|| core.lock().settings.clone());
-                    let prefs = match provider {
-                        Provider::Claude => &mut next.claude,
-                        Provider::Codex => &mut next.codex,
-                    };
+                    let prefs = next.prefs_mut(provider);
                     prefs.path = edit.draft;
                     ctx.data_mut(|d| d.remove::<PathEdit>(id));
                     continue;
@@ -299,7 +314,7 @@ impl App {
             let slot = Arc::default();
             let paths = {
                 let st = self.core.lock();
-                [st.settings.claude.path.clone(), st.settings.codex.path.clone()]
+                [st.settings.claude.path.clone(), st.settings.codex.path.clone(), st.settings.agy.path.clone()]
             };
             check_provider_paths(&slot, ctx, paths);
             slot
@@ -323,18 +338,58 @@ impl App {
             );
         }
 
-        let (saved, codex_models) = {
+        let (saved, codex_models, agy_models) = {
             let st = self.core.lock();
-            (st.settings.clone(), st.codex_models.clone())
+            (st.settings.clone(), st.codex_models.clone(), st.agy_models.clone())
         };
         let mut next = saved.clone();
-        let info = providers.lock().unwrap().clone();
-        let needs_refresh = info.as_ref().is_some_and(|info| info[0].path != saved.claude.path || info[1].path != saved.codex.path);
+        section(ui, "Priority and auto-switch", |ui| {
+            setting(
+                ui,
+                true,
+                |ui| label_with_note(ui, "Auto-switch on limit", "Move to the next enabled provider in order when a usage limit is hit. Honors pinned worker profiles and task routing."),
+                |ui| {
+                    switch(ui, "Auto-switch on limit", &mut next.auto_switch);
+                },
+            );
+            let mut order = next.normalized_order();
+            let mut swap = None;
+            for (idx, &prov) in order.iter().enumerate() {
+                let enabled = next.prefs(prov).enabled;
+                setting(
+                    ui,
+                    false,
+                    |ui| {
+                        ui.label(RichText::new(format!("{}.", idx + 1)).font(mono(12.0)).color(p().faint));
+                        ui.add(provider_logo(prov, 16.0));
+                        ui.label(RichText::new(prov.label()).color(if enabled { p().text } else { p().faint }));
+                        if !enabled {
+                            ui.label(tag("disabled"));
+                        }
+                    },
+                    |ui| {
+                        if ui.add_enabled(idx + 1 < order.len(), egui::Button::new(ico(icon::CARET_DOWN)).frame(false)).on_hover_text("Move down").clicked() {
+                            swap = Some((idx, idx + 1));
+                        }
+                        if ui.add_enabled(idx > 0, egui::Button::new(ico(icon::CARET_UP)).frame(false)).on_hover_text("Move up").clicked() {
+                            swap = Some((idx, idx - 1));
+                        }
+                    },
+                );
+            }
+            if let Some((a, b)) = swap {
+                order.swap(a, b);
+                next.provider_order = order;
+            }
+        });
+        let info = providers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let needs_refresh = info.as_ref().is_some_and(|info| {
+            info[0].path != saved.claude.path || info[1].path != saved.codex.path || info[2].path != saved.agy.path
+        });
+        let enabled_count = usize::from(next.claude.enabled) + usize::from(next.codex.enabled) + usize::from(next.agy.enabled);
         for (i, (provider, name)) in PROVIDERS.into_iter().enumerate() {
-            let (prefs, other_enabled) = match provider {
-                Provider::Claude => (&mut next.claude, next.codex.enabled),
-                Provider::Codex => (&mut next.codex, next.claude.enabled),
-            };
+            let other_enabled = enabled_count > usize::from(next.prefs(provider).enabled);
+            let prefs = next.prefs_mut(provider);
             let info = info.as_ref().map(|info| &info[i]);
             let status = info.filter(|info| info.path == prefs.path);
             let note = match status {
@@ -347,6 +402,13 @@ impl App {
             let models = match provider {
                 Provider::Claude => CLAUDE_MODELS.iter().map(|&(id, name)| (id.to_string(), name.to_string())).collect(),
                 Provider::Codex => codex_models.clone(),
+                Provider::Agy => {
+                    if agy_models.is_empty() {
+                        AGY_MODELS.iter().map(|&(id, name)| (id.to_string(), name.to_string())).collect()
+                    } else {
+                        agy_models.clone()
+                    }
+                }
             };
             section(ui, name, |ui| {
                 setting(
@@ -362,7 +424,7 @@ impl App {
                         {
                             let (login, logout) = match provider {
                                 Provider::Claude => ("auth login", "auth logout"),
-                                Provider::Codex => ("login", "logout"),
+                                Provider::Codex | Provider::Agy => ("login", "logout"),
                             };
                             let args = if status.signed_in {
                                 let button = ui.button("Sign out");
@@ -442,12 +504,17 @@ impl App {
         }
         let check_again = ui.add_enabled(info.is_some(), egui::Button::new("Check again")).clicked();
         if needs_refresh || check_again {
-            *providers.lock().unwrap() = None;
-            check_provider_paths(&providers, ui.ctx(), [saved.claude.path, saved.codex.path]);
+            *providers.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            check_provider_paths(&providers, ui.ctx(), [saved.claude.path, saved.codex.path, saved.agy.path]);
         }
-        if saved.codex.enabled && codex_models.is_empty() && (!self.models_requested || check_again) {
+        if (saved.codex.enabled || saved.agy.enabled) && (!self.models_requested || check_again) {
             self.models_requested = true;
-            crate::codex::load_models(&self.core);
+            if saved.codex.enabled && codex_models.is_empty() {
+                crate::codex::load_models(&self.core);
+            }
+            if saved.agy.enabled && agy_models.is_empty() {
+                crate::agy::load_models(&self.core);
+            }
         }
     }
 
@@ -673,7 +740,12 @@ impl App {
                 for (r, model) in &rows {
                     ui.label(RichText::new(r["tier"].as_str().filter(|t| !t.is_empty()).unwrap_or("—")).color(p().text));
                     ui.horizontal(|ui| {
-                        ui.add(provider_logo(if r["provider"] == "codex" { Provider::Codex } else { Provider::Claude }, 14.0));
+                        let prov = match r["provider"].as_str() {
+                            Some("codex") => Provider::Codex,
+                            Some("agy") => Provider::Agy,
+                            _ => Provider::Claude,
+                        };
+                        ui.add(provider_logo(prov, 14.0));
                         if wide {
                             ui.set_max_width(120.0);
                             ui.add(egui::Label::new(RichText::new(model).color(p().muted)).truncate());
@@ -962,7 +1034,7 @@ impl App {
                         });
                         if next.task_routing {
                             setting(ui, false, |ui| label_with_note(ui, "Provider", ""), |ui| {
-                                choice(ui, provider, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex")]);
+                                choice(ui, provider, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex"), (Some(Provider::Agy), "AGY")]);
                             });
                             let mut text = model.clone().unwrap_or_default();
                             setting(ui, false, |ui| label_with_note(ui, "Model", "Blank: leo picks by tier"), |ui| {
@@ -985,12 +1057,8 @@ impl App {
                         next.profiles.remove(i);
                     }
                 });
-                if next.task_routing && (next.codex.enabled || next.claude.enabled) {
-                    let forced = match (next.claude.enabled, next.codex.enabled) {
-                        (true, false) => Some(Provider::Claude),
-                        (false, true) => Some(Provider::Codex),
-                        _ => None,
-                    };
+                let enabled_providers: Vec<Provider> = next.normalized_order().into_iter().filter(|&p| next.prefs(p).enabled).collect();
+                if next.task_routing && !enabled_providers.is_empty() {
                     section(ui, "Default models by task", |ui| {
                         for (i, (tier, label, use_for)) in [
                             ("small", "Small", "Search, renames, running tests"),
@@ -1000,9 +1068,11 @@ impl App {
                         .into_iter()
                         .enumerate()
                         {
-                            let picked = crate::mcp::codex_tier_model(&self.core, tier);
+                            let (pref, _, _) = crate::mcp::route(tier, None, "default").expect("known tier");
+                            let chosen = if enabled_providers.contains(&pref) { pref } else { enabled_providers[0] };
+                            let picked = if chosen == Provider::Codex { crate::mcp::codex_tier_model(&self.core, tier) } else { "default".into() };
                             let st = self.core.lock();
-                            let (provider, model, effort) = crate::mcp::route(tier, forced, &picked).expect("known tier");
+                            let (provider, model, effort) = crate::mcp::route(tier, Some(chosen), &picked).expect("known tier");
                             let model = format!("{} · {}", model_label(&st, model), effort_label(effort));
                             drop(st);
                             setting(ui, i == 0, |ui| label_with_note(ui, label, use_for), |ui| {
@@ -1115,6 +1185,7 @@ mod tests {
         core.update(|st| {
             st.settings.claude.path = "/bin/echo".into();
             st.settings.codex.path = "/bin/echo".into();
+            st.settings.agy.path = "/bin/echo".into();
             st.settings.codex.enabled = false;
         });
         let mut app = App::new(core, lock, Default::default());

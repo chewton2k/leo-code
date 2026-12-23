@@ -1,4 +1,5 @@
 mod ui;
+mod agy;
 mod claude;
 mod codex;
 mod compact;

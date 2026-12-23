@@ -122,6 +122,13 @@ fn load(project: &Path, home: Option<&Path>, provider: Provider, codex: Option<V
                 }
             }
         }
+        Provider::Agy => {
+            if let Some(h) = home {
+                for d in [h.join(".gemini/config/skills"), h.join(".agents/skills")] {
+                    skills_in(&d, "agy", "", &mut out);
+                }
+            }
+        }
         Provider::Codex => {
             out.push(built_in("compact", "Summarize the conversation to free up context"));
             if let Some(skills) = codex {

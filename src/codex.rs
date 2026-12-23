@@ -1791,6 +1791,7 @@ mod tests {
             change_trees: Default::default(),
             scout: false,
             routed_note: None,
+            tried_providers: Vec::new(),
             resume_at: None,
             resume_text: None,
             handoff: None,

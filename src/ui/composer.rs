@@ -904,17 +904,21 @@ impl App {
                     },
                 );
             });
-            let (claude, codex) = {
+            let (settings, codex_models, agy_models) = {
                 let st = self.core.lock();
-                (st.settings.claude.clone(), st.settings.codex.clone())
+                (st.settings.clone(), st.codex_models.clone(), st.agy_models.clone())
             };
             let spent = crate::core::usage_spent(&notice.text);
-            let (_, sonnet, medium) = crate::mcp::route("medium", Some(Provider::Claude), "").expect("known tier");
-            let other = match t.provider {
-                Provider::Claude if codex.enabled => Some((Provider::Codex, "Codex", codex.model, codex.effort, "default", None)),
-                Provider::Codex if claude.enabled => Some((Provider::Claude, "Claude", claude.model, claude.effort, sonnet, Some(medium))),
-                _ => None,
-            };
+            let next_provider = settings.fallback_providers(t.provider, &t.tried_providers).into_iter().next();
+            let other = next_provider.map(|p| {
+                let prefs = settings.prefs(p);
+                let (fallback_model, fallback_effort) = match p {
+                    Provider::Claude => ("claude-sonnet-5-6", Some("medium")),
+                    Provider::Codex => (codex_models.first().map(|(id, _)| id.as_str()).unwrap_or("default"), None),
+                    Provider::Agy => (agy_models.first().map(|(id, _)| id.as_str()).unwrap_or("gemini-helium"), Some("medium")),
+                };
+                (p, p.short_label(), prefs.model.clone(), prefs.effort.clone(), fallback_model, fallback_effort)
+            });
             ui.horizontal(|ui| {
                 if let Some((provider, name, model, effort, fallback_model, fallback_effort)) = other.filter(|_| spent)
                     && ui.add(primary_button(&format!("Continue with {name}"))).clicked()
@@ -951,9 +955,16 @@ impl App {
     }
 
     pub(super) fn model_chip(&mut self, ui: &mut Ui) {
-        let (label, claude_enabled, codex_enabled, codex) = {
+        let (label, claude_enabled, codex_enabled, agy_enabled, codex, agy_models) = {
             let st = self.core.lock();
-            (model_label(&st, &self.model), st.settings.claude.enabled, st.settings.codex.enabled, st.codex_models.clone())
+            (
+                model_label(&st, &self.model),
+                st.settings.claude.enabled,
+                st.settings.codex.enabled,
+                st.settings.agy.enabled,
+                st.codex_models.clone(),
+                st.agy_models.clone(),
+            )
         };
         let button = egui::Button::new((
             provider_logo(self.provider, 14.0),
@@ -963,7 +974,8 @@ impl App {
         .truncate();
         let menu = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
             menu_rows(ui);
-            ui.set_min_width(200.0);
+            ui.set_min_width(210.0);
+            let mut drawn = false;
             if claude_enabled {
                 ui.label(RichText::new("Claude").size(12.0).color(p().faint));
                 for (id, name) in CLAUDE_MODELS {
@@ -972,11 +984,12 @@ impl App {
                         self.model = id.to_string();
                     }
                 }
-            }
-            if claude_enabled && codex_enabled {
-                ui.separator();
+                drawn = true;
             }
             if codex_enabled {
+                if drawn {
+                    ui.separator();
+                }
                 ui.label(RichText::new("Codex").size(12.0).color(p().faint));
                 if codex.is_empty() {
                     ui.label(RichText::new("Loading models").color(p().faint));
@@ -988,13 +1001,41 @@ impl App {
                         self.model = id.clone();
                     }
                 }
+                drawn = true;
             }
-            if !claude_enabled && !codex_enabled {
+            if agy_enabled {
+                if drawn {
+                    ui.separator();
+                }
+                ui.label(RichText::new("Antigravity").size(12.0).color(p().faint));
+                if agy_models.is_empty() {
+                    for (id, name) in AGY_MODELS {
+                        if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Agy, 14.0), *name))).clicked() {
+                            self.provider = Provider::Agy;
+                            self.model = id.to_string();
+                        }
+                    }
+                } else {
+                    for (id, name) in &agy_models {
+                        if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Agy, 14.0), name.as_str()))).clicked() {
+                            self.provider = Provider::Agy;
+                            self.model = id.clone();
+                        }
+                    }
+                }
+                drawn = true;
+            }
+            if !drawn {
                 ui.label(RichText::new("No providers enabled").color(p().muted));
             }
         });
-        if menu.0.on_hover_text(label).clicked() && codex_enabled {
-            crate::codex::load_models(&self.core);
+        if menu.0.on_hover_text(label).clicked() {
+            if codex_enabled {
+                crate::codex::load_models(&self.core);
+            }
+            if agy_enabled {
+                crate::agy::load_models(&self.core);
+            }
         }
     }
 
