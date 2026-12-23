@@ -51,6 +51,7 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
 
 type Job<T> = Arc<Mutex<Option<T>>>;
 type GitJob = (String, egui::Id, Option<String>, Job<Result<String, String>>);
+type Conflicts = Arc<Mutex<Option<(egui::Id, Vec<String>)>>>;
 
 enum UpdateState {
     Checking,
@@ -144,7 +145,7 @@ pub struct App {
     changes_job: Option<(String, Job<Result<crate::git::ChangeView, String>>)>,
     git_job: Option<GitJob>,
     bringing: bool,
-    conflicts: Arc<Mutex<Option<(egui::Id, Vec<String>)>>>,
+    conflicts: Conflicts,
     providers: Option<ProviderChecks>,
     terminal_cmd: Option<String>,
     focus_composer: bool,
