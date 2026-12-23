@@ -92,10 +92,16 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ env.TARGET }}
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         if: steps.bump.outputs.sha != ''
         with:
           key: release-aarch64
+      - name: Run clippy and tests for a manual release
+        if: github.event_name == 'workflow_dispatch' && steps.bump.outputs.sha != ''
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked -- --test-threads=2
       - name: Build and package the macOS app
         if: steps.bump.outputs.sha != ''
         run: |
@@ -110,6 +116,9 @@ jobs:
         run: |
           LEO_APPLICATIONS_DIR="$RUNNER_TEMP/Applications" LEO_INSTALL_ARCHIVE="dist/$ASSET" sh dist/install.sh
           codesign --verify --deep --strict "$RUNNER_TEMP/Applications/Leo Code.app"
+      - name: Smoke test the installed app
+        if: steps.bump.outputs.sha != ''
+        run: python3 scripts/smoke-macos.py "$RUNNER_TEMP/Applications/Leo Code.app"
       - name: Sign the archive and write the update manifest
         if: steps.bump.outputs.sha != ''
         env:

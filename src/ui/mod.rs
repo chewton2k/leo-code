@@ -253,7 +253,7 @@ impl App {
         let thread = thread.map(|t| t.id.clone());
         let seen_turn = st.threads.iter().map(|t| (t.id.clone(), t.turn)).collect();
         drop(st);
-        App {
+        let mut app = App {
             core,
             _lock: lock,
             draft_owner: thread.clone().or_else(|| project.clone()),
@@ -324,7 +324,13 @@ impl App {
             driver: crate::driver::Driver::from_env(),
             hot: Default::default(),
             diag: Default::default(),
+        };
+        match app.editor.restore_recovery(&app.core.store) {
+            Ok(files) if !files.is_empty() => app.toast(format!("Recovered editor drafts for {}", files.join(", "))),
+            Ok(_) => {}
+            Err(error) => app.toast(error),
         }
+        app
     }
 
     fn project_path(&self) -> Option<String> {
@@ -999,6 +1005,11 @@ impl eframe::App for App {
                 true
             });
             if update::enabled() {
+                // The old app stays beside this one until this one has survived its first seconds.
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(10));
+                    update::remove_previous();
+                });
                 ctx.request_repaint();
             }
             if let Some(t0) = std::env::var("LEO_T0").ok().and_then(|v| v.parse::<u128>().ok()) {
@@ -1013,6 +1024,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.editor.flush_sync();
+        self.save_editor_recovery();
         self.terminal = None;
         self.parked_terminals.clear();
         self.core.shutdown();

@@ -519,7 +519,12 @@ impl Core {
                 (t.resume_at, t.resume_text) = (None, None);
             }
             if t.busy() {
-                t.items = store.read_items(&t.id);
+                let (items, pending_approval) = store.read_items_for_restart(&t.id);
+                t.items = items;
+                let waiting = t.status == Status::WaitingApproval || pending_approval;
+                if waiting {
+                    (t.resume_at, t.resume_text) = (None, None);
+                }
                 if let Some(last) = t.items.iter().rev().find(|i| i.kind == Kind::User)
                     && let Some(promoted) = last.promoted_turn
                     && Some(promoted) == t.turn.checked_add(1)
@@ -535,7 +540,7 @@ impl Core {
                 if t.parent.is_none()
                     && t.session.is_some()
                     && !stopped
-                    && !t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))
+                    && !waiting
                     && last_request(&t.items).is_some_and(|i| i.text != CUT_OFF)
                 {
                     (t.resume_at, t.resume_text) = (Some(now), Some(CUT_OFF.into()));
@@ -4131,6 +4136,32 @@ pub(crate) mod tests {
         assert!(reopened(|t| t.items.push(Item::new(Kind::User, CUT_OFF))).resume_at.is_none());
         assert!(reopened(|t| t.session = None).resume_at.is_none());
         assert!(reopened(|t| t.parent = Some("p".into())).resume_at.is_none());
+    }
+
+    #[test]
+    fn restart_never_resumes_a_lead_waiting_for_user_input() {
+        let waiting = reopened(|t| {
+            t.status = Status::WaitingApproval;
+            t.resume_at = Some(unix_now());
+            t.resume_text = Some("previous retry".into());
+        });
+        assert_eq!(waiting.status, Status::Failed);
+        assert!(waiting.resume_at.is_none() && waiting.resume_text.is_none());
+        let approval = Kind::Approval { request: "1".into(), answer: None };
+        let mut question = Item::new(approval.clone(), crate::state::QUESTION);
+        question.detail = serde_json::to_string(&[Question {
+            id: "q1".into(),
+            question: "Continue?".into(),
+            options: vec![("Yes".into(), String::new())],
+            multi: false,
+        }]).unwrap();
+        for card in [Item::new(approval, "Run a command"), question] {
+            let waiting = reopened(|t| {
+                t.items.push(card);
+            });
+            assert!(waiting.resume_at.is_none());
+            assert!(waiting.items.iter().any(|item| matches!(item.kind, Kind::Approval { answer: Some(false), .. })));
+        }
     }
 
     #[test]
