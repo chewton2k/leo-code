@@ -1606,6 +1606,7 @@ impl App {
             }
             self.git_note = Some((owner, result));
             self.git_job = None;
+            self.bringing = false;
         }
 
         // Polling git spawns several processes; skip it while the window is in the background. A refresh is
@@ -1669,6 +1670,71 @@ impl App {
                 }),
             ));
         }
+    }
+
+    fn start_bring(&mut self, ctx: &egui::Context, thread: String, resolve: bool) {
+        if self.git_job.is_none()
+            && let Some(path) = self.git_project.clone()
+        {
+            let owner = notes_id(&self.git_project, &self.git_thread);
+            let (core, conflicts) = (self.core.clone(), self.conflicts.clone());
+            *conflicts.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            (self.git_note, self.changes_at, self.bringing) = (None, None, true);
+            self.git_job = Some((path, owner, None, spawn_job(ctx, move || {
+                if resolve {
+                    return core.resolve_bring(&thread).map(|asked| {
+                        if asked { "The agent is resolving the conflict" } else { "No conflict any more. Choose Bring into my folder again." }.to_string()
+                    });
+                }
+                Ok(match core.bring_worktree(&thread)? {
+                    crate::git::Brought::Files(0) => "Your folder already has these changes".into(),
+                    crate::git::Brought::Files(n) => format!("Updated {n} file{} in your folder, uncommitted", if n == 1 { "" } else { "s" }),
+                    crate::git::Brought::Conflicts(files) => {
+                        *conflicts.lock().unwrap_or_else(|e| e.into_inner()) = Some((owner, files));
+                        String::new()
+                    }
+                })
+            })));
+        }
+    }
+
+    fn bring_controls(&mut self, ui: &mut Ui, owner: egui::Id) {
+        let Some((thread, busy)) = self.git_thread.clone().and_then(|id| {
+            let st = self.core.lock();
+            let t = st.thread(&id).filter(|t| t.cwd.as_deref().is_some_and(|cwd| cwd.contains("/.leo/worktrees/")))?;
+            let busy = t.busy();
+            Some((id, busy))
+        }) else {
+            return;
+        };
+        let idle = self.git_job.is_none() && !busy;
+        let conflicts = self.conflicts.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|(of, _)| *of == owner);
+        let Some((_, files)) = conflicts else {
+            let label = if self.bringing { "Bringing…" } else { "Bring into my folder" };
+            let button = egui::Button::new(label).min_size(egui::vec2(ui.available_width(), 28.0));
+            let bring = ui
+                .add_enabled(idle, button)
+                .on_hover_text("Adds this thread's changes to your project folder, uncommitted")
+                .on_disabled_hover_text(if busy { "Wait for the agent to finish" } else { "Waiting for Git" });
+            self.hot.insert("bring", bring.rect);
+            if bring.clicked() {
+                self.start_bring(ui.ctx(), thread, false);
+            }
+            return;
+        };
+        let count = if files.len() == 1 { "1 file conflicts".to_string() } else { format!("{} files conflict", files.len()) };
+        let text = format!("{count} with your edits: {}. Nothing in your folder changed.", files.join(", "));
+        egui::ScrollArea::vertical().id_salt("bring-conflicts").max_height(66.0).min_scrolled_height(0.0).show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p().text)).wrap());
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(idle, primary_button("Ask the agent to resolve")).clicked() {
+                self.start_bring(ui.ctx(), thread, true);
+            }
+            if ui.button("Cancel").clicked() {
+                *self.conflicts.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        });
     }
 
     pub(super) fn changes_panel(&mut self, ui: &mut Ui) {
@@ -2031,12 +2097,13 @@ impl App {
                     if commit.clicked() {
                         self.start_git_action(ui.ctx(), Some(self.commit_msg.clone()), committable.to_vec());
                     }
-                    let label = if pending == Some(false) { "Creating PR…" } else { "Create PR" };
+                    let label = if pending == Some(false) && !self.bringing { "Creating PR…" } else { "Create PR" };
                     let pr = egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().muted), label));
                     if ui.add_enabled(idle, pr).clicked() {
                         self.start_git_action(ui.ctx(), None, vec![]);
                     }
                 });
+                self.bring_controls(ui, store);
                 let label = format!("Review with {}", other.short_label());
                 let review = ui.add_enabled(
                     !files.is_empty() && enabled,
