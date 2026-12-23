@@ -825,7 +825,11 @@ fn merge_trees(root: &str, base: &str, ours: &str, theirs: &str, deadline: Insta
     let (clean, out) = git_answer(root, &["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", &ours, &theirs], left(deadline))?;
     let mut parts = out.split_terminator('\0').map(str::to_owned);
     let tree = parts.next().filter(|t| is_tree_id(t)).ok_or("git merge-tree returned no tree")?;
-    Ok(Merge { tree, clean, conflicts: parts.collect() })
+    let conflicts: Vec<_> = parts.collect();
+    if !clean && conflicts.is_empty() {
+        return Err("Nothing was changed: these conflict in a way leo can't merge, such as a renamed folder".into());
+    }
+    Ok(Merge { tree, clean, conflicts })
 }
 
 /// The files among `paths` in `tree` that hold the markers of a merge made here.
@@ -877,22 +881,27 @@ fn apply(folder: &str, from: &str, to: &str, deadline: Instant) -> Result<(), St
     if run(&["diff-tree", "-r", "--no-renames", from, to])?.lines().any(|l| l.split(' ').take(2).any(|mode| mode.ends_with("160000"))) {
         return Err("Submodule changes can't be brought over; update the submodule by hand".into());
     }
-    // git apply stops part way at a folder it cannot empty, so look for one first.
-    let added = tree_changes(folder, from, to, true, deadline)?;
-    let folders: Vec<&str> = added.iter().map(String::as_str).filter(|p| std::fs::symlink_metadata(Path::new(folder).join(p)).is_ok_and(|m| m.is_dir())).collect();
-    if !folders.is_empty() {
-        let mut args = vec!["ls-files", "-o", "-z", "--"];
-        args.extend(folders.iter().copied());
-        if !run(&args)?.is_empty() {
-            return Err(format!("Nothing was changed: a folder with untracked files is in the way of {}", folders.join(", ")));
-        }
-    }
     let temp = TempIndex::new()?;
     let patch = temp.0.join("patch");
     let patch = patch.to_str().ok_or("temporary patch: path is not UTF-8")?;
     run(&["diff-tree", "-p", "-r", "--binary", "--no-renames", "--full-index", &format!("--output={patch}"), from, to])?;
     run(&["apply", "--whitespace=nowarn", "--check", patch]).map_err(|e| format!("Nothing was changed: {e}"))?;
-    run(&["apply", "--whitespace=nowarn", patch]).map(drop)
+    let added = tree_changes(folder, from, to, true, deadline)?;
+    let mut old = tree_changes(folder, from, to, false, deadline)?;
+    old.retain(|path| !added.contains(path));
+    let absent: Vec<_> = added.iter().map(|path| Path::new(folder).join(path)).filter(|path| std::fs::symlink_metadata(path).is_err()).collect();
+    let Err(error) = run(&["apply", "--whitespace=nowarn", patch]) else { return Ok(()) };
+    // A write can still fail after --check passed, leaving some files changed and others removed.
+    for path in absent {
+        let _ = std::fs::remove_file(path);
+    }
+    if !old.is_empty() {
+        let source = format!("--source={from}");
+        let mut args = vec!["restore", &source, "--worktree", "--"];
+        args.extend(old.iter().map(String::as_str));
+        run(&args).map_err(|e| format!("{error}. Some files could not be put back ({e}); recover them with: git restore --source={from} -- ."))?;
+    }
+    Err(format!("Nothing was changed: {error}"))
 }
 
 /// Add the worktree's changes to the project folder as uncommitted changes. Nothing is written on a conflict.
@@ -901,9 +910,6 @@ pub fn bring(root: &str, worktree: &str, thread: &str) -> Result<Brought, String
     let (base, folder, work) = three_trees(root, worktree, thread, deadline)?;
     let merge = merge_trees(root, &base, &folder, &work, deadline)?;
     if !merge.clean {
-        if merge.conflicts.is_empty() {
-            return Err("Nothing was changed: these conflict in a way leo can't merge, such as a renamed folder".into());
-        }
         return Ok(Brought::Conflicts(merge.conflicts));
     }
     let changed = tree_changes(root, &folder, &merge.tree, false, deadline)?;
@@ -1029,6 +1035,29 @@ mod tests {
         assert_eq!(bring(root, &tree, "t"), Ok(Brought::Conflicts(vec!["a.txt".into()])), "deleted here, changed there");
         assert!(merge_into_worktree(root, &tree, "t").unwrap_err().contains("a.txt"));
         assert_eq!(read(&tree, "a.txt"), "two\n");
+    }
+
+    #[test]
+    fn bring_puts_files_back_when_a_write_fails_part_way() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let root = dir.to_str().unwrap();
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        std::fs::write(dir.join(".gitignore"), "foo\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("z.txt"), "one\n").unwrap();
+        git(root, &["add", ".gitignore", "a.txt", "z.txt"]).unwrap();
+        git(root, &["commit", "-qm", "init"]).unwrap();
+        let (tree, _) = add_worktree(root, "fox-1").unwrap();
+        std::fs::create_dir(Path::new(&tree).join("foo")).unwrap();
+        for name in ["a.txt", "z.txt", "foo/bar"] {
+            std::fs::write(Path::new(&tree).join(name), "two\n").unwrap();
+        }
+        git(&tree, &["add", "-f", "foo/bar"]).unwrap();
+        std::fs::write(dir.join("foo"), "mine\n").unwrap();
+
+        assert!(bring(root, &tree, "t").unwrap_err().starts_with("Nothing was changed"));
+        assert_eq!((read("a.txt"), read("z.txt"), read("foo")), ("one\n".into(), "one\n".into(), "mine\n".into()));
     }
 
     #[test]
