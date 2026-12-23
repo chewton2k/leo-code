@@ -1,5 +1,7 @@
 use super::*;
-use std::collections::VecDeque;
+use crate::store::{EditorDraft, Store};
+use std::collections::{BTreeSet, VecDeque};
+use std::io::Read;
 use std::time::SystemTime;
 
 const MAX_EDIT_BYTES: u64 = 1 << 20;
@@ -80,6 +82,7 @@ pub(super) struct CodeEditor {
     conflict: bool,
     /// Unsaved drafts kept per `(root, path)` so switching files/threads never loses edits.
     drafts: HashMap<(String, String), Draft>,
+    recovery_pending: bool,
     pending_writes: VecDeque<PendingWrite>,
     /// Files whose latest background save failed or hit an external conflict.
     failed_saves: HashSet<(String, String)>,
@@ -104,7 +107,7 @@ impl CodeEditor {
     }
 
     pub(super) fn has_attention(&self) -> bool {
-        self.conflict || !self.failed_saves.is_empty()
+        self.conflict || !self.failed_saves.is_empty() || self.drafts.values().any(|draft| draft.conflict)
     }
 
     fn ensure_gutter(&mut self) {
@@ -142,6 +145,50 @@ impl CodeEditor {
                 self.drafts.remove(&(root, path));
             }
         }
+    }
+
+    pub(super) fn restore_recovery(&mut self, store: &Store) -> Result<Vec<String>, String> {
+        let recovered = store.load_editor_drafts()?;
+        let count = recovered.len();
+        self.recovery_pending = count > 0;
+        let mut files = Vec::new();
+        for EditorDraft { root, path, saved, buffer } in recovered {
+            let disk = read_draft_disk(&root, &path, saved.len().max(buffer.len()));
+            if disk.as_ref().is_some_and(|(bytes, _)| bytes.as_slice() == buffer.as_bytes()) {
+                continue;
+            }
+            let conflict = disk.as_ref().is_none_or(|(bytes, _)| bytes.as_slice() != saved.as_bytes());
+            let sig = disk.map(|(_, sig)| sig);
+            // A removed worktree may come back, so its draft is kept but not announced on every launch.
+            if std::path::Path::new(&root).is_dir() {
+                files.push(path.clone());
+            }
+            self.drafts.insert((root, path), Draft { saved, buffer, sig, conflict });
+        }
+        if files.len() != count
+            && let Err(error) = self.persist_recovery(store)
+        {
+            eprintln!("leo: could not update editor draft recovery: {error}");
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    fn persist_recovery(&mut self, store: &Store) -> Result<(), String> {
+        self.stash_draft();
+        let drafts: Vec<_> = self.drafts.iter()
+            .filter(|((root, path), draft)| read_draft_disk(root, path, draft.buffer.len())
+                .is_none_or(|(bytes, _)| bytes.as_slice() != draft.buffer.as_bytes()))
+            .map(|((root, path), draft)| EditorDraft {
+                root: root.clone(),
+                path: path.clone(),
+                saved: draft.saved.clone(),
+                buffer: draft.buffer.clone(),
+            })
+            .collect();
+        store.save_editor_drafts(&drafts)?;
+        self.recovery_pending = !drafts.is_empty();
+        Ok(())
     }
 
     fn enqueue_write(&mut self, root: String, path: String, expected: String, text: String, force: bool) {
@@ -191,17 +238,14 @@ impl CodeEditor {
                 self.apply_save_result(job.root, job.path, job.written, res);
             }
         }
-        if self.is_dirty()
-            && !self.conflict
-            && let (Some(root), Some(path)) = (self.root.clone(), self.open_path.clone())
-        {
-            self.enqueue_write(root, path, self.saved.clone(), self.buffer.clone(), false);
-        }
-        for ((root, path), draft) in std::mem::take(&mut self.drafts) {
+        self.stash_draft();
+        let drafts = std::mem::take(&mut self.drafts);
+        for ((root, path), draft) in &drafts {
             if !draft.conflict {
-                self.enqueue_write(root, path, draft.saved, draft.buffer, false);
+                self.enqueue_write(root.clone(), path.clone(), draft.saved.clone(), draft.buffer.clone(), false);
             }
         }
+        self.drafts = drafts;
         while let Some(w) = self.pending_writes.pop_front() {
             let expected = (!w.force).then_some(w.expected.as_str());
             let res = write_editable_file(&w.root, &w.path, expected, &w.text);
@@ -434,6 +478,17 @@ fn stat_sig(root: &str, rel: &str) -> Option<FileSig> {
     meta.is_file().then(|| file_sig(&meta))
 }
 
+fn read_draft_disk(root: &str, rel: &str, limit: usize) -> Option<(Vec<u8>, FileSig)> {
+    let path = resolve_inside(root, rel).ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    Some((bytes, file_sig(&meta)))
+}
+
 fn read_editable_file(root: &str, rel: &str) -> Result<LoadedFile, String> {
     let path = resolve_inside(root, rel)?;
     let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
@@ -488,6 +543,13 @@ fn write_editable_file(root: &str, rel: &str, expected: Option<&str>, text: &str
 }
 
 impl App {
+    pub(super) fn save_editor_recovery(&mut self) {
+        if let Err(error) = self.editor.persist_recovery(&self.core.store) {
+            eprintln!("leo: could not save editor draft recovery: {error}");
+            self.core.log_event("editor_draft_recovery_error", "", serde_json::json!({ "error": error }));
+        }
+    }
+
     /// Open a project-relative file in the right panel's Code editor.
     pub(super) fn open_in_editor(&mut self, ctx: &egui::Context, rel: String) {
         self.show_changes = true;
@@ -784,6 +846,9 @@ impl App {
     pub(super) fn tick_editor(&mut self, ctx: &egui::Context) {
         if self.editor.poll(ctx) {
             self.changes_at = None;
+            if self.editor.recovery_pending {
+                self.save_editor_recovery();
+            }
         }
         if self.editor.is_dirty() && !self.editor.conflict && self.editor.save_job.is_none()
             && let Some(at) = self.editor.save_at
@@ -871,11 +936,12 @@ impl App {
             });
             ui.add_space(4.0);
             let q = self.editor.filter.trim().to_lowercase();
-            let matches: Vec<&str> = self
-                .editor
-                .files
-                .iter()
-                .map(String::as_str)
+            let drafts: BTreeSet<&str> = self.editor.drafts.keys()
+                .filter(|(root, _)| self.editor.root.as_ref() == Some(root))
+                .map(|(_, path)| path.as_str())
+                .collect();
+            let matches: Vec<&str> = drafts.iter().copied()
+                .chain(self.editor.files.iter().map(String::as_str).filter(|path| !drafts.contains(path)))
                 .filter(|f| q.is_empty() || f.to_lowercase().contains(&q))
                 .take(250)
                 .collect();
@@ -1025,6 +1091,9 @@ impl App {
                 } else {
                     self.editor.save_at = None;
                 }
+                if !self.editor.is_dirty() && self.editor.recovery_pending {
+                    self.save_editor_recovery();
+                }
             }
         }
         if reload_disk {
@@ -1036,6 +1105,9 @@ impl App {
                 self.editor.note = None;
                 let rel = open_path.clone();
                 self.editor.load_job = Some((open_path, spawn_job(&ctx, move || read_editable_file(&root, &rel))));
+                if self.editor.recovery_pending {
+                    self.save_editor_recovery();
+                }
             }
         } else if overwrite_disk {
             self.save_editor_file(&ctx, true);
@@ -1072,6 +1144,9 @@ impl App {
                 self.editor.failed_saves.remove(&key);
             }
             self.editor.note = None;
+            if self.editor.recovery_pending {
+                self.save_editor_recovery();
+            }
         }
     }
     /// The focused thread's own directory (an isolated worker's worktree), else the project path.
@@ -1944,6 +2019,65 @@ fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_drafts_survive_exit_and_restore_without_overwriting_conflicts() {
+        let dir = crate::core::tests::TestDir::new();
+        let conflicted = dir.file("conflict.rs", b"outside edit");
+        let matched = dir.file("matched.rs", b"outside edit");
+        let root = dir.0.to_str().unwrap();
+        let open_app = || {
+            let store = crate::store::Store::open(dir.0.join("data"));
+            let lock = store.lock().unwrap();
+            let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+            app.project = Some(app.core.open_project(root));
+            app
+        };
+        let mut app = open_app();
+        app.editor.root = Some(root.into());
+        app.editor.open_path = Some("conflict.rs".into());
+        app.editor.saved = "old version".into();
+        app.editor.buffer = "current draft".into();
+        for (path, buffer) in [("missing.rs", "failed draft"), ("matched.rs", "already saved")] {
+            app.editor.drafts.insert((root.into(), path.into()), Draft {
+                saved: "old version".into(),
+                buffer: buffer.into(),
+                sig: None,
+                conflict: path == "matched.rs",
+            });
+        }
+        eframe::App::on_exit(&mut app);
+        drop(app);
+
+        std::fs::write(matched, "already saved").unwrap();
+        let mut app = open_app();
+        assert_eq!(app.toasts.len(), 1);
+        assert!(!app.editor.drafts.contains_key(&(root.into(), "matched.rs".into())));
+        assert_eq!(app.core.store.load_editor_drafts().unwrap().len(), 2);
+        let missing = app.editor.drafts.get(&(root.into(), "missing.rs".into())).unwrap();
+        assert_eq!(missing.buffer, "failed draft");
+        assert!(missing.conflict);
+        let ctx = egui::Context::default();
+        app.open_in_editor(&ctx, "conflict.rs".into());
+        assert_eq!(app.editor.buffer, "current draft");
+        assert!(app.editor.conflict && app.editor.save_at.is_none());
+        assert_eq!(std::fs::read_to_string(&conflicted).unwrap(), "outside edit");
+        dir.file("missing.rs", b"failed draft");
+        assert!(app.editor.flush_current(&ctx, true));
+        eframe::App::on_exit(&mut app);
+        assert_eq!(std::fs::read_to_string(conflicted).unwrap(), "current draft");
+        let recovery = dir.0.join("data/editor-drafts.json");
+        assert!(!recovery.exists());
+        drop(app);
+
+        std::fs::write(&recovery, b"broken recovery").unwrap();
+        let mut app = open_app();
+        assert_eq!(app.toasts.len(), 1);
+        eframe::App::on_exit(&mut app);
+        let kept = std::fs::read_dir(recovery.parent().unwrap()).unwrap().map(|entry| entry.unwrap())
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("editor-drafts.damaged-")).unwrap();
+        assert_eq!(std::fs::read(kept.path()).unwrap(), b"broken recovery");
+    }
 
     #[test]
     fn code_editor_auto_saves_and_flushes_on_exit() {

@@ -11,6 +11,7 @@ pub const RELEASES: &str = "https://github.com/chewton2k/leo-code/releases/lates
 const PUBLIC_KEY_HEX: &str = "fb9d8d2a5a99f5c6ea8e72302b6a3a1d16d8fe26c5db5200ecb354e5358bf524";
 const ASSET: &str = "leo-aarch64-apple-darwin.app.tar.gz";
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
+const PREVIOUS_APP: &str = "Leo Code (previous).app";
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
@@ -85,22 +86,81 @@ impl Drop for Staging {
     }
 }
 
-fn bundle_version(bundle: &Path) -> io::Result<String> {
+fn bundle_field(bundle: &Path, query: &str) -> io::Result<Vec<u8>> {
     let plist = bundle.join("Contents/Info.plist");
-    let value = run(Command::new("/usr/libexec/PlistBuddy").args(["-c", "Print :CFBundleShortVersionString"]).arg(plist))?;
+    run(Command::new("/usr/libexec/PlistBuddy").args(["-c", query]).arg(plist))
+}
+
+fn bundle_version(bundle: &Path) -> io::Result<String> {
+    let value = bundle_field(bundle, "Print :CFBundleShortVersionString")?;
     Ok(String::from_utf8_lossy(&value).trim().to_owned())
 }
 
+fn is_leo_bundle(bundle: &Path) -> bool {
+    let contents = bundle.join("Contents");
+    fs::symlink_metadata(bundle).is_ok_and(|metadata| metadata.is_dir())
+        && fs::symlink_metadata(&contents).is_ok_and(|metadata| metadata.is_dir())
+        && fs::symlink_metadata(contents.join("Info.plist")).is_ok_and(|metadata| metadata.is_file())
+        && bundle_field(bundle, "Print :CFBundleIdentifier").is_ok_and(|id| id.as_slice() == b"dev.leo.code\n")
+}
+
+fn is_previous_bundle(bundle: &Path) -> bool {
+    bundle.file_name().is_some_and(|name| name.eq_ignore_ascii_case(std::ffi::OsStr::new(PREVIOUS_APP)))
+}
+
+fn lock_bundle_parent(bundle: &Path) -> io::Result<fs::File> {
+    let parent = fs::File::open(bundle.parent().expect("absolute bundle path"))?;
+    if unsafe { libc::flock(parent.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(parent)
+}
+
+fn remove_previous_for(bundle: &Path) -> io::Result<()> {
+    if is_previous_bundle(bundle) {
+        return Ok(());
+    }
+    let previous = bundle.with_file_name(PREVIOUS_APP);
+    let _parent = lock_bundle_parent(bundle)?;
+    if is_leo_bundle(&previous) && is_leo_bundle(bundle) && bundle_version(bundle)? == env!("CARGO_PKG_VERSION") {
+        fs::remove_dir_all(previous)?;
+    }
+    Ok(())
+}
+
+pub fn remove_previous() {
+    if !enabled() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else { return };
+    if let Some(bundle) = app_bundle(&exe)
+        && let Err(error) = remove_previous_for(bundle)
+    {
+        eprintln!("leo: remove previous app: {error}");
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn swap(old: &Path, new: &Path) -> io::Result<()> {
+fn rename_bundle(old: &Path, new: &Path, flags: libc::c_uint) -> io::Result<()> {
     use std::ffi::CString;
     let old = CString::new(old.as_os_str().as_encoded_bytes())?;
     let new = CString::new(new.as_os_str().as_encoded_bytes())?;
-    // The old bundle moves into Staging for cleanup only after the atomic exchange succeeds.
-    if unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_SWAP) } != 0 {
+    if unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), flags) } != 0 {
         return Err(Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn park_previous(old: &Path, bundle: &Path) -> io::Result<()> {
+    let previous = bundle.with_file_name(PREVIOUS_APP);
+    let flags = match fs::symlink_metadata(&previous) {
+        Err(error) if error.kind() == ErrorKind::NotFound => libc::RENAME_EXCL,
+        Err(error) => return Err(error),
+        Ok(_) if is_leo_bundle(&previous) => libc::RENAME_SWAP,
+        Ok(_) => return Err(Error::other("Previous app path is occupied by something other than a Leo Code bundle")),
+    };
+    rename_bundle(old, &previous, flags)
 }
 
 pub fn check(auto_install: impl Fn() -> bool) -> io::Result<Outcome> {
@@ -119,6 +179,9 @@ pub fn check(auto_install: impl Fn() -> bool) -> io::Result<Outcome> {
     }
     let exe = std::env::current_exe()?.canonicalize()?;
     let Some(bundle) = app_bundle(&exe) else { return Ok(Outcome::Available(manifest.version)) };
+    if is_previous_bundle(bundle) {
+        return Ok(Outcome::Available(manifest.version));
+    }
     let stage = bundle.with_file_name(format!(".leo-update-{}", uuid::Uuid::new_v4()));
     match fs::DirBuilder::new().mode(0o700).create(&stage) {
         Ok(()) => {}
@@ -151,18 +214,20 @@ pub fn check(auto_install: impl Fn() -> bool) -> io::Result<Outcome> {
     if bundle_version(&new)? != manifest.version {
         return Err(Error::other("Update bundle version mismatch"));
     }
-    let parent = fs::File::open(bundle.parent().expect("absolute bundle path"))?;
-    if unsafe { libc::flock(parent.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(Error::last_os_error());
-    }
-    if bundle_version(bundle)? != current {
+    let _parent = lock_bundle_parent(bundle)?;
+    if !is_leo_bundle(bundle) || bundle_version(bundle)? != current {
         return Err(Error::other("The installed app changed during the update"));
     }
     if !auto_install() {
         return Ok(Outcome::Available(manifest.version));
     }
     #[cfg(target_os = "macos")]
-    swap(bundle, &new)?;
+    {
+        rename_bundle(bundle, &new, libc::RENAME_SWAP)?;
+        if let Err(error) = park_previous(&new, bundle) {
+            eprintln!("leo: park previous app: {error}");
+        }
+    }
     Ok(Outcome::Ready(manifest.version, bundle.to_owned()))
 }
 
@@ -200,5 +265,89 @@ mod tests {
         assert_eq!(manifest.signature, "AA==");
         assert_eq!(manifest.sha256, "abc");
         assert!(serde_json::from_str::<Manifest>(r#"{"version":"0.1.1"}"#).is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod previous_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn scratch() -> Staging {
+        let path = std::env::temp_dir().join(format!("leo-update-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        Staging(path)
+    }
+
+    fn write_bundle(bundle: &Path, id: &str, version: &str) {
+        let contents = bundle.join("Contents");
+        fs::create_dir_all(&contents).unwrap();
+        fs::write(
+            contents.join("Info.plist"),
+            format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{id}</string>
+<key>CFBundleShortVersionString</key><string>{version}</string>
+</dict></plist>"#),
+        ).unwrap();
+    }
+
+    #[test]
+    fn parks_the_old_bundle_and_replaces_an_earlier_backup() {
+        let root = scratch();
+        let app = root.0.join("Leo Code.app");
+        let previous = root.0.join("Leo Code (previous).app");
+        let stage = root.0.join(".stage/Leo Code.app");
+        write_bundle(&app, "dev.leo.code", "1.0.3");
+        write_bundle(&stage, "dev.leo.code", "1.0.1");
+        park_previous(&stage, &app).unwrap();
+        assert!(!stage.exists());
+        assert_eq!(bundle_version(&previous).unwrap(), "1.0.1");
+
+        write_bundle(&stage, "dev.leo.code", "1.0.2");
+        park_previous(&stage, &app).unwrap();
+        assert_eq!(bundle_version(&previous).unwrap(), "1.0.2");
+        assert_eq!(bundle_version(&stage).unwrap(), "1.0.1");
+        assert_eq!(bundle_version(&app).unwrap(), "1.0.3");
+    }
+
+    #[test]
+    fn leaves_foreign_bundles_and_symlinks_at_the_backup_path_alone() {
+        let root = scratch();
+        let app = root.0.join("Leo Code.app");
+        let previous = root.0.join("Leo Code (previous).app");
+        let stage = root.0.join(".stage/Leo Code.app");
+        write_bundle(&app, "dev.leo.code", env!("CARGO_PKG_VERSION"));
+        write_bundle(&stage, "dev.leo.code", "1.0.1");
+        write_bundle(&previous, "dev.other.app", "1.0.0");
+        assert!(park_previous(&stage, &app).is_err());
+        remove_previous_for(&app).unwrap();
+        assert_eq!(bundle_field(&previous, "Print :CFBundleIdentifier").unwrap().as_slice(), b"dev.other.app\n");
+
+        fs::remove_dir_all(&previous).unwrap();
+        symlink(&stage, &previous).unwrap();
+        assert!(park_previous(&stage, &app).is_err());
+        remove_previous_for(&app).unwrap();
+        assert_eq!(fs::read_link(&previous).unwrap(), stage);
+        assert_eq!(bundle_version(&stage).unwrap(), "1.0.1");
+    }
+
+    #[test]
+    fn only_the_current_install_can_remove_its_backup() {
+        let root = scratch();
+        let app = root.0.join("Leo Code.app");
+        let previous = root.0.join("Leo Code (previous).app");
+        write_bundle(&previous, "dev.leo.code", env!("CARGO_PKG_VERSION"));
+        remove_previous_for(&previous).unwrap();
+        assert!(previous.is_dir());
+
+        write_bundle(&app, "dev.leo.code", "0.0.0");
+        remove_previous_for(&app).unwrap();
+        assert!(previous.is_dir());
+
+        write_bundle(&app, "dev.leo.code", env!("CARGO_PKG_VERSION"));
+        remove_previous_for(&app).unwrap();
+        assert!(!previous.exists());
+        assert!(app.is_dir());
     }
 }

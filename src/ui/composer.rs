@@ -448,6 +448,7 @@ impl App {
         let busy = t.is_some_and(|t| t.busy());
         if let Some(t) = t {
             let rows_height = (ui.available_height() * 0.25).clamp(0.0, 108.0);
+            self.restore_stopped_queue(t);
             self.failure_banner(ui, t, rows_height);
             if !t.queue.is_empty() {
                 self.queued_messages(ui, t, rows_height);
@@ -824,6 +825,29 @@ impl App {
         }
     }
 
+    /// Stopping a turn must not strand what was queued behind it: it goes back into the composer, in order.
+    fn restore_stopped_queue(&mut self, t: &Thread) {
+        // The draft can still be the previous thread's for the frame in which the selection changed.
+        let owns_draft = self.draft_owner.as_deref() == Some(t.id.as_str());
+        if !owns_draft || t.parent.is_some() || t.status != Status::Idle || !t.last_turn_stopped {
+            return;
+        }
+        let mut texts = Vec::new();
+        for text in &t.queue {
+            let Some((text, images)) = self.core.unqueue(&t.id, 0, text) else { break };
+            for path in images {
+                add_image(&t.id, PathBuf::from(path));
+            }
+            texts.push(text);
+        }
+        if texts.is_empty() {
+            return;
+        }
+        texts.push(std::mem::take(&mut self.draft));
+        texts.retain(|text| !text.trim().is_empty());
+        self.draft = texts.join("\n");
+    }
+
     fn queued_messages(&mut self, ui: &mut Ui, t: &Thread, height: f32) {
         egui::ScrollArea::vertical().id_salt(("queued", &t.id)).max_height(height).min_scrolled_height(0.0).show(ui, |ui| {
             for (index, text) in t.queue.iter().enumerate() {
@@ -1004,6 +1028,37 @@ mod tests {
         let preview = decode_preview(Path::new(&path)).unwrap();
         assert_eq!(preview.size, [640, 320]);
         assert_eq!(preview.pixels[0], egui::Color32::from_rgb(0, 130, 180));
+    }
+
+    #[test]
+    fn a_stopped_turn_returns_its_queue_to_the_draft_in_order() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        app.core.edit(&id, |t| {
+            t.queue_insert(0, "first".into(), vec![]);
+            t.queue_insert(1, "second".into(), vec![]);
+        });
+        app.draft = "typing".into();
+        app.draft_owner = Some("another thread".into());
+        app.core.edit(&id, |t| t.last_turn_stopped = true);
+        let elsewhere = app.core.lock().thread(&id).unwrap().clone();
+        app.restore_stopped_queue(&elsewhere);
+        assert_eq!(app.draft, "typing");
+        app.draft_owner = Some(id.clone());
+        app.core.edit(&id, |t| t.last_turn_stopped = false);
+        let running = app.core.lock().thread(&id).unwrap().clone();
+        app.restore_stopped_queue(&running);
+        assert_eq!(app.draft, "typing");
+
+        app.core.edit(&id, |t| t.last_turn_stopped = true);
+        let stopped = app.core.lock().thread(&id).unwrap().clone();
+        app.restore_stopped_queue(&stopped);
+        assert_eq!(app.draft, "first\nsecond\ntyping");
+        assert!(app.core.lock().thread(&id).unwrap().queue.is_empty());
     }
 
     #[test]
