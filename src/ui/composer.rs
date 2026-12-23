@@ -827,7 +827,9 @@ impl App {
 
     /// Stopping a turn must not strand what was queued behind it: it goes back into the composer, in order.
     fn restore_stopped_queue(&mut self, t: &Thread) {
-        if t.parent.is_some() || t.status != Status::Idle || !t.last_turn_stopped {
+        // The draft can still be the previous thread's for the frame in which the selection changed.
+        let owns_draft = self.draft_owner.as_deref() == Some(t.id.as_str());
+        if !owns_draft || t.parent.is_some() || t.status != Status::Idle || !t.last_turn_stopped {
             return;
         }
         let mut texts = Vec::new();
@@ -1041,6 +1043,13 @@ mod tests {
             t.queue_insert(1, "second".into(), vec![]);
         });
         app.draft = "typing".into();
+        app.draft_owner = Some("another thread".into());
+        app.core.edit(&id, |t| t.last_turn_stopped = true);
+        let elsewhere = app.core.lock().thread(&id).unwrap().clone();
+        app.restore_stopped_queue(&elsewhere);
+        assert_eq!(app.draft, "typing");
+        app.draft_owner = Some(id.clone());
+        app.core.edit(&id, |t| t.last_turn_stopped = false);
         let running = app.core.lock().thread(&id).unwrap().clone();
         app.restore_stopped_queue(&running);
         assert_eq!(app.draft, "typing");

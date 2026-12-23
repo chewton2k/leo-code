@@ -159,7 +159,10 @@ impl CodeEditor {
             }
             let conflict = disk.as_ref().is_none_or(|(bytes, _)| bytes.as_slice() != saved.as_bytes());
             let sig = disk.map(|(_, sig)| sig);
-            files.push(path.clone());
+            // A removed worktree may come back, so its draft is kept but not announced on every launch.
+            if std::path::Path::new(&root).is_dir() {
+                files.push(path.clone());
+            }
             self.drafts.insert((root, path), Draft { saved, buffer, sig, conflict });
         }
         if files.len() != count
@@ -1087,6 +1090,9 @@ impl App {
                     ctx.request_repaint_after(AUTOSAVE_DELAY);
                 } else {
                     self.editor.save_at = None;
+                }
+                if !self.editor.is_dirty() && self.editor.recovery_pending {
+                    self.save_editor_recovery();
                 }
             }
         }
