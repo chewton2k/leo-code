@@ -491,6 +491,7 @@ impl App {
                     } else if self.project.as_deref() == Some(&proj.id) {
                         self.project = self.core.lock().projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
                         self.thread = None;
+                        self.compare = None;
                         self.terminal = None;
                     }
                     ui.close();

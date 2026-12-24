@@ -502,6 +502,8 @@ pub struct Core {
     pub(crate) memory: crate::memory::Memory,
 }
 
+const STOP_LIMIT: Duration = Duration::from_secs(15);
+
 impl Core {
     pub fn new(store: Store, repaint: impl Fn() + Send + Sync + 'static) -> Arc<Core> {
         let mut st = store.load();
@@ -973,7 +975,10 @@ impl Core {
         if matches!(brought, crate::git::Brought::Conflicts(_)) {
             return Ok((brought, None));
         }
-        self.end_measuring(&loser);
+        self.stop(&loser);
+        let stopped = self.wait_until(STOP_LIMIT, |st| {
+            st.descendants(&loser).iter().chain([&loser]).all(|id| !st.thread(id).is_some_and(Thread::busy))
+        });
         self.cancel(&loser);
         self.update(|st| {
             if let Some(t) = st.thread_mut(winner) {
@@ -985,24 +990,27 @@ impl Core {
             self.store.save_meta(st);
         });
         self.set_archived(&loser, true);
-        let kept_folder = self.shelve_worktree(&loser).err();
+        let kept_folder = if stopped { self.shelve_worktree(&loser).err() } else { Some("its agent did not stop in time".into()) };
         Ok((brought, kept_folder))
     }
 
     fn shelve_worktree(&self, thread: &str) -> Result<(), String> {
         let _cleanup = self.worktree_cleanup.lock().unwrap();
-        let (repo, path) = {
+        let (repo, path, own) = {
             let st = self.lock();
             let t = st.thread(thread).ok_or("The thread is gone")?;
             let Some(path) = t.cwd.clone() else { return Ok(()) };
-            (st.project(&t.project).ok_or("The project is gone")?.path.clone(), path)
+            let mut own = st.descendants(thread);
+            own.push(thread.to_string());
+            if st.threads.iter().any(|o| o.cwd.as_ref() == Some(&path) && !own.contains(&o.id) && (!o.archived || o.busy())) {
+                return Err("another thread is using it".into());
+            }
+            (st.project(&t.project).ok_or("The project is gone")?.path.clone(), path, own)
         };
         if !Path::new(&path).exists() {
             return Ok(());
         }
-        if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
-            kill_group(proc.pid);
-        }
+        self.end_processes(&own)?;
         let head = crate::git::commit_worktree(&repo, &path)?;
         {
             let mut st = self.lock();
@@ -1013,6 +1021,23 @@ impl Core {
             return Err("its saved commit could not be recorded".into());
         }
         crate::git::remove_saved_worktree(&repo, &path)
+    }
+
+    fn end_processes(&self, threads: &[String]) -> Result<(), String> {
+        let pids: Vec<u32> = threads.iter().flat_map(|id| {
+            let claude = self.claude.lock().unwrap().remove(id).map(|p| p.pid);
+            let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(id).map(|p| p.pid);
+            claude.into_iter().chain(agy)
+        }).collect();
+        pids.iter().for_each(|&pid| kill_group(pid));
+        let deadline = Instant::now() + STOP_LIMIT;
+        while pids.iter().any(|&pid| group_alive(pid)) {
+            if Instant::now() > deadline {
+                return Err("its agent is still running".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
     }
 
     pub fn open_project(&self, path: &str) -> String {
@@ -2272,7 +2297,7 @@ impl Core {
     /// Err naming every worktree of `tops` and their workers that has uncommitted changes or unmerged
     /// commits; a worktree git cannot read counts as unlanded, so nothing is deleted on a guess.
     fn unlanded(&self, tops: &[String]) -> Result<(), String> {
-        let worktrees: Vec<(String, String)> = {
+        let worktrees: HashSet<(String, String)> = {
             let st = self.lock();
             let ids: Vec<String> = tops.iter().flat_map(|t| st.descendants(t).into_iter().chain([t.clone()])).collect();
             st.threads
@@ -3031,12 +3056,12 @@ fn rel_path(cwd: &str, root: &str, path: &str) -> String {
 /// Another thread in the same checkout that edited `path` and is busy or was active in the last ten minutes.
 /// Claude's own stale-file check misses a Write over a file that did not exist when this thread looked.
 fn overwrite_clash(st: &State, editor: &Thread, path: &str, now: i64) -> Option<String> {
-    if editor.cwd.is_some() || editor.touched_paths.iter().any(|p| p == path) {
+    if editor.touched_paths.iter().any(|p| p == path) {
         return None;
     }
     st.threads
         .iter()
-        .find(|r| r.id != editor.id && r.project == editor.project && r.cwd.is_none() && r.touched_paths.iter().any(|p| p == path) && (r.busy() || now - r.last_active < 600))
+        .find(|r| r.id != editor.id && r.project == editor.project && r.cwd == editor.cwd && r.touched_paths.iter().any(|p| p == path) && (r.busy() || now - r.last_active < 600))
         .map(|r| r.name.clone())
 }
 
@@ -3059,11 +3084,11 @@ fn peer_targets(
     new: &[String],
     now: Instant,
 ) -> Vec<(String, String, Provider, u64, String)> {
-    let Some(lead) = editor.parent.as_deref().filter(|_| editor.cwd.is_none()) else { return vec![] };
+    let Some(lead) = editor.parent.as_deref().filter(|_| st.own_worktree(editor).is_none()) else { return vec![] };
     sent.retain(|_, at| now.saturating_duration_since(*at) < PEER_NOTICE_EVERY);
     let mut out = vec![];
     for path in new.iter().filter(|p| !p.starts_with(".leo/worktrees")) {
-        for r in st.children(lead).filter(|r| r.id != editor.id && r.status == Status::Running && r.cwd.is_none() && r.touched_paths.contains(path)) {
+        for r in st.children(lead).filter(|r| r.id != editor.id && r.status == Status::Running && r.cwd == editor.cwd && r.touched_paths.contains(path)) {
             let key = (r.id.clone(), path.clone());
             if sent.contains_key(&key) {
                 continue;
@@ -3962,31 +3987,44 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(dir.0.join("repo/work")).unwrap(), "done");
     }
 
-    #[test]
-    fn keeping_one_of_two_attempts_brings_it_in_and_shelves_the_other() {
-        let dir = TestDir::new();
+    fn two_attempts(dir: &TestDir) -> (Arc<Core>, std::path::PathBuf, [String; 2], [String; 2]) {
         let repo = dir.0.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git_in(&repo, &["init", "-q"]);
         git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
         let core = Core::new(Store::open(dir.0.clone()), || {});
         let project = core.open_project(repo.to_str().unwrap());
-        let [winner, loser] = core.new_pair(&project, [(Provider::Claude, "default", "high"), (Provider::Codex, "default", "low")]);
-        let attempt = |id: &str, name: &str, text: &str| {
+        let ids = core.new_pair(&project, [(Provider::Claude, "default", "high"), (Provider::Codex, "default", "low")]);
+        let paths = [(&ids[0], "fox-1", "winner"), (&ids[1], "owl-1", "loser")].map(|(id, name, text)| {
             let (path, _) = crate::git::add_worktree(repo.to_str().unwrap(), name).unwrap();
             std::fs::write(Path::new(&path).join("work"), text).unwrap();
             core.edit(id, |t| (t.cwd, t.worktree_pending) = (Some(path.clone()), false));
             path
-        };
-        let kept = attempt(&winner, "fox-1", "winner");
-        let other = attempt(&loser, "owl-1", "loser");
+        });
+        (core, repo, ids, paths)
+    }
+
+    #[test]
+    fn keeping_one_of_two_attempts_brings_it_in_and_shelves_the_other() {
+        let dir = TestDir::new();
+        let (core, repo, [winner, loser], [kept, other]) = two_attempts(&dir);
 
         std::fs::write(repo.join("work"), "mine").unwrap();
         assert_eq!(core.keep(&winner), Ok((crate::git::Brought::Conflicts(vec!["work".into()]), None)));
         assert!(Path::new(&other).exists() && !core.lock().thread(&loser).unwrap().archived);
         std::fs::remove_file(repo.join("work")).unwrap();
 
+        core.edit(&loser, |t| t.status = Status::Running);
+        let provider = {
+            let (core, loser) = (core.clone(), loser.clone());
+            std::thread::spawn(move || {
+                if core.wait_until(Duration::from_secs(20), |st| st.thread(&loser).is_some_and(|t| t.status == Status::Stopping)) {
+                    core.turn_done(&loser, None);
+                }
+            })
+        };
         assert_eq!(core.keep(&winner), Ok((crate::git::Brought::Files(1), None)));
+        provider.join().unwrap();
         assert_eq!(std::fs::read_to_string(repo.join("work")).unwrap(), "winner");
         assert!(Path::new(&kept).exists() && !Path::new(&other).exists());
         {
@@ -3996,6 +4034,33 @@ pub(crate) mod tests {
         }
         core.restore_thread_worktree(&loser).unwrap();
         assert_eq!(std::fs::read_to_string(Path::new(&other).join("work")).unwrap(), "loser");
+    }
+
+    #[test]
+    fn keeping_leaves_a_folder_another_thread_still_uses() {
+        let dir = TestDir::new();
+        let (core, _, [winner, loser], [_, other]) = two_attempts(&dir);
+        core.side_thread(&loser, "why?").unwrap();
+        assert_eq!(core.keep(&winner), Ok((crate::git::Brought::Files(1), Some("another thread is using it".into()))));
+        assert_eq!(std::fs::read_to_string(Path::new(&other).join("work")).unwrap(), "loser");
+    }
+
+    #[test]
+    fn a_new_attempt_gets_its_worktree_when_launched() {
+        let dir = TestDir::new();
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let core = dir.core();
+        let stub = dir.file("claude-stub", b"#!/bin/sh\nexit 1\n");
+        std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        core.update(|st| st.settings.claude.path = stub.clone());
+        let project = core.open_project(repo.to_str().unwrap());
+        let [first, _] = core.new_pair(&project, [(Provider::Claude, "default", "high"), (Provider::Claude, "default", "low")]);
+        core.send(&first, "go");
+        assert!(core.wait_until(Duration::from_secs(20), |st| st.thread(&first).is_some_and(|t| t.cwd.is_some())));
+        core.cancel(&first);
     }
 
     #[test]

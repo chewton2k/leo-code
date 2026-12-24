@@ -472,6 +472,10 @@ impl App {
         if !self.provider_enabled() {
             return;
         }
+        if self.thread.is_none() && self.second.is_some() && self.uncommitted.blocked() {
+            self.toast("Try two can't run in this folder. Turn it off to send.");
+            return;
+        }
         let images = composer::take_images(self.draft_key());
         if let Some(second) = self.second.clone().filter(|_| self.thread.is_none()) {
             self.send_both(&project, second, &text, images);

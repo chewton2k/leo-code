@@ -3,6 +3,7 @@ use crate::git::Brought;
 
 const UNCOMMITTED_REFRESH: Duration = Duration::from_secs(5);
 const CHANGES_REFRESH: Duration = Duration::from_secs(2);
+const IDLE_CHANGES_REFRESH: Duration = Duration::from_secs(10);
 
 type Loaded = HashMap<String, Result<Vec<FileChange>, String>>;
 type Picked = (String, String);
@@ -30,6 +31,7 @@ enum Done {
 }
 
 pub(super) struct Keeping {
+    pair: String,
     winner: String,
     done: Job<Done>,
 }
@@ -43,6 +45,10 @@ pub(super) struct Uncommitted {
 }
 
 impl Uncommitted {
+    pub(super) fn blocked(&self) -> bool {
+        matches!(self.count, Some(Err(_)))
+    }
+
     pub(super) fn warning(&mut self, ctx: &egui::Context, project: &str) -> Option<String> {
         if self.project != project {
             *self = Uncommitted { project: project.into(), ..Default::default() };
@@ -58,7 +64,7 @@ impl Uncommitted {
         match self.count.as_ref()? {
             Ok(0) => None,
             Ok(n) => Some(format!("{n} uncommitted file{} won't be in either copy. Both start from your last commit.", plural(*n))),
-            Err(error) => Some(format!("Try two needs a Git repository: {error}")),
+            Err(error) => Some(format!("Try two can't run here: {error}")),
         }
     }
 }
@@ -112,7 +118,13 @@ fn attempts(st: &State, pair: &str) -> Vec<Attempt> {
     st.threads.iter().filter(|t| !t.archived && t.pair.as_deref() == Some(pair)).map(|t| {
         let (status, color) = status(t);
         let say = match &t.final_text {
-            Some(text) if !t.busy() => text.chars().take(400).collect(),
+            Some(text) if !t.busy() => {
+                let mut start: String = text.chars().take(400).collect();
+                if start.len() < text.len() {
+                    start.push('…');
+                }
+                start
+            }
             _ => agents::activity(t),
         };
         let dirs = t.cwd.clone().filter(|_| !t.worktree_pending).and_then(|cwd| Some((st.project(&t.project)?.path.clone(), cwd)));
@@ -179,8 +191,8 @@ fn attempt_card(ui: &mut Ui, a: &Attempt, changes: Option<&Result<Vec<FileChange
             }
         });
         ui.horizontal_wrapped(|ui| {
-            let ready = !a.busy && !keeping && !files.is_empty();
-            let why = if a.busy { "Wait for the agent to finish" } else if keeping { "Working on it" } else { "No changes to keep" };
+            let ready = !a.busy && !keeping && matches!(changes, Some(Ok(_)));
+            let why = if a.busy { "Wait for the agent to finish" } else if keeping { "Working on it" } else { "Its changes haven't loaded" };
             if ui.add_enabled(ready, primary_button("Keep this one")).on_disabled_hover_text(why).clicked() {
                 *action = Some(Action::Ask(a.id.clone()));
             }
@@ -226,41 +238,42 @@ impl App {
         }
     }
 
-    fn start_keep(&mut self, ctx: &egui::Context, winner: String, resolve: bool) {
+    fn start_keep(&mut self, ctx: &egui::Context, pair: String, winner: String, resolve: bool) {
         if self.keeping.is_some() {
             return;
         }
         let (core, id) = (self.core.clone(), winner.clone());
         let done = spawn_job(ctx, move || if resolve { Done::Resolved(core.resolve_bring(&id)) } else { Done::Kept(core.keep(&id)) });
-        self.keeping = Some(Keeping { winner, done });
+        self.keeping = Some(Keeping { pair, winner, done });
     }
 
     pub(super) fn poll_keep(&mut self) {
         let Some(keeping) = &self.keeping else { return };
         let Some(done) = finished(&keeping.done) else { return };
         let winner = keeping.winner.clone();
+        let watching = !self.show_agents && !self.show_settings && self.compare.as_ref().is_some_and(|c| c.pair == keeping.pair);
         self.keeping = None;
         let project = self.core.lock().thread(&winner).map(|t| t.project.clone());
         match done {
             Done::Kept(Ok((Brought::Files(n), kept_folder))) => {
                 self.toast(match n {
-                    0 => "Your folder already has these changes".to_string(),
+                    0 => "No changes to add to your folder".to_string(),
                     n => format!("Added changes to {n} file{} in your folder, uncommitted", plural(n)),
                 });
                 if let Some(why) = kept_folder {
                     self.toast(format!("The other attempt's folder was kept: {why}"));
                 }
-                self.compare = None;
-                if let Some(project) = project {
+                if let Some(project) = project.filter(|_| watching) {
+                    self.compare = None;
                     self.open_thread(project, winner);
                 }
             }
-            Done::Kept(Ok((Brought::Conflicts(files), _))) => match &mut self.compare {
+            Done::Kept(Ok((Brought::Conflicts(files), _))) => match self.compare.as_mut().filter(|_| watching) {
                 Some(compare) => compare.conflicts = Some((winner, files)),
                 None => self.toast(format!("Nothing was changed: {} conflict with your edits", files.join(", "))),
             },
             Done::Resolved(Ok(true)) => {
-                if let Some(project) = project {
+                if let Some(project) = project.filter(|_| watching) {
                     self.open_thread(project, winner);
                 }
             }
@@ -277,7 +290,8 @@ impl App {
         if !focused || compare.loading.is_some() || self.keeping.is_some() {
             return;
         }
-        if let Some(wait) = compare.loaded_at.and_then(|at| CHANGES_REFRESH.checked_sub(at.elapsed())) {
+        let every = if attempts.iter().any(|a| a.busy) { CHANGES_REFRESH } else { IDLE_CHANGES_REFRESH };
+        if let Some(wait) = compare.loaded_at.and_then(|at| every.checked_sub(at.elapsed())) {
             ctx.request_repaint_after(wait);
             return;
         }
@@ -298,7 +312,8 @@ impl App {
             ui.ctx().request_repaint();
             return;
         }
-        for a in &attempts {
+        let focused = ui.input(|i| i.focused);
+        for a in attempts.iter().filter(|a| focused && !a.busy) {
             self.seen_turn.insert(a.id.clone(), a.turn);
         }
         self.load_changes(ui.ctx(), &mut compare, &attempts);
@@ -337,7 +352,11 @@ impl App {
                     ui.add_space(12.0);
                     let name = format!("{} · {}", a.model, file.path);
                     ui.add(egui::Label::new(RichText::new(name).font(mono(12.0)).color(p().faint)).truncate());
-                    changes::file_diff(ui, file, egui::Id::new(("compare-diff", id)), false);
+                    if file.lines.is_empty() {
+                        ui.label(RichText::new("No text diff to show: the file is binary, empty or the diff is too large.").color(p().muted));
+                    } else {
+                        changes::file_diff(ui, file, egui::Id::new(("compare-diff", id)), false);
+                    }
                 }
             });
         });
@@ -387,10 +406,11 @@ impl App {
             compare.asking = Some(id.clone());
             ui.ctx().request_repaint();
         }
+        let pair = compare.pair.clone();
         self.compare = Some(compare);
         match action {
-            Some(Action::Keep(id)) => self.start_keep(ui.ctx(), id, false),
-            Some(Action::Resolve(id)) => self.start_keep(ui.ctx(), id, true),
+            Some(Action::Keep(id)) => self.start_keep(ui.ctx(), pair, id, false),
+            Some(Action::Resolve(id)) => self.start_keep(ui.ctx(), pair, id, true),
             Some(Action::Stop(id)) => self.core.stop(&id),
             Some(Action::Open(project, id)) => self.open_thread(project, id),
             Some(Action::Pick(_) | Action::Ask(_)) | None => {}

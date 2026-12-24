@@ -747,7 +747,7 @@ fn delegate(
             }
             // Isolated workers cannot collide with a shared-tree one, so only shared-tree siblings count.
             let siblings: Vec<(String, String)> =
-                st.children(parent).filter(|c| c.busy() && c.cwd.is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
+                st.children(parent).filter(|c| c.busy() && st.own_worktree(c).is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
             let busy_models: Vec<_> = st.children(parent).filter(|c| st.settings.task_routing && c.busy()).map(|c| (c.provider, c.model.clone())).collect();
             let fixed = !st.settings.task_routing;
             if fixed && !st.settings.prefs(p.provider).enabled {
@@ -810,10 +810,11 @@ fn delegate(
         };
         let overlap = if isolate || found.is_empty() { vec![] } else { predict_overlap(&named, &found, &others) };
         let child = core.new_thread(&project, prov, &model, Some(parent));
+        let shared = core.lock().thread(parent).and_then(|p| p.cwd.clone());
         core.edit(&child, |t| {
             t.effort = if fixed { lead_effort } else { Some(effort.into()) };
             t.tier = (!fixed).then(|| tier.into());
-            t.cwd = worktree.take().map(|(path, _)| path);
+            t.cwd = worktree.take().map(|(path, _)| path).or(shared);
             t.scout = scout;
             t.harness.task = task.to_string();
         });
@@ -930,7 +931,7 @@ fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
         out["spike"] = t.harness.spiked.into();
     }
     // An isolated worker's worktree directory is named after its branch.
-    if let Some(name) = t.cwd.as_deref().and_then(|c| std::path::Path::new(c).file_name()) {
+    if let Some(name) = st.own_worktree(t).and_then(|c| std::path::Path::new(c).file_name()) {
         out["branch"] = format!("leo/{}", name.to_string_lossy()).into();
     }
     if let Some(v) = json.then(|| t.final_text.as_deref().and_then(parse_json)).flatten() {
@@ -1933,6 +1934,20 @@ mod tests {
         let child = st.thread(&id).unwrap();
         assert_eq!(child.parent.as_deref(), Some(lead.as_str()));
         assert!(std::path::Path::new(child.cwd.as_ref().unwrap()).join("src/lib.rs").is_file());
+    }
+
+    #[test]
+    fn a_shared_worker_of_a_worktree_lead_works_in_the_leads_worktree() {
+        let (c, dir) = core();
+        let repo = repo(&[("src/lib.rs", "pub fn build_index() {}\n")]);
+        let lead = lead_in(&c, &repo);
+        let (tree, _) = crate::git::add_worktree(repo.0.to_str().unwrap(), "fox-1").unwrap();
+        c.edit(&lead, |t| t.cwd = Some(tree.clone()));
+        assert!(c.mcp.set(Endpoint { port: 0, tokens: Mutex::default(), coordination: Arc::default(), dir: dir.0.join("mcp") }).is_ok());
+        let code = format!("return leo.delegate({{task: '{TASK}'}})");
+        let id = run_with(&c, &lead, &code, RUN_LIMIT, |_: &Arc<Core>, _: &str, _: TurnStart| {}).unwrap();
+        assert_eq!(c.lock().thread(&id).unwrap().cwd.as_deref(), Some(tree.as_str()));
+        assert_eq!(run(&c, &lead, &format!("return leo.status('{id}').branch === undefined")).unwrap(), "true");
     }
 
     #[test]

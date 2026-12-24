@@ -787,6 +787,10 @@ impl State {
     pub fn thread(&self, id: &str) -> Option<&Thread> {
         self.threads.iter().find(|t| t.id == id)
     }
+    pub fn own_worktree<'a>(&self, t: &'a Thread) -> Option<&'a str> {
+        let parent = t.parent.as_deref().and_then(|id| self.thread(id));
+        t.cwd.as_deref().filter(|cwd| parent.is_none_or(|p| p.cwd.as_deref() != Some(*cwd)))
+    }
     pub fn partner(&self, thread: &str) -> Option<&Thread> {
         let pair = self.thread(thread)?.pair.as_deref()?;
         self.threads.iter().find(|t| t.id != thread && t.pair.as_deref() == Some(pair))

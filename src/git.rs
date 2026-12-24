@@ -776,6 +776,10 @@ pub fn redo(cwd: &str, key: &str, expected: &str) -> Result<(usize, String, Stri
 }
 
 pub fn uncommitted_count(cwd: &str) -> Result<usize, String> {
+    if !git_timed(cwd, &["rev-parse", "--show-prefix"], READ_TIMEOUT)?.trim().is_empty() {
+        return Err("the project folder is not the top of its Git repository".into());
+    }
+    git_timed(cwd, &["rev-parse", "-q", "--verify", "HEAD"], READ_TIMEOUT).map_err(|_| "the repository has no commits yet")?;
     git_timed(cwd, &["status", "--porcelain", "--untracked-files=all"], READ_TIMEOUT).map(|s| s.lines().count())
 }
 
@@ -784,8 +788,20 @@ pub fn worktree_changes(repo: &str, path: &str) -> Result<Vec<FileChange>, Strin
     let head = git_timed(path, &["rev-parse", "HEAD"], left(deadline))?;
     let base = git_timed(repo, &["merge-base", "HEAD", head.trim()], left(deadline))?;
     let tree = snapshot(path, left(deadline))?;
-    let args = ["diff", "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base.trim(), tree.as_str()];
-    git_timed(path, &args, left(deadline)).map(|diff| parse_diff(&diff))
+    let base = base.trim();
+    let counts = git_timed(path, &["diff", "--no-renames", "--numstat", "-z", base, &tree], left(deadline))?;
+    let args = ["diff", "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, &tree];
+    let patch = git_timed(path, &args, left(deadline))?;
+    let mut shown: HashMap<_, _> = parse_diff(&patch).into_iter().map(|f| (f.path.clone(), f)).collect();
+    Ok(counts.split_terminator('\0').filter_map(|record| {
+        let mut fields = record.splitn(3, '\t');
+        let added = fields.next()?.parse::<usize>().unwrap_or(0);
+        let removed = fields.next()?.parse::<usize>().unwrap_or(0);
+        let file = fields.next()?;
+        let whole = shown.remove(file).filter(|f| f.added == added && f.removed == removed);
+        let (lines, nums) = whole.map_or_else(Default::default, |f| (f.lines, f.nums));
+        Some(FileChange { status: 'M', path: file.to_string(), renamed_from: None, added, removed, lines, nums })
+    }).collect())
 }
 
 pub(crate) fn commit_worktree(repo: &str, path: &str) -> Result<String, String> {
@@ -812,7 +828,13 @@ pub(crate) fn commit_worktree(repo: &str, path: &str) -> Result<String, String> 
 }
 
 pub(crate) fn remove_saved_worktree(repo: &str, path: &str) -> Result<(), String> {
-    git(repo, &["worktree", "remove", "--", path]).map(drop)
+    let Err(error) = git(repo, &["worktree", "remove", "--", path]) else { return Ok(()) };
+    if worktree_git_dir(repo, path).is_ok() {
+        return Err(error);
+    }
+    let aside = format!("{path}-leftover");
+    std::fs::rename(path, &aside).map_err(|e| format!("{error}; {e}"))?;
+    Err(format!("{error}. What was left is in {aside}"))
 }
 
 #[derive(Debug, PartialEq)]
@@ -1023,12 +1045,27 @@ mod tests {
         let counts: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.added, f.removed)).collect();
         assert_eq!(counts, [("a.txt", 1, 1), ("new.txt", 1, 0)]);
         assert_eq!(uncommitted_count(&tree), Ok(1));
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        assert!(uncommitted_count(dir.join("sub").to_str().unwrap()).unwrap_err().contains("top of its Git repository"));
+
+        std::fs::write(Path::new(&tree).join("big.txt"), "x\n".repeat(700_000)).unwrap();
+        std::fs::write(Path::new(&tree).join("z.txt"), "z\n").unwrap();
+        let files = worktree_changes(root, &tree).unwrap();
+        let cut: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.added, f.lines.is_empty())).collect();
+        assert_eq!(cut, [("a.txt", 1, false), ("big.txt", 700_000, true), ("new.txt", 1, true), ("z.txt", 1, true)]);
+        for name in ["big.txt", "z.txt"] {
+            std::fs::remove_file(Path::new(&tree).join(name)).unwrap();
+        }
 
         let head = commit_worktree(root, &tree).unwrap();
         remove_saved_worktree(root, &tree).unwrap();
         assert!(!Path::new(&tree).exists());
         restore_worktree(root, &tree, &head).unwrap();
         assert_eq!(std::fs::read_to_string(Path::new(&tree).join("new.txt")).unwrap(), "added\n");
+
+        std::fs::remove_dir_all(dir.join(".git/worktrees/fox-1")).unwrap();
+        assert!(remove_saved_worktree(root, &tree).unwrap_err().contains("fox-1-leftover"));
+        restore_worktree(root, &tree, &head).unwrap();
 
         std::fs::create_dir(Path::new(&tree).join("nested")).unwrap();
         git(Path::new(&tree).join("nested").to_str().unwrap(), &["init", "-q", "--template="]).unwrap();

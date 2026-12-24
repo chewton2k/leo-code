@@ -637,7 +637,9 @@ impl App {
                 ui.add_enabled(false, primary_button("Send")).on_disabled_hover_text("Loading this thread…");
             } else {
                 let label = if t.is_none() && self.second.is_some() { "Send to both" } else { "Send" };
-                if !has_draft {
+                if t.is_none() && self.second.is_some() && self.uncommitted.blocked() {
+                    ui.add_enabled(false, primary_button(label)).on_disabled_hover_text("Try two can't run in this folder");
+                } else if !has_draft {
                     ui.add_enabled(false, primary_button(label)).on_disabled_hover_text("Write a message to send");
                 } else if ui.add(primary_button(label)).clicked() {
                     self.send();
@@ -726,12 +728,19 @@ impl App {
     fn default_second(&self) -> (Provider, String, String) {
         let st = self.core.lock();
         let provider = Provider::ALL.into_iter().find(|&p| p != self.provider && st.settings.prefs(p).enabled).unwrap_or(self.provider);
-        let model = match provider {
-            Provider::Claude => CLAUDE_MODELS[0].0.into(),
-            Provider::Codex => st.codex_models.first().map_or_else(|| "default".into(), |m| m.0.clone()),
-            Provider::Agy => st.agy_models.first().map_or_else(|| AGY_MODELS[0].0.into(), |m| m.0.clone()),
+        let prefs = st.settings.prefs(provider);
+        let listed: Vec<String> = match provider {
+            Provider::Claude => CLAUDE_MODELS.iter().map(|m| m.0.into()).collect(),
+            Provider::Codex => st.codex_models.iter().map(|m| m.0.clone()).collect(),
+            Provider::Agy if st.agy_models.is_empty() => AGY_MODELS.iter().map(|m| m.0.into()).collect(),
+            Provider::Agy => st.agy_models.iter().map(|m| m.0.clone()).collect(),
         };
-        (provider, model, self.effort.clone())
+        let model = std::iter::once(prefs.model.clone())
+            .chain(listed)
+            .find(|m| !m.is_empty() && *m != self.model)
+            .unwrap_or_else(|| "default".into());
+        let effort = if prefs.effort.is_empty() { self.effort.clone() } else { prefs.effort.clone() };
+        (provider, model, effort)
     }
 
     fn second_row(&mut self, ui: &mut Ui) {
