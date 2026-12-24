@@ -616,6 +616,8 @@ pub struct State {
     pub notice: Option<String>,
     #[serde(skip)]
     pub proposals: Vec<(String, Captain)>,
+    #[serde(skip)]
+    pub settling: std::collections::HashSet<String>,
 }
 
 /// Appended to both providers' instructions while short replies are on.
@@ -881,13 +883,29 @@ impl State {
         }
         let real = |path: std::path::PathBuf| path.canonicalize().unwrap_or(path);
         let own = real(thread_dir(self, t).into());
-        let projects = self.projects.iter().filter(|p| p.id != t.project).map(|p| std::path::PathBuf::from(&p.path));
-        let homes = std::fs::read_dir(data.with_extension("captains")).into_iter().flatten().flatten().map(|e| e.path());
-        let user = std::env::var_os("HOME").map(std::path::PathBuf::from).into_iter()
-            .flat_map(|home| [".codex/sessions", ".codex/history.jsonl", ".claude/history.jsonl"].map(|name| home.join(name)));
+        let mut keep = vec![own.clone()];
+        if let Some(p) = self.project(&t.project) {
+            keep.push(real(p.path.clone().into()));
+            keep.extend(git_common_dir(&own).map(real));
+        }
+        let projects: Vec<_> = self.projects.iter().filter(|p| p.id != t.project).map(|p| real(p.path.clone().into())).collect();
+        let homes: Vec<_> = std::fs::read_dir(data.with_extension("captains")).into_iter().flatten().flatten().map(|e| real(e.path())).collect();
+        let user = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let history = user.iter().flat_map(|home| {
+            [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl"].map(|name| home.join(name))
+        });
+        let transcripts = user.iter().flat_map(|home| {
+            let others: Vec<String> = projects.iter().chain(&homes).filter(|p| !keep.contains(p)).map(|p| transcript_slug(p)).collect();
+            let mine: Vec<String> = keep.iter().map(|p| transcript_slug(p)).collect();
+            std::fs::read_dir(home.join(".claude/projects")).into_iter().flatten().flatten().filter(move |entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let of = |slugs: &[String]| slugs.iter().any(|s| name == *s || name.strip_prefix(s.as_str()).is_some_and(|rest| rest.starts_with('-')));
+                of(&others) && !mine.contains(&name)
+            }).map(|entry| entry.path())
+        });
         let mut walls = vec![];
-        for wall in projects.chain([data.to_path_buf()]).chain(homes).chain(user).map(real) {
-            carve(wall, &own, &mut walls);
+        for wall in projects.iter().chain(&homes).cloned().chain([data.to_path_buf()]).chain(history).chain(transcripts).map(real) {
+            carve(wall, &keep, &mut walls);
         }
         walls.sort();
         walls.dedup();
@@ -900,7 +918,8 @@ impl State {
         self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id) || t.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(id)))
     }
     pub fn working(&self, id: &str) -> bool {
-        self.thread(id).is_some_and(Thread::busy) || self.descendants(id).iter().any(|d| self.thread(d).is_some_and(Thread::busy))
+        let mut all = std::iter::once(id.to_string()).chain(self.descendants(id));
+        all.any(|t| self.settling.contains(&t) || self.thread(&t).is_some_and(Thread::busy))
     }
     pub fn descendants(&self, id: &str) -> Vec<String> {
         let mut out = vec![];
@@ -914,15 +933,32 @@ impl State {
     }
 }
 
-fn carve(wall: std::path::PathBuf, own: &std::path::Path, walls: &mut Vec<std::path::PathBuf>) {
-    if wall == own {
-    } else if !own.starts_with(&wall) {
+fn carve(wall: std::path::PathBuf, keep: &[std::path::PathBuf], walls: &mut Vec<std::path::PathBuf>) {
+    if keep.contains(&wall) {
+    } else if !keep.iter().any(|k| k.starts_with(&wall)) {
         walls.push(wall);
     } else {
         for entry in std::fs::read_dir(&wall).into_iter().flatten().flatten() {
-            carve(entry.path(), own, walls);
+            carve(entry.path(), keep, walls);
         }
     }
+}
+
+fn git_common_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let git = dir.ancestors().map(|a| a.join(".git")).find(|g| g.exists())?;
+    if git.is_dir() {
+        return Some(git);
+    }
+    let link = std::fs::read_to_string(&git).ok()?;
+    let at = git.parent()?.join(link.strip_prefix("gitdir:")?.trim());
+    Some(match std::fs::read_to_string(at.join("commondir")) {
+        Ok(common) => at.join(common.trim()),
+        Err(_) => at,
+    })
+}
+
+fn transcript_slug(path: &std::path::Path) -> String {
+    path.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
 /// Only animals egui's bundled emoji font can draw (it stops at Unicode 6/7).

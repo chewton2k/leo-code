@@ -2772,7 +2772,7 @@ mod tests {
         c.edit(&home, |t| t.status = Status::Running);
         c.edit(&worker, |t| t.status = Status::Running);
         c.edit(&hand, |t| (t.status, t.final_text) = (Status::Idle, Some("tests pass".into())));
-        assert!(c.wake_lead(&hand).is_none() && c.wake_jobs(&home).is_none());
+        assert!(c.wake_jobs(&home).is_none(), "the captain is mid-turn");
         c.edit(&home, |t| t.status = Status::Idle);
         assert!(c.wake_jobs(&home).is_none(), "the job's crew is still working");
         c.edit(&worker, |t| t.status = Status::Idle);
@@ -2783,6 +2783,23 @@ mod tests {
         c.edit(&home, |t| t.status = Status::Idle);
         let asked = c.lock().thread(&home).unwrap().items.iter().find(|i| i.kind == Kind::User).unwrap().id.clone();
         assert!(c.fork(&home, &asked).is_none());
+
+        c.edit(&home, |t| (t.status, t.harness.jobs) = (Status::Idle, vec![hand.clone()]));
+        c.edit(&hand, |t| t.status = Status::Idle);
+        c.edit(&worker, |t| t.status = Status::Running);
+        let mut publishes = c.lock().thread(&home).unwrap().captain.clone().unwrap();
+        publishes.push = true;
+        c.set_captain(&home, publishes);
+        assert!(c.lock().thread(&hand).unwrap().ask_push, "a job waiting on its crew keeps its approval rule");
+        assert!(c.wakes(&hand).is_empty(), "the job stopped on its own but its crew still works");
+        c.edit(&worker, |t| t.status = Status::Idle);
+        c.update(|st| st.settling.insert(worker.clone()));
+        assert!(c.lock().working(&hand), "a finished worker counts until its lead is resumed");
+        let woken: Vec<String> = c.wakes(&worker).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(woken, std::slice::from_ref(&home));
+        assert!(c.lock().settling.is_empty());
+        c.edit(&home, |t| (t.status, t.harness.jobs) = (Status::Idle, vec!["deleted".into()]));
+        assert!(c.wake_jobs(&home).is_none() && c.lock().thread(&home).unwrap().harness.jobs.is_empty());
 
         let folder = c.lock().thread(&home).unwrap().cwd.clone().unwrap();
         c.delete_anyway(&home);
@@ -2810,6 +2827,23 @@ mod tests {
         assert!(walls.contains(&real(d.0.join("code/other"))), "{walls:?}");
         assert!(!walls.contains(&real(st.project(&outer).unwrap().path.clone().into())), "{walls:?}");
         assert!(!walls.iter().any(|w| real(d.0.join("code/inner")).starts_with(w)), "{walls:?}");
+        drop(st);
+        let open = |path: &str, walls: &[std::path::PathBuf]| !walls.iter().any(|w| real(d.0.join(path)).starts_with(w));
+        std::fs::create_dir_all(d.0.join("code/.git")).unwrap();
+        let st = c.lock();
+        let walls = st.walls(st.thread(&t).unwrap(), c.store.dir());
+        assert!(open("code/.git", &walls), "a project inside a larger repo keeps its git folder: {walls:?}");
+        drop(st);
+        let (git, tree) = (d.0.join("code/inner/.git/worktrees/x"), d.0.join("code/inner/.leo/worktrees/x"));
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", git.display())).unwrap();
+        c.edit(&t, |t| t.cwd = Some(tree.to_string_lossy().into_owned()));
+        let st = c.lock();
+        let walls = st.walls(st.thread(&t).unwrap(), c.store.dir());
+        assert!(open("code/inner/.git", &walls) && open("code/inner/.leo/worktrees/x", &walls), "{walls:?}");
+        assert!(!open("code/other", &walls) && !open("code/.git", &walls), "{walls:?}");
     }
 
     #[test]

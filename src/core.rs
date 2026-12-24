@@ -2000,9 +2000,7 @@ impl Core {
                 false
             });
             if !prepared || !core.set_up_worktree(&id, turn) {
-                if let Some((lead, start)) = core.wake_lead(&id) {
-                    core.launch_turn(&lead, start);
-                }
+                core.wake(&id);
                 return;
             }
             let compact = core.compacting.lock().unwrap().get(&id) == Some(&turn);
@@ -2419,7 +2417,9 @@ impl Core {
         let stopping = self.update(|st| {
             if let Some(t) = st.thread_mut_if(thread, |t| !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty()) {
                 t.harness.awaiting.clear();
-                t.harness.jobs.clear();
+                if !rebuild {
+                    t.harness.jobs.clear();
+                }
             }
             let mut ids = if cascade { st.descendants(thread) } else { vec![] };
             ids.push(thread.to_string());
@@ -2747,6 +2747,9 @@ impl Core {
             if !cancelled.is_empty() {
                 self.store.save_meta(st);
             }
+            if st.thread(thread).is_some_and(|t| t.parent.is_some()) {
+                st.settling.insert(thread.to_string());
+            }
             cancelled
         });
         for (id, provider, turn, pid) in cancelled {
@@ -2756,9 +2759,7 @@ impl Core {
                 self.interrupt(&id, provider, turn);
             }
         }
-        if let Some((lead, start)) = self.wake_lead(thread) {
-            self.launch_turn(&lead, start);
-        }
+        self.wake(thread);
     }
 
     pub fn answer(self: &Arc<Self>, thread: &str, item: &str, allow: bool) {
@@ -2898,12 +2899,39 @@ impl Core {
             });
         }
         if let Some(start) = self.finish_turn(thread, turn, end) {
+            self.unsettle(thread);
             self.launch_turn(thread, start);
         } else if self.lock().thread(thread).is_some_and(|t| t.turn == turn && t.harness.measuring) {
+            self.unsettle(thread);
             self.measure(thread, turn);
-        } else if let Some((lead, start)) = self.wake_lead(thread).or_else(|| self.wake_jobs(thread)) {
-            self.launch_turn(&lead, start);
+        } else {
+            self.wake(thread);
         }
+    }
+
+    fn unsettle(&self, thread: &str) {
+        if self.lock().settling.contains(thread) {
+            self.update(|st| st.settling.remove(thread));
+        }
+    }
+
+    pub(crate) fn wake(self: &Arc<Self>, thread: &str) {
+        for (id, start) in self.wakes(thread) {
+            self.launch_turn(&id, start);
+        }
+    }
+
+    pub(crate) fn wakes(&self, thread: &str) -> Vec<(String, TurnStart)> {
+        let mut woken: Vec<_> = self.wake_lead(thread).into_iter().collect();
+        self.unsettle(thread);
+        let callers: Vec<String> = {
+            let st = self.lock();
+            let chain: Vec<&str> = std::iter::successors(Some(thread), |id| st.thread(id)?.parent.as_deref()).collect();
+            let waits = |t: &&Thread| !t.harness.jobs.is_empty() && (t.id == thread || t.harness.jobs.iter().any(|job| chain.contains(&job.as_str())));
+            st.threads.iter().filter(waits).map(|t| t.id.clone()).collect()
+        };
+        woken.extend(callers.iter().filter_map(|caller| self.wake_jobs(caller)));
+        woken
     }
 
     pub(crate) fn wake_jobs(&self, caller: &str) -> Option<(String, TurnStart)> {
@@ -2922,6 +2950,10 @@ impl Core {
             let report: String = t.harness.jobs.iter().filter_map(|job| st.thread(job)).map(worker_report).collect();
             let t = st.thread_mut(caller)?;
             t.harness.jobs.clear();
+            if report.is_empty() {
+                self.store.save_meta(st);
+                return None;
+            }
             let start = self.auto_turn(t, format!("{JOBS_DONE}{report}"));
             self.save_thread(t);
             self.store.save_meta(st);
@@ -2930,14 +2962,7 @@ impl Core {
     }
 
     pub(crate) fn wake_lead(&self, worker: &str) -> Option<(String, TurnStart)> {
-        let (parent, waiters) = {
-            let st = self.lock();
-            let waiting = |t: &&Thread| t.harness.jobs.iter().any(|j| j == worker);
-            (st.thread(worker)?.parent.clone(), st.threads.iter().filter(waiting).map(|t| t.id.clone()).collect::<Vec<_>>())
-        };
-        let Some(lead) = parent else {
-            return waiters.iter().find_map(|waiter| self.wake_jobs(waiter));
-        };
+        let lead = self.lock().thread(worker)?.parent.clone()?;
         self.ensure_loaded(&lead);
         self.update(|st| {
             let t = st.thread(&lead)?;
@@ -3037,6 +3062,9 @@ impl Core {
         let start = self.update(|st| {
             if !st.thread(thread).is_some_and(|t| t.active_turn(turn)) {
                 return None;
+            }
+            if st.thread(thread).is_some_and(|t| t.parent.is_some()) {
+                st.settling.insert(thread.to_string());
             }
             let settings = st.settings.clone();
             let codex_on = settings.codex.enabled;
@@ -3549,13 +3577,15 @@ fn turn_prompt(t: &Thread, text: &str) -> String {
 
 fn apply_captain(st: &mut State, thread: &str, captain: Captain) {
     for id in st.descendants(thread) {
+        let working = st.working(&id);
         if let Some(worker) = st.thread_mut(&id) {
-            worker.ask_push = !captain.push || worker.busy() && worker.ask_push;
+            worker.ask_push = !captain.push || working && worker.ask_push;
         }
     }
+    let working = st.working(thread);
     let Some(t) = st.thread_mut(thread) else { return };
     t.title = captain.name.clone();
-    t.ask_push = !captain.push || t.busy() && t.ask_push;
+    t.ask_push = !captain.push || working && t.ask_push;
     if !captain.resume {
         (t.resume_at, t.resume_text) = (None, None);
     }
