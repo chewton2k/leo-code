@@ -108,6 +108,7 @@ pub(super) enum ImagePreview {
 }
 
 const FILE_CAP: u64 = 50 * 1024 * 1024;
+const MODEL_MENU_HEIGHT: f32 = 340.0;
 
 pub(super) fn decode_preview(path: &Path, max: u32) -> Option<egui::ColorImage> {
     static DECODING: Mutex<()> = Mutex::new(());
@@ -1059,60 +1060,64 @@ impl App {
         let menu = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
             menu_rows(ui);
             ui.set_min_width(210.0);
-            let mut drawn = false;
-            if claude_enabled {
-                ui.label(RichText::new("Claude").size(12.0).color(p().faint));
-                for (id, name) in CLAUDE_MODELS {
-                    if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Claude, 14.0), *name))).clicked() {
-                        self.provider = Provider::Claude;
-                        self.model = id.to_string();
-                    }
-                }
-                drawn = true;
-            }
-            if codex_enabled {
-                if drawn {
-                    ui.separator();
-                }
-                ui.label(RichText::new("Codex").size(12.0).color(p().faint));
-                if codex.is_empty() {
-                    ui.label(RichText::new("Loading models").color(p().faint));
-                }
-                for (id, name) in &codex {
-                    if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Codex, 14.0), name.as_str()))).clicked()
-                    {
-                        self.provider = Provider::Codex;
-                        self.model = id.clone();
-                    }
-                }
-                drawn = true;
-            }
-            if agy_enabled {
-                if drawn {
-                    ui.separator();
-                }
-                ui.label(RichText::new("Antigravity").size(12.0).color(p().faint));
-                if agy_models.is_empty() {
-                    for (id, name) in AGY_MODELS {
-                        if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Agy, 14.0), *name))).clicked() {
-                            self.provider = Provider::Agy;
+            let height = (ui.ctx().content_rect().height() * 0.5).min(MODEL_MENU_HEIGHT);
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                let mut drawn = false;
+                if claude_enabled {
+                    ui.label(RichText::new("Claude").size(12.0).color(p().faint));
+                    for (id, name) in CLAUDE_MODELS {
+                        if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Claude, 14.0), *name))).clicked() {
+                            self.provider = Provider::Claude;
                             self.model = id.to_string();
                         }
                     }
-                } else {
-                    for (id, name) in &agy_models {
-                        if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Agy, 14.0), name.as_str()))).clicked() {
-                            self.provider = Provider::Agy;
+                    drawn = true;
+                }
+                if codex_enabled {
+                    if drawn {
+                        ui.separator();
+                    }
+                    ui.label(RichText::new("Codex").size(12.0).color(p().faint));
+                    if codex.is_empty() {
+                        ui.label(RichText::new("Loading models").color(p().faint));
+                    }
+                    for (id, name) in &codex {
+                        if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Codex, 14.0), name.as_str()))).clicked()
+                        {
+                            self.provider = Provider::Codex;
                             self.model = id.clone();
                         }
                     }
+                    drawn = true;
                 }
-                drawn = true;
-            }
-            if !drawn {
-                ui.label(RichText::new("No providers enabled").color(p().muted));
-            }
+                if agy_enabled {
+                    if drawn {
+                        ui.separator();
+                    }
+                    ui.label(RichText::new("Antigravity").size(12.0).color(p().faint));
+                    if agy_models.is_empty() {
+                        for (id, name) in AGY_MODELS {
+                            if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Agy, 14.0), *name))).clicked() {
+                                self.provider = Provider::Agy;
+                                self.model = id.to_string();
+                            }
+                        }
+                    } else {
+                        for (id, name) in &agy_models {
+                            if ui.add(egui::Button::selectable(self.model == *id, (provider_logo(Provider::Agy, 14.0), name.as_str()))).clicked() {
+                                self.provider = Provider::Agy;
+                                self.model = id.clone();
+                            }
+                        }
+                    }
+                    drawn = true;
+                }
+                if !drawn {
+                    ui.label(RichText::new("No providers enabled").color(p().muted));
+                }
+            });
         });
+        self.hot.insert("model-chip", menu.0.rect);
         if menu.0.on_hover_text(label).clicked() {
             if codex_enabled {
                 crate::codex::load_models(&self.core);

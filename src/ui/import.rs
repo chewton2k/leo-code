@@ -283,7 +283,9 @@ impl App {
         let home = std::env::var("HOME").unwrap_or_default();
         let (projects, current): (Vec<Project>, Option<String>) = {
             let st = self.core.lock();
-            (st.projects.iter().filter(|p| !p.archived).cloned().collect(), self.project.clone())
+            let mut stored = st.projects.clone();
+            stored.sort_by_key(|p| p.archived);
+            (stored, self.project.clone())
         };
         let needle = import.query.trim().to_lowercase();
         let mut choices: Vec<Choice> = Vec::new();
@@ -460,7 +462,7 @@ impl App {
                                             ui.spacing_mut().item_spacing.y = 1.0;
                                             ui.add_space(5.0);
                                             ui.add(egui::Label::new(RichText::new(&project.name).color(p().text)).truncate());
-                                            let here = if current.as_ref() == Some(id) { "Current · " } else { "" };
+                                            let here = if current.as_ref() == Some(id) { "Current · " } else if project.archived { "Closed · " } else { "" };
                                             ui.add(egui::Label::new(RichText::new(format!("{here}{}", tilde(&project.path, &home))).size(12.0).color(p().faint)).truncate());
                                         });
                                     });
@@ -571,6 +573,7 @@ impl App {
                     import.show(step, query);
                 }
                 Choice::Project(id) => {
+                    self.core.set_project_archived(&id, false);
                     self.select_project(id);
                     return;
                 }

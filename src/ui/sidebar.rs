@@ -5,7 +5,7 @@ const RENAME: &str = "sidebar-rename";
 pub(super) const DELETE: &str = "sidebar-delete";
 const COLLAPSED: &str = "sidebar-collapsed";
 const PROJECT_RENAME: &str = "sidebar-project-rename";
-const REMOVE: &str = "sidebar-remove-project";
+pub(super) const REMOVE: &str = "sidebar-remove-project";
 pub(super) const SETUP: &str = "sidebar-project-setup";
 pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
 
@@ -113,6 +113,30 @@ impl App {
             ctx.data_mut(|data| data.remove::<(String, String)>(id));
         } else {
             ctx.data_mut(|data| data.insert_temp(id, (project, command)));
+        }
+    }
+
+    pub(super) fn removal_modal(&mut self, ctx: &egui::Context) {
+        let id = egui::Id::new(REMOVE);
+        let Some(project) = ctx.data(|data| data.get_temp::<String>(id)) else { return };
+        let found = {
+            let st = self.core.lock();
+            st.project(&project).map(|p| (p.name.clone(), st.threads.iter().filter(|t| t.project == project).count()))
+        };
+        let Some((name, count)) = found else {
+            ctx.data_mut(|data| data.remove::<String>(id));
+            ctx.data_mut(|data| data.remove::<Phase>(id.with("phase")));
+            return self.forget(Some(&project));
+        };
+        let (core, pid) = (self.core.clone(), project.clone());
+        let run: Run = Arc::new(move |anyway| if anyway { core.remove_project_anyway(&pid); Ok(()) } else { core.remove_project(&pid) });
+        let history = if count == 1 { "Its thread and history".into() } else { format!("Its {count} threads and their history") };
+        let text = format!("Remove “{name}” from leo? {history} will be deleted from leo. The folder on disk is not touched.");
+        if let Some(done) = guarded_modal(ctx, id, &text, "Remove", run) {
+            ctx.data_mut(|data| data.remove::<String>(id));
+            if done {
+                self.forget(Some(&project));
+            }
         }
     }
 
@@ -357,26 +381,6 @@ impl App {
                         ui.data_mut(|data| data.remove::<String>(delete_id));
                         ui.data_mut(|data| data.remove::<Phase>(delete_id.with("phase")));
                         self.forget(None);
-                    }
-                }
-                let remove_id = egui::Id::new(REMOVE);
-                if let Some(id) = ui.data(|data| data.get_temp::<String>(remove_id)) {
-                    if let Some(proj) = projects.iter().find(|proj| proj.id == id) {
-                        let count = threads.iter().filter(|t| t.project == id).count();
-                        let (core, pid) = (self.core.clone(), id.clone());
-                        let run: Run = Arc::new(move |anyway| if anyway { core.remove_project_anyway(&pid); Ok(()) } else { core.remove_project(&pid) });
-                        let history = if count == 1 { "Its thread and history".into() } else { format!("Its {count} threads and their history") };
-                        let text = format!("Remove “{}” from leo? {history} will be deleted from leo. The folder on disk is not touched.", proj.name);
-                        if let Some(done) = guarded_modal(ui.ctx(), remove_id, &text, "Remove", run) {
-                            ui.data_mut(|data| data.remove::<String>(remove_id));
-                            if done {
-                                self.forget(Some(&id));
-                            }
-                        }
-                    } else {
-                        ui.data_mut(|data| data.remove::<String>(remove_id));
-                        ui.data_mut(|data| data.remove::<Phase>(remove_id.with("phase")));
-                        self.forget(Some(&id));
                     }
                 }
                 // What is left of each plan, always in view, so a spent window is never a surprise.

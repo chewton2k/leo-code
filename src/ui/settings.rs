@@ -753,6 +753,7 @@ impl App {
     fn projects_page(&mut self, ui: &mut Ui) {
         let projects = self.core.lock().projects.clone();
         let (mut add, mut add_at, mut setup_at) = (false, None, None);
+        let (mut remove, mut remove_at) = (None, None);
         section(ui, "", |ui| {
             setting(ui, true, |ui| label_with_note(ui, "Add a project", "Start a new one, open a folder or clone a repository"), |ui| {
                 let button = ui.add(primary_button("Add project"));
@@ -782,6 +783,11 @@ impl App {
                             });
                         },
                         |ui| {
+                            let trash = icon_button(ui, icon::TRASH, "Remove project", false, true);
+                            remove_at.get_or_insert(trash.rect);
+                            if trash.clicked() {
+                                remove = Some(project.id.clone());
+                            }
                             if ui.button("Open").clicked() {
                                 open = Some(project.id.clone());
                             }
@@ -801,7 +807,7 @@ impl App {
                 }
             });
         }
-        for (name, rect) in [("projects-add", add_at), ("projects-setup", setup_at)] {
+        for (name, rect) in [("projects-add", add_at), ("projects-setup", setup_at), ("projects-remove", remove_at)] {
             if let Some(rect) = rect {
                 self.hot.insert(name, rect);
             }
@@ -812,6 +818,9 @@ impl App {
         if let Some(id) = open {
             self.core.set_project_archived(&id, false);
             self.select_project(id);
+        }
+        if let Some(id) = remove {
+            ui.data_mut(|data| data.insert_temp(egui::Id::new(sidebar::REMOVE), id));
         }
         if let Some(setup) = setup {
             self.show_settings = false;
