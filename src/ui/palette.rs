@@ -134,8 +134,8 @@ impl App {
         actions.into_iter().filter(|(_, label, _)| mode == Mode::Commands && subsequence(label, query))
             .map(|(cmd, label, action)| (cmd, label.to_string(), action.map_or_else(String::new, |a| self.keys.label(a))))
             .chain(st.threads.iter().rev().filter(|t| !t.archived).filter_map(|t| {
-                let project = st.project(&t.project).filter(|p| !p.archived)?;
-                let matches = subsequence(&t.title, query) || subsequence(&project.name, query);
+                let (place, false) = st.place(t)? else { return None };
+                let matches = subsequence(&t.title, query) || subsequence(place, query);
                 if !matches && !matches_draft {
                     return None;
                 }
@@ -145,7 +145,7 @@ impl App {
                     !self.drafts.is_empty() && self.drafts.get(&Some(t.id.clone())).is_some_and(|(text, _)| !text.trim().is_empty())
                 });
                 (matches || draft).then(|| {
-                    let detail = if draft { format!("Draft · {}", project.name) } else { project.name.clone() };
+                    let detail = if draft { format!("Draft · {place}") } else { place.to_string() };
                     (Cmd::Thread(t.project.clone(), t.id.clone()), t.title.clone(), detail)
                 })
             }))

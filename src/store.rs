@@ -320,6 +320,20 @@ impl Store {
         Ok(f)
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn captain_home(&self, thread: &str) -> PathBuf {
+        let home = self.dir.with_extension("captains").join(thread);
+        let _ = fs::create_dir_all(&home);
+        home
+    }
+
+    pub fn remove_captain_home(&self, thread: &str) {
+        let _ = fs::remove_dir_all(self.dir.with_extension("captains").join(thread));
+    }
+
     pub fn default_dir() -> PathBuf {
         if let Ok(d) = std::env::var("LEO_DATA_DIR") {
             return PathBuf::from(d);
@@ -1112,6 +1126,7 @@ mod tests {
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
+            walled: false,
             captain: None,
             ask_push: false,
             routed_note: None,

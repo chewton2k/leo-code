@@ -338,6 +338,8 @@ pub struct Harness {
     pub measuring: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub awaiting: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<String>,
 }
 
 impl Harness {
@@ -361,6 +363,7 @@ pub struct Captain {
     pub switch: bool,
     pub resume: bool,
     pub chief: bool,
+    pub home: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -426,6 +429,8 @@ pub struct Thread {
     /// Read-only worker: no edits, shell limited to readers.
     #[serde(default)]
     pub scout: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub walled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captain: Option<Captain>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -559,6 +564,7 @@ impl Thread {
             touched_paths: Vec::new(),
             change_trees: Default::default(),
             scout: self.scout,
+            walled: self.walled,
             captain: self.captain.clone(),
             ask_push: self.ask_push,
             routed_note: self.routed_note.clone(),
@@ -610,6 +616,8 @@ pub struct State {
     pub notice: Option<String>,
     #[serde(skip)]
     pub proposals: Vec<(String, Captain)>,
+    #[serde(skip)]
+    pub settling: std::collections::HashSet<String>,
 }
 
 /// Appended to both providers' instructions while short replies are on.
@@ -862,20 +870,95 @@ impl State {
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
     }
+    pub fn place(&self, t: &Thread) -> Option<(&str, bool)> {
+        match self.project(&t.project) {
+            Some(p) => Some((p.name.as_str(), p.archived)),
+            None => (t.project.is_empty() && t.captain.is_some()).then_some(("Captain", false)),
+        }
+    }
+
+    pub fn walls(&self, t: &Thread, data: &std::path::Path) -> Vec<std::path::PathBuf> {
+        if !t.walled {
+            return vec![];
+        }
+        let real = |path: std::path::PathBuf| path.canonicalize().unwrap_or(path);
+        let own = real(thread_dir(self, t).into());
+        let mut keep = vec![own.clone()];
+        if let Some(p) = self.project(&t.project) {
+            keep.push(real(p.path.clone().into()));
+            keep.extend(git_common_dir(&own).map(real));
+        }
+        let projects: Vec<_> = self.projects.iter().filter(|p| p.id != t.project).map(|p| real(p.path.clone().into())).collect();
+        let homes: Vec<_> = std::fs::read_dir(data.with_extension("captains")).into_iter().flatten().flatten().map(|e| real(e.path())).collect();
+        let user = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let history = user.iter().flat_map(|home| {
+            [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl"].map(|name| home.join(name))
+        });
+        let transcripts = user.iter().flat_map(|home| {
+            let others: Vec<String> = projects.iter().chain(&homes).filter(|p| !keep.contains(p)).map(|p| transcript_slug(p)).collect();
+            let mine: Vec<String> = keep.iter().map(|p| transcript_slug(p)).collect();
+            std::fs::read_dir(home.join(".claude/projects")).into_iter().flatten().flatten().filter(move |entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let of = |slugs: &[String]| slugs.iter().any(|s| name == *s || name.strip_prefix(s.as_str()).is_some_and(|rest| rest.starts_with('-')));
+                of(&others) && !mine.contains(&name)
+            }).map(|entry| entry.path())
+        });
+        let mut walls = vec![];
+        for wall in projects.iter().chain(&homes).cloned().chain([data.to_path_buf()]).chain(history).chain(transcripts).map(real) {
+            carve(wall, &keep, &mut walls);
+        }
+        walls.sort();
+        walls.dedup();
+        walls
+    }
     pub fn children(&self, id: &str) -> impl Iterator<Item = &Thread> {
         self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id))
+    }
+    pub fn crew<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Thread> {
+        self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id) || t.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(id)))
+    }
+    pub fn working(&self, id: &str) -> bool {
+        let mut all = std::iter::once(id.to_string()).chain(self.descendants(id));
+        all.any(|t| self.settling.contains(&t) || self.thread(&t).is_some_and(Thread::busy))
     }
     pub fn descendants(&self, id: &str) -> Vec<String> {
         let mut out = vec![];
         let mut stack = vec![id.to_string()];
         while let Some(cur) = stack.pop() {
-            for c in self.children(&cur) {
-                out.push(c.id.clone());
-                stack.push(c.id.clone());
-            }
+            let found: Vec<String> = self.crew(&cur).map(|c| c.id.clone()).collect();
+            out.extend(found.iter().cloned());
+            stack.extend(found);
         }
         out
     }
+}
+
+fn carve(wall: std::path::PathBuf, keep: &[std::path::PathBuf], walls: &mut Vec<std::path::PathBuf>) {
+    if keep.contains(&wall) {
+    } else if !keep.iter().any(|k| k.starts_with(&wall)) {
+        walls.push(wall);
+    } else {
+        for entry in std::fs::read_dir(&wall).into_iter().flatten().flatten() {
+            carve(entry.path(), keep, walls);
+        }
+    }
+}
+
+fn git_common_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let git = dir.ancestors().map(|a| a.join(".git")).find(|g| g.exists())?;
+    if git.is_dir() {
+        return Some(git);
+    }
+    let link = std::fs::read_to_string(&git).ok()?;
+    let at = git.parent()?.join(link.strip_prefix("gitdir:")?.trim());
+    Some(match std::fs::read_to_string(at.join("commondir")) {
+        Ok(common) => at.join(common.trim()),
+        Err(_) => at,
+    })
+}
+
+fn transcript_slug(path: &std::path::Path) -> String {
+    path.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
 /// Only animals egui's bundled emoji font can draw (it stops at Unicode 6/7).
@@ -1023,6 +1106,7 @@ mod tests {
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
+                walled: false,
                 captain: None,
                 ask_push: false,
                 routed_note: None,
@@ -1076,6 +1160,7 @@ mod tests {
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
+                walled: false,
                 captain: None,
                 ask_push: false,
                 routed_note: None,

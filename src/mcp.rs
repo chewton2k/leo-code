@@ -3,7 +3,7 @@
 //! the program's return value goes back into the agent's context.
 
 use crate::codex::codex_model;
-use crate::core::{CHIEF_PREFIX, Core, TurnStart, transient, usage_spent};
+use crate::core::{Core, JOB_PREFIX, TurnStart, transient, usage_spent};
 use crate::computer;
 use crate::graph;
 use crate::state::*;
@@ -195,10 +195,11 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
             let st = core.lock();
             let t = st.thread(thread);
             let mut tool = tool_definition(&st.settings, t.is_some_and(Thread::is_worker));
-            if t.is_some_and(is_chief)
+            let captain_api = t.and_then(|t| if is_chief(t) { Some(CHIEF_API) } else { is_home(t).then_some(HOME_API) });
+            if let Some(extra) = captain_api
                 && let Some(api) = tool["description"].as_str()
             {
-                tool["description"] = format!("{api}\n\n{CHIEF_API}").into();
+                tool["description"] = format!("{api}\n\n{extra}").into();
             }
             Ok(json!({"tools": [tool]}))
         }
@@ -293,23 +294,62 @@ const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; sta
 // added_lines, removed_lines, added_symbols (same workers): lines changed since HEAD in the touched paths (new files count whole) and the symbol names they gained. Committed work no longer shows.
 "#;
 
-const CHIEF_API: &str = r#"You are the chief captain, so you also have leo.captains. Captains are standing agents, each owning one job in one project; the user sees them and can stop them.
+const CHIEF_API: &str = r#"You are the chief captain, so you also have leo.captains. Captains are standing agents, each with one job; the user sees them and can stop them. A captain with project null works across projects: every task for it runs in its own walled-off copy of the one project you name.
 leo.captains: {
-  list(): { captains: { id: string; name: string; project: string; job: string; status: "idle" | "working" | "needs_user" | "failed"; last: string | null }[]; projects: string[] };
-  /** Give a captain (id or name) a task and get its id back; it queues if the captain is busy. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. */
-  send(id: string, task: string): string;
-  /** Block until that captain is idle, needs the user, or `seconds` pass. */
-  wait(id: string, seconds?: number): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
+  list(): { captains: { id: string; name: string; project: string | null; job: string; status: "idle" | "working" | "needs_user" | "failed"; last: string | null; jobs?: { project: string; status: string; last: string | null }[] }[]; jobs: { project: string; status: string; last: string | null }[]; projects: string[] };
+  /** Give a captain (id, name, or "me" for yourself) a task. project is required when its project is null or it is you, and must be one the user named in their last message. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. */
+  send(id: string, task: string, project?: string): string;
+  /** Block until that captain's task is idle, needs the user, or `seconds` pass. */
+  wait(id: string, seconds?: number, project?: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
   /** Suggest a new captain. Only this call records the suggestion: writing it in your reply does nothing. Nothing is created until the user clicks it in their Captains list. */
-  propose(o: { project: string; name: string; job: string; skills?: string[] }): string;
+  propose(o: { name: string; job: string; skills?: string[] }): string;
+};"#;
+
+const HOME_API: &str = r#"You are a captain's home page, so you also have leo.captains. You have no project files here: every task runs in your own walled-off copy of one project.
+leo.captains: {
+  list(): { jobs: { project: string; status: "idle" | "working" | "needs_user" | "failed"; last: string | null }[]; projects: string[] };
+  /** Run a task in a project. project must be one the user named in their last message; if several are open and they named none, ask. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. */
+  send(id: "me", task: string, project: string): string;
+  /** Block until that task is idle, needs the user, or `seconds` pass. */
+  wait(id: "me", seconds: number, project: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
 };"#;
 
 const CHIEF_SENDS: usize = 8;
 const ASKED: &str = "Asked ";
+const JOB_CARD: &str = "job · ";
 const PROPOSALS: usize = 4;
 
 fn is_chief(t: &Thread) -> bool {
     !t.is_worker() && t.captain.as_ref().is_some_and(|c| c.chief)
+}
+
+fn is_home(t: &Thread) -> bool {
+    !t.is_worker() && t.project.is_empty() && t.captain.is_some()
+}
+
+fn names(text: &str, project: &str) -> bool {
+    let (text, project) = (text.to_lowercase(), project.to_lowercase());
+    let joins = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    !project.is_empty() && text.match_indices(&project).any(|(at, found)| {
+        !text[..at].chars().next_back().is_some_and(joins) && !text[at + found.len()..].chars().next().is_some_and(joins)
+    })
+}
+
+fn user_named(t: &Thread, project: &str) -> bool {
+    let from_user = |i: &Item| i.kind == Kind::User && !i.text.starts_with("[leo]");
+    t.items.iter().rposition(|i| from_user(i) && i.detail.is_empty())
+        .is_some_and(|asked| t.items[asked..].iter().any(|i| from_user(i) && names(&i.text, project)))
+}
+
+fn jobs_of(st: &State, home: &str) -> Vec<Value> {
+    st.threads.iter()
+        .filter(|t| !t.archived && t.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(home)))
+        .filter_map(|t| {
+            let mut job = captain_state(t);
+            job["project"] = json!(st.project(&t.project)?.name);
+            Some(job)
+        })
+        .collect()
 }
 
 fn captain_state(t: &Thread) -> Value {
@@ -334,23 +374,37 @@ fn one_line<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, String> 
 }
 
 fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, launch: &dyn Fn(&Arc<Core>, &str, TurnStart)) -> Result<Value, String> {
-    let others = |st: &State| -> Vec<String> {
-        let other = |t: &&Thread| t.id != thread && !t.archived && !t.is_worker() && t.captain.as_ref().is_some_and(|c| !c.chief);
-        st.threads.iter().filter(other).map(|t| t.id.clone()).collect()
-    };
-    let (chief, known) = {
+    let (chief, home, me, known) = {
         let st = core.lock();
-        let t = st.thread(thread).filter(|t| is_chief(t)).ok_or("only the chief captain can use leo.captains")?;
-        (t.captain.as_ref().map(|c| c.name.clone()).unwrap_or_default(), others(&st))
+        let t = st.thread(thread).filter(|t| is_chief(t) || is_home(t)).ok_or("only the chief captain can use leo.captains")?;
+        let chief = is_chief(t);
+        let other = |o: &&Thread| chief && o.id != thread && !o.archived && !o.is_worker()
+            && o.captain.as_ref().is_some_and(|c| !c.chief && c.home.is_none());
+        let known: Vec<String> = st.threads.iter().filter(other).map(|o| o.id.clone()).collect();
+        (chief, is_home(t), t.captain.as_ref().map(|c| c.name.clone()).unwrap_or_default(), known)
     };
     let target = || {
         let asked = v["id"].as_str().unwrap_or_default();
+        if home && (asked == "me" || asked == thread || asked.eq_ignore_ascii_case(&me)) {
+            return Ok(thread.to_string());
+        }
         let st = core.lock();
         let named = |id: &&String| st.thread(id).and_then(|t| t.captain.as_ref()).is_some_and(|c| c.name.eq_ignore_ascii_case(asked));
         let mut matches = known.iter().filter(|id| *id == asked);
         let mut by_name = known.iter().filter(named);
         matches.next().or_else(|| by_name.next().filter(|_| by_name.next().is_none())).cloned()
             .ok_or("no such captain, or two share that name; use an id from leo.captains.list()")
+    };
+    let roams = |id: &str| core.lock().thread(id).is_some_and(is_home);
+    let open_project = || {
+        let asked = v["project"].as_str().map(str::trim).unwrap_or_default();
+        let st = core.lock();
+        let mut found = st.projects.iter().filter(|p| !p.archived && (p.id == asked || p.name.eq_ignore_ascii_case(asked)));
+        match (found.next(), found.next()) {
+            (Some(p), None) => Ok((p.id.clone(), p.name.clone())),
+            (Some(_), Some(_)) => Err("two open projects share that name; ask the user to close one"),
+            _ => Err("name an open project; see leo.captains.list().projects"),
+        }
     };
     match v["op"].as_str().unwrap_or_default() {
         "list" => {
@@ -360,21 +414,29 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
                 let t = st.thread(id)?;
                 let c = t.captain.as_ref()?;
                 let mut entry = captain_state(t);
-                (entry["id"], entry["name"], entry["project"], entry["job"]) = (json!(id), json!(c.name), json!(open(&t.project)?), json!(c.job));
+                let project = if is_home(t) {
+                    entry["jobs"] = json!(jobs_of(&st, id));
+                    None
+                } else {
+                    Some(open(&t.project)?)
+                };
+                (entry["id"], entry["name"], entry["project"], entry["job"]) = (json!(id), json!(c.name), json!(project), json!(c.job));
                 Some(entry)
             }).collect();
             let projects: Vec<&str> = st.projects.iter().filter(|p| !p.archived).map(|p| p.name.as_str()).collect();
-            Ok(json!({"captains": captains, "projects": projects}))
+            Ok(json!({"captains": captains, "jobs": jobs_of(&st, thread), "projects": projects}))
         }
         "send" => {
             let id = &target()?;
             let task = v["task"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 8000).ok_or("task must be 1 to 8000 bytes of text")?;
             core.ensure_loaded(thread);
-            let name = {
+            let project = if roams(id) { Some(open_project()?) } else { None };
+            {
                 let st = core.lock();
-                let chief_thread = st.thread(thread).ok_or("thread is gone")?;
-                let sent = chief_thread.items.iter().rev().take_while(|i| i.kind != Kind::User || !i.detail.is_empty())
-                    .filter(|i| i.kind == Kind::Notice && i.text.starts_with(ASKED)).count();
+                let caller = st.thread(thread).ok_or("thread is gone")?;
+                let sent = caller.items.iter().rev().take_while(|i| i.kind != Kind::User || !i.detail.is_empty())
+                    .filter(|i| i.kind == Kind::Notice && i.text.starts_with(ASKED) || matches!(i.kind, Kind::Child { .. }) && i.detail.starts_with(JOB_CARD))
+                    .count();
                 if sent >= CHIEF_SENDS {
                     return Err(format!("you have handed out {CHIEF_SENDS} tasks for this message; report to the user"));
                 }
@@ -382,51 +444,90 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
                 if !st.settings.prefs(t.provider).enabled {
                     return Err(format!("that captain's provider, {}, is turned off in Settings", t.provider.short_label()));
                 }
-                t.title.clone()
+                let reaches = project.as_ref().map(|(_, name)| name.as_str())
+                    .or_else(|| home.then(|| st.project(&t.project).map(|p| p.name.as_str())).flatten());
+                if let Some(name) = reaches {
+                    let only = st.projects.iter().filter(|p| !p.archived).count() == 1;
+                    if !only && !user_named(caller, name) {
+                        return Err(format!("the user did not name {name} in their last message; ask them to type the project name before running anything there"));
+                    }
+                }
+            }
+            let worker = match &project {
+                Some((project, _)) => core.captain_hand(id, project).ok_or("that captain is gone")?,
+                None => id.clone(),
             };
-            let message = format!("{CHIEF_PREFIX} {chief}, not from the user. Publishing needs the user's approval.\n\n{task}");
-            if let Some(start) = core.prepare_send(id, &message, vec![]) {
-                launch(core, id, start);
+            let name = core.lock().thread(&worker).map(|t| t.title.clone()).ok_or("that captain is gone")?;
+            let message = format!("{JOB_PREFIX} {me}, not from the user. Publishing needs the user's approval.\n\n{task}");
+            if let Some(start) = core.prepare_send(&worker, &message, vec![]) {
+                launch(core, &worker, start);
             }
             let first: String = task.lines().next().unwrap_or_default().chars().take(120).collect();
-            core.notice(thread, format!("{ASKED}{name}: {first}"));
+            match project {
+                Some((_, project)) => core.edit(thread, |t| {
+                    let mut card = Item::new(Kind::Child { thread: worker.clone() }, first.clone());
+                    card.detail = format!("{JOB_CARD}{project}");
+                    t.items.push(card);
+                    if !t.harness.jobs.contains(&worker) {
+                        t.harness.jobs.push(worker.clone());
+                    }
+                }),
+                None => core.notice(thread, format!("{ASKED}{name}: {first}")),
+            };
             Ok(json!(id))
         }
         "wait" => {
             let id = &target()?;
+            let worker = if roams(id) {
+                let (project, _) = open_project()?;
+                let st = core.lock();
+                let hand = |t: &&Thread| !t.archived && t.project == project && t.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(id));
+                st.threads.iter().find(hand).map(|t| t.id.clone()).ok_or("nothing has been sent to that project")?
+            } else {
+                id.clone()
+            };
             let asked = v["seconds"].as_f64().filter(|s| *s >= 0.0).unwrap_or(600.0).min(3600.0);
             let left = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(5));
             core.wait_until(left.min(Duration::from_secs_f64(asked)), |st| {
-                st.thread(id).is_none_or(|t| !t.busy() || t.status == Status::WaitingApproval)
+                !st.working(&worker) || st.thread(&worker).is_some_and(|t| t.status == Status::WaitingApproval)
             });
-            core.ensure_loaded(id);
-            core.lock().thread(id).map(captain_state).ok_or_else(|| "that captain is gone".into())
+            core.ensure_loaded(&worker);
+            let (mut state, working, waiting) = {
+                let st = core.lock();
+                let t = st.thread(&worker).ok_or("that captain is gone")?;
+                (captain_state(t), st.working(&worker), t.status == Status::WaitingApproval)
+            };
+            if working && !waiting {
+                state["status"] = json!("working");
+            } else if !working {
+                core.edit(thread, |t| t.harness.jobs.retain(|job| job != &worker));
+            }
+            Ok(state)
         }
         "propose" => {
+            if !chief {
+                return Err("only the chief captain can suggest captains".into());
+            }
             let name = one_line(v, "name", 40)?;
             let job = v["job"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 600).ok_or("job must be 1 to 600 characters")?;
-            let project = one_line(v, "project", 200)?;
             let skills: Vec<String> = v["skills"].as_array().into_iter().flatten().take(8)
                 .filter_map(|s| s.as_str()).map(str::trim)
                 .filter(|s| !s.is_empty() && s.len() <= 60 && !s.chars().any(|c| c.is_control() || c == ','))
                 .map(str::to_string).collect();
-            let project = {
+            {
                 let st = core.lock();
-                let found = st.projects.iter().find(|p| !p.archived && (p.id == project || p.name == project));
-                let id = found.map(|p| p.id.clone()).ok_or("no open project by that name; see leo.captains.list().projects")?;
-                let taken = st.threads.iter().filter(|t| !t.archived && t.project == id).filter_map(|t| t.captain.as_ref())
-                    .chain(st.proposals.iter().filter(|(p, _)| *p == id).map(|(_, c)| c))
+                let taken = st.threads.iter().filter(|t| !t.archived).filter_map(|t| t.captain.as_ref()).filter(|c| c.home.is_none())
+                    .chain(st.proposals.iter().map(|(_, c)| c))
                     .any(|c| c.name.eq_ignore_ascii_case(name));
                 if taken {
-                    return Err(format!("{name} already exists or is already proposed there"));
+                    return Err(format!("{name} already exists or is already proposed"));
                 }
                 if st.proposals.len() >= PROPOSALS {
                     return Err("too many proposals are waiting for the user".into());
                 }
-                id
-            };
+            }
             let captain = Captain { name: name.into(), role: "Helper".into(), job: job.into(), skills, crew_limit: 4, resume: true, ..Default::default() };
-            core.update(|st| st.proposals.push((project, captain)));
+            core.update(|st| st.proposals.push((String::new(), captain)));
             core.notice(thread, format!("Suggested a new captain, {name}. Click it in Captains to create it."));
             Ok(json!(format!("{name} is now suggested in the user's Captains list. It does not exist and is not in list() until the user creates it.")))
         }
@@ -522,9 +623,9 @@ pub(crate) fn codex_tier_model(core: &Core, tier: &str) -> String {
     tier_model(tier, live, &core.lock().codex_models)
 }
 
-fn worker_route(core: &Core, tier: &str, provider: Option<Provider>) -> Result<(Provider, String, &'static str, Option<String>), String> {
+fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, walled: bool) -> Result<(Provider, String, &'static str, Option<String>), String> {
     let st = core.lock();
-    let enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled).collect();
+    let enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && !(walled && p == Provider::Agy)).collect();
     if enabled.is_empty() {
         return Err("delegation is disabled in settings".into());
     }
@@ -883,6 +984,9 @@ fn delegate(
             if p.is_worker() || p.depth >= MAX_DEPTH {
                 return Err(format!("workers cannot delegate further (depth limit {MAX_DEPTH})").into());
             }
+            if is_home(p) {
+                return Err("run this inside a project: leo.captains.send('me', task, project)".to_string().into());
+            }
             keys.retain(|_, id| st.thread(id).is_some_and(Thread::busy));
             coordination.packs.lock().unwrap().retain(|id, _| st.thread(id).is_some_and(Thread::busy));
             coordination.meta.lock().unwrap().retain(|id, _| st.thread(id).is_some());
@@ -925,10 +1029,11 @@ fn delegate(
         let advisor = scout && !advising;
         let capped = cap_tier(&asked, lead, advisor);
         let tier = capped.unwrap_or(&asked);
+        let walled = core.lock().thread(parent).is_some_and(|t| t.walled);
         let (prov, model, effort, redirect) = if fixed {
             (lead_provider, lead_model.clone(), "", None)
         } else {
-            worker_route(core, tier, provider)?
+            worker_route(core, tier, provider, walled)?
         };
         // A profile's model and effort apply only on the provider it was written for.
         let routed_profile = profile.filter(|p| !fixed && profile_provider(p).is_none_or(|w| w == prov));
@@ -1131,7 +1236,8 @@ fn graph_limit(v: &Value) -> usize {
 
 fn owned_child(core: &Core, parent: &str, id: &str) -> Result<(), String> {
     let st = core.lock();
-    if st.descendants(parent).iter().any(|d| d == id) { Ok(()) } else { Err(format!("{id} is not one of your workers")) }
+    let mine = std::iter::successors(st.thread(id), |t| st.thread(t.parent.as_deref()?)).skip(1).any(|t| t.id == parent);
+    if mine { Ok(()) } else { Err(format!("{id} is not one of your workers")) }
 }
 
 fn wait_timeout(seconds: f64, remaining: Duration) -> Duration {
@@ -1412,6 +1518,9 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
 
 /// One leo.computer call, gated by Settings.computer_use. The log names the action only, never typed text.
 fn computer_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
+    if core.lock().thread(thread).is_some_and(|t| t.walled) {
+        return Err("captains cannot use this Mac: it reaches outside their walls".into());
+    }
     if !core.lock().settings.computer_use {
         return Err("Computer use is off: turn on Settings > Agents > Let agents use this Mac".into());
     }
@@ -1671,8 +1780,8 @@ const leo = Object.freeze({
   }),
   captains: Object.freeze({
     list: () => __call(__captains, { op: 'list' }),
-    send: (id, task) => __call(__captains, { op: 'send', id, task }),
-    wait: (id, seconds) => __call(__captains, { op: 'wait', id, seconds }),
+    send: (id, task, project) => __call(__captains, { op: 'send', id, task, project }),
+    wait: (id, seconds, project) => __call(__captains, { op: 'wait', id, seconds, project }),
     propose: (o) => __call(__captains, { ...o, op: 'propose' }),
   }),
   delegate: (o) => __call(__delegate, o),
@@ -2458,10 +2567,10 @@ mod tests {
             let description = list["result"]["tools"][0]["description"].as_str().unwrap().to_ascii_lowercase();
             assert!(description.contains(enabled.name()) && !description.contains(disabled.name()));
             for tier in ["small", "medium", "large"] {
-                let (provider, model, effort, notice) = worker_route(&c, tier, None).unwrap();
+                let (provider, model, effort, notice) = worker_route(&c, tier, None, false).unwrap();
                 assert_eq!((provider, model.as_str(), effort), route(tier, Some(enabled), "default").unwrap());
                 assert!(notice.is_none());
-                let (provider, model, effort, notice) = worker_route(&c, tier, Some(disabled)).unwrap();
+                let (provider, model, effort, notice) = worker_route(&c, tier, Some(disabled), false).unwrap();
                 assert_eq!((provider, model.as_str(), effort), route(tier, Some(enabled), "default").unwrap());
                 assert_eq!(notice.unwrap(), format!("{} is disabled. Routed this worker to {}.", disabled.name(), enabled.name()));
             }
@@ -2480,7 +2589,7 @@ mod tests {
         for (tier, model, effort) in
             [("small", "cached-terra", "high"), ("medium", "cached-sol", "medium"), ("large", "cached-astra", "high")]
         {
-            let (provider, picked, actual_effort, _) = worker_route(&c, tier, Some(Provider::Codex)).unwrap();
+            let (provider, picked, actual_effort, _) = worker_route(&c, tier, Some(Provider::Codex), false).unwrap();
             assert_eq!((provider, picked.as_str(), actual_effort), (Provider::Codex, model, effort));
         }
         assert!(c.codex.lock().unwrap().is_none());
@@ -2581,7 +2690,7 @@ mod tests {
 
         call(&chief, format!("leo.captains.send('{pinch}', 'Fix the draft bug')")).unwrap();
         assert_eq!(sent.borrow()[0].0, pinch);
-        assert!(sent.borrow()[0].1.starts_with(CHIEF_PREFIX), "{}", sent.borrow()[0].1);
+        assert!(sent.borrow()[0].1.starts_with(JOB_PREFIX), "{}", sent.borrow()[0].1);
         c.prepare_send(&iris, "push when done", vec![]);
         let st = c.lock();
         assert!(st.thread(&pinch).unwrap().ask_push);
@@ -2593,14 +2702,158 @@ mod tests {
     }
 
     #[test]
+    fn a_project_name_counts_only_as_a_whole_word() {
+        assert!(names("fix the tests in Alpha.", "alpha") && names("alpha: build", "alpha"));
+        assert!(!names("check alpha-site", "alpha") && !names("alphabet", "alpha") && !names("anything", ""));
+    }
+
+    #[test]
+    fn a_global_captain_runs_tasks_only_in_a_project_the_user_named() {
+        let (c, _d) = core();
+        let folder = TestDir::new();
+        let [alpha, beta] = ["alpha", "beta"].map(|name| {
+            let path = folder.0.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            c.open_project(&path.to_string_lossy())
+        });
+        let home = c.new_captain("", Provider::Claude, "default", None, Captain { name: "Pinch".into(), push: true, ..Default::default() });
+        {
+            let st = c.lock();
+            let t = st.thread(&home).unwrap();
+            assert!(t.walled && t.project.is_empty());
+            assert!(t.cwd.as_deref().is_some_and(|cwd| cwd.ends_with(&home) && std::path::Path::new(cwd).is_dir()));
+        }
+        let sent: Rc<std::cell::RefCell<Vec<(String, String)>>> = Rc::default();
+        let call = |code: &str| {
+            let sent = sent.clone();
+            run_with(&c, &home, code, RUN_LIMIT, move |_, id, start| sent.borrow_mut().push((id.to_string(), start.2)))
+        };
+        let say = |text: &str| c.edit(&home, |t| t.items.push(Item::new(Kind::User, text)));
+
+        say("check alpha-site please");
+        let err = call("leo.captains.send('me', 'look', 'alpha')").unwrap_err();
+        assert!(err.contains("did not name alpha"), "{err}");
+        say("fix the tests in Alpha.");
+        assert!(call("leo.captains.send('me', 'look', 'beta')").unwrap_err().contains("did not name beta"));
+        assert!(call("leo.captains.send('me', 'look')").unwrap_err().contains("name an open project"));
+        let err = call(&format!("return leo.delegate({{task: '{TASK}'}})")).unwrap_err();
+        assert!(err.contains("inside a project"), "{err}");
+        assert!(sent.borrow().is_empty());
+
+        assert_eq!(call("return leo.captains.send('me', 'Fix the tests', 'alpha')").unwrap(), home);
+        let (hand, message) = sent.borrow_mut().pop().unwrap();
+        assert!(message.starts_with(JOB_PREFIX), "{message}");
+        {
+            let st = c.lock();
+            let t = st.thread(&hand).unwrap();
+            assert_eq!((t.project.as_str(), t.walled, t.ask_push), (alpha.as_str(), true, true));
+            assert_eq!(t.captain.as_ref().unwrap().home.as_deref(), Some(home.as_str()));
+            let walls = st.walls(t, c.store.dir());
+            let real = |id: &str| std::fs::canonicalize(&st.project(id).unwrap().path).unwrap();
+            let data = std::fs::canonicalize(c.store.dir()).unwrap();
+            let folder = |id: &str| std::fs::canonicalize(st.thread(id).unwrap().cwd.clone().unwrap()).unwrap();
+            assert!(walls.contains(&real(&beta)) && !walls.contains(&real(&alpha)), "{walls:?}");
+            assert!(walls.contains(&data) && walls.contains(&folder(&home)) && !folder(&home).starts_with(&data), "{walls:?}");
+            let own = st.walls(st.thread(&home).unwrap(), c.store.dir());
+            assert!(own.contains(&real(&alpha)) && own.contains(&real(&beta)) && own.contains(&data) && !own.contains(&folder(&home)), "{own:?}");
+            assert!(st.descendants(&home).contains(&hand));
+            let card = st.thread(&home).unwrap().items.iter().find(|i| matches!(&i.kind, Kind::Child { thread } if *thread == hand)).unwrap();
+            assert_eq!(card.detail, "job · alpha");
+        }
+        let worker = c.new_thread(&alpha, Provider::Codex, "default", Some(&hand));
+        assert!(c.lock().thread(&worker).unwrap().walled);
+        c.edit(&hand, |t| t.status = Status::Idle);
+        call("leo.captains.send('me', 'again', 'alpha')").unwrap();
+        assert_eq!(sent.borrow().last().unwrap().0, hand);
+        assert_eq!(call("return leo.captains.list().jobs.map(j => j.project)").unwrap(), r#"["alpha"]"#);
+        assert_eq!(c.lock().thread(&home).unwrap().harness.jobs, std::slice::from_ref(&hand));
+        assert!(call(&format!("leo.send('{hand}', 'also push')")).unwrap_err().contains("not one of your workers"));
+        assert!(call(&format!("leo.send('{worker}', 'also push')")).unwrap_err().contains("not one of your workers"));
+        c.edit(&home, |t| t.status = Status::Running);
+        c.edit(&worker, |t| t.status = Status::Running);
+        c.edit(&hand, |t| (t.status, t.final_text) = (Status::Idle, Some("tests pass".into())));
+        assert!(c.wake_jobs(&home).is_none(), "the captain is mid-turn");
+        c.edit(&home, |t| t.status = Status::Idle);
+        assert!(c.wake_jobs(&home).is_none(), "the job's crew is still working");
+        c.edit(&worker, |t| t.status = Status::Idle);
+        let (woken, start) = c.wake_jobs(&home).expect("a job that finished during the captain's turn is still reported");
+        assert_eq!(woken, home);
+        assert!(start.2.starts_with("[leo] Your jobs finished") && start.2.contains("tests pass"), "{}", start.2);
+        assert!(c.lock().thread(&home).unwrap().harness.jobs.is_empty());
+        c.edit(&home, |t| t.status = Status::Idle);
+        let asked = c.lock().thread(&home).unwrap().items.iter().find(|i| i.kind == Kind::User).unwrap().id.clone();
+        assert!(c.fork(&home, &asked).is_none());
+
+        c.edit(&home, |t| (t.status, t.harness.jobs) = (Status::Idle, vec![hand.clone()]));
+        c.edit(&hand, |t| t.status = Status::Idle);
+        c.edit(&worker, |t| t.status = Status::Running);
+        let mut publishes = c.lock().thread(&home).unwrap().captain.clone().unwrap();
+        publishes.push = true;
+        c.set_captain(&home, publishes);
+        assert!(c.lock().thread(&hand).unwrap().ask_push, "a job waiting on its crew keeps its approval rule");
+        assert!(c.wakes(&hand).is_empty(), "the job stopped on its own but its crew still works");
+        c.edit(&worker, |t| t.status = Status::Idle);
+        c.update(|st| st.settling.insert(worker.clone()));
+        assert!(c.lock().working(&hand), "a finished worker counts until its lead is resumed");
+        let woken: Vec<String> = c.wakes(&worker).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(woken, std::slice::from_ref(&home));
+        assert!(c.lock().settling.is_empty());
+        c.edit(&home, |t| (t.status, t.harness.jobs) = (Status::Idle, vec!["deleted".into()]));
+        assert!(c.wake_jobs(&home).is_none() && c.lock().thread(&home).unwrap().harness.jobs.is_empty());
+
+        let folder = c.lock().thread(&home).unwrap().cwd.clone().unwrap();
+        c.delete_anyway(&home);
+        c.wait_until(Duration::from_secs(5), |st| st.thread(&home).is_none() && st.thread(&hand).is_none());
+        assert!(c.lock().thread(&hand).is_none() && !std::path::Path::new(&folder).exists());
+    }
+
+    #[test]
+    fn a_walled_thread_cannot_use_the_mac_and_a_wall_around_its_own_folder_still_closes_the_rest() {
+        let (c, d) = core();
+        let [outer, inner] = ["code", "code/inner"].map(|name| {
+            let path = d.0.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            c.open_project(&path.to_string_lossy())
+        });
+        std::fs::create_dir_all(d.0.join("code/other")).unwrap();
+        let t = c.new_thread(&inner, Provider::Claude, "default", None);
+        c.edit(&t, |t| t.walled = true);
+        c.update(|st| st.settings.computer_use = true);
+        let err = run(&c, &t, "return leo.computer.screenshot()").unwrap_err();
+        assert!(err.contains("cannot use this Mac"), "{err}");
+        let st = c.lock();
+        let walls = st.walls(st.thread(&t).unwrap(), c.store.dir());
+        let real = |p: std::path::PathBuf| std::fs::canonicalize(p).unwrap();
+        assert!(walls.contains(&real(d.0.join("code/other"))), "{walls:?}");
+        assert!(!walls.contains(&real(st.project(&outer).unwrap().path.clone().into())), "{walls:?}");
+        assert!(!walls.iter().any(|w| real(d.0.join("code/inner")).starts_with(w)), "{walls:?}");
+        drop(st);
+        let open = |path: &str, walls: &[std::path::PathBuf]| !walls.iter().any(|w| real(d.0.join(path)).starts_with(w));
+        std::fs::create_dir_all(d.0.join("code/.git")).unwrap();
+        let st = c.lock();
+        let walls = st.walls(st.thread(&t).unwrap(), c.store.dir());
+        assert!(open("code/.git", &walls), "a project inside a larger repo keeps its git folder: {walls:?}");
+        drop(st);
+        let (git, tree) = (d.0.join("code/inner/.git/worktrees/x"), d.0.join("code/inner/.leo/worktrees/x"));
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", git.display())).unwrap();
+        c.edit(&t, |t| t.cwd = Some(tree.to_string_lossy().into_owned()));
+        let st = c.lock();
+        let walls = st.walls(st.thread(&t).unwrap(), c.store.dir());
+        assert!(open("code/inner/.git", &walls) && open("code/inner/.leo/worktrees/x", &walls), "{walls:?}");
+        assert!(!open("code/other", &walls) && !open("code/.git", &walls), "{walls:?}");
+    }
+
+    #[test]
     fn a_proposed_captain_waits_for_the_user_and_gets_no_permissions() {
         let (c, _d) = core();
         let chief = captain_in(&c, Captain { name: "Leo".into(), chief: true, ..Default::default() });
         let before = c.lock().threads.len();
-        let project = c.lock().projects[0].name.clone();
-        run(&c, &chief, &format!("leo.captains.propose({{ project: '{project}', name: 'Quill', job: 'Release notes', push: true, switch: true, chief: true, crew_limit: 99 }})")).unwrap();
-        let err = run(&c, &chief, "leo.captains.propose({ project: 'nope', name: 'Other', job: 'x' })").unwrap_err();
-        assert!(err.contains("no open project"), "{err}");
+        run(&c, &chief, "leo.captains.propose({ name: 'Quill', job: 'Release notes', push: true, switch: true, chief: true, crew_limit: 99 })").unwrap();
+        let err = run(&c, &chief, "leo.captains.propose({ name: 'quill', job: 'x' })").unwrap_err();
+        assert!(err.contains("already"), "{err}");
         let st = c.lock();
         assert_eq!((st.threads.len(), st.proposals.len()), (before, 1));
         let captain = &st.proposals[0].1;

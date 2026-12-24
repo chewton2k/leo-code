@@ -29,9 +29,8 @@ pub(super) fn activity(t: &Thread) -> String {
 
 fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow>; 3] {
     let mut sections = [vec![], vec![], vec![]];
-    let projects: HashMap<_, _> = st.projects.iter().filter(|p| !p.archived).map(|p| (p.id.as_str(), p.name.as_str())).collect();
     for t in st.threads.iter().filter(|t| !t.archived) {
-        let Some(project_name) = projects.get(t.project.as_str()) else { continue };
+        let Some((project_name, false)) = st.place(t) else { continue };
         let (section, label) = match t.status {
             Status::WaitingApproval => (0, "Approval needed"),
             Status::Failed => (0, "Failed"),

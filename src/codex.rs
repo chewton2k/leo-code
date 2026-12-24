@@ -1,7 +1,7 @@
 use crate::core::{Core, TurnEnd, spawn, with_stderr};
 use crate::state::*;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufReader, Write};
 use std::path::Path;
 use std::process::ChildStdin;
@@ -41,7 +41,7 @@ pub struct Server {
     turns: Mutex<HashMap<String, ActiveTurn>>,
     closed: AtomicBool,
     /// codex threads loaded in this server process (resumed or started)
-    loaded: Mutex<HashSet<String>>,
+    loaded: Mutex<HashMap<String, Vec<std::path::PathBuf>>>,
     shell_hook: OnceLock<Value>,
     models: OnceLock<HashMap<&'static str, String>>,
     pub(crate) pid: u32,
@@ -165,7 +165,7 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         pending: Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
         closed: AtomicBool::new(false),
-        loaded: Mutex::new(HashSet::new()),
+        loaded: Mutex::new(HashMap::new()),
         shell_hook: OnceLock::new(),
         models: OnceLock::new(),
         pid,
@@ -279,7 +279,7 @@ pub fn codex_model(core: &Core, class: &str) -> String {
 
 pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String]) -> Value {
     let mut servers = serde_json::Map::new();
-    if t.is_worker() {
+    if t.is_worker() || t.walled {
         // Lean worker: keep the user's MCP servers out of its process tree and its prompt.
         for name in user_servers {
             servers.insert(name.clone(), json!({"enabled": false}));
@@ -296,7 +296,7 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
     config
 }
 
-fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String]) -> Value {
+fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String], walls: &[std::path::PathBuf]) -> Value {
     let mut p = json!({
         "cwd": cwd,
         // Commands run in Codex's OS sandbox without asking; Codex asks only to leave the sandbox,
@@ -311,6 +311,9 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user
     let mut files = json!({":project_roots": {".git": "read", ".codex": "read", ".agents": "read", ".claude": "read"}});
     if let Some(m) = mcp {
         files[m.dir().to_string_lossy().as_ref()] = json!("none");
+    }
+    for wall in walls {
+        files[wall.to_string_lossy().as_ref()] = json!("none");
     }
     p["config"]["default_permissions"] = json!("leo");
     p["config"]["permissions"] = json!({"leo": {"extends": if t.scout { ":read-only" } else { ":workspace" }, "filesystem": files}});
@@ -351,12 +354,14 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
         return Ok(None);
     }
-    if let Some(sid) = t.session.as_ref().filter(|sid| srv.loaded.lock().unwrap().contains(*sid)).cloned() {
+    let walls = core.lock().walls(&t, core.store.dir());
+    let live = t.session.as_ref().and_then(|sid| srv.loaded.lock().unwrap().get(sid).map(|seen| (sid.clone(), *seen == walls)));
+    if let Some((sid, true)) = &live {
         core.checkpoint(id);
-        return Ok(Some((srv, t, sid)));
+        return Ok(Some((srv, t, sid.clone())));
     }
-    let user_servers = if t.is_worker() { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
-    let mut params = thread_params(&t, &cwd, core.mcp.get(), &user_servers);
+    let user_servers = if t.is_worker() || t.walled { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
+    let mut params = thread_params(&t, &cwd, core.mcp.get(), &user_servers, &walls);
     set_reply_style(&mut params, core.lock().settings.terse_replies, t.is_worker());
     if !t.scout
         && let Some(hook) = srv.shell_hook.get()
@@ -366,9 +371,14 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     let codex_id = match &t.session {
         Some(sid) => {
             params["threadId"] = json!(sid);
-            match request_thread(core, &srv, "thread/resume", params.clone()) {
+            let method = if live.is_some() { "thread/fork" } else { "thread/resume" };
+            match request_thread(core, &srv, method, params.clone()) {
+                Ok(r) if live.is_some() => {
+                    srv.loaded.lock().unwrap().remove(sid);
+                    r["thread"]["id"].as_str().map(str::to_string).ok_or("Codex did not return a thread id")?
+                }
                 Ok(_) => sid.clone(),
-                Err(e) if thread_missing(&e) => {
+                Err(e) if live.is_some() || thread_missing(&e) => {
                     core.edit_turn(id, number, |t| {
                         t.reset_context();
                         t.items.push(Item::new(Kind::Notice, "Codex could not reopen the earlier conversation, so this turn starts fresh"))
@@ -390,7 +400,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         return Ok(None);
     }
     core.checkpoint(id);
-    srv.loaded.lock().unwrap().insert(codex_id.clone());
+    srv.loaded.lock().unwrap().insert(codex_id.clone(), walls);
     Ok(Some((srv, t, codex_id)))
 }
 
@@ -469,7 +479,7 @@ fn turn_params(t: &Thread, codex_id: &str, input: Value) -> Value {
         turn["model"] = json!(t.model);
     }
     // The server may still hold the loaded thread with its old sandbox, so a scout asks per turn.
-    if t.scout {
+    if t.scout && !t.walled {
         turn["sandboxPolicy"] = json!({"type": "readOnly"});
     }
     turn
@@ -1254,15 +1264,17 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     let cwd = cwd.as_deref().filter(|cwd| !cwd.is_empty());
                     let base = Path::new(&project).join(cwd.unwrap_or(""));
                     // Codex asks only to leave its sandbox, so git here would run the repo's hooks unsandboxed.
-                    let judge = |cmd: &str| {
-                        judge_command_in(cmd, &project, Some(base.as_path())).max(crate::gate::sandbox_escape(cmd, &base.to_string_lossy()))
-                    };
+                    let walled = core.lock().thread(id).is_some_and(|t| t.walled);
+                    let escape = if walled { crate::gate::walled_escape } else { crate::gate::sandbox_escape };
+                    let outside = walled && !base.canonicalize().is_ok_and(|b| Path::new(&project).canonicalize().is_ok_and(|own| b.starts_with(own)));
+                    let judge = |cmd: &str| judge_command_in(cmd, &project, Some(base.as_path())).max(escape(cmd, &base.to_string_lossy()));
                     let verdict = if detail.trim().is_empty() && actions.iter().all(|a| a.trim().is_empty()) {
                         Verdict::Ask("runs an unspecified command")
                     } else {
                         actions.iter().fold(judge(&detail), |verdict, action| verdict.max(judge(action)))
                     };
                     let verdict = if typed { verdict.max(Verdict::Ask("runs a command leo cannot read")) } else { verdict };
+                    let verdict = if outside { verdict.max(Verdict::Ask("runs outside the sandbox")) } else { verdict };
                     asked = actions.iter().cloned().chain([detail.clone()]).collect();
                     let detail = if detail.is_empty() { actions.join("\n") } else { detail };
                     let mut detail = truncate(&detail, 8192);
@@ -1278,7 +1290,10 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     ("Edit files", truncate(&detail, 8192), verdict, "file edit")
                 }
             };
-            let autonomous = core.lock().settings.autonomous;
+            let autonomous = {
+                let st = core.lock();
+                st.settings.autonomous && !st.thread(id).is_some_and(|t| t.walled)
+            };
             let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
             let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| crate::gate::publish_guard(t, "Bash", &asked.join("\n"))));
             if verdict == Verdict::Allow {
@@ -1465,7 +1480,7 @@ mod tests {
             pending: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
-            loaded: Mutex::new(HashSet::new()),
+            loaded: Mutex::new(HashMap::new()),
             shell_hook: OnceLock::new(),
             models: OnceLock::new(),
             pid: 0,
@@ -1486,7 +1501,7 @@ mod tests {
         let (core, id) = thread(&dir);
         let (srv, mut reader) = fake_server();
         srv.models.get_or_init(HashMap::new);
-        srv.loaded.lock().unwrap().insert("warm".into());
+        srv.loaded.lock().unwrap().insert("warm".into(), vec![]);
         *core.codex.lock().unwrap() = Some(srv.clone());
         core.edit(&id, |t| {
             t.parent = Some("lead".into());
@@ -1839,6 +1854,7 @@ mod tests {
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
+            walled: false,
             captain: None,
             ask_push: false,
             routed_note: None,
@@ -2067,7 +2083,7 @@ mod tests {
     fn approvals_come_to_leo_and_outside_tools_are_answered_in_their_own_shape() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
-        assert_eq!(thread_params(core.lock().thread(&id).unwrap(), "/tmp", None, &[])["approvalsReviewer"], "user");
+        assert_eq!(thread_params(core.lock().thread(&id).unwrap(), "/tmp", None, &[], &[])["approvalsReviewer"], "user");
         let call = json!({"id": 9, "method": "mcpServer/elicitation/request", "params": {"threadId": "s", "turnId": "r", "serverName": "notes",
             "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "create_pull_request", "tool_params": {"title": "x"}}}});
         let (srv, reader) = fake_server();
@@ -2107,14 +2123,20 @@ mod tests {
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(t.status == Status::Running && t.items.iter().any(|i| i.text.contains("read-only")));
-        assert_eq!(thread_params(t, "/tmp", None, &[])["config"]["permissions"]["leo"]["extends"], ":read-only");
+        assert_eq!(thread_params(t, "/tmp", None, &[], &[])["config"]["permissions"]["leo"]["extends"], ":read-only");
         let mut plain = t.clone();
         plain.scout = false;
-        let p = thread_params(&plain, "/tmp", None, &[]);
+        let p = thread_params(&plain, "/tmp", None, &[], &[]);
         assert_eq!(p["config"]["default_permissions"], "leo");
         assert_eq!(p["config"]["permissions"]["leo"]["extends"], ":workspace");
         assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".claude"], "read");
         assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".git"], "read");
+        let walled = thread_params(&plain, "/tmp", None, &[], &["/other".into()]);
+        assert_eq!(walled["config"]["permissions"]["leo"]["filesystem"]["/other"], "none");
+        let user = ["github".to_string()];
+        assert!(thread_config(&plain, None, &user)["mcp_servers"].get("github").is_none());
+        plain.walled = true;
+        assert_eq!(thread_config(&plain, None, &user)["mcp_servers"]["github"]["enabled"], false);
     }
 
     #[test]
@@ -2146,7 +2168,7 @@ mod tests {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let t = core.lock().thread(&id).unwrap().clone();
-        assert!(thread_params(&t, "/tmp", None, &[])["config"].get("model_auto_compact_token_limit").is_none());
+        assert!(thread_params(&t, "/tmp", None, &[], &[])["config"].get("model_auto_compact_token_limit").is_none());
     }
 
     #[test]

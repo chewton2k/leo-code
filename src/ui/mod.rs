@@ -400,7 +400,7 @@ impl App {
 
     fn new_thread(&mut self) {
         let st = self.core.lock();
-        if self.project.as_ref().and_then(|id| st.project(id)).is_some_and(|p| p.archived) {
+        if self.project.as_ref().is_some_and(|id| st.project(id).is_none_or(|p| p.archived)) {
             self.project = st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
             self.terminal = None;
         }
@@ -418,6 +418,9 @@ impl App {
 
     /// Drafts follow their thread or project.
     fn sync_draft(&mut self) {
+        if self.thread.is_none() && self.project.as_deref() == Some("") {
+            self.project = self.core.lock().projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
+        }
         if self.draft_key() == self.draft_owner.as_deref() {
             return;
         }

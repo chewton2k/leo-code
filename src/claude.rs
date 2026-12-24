@@ -18,6 +18,7 @@ pub struct Proc {
     streaming: Mutex<Option<String>>,
     turn: Mutex<ProcTurn>,
     background: Mutex<BackgroundTasks>,
+    walls: Vec<std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -115,7 +116,7 @@ fn write_line(w: &mut ChildStdin, v: &Value) -> Result<(), String> {
     writeln!(w, "{v}").and_then(|_| w.flush()).map_err(|e| format!("Claude stopped accepting input: {e}"))
 }
 
-pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, token_dir: Option<&std::path::Path>, rtk: bool) -> Vec<String> {
+pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, token_dir: Option<&std::path::Path>, walls: &[std::path::PathBuf], rtk: bool) -> Vec<String> {
     let mut a: Vec<String> = [
         "-p",
         "--input-format",
@@ -147,16 +148,29 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     // Bash runs in Claude's OS sandbox (writes confined to the project); every command still
     // reaches leo, which answers in Auto mode unless crate::gate flags it.
     let mut settings = json!({"sandbox": {"enabled": true, "autoAllowBashIfSandboxed": false}});
-    if let Some(dir) = token_dir {
-        // Leads' MCP tokens live here; a Read deny also binds sandboxed Bash, so no thread can act as another.
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        settings["permissions"] = json!({"deny": [format!("Read(/{}/**)", dir.display())]});
+    // Leads' MCP tokens live here; a Read deny also binds sandboxed Bash, so no thread can act as another.
+    let tokens = token_dir.map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+    let mut denied_paths: Vec<String> = tokens.iter().map(|dir| format!("Read(/{}/**)", dir.display())).collect();
+    for wall in walls {
+        for rule in ["Read", "Edit"] {
+            denied_paths.push(format!("{rule}(/{})", wall.display()));
+            denied_paths.push(format!("{rule}(/{}/**)", wall.display()));
+        }
+    }
+    if !denied_paths.is_empty() {
+        settings["permissions"] = json!({"deny": denied_paths});
+    }
+    if t.walled {
+        settings["permissions"]["ask"] = json!(["Bash", "Edit", "Write", "NotebookEdit"]);
     }
     if let Some(effort) = &t.effort {
         a.extend(["--effort".into(), effort.clone()]);
     }
     if let Some(hints) = system_hints(prefs.terse_replies, t.is_worker()) {
         a.extend(["--append-system-prompt".into(), hints]);
+    }
+    if t.walled && !t.is_worker() {
+        a.push("--strict-mcp-config".into());
     }
     if t.is_worker() {
         // Lean worker: none of the user's MCP servers or personal settings in its context.
@@ -194,10 +208,11 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
 }
 
 fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, String> {
-    let (t, cwd, prefs) = {
+    let (t, cwd, prefs, walls) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
-        if let Some(p) = core.claude.lock().unwrap().get(id) {
+        let walls = st.walls(t, core.store.dir());
+        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls) {
             *p.turn.lock().unwrap() = ProcTurn { number: turn, ..ProcTurn::default() };
             return Ok(Some(p.clone()));
         }
@@ -205,14 +220,15 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         if cwd.is_empty() {
             return Err("project is gone".into());
         }
-        (t.summary(), cwd, st.settings.clone())
+        (t.summary(), cwd, st.settings.clone(), walls)
     };
+    core.kill_agent(id);
     // Every thread gets leo's tools: workers for leo.context, leads also to delegate.
     let cfg = match core.mcp.get() {
         Some(m) => Some(m.claude_config_file(id)?),
         _ => None,
     };
-    let a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), crate::env::resolve("rtk", "").is_some());
+    let a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), &walls, crate::env::resolve("rtk", "").is_some());
     let (mut child, stderr) = match spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())]) {
         Ok(pair) => pair,
         Err(e) => {
@@ -231,6 +247,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         streaming: Mutex::new(None),
         turn: Mutex::new(ProcTurn { number: turn, ..ProcTurn::default() }),
         background: Mutex::default(),
+        walls,
     });
     let registered = {
         let st = core.lock();
@@ -675,7 +692,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     continue;
                 }
                 let verdict = crate::gate::judge_for(&who, &name, &input, &cwd);
-                let autonomous = core.lock().settings.autonomous;
+                let autonomous = core.lock().settings.autonomous && !who.walled;
                 let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
                 let verdict = verdict.max(crate::gate::publish_guard(&who, &name, input["command"].as_str().unwrap_or_default()));
                 let why = match verdict {
@@ -1141,6 +1158,7 @@ mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, interrupt: Some("stop".into()), ..ProcTurn::default() }),
             background: Mutex::default(),
+            walls: vec![],
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| {
@@ -1313,6 +1331,7 @@ mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
+            walls: vec![],
         };
         core.edit(&id, |t| {
             t.provider = Provider::Claude;
@@ -1358,6 +1377,7 @@ mod tests {
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
+            walled: false,
             captain: None,
             ask_push: false,
             routed_note: None,
@@ -1378,14 +1398,14 @@ mod tests {
 
     #[test]
     fn worker_args_are_lean() {
-        let a = args(&worker(), &Settings::default(), None, None, true);
+        let a = args(&worker(), &Settings::default(), None, None, &[], true);
         assert!(!a.contains(&"--mcp-config".to_string()));
         assert!(a.windows(2).any(|w| w == ["--resume", "s"]));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
         assert!(a.windows(2).any(|w| w == ["--effort", "medium"]));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         assert!(a.iter().any(|x| x.contains("rtk hook claude") && x.contains("\"sandbox\"")));
-        let built_in = args(&worker(), &Settings::default(), None, None, false);
+        let built_in = args(&worker(), &Settings::default(), None, None, &[], false);
         let hooks: Value = serde_json::from_str(built_in.last().unwrap()).unwrap();
         let command = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(Some(command), crate::compact::hook_command().as_deref());
@@ -1400,16 +1420,16 @@ mod tests {
     fn lead_cleans_output_even_when_rtk_is_installed_without_a_user_hook() {
         let mut lead = worker();
         lead.parent = None;
-        let a = args(&lead, &Settings::default(), None, None, true);
+        let a = args(&lead, &Settings::default(), None, None, &[], true);
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "^Bash$");
     }
 
     #[test]
     fn short_replies_reach_the_system_prompt_only_when_on() {
-        let on = args(&worker(), &Settings::default(), None, None, false);
+        let on = args(&worker(), &Settings::default(), None, None, &[], false);
         assert!(on.windows(2).any(|w| w == ["--append-system-prompt", TERSE_REPLIES]));
-        let off = args(&worker(), &Settings { terse_replies: false, ..Settings::default() }, None, None, false);
+        let off = args(&worker(), &Settings { terse_replies: false, ..Settings::default() }, None, None, &[], false);
         assert!(!off.contains(&"--append-system-prompt".to_string()));
         assert_eq!(system_hints(false, false).as_deref(), Some(SHOW_FILES));
         assert_eq!(system_hints(true, false), Some(format!("{TERSE_REPLIES}\n{SHOW_FILES}")));
@@ -1417,7 +1437,7 @@ mod tests {
 
     #[test]
     fn leads_cannot_spawn_subagents_and_scouts_cannot_edit() {
-        let denied = |t: &Thread| args(t, &Settings::default(), None, None, false).windows(2).find(|w| w[0] == "--disallowedTools").map(|w| w[1].clone());
+        let denied = |t: &Thread| args(t, &Settings::default(), None, None, &[], false).windows(2).find(|w| w[0] == "--disallowedTools").map(|w| w[1].clone());
         let mut lead = worker();
         lead.parent = None;
         assert_eq!(denied(&lead).as_deref(), Some("Agent,Task"));
@@ -1426,7 +1446,7 @@ mod tests {
         scout.scout = true;
         assert_eq!(denied(&scout).as_deref(), Some("Write,Edit,MultiEdit,NotebookEdit"));
         for rtk in [false, true] {
-            let a = args(&scout, &Settings::default(), None, None, rtk);
+            let a = args(&scout, &Settings::default(), None, None, &[], rtk);
             let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
             assert!(settings["hooks"].get("PreToolUse").is_none());
             assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "^Bash$");
@@ -1435,7 +1455,7 @@ mod tests {
 
     #[test]
     fn worker_with_a_config_still_ignores_user_servers() {
-        let a = args(&worker(), &Settings::default(), Some(std::path::Path::new("/tmp/graph.json")), Some(std::path::Path::new("/leo-tokens")), false);
+        let a = args(&worker(), &Settings::default(), Some(std::path::Path::new("/tmp/graph.json")), Some(std::path::Path::new("/leo-tokens")), &[], false);
         assert!(a.windows(2).any(|w| w == ["--mcp-config", "/tmp/graph.json"]));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
@@ -1451,6 +1471,7 @@ mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready, ..ProcTurn::default() }),
             background: Mutex::default(),
+            walls: vec![],
         });
         core.claude.lock().unwrap().insert(id.into(), proc.clone());
         core.edit(id, |t| {
@@ -1507,6 +1528,30 @@ mod tests {
         }
         assert_eq!(written[1]["response"]["response"]["updatedInput"], ls);
         assert_eq!(written[3]["response"]["response"]["updatedInput"], ask);
+    }
+
+    #[test]
+    fn a_walled_thread_is_denied_every_wall_and_loads_no_user_mcp_servers() {
+        let mut t = worker();
+        (t.parent, t.walled) = (None, true);
+        let a = args(&t, &Settings::default(), None, None, &["/other".into()], false);
+        assert!(a.contains(&"--strict-mcp-config".to_string()));
+        let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
+        assert_eq!(settings["permissions"]["deny"], json!(["Read(//other)", "Read(//other/**)", "Edit(//other)", "Edit(//other/**)"]));
+        assert_eq!(settings["permissions"]["ask"], json!(["Bash", "Edit", "Write", "NotebookEdit"]));
+    }
+
+    #[test]
+    fn a_walled_thread_asks_even_when_agents_run_on_their_own() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        assert!(core.lock().settings.autonomous);
+        core.edit(&id, |t| (t.walled, t.cwd) = (true, Some("/tmp/leo-walled".into())));
+        let (proc, _reader) = live_proc(&core, &id, true);
+        let input = json!({"file_path": "/tmp/leo-elsewhere/x"});
+        handle(&core, &id, &proc, &json!({"type": "control_request", "request_id": "out", "request": {"subtype": "can_use_tool", "tool_name": "Write", "input": input}}));
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::WaitingApproval);
+        core.claude.lock().unwrap().remove(&id);
     }
 
     #[test]
@@ -1665,14 +1710,14 @@ mod tests {
         let mut t = worker();
         t.parent = None;
         let mut prefs = Settings { lead_cache_1h: true, ..Settings::default() };
-        let a = args(&t, &prefs, None, None, true);
+        let a = args(&t, &prefs, None, None, &[], true);
         assert!(!a.contains(&"--strict-mcp-config".to_string()));
         assert!(a.windows(2).any(|w| w == ["--effort", "medium"]));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert_eq!(settings["promptCacheTtl"], "1h");
         assert!(settings.get("idleCompaction").is_none());
         prefs.lead_cache_1h = false;
-        let a = args(&t, &prefs, None, None, true);
+        let a = args(&t, &prefs, None, None, &[], true);
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert!(settings.get("promptCacheTtl").is_none());
     }
@@ -1710,7 +1755,7 @@ mod tests {
         *proc.last_used.lock().unwrap() = Instant::now() - Duration::from_secs(45);
         assert!(!retained());
         let st = core.lock();
-        let argv = args(st.thread(&id).unwrap(), &st.settings, None, None, false);
+        let argv = args(st.thread(&id).unwrap(), &st.settings, None, None, &[], false);
         assert!(argv.windows(2).any(|a| a == ["--resume", "saved"]));
     }
 

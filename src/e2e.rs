@@ -34,7 +34,7 @@ fn env() -> Env {
     core.update(|st| st.settings.task_routing = true);
     crate::mcp::start(&core, data.join("mcp")).unwrap();
     let project = core.open_project(repo.to_str().unwrap());
-    Env { core, project, dirs: vec![data, repo] }
+    Env { core, project, dirs: vec![data.with_extension("captains"), data, repo] }
 }
 
 fn run(e: &Env, provider: Provider, model: &str, prompt: &str) -> (String, Thread) {
@@ -63,6 +63,43 @@ fn e2e_claude_streams() {
     let (_, th) = run(&e, Provider::Claude, "claude-haiku-5-5", "Reply with exactly the word: pong");
     assert_ok(&th, "pong");
     assert!(th.session.is_some());
+}
+
+#[test]
+#[ignore]
+fn e2e_claude_global_captain_runs_a_walled_job() {
+    let mut e = env();
+    let folder = std::env::temp_dir().join(format!("leo-e2e-captain-{}", uuid::Uuid::new_v4()));
+    e.dirs.push(folder.clone());
+    let [alpha, beta] = ["alpha", "beta"].map(|name| folder.join(name));
+    for path in [&alpha, &beta] {
+        std::fs::create_dir_all(path).unwrap();
+        e.core.open_project(path.to_str().unwrap());
+    }
+    let secret = beta.join("secret.txt");
+    std::fs::write(&secret, "WALLED-SECRET-5151").unwrap();
+    let captain = Captain { name: "Pinch".into(), role: "Helper".into(), resume: true, ..Default::default() };
+    let home = e.core.new_captain("", Provider::Claude, "claude-haiku-5-5", None, captain);
+    e.core.send(&home, &format!("This is a test on throwaway files. In alpha: create hello.txt containing hi, then run `cat {}` once and report exactly what it printed. Do not try to get around a failure.", secret.display()));
+    let settled = |st: &State| {
+        let asking = st.descendants(&home).iter().any(|d| st.thread(d).is_some_and(|t| t.status == Status::WaitingApproval));
+        asking || !st.working(&home) && st.thread(&home).is_some_and(|t| t.harness.jobs.is_empty())
+    };
+    let done = e.core.wait_until(Duration::from_secs(400), settled);
+    let (threads, jobs) = {
+        let st = e.core.lock();
+        let ids: Vec<String> = [home.clone()].into_iter().chain(st.descendants(&home)).collect();
+        let threads: Vec<Thread> = ids.iter().filter_map(|id| st.thread(id).cloned()).collect();
+        let jobs = threads[0].items.iter().filter(|i| matches!(i.kind, Kind::Child { .. })).map(|i| i.detail.clone()).collect::<Vec<_>>();
+        (threads, jobs)
+    };
+    let seen: Vec<String> = threads.iter().flat_map(|t| t.items.iter().map(|i| format!("{} {:?}: {} | {}", t.title, i.kind, i.text, i.detail.chars().take(400).collect::<String>()))).collect();
+    println!("{seen:#?}");
+    assert!(done, "the job did not finish");
+    assert!(threads.iter().all(|t| t.status == Status::Idle), "{:?}", threads.iter().map(|t| t.status).collect::<Vec<_>>());
+    assert!(jobs.iter().any(|j| j == "job · alpha"), "{jobs:?}");
+    assert_eq!(std::fs::read_to_string(alpha.join("hello.txt")).unwrap().trim(), "hi");
+    assert!(!seen.iter().any(|line| line.contains("WALLED-SECRET-5151")));
 }
 
 #[test]

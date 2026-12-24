@@ -888,7 +888,7 @@ impl App {
                             ui.ctx().copy_text(item.text.clone());
                             ui.close();
                         }
-                        if own && ui.add_enabled(!t.worktree_pending, egui::Button::new("Fork from here")).clicked() {
+                        if own && !t.project.is_empty() && ui.add_enabled(!t.worktree_pending, egui::Button::new("Fork from here")).clicked() {
                             fork = true;
                             ui.close();
                         }
@@ -932,7 +932,7 @@ impl App {
                             quote = true;
                             ui.close();
                         }
-                        if !t.is_worker() && ui.add_enabled(!t.worktree_pending, egui::Button::new("Fork from here")).clicked() {
+                        if !t.is_worker() && !t.project.is_empty() && ui.add_enabled(!t.worktree_pending, egui::Button::new("Fork from here")).clicked() {
                             fork = true;
                             ui.close();
                         }
@@ -1138,7 +1138,7 @@ impl App {
         if !mine {
             return;
         }
-        if ui.add_enabled(!t.worktree_pending, button("Fork")).on_disabled_hover_text("Waiting for the worktree").clicked()
+        if !t.project.is_empty() && ui.add_enabled(!t.worktree_pending, button("Fork")).on_disabled_hover_text("Waiting for the worktree").clicked()
             && let Some(id) = self.core.fork(&t.id, &item.id)
         {
             self.thread = Some(id);
@@ -1548,7 +1548,7 @@ impl App {
     }
 
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
-        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress(), c.last_turn_stopped));
+        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress(), c.last_turn_stopped, c.captain.as_ref().map(|k| (k.sprite.clone(), k.name.clone()))));
         let latest = c.as_ref().map_or_else(String::new, |c| self.cached_child_line(ui.ctx(), child, c.5).to_owned());
         let shared: Vec<(&str, &[String])> = self.overlaps.iter().filter_map(|o| o.other(child).map(|n| (short(n), o.paths.as_slice()))).collect();
         let overlap = shared.first().map(|(name, paths)| {
@@ -1575,7 +1575,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 // Status on the right first, so a long task line truncates instead of overlapping it.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some((color, status, _, _, _, _, _, stopped)) = &c {
+                    if let Some((color, status, _, _, _, _, _, stopped, _)) = &c {
                         let word = match status {
                             Status::Running => "running",
                             Status::WaitingApproval => "needs you",
@@ -1591,11 +1591,16 @@ impl App {
                     if let Some((done, total)) = c.as_ref().and_then(|c| c.6) {
                         ui.label(tag(&format!("{done}/{total}")));
                     }
+                    let captain = c.as_ref().and_then(|c| c.8.as_ref());
                     let (emoji, name) = c.as_ref().map_or(("", ""), |(_, _, name, ..)| name.split_once(' ').unwrap_or(("", name)));
+                    let (emoji, name) = captain.map_or((emoji, name), |(_, captain)| ("", captain.as_str()));
                     ui.add_space(8.0);
                     ui.label(tag(&if item.detail.is_empty() { name.to_string() } else { format!("{name} · {}", item.detail) }));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.label(ico(icon::GIT_FORK).color(p().muted));
+                        if let Some((art, _)) = captain {
+                            sprites::sprite(ui, art, 16.0, sprites::Pose::Still);
+                        }
                         if !emoji.is_empty() {
                             ui.label(RichText::new(emoji).color(p().muted));
                         }

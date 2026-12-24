@@ -460,6 +460,9 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, _images: &[String
     if text.is_empty() {
         return Err("empty message".into());
     }
+    if core.lock().thread(id).is_some_and(|t| t.walled) {
+        return Err("Antigravity cannot keep a captain inside its project. Switch this thread to Claude or Codex.".into());
+    }
     let Some(p) = ensure(core, id, turn)? else { return Ok(()) };
     *p.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     p.write(&json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}))
@@ -555,6 +558,7 @@ mod tests {
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
+            walled: false,
             captain: None,
             ask_push: false,
             routed_note: None,
@@ -657,6 +661,17 @@ mod tests {
             assert!(Instant::now() < deadline, "the turn never ended");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_walled_thread_is_refused_before_antigravity_starts() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project("/tmp");
+        let id = core.new_thread(&project, Provider::Agy, "default", None);
+        core.edit(&id, |t| t.walled = true);
+        let err = send(&core, &id, 1, "hi", &[]).unwrap_err();
+        assert!(err.contains("Claude or Codex"), "{err}");
     }
 
     #[test]

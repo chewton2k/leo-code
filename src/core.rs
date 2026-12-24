@@ -66,7 +66,7 @@ pub(crate) const UNDONE: &str = "Files restored to before this message";
 const STILL_REMEMBERS: &str = " The agent still remembers later turns.";
 pub(crate) const REWOUND: &str = "Rewound: the agent starts again from here. Files are unchanged.";
 
-pub(crate) const CHIEF_PREFIX: &str = "[leo] From your chief captain";
+pub(crate) const JOB_PREFIX: &str = "[leo] A job from captain";
 
 /// The latest complete user request for retry or resume.
 pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
@@ -495,6 +495,7 @@ pub struct Core {
     pub changed: Condvar,
     repaint: Box<dyn Fn() + Send + Sync>,
     pub(crate) store: Store,
+    hands: Mutex<()>,
     worktree_cleanup: Mutex<()>,
     closing: AtomicBool,
     process_start: Mutex<()>,
@@ -614,6 +615,7 @@ impl Core {
             changed: Condvar::new(),
             repaint: Box::new(repaint),
             store,
+            hands: Mutex::default(),
             worktree_cleanup: Mutex::new(()),
             closing: AtomicBool::new(false),
             process_start: Mutex::new(()),
@@ -1089,7 +1091,7 @@ impl Core {
         crate::git::remove_saved_worktree(&repo, &path)
     }
 
-    fn kill_agent(&self, thread: &str) {
+    pub(crate) fn kill_agent(&self, thread: &str) {
         let claude = self.claude.lock().unwrap().remove(thread).map(|p| p.pid);
         let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(thread).map(|p| p.pid);
         claude.into_iter().chain(agy).for_each(kill_group);
@@ -1141,6 +1143,7 @@ impl Core {
             let depth = parent.and_then(|p| st.thread(p)).map(|p| p.depth + 1).unwrap_or(0);
             let id = uuid::Uuid::new_v4().to_string();
             let name = pick_name(st, project);
+            let walled = parent.and_then(|p| st.thread(p)).is_some_and(|p| p.walled);
             st.threads.push(Thread {
                 id: id.clone(),
                 name,
@@ -1170,6 +1173,7 @@ impl Core {
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
+                walled,
                 captain: None,
                 ask_push: false,
                 routed_note: None,
@@ -1194,9 +1198,12 @@ impl Core {
     pub fn new_captain(&self, project: &str, provider: Provider, model: &str, effort: Option<String>, captain: Captain) -> String {
         let in_repo = self.lock().project(project).is_some_and(|p| std::path::Path::new(&p.path).ancestors().any(|d| d.join(".git").exists()));
         let id = self.new_thread(project, provider, model, None);
+        let home = project.is_empty().then(|| self.store.captain_home(&id).to_string_lossy().into_owned());
         self.update(|st| {
             if let Some(t) = st.thread_mut(&id) {
                 (t.effort, t.worktree_pending) = (effort, in_repo);
+                t.walled = home.is_some() || captain.home.is_some();
+                t.cwd = home;
             }
             apply_captain(st, &id, captain);
             self.store.save_meta(st);
@@ -1204,8 +1211,41 @@ impl Core {
         id
     }
 
+    pub fn captain_hand(self: &Arc<Self>, home: &str, project: &str) -> Option<String> {
+        let _one = self.hands.lock().unwrap_or_else(|e| e.into_inner());
+        let (existing, provider, model, effort, captain) = {
+            let st = self.lock();
+            let t = st.thread(home)?;
+            let captain = Captain { home: Some(home.to_string()), chief: false, ..t.captain.clone()? };
+            let hand = |h: &&Thread| !h.archived && h.project == project && h.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(home));
+            let existing = st.threads.iter().find(hand).map(|h| {
+                let stale = !h.busy() && (h.provider, &h.model, &h.effort) != (t.provider, &t.model, &t.effort);
+                (h.id.clone(), stale)
+            });
+            (existing, t.provider, t.model.clone(), t.effort.clone(), captain)
+        };
+        let Some((id, stale)) = existing else {
+            return Some(self.new_captain(project, provider, &model, effort, captain));
+        };
+        if stale {
+            if self.lock().thread(&id).is_some_and(|h| h.provider == provider) {
+                self.set_model(&id, provider, &model, effort.as_deref());
+            } else {
+                let _ = self.apply_switch(&id, provider, &model, effort.as_deref());
+            }
+        }
+        Some(id)
+    }
+
     pub fn set_captain(&self, thread: &str, captain: Captain) {
         self.update(|st| {
+            let hands: Vec<String> = st.threads.iter()
+                .filter(|t| t.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(thread)))
+                .map(|t| t.id.clone())
+                .collect();
+            for hand in hands {
+                apply_captain(st, &hand, Captain { home: Some(thread.to_string()), chief: false, ..captain.clone() });
+            }
             apply_captain(st, thread, captain);
             self.store.save_meta(st);
         });
@@ -1517,7 +1557,7 @@ impl Core {
             t.recall = (!hints.is_empty()).then(|| format!("{}\n{hints}", crate::memory::HINTS_HEADER));
         }
         if let Some(c) = &t.captain {
-            t.ask_push = !c.push || text.starts_with(CHIEF_PREFIX);
+            t.ask_push = !c.push || text.starts_with(JOB_PREFIX);
         }
         let start = begin_turn_with(t, text, images);
         if compact {
@@ -1960,6 +2000,7 @@ impl Core {
                 false
             });
             if !prepared || !core.set_up_worktree(&id, turn) {
+                core.wake(&id);
                 return;
             }
             let compact = core.compacting.lock().unwrap().get(&id) == Some(&turn);
@@ -2230,10 +2271,10 @@ impl Core {
     /// its conversation before item `upto`, or all of it; `setup` adjusts it before it is saved.
     fn branch(&self, thread: &str, upto: Option<&str>, setup: impl FnOnce(&mut Thread)) -> Option<String> {
         self.ensure_loaded(thread);
-        let (project, provider, model, effort, cwd, carried) = {
+        let (project, provider, model, effort, cwd, walled, carried) = {
             let st = self.lock();
             let t = st.thread(thread)?;
-            if t.worktree_pending {
+            if t.worktree_pending || t.project.is_empty() {
                 return None;
             }
             let mut before = t.clone();
@@ -2243,12 +2284,13 @@ impl Core {
                 // Later messages and edits are not part of the conversation up to here.
                 (before.queue, before.touched_paths) = (vec![], vec![]);
             }
-            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), handoff_body(&before, None))
+            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), t.walled, handoff_body(&before, None))
         };
         let id = self.new_thread(&project, provider, &model, None);
         self.update(|st| {
             if let Some(t) = st.thread_mut(&id) {
                 (t.effort, t.cwd, t.handoff) = (effort, cwd, Some(wrap_handoff(provider, &carried)));
+                t.walled = walled;
                 t.inherited = (!carried.is_empty()).then_some(carried);
                 setup(t);
             }
@@ -2304,6 +2346,10 @@ impl Core {
         let question = question.trim();
         if question.is_empty() {
             self.notice(thread, "Ask a question after /leo:btw");
+            return None;
+        }
+        if self.lock().thread(thread).is_some_and(|t| t.project.is_empty()) {
+            self.notice(thread, "Side questions need a project thread");
             return None;
         }
         let id = self.side_thread(thread, question)?;
@@ -2369,8 +2415,11 @@ impl Core {
 
     fn stop_threads(self: &Arc<Self>, thread: &str, cascade: bool, rebuild: bool) {
         let stopping = self.update(|st| {
-            if let Some(t) = st.thread_mut_if(thread, |t| !t.harness.awaiting.is_empty()) {
+            if let Some(t) = st.thread_mut_if(thread, |t| !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty()) {
                 t.harness.awaiting.clear();
+                if !rebuild {
+                    t.harness.jobs.clear();
+                }
             }
             let mut ids = if cascade { st.descendants(thread) } else { vec![] };
             ids.push(thread.to_string());
@@ -2631,6 +2680,7 @@ impl Core {
             st.threads.retain(|t| !ids.contains(&t.id));
             for id in &ids {
                 self.store.remove_items(id);
+                self.store.remove_captain_home(id);
             }
             let worktrees: Vec<_> = worktrees.into_iter().filter(|(_, path)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect();
             for (_, path) in &worktrees {
@@ -2673,8 +2723,9 @@ impl Core {
     /// Stop a thread and all its descendants, marking them cancelled.
     pub fn cancel(self: &Arc<Self>, thread: &str) {
         let cancelled = self.update(|st| {
-            if let Some(t) = st.thread_mut_if(thread, |t| !t.harness.awaiting.is_empty()) {
+            if let Some(t) = st.thread_mut_if(thread, |t| !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty()) {
                 t.harness.awaiting.clear();
+                t.harness.jobs.clear();
             }
             let mut ids = st.descendants(thread);
             ids.push(thread.to_string());
@@ -2696,6 +2747,9 @@ impl Core {
             if !cancelled.is_empty() {
                 self.store.save_meta(st);
             }
+            if st.thread(thread).is_some_and(|t| t.parent.is_some()) {
+                st.settling.insert(thread.to_string());
+            }
             cancelled
         });
         for (id, provider, turn, pid) in cancelled {
@@ -2705,9 +2759,7 @@ impl Core {
                 self.interrupt(&id, provider, turn);
             }
         }
-        if let Some((lead, start)) = self.wake_lead(thread) {
-            self.launch_turn(&lead, start);
-        }
+        self.wake(thread);
     }
 
     pub fn answer(self: &Arc<Self>, thread: &str, item: &str, allow: bool) {
@@ -2847,15 +2899,69 @@ impl Core {
             });
         }
         if let Some(start) = self.finish_turn(thread, turn, end) {
+            self.unsettle(thread);
             self.launch_turn(thread, start);
         } else if self.lock().thread(thread).is_some_and(|t| t.turn == turn && t.harness.measuring) {
+            self.unsettle(thread);
             self.measure(thread, turn);
-        } else if let Some((lead, start)) = self.wake_lead(thread) {
-            self.launch_turn(&lead, start);
+        } else {
+            self.wake(thread);
         }
     }
 
-    fn wake_lead(&self, worker: &str) -> Option<(String, TurnStart)> {
+    fn unsettle(&self, thread: &str) {
+        if self.lock().settling.contains(thread) {
+            self.update(|st| st.settling.remove(thread));
+        }
+    }
+
+    pub(crate) fn wake(self: &Arc<Self>, thread: &str) {
+        for (id, start) in self.wakes(thread) {
+            self.launch_turn(&id, start);
+        }
+    }
+
+    pub(crate) fn wakes(&self, thread: &str) -> Vec<(String, TurnStart)> {
+        let mut woken: Vec<_> = self.wake_lead(thread).into_iter().collect();
+        self.unsettle(thread);
+        let callers: Vec<String> = {
+            let st = self.lock();
+            let chain: Vec<&str> = std::iter::successors(Some(thread), |id| st.thread(id)?.parent.as_deref()).collect();
+            let waits = |t: &&Thread| !t.harness.jobs.is_empty() && (t.id == thread || t.harness.jobs.iter().any(|job| chain.contains(&job.as_str())));
+            st.threads.iter().filter(waits).map(|t| t.id.clone()).collect()
+        };
+        woken.extend(callers.iter().filter_map(|caller| self.wake_jobs(caller)));
+        woken
+    }
+
+    pub(crate) fn wake_jobs(&self, caller: &str) -> Option<(String, TurnStart)> {
+        if self.lock().thread(caller)?.harness.jobs.is_empty() {
+            return None;
+        }
+        self.ensure_loaded(caller);
+        self.update(|st| {
+            let t = st.thread(caller)?;
+            if !t.loaded || !st.settings.auto_continue || t.busy() || !t.queue.is_empty() || t.archived || t.harness.pokes >= MAX_POKES || asks(&t.items) {
+                return None;
+            }
+            if t.harness.jobs.iter().any(|job| st.working(job)) {
+                return None;
+            }
+            let report: String = t.harness.jobs.iter().filter_map(|job| st.thread(job)).map(worker_report).collect();
+            let t = st.thread_mut(caller)?;
+            t.harness.jobs.clear();
+            if report.is_empty() {
+                self.store.save_meta(st);
+                return None;
+            }
+            let start = self.auto_turn(t, format!("{JOBS_DONE}{report}"));
+            self.save_thread(t);
+            self.store.save_meta(st);
+            Some((caller.to_string(), start))
+        })
+    }
+
+    pub(crate) fn wake_lead(&self, worker: &str) -> Option<(String, TurnStart)> {
         let lead = self.lock().thread(worker)?.parent.clone()?;
         self.ensure_loaded(&lead);
         self.update(|st| {
@@ -2956,6 +3062,9 @@ impl Core {
         let start = self.update(|st| {
             if !st.thread(thread).is_some_and(|t| t.active_turn(turn)) {
                 return None;
+            }
+            if st.thread(thread).is_some_and(|t| t.parent.is_some()) {
+                st.settling.insert(thread.to_string());
             }
             let settings = st.settings.clone();
             let codex_on = settings.codex.enabled;
@@ -3119,7 +3228,7 @@ impl Core {
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why)
                     if t.captain.as_ref().map_or(settings.auto_switch || (t.is_worker() && task_routing && t.routed_note.is_none()), |c| c.switch)
                         && usage_spent(&why)
-                        && !settings.fallback_providers(t.provider, &t.tried_providers).is_empty() =>
+                        && settings.fallback_providers(t.provider, &t.tried_providers).iter().any(|p| !(t.walled && *p == Provider::Agy)) =>
                 {
                     let from = t.provider;
                     if from == Provider::Codex {
@@ -3128,7 +3237,7 @@ impl Core {
                     if !t.tried_providers.contains(&from) {
                         t.tried_providers.push(from);
                     }
-                    let next = settings.fallback_providers(from, &t.tried_providers)[0];
+                    let next = settings.fallback_providers(from, &t.tried_providers).into_iter().find(|p| !(t.walled && *p == Provider::Agy)).expect("checked above");
                     let tier = t.tier.as_deref().unwrap_or(crate::mcp::DEFAULT_TIER);
                     let (model, effort): (String, String) = if task_routing || t.is_worker() {
                         match next {
@@ -3404,6 +3513,7 @@ fn begin_turn(t: &mut Thread, text: String) -> TurnStart {
 }
 
 const WORKERS_DONE: &str = "[leo] Your workers finished. Check their results against the task, then report. leo.wait(id) returns a full result.";
+const JOBS_DONE: &str = "[leo] Your jobs finished. Check what each reports against what was asked, then tell the user what changed and what needs them.";
 
 fn worker_report(c: &Thread) -> String {
     let outcome = match c.status {
@@ -3460,32 +3570,39 @@ fn turn_prompt(t: &Thread, text: &str) -> String {
         _ => prompt,
     };
     match &t.captain {
-        Some(c) if t.session.is_none() && !text.starts_with('/') => format!("{prompt}\n\n{}", captain_brief(c)),
+        Some(c) if t.session.is_none() && !text.starts_with('/') => format!("{prompt}\n\n{}", captain_brief(c, t.project.is_empty())),
         _ => prompt,
     }
 }
 
 fn apply_captain(st: &mut State, thread: &str, captain: Captain) {
     for id in st.descendants(thread) {
+        let working = st.working(&id);
         if let Some(worker) = st.thread_mut(&id) {
-            worker.ask_push = !captain.push;
+            worker.ask_push = !captain.push || working && worker.ask_push;
         }
     }
+    let working = st.working(thread);
     let Some(t) = st.thread_mut(thread) else { return };
     t.title = captain.name.clone();
-    t.ask_push = !captain.push;
+    t.ask_push = !captain.push || working && t.ask_push;
     if !captain.resume {
         (t.resume_at, t.resume_text) = (None, None);
     }
     t.captain = Some(captain);
 }
 
-fn captain_brief(c: &Captain) -> String {
+fn captain_brief(c: &Captain, home: bool) -> String {
     let mut brief = if c.chief {
         format!("[leo] You are {}, the chief captain. The user talks to you. Hand work to the captain that owns it with leo.captains (list, send, wait), check what comes back, and report plainly. If no captain fits, do small things yourself, or suggest one by calling leo.captains.propose; only that call suggests a captain, naming one in your reply does nothing.", c.name)
+    } else if home {
+        format!("[leo] You are {}, a standing {} captain.", c.name, c.role.to_lowercase())
     } else {
-        format!("[leo] You are {}, a standing {} captain for this project, working in your own copy of it.", c.name, c.role.to_lowercase())
+        format!("[leo] You are {}, a standing {} captain, working in your own copy of this project. Other folders are closed to you.", c.name, c.role.to_lowercase())
     };
+    if home {
+        brief.push_str("\nThis page is your home: the user talks to you here. Every project folder is closed to you on this page, so your own shell and file tools cannot read, write or run anything in one. Do not try. For any task in a project, your first step is a leo_run call: leo.captains.send('me', task, project), then leo.captains.wait('me', seconds, project). Put the whole task in it, with full paths. Answer only small questions that need no project yourself. Name only a project the user named in their last message; if they named none and several are open, ask which. Check a result before you call it done, then say what changed and what needs the user, without narrating your steps. Keep decisions, open work and how the user likes things in CAPTAIN.md in this folder, and read it when your context looks thin.");
+    }
     if !c.job.trim().is_empty() {
         brief.push_str(&format!("\nYour job: {}", c.job.trim()));
     }
@@ -3498,7 +3615,8 @@ fn captain_brief(c: &Captain) -> String {
     if !c.skills.is_empty() {
         brief.push_str(&format!("\nUse these skills where they apply: {}.", c.skills.join(", ")));
     }
-    if c.crew_limit > 0 {
+    if home {
+    } else if c.crew_limit > 0 {
         brief.push_str(&format!("\nFor big jobs, bring in a crew with leo.delegate, at most {} workers per task. Check their work before you report.", c.crew_limit));
     } else {
         brief.push_str("\nDo the work yourself; you have no crew.");
@@ -4008,6 +4126,7 @@ pub(crate) mod tests {
 
     impl Drop for TestDir {
         fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.with_extension("captains"));
             // The store's writer thread may still be finishing a save, which makes one removal fail on a new file.
             for _ in 0..50 {
                 if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {

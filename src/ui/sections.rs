@@ -70,7 +70,8 @@ impl App {
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let mut floating = None;
         for section in order.clone() {
-            if section == Section::Agent && self.focused.is_none() {
+            let no_project = self.focused.as_ref().is_some_and(|(_, t)| t.project.is_empty());
+            if section == Section::Agent && self.focused.is_none() || section == Section::Git && no_project {
                 continue;
             }
             let id = egui::Id::new(("panel-section", section.key()));

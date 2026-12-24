@@ -181,8 +181,11 @@ impl App {
         let Some(dir) = self.side.dir.clone() else { return };
         let home = std::env::var("HOME").unwrap_or_default();
         let thread = self.focused.as_ref().map(|(_, t)| t);
-        let worktree = thread.is_some_and(|t| t.cwd.is_some());
-        let shown = if worktree {
+        let own_folder = thread.is_some_and(|t| t.project.is_empty());
+        let worktree = thread.is_some_and(|t| t.cwd.is_some()) && !own_folder;
+        let shown = if own_folder {
+            "Captain's folder".into()
+        } else if worktree {
             std::path::Path::new(&dir).file_name().map_or(dir.clone(), |n| n.to_string_lossy().into_owned())
         } else {
             tilde(&dir, &home)
