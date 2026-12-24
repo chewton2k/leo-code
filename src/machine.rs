@@ -5,6 +5,7 @@ use std::time::Duration;
 
 pub const EVERY: Duration = Duration::from_secs(3);
 const KEEP_SECONDS: i64 = 30 * 60;
+static DISK: Mutex<String> = Mutex::new(String::new());
 static HISTORY: Mutex<VecDeque<Sample>> = Mutex::new(VecDeque::new());
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,9 +34,15 @@ fn keep(history: &mut VecDeque<Sample>, sample: Sample) {
     }
 }
 
+pub fn watch(dir: &str) {
+    dir.clone_into(&mut DISK.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
 pub fn record(dir: String) {
+    watch(&dir);
     std::thread::spawn(move || {
         loop {
+            let dir = DISK.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let load = load(&dir);
             let sample = Sample { at: crate::core::unix_now(), cpu: load.cpu_percent as f32, memory: share(load.memory) as f32, disk: share(load.disk) as f32 };
             keep(&mut HISTORY.lock().unwrap_or_else(|e| e.into_inner()), sample);

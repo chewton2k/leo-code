@@ -106,6 +106,7 @@ impl App {
             }
             released |= handle.drag_stopped();
             if handle.has_focus() {
+                ui.memory_mut(|memory| memory.set_focus_lock_filter(id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
                 let by = ui.input(|i| i32::from(i.key_pressed(Key::ArrowDown)) - i32::from(i.key_pressed(Key::ArrowUp)));
                 if by != 0 {
                     step = Some((section, by));

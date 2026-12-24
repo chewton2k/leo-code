@@ -142,6 +142,7 @@ impl App {
         }
         if self.side.load_job.is_none() && self.side.load_at.is_none_or(|at| at.elapsed() >= LOAD_EVERY) {
             self.side.load_at = Some(Instant::now());
+            crate::machine::watch(&dir);
             self.side.load_job = Some(spawn_job(ctx, move || crate::machine::load(&dir)));
         }
     }

@@ -2052,6 +2052,10 @@ fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
             let mut path = url[HOST.len()..].split(['/', '#']);
             let (owner, repo, kind) = (path.next(), path.next(), path.next());
             let number = path.next().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if keeps_its_url(&out) {
+                out.push_str(url);
+                continue;
+            }
             let (Some(owner), Some(repo), Some("pull" | "issues"), Some(number)) = (owner, repo, kind, number) else {
                 out.push_str(url);
                 continue;
@@ -2074,6 +2078,13 @@ fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
         out.push_str(rest);
     }
     out.into()
+}
+
+fn keeps_its_url(before: &str) -> bool {
+    let line = &before[before.rfind('\n').map_or(0, |at| at + 1)..];
+    let definition = line.trim_start().starts_with('[') && line.trim_end_matches([' ', '<']).ends_with("]:");
+    let indented = line.starts_with("    ") || line.starts_with('\t');
+    definition || indented || before.contains("~~~") && before.lines().filter(|line| line.trim_start().starts_with("~~~")).count() % 2 == 1
 }
 
 fn task_line(line: &str) -> bool {
@@ -2140,7 +2151,14 @@ mod tests {
         assert_eq!(github_links(&format!("<{url}>")), format!("[{logo} o/r#19]({url})"));
         assert_eq!(github_links(&format!("[the fix]({url})")), format!("[{logo} the fix]({url})"));
         assert_eq!(github_links(&format!("[{url}]({url})")), format!("[{logo} {url}]({url})"));
-        for same in ["`https://github.com/o/r/pull/19`", "https://github.com/o/r/tree/main", "plain text"] {
+        for same in [
+            "`https://github.com/o/r/pull/19`",
+            "https://github.com/o/r/tree/main",
+            "plain text",
+            "[1]: https://github.com/o/r/pull/19",
+            "    curl https://github.com/o/r/pull/19",
+            "~~~\nhttps://github.com/o/r/pull/19\n~~~",
+        ] {
             assert_eq!(github_links(same), same);
         }
     }
