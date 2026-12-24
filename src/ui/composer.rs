@@ -871,7 +871,7 @@ impl App {
         }
         let mut texts = Vec::new();
         for text in &t.queue {
-            let Some((text, images)) = self.core.unqueue(&t.id, 0, text) else { break };
+            let Some((text, images)) = self.core.unqueue(&t.id, 0, text, t.queue_images.get(texts.len()).map_or(&[][..], Vec::as_slice)) else { break };
             for path in images {
                 add_image(&t.id, PathBuf::from(path));
             }
@@ -888,32 +888,65 @@ impl App {
     fn queued_messages(&mut self, ui: &mut Ui, t: &Thread, height: f32) {
         egui::ScrollArea::vertical().id_salt(("queued", &t.id)).max_height(height).min_scrolled_height(0.0).show(ui, |ui| {
             for (index, text) in t.queue.iter().enumerate() {
-                ui.push_id(index, |ui| {
+                ui.push_id((t.turn, index), |ui| {
                     card(p().tint).show(ui, |ui| {
-                        ui.set_max_width(ui.available_width().min(300.0));
+                        ui.set_max_width(ui.available_width().min(420.0));
                         ui.spacing_mut().interact_size.y = 20.0;
                         ui.horizontal(|ui| {
-                            let line: String = text.chars().take_while(|c| !matches!(c, '\n' | '\r')).take(48).collect();
-                            let suffix = if line.len() < text.len() { "…" } else { "" };
-                            let label = if text.is_empty() {
-                                let count = t.queue_images.get(index).map_or(0, Vec::len);
-                                format!("Queued: {count} image{}", if count == 1 { "" } else { "s" })
-                            } else {
-                                format!("Queued: {line}{suffix}")
-                            };
-                            ui.scope(|ui| {
-                                ui.set_max_width((ui.available_width() - 28.0).max(0.0));
-                                ui.add(egui::Label::new(RichText::new(label).color(p().muted)).truncate());
-                            });
-                            let clicked = ui.small_button("×").on_hover_text("Back to the composer").clicked();
-                            if let Some((text, imgs)) = clicked.then(|| self.core.unqueue(&t.id, index, text)).flatten() {
-                                // An accidental Enter queues; × brings the message back so it can go out with Send now.
-                                self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
-                                for path in imgs.into_iter().map(PathBuf::from) {
-                                    add_image(&t.id, path);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let images = t.queue_images.get(index).map_or(&[][..], Vec::as_slice);
+                                let blocked = if !images.is_empty() {
+                                    Some("Messages with images wait for the next turn")
+                                } else if t.busy() && text.starts_with('/') {
+                                    Some("Commands wait for their own turn")
+                                } else if t.status == Status::Stopping || t.worktree_pending {
+                                    Some("The turn can't take a message right now")
+                                } else {
+                                    None
+                                };
+                                let button = |ui: &mut Ui, glyph: &str, tip: &'static str, blocked: Option<&str>| {
+                                    let enabled = blocked.is_none();
+                                    let response = ui
+                                        .add_enabled(enabled, egui::Button::new(ico(glyph)).small().frame_when_inactive(false))
+                                        .on_hover_text(tip)
+                                        .on_disabled_hover_text(blocked.unwrap_or_default());
+                                    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tip));
+                                    response.clicked()
+                                };
+                                if button(ui, icon::TRASH, "Delete", None) {
+                                    self.core.unqueue(&t.id, index, text, images);
                                 }
-                                self.focus_composer = true;
-                            }
+                                if button(ui, icon::PENCIL_SIMPLE, "Edit in the composer", None)
+                                    && let Some((text, images)) = self.core.unqueue(&t.id, index, text, images)
+                                {
+                                    self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
+                                    for path in images.into_iter().map(PathBuf::from) {
+                                        add_image(&t.id, path);
+                                    }
+                                    self.focus_composer = true;
+                                }
+                                if button(ui, icon::ARROW_UP, "Move up", (index == 0).then_some("Already next")) {
+                                    self.core.queue_up(&t.id, index, text, images);
+                                }
+                                if button(ui, icon::LIGHTNING, "Send now", blocked) {
+                                    self.core.send_queued_now(&t.id, index, text);
+                                }
+                                let line: String = text.chars().take_while(|c| !matches!(c, '\n' | '\r')).take(48).collect();
+                                let suffix = if line.len() < text.len() { "…" } else { "" };
+                                let count = images.len();
+                                let label = if text.is_empty() {
+                                    format!("Queued: {count} image{}", if count == 1 { "" } else { "s" })
+                                } else {
+                                    format!("Queued: {line}{suffix}")
+                                };
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    let label = egui::Label::new(RichText::new(label).color(p().muted)).truncate().show_tooltip_when_elided(false);
+                                    let response = ui.add(label);
+                                    if !text.is_empty() {
+                                        response.on_hover_text(text.chars().take(600).collect::<String>());
+                                    }
+                                });
+                            });
                         });
                     });
                 });

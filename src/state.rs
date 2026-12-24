@@ -485,6 +485,9 @@ impl Thread {
         self.queue.insert(at, text);
         self.queue_images.insert(at, images);
     }
+    pub fn queued_is(&self, at: usize, text: &str, images: &[String]) -> bool {
+        self.queue.get(at).is_some_and(|q| q == text) && self.queue_images.get(at).map_or(&[][..], Vec::as_slice) == images
+    }
     /// Remove a queued message and its images.
     pub fn queue_take(&mut self, at: usize) -> (String, Vec<String>) {
         let images = if at < self.queue_images.len() { self.queue_images.remove(at) } else { vec![] };
