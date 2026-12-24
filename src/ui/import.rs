@@ -387,7 +387,7 @@ impl App {
                         import.query.clear();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !action.is_empty() && ui.add_enabled(taken.is_none(), primary_button(&format!("{action}  ⌘↵"))).clicked() {
+                        if !action.is_empty() && ui.add_enabled(taken.is_none(), primary_button(action)).clicked() {
                             confirm = true;
                         }
                         let field = egui::TextEdit::singleline(&mut import.query).id(egui::Id::new(FIELD)).hint_text(hint)
@@ -419,7 +419,6 @@ impl App {
                 egui::ScrollArea::vertical().id_salt(("import-rows", std::mem::discriminant(&import.step))).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let mut heading = "";
-                    let mut shortcut = 0;
                     for (i, choice) in choices.iter().enumerate() {
                         let title = match choice {
                             Choice::Go(_) | Choice::Paste(..) => "Sources",
@@ -450,14 +449,9 @@ impl App {
                             }
                             Choice::Project(id) => {
                                 let Some(project) = projects.iter().find(|p| p.id == *id) else { continue };
-                                let number = shortcut;
-                                shortcut += 1;
                                 row_of(ui, 44.0, &project.name, selected, 0.0, |ui| {
                                     self.project_icon(ui, project, 18.0);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if number < SHORTCUT_KEYS.len() {
-                                            keycap(ui, &format!("⌘{}", number + 1));
-                                        }
                                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                             ui.spacing_mut().item_spacing.y = 1.0;
                                             ui.add_space(5.0);

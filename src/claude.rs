@@ -70,6 +70,7 @@ impl BackgroundTasks {
 struct ProcTurn {
     number: u64,
     ready: bool,
+    answered: bool,
     interrupt: Option<String>,
     inputs: HashMap<String, Value>,
     /// Edit tool-use id -> file, noted once the tool result says the edit succeeded.
@@ -498,6 +499,17 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
         core.usage_warn("Claude", &window, percent, resets_at);
         core.update(|st| upsert_limit(&mut st.claude_limits, window, percent, resets_at));
     }
+    // Claude starts a turn of its own when a background task finishes after the last one ended.
+    if v["type"] == "system" && v["subtype"] == "init" {
+        let ended = {
+            let last = proc.turn.lock().unwrap();
+            (last.answered && !last.ready).then_some(last.number)
+        };
+        let current = core.claude.lock().unwrap().get(id).is_some_and(|p| std::ptr::eq(p.as_ref(), proc));
+        if current && let Some(number) = ended.and_then(|turn| core.follow_up_turn(id, Provider::Claude, turn)) {
+            *proc.turn.lock().unwrap() = ProcTurn { number, ready: true, ..ProcTurn::default() };
+        }
+    }
     let (turn, ready) = {
         let active = proc.turn.lock().unwrap();
         (active.number, active.ready)
@@ -521,6 +533,8 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             Ev::BackgroundEnded { task, tool } => {
                 let changed = proc.background.lock().unwrap().end(task.as_deref(), tool.as_deref());
                 if changed {
+                    // The follow-up turn is about to start, so this process is not idle.
+                    *proc.last_used.lock().unwrap() = Instant::now();
                     core.update(|_| ());
                 }
             }
@@ -767,7 +781,10 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             Ev::Result { text, error } => {
                 *proc.last_used.lock().unwrap() = Instant::now();
                 proc.streaming.lock().unwrap().take();
-                proc.turn.lock().unwrap().ready = false;
+                {
+                    let mut finished = proc.turn.lock().unwrap();
+                    (finished.ready, finished.answered) = (false, true);
+                }
                 let end = match error {
                     Some(e) if session_missing(&e) => {
                         core.edit_turn(id, turn, |t| { t.reset_context(); t.session = None; });
@@ -1294,6 +1311,32 @@ mod tests {
             ]
         );
         assert_eq!(helpers[3].report, "ok");
+    }
+
+    #[test]
+    fn a_captured_follow_up_after_a_background_task_reaches_the_thread() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let proc = Arc::new(Proc {
+            pid: u32::MAX >> 1,
+            stdin: Mutex::new(ChildStdin::from(std::os::fd::OwnedFd::from(writer))),
+            last_used: Mutex::new(Instant::now()),
+            streaming: Mutex::new(None),
+            turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
+            background: Mutex::default(),
+            walls: vec![],
+        });
+        core.claude.lock().unwrap().insert(id.clone(), proc.clone());
+        core.edit(&id, |t| (t.provider, t.status, t.turn) = (Provider::Claude, Status::Running, 1));
+        for line in include_str!("../tests/fixtures/claude_followup.jsonl").lines() {
+            handle(&core, &id, &proc, &serde_json::from_str(line).unwrap());
+        }
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        let said: Vec<&str> = t.items.iter().filter(|i| i.kind == Kind::Assistant).map(|i| i.text.as_str()).collect();
+        assert_eq!(said, ["started", "harbor"]);
+        assert_eq!((t.status, t.turn, t.final_text.as_deref()), (Status::Idle, 2, Some("harbor")));
     }
 
     #[test]

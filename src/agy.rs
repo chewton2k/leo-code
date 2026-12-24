@@ -3,7 +3,7 @@
 //! model/quota discovery via `agy models` and `agy usage`.
 
 use crate::core::{Core, TurnEnd, kill_group, kill_group_and_wait};
-use crate::state::{Item, Kind, Provider, Question, Settings, Status, Thread, thread_dir, truncate};
+use crate::state::{Helper, HelperStatus, Item, Kind, Provider, Question, Settings, Status, Thread, thread_dir, truncate};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -129,6 +129,7 @@ pub enum AgyEv {
     ToolResult { id: String, output: String, error: bool },
     Context(u64),
     Usage { input: u64, cached: u64, output: u64 },
+    Helpers(Vec<(Helper, Option<HelperStatus>)>),
     Result { ok: bool, text: String },
 }
 
@@ -144,6 +145,7 @@ pub fn events(v: &Value) -> Vec<AgyEv> {
         "step_update" => {
             let id = format!("agy-{}-{}", session.unwrap_or_default(), body["step_index"].as_u64().unwrap_or(0));
             let done = body["state"] == "DONE";
+            let seen = helpers(&id, body);
             match body["step_type"].as_str() {
                 Some("agent_response") => {
                     if let Some(text) = body["text_delta"].as_str() {
@@ -173,6 +175,9 @@ pub fn events(v: &Value) -> Vec<AgyEv> {
                 }
                 _ => {}
             }
+            if !seen.is_empty() {
+                out.push(AgyEv::Helpers(seen));
+            }
         }
         "result" => {
             let (input, cached, output) = tokens(&body["usage"]);
@@ -186,6 +191,64 @@ pub fn events(v: &Value) -> Vec<AgyEv> {
         _ => {}
     }
     out
+}
+
+fn one_or_many(v: &Value) -> &[Value] {
+    v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice)
+}
+
+fn first_text(v: &Value, keys: &[&str]) -> String {
+    keys.iter().find_map(|key| v[*key].as_str()).unwrap_or_default().to_string()
+}
+
+const CONVERSATION: [&str; 2] = ["conversation_id", "conversationId"];
+
+/// The conversation ids in what `invoke_subagent` answered: a sentence followed by JSON.
+fn spawned(output: &Value) -> Vec<String> {
+    let text = output.as_str().map_or_else(|| output.to_string(), str::to_string);
+    text.match_indices('{')
+        .filter_map(|(at, _)| serde_json::Deserializer::from_str(&text[at..]).into_iter::<Value>().next()?.ok())
+        .map(|found| first_text(&found, &CONVERSATION))
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+fn helpers(step: &str, body: &Value) -> Vec<(Helper, Option<HelperStatus>)> {
+    let info = &body["tool_info"];
+    let mut seen: Vec<(Helper, Option<HelperStatus>)> = Vec::new();
+    if body["tool_name"].as_str().or_else(|| info["name"].as_str()) == Some("invoke_subagent") && body["state"] == "DONE" && info["error"].is_null() {
+        let params = &info["parameters"];
+        let asked = one_or_many(if params["Subagents"].is_array() { &params["Subagents"] } else { params });
+        let mut ids = spawned(&info["output"]);
+        if ids.is_empty() && body["subagent_info"].is_null() && info["subagent_info"].is_null() {
+            ids.push(step.to_string());
+        }
+        for (id, asked) in ids.into_iter().zip(asked) {
+            let name = first_text(asked, &["Role", "TypeName", "Prompt"]);
+            let model = first_text(asked, &["Model"]);
+            let model = if model == "inherit" { String::new() } else { model };
+            seen.push((Helper { id, name, model, ..Default::default() }, None));
+        }
+    }
+    for found in [&body["subagent_info"], &info["subagent_info"]].into_iter().flat_map(one_or_many) {
+        let id = first_text(found, &CONVERSATION);
+        if id.is_empty() {
+            continue;
+        }
+        let status = found.as_object().into_iter().flatten().find_map(|(_, value)| match value.as_str()? {
+            "SUBAGENT_STATE_ALIVE" => Some(HelperStatus::Running),
+            "SUBAGENT_STATE_KILLED" => Some(HelperStatus::Stopped),
+            "SUBAGENT_TURN_OUTCOME_COMPLETED" => Some(HelperStatus::Done),
+            "SUBAGENT_TURN_OUTCOME_FAILED" | "SUBAGENT_TURN_OUTCOME_BLOCKED" => Some(HelperStatus::Failed),
+            _ => None,
+        });
+        let name = first_text(found, &["role", "type_name", "typeName"]);
+        match seen.iter_mut().find(|(helper, _)| helper.id == id) {
+            Some(known) => known.1 = status,
+            None => seen.push((Helper { id, name, ..Default::default() }, status)),
+        }
+    }
+    seen
 }
 
 fn tokens(usage: &Value) -> (u64, u64, u64) {
@@ -347,6 +410,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
         }
         core.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
         kill_group(p.pid);
+        core.edit(id, Thread::stop_helpers);
     }
     let (folder, token) = core.mcp.get().map(|endpoint| endpoint.agy_config(id)).transpose()?.unzip();
     let (mut child, stderr) = crate::core::spawn(core, "agy", &args(&thread, &settings, folder.as_deref(), &rules), &dir, &[])?;
@@ -369,6 +433,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     std::thread::spawn(move || {
         let mut answered = 0;
         let mut counted = (0, 0, 0);
+        let mut last_step = 0;
         let reader = BufReader::new(stdout);
         for line in reader.lines() {
             let Ok(line) = line else { break };
@@ -377,8 +442,16 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
-            let cur_turn = *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cur_turn = *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner());
             *proc_out.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            // A new step after the result is agy going on by itself, as when a sub-agent reports back.
+            if let Some(step) = v["step_update"]["step_index"].as_u64().filter(|step| *step > last_step) {
+                last_step = step;
+                if answered == cur_turn && let Some(next) = core_out.follow_up_turn(&tid, Provider::Agy, cur_turn) {
+                    *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                    cur_turn = next;
+                }
+            }
             for ev in events(&v) {
                 match ev {
                     AgyEv::Session(sid) => {
@@ -448,9 +521,21 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                             t.usage.output = t.usage.output.saturating_add(output.saturating_sub(was_output));
                         });
                     }
+                    AgyEv::Helpers(mut seen) => {
+                        let known: Vec<String> = core_out.lock().thread(&tid).map(|t| t.helpers.iter().map(|h| h.id.clone()).collect()).unwrap_or_default();
+                        for (helper, _) in &mut seen {
+                            if helper.name.is_empty() && !known.contains(&helper.id) {
+                                helper.name = "Sub-agent".into();
+                            }
+                        }
+                        core_out.see_helpers(&tid, seen);
+                    }
                     AgyEv::Result { ok, text } => {
                         answered = cur_turn;
                         proc_out.streaming.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        // The stream has no completion event, so the lead finishing is when they are over.
+                        let over = if ok { HelperStatus::Done } else { HelperStatus::Stopped };
+                        core_out.edit_turn(&tid, cur_turn, |t| t.end_helpers(over));
                         let end = if ok {
                             TurnEnd::Completed((!text.is_empty()).then_some(text))
                         } else {
@@ -461,13 +546,17 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                 }
             }
         }
-        {
+        let replaced = {
             let mut procs = core_out.agy.lock().unwrap_or_else(|e| e.into_inner());
             if procs.get(&tid).is_some_and(|p| Arc::ptr_eq(p, &proc_out)) {
                 procs.remove(&tid);
             }
-        }
+            procs.contains_key(&tid)
+        };
         kill_group_and_wait(&mut child);
+        if !replaced {
+            core_out.edit(&tid, Thread::stop_helpers);
+        }
         core_out.update(|st| st.procs.retain(|(p, _)| *p != pid));
         let still_agy = core_out.lock().thread(&tid).is_none_or(|t| t.provider == Provider::Agy);
         if still_agy && let Some((endpoint, token)) = core_out.mcp.get().zip(token.as_deref()) {
@@ -591,6 +680,56 @@ mod tests {
         assert!(core.agy.lock().unwrap().is_empty());
         let out = child.wait_with_output().unwrap();
         assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+
+    #[test]
+    fn agy_going_on_after_its_result_reaches_the_thread() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::core::tests::TestDir::new();
+        let (core, id) = crate::core::tests::thread(&dir);
+        let fake = dir.0.join("agy");
+        std::fs::write(&fake, r#"#!/bin/sh
+read line
+echo '{"event":"step_update","conversation_id":"c","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"invoke_subagent","tool_info":{"parameters":{"Role":"Scout"},"output":{"conversationId":"child"}}}}'
+echo '{"event":"result","conversation_id":"c","result":{"status":"SUCCESS","response":"started"}}'
+sleep 1
+echo '{"event":"step_update","conversation_id":"c","step_update":{"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"harbor"}}'
+echo '{"event":"result","conversation_id":"c","result":{"status":"SUCCESS","response":"harbor"}}'
+read line
+"#).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(|st| {
+            st.settings.agy.path = fake.display().to_string();
+            let t = st.thread_mut(&id).unwrap();
+            (t.provider, t.status, t.turn) = (Provider::Agy, Status::Running, 1);
+        });
+        send(&core, &id, 1, "go", &[]).unwrap();
+        assert!(core.wait_until(Duration::from_secs(20), |st| st.thread(&id).is_some_and(|t| t.turn == 2 && t.status == Status::Idle)));
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert!(t.items.iter().any(|i| i.kind == Kind::Assistant && i.text == "harbor"));
+            assert_eq!(t.helpers.iter().map(|h| (h.name.as_str(), h.status)).collect::<Vec<_>>(), [("Scout", HelperStatus::Done)]);
+        }
+        interrupt(&core, &id, 2);
+    }
+
+    #[test]
+    fn delegated_agy_sub_agents_are_named_and_finished() {
+        let asked = json!({"Role": "Code Reviewer", "TypeName": "research", "Prompt": "Review the diff", "Model": "inherit"});
+        let step = |info: Value, extra: Value| {
+            let mut body = json!({"step_index": 3, "state": "DONE", "step_type": "tool", "tool_name": "invoke_subagent", "tool_info": info});
+            body.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+            events(&json!({"event": "step_update", "conversation_id": "lead", "step_update": body}))
+                .into_iter().find_map(|ev| match ev { AgyEv::Helpers(seen) => Some(seen), _ => None }).unwrap_or_default()
+        };
+        let answered = "Created the following subagent:\n{\n  \"conversationId\": \"child\",\n  \"workspaceUris\": []\n}\nIt will report back.";
+        let seen = step(json!({"parameters": asked, "output": answered}), json!({}));
+        assert_eq!((seen[0].0.id.as_str(), seen[0].0.name.as_str(), seen[0].0.model.as_str(), seen[0].1), ("child", "Code Reviewer", "", None));
+        let seen = step(json!({"parameters": asked, "output": answered}), json!({"subagent_info": {"conversation_id": "child", "state": "SUBAGENT_STATE_KILLED"}}));
+        assert_eq!((seen.len(), seen[0].0.name.as_str(), seen[0].1), (1, "Code Reviewer", Some(HelperStatus::Stopped)));
+        assert_eq!(step(json!({"parameters": asked, "output": "ok"}), json!({}))[0].0.id, "agy-lead-3");
+        assert!(step(json!({"parameters": asked, "error": {"message": "no"}}), json!({})).is_empty());
     }
 
     #[test]

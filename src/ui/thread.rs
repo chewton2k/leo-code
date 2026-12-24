@@ -310,7 +310,7 @@ impl App {
                     (false, n) => format!("{}/{n}", find.at.min(n - 1) + 1),
                 };
                 ui.label(tag(&label));
-                if ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false)).on_hover_text("Close, esc").clicked() {
+                if ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false)).on_hover_text("Close").clicked() {
                     close = true;
                 }
                 // Looked up after the edit, so a changed query is searched this frame.
@@ -414,7 +414,7 @@ impl App {
                         self.overview_button(ui);
                     }
                     if self.details {
-                        ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text(format!("{} to turn off", self.keys.label(Action::Details)));
+                        ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text("Thinking and tool output are expanded");
                     }
                     if t.is_some_and(|t| t.scout && t.parent.is_none()) {
                         ui.add(egui::Label::new(tag("Read only")).truncate()).on_hover_text("A side question: this thread cannot change files");
@@ -468,13 +468,6 @@ impl App {
                         .min(width);
                         ui.allocate_ui(egui::vec2(title_width, ui.spacing().interact_size.y), |ui| {
                             ui.set_width(title_width);
-                            if let Some(t) = t
-                                && title_width >= 40.0
-                                && t.captain.is_none()
-                            {
-                                let emoji = t.name.split(' ').next().unwrap_or("");
-                                ui.label(RichText::new(emoji).size(14.0).color(p().muted)).on_hover_text(&t.name);
-                            }
                             if let Some(c) = t.and_then(|t| t.captain.as_ref()) {
                                 sprites::sprite(ui, &c.sprite, 22.0, if t.is_some_and(Thread::busy) { sprites::Pose::Working } else { sprites::Pose::Still });
                             }
@@ -504,7 +497,7 @@ impl App {
                                 let pairs: Vec<String> = self
                                     .overlaps
                                     .iter()
-                                    .map(|o| format!("{} and {}: {}", short(&o.a.1), short(&o.b.1), o.paths.join(", ")))
+                                    .map(|o| format!("{} and {}: {}", o.a.1, o.b.1, o.paths.join(", ")))
                                     .collect();
                                 ui.add(egui::Label::new(tag(&overlap).color(p().bad)).truncate()).on_hover_text(pairs.join("\n"));
                             }
@@ -1499,15 +1492,6 @@ impl App {
                         if ui.button("Deny").clicked() {
                             self.core.answer(&t.id, &item.id, false);
                         }
-                        let several = self.core.lock().threads.iter().filter(|t| t.status == Status::WaitingApproval).count() > 1;
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if several {
-                                ui.label(RichText::new("next waiting").size(12.0).color(p().faint));
-                                keycap(ui, &self.keys.label(Action::Waiting));
-                            } else {
-                                ui.label(RichText::new("Esc stops the turn").size(12.0).color(p().faint));
-                            }
-                        });
                     });
                 }
                 Some(a) => {
@@ -1524,7 +1508,7 @@ impl App {
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
         let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress(), c.last_turn_stopped, c.captain.as_ref().map(|k| (k.sprite.clone(), k.name.clone()))));
         let latest = c.as_ref().map_or_else(String::new, |c| self.cached_child_line(ui.ctx(), child, c.5).to_owned());
-        let shared: Vec<(&str, &[String])> = self.overlaps.iter().filter_map(|o| o.other(child).map(|n| (short(n), o.paths.as_slice()))).collect();
+        let shared: Vec<(&str, &[String])> = self.overlaps.iter().filter_map(|o| o.other(child).map(|n| (n, o.paths.as_slice()))).collect();
         let overlap = shared.first().map(|(name, paths)| {
             let hover: Vec<String> = shared.iter().map(|(n, ps)| format!("{n}: {}", ps.join(", "))).collect();
             (format!("overlaps {name}: {}", paths[0]), hover.join("\n"))
@@ -1566,17 +1550,13 @@ impl App {
                         ui.label(tag(&format!("{done}/{total}")));
                     }
                     let captain = c.as_ref().and_then(|c| c.8.as_ref());
-                    let (emoji, name) = c.as_ref().map_or(("", ""), |(_, _, name, ..)| name.split_once(' ').unwrap_or(("", name)));
-                    let (emoji, name) = captain.map_or((emoji, name), |(_, captain)| ("", captain.as_str()));
+                    let name = captain.map(|(_, captain)| captain.as_str()).or(c.as_ref().map(|c| c.2.as_str())).unwrap_or_default();
                     ui.add_space(8.0);
                     ui.label(tag(&if item.detail.is_empty() { name.to_string() } else { format!("{name} · {}", item.detail) }));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.label(ico(icon::GIT_FORK).color(p().muted));
                         if let Some((art, _)) = captain {
                             sprites::sprite(ui, art, 16.0, sprites::Pose::Still);
-                        }
-                        if !emoji.is_empty() {
-                            ui.label(RichText::new(emoji).color(p().muted));
                         }
                         ui.add(egui::Label::new(RichText::new(&item.text).color(p().text)).truncate());
                     });
@@ -1653,10 +1633,6 @@ impl Overlap {
             _ => None,
         }
     }
-}
-
-fn short(name: &str) -> &str {
-    name.split_once(' ').map_or(name, |(_, n)| n)
 }
 
 fn overlaps(st: &State, lead: &str) -> Vec<Overlap> {

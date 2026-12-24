@@ -202,7 +202,7 @@ impl App {
         ui.put(rect, egui::Label::new(ico(icon::SIDEBAR_SIMPLE).color(color)).selectable(false));
         self.hot.insert("sidebar-toggle", rect);
         let verb = if self.sidebar_hidden { "Show" } else { "Hide" };
-        if r.on_hover_text(format!("{verb} sidebar {}", self.keys.label(Action::Sidebar))).clicked() {
+        if r.on_hover_text(format!("{verb} sidebar")).clicked() {
             self.sidebar_hidden = !self.sidebar_hidden;
         }
     }
@@ -691,9 +691,6 @@ impl App {
             }
             if let Some(c) = &t.captain {
                 super::sprites::sprite(ui, &c.sprite, 16.0, super::sprites::Pose::Still);
-            } else {
-                let name = t.name.split(' ').next().unwrap_or("");
-                ui.label(RichText::new(name).size(16.0).color(if t.archived { p().faint } else { p().muted })).on_hover_text(&t.name);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if hovered && draft.is_none() {

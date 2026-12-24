@@ -571,6 +571,14 @@ impl Core {
         st.procs.retain(|(pid, started)| group_alive(*pid) && !started.is_empty() && start_time(*pid) == *started);
         sweep(&st.procs);
         store.sweep_attachments(&st);
+        // Names saved by earlier versions began with an emoji.
+        for t in &mut st.threads {
+            if let Some((mark, word)) = t.name.split_once(' ')
+                && !mark.is_ascii()
+            {
+                t.name = word.to_string();
+            }
+        }
         for i in 0..st.threads.len() {
             if st.threads[i].name.is_empty() {
                 let project = st.threads[i].project.clone();
@@ -1984,6 +1992,20 @@ impl Core {
         }
     }
 
+    /// Opens a turn for one the provider began on its own after `after` ended.
+    pub(crate) fn follow_up_turn(&self, thread: &str, provider: Provider, after: u64) -> Option<u64> {
+        // `after` may still be saving its changes.
+        self.wait_until(Duration::from_secs(15), |st| !st.thread(thread).is_some_and(|t| t.turn == after && t.busy()));
+        let turn = self.update(|st| {
+            let t = st.thread_mut(thread).filter(|t| !t.busy() && t.provider == provider)?;
+            let (_, turn, ..) = start_turn(t, String::new());
+            self.log_turn_start(t, false);
+            Some(turn)
+        })?;
+        self.snapshot_turn(thread, turn);
+        Some(turn)
+    }
+
     pub(crate) fn launch_turn(self: &Arc<Self>, thread: &str, (provider, turn, text, images): TurnStart) {
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
@@ -3240,8 +3262,8 @@ pub(crate) fn local_date(now: i64, month: i32, day: i32, hour: i32, min: i32) ->
 
 /// `fox-1a2b` from the thread's animal name and id: a readable, unique branch name.
 fn worktree_name(name: &str, id: &str) -> String {
-    let word: String = name.split_whitespace().last().unwrap_or("thread").chars().filter(char::is_ascii_alphanumeric).collect();
-    format!("{}-{}", if word.is_empty() { "thread" } else { &word }, &id[..id.len().min(4)])
+    let words = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
+    format!("{}-{}", if words.is_empty() { "thread" } else { &words }, &id[..id.len().min(4)])
 }
 
 fn start_turn(t: &mut Thread, text: String) -> TurnStart {
@@ -6066,6 +6088,7 @@ pub(crate) mod tests {
     #[test]
     fn worktree_names_are_branch_safe() {
         assert_eq!(worktree_name("🦊 fox", "1a2b3c"), "fox-1a2b");
+        assert_eq!(worktree_name("fox 2", "1a2b3c"), "fox-2-1a2b");
         assert_eq!(worktree_name("🐝", "9f"), "thread-9f");
     }
 

@@ -1417,7 +1417,7 @@ impl App {
                 ui.label(RichText::new("Settings  /").font(medium(15.0)).color(p().faint));
                 ui.label(RichText::new(SETTINGS_TABS[tab].1).font(medium(15.0)).color(p().text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let close = icon_button(ui, icon::X, "Close settings (esc)", false, true);
+                    let close = icon_button(ui, icon::X, "Close settings", false, true);
                     self.hot.insert("settings-close", close.rect);
                     if close.clicked() {
                         self.show_settings = false;

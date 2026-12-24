@@ -693,7 +693,6 @@ impl App {
                         ui.set_width(ui.available_width());
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            keycap(ui, &(n + 1).to_string());
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.add(egui::Label::new(RichText::new(label).font(medium(13.5)).color(p().text)).wrap().selectable(false));
@@ -739,7 +738,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
                 let stopping = t.status == Status::Stopping;
-                let stop = icon_button(ui, icon::STOP, "Stop", false, !stopping).on_hover_text("Stop (esc)");
+                let stop = icon_button(ui, icon::STOP, "Stop", false, !stopping).on_hover_text("Stop");
                 self.stop_prompt(t, &stop, !stopping && stop_shortcut);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let send = ui.add_enabled(ready, primary_button(if last { "Send answer" } else { "Next" }));
@@ -777,10 +776,10 @@ impl App {
         if let Some(t) = t.filter(|t| t.busy()) {
             let stopping = t.status == Status::Stopping;
             let label = if stopping { "Stopping…" } else { "Stop" };
-            let stop = icon_button(ui, icon::STOP, label, false, !stopping).on_hover_text("Stop (esc)").on_disabled_hover_text(label);
+            let stop = icon_button(ui, icon::STOP, label, false, !stopping).on_hover_text("Stop").on_disabled_hover_text(label);
             self.stop_prompt(t, &stop, !stopping && stop_shortcut);
             let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, has_draft)
-                .on_hover_text("Queue for after this turn (⌘↵)")
+                .on_hover_text("Queue for after this turn")
                 .on_disabled_hover_text("Write a message to queue");
             if queue.clicked() {
                 self.send();
@@ -796,7 +795,7 @@ impl App {
             let blocked = pair && self.project_path().is_none_or(|path| self.uncommitted.blocked(&path));
             let why = if blocked { "Try two isn't ready in this folder" } else { "Write a message to send" };
             let send = icon_button(ui, icon::ARROW_UP, label, true, has_draft && !blocked)
-                .on_hover_text(format!("{label} (⌘↵)"))
+                .on_hover_text(label)
                 .on_disabled_hover_text(why);
             if send.clicked() {
                 self.send();
@@ -1106,9 +1105,6 @@ impl App {
                                     add_image(&t.id, path);
                                 }
                                 self.focus_composer = true;
-                            }
-                            if index == 0 {
-                                keycap(ui, &self.keys.label(Action::SendQueued));
                             }
                             let send = egui::Button::new((ico(icon::ARROW_UP).color(p().muted), RichText::new("Send now").color(p().muted)));
                             if button(ui, send, "Send now", blocked) {
