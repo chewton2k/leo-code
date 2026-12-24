@@ -1432,6 +1432,11 @@ mod tests {
         };
         app.show_settings = true;
         app.recording = Some(Action::Sidebar);
+        press(&mut app, Key::G, egui::Modifiers::COMMAND);
+        assert_eq!(app.recording, None, "leaving the Shortcuts tab disarms the recorder");
+        assert!(app.core.lock().settings.shortcuts.is_empty());
+        app.settings_tab = settings::SHORTCUTS_TAB;
+        app.recording = Some(Action::Sidebar);
         press(&mut app, Key::K, egui::Modifiers::COMMAND);
         assert!(app.rebind_refused.as_ref().unwrap().contains("Command palette"));
         assert_eq!(app.recording, Some(Action::Sidebar));

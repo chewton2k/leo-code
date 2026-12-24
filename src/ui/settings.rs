@@ -18,7 +18,7 @@ const SETTINGS_NAV: [(&str, &[usize]); 4] = [("", &[0, 5]), ("Agents", &[1, 2]),
 
 const AGENTS_TAB: usize = 2;
 const PHONE_TAB: usize = 7;
-const SHORTCUTS_TAB: usize = 3;
+pub(super) const SHORTCUTS_TAB: usize = 3;
 const RENAMED: &str = "renamed-profile";
 
 fn replacement_name(profiles: &[crate::state::Profile], i: usize) -> Option<String> {
