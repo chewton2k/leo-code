@@ -8,12 +8,15 @@ const picked = new Map();
 const typed = new Map();
 const unfolded = new Set();
 const sending = new Set();
+const unsent = new Map();
+const built = new Map();
 const labels = { Idle: "Idle", Running: "Working", WaitingApproval: "Needs you", Stopping: "Stopping", Failed: "Failed", Cancelled: "Stopped" };
 
 let token = stored();
 let current = "";
 let rev = "";
 let shown = "";
+let items = [];
 let workers = 0;
 let round = 0;
 let failures = 0;
@@ -67,7 +70,7 @@ async function api(path, body) {
 async function act(thread, action, body, key, refused) {
   if (sending.has(key)) return false;
   sending.add(key);
-  shown = "";
+  shown = current;
   rev = "";
   let done = true;
   try {
@@ -78,7 +81,8 @@ async function act(thread, action, body, key, refused) {
     note(refused[error] || "That did not go through. Try again.");
   }
   sending.delete(key);
-  shown = "";
+  built.delete(key);
+  shown = current;
   rev = "";
   poll();
   return done;
@@ -156,19 +160,18 @@ function questions(card, item) {
     }
     mark();
     const own = el("input", "");
-    own.dataset.key = item.id + index;
+    const slot = item.id + index;
     own.placeholder = "Or type an answer";
     own.setAttribute("aria-label", question.question);
-    own.value = typed.get(own.dataset.key) || "";
-    own.addEventListener("input", () => typed.set(own.dataset.key, own.value));
+    own.value = typed.get(slot) || "";
+    own.addEventListener("input", () => typed.set(slot, own.value));
     card.append(choices, own);
   });
   const row = el("div", "actions");
   const send = button("Send answer", "primary", () => {
     const answers = item.questions.map((question, index) => {
       const own = (typed.get(item.id + index) || "").trim();
-      if (!own) return chosen[index];
-      return question.multi ? [...chosen[index], own] : [own];
+      return own ? [...chosen[index], own] : chosen[index];
     });
     if (answers.some((a) => !a.length)) note("Answer every question first.");
     else reply(item, { answers }, send);
@@ -195,27 +198,40 @@ function entry(item) {
   return el("div", item.kind, item.text + pictures);
 }
 
+function cached(item) {
+  const json = JSON.stringify(item);
+  const old = built.get(item.id);
+  if (old && old.json === json) return old.node;
+  const node = entry(item);
+  built.set(item.id, { json, node });
+  return node;
+}
+
+function place(nodes) {
+  const wanted = new Set(nodes);
+  for (const child of [...content.children]) if (!wanted.has(child)) child.remove();
+  nodes.forEach((node, at) => {
+    if (content.children[at] !== node) content.insertBefore(node, content.children[at] || null);
+  });
+}
+
 function showThread(data) {
   byId("title").textContent = data.thread.title;
   workers = data.thread.workers;
   byId("stop").hidden = !data.thread.busy && !workers;
   byId("stop").disabled = sending.has("stop" + current);
-  if (!data.items) return;
-  rev = data.rev;
-  const key = current + JSON.stringify([data.items, data.thread.status]);
-  if (key === shown) return;
-  const atEnd = !shown.startsWith(current) || !shown || window.innerHeight + window.scrollY >= document.body.scrollHeight - 80;
-  shown = key;
-  const focused = document.activeElement;
-  const field = focused && focused.dataset.key;
-  const caret = field && focused.selectionStart;
-  content.replaceChildren(...data.items.map(entry));
-  if (data.thread.status === "Running") content.append(el("div", "working", "Working…"));
-  const again = field && content.querySelector(`[data-key="${CSS.escape(field)}"]`);
-  if (again) {
-    again.focus({ preventScroll: true });
-    again.setSelectionRange(caret, caret);
+  if (data.items) {
+    items = data.items;
+    rev = data.rev;
   }
+  const key = current + JSON.stringify([items, data.thread.status, data.thread.queue]);
+  if (key === shown) return;
+  const atEnd = !shown || window.innerHeight + window.scrollY >= document.body.scrollHeight - 80;
+  shown = key;
+  const nodes = items.map(cached);
+  for (const text of data.thread.queue) nodes.push(el("div", "user queued", "Queued: " + text));
+  if (data.thread.status === "Running") nodes.push(el("div", "working", "Working…"));
+  place(nodes);
   if (atEnd) window.scrollTo(0, document.body.scrollHeight);
 }
 
@@ -257,9 +273,11 @@ function route() {
   current = encodeURIComponent(hash.get("t") || "");
   rev = "";
   shown = "";
+  items = [];
+  built.clear();
   failures = 0;
   content.replaceChildren();
-  message.value = "";
+  message.value = unsent.get(current) || "";
   note(token ? "" : "Open the pairing link from Leo Code, under Settings, Phone.");
   byId("back").hidden = !current;
   byId("stop").hidden = true;
@@ -289,7 +307,14 @@ composer.addEventListener("submit", async (event) => {
   });
   if (!sent) return;
   draft = null;
-  if (current === thread && message.value.trim() === text) message.value = "";
+  const held = current === thread ? message.value : unsent.get(thread) || "";
+  if (held.trim() !== text) return;
+  unsent.delete(thread);
+  if (current === thread) message.value = "";
+});
+message.addEventListener("input", () => {
+  unsent.set(current, message.value);
+  if (!message.value) draft = null;
 });
 window.addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => {

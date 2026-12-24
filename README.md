@@ -36,7 +36,9 @@ The Mac must be awake. macOS may ask you to allow incoming connections.
 
 - Only another device on your tailnet. Anything else, this Mac included, is disconnected without a reply.
 - Every `/api/` request needs `Authorization: Bearer <token>`. The pairing link carries the token after `#`. **Copy new pairing link** signs out every phone paired so far.
-- Leo keeps only a fingerprint of the token on disk, and blocks agent commands that name the folder holding it. That check reads command text; it is not a sandbox.
+- Leo keeps only a fingerprint of the token on disk. It blocks commands naming the folder that holds it when the agent has to ask Leo first. Codex runs commands inside its sandbox without asking, and the check reads command text, so it is not a sandbox of its own.
+- The link stays on the clipboard until you copy something else, where any program on the Mac can read it.
+- The page speaks plain HTTP, so it cannot tell Leo apart from another program that takes port 47433 while Leo is closed. Make a new pairing link if that happens.
 - Anyone holding the link on your tailnet can read your chats, send messages and approve commands.
 
 ### API
@@ -44,8 +46,8 @@ The Mac must be awake. macOS may ask you to allow incoming connections.
 | Request | Body | Result |
 | --- | --- | --- |
 | `GET /api/threads` | | `{api: 1, threads: [{id, parent, project, title, provider, status}]}` |
-| `GET /api/threads/{id}?rev=…` | | `{thread, rev, items}`; `items` is null when `rev` has not changed. `thread` adds `busy` and `workers` |
-| `POST /api/threads/{id}/messages` | `{"text": "…", "id": "…"}` | 202; queued if the agent is busy. A repeated `id` is not sent twice |
+| `GET /api/threads/{id}?rev=…` | | `{thread, rev, items}`; `items` is null when `rev` has not changed. `thread` adds `busy`, `workers` and `queue` |
+| `POST /api/threads/{id}/messages` | `{"text": "…", "id": "…"}` | 202; queued if the agent is busy. A repeated `id` (64 characters at most, last 64 messages, until Leo restarts) is not sent twice |
 | `POST /api/threads/{id}/stop` | | 202; stops the agent and its workers |
 | `POST /api/threads/{id}/approvals/{item}` | `{"allow": true}` or `{"answers": [["…"]]}` | 202; `{"allow": false}` skips a question |
 

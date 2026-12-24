@@ -196,7 +196,7 @@ fn protected(word: &str) -> Verdict {
             git = is(".git");
             config = is(".config");
         }
-        if home && path.contains("support/leo-code/mcp") {
+        if path.contains("support/leo-code/mcp") {
             verdict = verdict.max(Verdict::Block("touches Leo's phone access or agent tokens"));
         }
         let rc = path.strip_prefix("~/.").is_some_and(|name| name.ends_with("rc") && !name.contains('/'));
@@ -1161,6 +1161,7 @@ mod tests {
             ("cat ~/.ssh/id_ed25519", "block"),
             ("cat \"$HOME/Library/Application Support/leo-code/mcp/phone-token-hash\"", "block"),
             ("echo x > ~/Library/Application\\ Support/leo-code/mcp/phone-token-hash", "block"),
+            ("echo x > \"${HOME}/Library/Application Support/leo-code/mcp/phone-token-hash\"", "block"),
             ("echo 'alias x=y' >> ~/.zshrc", "block"),
             ("sh -c 'sudo rm -rf /'", "block"),
             ("\\sudo make install", "block"),

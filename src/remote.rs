@@ -155,7 +155,7 @@ fn reconcile(open: &mut Open, enabled: bool, address: Option<SocketAddr>) -> Rea
     if open.is_none() {
         match TcpListener::bind(wanted).and_then(|l| l.set_nonblocking(true).map(|_| l)) {
             Ok(listener) => *open = Some((wanted, listener)),
-            Err(e) => return Reach::Failed(format!("Could not open port {}: {e}", wanted.port())),
+            Err(e) => return Reach::Failed(format!("Could not open port {}: {e}. If another program took it, make a new pairing link.", wanted.port())),
         }
     }
     let bound = open.as_ref().and_then(|(_, listener)| listener.local_addr().ok());
@@ -181,7 +181,7 @@ fn receive(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, al
             if admitted && live.load(Ordering::Relaxed) < CONNECTIONS {
                 live.fetch_add(1, Ordering::Relaxed);
                 let (core, slot) = (core.clone(), Slot(live.clone()));
-                std::thread::spawn(move || {
+                let _ = std::thread::Builder::new().spawn(move || {
                     converse(&core, stream, peer.ip());
                     drop(slot);
                 });
@@ -400,6 +400,7 @@ fn opened(state: &State, t: &Thread) -> Value {
     let mut out = summary(state, t);
     out["busy"] = json!(t.busy() || t.harness.measuring);
     out["workers"] = json!(workers);
+    out["queue"] = json!(t.queue);
     out
 }
 
@@ -739,6 +740,7 @@ mod tests {
         assert_eq!(r.post("messages", json!({"text": "  from the phone ", "id": "a"})), 202);
         assert_eq!(r.post("messages", json!({"text": "from the phone", "id": "a"})), 202);
         assert_eq!(r.core.lock().thread(&r.id).unwrap().queue, ["from the phone"]);
+        assert_eq!(r.read()["thread"]["queue"], json!(["from the phone"]));
         assert_eq!(r.post("messages", json!({"text": "   "})), 400);
         assert_eq!(r.post("messages", json!({"text": "/leo:goal off"})), 400);
         assert_eq!(r.post("messages", json!({"text": "x".repeat(MESSAGE_CAP + 1)})), 400);
@@ -756,6 +758,18 @@ mod tests {
         assert_eq!(r.read()["thread"]["busy"], true);
         assert_eq!(r.post("stop", Value::Null), 202);
         assert_ne!(r.core.lock().thread(&r.id).unwrap().status, Status::Running);
+    }
+
+    #[test]
+    fn an_idle_lead_reports_its_busy_workers_and_stop_reaches_them() {
+        let r = Running::new();
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let worker = r.core.new_thread(&project, Provider::Codex, "m", Some(r.id.as_str()));
+        r.core.edit(&worker, |t| t.status = Status::Running);
+        let read = r.read();
+        assert_eq!((read["thread"]["busy"].as_bool(), read["thread"]["workers"].as_u64()), (Some(false), Some(1)));
+        assert_eq!(r.post("stop", Value::Null), 202);
+        assert_ne!(r.core.lock().thread(&worker).unwrap().status, Status::Running);
     }
 
     #[test]
@@ -797,6 +811,11 @@ mod tests {
         assert_eq!(r.post(&path, json!({"answers": [[" "]]})), 400);
         assert_eq!(r.post(&path, json!({"answers": [["A"]]})), 202);
         assert_eq!(r.core.lock().thread(&r.id).unwrap().items[0].detail, "- Which?: A");
+        let mut second = question();
+        second.id = "second".into();
+        r.ask(second);
+        assert_eq!(r.post("approvals/second", json!({"allow": false})), 202);
+        assert!(r.core.lock().thread(&r.id).unwrap().items.iter().any(|i| i.id == "second" && matches!(i.kind, Kind::Approval { answer: Some(false), .. })));
     }
 
     #[test]
