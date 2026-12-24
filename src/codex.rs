@@ -662,14 +662,6 @@ pub(crate) fn stop_shell(core: &Arc<Core>, id: &str, process: &str) {
     refresh_shells(core, id);
 }
 
-/// Make the thread's next turn open its session again, so changed thread params (the sandbox profile) apply.
-pub fn reopen(core: &Arc<Core>, session: &str) {
-    reap_idle(core, Duration::ZERO);
-    if let Some(srv) = core.codex.lock().unwrap().as_ref() {
-        srv.loaded.lock().unwrap().remove(session);
-    }
-}
-
 /// Stop the shared app-server when no Codex thread has used it for `idle`; the next send restarts
 /// it and resumes each thread from its saved id.
 pub fn reap_idle(core: &Arc<Core>, idle: Duration) {
