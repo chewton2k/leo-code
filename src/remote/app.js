@@ -22,6 +22,7 @@ let round = 0;
 let failures = 0;
 let timer = 0;
 let draft = null;
+let held = false;
 
 function stored() {
   try {
@@ -350,8 +351,10 @@ async function poll() {
   try {
     const data = await api(current ? `/api/threads/${current}?rev=${rev}` : "/api/threads");
     if (mine !== round) return;
-    if (current) showThread(data);
-    else showList(data.threads);
+    if (!held) {
+      if (current) showThread(data);
+      else showList(data.threads);
+    }
     if (failures) note("");
     failures = 0;
   } catch (error) {
@@ -397,6 +400,11 @@ function route() {
   if (token) poll();
 }
 
+// A redraw under a finger or a held mouse button drops the tap.
+window.addEventListener("pointerdown", () => (held = true), true);
+for (const name of ["pointerup", "pointercancel", "blur"]) {
+  window.addEventListener(name, () => setTimeout(() => (held = false)), name !== "blur");
+}
 byId("back").addEventListener("click", () => location.replace("#"));
 byId("stop").addEventListener("click", () => {
   if (workers && !confirm(`Stop this agent and its ${workers} working agent${workers > 1 ? "s" : ""}?`)) return;
