@@ -6,6 +6,7 @@ struct AgentRow {
     project: String,
     detail: String,
     activity: String,
+    provider: Provider,
     color: Color32,
     label: &'static str,
     last_active: i64,
@@ -67,6 +68,7 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
             project: t.project.clone(),
             detail,
             activity: activity(t),
+            provider: t.provider,
             color: status_color(t),
             label,
             last_active: t.last_active,
@@ -161,7 +163,7 @@ impl App {
                         let mut content = ui.new_child(egui::UiBuilder::new().id_salt(&agent.id).max_rect(rect.shrink2(egui::vec2(8.0, 5.0))));
                         content.spacing_mut().item_spacing.y = 2.0;
                         content.horizontal(|ui| {
-                            dot(ui, agent.color);
+                            agent_mark(ui, agent.provider, agent.color);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let status = RichText::new(agent.label);
                                 ui.label(if agent.unread { status.font(medium(12.0)).color(p().text) } else { status.size(12.0).color(p().muted) });

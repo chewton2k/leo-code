@@ -127,6 +127,17 @@ pub(super) fn dot(ui: &mut Ui, color: Color32) -> egui::Response {
     resp
 }
 
+/// An agent's provider logo with its status as a dot on the corner.
+pub(super) fn agent_mark(ui: &mut Ui, provider: Provider, status: Color32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0, 16.0), Sense::hover());
+    let logo = egui::Rect::from_center_size(r.center() - egui::vec2(1.0, 0.0), egui::vec2(14.0, 14.0));
+    provider_logo(provider, 14.0).paint_at(ui, logo);
+    let corner = logo.right_bottom() - egui::vec2(1.0, 2.0);
+    ui.painter().circle_filled(corner, 4.5, p().raised);
+    ui.painter().circle_filled(corner, 3.0, status);
+    resp.on_hover_text(provider.name())
+}
+
 pub(super) fn status_color(t: &Thread) -> Color32 {
     match t.status {
         Status::Running | Status::WaitingApproval => p().agent,

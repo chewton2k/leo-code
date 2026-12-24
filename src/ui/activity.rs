@@ -64,10 +64,10 @@ fn empty(ui: &mut Ui, title: &str, body: &str) {
     });
 }
 
-fn entry(ui: &mut Ui, color: Color32, title: &str, meta: &str, selected: bool, indent: f32) -> egui::Response {
+fn entry(ui: &mut Ui, provider: Provider, color: Color32, title: &str, meta: &str, selected: bool, indent: f32) -> egui::Response {
     row_of(ui, ENTRY, title, selected, indent, |ui| {
         ui.style_mut().interaction.selectable_labels = false;
-        dot(ui, color);
+        agent_mark(ui, provider, color);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(3.0);
@@ -129,7 +129,7 @@ impl App {
                     for t in &family {
                         let model = model_label(&self.core.lock(), &t.model);
                         let meta = format!("{model} · {} tokens", compact(total(&t.usage)));
-                        if entry(ui, status_color(t), &t.title, &meta, self.thread.as_ref() == Some(&t.id), 0.0).clicked() {
+                        if entry(ui, t.provider, status_color(t), &t.title, &meta, self.thread.as_ref() == Some(&t.id), 0.0).clicked() {
                             open = Some((t.project.clone(), t.id.clone()));
                         }
                     }
@@ -150,7 +150,7 @@ impl App {
                             HelperStatus::Stopped => p().faint,
                         };
                         let model = model_label(&self.core.lock(), &helper.model);
-                        let response = entry(ui, color, &helper.name, &helper_meta(helper, model), false, if child { 16.0 } else { 0.0 });
+                        let response = entry(ui, t.provider, color, &helper.name, &helper_meta(helper, model), false, if child { 16.0 } else { 0.0 });
                         if !helper.report.is_empty() {
                             response.on_hover_text(&helper.report);
                         }

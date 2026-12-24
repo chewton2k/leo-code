@@ -632,7 +632,7 @@ impl App {
                     });
                     let mut agent_row = |ui: &mut Ui, agent: &Thread| {
                         let resp = row(ui, &agent.title, agent.id == t.id, 0.0, |ui| {
-                            dot(ui, status_color(agent));
+                            agent_mark(ui, agent.provider, status_color(agent));
                             if agent.status == Status::WaitingApproval {
                                 ui.label(RichText::new("Needs you").size(12.0).color(p().agent));
                             }
@@ -1506,7 +1506,7 @@ impl App {
     }
 
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
-        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress(), c.last_turn_stopped, c.captain.as_ref().map(|k| (k.sprite.clone(), k.name.clone()))));
+        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress(), c.last_turn_stopped, c.captain.as_ref().map(|k| (k.sprite.clone(), k.name.clone())), c.provider));
         let latest = c.as_ref().map_or_else(String::new, |c| self.cached_child_line(ui.ctx(), child, c.5).to_owned());
         let shared: Vec<(&str, &[String])> = self.overlaps.iter().filter_map(|o| o.other(child).map(|n| (n, o.paths.as_slice()))).collect();
         let overlap = shared.first().map(|(name, paths)| {
@@ -1533,7 +1533,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 // Status on the right first, so a long task line truncates instead of overlapping it.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some((color, status, _, _, _, _, _, stopped, _)) = &c {
+                    if let Some((_, status, _, _, _, _, _, stopped, _, _)) = &c {
                         let word = match status {
                             Status::Running => "running",
                             Status::WaitingApproval => "needs you",
@@ -1544,7 +1544,6 @@ impl App {
                             Status::Cancelled => "cancelled",
                         };
                         ui.label(tag(word));
-                        dot(ui, *color);
                     }
                     if let Some((done, total)) = c.as_ref().and_then(|c| c.6) {
                         ui.label(tag(&format!("{done}/{total}")));
@@ -1554,7 +1553,10 @@ impl App {
                     ui.add_space(8.0);
                     ui.label(tag(&if item.detail.is_empty() { name.to_string() } else { format!("{name} · {}", item.detail) }));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(ico(icon::GIT_FORK).color(p().muted));
+                        match &c {
+                            Some(c) => agent_mark(ui, c.9, c.0),
+                            None => ui.label(ico(icon::GIT_FORK).color(p().muted)),
+                        };
                         if let Some((art, _)) = captain {
                             sprites::sprite(ui, art, 16.0, sprites::Pose::Still);
                         }
