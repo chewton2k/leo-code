@@ -160,11 +160,17 @@ impl App {
             }
         }
         // Taken for the frame so drawing can borrow `self` mutably; put back below.
-        let focused = self.focused.take();
+        let mut focused = self.focused.take();
         let thread = focused.as_ref().map(|(_, t)| t);
         self.overlaps = thread.map_or_else(Vec::new, |t| overlaps(&self.core.lock(), &t.id));
         self.header(ui, thread);
         self.find_bar(ui, thread);
+        if self.side.card {
+            self.focused = focused;
+            self.overview_card(ui);
+            focused = self.focused.take();
+        }
+        let thread = focused.as_ref().map(|(_, t)| t);
         let available = ui.available_rect_before_wrap();
         let composer = egui::Panel::bottom("composer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {
             ui.set_max_height(available.height());
@@ -381,6 +387,7 @@ impl App {
                     }
                     if let Some(t) = t.filter(|t| t.loaded) {
                         self.lineage_header_button(ui, t, compact_actions);
+                        self.overview_button(ui, compact_actions);
                     }
                     if self.details {
                         ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text("⌃O to turn off");
@@ -509,6 +516,24 @@ impl App {
         }
         ids.insert(0, root);
         Some(ids.iter().filter_map(|id| st.thread(id)).map(Thread::list_entry).collect())
+    }
+
+    fn overview_button(&mut self, ui: &mut Ui, compact: bool) {
+        let settings = self.core.lock().settings.clone();
+        let docked = self.show_changes && self.editor.tab == super::changes::RightTab::Overview;
+        let on = if self.side.fits { settings.details_card && !self.show_changes } else { docked };
+        if !toggle_button(ui, icon::SIDEBAR_SIMPLE, "Overview", on, compact).clicked() {
+            return;
+        }
+        if !self.side.fits {
+            self.show_changes = !docked;
+            self.editor.tab = super::changes::RightTab::Overview;
+            return;
+        }
+        if self.show_changes {
+            self.toggle_changes();
+        }
+        self.core.save_settings(crate::state::Settings { details_card: !on, ..settings });
     }
 
     fn lineage_header_button(&mut self, ui: &mut Ui, t: &Thread, compact: bool) {

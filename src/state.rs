@@ -217,6 +217,8 @@ pub struct Project {
     /// Shell command run once in each new worktree. Set in leo, never read from the repository.
     #[serde(default)]
     pub setup: String,
+    #[serde(default)]
+    pub scripts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -589,6 +591,8 @@ pub struct Settings {
     pub effort: String,
     /// "system", "light" or "dark".
     pub theme: String,
+    pub background: String,
+    pub details_card: bool,
     pub reduce_motion: bool,
     /// System notification when an agent finishes or needs you while leo is in the background.
     pub notify: bool,
@@ -665,6 +669,8 @@ impl Default for Settings {
             model: "claude-opus-5-6".into(),
             effort: "high".into(),
             theme: "system".into(),
+            background: "constellation".into(),
+            details_card: true,
             reduce_motion: false,
             notify: true,
             keep_awake: true,

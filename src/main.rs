@@ -11,6 +11,7 @@ mod e2e;
 mod env;
 mod git;
 mod mac;
+mod machine;
 mod mcp;
 mod memory;
 mod gate;

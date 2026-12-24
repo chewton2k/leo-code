@@ -1,5 +1,5 @@
-//! leo's look, shared with leo notes: warm paper-dark (or paper-light) grounds, ink as the
-//! accent, and one signature blue that only ever means "an agent is doing this right now".
+//! leo's look, shared with leo notes: warm paper-dark, paper-light or night grounds, ink as the
+//! accent, a signature blue for "an agent is doing this right now", and vivid colours for git state.
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, TextStyle};
 use std::sync::Arc;
@@ -30,6 +30,9 @@ pub struct Palette {
     pub good: Color32,
     pub bad: Color32,
     pub danger: Color32,
+    pub link: Color32,
+    pub merged: Color32,
+    pub warn: Color32,
     pub shadow: Color32,
     dark: bool,
 }
@@ -43,15 +46,18 @@ const DARK: Palette = Palette {
     code_bg: Color32::from_rgb(0x26, 0x25, 0x22),
     terminal_bg: Color32::from_rgb(0x14, 0x13, 0x11),
     text: Color32::from_rgb(0xe9, 0xe7, 0xe2),
-    muted: Color32::from_rgb(0xaa, 0xa6, 0x9e),
-    faint: Color32::from_rgb(0x9c, 0x98, 0x8f),
+    muted: Color32::from_rgb(0xbd, 0xb9, 0xb1),
+    faint: Color32::from_rgb(0xa5, 0xa1, 0x99),
     line: Color32::from_rgb(0x34, 0x32, 0x2f),
-    agent: Color32::from_rgb(0xb4, 0xcf, 0xe7),
+    agent: Color32::from_rgb(0x79, 0xc0, 0xff),
     accent: Color32::from_rgb(0xdf, 0xcf, 0xba),
     prompt: Color32::from_rgb(0x34, 0x30, 0x2a),
-    good: Color32::from_rgb(0x8d, 0xb8, 0x98),
-    bad: Color32::from_rgb(0xd4, 0x9a, 0x91),
+    good: Color32::from_rgb(0x3f, 0xb9, 0x50),
+    bad: Color32::from_rgb(0xf8, 0x51, 0x49),
     danger: Color32::from_rgb(0xff, 0x6b, 0x61),
+    link: Color32::from_rgb(0x58, 0xa6, 0xff),
+    merged: Color32::from_rgb(0xb0, 0x83, 0xff),
+    warn: Color32::from_rgb(0xe3, 0xb3, 0x41),
     shadow: Color32::from_black_alpha(110),
     dark: true,
 };
@@ -65,28 +71,60 @@ const LIGHT: Palette = Palette {
     code_bg: Color32::from_rgb(0xf1, 0xef, 0xea),
     terminal_bg: Color32::from_rgb(0xf4, 0xf2, 0xec),
     text: Color32::from_rgb(0x1c, 0x1c, 0x1a),
-    muted: Color32::from_rgb(0x5c, 0x5b, 0x56),
-    faint: Color32::from_rgb(0x69, 0x68, 0x63),
+    muted: Color32::from_rgb(0x4a, 0x49, 0x45),
+    faint: Color32::from_rgb(0x5d, 0x5c, 0x57),
     line: Color32::from_rgb(0xdc, 0xd9, 0xd1),
-    agent: Color32::from_rgb(0x3f, 0x6d, 0x97),
+    agent: Color32::from_rgb(0x09, 0x69, 0xda),
     accent: Color32::from_rgb(0x54, 0x47, 0x38),
     prompt: Color32::from_rgb(0xec, 0xe6, 0xdc),
-    good: Color32::from_rgb(0x3a, 0x6f, 0x4c),
-    bad: Color32::from_rgb(0xa1, 0x4a, 0x41),
+    good: Color32::from_rgb(0x1a, 0x7f, 0x37),
+    bad: Color32::from_rgb(0xcf, 0x22, 0x2e),
     danger: Color32::from_rgb(0xbd, 0x2e, 0x27),
+    link: Color32::from_rgb(0x09, 0x69, 0xda),
+    merged: Color32::from_rgb(0x82, 0x50, 0xdf),
+    warn: Color32::from_rgb(0x9a, 0x67, 0x00),
     // Warm shadow, rgba(60, 50, 35, .2)
     shadow: Color32::from_rgba_premultiplied(12, 10, 7, 51),
     dark: false,
 };
 
-static IS_LIGHT: AtomicBool = AtomicBool::new(false);
+const NIGHT: Palette = Palette {
+    ground: Color32::from_rgb(0x08, 0x09, 0x0d),
+    page: Color32::from_rgb(0x0b, 0x0c, 0x11),
+    raised: Color32::from_rgb(0x17, 0x1a, 0x23),
+    tint: Color32::from_rgb(0x1e, 0x21, 0x2b),
+    wash: Color32::from_rgba_unmultiplied_const(238, 240, 246, 17),
+    code_bg: Color32::from_rgb(0x14, 0x17, 0x20),
+    terminal_bg: Color32::from_rgb(0x08, 0x09, 0x0d),
+    text: Color32::from_rgb(0xee, 0xf0, 0xf6),
+    muted: Color32::from_rgb(0xb7, 0xbc, 0xcb),
+    faint: Color32::from_rgb(0x99, 0x9f, 0xb0),
+    line: Color32::from_rgb(0x25, 0x29, 0x36),
+    accent: Color32::from_rgb(0xe6, 0xe8, 0xf0),
+    prompt: Color32::from_rgb(0x1e, 0x21, 0x2b),
+    shadow: Color32::from_black_alpha(150),
+    ..DARK
+};
 
-/// The palette for the current system appearance.
+static IS_LIGHT: AtomicBool = AtomicBool::new(false);
+static IS_NIGHT: AtomicBool = AtomicBool::new(false);
+
+/// The palette for the current appearance.
 pub fn p() -> &'static Palette {
-    if IS_LIGHT.load(Ordering::Relaxed) { &LIGHT } else { &DARK }
+    if IS_LIGHT.load(Ordering::Relaxed) {
+        &LIGHT
+    } else if IS_NIGHT.load(Ordering::Relaxed) {
+        &NIGHT
+    } else {
+        &DARK
+    }
 }
 
 impl Palette {
+    pub fn is_dark(&self) -> bool {
+        self.dark
+    }
+
     /// Ink at a low alpha, for pressed and selected fills.
     pub fn soft(&self) -> Color32 {
         let c = self.accent;
@@ -182,14 +220,15 @@ pub fn install(ctx: &egui::Context) {
 }
 
 /// Switch palettes when the system appearance changes; cheap to call every frame.
-pub fn follow_system(ctx: &egui::Context, choice: &str, reduce_motion: bool) {
+pub fn follow_system(ctx: &egui::Context, choice: &str, sky: bool, reduce_motion: bool) {
     let env = std::env::var("LEO_THEME").ok();
     let light = match env.as_deref().unwrap_or(choice) {
         "light" => true,
         "dark" => false,
         _ => ctx.system_theme() == Some(egui::Theme::Light),
     };
-    if light != IS_LIGHT.load(Ordering::Relaxed) {
+    let night_changed = IS_NIGHT.swap(sky, Ordering::Relaxed) != sky;
+    if light != IS_LIGHT.load(Ordering::Relaxed) || night_changed {
         apply(ctx, light);
     }
     let duration = if reduce_motion { 0.0 } else { 0.15 };
@@ -226,7 +265,7 @@ fn apply(ctx: &egui::Context, light: bool) {
         v.extreme_bg_color = c.ground;
         v.code_bg_color = c.code_bg;
         v.faint_bg_color = c.tint;
-        v.hyperlink_color = c.accent;
+        v.hyperlink_color = c.link;
         v.selection.bg_fill = c.soft();
         v.selection.stroke = Stroke::new(1.0, c.text);
         v.window_stroke = Stroke::NONE;

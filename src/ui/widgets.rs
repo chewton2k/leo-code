@@ -341,7 +341,8 @@ pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
 
 /// A 4px meter: hairline track, muted fill, the bad colour from 90%.
 pub(super) fn usage_bar(ui: &Ui, rect: egui::Rect, percent: f64) {
-    meter(ui, rect, percent, percent >= 90.0);
+    let color = if percent >= 90.0 { p().bad } else if percent >= 70.0 { p().warn } else { p().muted };
+    meter(ui, rect, percent, color);
 }
 
 
@@ -356,14 +357,14 @@ pub(super) fn area_menu(ui: &mut Ui, id: egui::Id, area: egui::Rect, contents: i
 pub(super) const LOW_PLAN_PERCENT: f64 = 10.0;
 
 pub(super) fn plan_bar(ui: &Ui, rect: egui::Rect, remaining: f64) {
-    meter(ui, rect, remaining, remaining <= LOW_PLAN_PERCENT);
+    meter(ui, rect, remaining, if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().muted });
 }
 
-fn meter(ui: &Ui, rect: egui::Rect, percent: f64, warn: bool) {
+fn meter(ui: &Ui, rect: egui::Rect, percent: f64, color: Color32) {
     ui.painter().rect_filled(rect, 2, p().line);
     if percent > 0.0 {
         let fill = rect.with_max_x(rect.left() + rect.width() * (percent.min(100.0) / 100.0) as f32);
-        ui.painter().rect_filled(fill, 2, if warn { p().bad } else { p().muted });
+        ui.painter().rect_filled(fill, 2, color);
     }
 }
 
@@ -459,14 +460,14 @@ mod tests {
     #[test]
     fn reduced_motion_disables_pulses_and_switches_back() {
         let ctx = egui::Context::default();
-        crate::theme::follow_system(&ctx, "system", true);
+        crate::theme::follow_system(&ctx, "system", false, true);
         assert_eq!(ctx.global_style().animation_time, 0.0);
         assert_eq!(breathe(&ctx), 1.0);
-        crate::theme::follow_system(&ctx, "system", false);
+        crate::theme::follow_system(&ctx, "system", false, false);
         assert!(ctx.global_style().animation_time > 0.0);
         let p0 = reveal(&ctx, Instant::now(), 150);
         assert!((0.0..=1.0).contains(&p0));
-        crate::theme::follow_system(&ctx, "system", true);
+        crate::theme::follow_system(&ctx, "system", false, true);
         assert_eq!(reveal(&ctx, Instant::now(), 150), 1.0);
     }
 

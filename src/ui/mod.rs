@@ -14,9 +14,11 @@ mod agents;
 mod changes;
 mod compare;
 mod composer;
+mod details;
 mod palette;
 mod settings;
 mod sidebar;
+mod sky;
 mod syntax;
 mod thread;
 mod toast;
@@ -157,6 +159,7 @@ pub struct App {
     escape_text_edit: Option<egui::Id>,
     models_requested: bool,
     editor: changes::CodeEditor,
+    side: details::Side,
     show_changes: bool,
     show_terminal: bool,
     terminal_wants_focus: bool,
@@ -310,6 +313,7 @@ impl App {
             escape_text_edit: None,
             models_requested: false,
             editor: Default::default(),
+            side: Default::default(),
             show_changes: false,
             show_terminal: false,
             terminal_wants_focus: true,
@@ -964,11 +968,11 @@ impl eframe::App for App {
         let started = Instant::now();
         self.hot.clear();
         let ctx = ui.ctx().clone();
-        let (theme, reduce_motion) = {
+        let (theme, background, reduce_motion) = {
             let st = self.core.lock();
-            (st.settings.theme.clone(), st.settings.reduce_motion)
+            (st.settings.theme.clone(), st.settings.background.clone(), st.settings.reduce_motion)
         };
-        crate::theme::follow_system(&ctx, &theme, reduce_motion);
+        crate::theme::follow_system(&ctx, &theme, sky::active(&background), reduce_motion);
         if self.thread.is_some() || self.composing {
             self.compare = None;
         }
@@ -1016,6 +1020,16 @@ impl eframe::App for App {
             if editor_workspace {
                 self.expanded_editor_workspace(ui);
             } else {
+                let full = ui.max_rect();
+                let on_thread = self.thread.is_some() && !self.show_settings && !self.page_open();
+                self.side.fits = full.width() >= details::CARD_NEEDS;
+                let card = on_thread && self.side.fits && !self.show_changes && self.core.lock().settings.details_card;
+                if !self.show_settings && !self.page_open() {
+                    let column = full.width() - if card { details::CARD_WIDTH } else { 0.0 };
+                    let reading = on_thread.then(|| (full.left() + column / 2.0, (column - 40.0).clamp(0.0, 760.0)));
+                    sky::paint(ui, full, &background, reading);
+                }
+                self.side.card = card;
                 self.main(ui, stop_shortcut);
             }
         });

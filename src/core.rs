@@ -1092,7 +1092,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new() });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![] });
             self.store.save_meta(st);
             id
         })
@@ -2372,6 +2372,15 @@ impl Core {
         self.update(|st| {
             if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
                 p.setup = command.trim().to_string();
+            }
+            self.store.save_meta(st);
+        });
+    }
+
+    pub fn set_project_scripts(&self, project: &str, scripts: Vec<String>) {
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.scripts = scripts;
             }
             self.store.save_meta(st);
         });
