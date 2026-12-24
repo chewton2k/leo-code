@@ -3,7 +3,7 @@ use crate::state::*;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,6 @@ const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; c
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reach {
     Off,
-    NoTailscale,
     Starting(String),
     SignIn(String),
     Listening(SocketAddr),
@@ -133,42 +132,32 @@ pub fn start(core: &Arc<Core>) {
     }
 }
 
-type Open = Option<(SocketAddr, TcpListener)>;
-
 fn supervise(core: &Weak<Core>) {
-    let mut open: Open = None;
     let mut builtin = Builtin::default();
     let program = helper_path();
     let live = Arc::new(AtomicUsize::new(0));
     while let Some(core) = core.upgrade() {
         let Some(remote) = core.remote.get() else { return };
-        let (enabled, fallback) = {
-            let st = core.lock();
-            (st.settings.remote, st.settings.remote_builtin)
-        };
-        let address = if enabled { tailscale_address(&interfaces()) } else { None };
-        let reach = if enabled && fallback && address.is_none() {
-            open = None;
+        let enabled = core.lock().settings.remote;
+        let reach = if enabled {
             let device = device_name(&crate::machine::name());
             builtin.reach(program.as_deref(), &core.store.dir().join("mcp").join("tailnet"), &device)
         } else {
             builtin = Builtin::default();
-            reconcile(&mut open, enabled, address.map(|ip| SocketAddr::from((ip, PORT))))
+            Reach::Off
         };
         if remote.set_reach(reach) {
             core.update(|_| {});
         }
-        let broken = match (&open, &builtin.helper) {
-            (Some((_, listener)), _) => !receive(&core, listener, &live, &|peer, local| tailnet_peer(peer, local, &interfaces()), None),
-            (None, Some(helper)) => !receive(&core, &helper.listener, &live, &|peer, _| peer.is_loopback(), Some(&helper.secret)),
-            (None, None) => {
+        let broken = match &builtin.helper {
+            Some(helper) => !receive(&core, &helper.listener, &live, Some(&helper.secret)),
+            None => {
                 drop(core);
                 std::thread::sleep(WAIT);
                 false
             }
         };
         if broken {
-            open = None;
             builtin = Builtin::default();
             std::thread::sleep(WAIT);
         }
@@ -294,22 +283,6 @@ fn heard(line: &str) -> Option<Reach> {
     said["error"].as_str().map(|why| Reach::Failed(format!("Built-in Tailscale stopped: {why}")))
 }
 
-fn reconcile(open: &mut Open, enabled: bool, address: Option<SocketAddr>) -> Reach {
-    let wanted = address.filter(|_| enabled);
-    if open.as_ref().map(|o| o.0) != wanted {
-        *open = None;
-    }
-    let Some(wanted) = wanted else { return if enabled { Reach::NoTailscale } else { Reach::Off } };
-    if open.is_none() {
-        match TcpListener::bind(wanted).and_then(|l| l.set_nonblocking(true).map(|_| l)) {
-            Ok(listener) => *open = Some((wanted, listener)),
-            Err(e) => return Reach::Failed(format!("Could not open port {}: {e}. If another program took it, make a new pairing link.", wanted.port())),
-        }
-    }
-    let bound = open.as_ref().and_then(|(_, listener)| listener.local_addr().ok());
-    Reach::Listening(bound.unwrap_or(wanted))
-}
-
 struct Slot(Arc<AtomicUsize>);
 
 impl Drop for Slot {
@@ -318,15 +291,14 @@ impl Drop for Slot {
     }
 }
 
-fn receive(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, allowed: &dyn Fn(IpAddr, IpAddr) -> bool, relay: Option<&str>) -> bool {
+fn receive(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, relay: Option<&str>) -> bool {
     let mut wait = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     if unsafe { libc::poll(&mut wait, 1, WAIT.as_millis() as libc::c_int) } == 0 {
         return true;
     }
     match listener.accept() {
         Ok((stream, peer)) => {
-            let admitted = stream.local_addr().is_ok_and(|local| allowed(peer.ip(), local.ip()));
-            if admitted && live.load(Ordering::Relaxed) < CONNECTIONS {
+            if peer.ip().is_loopback() && live.load(Ordering::Relaxed) < CONNECTIONS {
                 live.fetch_add(1, Ordering::Relaxed);
                 let (core, slot, secret) = (core.clone(), Slot(live.clone()), relay.map(str::to_owned));
                 let _ = std::thread::Builder::new().spawn(move || {
@@ -365,54 +337,9 @@ fn relayed_peer(stream: &mut TcpStream, secret: &str) -> Option<IpAddr> {
     None
 }
 
-fn interfaces() -> Vec<(String, IpAddr)> {
-    let mut list = std::ptr::null_mut();
-    let mut found = vec![];
-    if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return found;
-    }
-    let mut next = list;
-    while !next.is_null() {
-        let entry = unsafe { &*next };
-        next = entry.ifa_next;
-        if entry.ifa_addr.is_null() {
-            continue;
-        }
-        let address = match i32::from(unsafe { (*entry.ifa_addr).sa_family }) {
-            libc::AF_INET => {
-                let raw = unsafe { std::ptr::read_unaligned(entry.ifa_addr.cast::<libc::sockaddr_in>()) };
-                IpAddr::V4(Ipv4Addr::from(u32::from_be(raw.sin_addr.s_addr)))
-            }
-            libc::AF_INET6 => {
-                let raw = unsafe { std::ptr::read_unaligned(entry.ifa_addr.cast::<libc::sockaddr_in6>()) };
-                IpAddr::V6(Ipv6Addr::from(raw.sin6_addr.s6_addr))
-            }
-            _ => continue,
-        };
-        found.push((unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_string_lossy().into_owned(), address));
-    }
-    unsafe { libc::freeifaddrs(list) };
-    found
-}
-
 fn tailnet(ip: Ipv4Addr) -> bool {
     let [first, second, ..] = ip.octets();
     first == 100 && (64..128).contains(&second)
-}
-
-fn tailscale_address(interfaces: &[(String, IpAddr)]) -> Option<Ipv4Addr> {
-    let tailscale = |name: &str| {
-        interfaces.iter().any(|(other, ip)| other == name && matches!(ip, IpAddr::V6(ip) if ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]))
-    };
-    interfaces.iter().find_map(|(name, ip)| match ip {
-        IpAddr::V4(ip) if name.starts_with("utun") && tailnet(*ip) && tailscale(name) => Some(*ip),
-        _ => None,
-    })
-}
-
-fn tailnet_peer(peer: IpAddr, local: IpAddr, own: &[(String, IpAddr)]) -> bool {
-    let remote_device = !own.is_empty() && peer != local && own.iter().all(|(_, mine)| *mine != peer);
-    remote_device && matches!(peer, IpAddr::V4(ip) if tailnet(ip))
 }
 
 struct Request {
@@ -750,15 +677,15 @@ mod tests {
             core.update(|st| st.settings.remote = true);
             let _ = core.remote.set(Remote::load(&core));
             let token = core.remote.get().unwrap().new_token(&core).unwrap();
-            let mut open = None;
-            let Reach::Listening(addr) = reconcile(&mut open, true, Some("127.0.0.1:0".parse().unwrap())) else { panic!("not listening") };
+            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+            tcp.set_nonblocking(true).unwrap();
+            let addr = tcp.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let (owner, done) = (core.clone(), stop.clone());
             let listener = std::thread::spawn(move || {
                 let live = Arc::new(AtomicUsize::new(0));
                 while !done.load(Ordering::Relaxed) {
-                    let (_, tcp) = open.as_ref().unwrap();
-                    receive(&owner, tcp, &live, &|peer, _| peer.is_loopback(), secret);
+                    receive(&owner, &tcp, &live, secret);
                 }
             });
             Running { core, id, addr, token, stop, listener: Some(listener), _dir: dir }
@@ -1050,35 +977,8 @@ mod tests {
     }
 
     #[test]
-    fn only_tailscale_is_listened_on_and_only_other_tailnet_devices_are_let_in() {
-        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
-        let on = |name: &str, address: &str| (name.to_string(), ip(address));
-        let own = [on("utun3", "100.80.1.2"), on("utun3", "fd7a:115c:a1e0::1"), on("en0", "192.168.1.5")];
-        assert_eq!(tailscale_address(&own), Some(Ipv4Addr::new(100, 80, 1, 2)));
-        assert_eq!(tailscale_address(&[on("utun4", "100.80.1.2")]), None);
-        assert_eq!(tailscale_address(&[on("en0", "100.80.1.2"), on("en0", "fd7a:115c:a1e0::1")]), None);
-        let local = ip("100.80.1.2");
-        assert!(tailnet_peer(ip("100.101.2.3"), local, &own));
-        for refused in ["100.80.1.2", "192.168.1.5", "127.0.0.1", "192.168.1.9", "100.128.0.1", "100.63.0.1", "::1"] {
-            assert!(!tailnet_peer(ip(refused), local, &own), "{refused}");
-        }
-        assert!(!tailnet_peer(ip("100.101.2.3"), local, &[]));
-        assert!(!tailnet_peer(local, local, &[on("en0", "192.168.1.5")]));
-        assert!(interfaces().iter().any(|(_, address)| address.is_loopback()));
-    }
-
-    #[test]
-    fn nothing_listens_until_it_is_on_and_tailscale_is_there() {
+    fn phone_access_is_off_until_turned_on() {
         assert!(!Settings::default().remote);
-        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let mut open = None;
-        assert_eq!(reconcile(&mut open, false, Some(local)), Reach::Off);
-        assert_eq!(reconcile(&mut open, true, None), Reach::NoTailscale);
-        assert!(open.is_none());
-        let Reach::Listening(addr) = reconcile(&mut open, true, Some(local)) else { panic!("not listening") };
-        assert!(TcpStream::connect(addr).is_ok());
-        assert_eq!(reconcile(&mut open, false, Some(local)), Reach::Off);
-        assert!(TcpStream::connect(addr).is_err());
     }
 
     #[test]

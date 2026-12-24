@@ -677,7 +677,6 @@ impl App {
         let status = match &reach {
             None => "Phone access is not running. Restart Leo Code.".to_string(),
             Some(Reach::Off) => "Off".into(),
-            Some(Reach::NoTailscale) => "Tailscale is not running on this Mac. Start it, or turn on the built-in connection.".into(),
             Some(Reach::Starting(why)) => why.clone(),
             Some(Reach::SignIn(_)) => "Sign in to add this Mac to your tailnet.".into(),
             Some(Reach::Listening(addr)) if !paired => format!("Listening on {addr}. No phone paired yet."),
@@ -691,11 +690,8 @@ impl App {
         };
         let mut pair = false;
         section(ui, "Phone access", |ui| {
-            setting(ui, true, |ui| label_with_note(ui, "Let your phone connect over Tailscale", "Anyone on your tailnet with the pairing link can read your chats, send messages and approve commands"), |ui| {
+            setting(ui, true, |ui| label_with_note(ui, "Let your phone connect over Tailscale", "Leo has Tailscale built in; only your phone needs the Tailscale app. Anyone on your tailnet with the pairing link can read your chats, send messages and approve commands"), |ui| {
                 switch(ui, "Let your phone connect over Tailscale", &mut next.remote);
-            });
-            setting(ui, false, |ui| label_with_note(ui, "Connect without the Tailscale app", "Used only while the app is not running. Adds this Mac to your tailnet as its own device, which you can remove in the Tailscale admin console. Its address differs from the app's, so pair the phone again after switching."), |ui| {
-                switch(ui, "Connect without the Tailscale app", &mut next.remote_builtin);
             });
             setting(ui, false, |ui| label_with_note(ui, "Status", &status), |ui| {
                 let button = ui.add_enabled(ready, egui::Button::new("Pair a phone")).on_hover_text("Signs out every phone paired so far");
