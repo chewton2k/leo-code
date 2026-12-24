@@ -11,6 +11,8 @@ pub(super) struct Toast {
 pub(super) enum ToastAction {
     OpenThread(String),
     Restart(PathBuf), Unarchive(String),
+    OpenProject(String),
+    ShowImport,
 }
 
 impl Toast {
@@ -107,6 +109,8 @@ impl App {
                     }
                 }
                 Some((_, ToastAction::Restart(bundle))) => self.restart_into(ctx, bundle), Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),
+                Some((_, ToastAction::OpenProject(id))) => self.select_project(id),
+                Some((_, ToastAction::ShowImport)) => self.open_project(),
                 None => {}
             }
             ctx.request_repaint();

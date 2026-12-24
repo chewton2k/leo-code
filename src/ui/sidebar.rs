@@ -6,7 +6,7 @@ pub(super) const DELETE: &str = "sidebar-delete";
 const COLLAPSED: &str = "sidebar-collapsed";
 const PROJECT_RENAME: &str = "sidebar-project-rename";
 const REMOVE: &str = "sidebar-remove-project";
-const SETUP: &str = "sidebar-project-setup";
+pub(super) const SETUP: &str = "sidebar-project-setup";
 pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
 
 type Slot = Arc<Mutex<Option<Result<(), String>>>>;
@@ -91,10 +91,11 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, text: &str, verb: &str, run:
 }
 
 impl App {
-    fn setup_modal(&mut self, ctx: &egui::Context) {
+    pub(super) fn setup_modal(&mut self, ctx: &egui::Context) {
         let id = egui::Id::new(SETUP);
         let Some((project, mut command)) = ctx.data(|data| data.get_temp::<(String, String)>(id)) else { return };
-        let modal = egui::Modal::new(id).show(ctx, |ui| {
+        let frame = Frame::popup(&ctx.global_style()).inner_margin(16);
+        let modal = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.label("New worktrees get your .env files, then run this command:");
             let edit = ui.add(text_field(egui::TextEdit::singleline(&mut command)).font(mono(12.5)).hint_text("npm ci").desired_width(f32::INFINITY));
@@ -181,8 +182,7 @@ impl App {
     }
 
     pub(super) fn sidebar(&mut self, ui: &mut Ui) {
-        // Settings borrow the sidebar for their tabs, so they show it even when hidden.
-        if self.sidebar_hidden && !self.show_settings {
+        if self.sidebar_hidden {
             return;
         }
         let frame = Frame::new().fill(p().ground).inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 12 });
@@ -200,38 +200,11 @@ impl App {
                 head_ui.add_space(if full || !cfg!(target_os = "macos") { 8.0 } else { 76.0 });
                 head_ui.spacing_mut().item_spacing.x = 6.0;
                 // The toggle leads the row, right after the traffic lights, as in macOS sidebar apps.
-                if !self.show_settings {
-                    self.sidebar_toggle(&mut head_ui);
-                    head_ui.add_space(2.0);
-                }
+                self.sidebar_toggle(&mut head_ui);
+                head_ui.add_space(2.0);
                 blot(&mut head_ui, 18.0, ink);
                 head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
                 ui.add_space(4.0);
-                if self.show_settings {
-                    // Settings take over the sidebar, as in T3 and leo notes.
-                    if row(ui, "Back to threads", false, 0.0, |ui| {
-                        ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::ARROW_LEFT).color(p().faint)));
-                        ui.label(RichText::new("Back to threads").color(p().muted));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "esc"));
-                    })
-                    .clicked()
-                    {
-                        self.show_settings = false;
-                    }
-                    ui.add_space(12.0);
-                    for (i, (glyph, name, _)) in SETTINGS_TABS.iter().enumerate() {
-                        let on = self.settings_tab == i;
-                        let r = row(ui, name, on, 0.0, |ui| {
-                            ui.add_sized([16.0, 16.0], egui::Label::new(ico(glyph).color(if on { p().text } else { p().faint })));
-                            ui.label(RichText::new(*name).color(if on { p().text } else { p().muted }));
-                        });
-                        self.hot.insert(["tab-general", "tab-providers", "tab-agents", "tab-shortcuts", "tab-about"][i], r.rect);
-                        if r.clicked() {
-                            self.settings_tab = i;
-                        }
-                    }
-                    return;
-                }
                 if row(ui, "New thread", false, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
                     ui.label(RichText::new("New thread").color(p().muted));
@@ -241,10 +214,19 @@ impl App {
                 {
                     self.new_thread();
                 }
+                let setting_up = self.cloning.as_ref().map(|cloning| cloning.summary());
                 if row(ui, "Open project", false, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().faint)));
-                    ui.label(RichText::new("Open project").color(p().muted));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⌘O"));
+                    match &setting_up {
+                        Some((status, failed)) => {
+                            let ink = if *failed { p().bad } else { p().agent };
+                            ui.add(egui::Label::new(RichText::new(status).color(ink)).truncate().selectable(false));
+                        }
+                        None => {
+                            ui.label(RichText::new("Open project").color(p().muted));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⌘O"));
+                        }
+                    }
                 })
                 .clicked()
                 {
@@ -377,7 +359,6 @@ impl App {
                         self.forget(None);
                     }
                 }
-                self.setup_modal(ui.ctx());
                 let remove_id = egui::Id::new(REMOVE);
                 if let Some(id) = ui.data(|data| data.get_temp::<String>(remove_id)) {
                     if let Some(proj) = projects.iter().find(|proj| proj.id == id) {
@@ -546,7 +527,7 @@ impl App {
                 if ui.button("Show in Finder").clicked() {
                     let path = proj.path.clone();
                     std::thread::spawn(move || {
-                        let _ = std::process::Command::new("open").arg(path).status();
+                        let _ = std::process::Command::new("open").arg("-R").arg(path).status();
                     });
                     ui.close();
                 }

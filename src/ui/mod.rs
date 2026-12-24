@@ -17,6 +17,7 @@ mod changes;
 mod compare;
 mod composer;
 mod details;
+mod import;
 mod palette;
 mod sections;
 mod settings;
@@ -133,9 +134,12 @@ pub struct App {
     show_agents: bool,
     show_settings: bool,
     settings_tab: usize,
+    settings_search: String,
     show_shortcuts: bool,
     /// Command palette: (query, selected row) while open.
     palette: Option<palette::Palette>,
+    import: Option<import::Import>,
+    cloning: Option<import::Cloning>,
     sidebar_hidden: bool,
     /// Turn last viewed per thread this session; a finished turn beyond it is unread.
     seen_turn: std::collections::HashMap<String, u64>,
@@ -291,8 +295,11 @@ impl App {
             show_agents: false,
             show_settings: false,
             settings_tab: 0,
+            settings_search: String::new(),
             show_shortcuts: false,
             palette: None,
+            import: None,
+            cloning: None,
             sidebar_hidden: false,
             seen_turn,
             toasts: Vec::new(),
@@ -364,13 +371,6 @@ impl App {
     fn project_path(&self) -> Option<String> {
         let id = self.project.as_ref()?;
         self.core.lock().project(id).map(|p| p.path.clone())
-    }
-
-    fn open_project(&mut self) {
-        if let Some(dir) = rfd::FileDialog::new().set_title("Open project").pick_folder() {
-            let id = self.core.open_project(&dir.to_string_lossy());
-            self.select_project(id);
-        }
     }
 
     fn select_project(&mut self, id: String) {
@@ -619,7 +619,7 @@ impl App {
         } else if ctx.input_mut(|i| i.consume_key(M::CTRL, Key::Tab)) {
             self.cycle_thread(ui, false);
         }
-        let terminal_focused = (!self.page_open() || self.show_settings) && self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
+        let terminal_focused = !self.page_open() && self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
         let settings = ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::Comma)));
         if settings {
             self.toggle_settings();
@@ -990,11 +990,13 @@ impl eframe::App for App {
         let was_settings = self.show_settings;
         let stop_shortcut = self.shortcuts(ui);
         self.palette_ui(&ctx);
+        self.poll_cloning();
+        self.import_ui(&ctx);
         self.sidebar(ui);
         self.sync_draft();
         // Without the sidebar the header would sit under the macOS traffic lights.
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        if self.sidebar_hidden && !self.show_settings && !full && cfg!(target_os = "macos") {
+        if self.sidebar_hidden && !full && cfg!(target_os = "macos") {
             egui::Panel::left("traffic-spacer")
                 .show_separator_line(false)
                 .exact_size(60.0)
@@ -1008,20 +1010,22 @@ impl eframe::App for App {
         if self.show_settings && !was_settings {
             self.providers = Default::default();
         }
+        self.settings_modal(&ctx);
+        self.setup_modal(&ctx);
         if let Some(text) = self.diag.take_copy() {
             ctx.copy_text(text);
             self.toast("Diagnostics copied");
         }
         self.update_git(&ctx);
         self.tick_editor(&ctx);
-        let editor_workspace = self.editor.expanded && self.show_changes && !self.show_settings && !self.page_open();
+        let editor_workspace = self.editor.expanded && self.show_changes && !self.page_open();
         let overlay = ctx.viewport_rect().width() < 900.0;
         let was_changes = self.show_changes;
-        if !editor_workspace && self.show_changes && !self.show_settings && !self.page_open() && !overlay {
+        if !editor_workspace && self.show_changes && !self.page_open() && !overlay {
             self.changes_panel(ui);
         }
         let was_terminal = self.show_terminal;
-        if self.show_terminal && (!self.page_open() || self.show_settings) {
+        if self.show_terminal && !self.page_open() {
             self.terminal_drawer(ui);
         }
         let changes_bottom = ui.available_rect_before_wrap().bottom();
@@ -1030,10 +1034,10 @@ impl eframe::App for App {
                 self.expanded_editor_workspace(ui);
             } else {
                 let full = ui.max_rect();
-                let on_thread = self.thread.is_some() && !self.show_settings && !self.page_open();
+                let on_thread = self.thread.is_some() && !self.page_open();
                 self.side.fits = full.width() >= details::CARD_NEEDS;
                 let card = on_thread && self.side.fits && !self.show_changes && self.core.lock().settings.details_card;
-                if !self.show_settings && !self.page_open() {
+                if !self.page_open() {
                     let column = full.width() - if card { details::CARD_WIDTH } else { 0.0 };
                     let reading = on_thread.then(|| (full.left() + column / 2.0, (column - 40.0).clamp(0.0, 760.0)));
                     sky::paint(ui, full, &background, reading);
@@ -1042,7 +1046,7 @@ impl eframe::App for App {
                 self.main(ui, stop_shortcut);
             }
         });
-        if !editor_workspace && self.show_changes && !self.show_settings && !self.page_open() && overlay {
+        if !editor_workspace && self.show_changes && !self.page_open() && overlay {
             self.changes_overlay(&ctx, changes_bottom);
         }
         if self.show_shortcuts {
@@ -1101,6 +1105,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.stop_cloning();
         self.editor.flush_sync();
         self.save_editor_recovery();
         self.terminal = None;

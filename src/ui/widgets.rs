@@ -298,9 +298,11 @@ pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, option
 /// A titled group of settings: one lifted panel, rows split by hairlines.
 pub(super) fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
     ui.add_space(24.0);
-    ui.label(RichText::new(title).size(13.0).color(p().faint));
-    ui.add_space(8.0);
-    Frame::new().fill(p().raised).shadow(lift()).corner_radius(14).inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
+    if !title.is_empty() {
+        ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
+        ui.add_space(8.0);
+    }
+    Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         rows(ui);
@@ -320,7 +322,7 @@ pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), righ
     let width = ui.available_width();
     let controls_width = (width * 0.46).clamp(248.0, 336.0);
     let controls_layout = Layout::right_to_left(Align::Center).with_main_wrap(true);
-    if width < 520.0 {
+    if width < 440.0 {
         ui.add_space(10.0);
         ui.vertical(lead);
         ui.add_space(10.0);
