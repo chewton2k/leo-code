@@ -4,7 +4,7 @@
 
 Run Claude Code and Codex in a native Mac workspace. Keep separate drafts for parallel tasks, inspect tool calls, and review or undo changes before you commit.
 
-![Leo Code switching threads, inspecting a command and restoring a checkpoint in a sample project](assets/leo-demo.gif)
+![Leo Code running a Claude Code task in a sample project: typing the request, watching the commands and edit, reading the answer, reviewing the diff and opening the CPU graph](assets/leo-demo.gif)
 
 ## Install
 

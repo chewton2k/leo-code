@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) const FILTER: &str = "sidebar-filter";
 const RENAME: &str = "sidebar-rename";
-const DELETE: &str = "sidebar-delete";
+pub(super) const DELETE: &str = "sidebar-delete";
 const COLLAPSED: &str = "sidebar-collapsed";
 const PROJECT_RENAME: &str = "sidebar-project-rename";
 const REMOVE: &str = "sidebar-remove-project";
@@ -317,6 +317,9 @@ impl App {
                 let filtering = !filter.is_empty();
                 let scope: Vec<_> = threads.iter().filter(|t| filtering || !(t.archived || closed.contains(t.project.as_str()))).collect();
                 let shown_projects: Vec<_> = projects.iter().filter(|proj| filtering || !proj.archived).collect();
+                let is_captain: HashSet<&str> = threads.iter().filter(|t| t.captain.is_some()).map(|t| t.id.as_str()).collect();
+                let captains: Vec<&Thread> = scope.iter().copied().filter(|t| t.captain.is_some()).collect();
+                let scope: Vec<&Thread> = scope.into_iter().filter(|t| !is_captain.contains(t.id.as_str()) && !t.parent.as_deref().is_some_and(|p| is_captain.contains(p))).collect();
                 let visible = matching_threads(&scope, &projects, &filter);
                 let query = filter.to_lowercase();
                 if filtering {
@@ -345,6 +348,9 @@ impl App {
                 let footer = limits.len() as f32 * 24.0 + if limits.is_empty() { 0.0 } else { 4.0 } + 52.0;
                 egui::ScrollArea::vertical().id_salt("projects").max_height((ui.available_height() - footer).max(0.0))
                     .auto_shrink(false).show(ui, |ui| {
+                        if !filtering {
+                            self.captain_rows(ui, &captains, &threads);
+                        }
                         for proj in shown_projects {
                             if !filtering || proj.name.to_lowercase().contains(&query)
                                 || scope.iter().any(|t| t.project == proj.id && visible.contains(t.id.as_str()))
@@ -444,7 +450,7 @@ impl App {
             .data(|data| data.get_temp::<(String, String)>(project_rename_id))
             .filter(|(id, _)| id == &proj.id)
             .map(|(_, name)| name);
-        let (caret, label, more) = ui
+        let (caret, badge, label, more) = ui
             .scope(|ui| {
                 ui.spacing_mut().interact_size.y = 20.0;
                 ui.horizontal(|ui| {
@@ -458,6 +464,8 @@ impl App {
                         .sense(Sense::click()),
                     );
                     caret.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if folded { "Expand project" } else { "Collapse project" }));
+                    let badge = self.project_icon(ui, proj, 18.0);
+                    ui.add_space(4.0);
                     let label = if let Some(name) = &mut draft {
                         ui.add(
                             egui::TextEdit::singleline(name)
@@ -466,10 +474,10 @@ impl App {
                                 .desired_width(f32::INFINITY),
                         )
                     } else {
-                        let size = egui::vec2((ui.available_width() - 27.0).max(0.0), 20.0);
+                        let size = egui::vec2((ui.available_width() - 27.0).max(0.0), 24.0);
                         ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                             ui.set_min_size(size);
-                            ui.add(egui::Label::new(RichText::new(&proj.name).size(12.0).color(if selected_project { p().text } else { p().muted }))
+                            ui.add(egui::Label::new(RichText::new(&proj.name).size(14.0).color(if selected_project { p().text } else { p().muted }))
                                 .truncate().sense(Sense::click()))
                         }).inner
                     };
@@ -478,11 +486,14 @@ impl App {
                         button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Project actions"));
                         button.on_hover_text("Project actions")
                     });
-                    (caret, label, more)
+                    (caret, badge, label, more)
                 })
                 .inner
             })
             .inner;
+        if badge.clicked() && !proj.archived {
+            self.select_project(proj.id.clone());
+        }
         if caret.clicked() && !collapsed.remove(&proj.id) {
             collapsed.insert(proj.id.clone());
         }
@@ -853,7 +864,7 @@ mod tests {
         ];
         let threads = threads.each_ref();
         assert_eq!(matching_threads(&threads, &[], "bUiLd"), HashSet::from(["root", "worker", "nested"]));
-        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new() };
+        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![] };
         assert_eq!(matching_threads(&threads, &[project], "acm").len(), 4);
     }
 }

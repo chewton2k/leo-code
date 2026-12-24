@@ -676,7 +676,9 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 }
                 let verdict = crate::gate::judge_for(&who, &name, &input, &cwd);
                 let autonomous = core.lock().settings.autonomous;
-                let why = match if autonomous { crate::gate::autonomous(verdict) } else { verdict } {
+                let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
+                let verdict = verdict.max(crate::gate::publish_guard(&who, &name, input["command"].as_str().unwrap_or_default()));
+                let why = match verdict {
                     crate::gate::Verdict::Allow => {
                         core.log_event("approval", id, json!({"how": "auto", "rule": name}));
                         let _ = proc.write(&permission_response(&request, true, Some(&input)));
@@ -1356,6 +1358,8 @@ mod tests {
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
+            captain: None,
+            ask_push: false,
             routed_note: None,
             tried_providers: Vec::new(),
             resume_at: None,

@@ -1232,6 +1232,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 answer(srv, &request, false);
                 return;
             }
+            let mut asked = Vec::new();
             let (title, detail, verdict, auto_rule) = match kind {
                 ApprovalKind::Command { cwd, actions } => {
                     let cwd = cwd.as_deref().filter(|cwd| !cwd.is_empty());
@@ -1245,6 +1246,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     } else {
                         actions.iter().fold(judge(&detail), |verdict, action| verdict.max(judge(action)))
                     };
+                    asked = actions.iter().cloned().chain([detail.clone()]).collect();
                     let detail = if detail.is_empty() { actions.join("\n") } else { detail };
                     let mut detail = truncate(&detail, 8192);
                     if let Some(cwd) = cwd.filter(|cwd| *cwd != project) {
@@ -1261,6 +1263,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             };
             let autonomous = core.lock().settings.autonomous;
             let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
+            let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| crate::gate::publish_guard(t, "Bash", &asked.join("\n"))));
             if verdict == Verdict::Allow {
                 core.log_event("approval", id, json!({"how": "auto", "rule": auto_rule}));
                 answer(srv, &request, !stopping);
@@ -1790,6 +1793,8 @@ mod tests {
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
+            captain: None,
+            ask_push: false,
             routed_note: None,
             tried_providers: Vec::new(),
             resume_at: None,

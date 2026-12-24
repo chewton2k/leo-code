@@ -76,7 +76,7 @@ impl Terminal {
             .set_focus(take_focus)
             .set_size(size)
             .set_theme(TerminalTheme::new(Box::new(palette)))
-            .set_font(TerminalFont::new(FontSettings { font_type: theme::mono(12.0) }));
+            .set_font(TerminalFont::new(FontSettings { font_type: theme::mono(13.5) }));
         let response = ui.add(view);
         if !response.has_focus() {
             return;

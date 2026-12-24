@@ -1,0 +1,256 @@
+use super::sprites::{HANDS, PICKS, Pose, sprite};
+use super::*;
+use crate::state::Captain;
+
+struct Role {
+    name: &'static str,
+    captain: &'static str,
+    sprite: &'static str,
+    job: &'static str,
+    skills: &'static str,
+}
+
+const ROLES: [Role; 4] = [
+    Role { name: "Bug fixer", captain: "Pinch", sprite: "pinch", job: "Reproduce each bug first, then fix it with a test that fails without the fix.", skills: "diagnosing-bugs, tdd" },
+    Role { name: "Reviewer", captain: "Iris", sprite: "iris", job: "Review open pull requests for real bugs.", skills: "deep-review" },
+    Role { name: "Release notes", captain: "Quill", sprite: "quill", job: "Write what changed each week, for the people who use the app.", skills: "humanizer" },
+    Role { name: "Helper", captain: "Mochi", sprite: "mochi", job: "", skills: "" },
+];
+
+pub(super) struct Form {
+    editing: Option<String>,
+    project: String,
+    captain: Captain,
+    skills: String,
+    notes: String,
+}
+
+impl Form {
+    fn new(project: String) -> Self {
+        let mut form = Form { editing: None, project, captain: Captain { crew_limit: 4, resume: true, ..Default::default() }, skills: String::new(), notes: String::new() };
+        form.apply(&ROLES[0]);
+        form
+    }
+
+    fn apply(&mut self, role: &Role) {
+        self.captain.role = role.name.into();
+        self.captain.name = role.captain.into();
+        self.captain.sprite = role.sprite.into();
+        self.captain.job = role.job.into();
+        self.skills = role.skills.into();
+    }
+
+    fn finished(&self) -> Captain {
+        let list = |text: &str, sep: char| text.split(sep).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        Captain { name: self.captain.name.trim().into(), skills: list(&self.skills, ','), notes: list(&self.notes, '\n'), ..self.captain.clone() }
+    }
+}
+
+fn status(captain: &Thread, all: &[Thread]) -> (&'static str, Color32, Pose) {
+    let crew = || all.iter().filter(|t| t.parent.as_deref() == Some(captain.id.as_str()));
+    if captain.status == Status::WaitingApproval || crew().any(|t| t.status == Status::WaitingApproval) {
+        ("needs you", p().warn, Pose::Still)
+    } else if captain.busy() || crew().any(Thread::busy) {
+        ("working", p().agent, Pose::Working)
+    } else if captain.status == Status::Failed {
+        ("failed", p().bad, Pose::Still)
+    } else {
+        ("idle", p().faint, Pose::Asleep)
+    }
+}
+
+fn field(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
+    ui.add_space(12.0);
+    ui.label(RichText::new(label).size(12.0).color(p().muted));
+    content(ui);
+}
+
+impl App {
+    pub(super) fn new_captain_form(&mut self) {
+        let project = {
+            let st = self.core.lock();
+            let open = |id: &&String| st.project(id).is_some_and(|p| !p.archived);
+            self.project.as_ref().filter(open).cloned().or_else(|| st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone()))
+        };
+        match project {
+            Some(project) => self.show_captain_form(Form::new(project)),
+            None => self.toast("Open a project first; a captain works in one project"),
+        }
+    }
+
+    fn edit_captain(&mut self, thread: &Thread) {
+        let Some(captain) = thread.captain.clone() else { return };
+        let (skills, notes) = (captain.skills.join(", "), captain.notes.join("\n"));
+        self.show_captain_form(Form { editing: Some(thread.id.clone()), project: thread.project.clone(), captain, skills, notes });
+    }
+
+    fn show_captain_form(&mut self, form: Form) {
+        self.show_agents = false;
+        self.show_settings = false;
+        self.compare = None;
+        self.thread = None;
+        self.composing = false;
+        self.captain_form = Some(form);
+    }
+
+    pub(super) fn captain_page(&mut self, ui: &mut Ui) {
+        let Some(mut form) = self.captain_form.take() else { return };
+        let projects: Vec<(String, String)> = self.core.lock().projects.iter().filter(|p| !p.archived).map(|p| (p.id.clone(), p.name.clone())).collect();
+        let (mut save, mut cancel) = (false, false);
+        egui::ScrollArea::vertical().id_salt("captain-form").auto_shrink(false).show(ui, |ui| {
+            column(ui, |ui| {
+                ui.add_space(64.0);
+                ui.horizontal(|ui| {
+                    sprite(ui, &form.captain.sprite, 48.0, Pose::Still);
+                    ui.vertical(|ui| {
+                        let title = if form.editing.is_some() { "Captain settings" } else { "New captain" };
+                        ui.label(RichText::new(title).font(medium(18.0)).color(p().text));
+                        ui.label(RichText::new("A standing helper for one job in one project. It works in its own copy.").color(p().muted));
+                    });
+                });
+                if form.editing.is_none() {
+                    field(ui, "Job type", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for role in &ROLES {
+                                if ui.selectable_label(form.captain.role == role.name, role.name).clicked() {
+                                    form.apply(role);
+                                }
+                            }
+                        });
+                    });
+                }
+                field(ui, "Name", |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut form.captain.name).desired_width(240.0));
+                });
+                field(ui, "Character", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for name in PICKS {
+                            let chosen = form.captain.sprite == name;
+                            let frame = Frame::new().fill(if chosen { p().tint } else { Color32::TRANSPARENT }).corner_radius(8).inner_margin(Margin::same(4));
+                            let cell = frame.show(ui, |ui| sprite(ui, name, 32.0, Pose::Still)).response.interact(Sense::click());
+                            cell.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, chosen, name));
+                            if cell.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                form.captain.sprite = name.into();
+                            }
+                        }
+                    });
+                });
+                if form.editing.is_none() {
+                    field(ui, "Project", |ui| {
+                        let shown = projects.iter().find(|(id, _)| *id == form.project).map_or("Choose", |(_, name)| name.as_str());
+                        egui::ComboBox::from_id_salt("captain-project").selected_text(shown).show_ui(ui, |ui| {
+                            for (id, name) in &projects {
+                                ui.selectable_value(&mut form.project, id.clone(), name);
+                            }
+                        });
+                    });
+                }
+                field(ui, "Job", |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut form.captain.job).desired_rows(2).desired_width(f32::INFINITY).hint_text("What this captain is for"));
+                });
+                field(ui, "Skills, separated by commas", |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut form.skills).desired_width(f32::INFINITY).hint_text("tdd, deep-review"));
+                });
+                field(ui, "Standing notes, one per line", |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut form.notes).desired_rows(3).desired_width(f32::INFINITY).hint_text("Run only the tests for the files you changed."));
+                });
+                field(ui, "Largest crew per task", |ui| {
+                    choice(ui, &mut form.captain.crew_limit, &[(0, "No crew"), (2, "2"), (4, "4"), (6, "6")]);
+                });
+                field(ui, "Without asking you", |ui| {
+                    for (label, on) in [
+                        ("Push and open or merge pull requests", &mut form.captain.push),
+                        ("Switch provider at a usage limit", &mut form.captain.switch),
+                        ("Resume by itself when a limit resets", &mut form.captain.resume),
+                    ] {
+                        ui.horizontal(|ui| {
+                            switch(ui, label, on);
+                            ui.label(RichText::new(label).color(p().text));
+                        });
+                    }
+                });
+                if form.editing.is_some() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Changes to the job, skills and notes apply from its next new session.").size(12.0).color(p().faint));
+                }
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    let ready = !form.captain.name.trim().is_empty() && projects.iter().any(|(id, _)| *id == form.project);
+                    let label = if form.editing.is_some() { "Save" } else { "Create captain" };
+                    let create = ui.add_enabled(ready, primary_button(label));
+                    self.hot.insert("create-captain", create.rect);
+                    save = create.clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+                ui.add_space(24.0);
+            });
+        });
+        if save {
+            let captain = form.finished();
+            let id = match form.editing {
+                Some(id) => {
+                    self.core.set_captain(&id, captain);
+                    id
+                }
+                None => {
+                    let effort = (!self.effort.is_empty()).then(|| self.effort.clone());
+                    self.core.new_captain(&form.project, self.provider, &self.model, effort, captain)
+                }
+            };
+            self.open_thread(form.project, id);
+        } else if !cancel {
+            self.captain_form = Some(form);
+        }
+    }
+
+    pub(super) fn captain_rows(&mut self, ui: &mut Ui, captains: &[&Thread], all: &[Thread]) {
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Captains").size(12.0).color(p().faint));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !captains.is_empty() && ui.add(egui::Button::new(ico(icon::PLUS).color(p().muted)).frame(false)).on_hover_text("New captain").clicked() {
+                    self.new_captain_form();
+                }
+            });
+        });
+        for thread in captains {
+            let Some(captain) = &thread.captain else { continue };
+            let (word, color, pose) = status(thread, all);
+            let selected = self.thread.as_deref() == Some(thread.id.as_str()) && !self.show_agents;
+            let response = row(ui, &captain.name, selected, 0.0, |ui| {
+                sprite(ui, &captain.sprite, 20.0, pose);
+                ui.label(RichText::new(&captain.name).color(p().text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(word).size(12.0).color(color));
+                    for (i, _) in all.iter().filter(|t| t.parent.as_deref() == Some(thread.id.as_str()) && t.busy()).enumerate().take(4) {
+                        sprite(ui, HANDS[i % HANDS.len()], 14.0, Pose::Working);
+                    }
+                });
+            });
+            if response.clicked() {
+                self.open_thread(thread.project.clone(), thread.id.clone());
+            }
+            response.context_menu(|ui| {
+                menu_rows(ui);
+                if ui.button("Captain settings").clicked() {
+                    self.edit_captain(thread);
+                    ui.close();
+                }
+                if ui.button("Delete captain").clicked() {
+                    ui.data_mut(|data| data.insert_temp(egui::Id::new(sidebar::DELETE), thread.id.clone()));
+                    ui.close();
+                }
+            });
+        }
+        if captains.is_empty() {
+            let response = row(ui, "New captain", false, 0.0, |ui| {
+                ui.add_sized([20.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
+                ui.label(RichText::new("New captain").color(p().muted));
+            });
+            self.hot.insert("new-captain", response.rect);
+            if response.clicked() {
+                self.new_captain_form();
+            }
+        }
+    }
+}

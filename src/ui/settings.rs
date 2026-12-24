@@ -949,6 +949,21 @@ impl App {
                             }
                         },
                     );
+                    setting(ui, false, |ui| label_with_note(ui, "Background", "A pixel sky behind threads, in dark mode"), |ui| {
+                        let mut background = saved.background.clone();
+                        for (value, label) in super::sky::SCENES {
+                            let on = background == value;
+                            let b = egui::Button::new(RichText::new(label).color(if on { p().text } else { p().muted }))
+                                .fill(if on { p().soft() } else { Color32::TRANSPARENT });
+                            if ui.add(b).clicked() {
+                                background = value.to_string();
+                            }
+                        }
+                        if background != saved.background {
+                            let current = self.core.lock().settings.clone();
+                            self.core.save_settings(crate::state::Settings { background, ..current });
+                        }
+                    });
                     setting(ui, false, |ui| label_with_note(ui, "Reduce motion", "Skip transitions and pulsing activity indicators"), |ui| {
                         let mut reduce_motion = saved.reduce_motion;
                         if switch(ui, "Reduce motion", &mut reduce_motion) {

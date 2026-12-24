@@ -73,9 +73,17 @@ pub(super) fn window_drag(ui: &Ui, resp: &egui::Response) {
 
 /// One line icon per kind of tool call, from its summary line ("Bash cargo test", "$ ls", "leo.leo_run").
 pub(super) fn tool_icon(summary: &str) -> &'static str {
-    let first = summary.split_whitespace().next().unwrap_or("");
+    let mut words = summary.split_whitespace();
+    let mut first = words.next().unwrap_or("");
+    if first == "Preparing" {
+        first = words.next().unwrap_or("").trim_end_matches('…');
+    }
     match first {
-        "$" | "Bash" => icon::TERMINAL,
+        "$" | "Bash" | "BashOutput" | "TaskOutput" => icon::TERMINAL,
+        "Task" | "Agent" => icon::ROBOT,
+        "Skill" => icon::BOOK_OPEN,
+        "Monitor" => icon::PULSE,
+        "KillShell" | "TaskStop" => icon::STOP_CIRCLE,
         "Read" | "NotebookRead" => icon::FILE_TEXT,
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => icon::PENCIL_SIMPLE,
         "Grep" | "Glob" | "ToolSearch" | "Search" => icon::MAGNIFYING_GLASS,
@@ -84,6 +92,33 @@ pub(super) fn tool_icon(summary: &str) -> &'static str {
         f if f.starts_with("mcp__") || f.contains('.') => icon::PLUG,
         _ => icon::FILE_TEXT,
     }
+}
+
+pub(super) fn tool_label(summary: &str, root: Option<&str>) -> (String, String) {
+    let (tool, argument) = summary.split_once(' ').unwrap_or((summary, ""));
+    if tool == "Preparing" {
+        return (tool_label(argument.trim_end_matches('…'), root).0, "…".into());
+    }
+    let verb = match tool {
+        "$" | "Bash" => "Run",
+        "Edit" | "MultiEdit" | "NotebookEdit" => "Edit",
+        "NotebookRead" => "Read",
+        "Grep" | "Glob" => "Search",
+        "Search" | "WebSearch" => "Search web",
+        "WebFetch" => "Fetch",
+        "ToolSearch" => "Find tools",
+        "Task" | "Agent" => "Agent",
+        "BashOutput" | "TaskOutput" => "Read output",
+        "KillShell" | "TaskStop" => "Stop task",
+        t if t.contains("leo_run") => "Leo tools",
+        t => t,
+    };
+    let verb = match verb.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
+        Some((server, name)) => format!("{server} · {name}"),
+        None => verb.to_string(),
+    };
+    let inside = root.filter(|r| !r.is_empty()).and_then(|r| argument.strip_prefix(r)?.strip_prefix('/'));
+    (verb, inside.unwrap_or(argument).to_string())
 }
 
 pub(super) fn dot(ui: &mut Ui, color: Color32) -> egui::Response {
@@ -161,8 +196,12 @@ pub(super) fn row_fill(ui: &Ui, resp: &egui::Response, selected: bool) -> Color3
 
 /// A full-width 32px row; returns the click response.
 pub(super) fn row(ui: &mut Ui, label: &str, selected: bool, indent: f32, content: impl FnOnce(&mut Ui)) -> egui::Response {
+    row_of(ui, 32.0, label, selected, indent, content)
+}
+
+pub(super) fn row_of(ui: &mut Ui, height: f32, label: &str, selected: bool, indent: f32, content: impl FnOnce(&mut Ui)) -> egui::Response {
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, height), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, resp.enabled(), selected, label));
     let bg = row_fill(ui, &resp, selected);
     ui.painter().rect_filled(rect, 8, bg);
@@ -341,7 +380,11 @@ pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
 
 /// A 4px meter: hairline track, muted fill, the bad colour from 90%.
 pub(super) fn usage_bar(ui: &Ui, rect: egui::Rect, percent: f64) {
-    meter(ui, rect, percent, percent >= 90.0);
+    meter(ui, rect, percent, usage_color(percent, p().muted));
+}
+
+pub(super) fn usage_color(percent: f64, normal: Color32) -> Color32 {
+    if percent >= 90.0 { p().bad } else if percent >= 70.0 { p().warn } else { normal }
 }
 
 
@@ -356,14 +399,14 @@ pub(super) fn area_menu(ui: &mut Ui, id: egui::Id, area: egui::Rect, contents: i
 pub(super) const LOW_PLAN_PERCENT: f64 = 10.0;
 
 pub(super) fn plan_bar(ui: &Ui, rect: egui::Rect, remaining: f64) {
-    meter(ui, rect, remaining, remaining <= LOW_PLAN_PERCENT);
+    meter(ui, rect, remaining, if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().muted });
 }
 
-fn meter(ui: &Ui, rect: egui::Rect, percent: f64, warn: bool) {
+fn meter(ui: &Ui, rect: egui::Rect, percent: f64, color: Color32) {
     ui.painter().rect_filled(rect, 2, p().line);
     if percent > 0.0 {
         let fill = rect.with_max_x(rect.left() + rect.width() * (percent.min(100.0) / 100.0) as f32);
-        ui.painter().rect_filled(fill, 2, if warn { p().bad } else { p().muted });
+        ui.painter().rect_filled(fill, 2, color);
     }
 }
 
@@ -414,18 +457,26 @@ pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
         .min_size(egui::vec2(0.0, 28.0))
 }
 
-pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, on: bool, compact: bool) -> egui::Response {
+pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, badge: &str, on: bool) -> egui::Response {
     let icon = ico(glyph).color(p().muted);
-    let b = if compact { egui::Button::new(icon) } else { egui::Button::new((icon, RichText::new(text).color(p().text))) };
+    let b = if badge.is_empty() { egui::Button::new(icon) } else { egui::Button::new((icon, RichText::new(badge).color(p().text))) };
     let b = b
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(8))
-        .min_size(egui::vec2(0.0, 28.0))
+        .min_size(egui::vec2(28.0, 28.0))
         .frame_when_inactive(on);
     // A fill override would also hide hover and press, so only the on state sets one.
     let response = ui.add(if on { b.fill(p().soft()) } else { b });
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), on, text));
     response.on_hover_text(text)
+}
+
+pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, enabled: bool) -> egui::Response {
+    let button = egui::Button::new(ico(glyph).color(if primary { p().page } else { p().muted }));
+    let button = if primary { button.fill(p().accent) } else { button };
+    let response = ui.add_enabled(enabled, button.corner_radius(CornerRadius::same(8)).min_size(egui::vec2(28.0, 28.0)));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response
 }
 
 #[cfg(test)]
@@ -459,14 +510,14 @@ mod tests {
     #[test]
     fn reduced_motion_disables_pulses_and_switches_back() {
         let ctx = egui::Context::default();
-        crate::theme::follow_system(&ctx, "system", true);
+        crate::theme::follow_system(&ctx, "system", false, true);
         assert_eq!(ctx.global_style().animation_time, 0.0);
         assert_eq!(breathe(&ctx), 1.0);
-        crate::theme::follow_system(&ctx, "system", false);
+        crate::theme::follow_system(&ctx, "system", false, false);
         assert!(ctx.global_style().animation_time > 0.0);
         let p0 = reveal(&ctx, Instant::now(), 150);
         assert!((0.0..=1.0).contains(&p0));
-        crate::theme::follow_system(&ctx, "system", true);
+        crate::theme::follow_system(&ctx, "system", false, true);
         assert_eq!(reveal(&ctx, Instant::now(), 150), 1.0);
     }
 
@@ -500,5 +551,22 @@ mod tests {
         assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), 8.0, future)]);
         st.codex_limits.as_mut().unwrap().used_percent = 102.0;
         assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), 0.0, future)]);
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    #[test]
+    fn tool_rows_name_the_action_and_shorten_paths_inside_the_folder() {
+        let label = |summary: &str| tool_label(summary, Some("/p"));
+        assert_eq!(label("Read /p/src/a.rs"), ("Read".into(), "src/a.rs".into()));
+        assert_eq!(label("Read /other/a.rs").1, "/other/a.rs");
+        assert_eq!(label("$ cargo test"), ("Run".into(), "cargo test".into()));
+        assert_eq!(label("mcp__docs__search tokio"), ("docs · search".into(), "tokio".into()));
+        assert_eq!(label("mcp__leo__leo_run").0, "Leo tools");
+        assert_eq!(label("Preparing Bash…"), ("Run".into(), "…".into()));
+        assert_eq!(tool_icon("Preparing Bash…"), tool_icon("Bash ls"));
     }
 }

@@ -11,15 +11,22 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 mod agents;
+mod avatar;
+mod captains;
 mod changes;
 mod compare;
 mod composer;
+mod details;
 mod palette;
+mod sections;
 mod settings;
 mod sidebar;
+mod sky;
+mod sprites;
 mod syntax;
 mod thread;
 mod toast;
+mod usage;
 mod widgets;
 
 use settings::*;
@@ -149,6 +156,7 @@ pub struct App {
     conflicts: Conflicts,
     second: Option<(Provider, String, String)>,
     compare: Option<compare::Compare>,
+    captain_form: Option<captains::Form>,
     keeping: Option<compare::Keeping>,
     uncommitted: compare::Uncommitted,
     providers: Option<ProviderChecks>,
@@ -157,11 +165,13 @@ pub struct App {
     escape_text_edit: Option<egui::Id>,
     models_requested: bool,
     editor: changes::CodeEditor,
+    side: details::Side,
     show_changes: bool,
     show_terminal: bool,
     terminal_wants_focus: bool,
     expanded: HashSet<String>,
     md: egui_commonmark::CommonMarkCache,
+    project_icons: HashMap<String, avatar::ProjectIcon>,
     /// The focused thread as of `rev`, re-cloned only when it changes.
     focused: Option<(u64, Thread)>,
     transcript_loads: HashMap<String, Job<()>>,
@@ -302,6 +312,7 @@ impl App {
             conflicts: Default::default(),
             second: None,
             compare: None,
+            captain_form: None,
             keeping: None,
             uncommitted: Default::default(),
             providers: Default::default(),
@@ -310,11 +321,13 @@ impl App {
             escape_text_edit: None,
             models_requested: false,
             editor: Default::default(),
+            side: Default::default(),
             show_changes: false,
             show_terminal: false,
             terminal_wants_focus: true,
             expanded: HashSet::new(),
             md: Default::default(),
+            project_icons: HashMap::new(),
             focused: None,
             transcript_loads: HashMap::new(),
             child_lines: HashMap::new(),
@@ -366,7 +379,7 @@ impl App {
         }
         self.show_agents = false;
         self.show_settings = false;
-        self.compare = None;
+        (self.compare, self.captain_form) = (None, None);
         self.project = Some(id);
         self.thread = None;
         self.composing = false;
@@ -422,7 +435,7 @@ impl App {
     }
 
     fn page_open(&self) -> bool {
-        self.show_agents || self.compare.is_some()
+        self.show_agents || self.compare.is_some() || self.captain_form.is_some()
     }
 
     fn provider_enabled(&mut self) -> bool {
@@ -667,7 +680,7 @@ impl App {
         }
         if esc && self.page_open() {
             if !std::mem::take(&mut self.show_agents) {
-                self.compare = None;
+                (self.compare, self.captain_form) = (None, None);
             }
             return false;
         }
@@ -817,7 +830,7 @@ impl App {
     fn toggle_changes(&mut self) {
         let was_hidden = self.page_open() || self.show_settings;
         self.show_agents = false;
-        self.compare = None;
+        (self.compare, self.captain_form) = (None, None);
         self.show_settings = false;
         self.show_changes = was_hidden || !self.show_changes;
         if self.show_changes && self.changes_job.is_none() {
@@ -964,13 +977,13 @@ impl eframe::App for App {
         let started = Instant::now();
         self.hot.clear();
         let ctx = ui.ctx().clone();
-        let (theme, reduce_motion) = {
+        let (theme, background, reduce_motion) = {
             let st = self.core.lock();
-            (st.settings.theme.clone(), st.settings.reduce_motion)
+            (st.settings.theme.clone(), st.settings.background.clone(), st.settings.reduce_motion)
         };
-        crate::theme::follow_system(&ctx, &theme, reduce_motion);
+        crate::theme::follow_system(&ctx, &theme, sky::active(&background), reduce_motion);
         if self.thread.is_some() || self.composing {
-            self.compare = None;
+            (self.compare, self.captain_form) = (None, None);
         }
         self.poll_keep();
         self.sync_draft();
@@ -1016,6 +1029,16 @@ impl eframe::App for App {
             if editor_workspace {
                 self.expanded_editor_workspace(ui);
             } else {
+                let full = ui.max_rect();
+                let on_thread = self.thread.is_some() && !self.show_settings && !self.page_open();
+                self.side.fits = full.width() >= details::CARD_NEEDS;
+                let card = on_thread && self.side.fits && !self.show_changes && self.core.lock().settings.details_card;
+                if !self.show_settings && !self.page_open() {
+                    let column = full.width() - if card { details::CARD_WIDTH } else { 0.0 };
+                    let reading = on_thread.then(|| (full.left() + column / 2.0, (column - 40.0).clamp(0.0, 760.0)));
+                    sky::paint(ui, full, &background, reading);
+                }
+                self.side.card = card;
                 self.main(ui, stop_shortcut);
             }
         });

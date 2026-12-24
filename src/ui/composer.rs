@@ -611,42 +611,32 @@ impl App {
     fn footer_actions(&mut self, ui: &mut Ui, t: Option<&Thread>, stop_shortcut: bool) {
         let has_images = has_images(self.draft_key());
         let has_draft = !self.draft.trim().is_empty() || has_images;
-        let tight = ui.available_width() < 330.0;
         if let Some(t) = t.filter(|t| t.busy()) {
             let stopping = t.status == Status::Stopping;
             let label = if stopping { "Stopping…" } else { "Stop" };
-            let content = if tight && !stopping { egui::Button::new(ico(icon::STOP).color(p().muted)) } else { egui::Button::new((ico(icon::STOP).color(p().muted), label)) };
-            let stop = ui.add_enabled(!stopping, content.min_size(egui::vec2(28.0, 28.0))).on_hover_text("Stop (esc)");
-            stop.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !stopping, label));
+            let stop = icon_button(ui, icon::STOP, label, false, !stopping).on_hover_text("Stop (esc)").on_disabled_hover_text(label);
             self.stop_prompt(t, &stop, !stopping && stop_shortcut);
-            if !tight {
-                keycap(ui, "esc");
+            let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, has_draft)
+                .on_hover_text("Queue for after this turn (⌘↵)")
+                .on_disabled_hover_text("Write a message to queue");
+            if queue.clicked() {
+                self.send();
             }
-            if !has_draft {
-                ui.add_enabled(false, primary_button("Queue")).on_disabled_hover_text("Write a message to queue");
-            } else {
-                if !has_images && ui.button("Send now").on_hover_text("Delivered after the agent's current step").clicked() {
-                    self.steer();
-                }
-                if ui.add(primary_button("Queue")).clicked() {
-                    self.send();
-                }
+            if has_draft && !has_images && icon_button(ui, icon::LIGHTNING, "Send now", false, true).on_hover_text("Send now: delivered after the agent's current step").clicked() {
+                self.steer();
             }
+        } else if t.is_some_and(|t| !t.loaded) {
+            icon_button(ui, icon::ARROW_UP, "Send", true, false).on_disabled_hover_text("Loading this thread…");
         } else {
-            if t.is_some_and(|t| !t.loaded) {
-                ui.add_enabled(false, primary_button("Send")).on_disabled_hover_text("Loading this thread…");
-            } else {
-                let label = if t.is_none() && self.second.is_some() { "Send to both" } else { "Send" };
-                if t.is_none() && self.second.is_some() && self.project_path().is_none_or(|path| self.uncommitted.blocked(&path)) {
-                    ui.add_enabled(false, primary_button(label)).on_disabled_hover_text("Try two isn't ready in this folder");
-                } else if !has_draft {
-                    ui.add_enabled(false, primary_button(label)).on_disabled_hover_text("Write a message to send");
-                } else if ui.add(primary_button(label)).clicked() {
-                    self.send();
-                }
-            }
-            if !tight {
-                keycap(ui, "⌘↵");
+            let pair = t.is_none() && self.second.is_some();
+            let label = if pair { "Send to both" } else { "Send" };
+            let blocked = pair && self.project_path().is_none_or(|path| self.uncommitted.blocked(&path));
+            let why = if blocked { "Try two isn't ready in this folder" } else { "Write a message to send" };
+            let send = icon_button(ui, icon::ARROW_UP, label, true, has_draft && !blocked)
+                .on_hover_text(format!("{label} (⌘↵)"))
+                .on_disabled_hover_text(why);
+            if send.clicked() {
+                self.send();
             }
         }
     }

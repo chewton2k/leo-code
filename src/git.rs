@@ -593,6 +593,101 @@ pub fn create_pr(cwd: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckState {
+    Passed,
+    Failed,
+    Pending,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pr {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub head: String,
+    pub state: String,
+    pub draft: bool,
+    pub conflicting: bool,
+    pub checks: Vec<(String, CheckState)>,
+}
+
+impl Pr {
+    pub fn count(&self, state: CheckState) -> usize {
+        self.checks.iter().filter(|c| c.1 == state).count()
+    }
+
+    pub fn can_merge(&self) -> bool {
+        self.state == "OPEN" && !self.draft && !self.conflicting && self.count(CheckState::Failed) == 0
+    }
+}
+
+pub fn parse_pr(json: &str) -> Result<Pr, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("gh pr view: {e}"))?;
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    let checks = v["statusCheckRollup"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let name = [&c["name"], &c["context"]].into_iter().find_map(|n| n.as_str()).unwrap_or("check").to_string();
+            let outcome = [&c["conclusion"], &c["state"]].into_iter().find_map(|s| s.as_str().filter(|s| !s.is_empty()));
+            let state = match outcome {
+                Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => CheckState::Passed,
+                None | Some("PENDING" | "EXPECTED") => CheckState::Pending,
+                Some(_) => CheckState::Failed,
+            };
+            (name, state)
+        })
+        .collect();
+    Ok(Pr {
+        number: v["number"].as_u64().ok_or("gh pr view: no pull request number")?,
+        title: text(&v["title"]),
+        url: text(&v["url"]),
+        state: text(&v["state"]),
+        head: v["headRefOid"].as_str().unwrap_or_default().to_string(),
+        draft: v["isDraft"].as_bool().unwrap_or(false),
+        conflicting: v["mergeable"].as_str() == Some("CONFLICTING"),
+        checks,
+    })
+}
+
+fn gh(cwd: &str, args: &[&str]) -> Result<String, String> {
+    let mut command = Command::new("gh");
+    command.args(args).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0");
+    let out = timed(command, cwd, "gh", ACTION_TIMEOUT, None)?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+pub fn pr_status(cwd: &str) -> Result<Option<Pr>, String> {
+    match gh(cwd, &["pr", "view", "--json", "number,title,url,state,isDraft,mergeable,statusCheckRollup,headRefOid"]) {
+        Ok(json) => parse_pr(&json).map(Some),
+        Err(e) if e.contains("no pull requests found") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn merge_pr(cwd: &str, number: u64, head: &str) -> Result<(), String> {
+    gh(cwd, &["pr", "merge", &number.to_string(), "--merge", "--match-head-commit", head]).map(drop)
+}
+
+pub fn branch_totals(cwd: &str) -> Result<(usize, usize), String> {
+    let base = merge_base(cwd)?;
+    let numstat = git_timed(cwd, &["diff", "--numstat", &base], READ_TIMEOUT)?;
+    let (mut added, mut removed) = (0, 0);
+    for line in numstat.lines() {
+        let mut fields = line.split('\t').map(|n| n.parse::<usize>().unwrap_or(0));
+        added += fields.next().unwrap_or(0);
+        removed += fields.next().unwrap_or(0);
+    }
+    let new = git_timed(cwd, &["ls-files", "--others", "--exclude-standard", "-z"], READ_TIMEOUT)?;
+    for path in new.split('\0').filter(|p| !p.is_empty()) {
+        let bytes = preview_prefix(&Path::new(cwd).join(path)).unwrap_or_default();
+        added += String::from_utf8_lossy(&bytes).lines().count();
+    }
+    Ok((added, removed))
+}
+
 /// The merge base of HEAD with the default branch: origin/HEAD, else main, else master.
 pub fn merge_base(cwd: &str) -> Result<String, String> {
     let base = ["origin/HEAD", "main", "master"]
@@ -1094,6 +1189,26 @@ pub fn merge_into_worktree(root: &str, worktree: &str, thread: &str) -> Result<V
     apply(worktree, &work, &merge.tree, deadline)?;
     git_timed(root, &["update-ref", &brought_ref(thread), &folder], left(deadline))?;
     Ok(merge.conflicts)
+}
+
+#[cfg(test)]
+mod pr_tests {
+    use super::*;
+
+    #[test]
+    fn a_pull_request_reports_each_check_and_refuses_a_merge_when_one_failed() {
+        let pr = parse_pr(r#"{"number":19,"title":"Set up","url":"https://github.com/o/r/pull/19","state":"OPEN","isDraft":false,"mergeable":"MERGEABLE",
+            "statusCheckRollup":[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"},
+            {"__typename":"CheckRun","name":"build","status":"IN_PROGRESS","conclusion":""},
+            {"__typename":"StatusContext","context":"lint","state":"SUCCESS"}]}"#)
+        .unwrap();
+        assert_eq!((pr.number, pr.count(CheckState::Passed), pr.count(CheckState::Pending)), (19, 2, 1));
+        assert!(pr.can_merge());
+        let failed = parse_pr(r#"{"number":2,"state":"OPEN","statusCheckRollup":[{"name":"test","conclusion":"FAILURE"}]}"#).unwrap();
+        assert!(!failed.can_merge() && failed.count(CheckState::Failed) == 1);
+        assert!(!parse_pr(r#"{"number":3,"state":"MERGED"}"#).unwrap().can_merge());
+        assert!(parse_pr("{}").is_err());
+    }
 }
 
 #[cfg(test)]

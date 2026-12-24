@@ -90,7 +90,7 @@ impl App {
                         ui.label(ico(icon::WARNING).color(p().muted));
                         ui.add(egui::Label::new(RichText::new(&text).color(p().text)).wrap());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Dismiss").clicked() {
+                            if icon_button(ui, icon::X, "Dismiss", false, true).on_hover_text("Dismiss").clicked() {
                                 self.core.update(|st| st.notice = None);
                             }
                         });
@@ -108,6 +108,10 @@ impl App {
         }
         if self.compare.is_some() {
             self.compare_page(ui);
+            return;
+        }
+        if self.captain_form.is_some() {
+            self.captain_page(ui);
             return;
         }
         let Some(_) = &self.project else {
@@ -160,11 +164,17 @@ impl App {
             }
         }
         // Taken for the frame so drawing can borrow `self` mutably; put back below.
-        let focused = self.focused.take();
+        let mut focused = self.focused.take();
         let thread = focused.as_ref().map(|(_, t)| t);
         self.overlaps = thread.map_or_else(Vec::new, |t| overlaps(&self.core.lock(), &t.id));
         self.header(ui, thread);
         self.find_bar(ui, thread);
+        if self.side.card {
+            self.focused = focused;
+            self.overview_card(ui);
+            focused = self.focused.take();
+        }
+        let thread = focused.as_ref().map(|(_, t)| t);
         let available = ui.available_rect_before_wrap();
         let composer = egui::Panel::bottom("composer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {
             ui.set_max_height(available.height());
@@ -292,6 +302,11 @@ impl App {
         }
     }
 
+    fn focused_captain(&self) -> Option<crate::state::Captain> {
+        let id = self.thread.as_deref()?;
+        self.core.lock().thread(id)?.captain.clone()
+    }
+
     fn empty_state(&self, ui: &mut Ui) {
         let home_line = (self.thread.is_none() && !self.composing).then(|| {
             let st = self.core.lock();
@@ -307,10 +322,18 @@ impl App {
         let shown = tilde(&full_path, &std::env::var("HOME").unwrap_or_default());
         ui.add_space((ui.available_height() * 0.22).max(24.0));
         ui.vertical_centered(|ui| {
-            blot(ui, 44.0, p().text);
+            let captain = self.focused_captain();
+            match &captain {
+                Some(c) => {
+                    sprites::sprite(ui, &c.sprite, 64.0, sprites::Pose::Still);
+                }
+                None => {
+                    blot(ui, 44.0, p().text);
+                }
+            }
             ui.add_space(12.0);
             // ⌘N (or an empty open thread) asks the question; plain "nothing selected" is home and shows the swarm.
-            let headline = home_line.unwrap_or_else(|| "What should we build?".into());
+            let headline = home_line.unwrap_or_else(|| captain.map_or_else(|| "What should we build?".into(), |c| format!("What should {} do?", c.name)));
             ui.label(RichText::new(headline).font(medium(22.0)).color(p().text));
             if !project_name.is_empty() {
                 ui.add_space(4.0);
@@ -364,23 +387,22 @@ impl App {
                 if self.sidebar_hidden && !self.show_settings {
                     self.sidebar_toggle(ui);
                 }
-                let compact_actions = ui.available_width() < 460.0;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", self.show_terminal, compact_actions).clicked() {
+                    if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", "", self.show_terminal).clicked() {
                         self.toggle_terminal();
                     }
                     let counts = match &self.changes {
                         Some(Ok(c)) if self.show_changes && !c.files.is_empty() => {
-                            format!("  +{} −{}", c.files.iter().map(|f| f.added).sum::<usize>(), c.files.iter().map(|f| f.removed).sum::<usize>())
+                            format!("+{} −{}", c.files.iter().map(|f| f.added).sum::<usize>(), c.files.iter().map(|f| f.removed).sum::<usize>())
                         }
                         _ => String::new(),
                     };
-                    let changes = format!("Changes{counts}");
-                    if toggle_button(ui, icon::GIT_DIFF, &changes, self.show_changes, compact_actions).clicked() {
+                    if toggle_button(ui, icon::GIT_DIFF, "Changes", &counts, self.show_changes).clicked() {
                         self.toggle_changes();
                     }
                     if let Some(t) = t.filter(|t| t.loaded) {
-                        self.lineage_header_button(ui, t, compact_actions);
+                        self.lineage_header_button(ui, t);
+                        self.overview_button(ui);
                     }
                     if self.details {
                         ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text("⌃O to turn off");
@@ -437,9 +459,13 @@ impl App {
                             ui.set_width(title_width);
                             if let Some(t) = t
                                 && title_width >= 40.0
+                                && t.captain.is_none()
                             {
                                 let emoji = t.name.split(' ').next().unwrap_or("");
                                 ui.label(RichText::new(emoji).size(14.0).color(p().muted)).on_hover_text(&t.name);
+                            }
+                            if let Some(c) = t.and_then(|t| t.captain.as_ref()) {
+                                sprites::sprite(ui, &c.sprite, 22.0, if t.is_some_and(Thread::busy) { sprites::Pose::Working } else { sprites::Pose::Still });
                             }
                             let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
                             ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate()).on_hover_text(title);
@@ -511,14 +537,32 @@ impl App {
         Some(ids.iter().filter_map(|id| st.thread(id)).map(Thread::list_entry).collect())
     }
 
-    fn lineage_header_button(&mut self, ui: &mut Ui, t: &Thread, compact: bool) {
+    fn overview_button(&mut self, ui: &mut Ui) {
+        let settings = self.core.lock().settings.clone();
+        let docked = self.show_changes && self.editor.tab == super::changes::RightTab::Overview;
+        let on = if self.side.fits { settings.details_card && !self.show_changes } else { docked };
+        if !toggle_button(ui, icon::SIDEBAR_SIMPLE, "Overview", "", on).clicked() {
+            return;
+        }
+        if !self.side.fits {
+            self.show_changes = !docked;
+            self.editor.tab = super::changes::RightTab::Overview;
+            return;
+        }
+        if self.show_changes {
+            self.toggle_changes();
+        }
+        self.core.save_settings(crate::state::Settings { details_card: !on, ..settings });
+    }
+
+    fn lineage_header_button(&mut self, ui: &mut Ui, t: &Thread) {
         let Some(agents) = self.lineage_agents(t) else { return };
         let id = egui::Id::new(("lineage", &agents[0].id));
         let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
         let attention = agents.iter().skip(1).any(|a| a.status == Status::WaitingApproval);
         let count = agents.len() - 1;
         let label = format!("Agents {count}");
-        let mut btn = toggle_button(ui, icon::ROBOT, &label, open, compact);
+        let mut btn = toggle_button(ui, icon::ROBOT, &label, &count.to_string(), open);
         if attention && !open {
             btn = btn.on_hover_text("An agent needs your approval");
         }
@@ -718,6 +762,7 @@ impl App {
     pub(super) fn transcript(&mut self, ui: &mut Ui, t: &Thread) {
         // Messages stay selectable for copying; everywhere else a label must not take a row's click.
         ui.style_mut().interaction.selectable_labels = true;
+        read_regular(ui);
         ui.spacing_mut().item_spacing.y = 16.0;
         let cache_id = ui.make_persistent_id(("row-heights", &t.id, self.details));
         let mut rows: RowHeights = ui.data_mut(|d| d.remove_temp(cache_id)).unwrap_or_default();
@@ -1073,13 +1118,22 @@ impl App {
         let key = format!("tool:{}:{}", self.details, item.id);
         let open = self.expanded.contains(&key) != self.details;
         let ink = arrive(ui, item, p().muted, old);
-        let color = if tool_failed(provider, item) { p().bad } else { p().muted };
-        let title = if open { &item.text } else { item.text.lines().next().unwrap_or("") };
-        let title = RichText::new(title).font(mono(12.5)).color(ink);
+        let color = if tool_failed(provider, item) {
+            p().bad
+        } else if !item.done {
+            p().agent
+        } else {
+            p().muted
+        };
+        let root = item.text.split_once(' ').is_some_and(|(_, argument)| argument.starts_with('/')).then(|| self.git_dir()).flatten();
+        let (verb, argument) = tool_label(&item.text, root.as_deref());
+        let verb = RichText::new(verb).font(medium(14.0)).color(ink);
+        let argument = if open { argument.as_str() } else { argument.lines().next().unwrap_or("") };
+        let argument = RichText::new(argument).font(mono(13.5)).color(if ink == p().muted { p().faint } else { ink });
         let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
         // egui otherwise applies truncation to the leading icon, which is also text.
         let glyph = tool_icon(&item.text);
-        let button = egui::Button::new((ico(caret).color(color), ico(glyph).color(color), title.atom_shrink(true))).frame(false);
+        let button = egui::Button::new((ico(caret).color(p().faint), ico(glyph).color(color), verb, argument.atom_shrink(true))).frame(false);
         let resp = ui.add(if open { button.wrap() } else { button.truncate() });
         if glyph == icon::TERMINAL {
             self.hot.entry(if open { "command-open" } else { "command-closed" }).or_insert(resp.rect);
@@ -1128,7 +1182,7 @@ impl App {
                         let (fg, bg) = super::changes::diff_colors(line);
                         Frame::new().fill(bg).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.add(egui::Label::new(RichText::new(line).font(mono(12.0)).color(fg)).wrap());
+                            ui.add(egui::Label::new(RichText::new(line).font(mono(13.0)).color(fg)).wrap());
                         });
                     }
                 });
@@ -1141,7 +1195,7 @@ impl App {
                 }
                 let key = format!("tool-output:{}", item.id);
                 let show_all = self.expanded.contains(&key);
-                let mut job = egui::text::LayoutJob::simple(output.to_string(), mono(12.0), p().muted, ui.available_width());
+                let mut job = egui::text::LayoutJob::simple(output.to_string(), mono(13.0), p().muted, ui.available_width());
                 if !show_all {
                     job.wrap.max_rows = 12;
                 }
@@ -1263,7 +1317,7 @@ impl App {
             }
             let ready = chosen.iter().all(|(picked, typed)| !picked.is_empty() || !typed.trim().is_empty());
             ui.horizontal(|ui| {
-                if ui.add_enabled(ready, primary_button("Send")).clicked() {
+                if icon_button(ui, icon::ARROW_UP, "Send", true, ready).on_hover_text("Send your answer").on_disabled_hover_text("Answer every question to send").clicked() {
                     let join = |(picked, typed): &(Vec<String>, String)| {
                         picked.iter().cloned().chain((!typed.trim().is_empty()).then(|| typed.trim().to_string())).collect::<Vec<_>>()
                     };
@@ -1298,7 +1352,7 @@ impl App {
                 egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                     for task in shells {
                         ui.horizontal(|ui| {
-                            if task.can_stop && ui.small_button("Stop").clicked() {
+                            if task.can_stop && icon_button(ui, icon::STOP, "Stop", false, true).on_hover_text("Stop this task").clicked() {
                                 let (core, thread, process) = (self.core.clone(), t.id.clone(), task.id.clone());
                                 std::thread::spawn(move || if codex {
                                     crate::codex::stop_shell(&core, &thread, &process);
@@ -1307,7 +1361,7 @@ impl App {
                                 });
                             }
                             ui.vertical(|ui| {
-                                ui.add(egui::Label::new(RichText::new(&task.label).font(mono(12.0)).color(p().muted)).truncate());
+                                ui.add(egui::Label::new(RichText::new(&task.label).font(mono(13.0)).color(p().muted)).truncate());
                                 ui.label(tag(&task.id));
                             });
                         });
@@ -1315,7 +1369,7 @@ impl App {
                             .map(|item| item.detail.as_str()).filter(|output| !output.is_empty())
                         {
                             let tail = output.ceil_char_boundary(output.len().saturating_sub(2048));
-                            ui.add(egui::Label::new(RichText::new(&output[tail..]).font(mono(12.0)).color(p().muted)).wrap());
+                            ui.add(egui::Label::new(RichText::new(&output[tail..]).font(mono(13.0)).color(p().muted)).wrap());
                         }
                     }
                 });
@@ -1348,7 +1402,7 @@ impl App {
                 let fill = if waiting { p().code_bg } else { p().page };
                 Frame::new().fill(fill).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(&item.detail).font(mono(12.0)).color(p().text)).wrap());
+                    ui.add(egui::Label::new(RichText::new(&item.detail).font(mono(13.0)).color(p().text)).wrap());
                 });
             }
             match answer {
@@ -1444,7 +1498,7 @@ impl App {
                 ui.add(egui::Label::new(RichText::new(text).color(p().text)).truncate());
                 // The person approves what will run, so the full command or paths show here too.
                 if !detail.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(detail).font(mono(12.0)).color(p().text)).wrap());
+                    ui.add(egui::Label::new(RichText::new(detail).font(mono(13.0)).color(p().text)).wrap());
                 }
                 ui.horizontal(|ui| {
                     let allow = ui.add(primary_button("Allow"));
@@ -1679,7 +1733,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
             MarkdownBlock::Text(text) => {
                 egui::ScrollArea::horizontal().id_salt(("markdown", index)).min_scrolled_width(0.0).show(ui, |ui| {
                     ui.set_max_width(width);
-                    egui_commonmark::CommonMarkViewer::new().show(ui, cache, text);
+                    egui_commonmark::CommonMarkViewer::new().show(ui, cache, &github_links(text));
                 });
             }
             MarkdownBlock::Code(code) => {
@@ -1692,7 +1746,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         ui.set_width((available - 36.0).max(0.0));
                         ui.set_min_height(28.0);
                         ui.add_space(5.0);
-                        ui.add(egui::Label::new(RichText::new(code).font(mono(13.0)).color(p().text)).selectable(true).wrap());
+                        ui.add(egui::Label::new(RichText::new(code).font(mono(egui::TextStyle::Monospace.resolve(ui.style()).size)).color(p().text)).selectable(true).wrap());
                         let area = egui::Rect::from_min_size(start, egui::vec2(available, ui.min_rect().height()));
                         copy_button(ui, code, area, "Copy code", id);
                         ui.set_width(available);
@@ -1732,7 +1786,7 @@ fn markdown_table(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, row
             cell_ui.set_clip_rect(egui::Rect::from_min_max(egui::pos2(left, clip.top()), egui::pos2(right, clip.bottom())).intersect(clip));
             cell_ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             if !cell.is_empty() {
-                egui_commonmark::CommonMarkViewer::new().show(&mut cell_ui, cache, &format!("&#8203;{cell}"));
+                egui_commonmark::CommonMarkViewer::new().show(&mut cell_ui, cache, &format!("&#8203;{}", github_links(cell)));
             }
             height = height.max(cell_ui.min_rect().height());
         }
@@ -1937,11 +1991,100 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache
     ui.spacing_mut().item_spacing.y = 12.0;
     ui.visuals_mut().widgets.noninteractive.fg_stroke.color = ink;
     ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, p().line);
-    ui.visuals_mut().code_bg_color = p().code_bg;
+    ui.visuals_mut().code_bg_color = CHIP_MARK;
     ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(18.0));
     // CommonMark centres its copy button at (right - icon_width / 2 - pad.x, top + 2 * pad.y): 8 pt inside the block corner.
     ui.spacing_mut().button_padding = egui::vec2(8.0, 3.5);
+    let body = egui::TextStyle::Body.resolve(ui.style()).size;
+    ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, prose_code(body - 1.5));
+    let chips = ui.painter().add(egui::Shape::Noop);
     ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0)));
+    pad_code(ui, chips);
+}
+
+const CHIP_MARK: Color32 = Color32::from_black_alpha(1);
+
+fn pad_code(ui: &Ui, slot: egui::layers::ShapeIdx) {
+    let chips = ui.ctx().graphics(|layers| {
+        layers.get(ui.layer_id()).map_or_else(Vec::new, |list| list.all_entries().skip(slot.0 + 1).flat_map(code_chips).collect())
+    });
+    ui.painter().set(slot, egui::Shape::Vec(chips));
+}
+
+fn code_chips(clipped: &egui::epaint::ClippedShape) -> Vec<egui::Shape> {
+    let egui::Shape::Text(text) = &clipped.shape else { return Vec::new() };
+    if !text.galley.job.sections.iter().all(|section| section.format.background == CHIP_MARK) {
+        return Vec::new();
+    }
+    let mut chips = Vec::new();
+    for row in &text.galley.rows {
+        let area = row.glyphs.iter().fold(egui::Rect::NOTHING, |area, glyph| area.union(glyph.logical_rect()));
+        let area = area.translate(text.pos.to_vec2() + row.pos.to_vec2()).expand2(egui::vec2(3.5, -0.5)).intersect(clipped.clip_rect);
+        if area.is_positive() {
+            chips.push(egui::Shape::rect_filled(area, 5.0, p().code_bg));
+        }
+    }
+    chips
+}
+
+fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
+    const HOST: &str = "https://github.com/";
+    if !text.contains(HOST) {
+        return text.into();
+    }
+    let logo = icon::GITHUB_LOGO;
+    let mut out = String::with_capacity(text.len() + 64);
+    for (index, part) in text.split('`').enumerate() {
+        if index > 0 {
+            out.push('`');
+        }
+        if index % 2 == 1 {
+            out.push_str(part);
+            continue;
+        }
+        let mut rest = part;
+        while let Some(at) = rest.find(HOST) {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at..];
+            let end = tail.find(|c: char| c.is_whitespace() || "()[]<>\"'".contains(c)).unwrap_or(tail.len());
+            let url = tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']);
+            rest = &tail[url.len()..];
+            let mut path = url[HOST.len()..].split(['/', '#']);
+            let (owner, repo, kind) = (path.next(), path.next(), path.next());
+            let number = path.next().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if keeps_its_url(&out) {
+                out.push_str(url);
+                continue;
+            }
+            let (Some(owner), Some(repo), Some("pull" | "issues"), Some(number)) = (owner, repo, kind, number) else {
+                out.push_str(url);
+                continue;
+            };
+            if out.ends_with("](") {
+                if let Some(label) = out.rfind('[') {
+                    out.insert_str(label + 1, &format!("{logo} "));
+                }
+                out.push_str(url);
+            } else if out.ends_with('[') {
+                out.push_str(url);
+            } else {
+                if out.ends_with('<') && rest.starts_with('>') {
+                    out.pop();
+                    rest = &rest[1..];
+                }
+                out.push_str(&format!("[{logo} {owner}/{repo}#{number}]({url})"));
+            }
+        }
+        out.push_str(rest);
+    }
+    out.into()
+}
+
+fn keeps_its_url(before: &str) -> bool {
+    let line = &before[before.rfind('\n').map_or(0, |at| at + 1)..];
+    let definition = line.trim_start().starts_with('[') && line.trim_end_matches([' ', '<']).ends_with("]:");
+    let indented = line.starts_with("    ") || line.starts_with('\t');
+    definition || indented || before.contains("~~~") && before.lines().filter(|line| line.trim_start().starts_with("~~~")).count() % 2 == 1
 }
 
 fn task_line(line: &str) -> bool {
@@ -1999,6 +2142,26 @@ pub(super) fn hard_breaks(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_pull_links_get_the_logo_and_code_is_left_alone() {
+        let logo = icon::GITHUB_LOGO;
+        let url = "https://github.com/o/r/pull/19";
+        assert_eq!(github_links(&format!("See {url}.")), format!("See [{logo} o/r#19]({url})."));
+        assert_eq!(github_links(&format!("<{url}>")), format!("[{logo} o/r#19]({url})"));
+        assert_eq!(github_links(&format!("[the fix]({url})")), format!("[{logo} the fix]({url})"));
+        assert_eq!(github_links(&format!("[{url}]({url})")), format!("[{logo} {url}]({url})"));
+        for same in [
+            "`https://github.com/o/r/pull/19`",
+            "https://github.com/o/r/tree/main",
+            "plain text",
+            "[1]: https://github.com/o/r/pull/19",
+            "    curl https://github.com/o/r/pull/19",
+            "~~~\nhttps://github.com/o/r/pull/19\n~~~",
+        ] {
+            assert_eq!(github_links(same), same);
+        }
+    }
 
     #[test]
     fn even_pace_follows_the_time_left_in_a_window() {
@@ -2118,10 +2281,10 @@ mod tests {
         assert!((locate(&wide, "Build").y - locate(&wide, "Plan").y).abs() < 1.0);
         frame(380.0, vec![]);
         let narrow = frame(380.0, vec![]);
-        assert!(locate(&narrow, "Build").y < locate(&narrow, "Send").y);
+        assert!(locate(&narrow, "Build").y < locate(&narrow, icon::ARROW_UP).y);
         assert!(locate(&narrow, "Plan").x < locate(&narrow, "Default").x);
         for (width, button, expected) in [
-            (1340.0, "Agents 1", "Previous agents"),
+            (1340.0, icon::ROBOT, "Previous agents"),
             (1340.0, "Previous agents", "Check rendering"),
             (1340.0, icon::EYE, "Preview task"),
             (1340.0, icon::PENCIL_SIMPLE, "- [x] Preview task"),
@@ -2135,9 +2298,8 @@ mod tests {
             frame(width, vec![]);
             locate(&frame(width, vec![]), expected);
         }
-        // Narrow header shows the robot icon and still opens the popover on click.
         frame(640.0, vec![]);
-        let pos = locate(&frame(640.0, vec![]), "Agents 1");
+        let pos = locate(&frame(640.0, vec![]), icon::ROBOT);
         frame(640.0, vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             frame(640.0, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
@@ -2171,7 +2333,7 @@ mod tests {
         let output = ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| column(ui, |ui| app.transcript(ui, &thread)));
         });
-        for (label, elided) in [(command.as_str(), true), (text.as_str(), false), (icon::IMAGE, false)] {
+        for (label, elided) in [(&command[2..], true), (text.as_str(), false), (icon::IMAGE, false)] {
             let (shape, clip) = output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text() == label => Some((text, shape.clip_rect)),
                 _ => None,
@@ -2186,7 +2348,7 @@ mod tests {
             app.tool_row(ui, thread.provider, &thread.items[0], true);
         });
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(t) if t.galley.text() == command && !t.galley.elided
+            egui::Shape::Text(t) if t.galley.text() == &command[2..] && !t.galley.elided
                 && t.galley.rows.len() > 1 && t.galley.rect.width() <= 320.0)));
     }
 

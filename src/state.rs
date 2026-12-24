@@ -217,6 +217,8 @@ pub struct Project {
     /// Shell command run once in each new worktree. Set in leo, never read from the repository.
     #[serde(default)]
     pub setup: String,
+    #[serde(default)]
+    pub scripts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -334,6 +336,8 @@ pub struct Harness {
     /// A goal metric is running; the next turn waits for it.
     #[serde(skip)]
     pub measuring: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting: Vec<String>,
 }
 
 impl Harness {
@@ -341,6 +345,21 @@ impl Harness {
     pub fn progress(&self) -> Option<(usize, usize)> {
         (!self.plan.is_empty()).then(|| (self.plan.iter().filter(|s| s.status == StepStatus::Done).count(), self.plan.len()))
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Captain {
+    pub name: String,
+    pub sprite: String,
+    pub role: String,
+    pub job: String,
+    pub skills: Vec<String>,
+    pub notes: Vec<String>,
+    pub crew_limit: u8,
+    pub push: bool,
+    pub switch: bool,
+    pub resume: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -406,6 +425,10 @@ pub struct Thread {
     /// Read-only worker: no edits, shell limited to readers.
     #[serde(default)]
     pub scout: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captain: Option<Captain>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask_push: bool,
     /// Why this worker moved to another provider, shown on its card.
     #[serde(default)]
     pub routed_note: Option<String>,
@@ -530,6 +553,8 @@ impl Thread {
             touched_paths: Vec::new(),
             change_trees: Default::default(),
             scout: self.scout,
+            captain: self.captain.clone(),
+            ask_push: self.ask_push,
             routed_note: self.routed_note.clone(),
             tried_providers: Vec::new(),
             resume_at: self.resume_at,
@@ -589,6 +614,9 @@ pub struct Settings {
     pub effort: String,
     /// "system", "light" or "dark".
     pub theme: String,
+    pub background: String,
+    pub details_card: bool,
+    pub panel_order: Vec<String>,
     pub reduce_motion: bool,
     /// System notification when an agent finishes or needs you while leo is in the background.
     pub notify: bool,
@@ -665,6 +693,9 @@ impl Default for Settings {
             model: "claude-opus-5-6".into(),
             effort: "high".into(),
             theme: "system".into(),
+            background: "constellation".into(),
+            details_card: true,
+            panel_order: vec![],
             reduce_motion: false,
             notify: true,
             keep_awake: true,
@@ -970,6 +1001,8 @@ mod tests {
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
+                captain: None,
+                ask_push: false,
                 routed_note: None,
                 tried_providers: Vec::new(),
                 resume_at: None,
@@ -1020,6 +1053,8 @@ mod tests {
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
+                captain: None,
+                ask_push: false,
                 routed_note: None,
                 tried_providers: Vec::new(),
                 resume_at: None,

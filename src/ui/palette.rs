@@ -151,7 +151,7 @@ impl App {
         match cmd {
             Cmd::Search(mode) => self.palette = Some(Palette::new(mode)),
             Cmd::Insert(text) => {
-                self.compare = None;
+                (self.compare, self.captain_form) = (None, None);
                 self.show_agents = false;
                 self.show_settings = false;
                 self.sync_draft();
@@ -169,14 +169,14 @@ impl App {
             Cmd::Settings => self.toggle_settings(),
             Cmd::Changes => self.toggle_changes(),
             Cmd::CodeEditor => {
-                self.compare = None;
+                (self.compare, self.captain_form) = (None, None);
                 self.show_agents = false;
                 self.show_settings = false;
                 self.show_changes = true;
                 self.editor.tab = changes::RightTab::Code;
             }
             Cmd::CodeWorkspace => {
-                self.compare = None;
+                (self.compare, self.captain_form) = (None, None);
                 self.show_agents = false;
                 self.show_settings = false;
                 self.show_changes = true;

@@ -25,6 +25,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/memory.rs` | bounded per-project memory, per-lead swarm blackboard, secret filter, outcome-based routing trajectories |
 | `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow |
 | `src/graph.rs` | built-in repository index, symbol queries, relevance ranking, repo maps |
+| `src/machine.rs` | this computer's name, CPU, memory and disk |
 | `src/env.rs` | login-shell PATH and executable resolution |
 | `src/driver.rs` | scripted UI input, checks, reports and screenshots for user tests |
 | `src/mac.rs` | macOS application hiding and window controls |
@@ -35,9 +36,16 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/terminal.rs` | egui_term drawer |
 | `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |
 | `src/ui/sidebar.rs` | project and thread list |
+| `src/ui/avatar.rs` | a project's own icon from its folder, or a lettered tile |
 | `src/ui/thread.rs` | header, transcript, approvals, child cards |
 | `src/ui/composer.rs` | composer, model and effort picker |
 | `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
+| `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows and the create form |
+| `src/ui/sprites.rs` | pixel-art captain and crew characters |
+| `src/ui/usage.rs` | CPU, memory and disk gauges and their graph over time |
+| `src/ui/sections.rs` | the Overview card's sections and dragging them into a new order |
+| `src/ui/details.rs` | the Overview card: folder, editor, scripts, branch, PR checks and merge, agents, context, machine load |
+| `src/ui/sky.rs` | pixel-art backgrounds behind threads, dark mode only |
 | `src/ui/changes.rs` | Changes panel, terminal drawer |
 | `src/ui/settings.rs` | settings tabs, provider checks |
 | `src/ui/widgets.rs` | shared widgets: blot, row, keycap, switch, choice, column |
@@ -52,7 +60,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 - Never block the UI thread on a provider: spawn a thread. Never call `core.update`/`edit`/`new_thread` while holding `core.lock()` (std mutex, not reentrant).
 - Provider failures become a per-thread `Notice` item and `Status::Failed`; there is no global error banner.
 - Persist with `store` only; never write state files directly.
-- UI colors and fonts come from `theme.rs` tokens; one agent-blue accent (`p().agent`) for running agents and approvals only.
+- UI colors and fonts come from `theme.rs` tokens; `p().agent` marks running agents and approvals; `good`, `bad`, `warn`, `merged` and `link` mark state (branches, PRs, checks, line counts, limits). Decorative icons stay muted.
 - Workers (threads with a parent) run lean: no user MCP servers; their Bash output is compacted by the RTK hook when `rtk` is installed, else by leo's own.
 - Tests use temp dirs they delete. Regular tests never spawn `claude` or `codex`. The ignored tests in `src/e2e.rs` exercise real providers.
 - Commit messages: imperative summary, no `Co-Authored-By` or AI attribution trailers.

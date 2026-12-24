@@ -843,7 +843,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut st = State::default();
-        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new() });
+        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![] });
         store.save_meta(&st);
         store.flush();
         store.save_meta(&st); // second write leaves a .bak of the first
@@ -861,7 +861,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut saved = State::default();
-        saved.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new() });
+        saved.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![] });
         store.save_meta(&saved);
         store.flush();
         let primary = store.dir.join("state.json");
@@ -1056,7 +1056,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut st = State::default();
-        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new() });
+        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![] });
         st.threads.push(Thread {
             id: "t".into(),
             name: String::new(),
@@ -1084,6 +1084,8 @@ mod tests {
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
+            captain: None,
+            ask_push: false,
             routed_note: None,
             tried_providers: Vec::new(),
             resume_at: None,

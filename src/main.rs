@@ -11,6 +11,7 @@ mod e2e;
 mod env;
 mod git;
 mod mac;
+mod machine;
 mod mcp;
 mod memory;
 mod gate;
@@ -31,6 +32,7 @@ fn main() -> eframe::Result {
     if let Some(code) = compact::cli(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         std::process::exit(code);
     }
+    machine::record(std::env::var("HOME").unwrap_or_else(|_| "/".into()));
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let msg = info
