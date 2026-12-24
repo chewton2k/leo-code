@@ -14,7 +14,7 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    pub fn new(ctx: &egui::Context, cwd: &str) -> Self {
+    pub fn new(ctx: &egui::Context, cwd: &str, id: u64) -> Self {
         let started_at = Instant::now();
         let (tx, events) = channel();
         let settings = BackendSettings {
@@ -23,7 +23,7 @@ impl Terminal {
             args: vec!["TERM=xterm-256color".into(), std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()), "-l".into()],
             working_directory: Some(cwd.into()),
         };
-        let (backend, error) = match TerminalBackend::new(0, ctx.clone(), tx, settings) {
+        let (backend, error) = match TerminalBackend::new(id, ctx.clone(), tx, settings) {
             Ok(b) => (Some(b), None),
             Err(e) => (None, Some(format!("Could not start a shell: {e}"))),
         };
@@ -59,10 +59,10 @@ impl Terminal {
         self.error.as_deref()
     }
 
-    pub fn show(&mut self, ui: &mut Ui, allow_keyboard: bool) {
+    pub fn show(&mut self, ui: &mut Ui, allow_keyboard: bool) -> Option<egui::Id> {
         let Some(backend) = &mut self.backend else {
             ui.label(egui::RichText::new(self.error.as_deref().unwrap_or("")).color(theme::p().faint));
-            return;
+            return None;
         };
         let size = ui.available_size();
         let take_focus = self.focused && allow_keyboard && !egui::Popup::is_any_open(ui.ctx())
@@ -79,7 +79,7 @@ impl Terminal {
             .set_font(TerminalFont::new(FontSettings { font_type: theme::mono(13.5) }));
         let response = ui.add(view);
         if !response.has_focus() {
-            return;
+            return None;
         }
         ui.memory_mut(|m| m.set_focus_lock_filter(response.id, egui::EventFilter {
             tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true,
@@ -106,6 +106,7 @@ impl Terminal {
                 }
             }
         }
+        Some(response.id)
     }
 }
 

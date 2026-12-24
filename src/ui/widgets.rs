@@ -183,6 +183,13 @@ pub(super) fn dialog(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
     egui::Modal::new(id).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(24))
 }
 
+pub(super) fn line_counts(added: usize, removed: usize) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&format!("+{added}"), 0.0, egui::TextFormat::simple(medium(12.5), p().good));
+    job.append(&format!("−{removed}"), 6.0, egui::TextFormat::simple(medium(12.5), p().bad));
+    job
+}
+
 pub(super) fn tag(s: &str) -> RichText {
     RichText::new(s).font(medium(12.5)).color(p().muted)
 }
@@ -467,9 +474,10 @@ pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
         .min_size(egui::vec2(0.0, 28.0))
 }
 
-pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, badge: &str, on: bool) -> egui::Response {
+pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, badge: impl Into<egui::WidgetText>, on: bool) -> egui::Response {
+    let badge = badge.into();
     let icon = ico(glyph).color(p().muted);
-    let b = if badge.is_empty() { egui::Button::new(icon) } else { egui::Button::new((icon, RichText::new(badge).color(p().text))) };
+    let b = if badge.is_empty() { egui::Button::new(icon) } else { egui::Button::new((icon, badge)) };
     let b = b
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(8))

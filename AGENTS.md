@@ -56,7 +56,8 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/sections.rs` | the Overview card's sections and dragging them into a new order |
 | `src/ui/details.rs` | the Overview card: folder, editor, scripts, branch, PR checks and merge, agents, context, machine load |
 | `src/ui/sky.rs` | pixel-art backgrounds behind threads, dark mode only |
-| `src/ui/changes.rs` | Changes panel, terminal drawer |
+| `src/ui/changes.rs` | the side panel (launcher, Changes, Files editor, full view), terminal drawer |
+| `src/ui/shells.rs` | the side panel's terminals: tabs, splits, trash |
 | `src/ui/settings.rs` | settings tabs, provider checks |
 | `src/ui/widgets.rs` | shared widgets: blot, row, keycap, switch, choice, column |
 | `src/ui/toast.rs` | toasts |
