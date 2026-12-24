@@ -404,7 +404,7 @@ impl App {
                         ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text("⌃O to turn off");
                     }
                     if t.is_some_and(|t| t.scout && t.parent.is_none()) {
-                        ui.add(egui::Label::new(tag("Plan")).truncate()).on_hover_text("Plan mode: read-only until you turn it off");
+                        ui.add(egui::Label::new(tag("Read only")).truncate()).on_hover_text("A side question: this thread cannot change files");
                     }
                     if let Some((g, measuring)) = t.and_then(|t| Some((t.harness.goal.as_ref()?, t.harness.measuring))) {
                         let target = g.target.map_or("no target".to_string(), |v| format!("target {v}"));
@@ -2278,11 +2278,10 @@ mod tests {
             frame(1340.0, vec![]);
         }
         let wide = frame(1340.0, vec![]);
-        assert!((locate(&wide, "Build").y - locate(&wide, "Plan").y).abs() < 1.0);
+        locate(&wide, "Default");
         frame(380.0, vec![]);
         let narrow = frame(380.0, vec![]);
-        assert!(locate(&narrow, "Build").y < locate(&narrow, icon::ARROW_UP).y);
-        assert!(locate(&narrow, "Plan").x < locate(&narrow, "Default").x);
+        assert!(locate(&narrow, "Default").x < locate(&narrow, icon::ARROW_UP).x);
         for (width, button, expected) in [
             (1340.0, icon::ROBOT, "Previous agents"),
             (1340.0, "Previous agents", "Check rendering"),

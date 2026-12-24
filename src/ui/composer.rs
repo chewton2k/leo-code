@@ -642,19 +642,6 @@ impl App {
         }
     }
 
-    fn plan_toggle(&mut self, ui: &mut Ui, t: &Thread) {
-        if t.parent.is_some() {
-            return;
-        }
-        let mut plan = t.scout;
-        ui.add_enabled_ui(!t.busy(), |ui| {
-            segmented(ui, &mut plan, &[(false, "Build"), (true, "Plan")], Some("Plan mode: read-only until you turn it off"))
-        });
-        if plan != t.scout {
-            self.core.set_plan_mode(&t.id, plan);
-        }
-    }
-
     fn draft_tools(&mut self, ui: &mut Ui, t: Option<&Thread>, edit_id: egui::Id, preview: &mut bool) {
         let attach = ui.add(egui::Button::new(ico(icon::PAPERCLIP)).frame_when_inactive(false).min_size(egui::vec2(28.0, 28.0))).on_hover_text("Attach files or images");
         attach.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Attach files or images"));
@@ -677,7 +664,6 @@ impl App {
 
     fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         if let Some(t) = t {
-            self.plan_toggle(ui, t);
             // The picker edits the draft's choice, so it borrows those fields for this thread and gives them back.
             let effort = t.effort.clone().filter(|e| t.provider.efforts().contains(&e.as_str())).unwrap_or_else(|| "high".into());
             let draft = (self.provider, std::mem::replace(&mut self.model, t.model.clone()), std::mem::replace(&mut self.effort, effort.clone()));
