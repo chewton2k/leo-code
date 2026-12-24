@@ -1875,7 +1875,13 @@ impl Core {
             let on = [st.settings.claude.enabled, st.settings.codex.enabled];
             let mut starts = vec![];
             let mut cleared = false;
+            let mut room = st.settings.max_procs.saturating_sub(st.threads.iter().filter(|t| t.busy()).count());
             for t in st.threads.iter_mut().filter(|t| t.loaded && due(t)) {
+                let starts_work = t.resume_text.is_some() && !t.archived && t.status == Status::Failed
+                    && on[(t.provider == Provider::Codex) as usize];
+                if starts_work && room == 0 {
+                    continue;
+                }
                 t.resume_at = None;
                 t.rev += 1;
                 cleared = true;
@@ -1895,6 +1901,7 @@ impl Core {
                     self.log_turn_start(t, false);
                     self.save_thread(t);
                     starts.push((t.id.clone(), start));
+                    room -= 1;
                 }
             }
             if cleared {
@@ -5812,6 +5819,25 @@ pub(crate) mod tests {
         core.update(|st| st.settings.codex.enabled = true);
         core.cancel_resume(&id);
         assert!(core.prepare_due(at).is_empty());
+    }
+
+    #[test]
+    fn resumes_past_the_agent_limit_wait_for_a_free_slot() {
+        let dir = TestDir::new();
+        let (core, first) = thread(&dir);
+        let project = core.lock().projects[0].id.clone();
+        let second = core.new_thread(&project, Provider::Claude, "default", None);
+        core.update(|st| st.settings.max_procs = 1);
+        let at = unix_now();
+        for id in [&first, &second] {
+            core.edit(id, |t| (t.status, t.resume_at, t.resume_text) = (Status::Failed, Some(at), Some("go".into())));
+        }
+        assert_eq!(core.prepare_due(at).len(), 1);
+        assert!(core.prepare_due(at).is_empty());
+        let waiting = core.lock().threads.iter().filter(|t| t.resume_at == Some(at)).map(|t| t.id.clone()).collect::<Vec<_>>();
+        assert_eq!(waiting.len(), 1);
+        core.update(|st| st.threads.iter_mut().for_each(|t| if t.status == Status::Running { t.status = Status::Idle }));
+        assert_eq!(core.prepare_due(at)[0].0, waiting[0]);
     }
 
     #[test]
