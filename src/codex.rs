@@ -787,6 +787,9 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         return;
     }
     let Some((id, number, bound)) = route else {
+        if v["method"] == "turn/started" {
+            follow_up(core, srv, v);
+        }
         reject_request(srv, v);
         return;
     };
@@ -801,6 +804,20 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         }
     } else if v["method"] == "turn/started" {
         interrupt_if_stopping(core, srv, &id, number);
+    }
+}
+
+/// Codex starting a turn leo never asked for, as when a sub-agent reports back after the last one ended.
+fn follow_up(core: &Arc<Core>, srv: &Server, v: &Value) {
+    let (Some(session), Some(remote)) = (v["params"]["threadId"].as_str(), remote_turn_id(v)) else { return };
+    if srv.compacting.lock().unwrap().contains_key(session) {
+        return;
+    }
+    let known = core.lock().threads.iter().find(|t| t.provider == Provider::Codex && t.session.as_deref() == Some(session)).map(|t| (t.id.clone(), t.turn));
+    let Some((id, last)) = known else { return };
+    if let Some(number) = core.follow_up_turn(&id, Provider::Codex, last) {
+        let turn = ActiveTurn { leo_id: id, number, remote_id: Some(remote.to_string()), ..ActiveTurn::default() };
+        srv.turns.lock().unwrap().insert(session.to_string(), turn);
     }
 }
 
@@ -1656,6 +1673,28 @@ mod tests {
         let request: Value = serde_json::from_str(&written).unwrap();
         assert_eq!(request["method"], "turn/interrupt");
         assert_eq!(request["params"], json!({"threadId": "session", "turnId": "late"}));
+    }
+
+    #[test]
+    fn a_turn_codex_starts_on_its_own_is_shown_and_finished() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        core.edit(&id, |t| (t.provider, t.turn, t.status, t.session) = (Provider::Codex, 1, Status::Idle, Some("session".into())));
+        let notify = |method, thread| json!({"method": method, "params": {"threadId": thread, "turn": {"id": "own", "status": "completed"}}});
+        dispatch(&core, &srv, &notify("turn/started", "stranger"));
+        assert_eq!(core.lock().thread(&id).unwrap().turn, 1);
+        dispatch(&core, &srv, &notify("turn/started", "session"));
+        let seen = core.lock().thread(&id).map(|t| (t.turn, t.status));
+        assert_eq!(seen, Some((2, Status::Running)));
+        for method in ["item/started", "item/completed"] {
+            dispatch(&core, &srv, &json!({"method": method, "params": {"threadId": "session", "turnId": "own", "item": {"id": "m", "type": "agentMessage", "text": "harbor"}}}));
+        }
+        dispatch(&core, &srv, &notify("turn/completed", "session"));
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.items.iter().any(|i| i.kind == Kind::Assistant && i.text == "harbor"));
+        assert_eq!(t.status, Status::Idle);
     }
 
     #[test]

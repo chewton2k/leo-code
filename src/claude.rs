@@ -1192,7 +1192,7 @@ fn edited_path(name: &str, input: &Value) -> Option<String> {
 }
 
 /// "- " old lines and "+ " new lines of an Edit, MultiEdit or Write input, for the transcript row.
-fn edit_diff(name: &str, input: &Value) -> String {
+pub(crate) fn edit_diff(name: &str, input: &Value) -> String {
     let mut out = String::new();
     let mut add = |sign: &str, text: &Value| text.as_str().unwrap_or_default().lines().for_each(|l| out.push_str(&format!("{sign} {l}\n")));
     match name {

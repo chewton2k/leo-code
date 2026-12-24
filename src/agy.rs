@@ -3,7 +3,7 @@
 //! model/quota discovery via `agy models` and `agy usage`.
 
 use crate::core::{Core, TurnEnd, kill_group, kill_group_and_wait};
-use crate::state::{Helper, HelperStatus, Item, Kind, Provider, Question, Settings, Status, Thread, thread_dir, truncate};
+use crate::state::{Helper, HelperStatus, Item, Kind, Provider, Question, Settings, Status, Step, StepStatus, Thread, thread_dir, truncate};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -130,6 +130,8 @@ pub enum AgyEv {
     Context(u64),
     Usage { input: u64, cached: u64, output: u64 },
     Helpers(Vec<(Helper, Option<HelperStatus>)>),
+    Plan(Vec<Step>),
+    Edited(String),
     Result { ok: bool, text: String },
 }
 
@@ -162,7 +164,14 @@ pub fn events(v: &Value) -> Vec<AgyEv> {
                 Some("tool") => {
                     let info = &body["tool_info"];
                     let name = body["tool_name"].as_str().or_else(|| info["name"].as_str()).unwrap_or("tool");
-                    out.push(AgyEv::ToolUse { id: id.clone(), name: name.to_string(), input: info["parameters"].clone() });
+                    let params = &info["parameters"];
+                    out.push(AgyEv::ToolUse { id: id.clone(), name: name.to_string(), input: params.clone() });
+                    if name == "update_steps" {
+                        out.extend(plan(&params["steps"]).map(AgyEv::Plan));
+                    }
+                    if done && info["error"].is_null() && matches!(name, "edit_file" | "write_file") && let Some(path) = params["Path"].as_str() {
+                        out.push(AgyEv::Edited(path.to_string()));
+                    }
                     if done {
                         let error = !info["error"].is_null();
                         let output = match if error { &info["error"]["message"] } else { &info["output"] } {
@@ -191,6 +200,30 @@ pub fn events(v: &Value) -> Vec<AgyEv> {
         _ => {}
     }
     out
+}
+
+fn plan(steps: &Value) -> Option<Vec<Step>> {
+    let parsed = steps.as_str().and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let steps = parsed.as_ref().unwrap_or(steps).as_array()?;
+    Some(steps.iter().filter_map(|step| {
+        let status = match step["status"].as_str() {
+            Some("done") => StepStatus::Done,
+            Some("in_progress") => StepStatus::Active,
+            _ => StepStatus::Pending,
+        };
+        Some(Step { text: step["title"].as_str()?.into(), status })
+    }).collect())
+}
+
+/// agy's file and shell tools under the names and fields the shared row summary and diff read.
+fn shared_tool<'a>(name: &'a str, input: &Value) -> (&'a str, Value) {
+    match name {
+        "run_command" => ("Bash", json!({"command": input["CommandLine"]})),
+        "read_file" => ("Read", json!({"file_path": input["Path"]})),
+        "edit_file" => ("Edit", json!({"file_path": input["Path"], "old_string": input["Target"], "new_string": input["Replacement"]})),
+        "write_file" => ("Write", json!({"file_path": input["Path"], "content": input["Content"]})),
+        _ => (name, input.clone()),
+    }
 }
 
 fn one_or_many(v: &Value) -> &[Value] {
@@ -486,7 +519,9 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                         }
                     }
                     AgyEv::ToolUse { id: tool_id, name, input } => {
-                        let mut i = Item::new(Kind::Tool, crate::claude::tool_summary(&name, &input));
+                        let (shared, fields) = shared_tool(&name, &input);
+                        let mut i = Item::new(Kind::Tool, crate::claude::tool_summary(shared, &fields));
+                        i.diff = crate::claude::edit_diff(shared, &fields);
                         i.id = tool_id.clone();
                         let bare = input.is_null();
                         i.detail = truncate(&serde_json::to_string_pretty(&input).unwrap_or_default(), 8192);
@@ -520,6 +555,12 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                             t.usage.cached = t.usage.cached.saturating_add(cached.saturating_sub(was_cached));
                             t.usage.output = t.usage.output.saturating_add(output.saturating_sub(was_output));
                         });
+                    }
+                    AgyEv::Plan(steps) => {
+                        core_out.apply_plan(&tid, cur_turn, |plan| *plan = steps);
+                    }
+                    AgyEv::Edited(path) => {
+                        core_out.record_touched(&tid, cur_turn, &[path]);
                     }
                     AgyEv::Helpers(mut seen) => {
                         let known: Vec<String> = core_out.lock().thread(&tid).map(|t| t.helpers.iter().map(|h| h.id.clone()).collect()).unwrap_or_default();
@@ -712,6 +753,18 @@ read line
             assert_eq!(t.helpers.iter().map(|h| (h.name.as_str(), h.status)).collect::<Vec<_>>(), [("Scout", HelperStatus::Done)]);
         }
         interrupt(&core, &id, 2);
+    }
+
+    #[test]
+    fn agy_plans_and_edits_are_read_like_other_agents() {
+        let call = |name: &str, params: Value| events(&json!({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": name, "tool_info": {"parameters": params}}}));
+        let steps = json!({"steps": [{"title": "Read", "status": "done"}, {"title": "Fix", "status": "in_progress"}, {"title": "Test", "status": "pending"}]});
+        let step = |text: &str, status| Step { text: text.into(), status };
+        assert!(call("update_steps", steps).contains(&AgyEv::Plan(vec![step("Read", StepStatus::Done), step("Fix", StepStatus::Active), step("Test", StepStatus::Pending)])));
+        let edit = json!({"Path": "/p/a.rs", "Target": "old", "Replacement": "new"});
+        assert!(call("edit_file", edit.clone()).contains(&AgyEv::Edited("/p/a.rs".into())));
+        let (name, fields) = shared_tool("edit_file", &edit);
+        assert_eq!((crate::claude::tool_summary(name, &fields).as_str(), crate::claude::edit_diff(name, &fields).as_str()), ("Edit /p/a.rs", "- old\n+ new"));
     }
 
     #[test]
