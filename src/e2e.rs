@@ -34,7 +34,7 @@ fn env() -> Env {
     core.update(|st| st.settings.task_routing = true);
     crate::mcp::start(&core, data.join("mcp")).unwrap();
     let project = core.open_project(repo.to_str().unwrap());
-    Env { core, project, dirs: vec![data.with_extension("captains"), data, repo] }
+    Env { core, project, dirs: vec![data.clone(), repo, data.with_extension("captains")] }
 }
 
 fn run(e: &Env, provider: Provider, model: &str, prompt: &str) -> (String, Thread) {
@@ -511,6 +511,9 @@ fn benchmark_agent_startup() {
         st.settings.max_procs = 2;
     });
     let lead = e.core.new_thread(&e.project, provider, model, None);
+    if let Ok(effort) = std::env::var("LEO_BENCH_EFFORT") {
+        e.core.edit(&lead, |t| t.effort = Some(effort));
+    }
     let mut times = [[None; 5]; 2];
     let mut samples = ResourceSamples::default();
     let done = std::thread::scope(|scope| {
@@ -546,7 +549,7 @@ fn benchmark_agent_startup() {
     let agents: Vec<_> = st.thread(&lead).into_iter().chain(st.children(&lead)).map(|t| {
         let definition = crate::mcp::tool_definition(&st.settings, t.is_worker());
         json!({
-            "status": format!("{:?}", t.status), "model": t.model, "usage": t.usage,
+            "status": format!("{:?}", t.status), "model": t.model, "effort": t.effort, "usage": t.usage,
             "cache_read_pct": e.core.last_cache_pct(&t.id),
             "leo_tool_description_bytes": definition["description"].as_str().unwrap().len(),
             "user_text_bytes": t.items.iter().filter(|i| i.kind == Kind::User).map(|i| i.text.len()).sum::<usize>(),
