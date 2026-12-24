@@ -31,7 +31,7 @@ impl AgyProc {
 }
 
 /// CLI arguments for an Antigravity headless stream-json session.
-pub fn args(t: &Thread, settings: &Settings, mcp_config: Option<&Path>) -> Vec<String> {
+pub fn args(t: &Thread, settings: &Settings, leo: Option<(&Path, &Value)>) -> Vec<String> {
     let mut out = vec![
         "-p".into(),
         "--input-format".into(),
@@ -55,10 +55,34 @@ pub fn args(t: &Thread, settings: &Settings, mcp_config: Option<&Path>) -> Vec<S
     if let Some(session) = t.session.as_deref().filter(|s| !s.is_empty()) {
         out.extend(["--resume".into(), session.to_string()]);
     }
-    if let Some(cfg) = mcp_config {
-        out.extend(["--settings".into(), cfg.display().to_string()]);
+    if let Some((folder, rules)) = leo {
+        out.extend(["--add-dir".into(), folder.display().to_string(), "--settings".into(), rules.to_string()]);
     }
     out
+}
+
+fn allowing_leo(saved: Option<&str>) -> Value {
+    let saved = saved.and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let mut rules = saved.map(|v| v["permissions"].clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let mut allow = rules["allow"].as_array().cloned().unwrap_or_default();
+    allow.push("mcp(leo/leo_run)".into());
+    rules["allow"] = allow.into();
+    json!({"permissions": rules})
+}
+
+fn with_images(text: &str, folder: Option<&Path>, images: &[String]) -> String {
+    if images.is_empty() {
+        return text.to_string();
+    }
+    let shared = folder.map(|folder| folder.join("images"));
+    let paths: Vec<String> = images.iter().map(|path| {
+        let copy = shared.as_ref().zip(Path::new(path).file_name()).and_then(|(dir, name)| {
+            let to = dir.join(name);
+            (std::fs::create_dir_all(dir).is_ok() && std::fs::copy(path, &to).is_ok()).then_some(to)
+        });
+        copy.map_or_else(|| path.clone(), |to| to.display().to_string())
+    }).collect();
+    format!("{text}\n\nThe user attached these images. Open each one with view_file:\n{}", paths.join("\n"))
 }
 
 /// Normalized events parsed from an `agy` stream-json line.
@@ -308,7 +332,11 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
         (t.clone(), st.settings.clone(), thread_dir(&st, t))
     };
     let dir = if Path::new(&cwd).is_dir() { cwd } else { std::env::var("HOME").unwrap_or_else(|_| "/".into()) };
-    let (mut child, stderr) = crate::core::spawn(core, "agy", &args(&thread, &settings, None), &dir, &[])?;
+    let folder = core.mcp.get().map(|endpoint| endpoint.agy_config(id)).transpose()?;
+    let saved = std::env::var_os("HOME").and_then(|home| std::fs::read_to_string(Path::new(&home).join(".gemini/antigravity-cli/settings.json")).ok());
+    let rules = allowing_leo(saved.as_deref());
+    let leo = folder.as_deref().map(|folder| (folder, &rules));
+    let (mut child, stderr) = crate::core::spawn(core, "agy", &args(&thread, &settings, leo), &dir, &[])?;
     let pid = child.id();
     let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("agy stdin missing")?));
     let stdout = child.stdout.take().ok_or("agy stdout missing")?;
@@ -456,8 +484,8 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     Ok(Some(proc))
 }
 
-pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, _images: &[String]) -> Result<(), String> {
-    if text.is_empty() {
+pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]) -> Result<(), String> {
+    if text.is_empty() && images.is_empty() {
         return Err("empty message".into());
     }
     if core.lock().thread(id).is_some_and(|t| t.walled) {
@@ -465,6 +493,8 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, _images: &[String
     }
     let Some(p) = ensure(core, id, turn)? else { return Ok(()) };
     *p.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    let folder = core.mcp.get().map(|endpoint| endpoint.agy_folder(id));
+    let text = with_images(text, folder.as_deref(), images);
     p.write(&json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}))
 }
 
@@ -586,6 +616,26 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--resume", "conv-42"]));
         t.scout = true;
         assert!(args(&t, &s, None).windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(!args(&t, &s, None).iter().any(|a| a == "--add-dir" || a == "--settings"));
+        let rules = allowing_leo(None);
+        let with_leo = args(&t, &s, Some((Path::new("/leo/t.agy"), &rules)));
+        assert!(with_leo.windows(2).any(|w| w == ["--add-dir", "/leo/t.agy"]));
+        assert!(with_leo.windows(2).any(|w| w[0] == "--settings" && w[1] == r#"{"permissions":{"allow":["mcp(leo/leo_run)"]}}"#));
+    }
+
+    #[test]
+    fn leo_adds_its_rule_to_the_saved_ones_and_shares_attached_images() {
+        let saved = r#"{"model":"x","permissions":{"deny":["command(rm)"],"allow":["command(ls)"]}}"#;
+        assert_eq!(allowing_leo(Some(saved)), json!({"permissions": {"deny": ["command(rm)"], "allow": ["command(ls)", "mcp(leo/leo_run)"]}}));
+        assert_eq!(allowing_leo(Some("not json")), allowing_leo(None));
+        let dir = crate::core::tests::TestDir::new();
+        let image = dir.file("shot.png", b"png");
+        let folder = dir.0.join("t.agy");
+        let text = with_images("look", Some(&folder), std::slice::from_ref(&image));
+        let copy = folder.join("images/shot.png");
+        assert!(text.starts_with("look\n\n") && text.ends_with(&copy.display().to_string()), "{text}");
+        assert_eq!(std::fs::read(copy).unwrap(), b"png");
+        assert_eq!(with_images("look", Some(&folder), &[]), "look");
     }
 
     #[test]
