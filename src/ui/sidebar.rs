@@ -236,7 +236,6 @@ impl App {
                 if row(ui, "New thread", false, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
                     ui.label(RichText::new("New thread").color(p().muted));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, &self.keys.label(Action::NewThread)));
                 })
                 .clicked()
                 {
@@ -252,7 +251,6 @@ impl App {
                         }
                         None => {
                             ui.label(RichText::new("Open project").color(p().muted));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, &self.keys.label(Action::OpenProject)));
                         }
                     }
                 })
@@ -271,7 +269,6 @@ impl App {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(if live_agents > 0 { p().agent } else { p().faint })));
                     ui.label(RichText::new("Agents").color(if on_agents { p().text } else { p().muted }));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        keycap(ui, &self.keys.label(Action::Agents));
                         if live_agents > 0 {
                             let badge = if waiting_agents > 0 { format!("{waiting_agents}!") } else { live_agents.to_string() };
                             ui.label(RichText::new(badge).font(medium(11.5)).color(p().agent));
@@ -432,7 +429,6 @@ impl App {
                 if row(ui, "Settings", self.show_settings, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::GEAR_SIX).color(p().faint)));
                     ui.label(RichText::new("Settings").color(p().muted));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, &self.keys.label(Action::Settings)));
                 })
                 .clicked()
                 {
@@ -463,47 +459,44 @@ impl App {
             .data(|data| data.get_temp::<(String, String)>(project_rename_id))
             .filter(|(id, _)| id == &proj.id)
             .map(|(_, name)| name);
-        let (caret, badge, label, more) = ui
-            .scope(|ui| {
-                ui.spacing_mut().interact_size.y = 20.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.add_space(4.0);
-                    let caret = ui.add_sized(
-                        [24.0, 24.0],
-                        egui::Label::new(
-                            ico(if folded { icon::CARET_RIGHT } else { icon::CARET_DOWN }).size(12.0).color(p().faint),
-                        )
-                        .sense(Sense::click()),
-                    );
-                    caret.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if folded { "Expand project" } else { "Collapse project" }));
-                    let badge = self.project_icon(ui, proj, 18.0);
-                    ui.add_space(4.0);
-                    let label = if let Some(name) = &mut draft {
-                        ui.add(
-                            egui::TextEdit::singleline(name)
-                                .id(project_edit_id)
-                                .font(egui::TextStyle::Small)
-                                .desired_width(f32::INFINITY),
-                        )
-                    } else {
-                        let size = egui::vec2((ui.available_width() - 27.0).max(0.0), 24.0);
-                        ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
-                            ui.set_min_size(size);
-                            ui.add(egui::Label::new(RichText::new(&proj.name).size(14.0).color(if selected_project { p().text } else { p().muted }))
-                                .truncate().sense(Sense::click()))
-                        }).inner
-                    };
-                    let more = draft.is_none().then(|| {
-                        let button = ui.add_sized([23.0, 20.0], egui::Button::new(ico(icon::DOTS_THREE).color(p().muted)).frame(false));
-                        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Project actions"));
-                        button.on_hover_text("Project actions")
-                    });
-                    (caret, badge, label, more)
-                })
-                .inner
-            })
-            .inner;
+        let here = selected_project && self.thread.is_none() && !self.page_open() && !self.show_settings;
+        let mut header = None;
+        let row = row_of(ui, 30.0, &proj.name, here, 0.0, |ui| {
+            ui.spacing_mut().interact_size.y = 20.0;
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let caret = ui.add_sized(
+                [20.0, 24.0],
+                egui::Label::new(ico(if folded { icon::CARET_RIGHT } else { icon::CARET_DOWN }).size(12.0).color(p().faint))
+                    .sense(Sense::click()),
+            );
+            caret.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if folded { "Expand project" } else { "Collapse project" }));
+            let badge = self.project_icon(ui, proj, 18.0);
+            ui.add_space(4.0);
+            let hovered = ui.rect_contains_pointer(ui.max_rect());
+            let label = if let Some(name) = &mut draft {
+                Some(ui.add(
+                    egui::TextEdit::singleline(name)
+                        .id(project_edit_id)
+                        .font(egui::TextStyle::Small)
+                        .desired_width(f32::INFINITY),
+                ))
+            } else {
+                let size = egui::vec2((ui.available_width() - 27.0).max(0.0), 24.0);
+                ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                    ui.set_min_size(size);
+                    let color = if selected_project || hovered { p().text } else { p().muted };
+                    ui.add(egui::Label::new(RichText::new(&proj.name).size(14.0).color(color)).truncate().selectable(false));
+                });
+                None
+            };
+            let more = draft.is_none().then(|| {
+                let button = ui.add_sized([23.0, 20.0], egui::Button::new(ico(icon::DOTS_THREE).color(p().muted)).frame(false));
+                button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Project actions"));
+                button.on_hover_text("Project actions")
+            });
+            header = Some((caret, badge, label, more));
+        });
+        let Some((caret, badge, label, more)) = header else { return };
         if badge.clicked() && !proj.archived {
             self.select_project(proj.id.clone());
         }
@@ -511,7 +504,9 @@ impl App {
             collapsed.insert(proj.id.clone());
         }
         let mut rename = false;
-        if let Some(name) = draft {
+        if let Some(name) = draft
+            && let Some(label) = label
+        {
             if label.lost_focus() {
                 if ui.input(|input| input.key_pressed(Key::Enter)) {
                     self.core.rename_project(&proj.id, &name);
@@ -521,11 +516,11 @@ impl App {
                 ui.data_mut(|data| data.insert_temp(project_rename_id, (proj.id.clone(), name)));
             }
         } else if let Some(more) = &more {
-            if label.clicked() && !proj.archived {
+            if row.clicked() && !proj.archived {
                 self.select_project(proj.id.clone());
             }
-            rename = label.double_clicked();
-            let open = if label.secondary_clicked() {
+            rename = row.double_clicked();
+            let open = if row.secondary_clicked() {
                 Some(egui::SetOpenCommand::Bool(true))
             } else {
                 more.clicked().then_some(egui::SetOpenCommand::Toggle)

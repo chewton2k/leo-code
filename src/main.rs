@@ -105,6 +105,7 @@ fn main() -> eframe::Result {
                 eprintln!("leo: {e}");
             }
             remote::start(&core);
+            core.load_usage();
             let mut app = ui::App::new(core, lock, restart.clone());
             app.check_providers(&cc.egui_ctx);
             Ok(Box::new(app))

@@ -265,6 +265,32 @@ fn model_picks(result: &Value) -> HashMap<&'static str, String> {
         .collect()
 }
 
+fn record_limits(core: &Core, snapshot: &Value) {
+    let binding = ["primary", "secondary"]
+        .into_iter()
+        .filter_map(|name| rate_window(&snapshot[name]).map(|limits| (name, limits)))
+        .map(|(name, limits)| {
+            core.usage_warn("Codex", name, limits.used_percent, limits.resets_at);
+            limits
+        })
+        .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent));
+    if let Some(limits) = binding {
+        core.update(|st| st.codex_limits = Some(limits));
+    }
+}
+
+/// Fetch the plan windows off the UI thread, so they show before any turn has run.
+pub fn load_usage(core: &Arc<Core>) {
+    let core = core.clone();
+    std::thread::spawn(move || {
+        if let Ok(server) = ensure(&core, true)
+            && let Ok(reply) = server.request("account/rateLimits/read", Value::Null, Duration::from_secs(20))
+        {
+            record_limits(&core, &reply["rateLimits"]);
+        }
+    });
+}
+
 /// Start Codex in the background so its model list fills the picker.
 pub fn load_models(core: &Arc<Core>) {
     let core = core.clone();
@@ -738,18 +764,7 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         return;
     }
     if v["method"] == "account/rateLimits/updated" {
-        let snapshot = &v["params"]["rateLimits"];
-        let binding = ["primary", "secondary"]
-            .into_iter()
-            .filter_map(|name| rate_window(&snapshot[name]).map(|limits| (name, limits)))
-            .map(|(name, limits)| {
-                core.usage_warn("Codex", name, limits.used_percent, limits.resets_at);
-                limits
-            })
-            .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent));
-        if let Some(limits) = binding {
-            core.update(|st| st.codex_limits = Some(limits));
-        }
+        record_limits(core, &v["params"]["rateLimits"]);
         return;
     }
     if let Some(done) = compaction_done(v)

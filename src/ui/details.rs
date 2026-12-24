@@ -14,7 +14,7 @@ const EDITORS: [&str; 5] = ["Visual Studio Code", "Cursor", "Zed", "Xcode", "Sub
 
 #[derive(Default)]
 pub(super) struct Side {
-    dir: Option<String>,
+    pub(super) dir: Option<String>,
     git_job: Option<Job<GitInfo>>,
     git: GitInfo,
     git_at: Option<Instant>,

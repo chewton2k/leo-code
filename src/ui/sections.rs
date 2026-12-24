@@ -71,7 +71,7 @@ impl App {
         let mut floating = None;
         for section in order.clone() {
             let no_project = self.focused.as_ref().is_some_and(|(_, t)| t.project.is_empty());
-            if section == Section::Agent && self.focused.is_none() || section == Section::Git && no_project {
+            if section == Section::Agent && self.focused.is_none() || section == Section::Git && (no_project || self.side.dir.is_none()) {
                 continue;
             }
             let id = egui::Id::new(("panel-section", section.key()));

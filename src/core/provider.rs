@@ -7,6 +7,23 @@ pub(super) struct Listed<'a> {
 }
 
 impl Core {
+    /// Ask every enabled provider for its plan windows.
+    pub fn load_usage(self: &Arc<Self>) {
+        let [claude_on, codex_on, agy_on] = {
+            let st = self.lock();
+            Provider::ALL.map(|provider| st.settings.prefs(provider).enabled)
+        };
+        if claude_on {
+            claude::load_usage(self);
+        }
+        if codex_on {
+            codex::load_usage(self);
+        }
+        if agy_on {
+            crate::agy::load_models(self);
+        }
+    }
+
     pub(super) fn send_turn(self: &Arc<Self>, provider: Provider, thread: &str, turn: u64, text: &str, images: &[String], compact: bool) -> Result<(), String> {
         match provider {
             Provider::Claude => claude::send(self, thread, turn, text, images),

@@ -63,9 +63,8 @@ impl App {
         let mut clicked = None;
         egui::Area::new(egui::Id::new("toasts"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -96.0])
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
             .constrain_to(ctx.content_rect().shrink(12.0))
-            .layout(Layout::top_down(Align::Center))
             .fade_in(false)
             .show(ctx, |ui| {
                 ui.set_max_width(max_width);
@@ -74,25 +73,27 @@ impl App {
                     let progress = reveal(ctx, toast.born, 180);
                     ctx.request_repaint_after(toast.expires() - now);
 
-                    let rise = (6.0 * progress).round() as i8;
+                    let drop = (6.0 * progress).round() as i8;
                     ui.scope(|ui| {
                         ui.set_opacity(progress);
                         card(p().raised)
                             .inner_margin(Margin::symmetric(12, 8))
-                            .outer_margin(Margin { top: (6 - rise).max(0), bottom: rise, ..Margin::ZERO })
+                            .outer_margin(Margin { top: drop, bottom: (6 - drop).max(0), ..Margin::ZERO })
                             .shadow(pop())
                             .show(ui, |ui| {
-                                ui.set_max_width((max_width - 24.0).max(120.0));
-                                ui.set_height(ui.spacing().interact_size.y);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.horizontal(|ui| {
+                                    let button = if toast.action.is_some() { 96.0 } else { 0.0 };
+                                    ui.scope(|ui| {
+                                        ui.set_max_width((max_width - 24.0 - button).max(96.0));
+                                        ui.add(egui::Label::new(RichText::new(&toast.text).color(p().text)).truncate())
+                                            .on_hover_text(&toast.text);
+                                    });
                                     if let Some((label, _)) = &toast.action {
+                                        ui.add_space(6.0);
                                         if ui.button(RichText::new(label).color(p().text)).clicked() {
                                             clicked = Some(index);
                                         }
-                                        ui.add_space(6.0);
                                     }
-                                    ui.add(egui::Label::new(RichText::new(&toast.text).color(p().text)).truncate())
-                                        .on_hover_text(&toast.text);
                                 });
                             });
                     });
@@ -154,5 +155,34 @@ mod tests {
                 assert!(r.rect.height() < 180.0, "toast rect stretched unexpectedly: {:?}", r.rect);
             }
         }
+    }
+
+    #[test]
+    fn a_short_toast_is_only_as_wide_as_its_text_and_stays_off_the_composer() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.toast("Copied path");
+        app.toasts[0].born -= Duration::from_secs(1);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 780.0));
+        let mut shown = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| app.draw_toasts(ui.ctx()));
+            fn cards(shape: &egui::Shape, found: &mut Vec<egui::Rect>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| cards(shape, found)),
+                    egui::Shape::Rect(r) if r.fill == p().raised => found.push(r.rect),
+                    _ => {}
+                }
+            }
+            shown.clear();
+            out.shapes.iter().for_each(|clipped| cards(&clipped.shape, &mut shown));
+        }
+        let card = shown[0];
+        assert!(card.width() < 200.0, "{card:?}");
+        assert!((card.center().x - 600.0).abs() < 20.0 && card.bottom() < 200.0, "{card:?}");
     }
 }
