@@ -23,6 +23,7 @@ pub(super) struct Find {
 const FIND_EDIT: &str = "thread-find-edit";
 /// Temp data: (item id, frames spent scrolling) while a match is being scrolled to.
 const FIND_JUMP: &str = "thread-find-jump";
+const SCROLL_SHIFT: &str = "transcript-scroll-shift";
 /// Temp data: (item id, time) of the match to flash.
 const FIND_HIT: &str = "thread-find-hit";
 const FIND_FLASH: f64 = 1.5;
@@ -214,6 +215,17 @@ impl App {
                 });
             });
         self.prompt_step = None;
+        // Set directly: egui drops a queued scroll when the wheel moves in the same frame.
+        if let Some((shift, shifted)) = ui.data_mut(|d| d.remove_temp::<(f32, bool)>(egui::Id::new(SCROLL_SHIFT))) {
+            let mut state = scroll.state;
+            state.offset.y += shift;
+            state.store(ui.ctx(), scroll.id);
+            // A visible row moved in this frame; redraw it before it is shown.
+            if shifted {
+                ui.ctx().request_discard("rows above the view changed height");
+            }
+            ui.ctx().request_repaint();
+        }
         let viewport = scroll.inner_rect;
         if jump {
             if scroll.content_size.y - viewport.height() - scroll.state.offset.y <= 2.0 {
@@ -773,7 +785,7 @@ impl App {
         let skills = std::cell::LazyCell::new(|| crate::skills::known(&root, provider, move || ctx.request_repaint()));
         // Built only when a user message is drawn, not every frame.
         let names = std::cell::LazyCell::new(|| skills.iter().map(|skill| skill.name.as_str()).collect::<std::collections::HashSet<_>>());
-        let (mut index, mut skipped, mut above) = (0, 0.0_f32, 0.0_f32);
+        let (mut index, mut skipped, mut above, mut shifted) = (0, 0.0_f32, 0.0_f32, false);
         let jump = ui.data(|d| d.get_temp::<(String, u8)>(egui::Id::new(FIND_JUMP)));
         let flash = ui.data(|d| d.get_temp::<(String, f64)>(egui::Id::new(FIND_HIT)));
         let now = ui.input(|i| i.time);
@@ -873,6 +885,9 @@ impl App {
                         if own {
                             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                                 ui.set_min_height(18.0);
+                                // The buttons must fit that line, or the row grows under the pointer.
+                                ui.spacing_mut().interact_size.y = 18.0;
+                                ui.spacing_mut().button_padding.y = 0.0;
                                 if !t.busy() {
                                     self.user_actions(ui, t, item, hovered);
                                 }
@@ -1019,8 +1034,13 @@ impl App {
             }
             let used = ui.min_rect();
             let ui = transcript;
-            ui.advance_cursor_after_rect(egui::Rect::from_x_y_ranges(rect.x_range(), used.y_range()));
-            let height = ui.cursor().min.y - top;
+            let spacing = ui.spacing().item_spacing.y;
+            let height = used.bottom() + spacing - top;
+            // A row nobody can see keeps its old space for one frame, so its new height and the scroll that
+            // makes up for it take effect together.
+            let hidden = !rows.at_bottom && top + height.max(estimate) <= view.top();
+            let bottom = if hidden { top + estimate - spacing } else { used.bottom() };
+            ui.advance_cursor_after_rect(egui::Rect::from_x_y_ranges(rect.x_range(), used.top()..=bottom));
             landed |= target && (top - view.top()).abs() <= 2.0;
             if let Some((_, at)) = flash.as_ref().filter(|(id, _)| run.iter().any(|i| &i.id == id)) {
                 let fade = ((now - at) / FIND_FLASH) as f32;
@@ -1030,8 +1050,9 @@ impl App {
                     ui.ctx().request_repaint();
                 }
             }
-            if top + height <= view.top() {
+            if top < view.top() {
                 above += height - estimate;
+                shifted |= !hidden && (height - estimate).abs() > 0.5;
             }
             if (height - estimate).abs() > 0.5 {
                 ui.ctx().request_repaint();
@@ -1042,8 +1063,9 @@ impl App {
             ui.add_space(skipped);
         }
         // Rows measured above the viewport must not push what the reader is looking at; at the bottom, stick-to-bottom owns the offset.
-        if above.abs() > 0.5 && ui.cursor().min.y - view.bottom() > 2.0 {
-            ui.scroll_with_delta_animation(egui::vec2(0.0, -above), egui::style::ScrollAnimation::none());
+        rows.at_bottom = ui.cursor().min.y - view.bottom() <= 2.0;
+        if above.abs() > 0.5 && !rows.at_bottom {
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(SCROLL_SHIFT), (above, shifted)));
         }
         if let Some((id, frames)) = jump {
             // Bounded: the match may be hidden (thinking with details off) or too near the end to reach the top.
@@ -1242,7 +1264,9 @@ impl App {
         let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
         // egui otherwise applies truncation to the leading icon, which is also text.
         let glyph = tool_icon(&item.text);
-        let button = egui::Button::new((ico(caret).color(p().faint), ico(glyph).color(color), verb, argument.atom_shrink(true))).frame(false);
+        // An opened command wraps, so the parts before it sit on its first line rather than its middle.
+        let lead = |part: RichText| part.atom_align(if open { egui::Align2::LEFT_TOP } else { egui::Align2::LEFT_CENTER });
+        let button = egui::Button::new((lead(ico(caret).color(p().faint)), lead(ico(glyph).color(color)), lead(verb), argument.atom_shrink(true))).frame(false);
         let resp = ui.add(if open { button.wrap() } else { button.truncate() });
         if glyph == icon::TERMINAL {
             self.hot.entry(if open { "command-open" } else { "command-closed" }).or_insert(resp.rect);
@@ -1946,6 +1970,7 @@ fn markdown_table(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, row
 struct RowHeights {
     width: u32,
     known: usize,
+    at_bottom: bool,
     n: u32,
     avg: f32,
     /// An unmeasured row keeps its first guess. Following the moving mean, every new row would resize all the
@@ -2544,6 +2569,88 @@ mod tests {
             samples.sort_unstable();
             eprintln!("{count} messages median {} us p95 {} us", samples[24], samples[47]);
         }
+    }
+
+    #[test]
+    fn scrolling_a_long_chat_never_moves_backwards() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        app.core.edit(&id, |t| {
+            for n in 0..60 {
+                t.items.push(Item::new(Kind::User, format!("ask {n}")));
+                let body = "A line of the reply that fills some space.\n\n".repeat(1 + n * 7 % 11);
+                t.items.push(Item::new(Kind::Assistant, format!("reply {n}\n\n{body}")));
+                for k in 0..n % 4 {
+                    let mut tool = Item::new(Kind::Tool, format!("$ cargo test part {k}"));
+                    tool.done = true;
+                    t.items.push(tool);
+                }
+            }
+        });
+        app.open_thread(project, id);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let size = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0));
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 1.0 / 60.0;
+            let input = egui::RawInput { time: Some(time), screen_rect: Some(size), events, ..Default::default() };
+            let output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+            });
+            output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("reply ") || t.galley.text().starts_with("ask ") => {
+                    Some((t.galley.text().lines().next().unwrap().to_string(), t.pos.y))
+                }
+                _ => None,
+            }).collect::<std::collections::HashMap<_, _>>()
+        };
+        for _ in 0..30 {
+            frame(&mut app, vec![]);
+        }
+        let mut before = frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(380.0, 250.0))]);
+        let mut worst: Vec<(usize, String, f32)> = Vec::new();
+        for step in 0..3000 {
+            let events = vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 30.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE }];
+            let after = frame(&mut app, events);
+            for (text, y) in &after {
+                if let Some(old) = before.get(text) {
+                    let moved = y - old;
+                    if !(-0.5..=90.0).contains(&moved) {
+                        worst.push((step, text.clone(), moved));
+                    }
+                }
+            }
+            before = after;
+            if before.contains_key("ask 0") {
+                break;
+            }
+        }
+        assert!(before.contains_key("ask 0"), "did not reach the top: {before:?}");
+        for _ in 0..30 {
+            before = frame(&mut app, vec![]);
+        }
+        for step in 0..3000 {
+            let events = vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -30.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE }];
+            let after = frame(&mut app, events);
+            for (text, y) in &after {
+                if let Some(old) = before.get(text) {
+                    let moved = y - old;
+                    if !(-90.0..=0.5).contains(&moved) {
+                        worst.push((step, text.clone(), moved));
+                    }
+                }
+            }
+            before = after;
+            if before.contains_key("reply 59") {
+                break;
+            }
+        }
+        assert!(worst.is_empty(), "{} jumps, first {:?}", worst.len(), &worst[..worst.len().min(8)]);
     }
 
     #[test]
