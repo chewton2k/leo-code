@@ -605,6 +605,7 @@ pub struct Pr {
     pub number: u64,
     pub title: String,
     pub url: String,
+    pub head: String,
     pub state: String,
     pub draft: bool,
     pub conflicting: bool,
@@ -644,6 +645,7 @@ pub fn parse_pr(json: &str) -> Result<Pr, String> {
         title: text(&v["title"]),
         url: text(&v["url"]),
         state: text(&v["state"]),
+        head: v["headRefOid"].as_str().unwrap_or_default().to_string(),
         draft: v["isDraft"].as_bool().unwrap_or(false),
         conflicting: v["mergeable"].as_str() == Some("CONFLICTING"),
         checks,
@@ -658,15 +660,15 @@ fn gh(cwd: &str, args: &[&str]) -> Result<String, String> {
 }
 
 pub fn pr_status(cwd: &str) -> Result<Option<Pr>, String> {
-    match gh(cwd, &["pr", "view", "--json", "number,title,url,state,isDraft,mergeable,statusCheckRollup"]) {
+    match gh(cwd, &["pr", "view", "--json", "number,title,url,state,isDraft,mergeable,statusCheckRollup,headRefOid"]) {
         Ok(json) => parse_pr(&json).map(Some),
         Err(e) if e.contains("no pull requests found") => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-pub fn merge_pr(cwd: &str, number: u64) -> Result<(), String> {
-    gh(cwd, &["pr", "merge", &number.to_string(), "--merge"]).map(drop)
+pub fn merge_pr(cwd: &str, number: u64, head: &str) -> Result<(), String> {
+    gh(cwd, &["pr", "merge", &number.to_string(), "--merge", "--match-head-commit", head]).map(drop)
 }
 
 pub fn branch_totals(cwd: &str) -> Result<(usize, usize), String> {

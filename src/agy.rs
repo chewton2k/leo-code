@@ -47,7 +47,7 @@ pub fn args(t: &Thread, settings: &Settings, mcp_config: Option<&Path>) -> Vec<S
     }
     if t.scout {
         out.extend(["--mode".into(), "plan".into()]);
-    } else if settings.autonomous {
+    } else if settings.autonomous && !t.ask_push {
         out.extend(["--mode".into(), "auto".into()]);
     } else {
         out.extend(["--mode".into(), "accept-edits".into()]);

@@ -816,7 +816,7 @@ impl Core {
         let busy_parents: Vec<String> = st.threads.iter().filter(|t| t.busy()).filter_map(|t| t.parent.clone()).collect();
         for t in &mut st.threads {
             let idle_long = t.touched.is_none_or(|at| at.elapsed() >= idle);
-            if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !busy_parents.contains(&t.id) {
+            if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !busy_parents.contains(&t.id) && t.harness.awaiting.is_empty() {
                 t.items = Vec::new();
                 t.loaded = false;
                 self.store.forget(&t.id);
@@ -1159,16 +1159,20 @@ impl Core {
     pub fn new_captain(&self, project: &str, provider: Provider, model: &str, effort: Option<String>, captain: Captain) -> String {
         let in_repo = self.lock().project(project).is_some_and(|p| std::path::Path::new(&p.path).ancestors().any(|d| d.join(".git").exists()));
         let id = self.new_thread(project, provider, model, None);
-        self.edit(&id, |t| (t.effort, t.worktree_pending) = (effort, in_repo));
-        self.set_captain(&id, captain);
+        self.update(|st| {
+            if let Some(t) = st.thread_mut(&id) {
+                (t.effort, t.worktree_pending) = (effort, in_repo);
+            }
+            apply_captain(st, &id, captain);
+            self.store.save_meta(st);
+        });
         id
     }
 
     pub fn set_captain(&self, thread: &str, captain: Captain) {
-        self.edit(thread, |t| {
-            t.title = captain.name.clone();
-            t.ask_push = !captain.push;
-            t.captain = Some(captain);
+        self.update(|st| {
+            apply_captain(st, thread, captain);
+            self.store.save_meta(st);
         });
     }
 
@@ -2748,12 +2752,12 @@ impl Core {
         }
     }
 
-    /// Once the last worker a lead left running has finished, start a lead turn that reports their results.
     fn wake_lead(&self, worker: &str) -> Option<(String, TurnStart)> {
+        let lead = self.lock().thread(worker)?.parent.clone()?;
+        self.ensure_loaded(&lead);
         self.update(|st| {
-            let lead = st.thread(worker)?.parent.clone()?;
             let t = st.thread(&lead)?;
-            if !st.settings.auto_continue || t.busy() || !t.queue.is_empty() || t.archived || t.harness.pokes >= MAX_POKES {
+            if !t.loaded || !st.settings.auto_continue || t.busy() || !t.queue.is_empty() || t.archived || t.harness.pokes >= MAX_POKES {
                 return None;
             }
             if t.harness.awaiting.is_empty() || st.children(&lead).any(Thread::busy) {
@@ -3017,8 +3021,7 @@ impl Core {
                 // tries each enabled fallback once (no ping-pong) when usage runs out or when
                 // auto_switch is enabled and a worker/thread hits a usage limit.
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why)
-                    if (settings.auto_switch || (t.is_worker() && task_routing && t.routed_note.is_none()))
-                        && t.captain.as_ref().is_none_or(|c| c.switch)
+                    if t.captain.as_ref().map_or(settings.auto_switch || (t.is_worker() && task_routing && t.routed_note.is_none()), |c| c.switch)
                         && usage_spent(&why)
                         && !settings.fallback_providers(t.provider, &t.tried_providers).is_empty() =>
                 {
@@ -3364,6 +3367,21 @@ fn turn_prompt(t: &Thread, text: &str) -> String {
         Some(c) if t.session.is_none() && !text.starts_with('/') => format!("{prompt}\n\n{}", captain_brief(c)),
         _ => prompt,
     }
+}
+
+fn apply_captain(st: &mut State, thread: &str, captain: Captain) {
+    for id in st.descendants(thread) {
+        if let Some(worker) = st.thread_mut(&id) {
+            worker.ask_push = !captain.push;
+        }
+    }
+    let Some(t) = st.thread_mut(thread) else { return };
+    t.title = captain.name.clone();
+    t.ask_push = !captain.push;
+    if !captain.resume {
+        (t.resume_at, t.resume_text) = (None, None);
+    }
+    t.captain = Some(captain);
 }
 
 fn captain_brief(c: &Captain) -> String {

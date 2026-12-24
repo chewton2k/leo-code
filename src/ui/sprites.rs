@@ -96,7 +96,6 @@ fn find(name: &str) -> &'static Sprite {
     SPRITES.iter().find(|s| s.name == name).unwrap_or(&SPRITES[3])
 }
 
-/// The colour of one cell; a sleeping character's eyes are covered by the skin around them.
 fn cell(sprite: &Sprite, ch: char, pose: Pose) -> Option<Color32> {
     let ch = if ch == 'E' && pose == Pose::Asleep { sprite.eye_socket } else { ch };
     let rgb = sprite.colors.iter().find(|(c, _)| *c == ch)?.1;

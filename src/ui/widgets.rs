@@ -73,9 +73,17 @@ pub(super) fn window_drag(ui: &Ui, resp: &egui::Response) {
 
 /// One line icon per kind of tool call, from its summary line ("Bash cargo test", "$ ls", "leo.leo_run").
 pub(super) fn tool_icon(summary: &str) -> &'static str {
-    let first = summary.split_whitespace().next().unwrap_or("");
+    let mut words = summary.split_whitespace();
+    let mut first = words.next().unwrap_or("");
+    if first == "Preparing" {
+        first = words.next().unwrap_or("").trim_end_matches('…');
+    }
     match first {
-        "$" | "Bash" => icon::TERMINAL,
+        "$" | "Bash" | "BashOutput" | "TaskOutput" => icon::TERMINAL,
+        "Task" | "Agent" => icon::ROBOT,
+        "Skill" => icon::BOOK_OPEN,
+        "Monitor" => icon::PULSE,
+        "KillShell" | "TaskStop" => icon::STOP_CIRCLE,
         "Read" | "NotebookRead" => icon::FILE_TEXT,
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => icon::PENCIL_SIMPLE,
         "Grep" | "Glob" | "ToolSearch" | "Search" => icon::MAGNIFYING_GLASS,
@@ -84,6 +92,33 @@ pub(super) fn tool_icon(summary: &str) -> &'static str {
         f if f.starts_with("mcp__") || f.contains('.') => icon::PLUG,
         _ => icon::FILE_TEXT,
     }
+}
+
+pub(super) fn tool_label(summary: &str, root: Option<&str>) -> (String, String) {
+    let (tool, argument) = summary.split_once(' ').unwrap_or((summary, ""));
+    if tool == "Preparing" {
+        return (tool_label(argument.trim_end_matches('…'), root).0, "…".into());
+    }
+    let verb = match tool {
+        "$" | "Bash" => "Run",
+        "Edit" | "MultiEdit" | "NotebookEdit" => "Edit",
+        "NotebookRead" => "Read",
+        "Grep" | "Glob" => "Search",
+        "Search" | "WebSearch" => "Search web",
+        "WebFetch" => "Fetch",
+        "ToolSearch" => "Find tools",
+        "Task" | "Agent" => "Agent",
+        "BashOutput" | "TaskOutput" => "Read output",
+        "KillShell" | "TaskStop" => "Stop task",
+        t if t.contains("leo_run") => "Leo tools",
+        t => t,
+    };
+    let verb = match verb.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
+        Some((server, name)) => format!("{server} · {name}"),
+        None => verb.to_string(),
+    };
+    let inside = root.filter(|r| !r.is_empty()).and_then(|r| argument.strip_prefix(r)?.strip_prefix('/'));
+    (verb, inside.unwrap_or(argument).to_string())
 }
 
 pub(super) fn dot(ui: &mut Ui, color: Color32) -> egui::Response {
@@ -501,5 +536,22 @@ mod tests {
         assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), 8.0, future)]);
         st.codex_limits.as_mut().unwrap().used_percent = 102.0;
         assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), 0.0, future)]);
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    #[test]
+    fn tool_rows_name_the_action_and_shorten_paths_inside_the_folder() {
+        let label = |summary: &str| tool_label(summary, Some("/p"));
+        assert_eq!(label("Read /p/src/a.rs"), ("Read".into(), "src/a.rs".into()));
+        assert_eq!(label("Read /other/a.rs").1, "/other/a.rs");
+        assert_eq!(label("$ cargo test"), ("Run".into(), "cargo test".into()));
+        assert_eq!(label("mcp__docs__search tokio"), ("docs · search".into(), "tokio".into()));
+        assert_eq!(label("mcp__leo__leo_run").0, "Leo tools");
+        assert_eq!(label("Preparing Bash…"), ("Run".into(), "…".into()));
+        assert_eq!(tool_icon("Preparing Bash…"), tool_icon("Bash ls"));
     }
 }

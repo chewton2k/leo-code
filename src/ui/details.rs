@@ -18,7 +18,7 @@ pub(super) struct Side {
     load: Option<Load>,
     load_at: Option<Instant>,
     merge_job: Option<(u64, Job<Result<(), String>>)>,
-    confirm_merge: Option<u64>,
+    confirm_merge: Option<(u64, String)>,
     checks_open: bool,
     new_script: Option<String>,
     editors: Option<Vec<&'static str>>,
@@ -115,6 +115,7 @@ impl App {
             }
         }
         let Some(dir) = self.side.dir.clone() else { return };
+        ctx.request_repaint_after(LOAD_EVERY);
         if self.side.git_job.is_none() && self.side.git_at.is_none_or(|at| at.elapsed() >= GIT_EVERY) {
             self.side.git_at = Some(Instant::now());
             let cwd = dir.clone();
@@ -216,7 +217,8 @@ impl App {
                 ui.add(egui::Label::new(RichText::new(script).font(mono(12.0)).color(p().text)).truncate());
             });
             if run.clicked() {
-                self.terminal_cmd = Some(script.clone());
+                let dir = self.side.dir.as_deref().unwrap_or(".").replace('\'', "'\\''");
+                self.terminal_cmd = Some(format!("cd '{dir}' && {script}"));
                 self.show_terminal = true;
                 self.terminal_wants_focus = true;
             }
@@ -311,7 +313,7 @@ impl App {
             |ui| {
                 if pr.can_merge() && !merging {
                     if ui.add(egui::Button::new(RichText::new("Merge").color(p().good)).fill(p().tint)).clicked() {
-                        self.side.confirm_merge = Some(pr.number);
+                        self.side.confirm_merge = Some((pr.number, pr.head.clone()));
                     }
                 } else {
                     ui.label(RichText::new(if merging { "Merging…" } else { state }).size(12.0).color(color));
@@ -324,14 +326,14 @@ impl App {
                 }
             },
         );
-        if self.side.confirm_merge == Some(pr.number) {
+        if self.side.confirm_merge.as_ref().is_some_and(|(n, head)| *n == pr.number && *head == pr.head) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("Merge #{} into its base branch?", pr.number)).size(12.0).color(p().warn));
                 if ui.button("Confirm merge").clicked() {
                     self.side.confirm_merge = None;
                     if let Some(dir) = self.side.dir.clone() {
-                        let number = pr.number;
-                        self.side.merge_job = Some((number, spawn_job(ui.ctx(), move || crate::git::merge_pr(&dir, number))));
+                        let (number, head) = (pr.number, pr.head.clone());
+                        self.side.merge_job = Some((number, spawn_job(ui.ctx(), move || crate::git::merge_pr(&dir, number, &head))));
                     }
                 }
                 if ui.button("Cancel").clicked() {

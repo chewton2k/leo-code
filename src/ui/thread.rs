@@ -1119,13 +1119,22 @@ impl App {
         let key = format!("tool:{}:{}", self.details, item.id);
         let open = self.expanded.contains(&key) != self.details;
         let ink = arrive(ui, item, p().muted, old);
-        let color = if tool_failed(provider, item) { p().bad } else { p().muted };
-        let title = if open { &item.text } else { item.text.lines().next().unwrap_or("") };
-        let title = RichText::new(title).font(mono(12.5)).color(ink);
+        let color = if tool_failed(provider, item) {
+            p().bad
+        } else if !item.done {
+            p().agent
+        } else {
+            p().muted
+        };
+        let root = item.text.split_once(' ').is_some_and(|(_, argument)| argument.starts_with('/')).then(|| self.git_dir()).flatten();
+        let (verb, argument) = tool_label(&item.text, root.as_deref());
+        let verb = RichText::new(verb).font(medium(13.0)).color(ink);
+        let argument = if open { argument.as_str() } else { argument.lines().next().unwrap_or("") };
+        let argument = RichText::new(argument).font(mono(12.5)).color(if ink == p().muted { p().faint } else { ink });
         let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
         // egui otherwise applies truncation to the leading icon, which is also text.
         let glyph = tool_icon(&item.text);
-        let button = egui::Button::new((ico(caret).color(color), ico(glyph).color(color), title.atom_shrink(true))).frame(false);
+        let button = egui::Button::new((ico(caret).color(p().faint), ico(glyph).color(color), verb, argument.atom_shrink(true))).frame(false);
         let resp = ui.add(if open { button.wrap() } else { button.truncate() });
         if glyph == icon::TERMINAL {
             self.hot.entry(if open { "command-open" } else { "command-closed" }).or_insert(resp.rect);
@@ -2217,7 +2226,7 @@ mod tests {
         let output = ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| column(ui, |ui| app.transcript(ui, &thread)));
         });
-        for (label, elided) in [(command.as_str(), true), (text.as_str(), false), (icon::IMAGE, false)] {
+        for (label, elided) in [(&command[2..], true), (text.as_str(), false), (icon::IMAGE, false)] {
             let (shape, clip) = output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text() == label => Some((text, shape.clip_rect)),
                 _ => None,
@@ -2232,7 +2241,7 @@ mod tests {
             app.tool_row(ui, thread.provider, &thread.items[0], true);
         });
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(t) if t.galley.text() == command && !t.galley.elided
+            egui::Shape::Text(t) if t.galley.text() == &command[2..] && !t.galley.elided
                 && t.galley.rows.len() > 1 && t.galley.rect.width() <= 320.0)));
     }
 

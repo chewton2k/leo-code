@@ -728,17 +728,17 @@ fn delegate(
             if p.is_worker() || p.depth >= MAX_DEPTH {
                 return Err(format!("workers cannot delegate further (depth limit {MAX_DEPTH})").into());
             }
+            keys.retain(|_, id| st.thread(id).is_some_and(Thread::busy));
+            coordination.packs.lock().unwrap().retain(|id, _| st.thread(id).is_some_and(Thread::busy));
+            coordination.meta.lock().unwrap().retain(|id, _| st.thread(id).is_some());
             if let Some(c) = &p.captain {
                 let asked = p.items.iter().rposition(|i| i.kind == Kind::User && i.detail.is_empty()).unwrap_or(0);
                 let used = p.items[asked..].iter().filter(|i| matches!(i.kind, Kind::Child { .. })).count();
-                let reused = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).is_some();
+                let reused = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).is_some_and(|w| w.scout == scout);
                 if !reused && used >= usize::from(c.crew_limit) {
                     return Err(format!("this captain's crew limit is {} per task; finish with the crew you have or do it yourself", c.crew_limit).into());
                 }
             }
-            keys.retain(|_, id| st.thread(id).is_some_and(Thread::busy));
-            coordination.packs.lock().unwrap().retain(|id, _| st.thread(id).is_some_and(Thread::busy));
-            coordination.meta.lock().unwrap().retain(|id, _| st.thread(id).is_some());
             // A read-only request never reuses a worker that can write, nor the reverse.
             if let Some(worker) = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).filter(|w| w.scout == scout) {
                 let notice = provider
