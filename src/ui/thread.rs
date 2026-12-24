@@ -2122,7 +2122,7 @@ fn even_pace_left(window: &str, reset: Option<i64>, now: i64) -> Option<f64> {
         _ => return None,
     };
     let left = reset? - now;
-    (0..=length).contains(&left).then(|| 100.0 * left as f64 / length as f64)
+    (0..=length).contains(&left).then_some(100.0 * left as f64 / length as f64)
 }
 
 pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool) {
