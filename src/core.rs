@@ -1830,13 +1830,12 @@ impl Core {
             }
         }
         self.update(|st| {
-            let on = [st.settings.claude.enabled, st.settings.codex.enabled];
             let mut starts = vec![];
             let mut cleared = false;
             let mut room = st.settings.max_procs.saturating_sub(st.threads.iter().filter(|t| t.busy()).count());
             for t in st.threads.iter_mut().filter(|t| t.loaded && due(t)) {
-                let starts_work = t.resume_text.is_some() && !t.archived && t.status == Status::Failed
-                    && on[(t.provider == Provider::Codex) as usize];
+                let on = st.settings.prefs(t.provider).enabled;
+                let starts_work = t.resume_text.is_some() && !t.archived && t.status == Status::Failed && on;
                 if starts_work && room == 0 {
                     continue;
                 }
@@ -1846,7 +1845,7 @@ impl Core {
                 if let Some(text) = t.resume_text.take()
                     && !t.archived
                     && t.status == Status::Failed
-                    && on[(t.provider == Provider::Codex) as usize]
+                    && on
                 {
                     let images = last_request(&t.items).filter(|i| i.text == text).map(|i| i.attachments.clone()).unwrap_or_default();
                     if text.trim().is_empty() && images.is_empty() {
@@ -5212,6 +5211,13 @@ pub(crate) mod tests {
         core.update(|st| st.settings.codex.enabled = true);
         core.cancel_resume(&id);
         assert!(core.prepare_due(at).is_empty());
+        core.update(|st| {
+            st.settings.claude.enabled = false;
+            st.settings.agy.enabled = true;
+            st.thread_mut(&id).unwrap().provider = Provider::Agy;
+        });
+        due(&core, Status::Failed);
+        assert_eq!(core.prepare_due(at).len(), 1, "Antigravity follows its own switch, not Claude's");
     }
 
     #[test]

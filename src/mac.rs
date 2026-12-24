@@ -89,6 +89,32 @@ mod imp {
         });
     }
 
+    /// A previewed page that has the keyboard swallows every shortcut, so a ⌘ chord that is not an
+    /// editing one hands the keyboard back to Leo before it is delivered.
+    pub fn watch_page_keys() {
+        use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags};
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        let Some(_mtm) = MainThreadMarker::new() else { return };
+        INSTALL.call_once(|| {
+            let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+                // AppKit calls the monitor on the main thread with a live event.
+                unsafe {
+                    let key = event.as_ref();
+                    if key.modifierFlags().contains(NSEventModifierFlags::NSEventModifierFlagCommand)
+                        && !key.charactersIgnoringModifiers().is_some_and(|key| ["a", "c", "v", "x", "z"].contains(&key.to_string().as_str()))
+                        && let Some(window) = MainThreadMarker::new().and_then(|mtm| key.window(mtm))
+                        && window.firstResponder().is_some_and(|first| first.is_kind_of::<objc2_web_kit::WKWebView>())
+                    {
+                        let content = window.contentView();
+                        window.makeFirstResponder(content.as_deref().map(|view| &**view));
+                    }
+                }
+                event.as_ptr()
+            });
+            std::mem::forget(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler) });
+        });
+    }
+
     pub fn watch_clicks(on: impl Fn() + 'static) {
         use objc2_app_kit::{NSEvent, NSEventMask};
         static INSTALL: std::sync::Once = std::sync::Once::new();
@@ -362,6 +388,7 @@ mod imp {
     pub fn clear_native_quit_shortcut() {}
     pub fn watch_paste(_: impl Fn(super::Pasted) -> bool + 'static) {}
     pub fn watch_clicks(_: impl Fn() + 'static) {}
+    pub fn watch_page_keys() {}
     pub fn place_traffic_lights(_: f64, _: f64) {}
     pub fn show_for_tests() {}
     pub fn window_number() -> Option<isize> {
