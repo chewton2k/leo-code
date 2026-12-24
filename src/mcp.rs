@@ -465,11 +465,11 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
                     }
                 }
             }
-            wait_for_room(core, thread, deadline).map_err(|e| e.message)?;
             let worker = match &project {
                 Some((project, _)) => core.captain_hand(id, project).ok_or("that captain is gone")?,
                 None => id.clone(),
             };
+            wait_to_start(core, thread, &worker, deadline)?;
             let name = core.lock().thread(&worker).map(|t| t.title.clone()).ok_or("that captain is gone")?;
             let message = format!("{JOB_PREFIX} {me}, not from the user. Publishing needs the user's approval.\n\n{task}");
             if let Some(start) = core.prepare_send(&worker, &message, vec![]) {
@@ -935,7 +935,6 @@ impl From<String> for HostError {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn has_room(st: &State, caller: &str) -> bool {
     let running = || st.children(caller).any(Thread::busy)
         || st.thread(caller).is_some_and(|t| t.harness.jobs.iter().any(|job| st.working(job)));
@@ -944,11 +943,11 @@ fn has_room(st: &State, caller: &str) -> bool {
 
 fn wait_for_room(core: &Core, caller: &str, deadline: Instant) -> Result<(), HostError> {
     let left = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(5));
-    let stopped = |st: &State| !st.thread(caller).is_some_and(Thread::busy);
-    let was_running = !stopped(&core.lock());
-    core.wait_until(left, |st| has_room(st, caller) || was_running && stopped(st));
+    let turn = core.lock().thread(caller).filter(|t| t.busy() && t.status != Status::Stopping).map(|t| t.turn);
+    let stopped = |st: &State| turn.is_some_and(|turn| !st.thread(caller).is_some_and(|t| t.active_turn(turn) && t.status != Status::Stopping));
+    core.wait_until(left, |st| stopped(st) || has_room(st, caller));
     let st = core.lock();
-    if was_running && stopped(&st) {
+    if stopped(&st) {
         return Err("this thread was stopped while waiting to start a worker".to_string().into());
     }
     if has_room(&st, caller) {
@@ -961,6 +960,14 @@ fn wait_for_room(core: &Core, caller: &str, deadline: Instant) -> Result<(), Hos
     })
 }
 
+fn wait_to_start(core: &Core, caller: &str, target: &str, deadline: Instant) -> Result<(), String> {
+    if core.lock().thread(target).is_some_and(Thread::busy) {
+        return Ok(());
+    }
+    wait_for_room(core, caller, deadline).map_err(|e| e.message)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn delegate(
     core: &Arc<Core>,
     coordination: &Coordination,
@@ -1710,6 +1717,7 @@ fn run_with(
             host(Box::new(move |v| {
                 let id = v["id"].as_str().unwrap_or_default();
                 owned_child(&c, &t, id)?;
+                wait_to_start(&c, &t, id, deadline)?;
                 c.steer(id, v["text"].as_str().unwrap_or_default())?;
                 Ok(Value::Null)
             })),
@@ -3118,6 +3126,32 @@ mod tests {
         });
         assert_ne!(first, second);
         assert!(!c.lock().thread(&first).unwrap().busy(), "the second started only after a slot freed");
+    }
+
+    #[test]
+    fn stopping_a_lead_cancels_its_waiting_delegation_and_sends_wait_too() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let running = worker_of(&c, &lead, &[]);
+        let idle = worker_of(&c, &lead, &[]);
+        c.update(|st| {
+            st.settings.max_procs = 1;
+            st.thread_mut(&lead).unwrap().status = Status::Running;
+            st.thread_mut(&running).unwrap().status = Status::Running;
+        });
+        assert!(wait_to_start(&c, &lead, &running, Instant::now() + Duration::from_secs(5)).is_ok(), "a busy worker needs no slot");
+        assert!(wait_to_start(&c, &lead, &idle, Instant::now() + Duration::from_secs(5)).unwrap_err().contains("already running"));
+        let stopped = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                c.update(|st| {
+                    st.thread_mut(&lead).unwrap().status = Status::Stopping;
+                    st.thread_mut(&running).unwrap().status = Status::Idle;
+                });
+            });
+            wait_to_start(&c, &lead, &idle, Instant::now() + Duration::from_secs(30))
+        });
+        assert!(stopped.unwrap_err().contains("stopped"));
     }
 
     #[test]
