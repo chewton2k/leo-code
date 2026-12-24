@@ -1,0 +1,299 @@
+use super::*;
+use egui::{AtomExt as _, Button, Label, Modifiers};
+
+const WIDTH: f32 = 540.0;
+const HEIGHT: f32 = 288.0;
+const RAIL: f32 = 36.0;
+const EFFORTS: f32 = 160.0;
+const KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+
+type Model = (Provider, String, String);
+
+#[derive(Clone, Default)]
+struct View {
+    favorites: bool,
+    tab: Option<Provider>,
+    query: String,
+    focus: bool,
+}
+
+fn catalog(st: &State) -> Vec<Model> {
+    let owned = |provider, list: &[(&str, &str)]| {
+        list.iter().map(|(id, name)| (provider, id.to_string(), name.to_string())).collect::<Vec<Model>>()
+    };
+    let listed = |provider, list: &[(String, String)]| {
+        list.iter().map(|(id, name)| (provider, id.clone(), name.clone())).collect::<Vec<Model>>()
+    };
+    Provider::ALL
+        .into_iter()
+        .filter(|&provider| st.settings.prefs(provider).enabled)
+        .flat_map(|provider| match provider {
+            Provider::Claude => owned(provider, CLAUDE_MODELS),
+            Provider::Codex => listed(provider, &st.codex_models),
+            Provider::Agy if st.agy_models.is_empty() => owned(provider, AGY_MODELS),
+            Provider::Agy => listed(provider, &st.agy_models),
+        })
+        .collect()
+}
+
+fn visible<'a>(models: &'a [Model], view: &View, favorites: &[String]) -> Vec<&'a Model> {
+    let query = view.query.trim().to_lowercase();
+    models
+        .iter()
+        .filter(|(provider, id, name)| {
+            if !query.is_empty() {
+                name.to_lowercase().contains(&query) || provider.short_label().to_lowercase().contains(&query)
+            } else if view.favorites {
+                favorites.contains(id)
+            } else {
+                view.tab == Some(*provider)
+            }
+        })
+        .collect()
+}
+
+fn text(value: &str, color: Color32) -> Label {
+    Label::new(RichText::new(value).color(color)).selectable(false)
+}
+
+impl App {
+    pub(super) fn model_picker(&mut self, ui: &mut Ui) {
+        if !self.provider.efforts().contains(&self.effort.as_str()) {
+            self.effort = "high".into();
+        }
+        let (label, codex_enabled, agy_enabled) = {
+            let st = self.core.lock();
+            (model_label(&st, &self.model), st.settings.codex.enabled, st.settings.agy.enabled)
+        };
+        let button = Button::new((
+            provider_logo(self.provider, 14.0),
+            RichText::new(&label).color(p().text).atom_shrink(true),
+            RichText::new(effort_label(&self.effort)).color(p().muted),
+            ico(icon::CARET_DOWN).color(p().muted),
+        ))
+        .truncate();
+        let chip = ui.add(button);
+        self.hot.insert("model-chip", chip.rect);
+        if chip.clicked() {
+            let view = View { tab: Some(self.provider), focus: true, ..Default::default() };
+            ui.data_mut(|d| d.insert_temp(chip.id, view));
+            if codex_enabled {
+                crate::codex::load_models(&self.core);
+            }
+            if agy_enabled {
+                crate::agy::load_models(&self.core);
+            }
+        }
+        let open = egui::Popup::menu(&chip)
+            .frame(Frame::popup(ui.style()).inner_margin(12))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| self.picker_panel(ui, chip.id))
+            .is_some();
+        if !open {
+            chip.on_hover_text(label);
+        }
+    }
+
+    fn picker_panel(&mut self, ui: &mut Ui, id: egui::Id) {
+        let (models, settings) = {
+            let st = self.core.lock();
+            (catalog(&st), st.settings.clone())
+        };
+        let mut view: View = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        menu_rows(ui);
+        ui.set_width(WIDTH);
+        ui.horizontal_top(|ui| {
+            ui.set_height(HEIGHT);
+            ui.vertical(|ui| {
+                ui.set_width(RAIL);
+                self.picker_rail(ui, &settings, &mut view);
+            });
+            ui.separator();
+            let list = WIDTH - RAIL - EFFORTS - 40.0;
+            ui.vertical(|ui| {
+                ui.set_width(list);
+                self.picker_list(ui, &models, &settings, &mut view);
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.set_width(EFFORTS);
+                self.picker_efforts(ui, &settings);
+            });
+        });
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.add(text("Approvals, all threads", p().muted));
+            let mut autonomous = settings.autonomous;
+            let area = ui.scope(|ui| choice(ui, &mut autonomous, &[(false, "Ask first"), (true, "Run freely")]));
+            self.hot.insert("picker-approvals", area.response.rect);
+            if area.inner {
+                self.change_settings(|s| s.autonomous = autonomous);
+            }
+            let note = if autonomous { "Destructive commands are refused" } else { "Risky commands wait for you" };
+            ui.add(Label::new(RichText::new(note).size(12.0).color(p().faint)).truncate());
+        });
+        ui.data_mut(|d| d.insert_temp(id, view));
+    }
+
+    fn picker_rail(&mut self, ui: &mut Ui, settings: &crate::state::Settings, view: &mut View) {
+        let searching = !view.query.trim().is_empty();
+        let star = row_of(ui, RAIL, "Favorites", view.favorites && !searching, 0.0, |ui| {
+            ui.add(Label::new(ico(icon::STAR).color(p().muted)).selectable(false));
+        });
+        self.hot.insert("picker-favorites", star.rect);
+        if star.on_hover_text("Favorites").clicked() {
+            (view.favorites, view.focus) = (true, true);
+            view.query.clear();
+        }
+        ui.separator();
+        for provider in Provider::ALL.into_iter().filter(|&provider| settings.prefs(provider).enabled) {
+            let selected = !view.favorites && !searching && view.tab == Some(provider);
+            let tab = row_of(ui, RAIL, provider.short_label(), selected, 0.0, |ui| {
+                ui.add(provider_logo(provider, 18.0));
+            });
+            let hot = match provider {
+                Provider::Claude => "picker-claude",
+                Provider::Codex => "picker-codex",
+                Provider::Agy => "picker-agy",
+            };
+            self.hot.insert(hot, tab.rect);
+            if tab.on_hover_text(provider.short_label()).clicked() {
+                (view.favorites, view.focus) = (false, true);
+                view.tab = Some(provider);
+                view.query.clear();
+            }
+        }
+        let add = row_of(ui, RAIL, "Providers", false, 0.0, |ui| {
+            ui.add(Label::new(ico(icon::PLUS).color(p().muted)).selectable(false));
+        });
+        if add.on_hover_text("Set up providers").clicked() {
+            if !self.show_settings {
+                self.toggle_settings();
+            }
+            self.settings_tab = 1;
+            ui.close();
+        }
+    }
+
+    fn picker_list(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, view: &mut View) {
+        let search = ui.add(text_field(egui::TextEdit::singleline(&mut view.query)).hint_text("Search models").desired_width(f32::INFINITY));
+        ui.add_space(4.0);
+        if std::mem::take(&mut view.focus) {
+            search.request_focus();
+        }
+        let shown = visible(models, view, &settings.favorite_models);
+        let numbered = KEYS.iter().take(shown.len()).position(|&key| ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key)));
+        if let Some(index) = numbered {
+            self.pick_model(shown[index]);
+            ui.close();
+        }
+        egui::ScrollArea::vertical().auto_shrink(false).max_height(ui.available_height()).show(ui, |ui| {
+            if shown.is_empty() {
+                let why = if !view.query.trim().is_empty() {
+                    "No model matches"
+                } else if view.favorites {
+                    "Star a model to keep it here"
+                } else if view.tab.is_some_and(|tab| settings.prefs(tab).enabled) {
+                    "Loading models"
+                } else {
+                    "No providers enabled"
+                };
+                ui.add(text(why, p().faint));
+            }
+            for (index, model) in shown.iter().enumerate() {
+                let (provider, id, name) = *model;
+                let selected = self.provider == *provider && self.model == *id;
+                let favorite = settings.favorite_models.contains(id);
+                let mut star = false;
+                let row = row_of(ui, 32.0, name, selected, 0.0, |ui| {
+                    ui.add(provider_logo(*provider, 14.0));
+                    ui.add(text(name, p().text));
+                    if selected {
+                        ui.add(Label::new(ico(icon::CHECK).color(p().muted)).selectable(false));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if index < KEYS.len() {
+                            keycap(ui, &format!("⌘{}", index + 1));
+                        }
+                        let tip = if favorite { "Remove from favorites" } else { "Add to favorites" };
+                        let glyph = ico(icon::STAR).color(if favorite { p().warn } else { p().faint });
+                        let button = ui.add(Button::new(glyph).frame(false)).on_hover_text(tip);
+                        if index == 0 {
+                            self.hot.insert("picker-star", button.rect);
+                        }
+                        star = button.clicked();
+                    });
+                });
+                view.focus |= star || row.clicked();
+                if star {
+                    self.change_settings(|s| {
+                        if favorite {
+                            s.favorite_models.retain(|m| m != id);
+                        } else {
+                            s.favorite_models.push(id.clone());
+                        }
+                    });
+                } else if row.clicked() {
+                    self.pick_model(model);
+                }
+            }
+        });
+    }
+
+    fn picker_efforts(&mut self, ui: &mut Ui, settings: &crate::state::Settings) {
+        ui.add(text("Reasoning", p().muted));
+        let own = &settings.prefs(self.provider).effort;
+        let default = if own.is_empty() && self.provider == settings.provider() { &settings.effort } else { own };
+        for &effort in self.provider.efforts() {
+            let selected = self.effort == effort;
+            let row = row_of(ui, 30.0, &effort_label(effort), selected, 0.0, |ui| {
+                ui.add(text(&effort_label(effort), p().text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if selected {
+                        ui.add(Label::new(ico(icon::CHECK).color(p().muted)).selectable(false));
+                    } else if default == effort {
+                        ui.add(text("Default", p().faint));
+                    }
+                });
+            });
+            if row.clicked() {
+                self.effort = effort.to_string();
+                ui.close();
+            }
+        }
+    }
+
+    fn pick_model(&mut self, (provider, id, _): &Model) {
+        self.provider = *provider;
+        self.model = id.clone();
+        if !provider.efforts().contains(&self.effort.as_str()) {
+            self.effort = "high".into();
+        }
+    }
+
+    fn change_settings(&self, change: impl FnOnce(&mut crate::state::Settings)) {
+        let mut settings = self.core.lock().settings.clone();
+        change(&mut settings);
+        self.core.save_settings(settings);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_follows_the_tab_the_favorites_and_the_search() {
+        let model = |provider, id: &str, name: &str| (provider, id.to_string(), name.to_string());
+        let models = [model(Provider::Claude, "a", "Opus"), model(Provider::Claude, "b", "Sonnet"), model(Provider::Codex, "c", "Luna")];
+        let favorites = ["c".to_string(), "a".to_string()];
+        let ids = |view: View| visible(&models, &view, &favorites).iter().map(|m| m.1.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids(View { tab: Some(Provider::Claude), ..Default::default() }), ["a", "b"]);
+        assert_eq!(ids(View { tab: Some(Provider::Claude), favorites: true, ..Default::default() }), ["a", "c"]);
+        assert_eq!(ids(View { favorites: true, query: " lun ".into(), ..Default::default() }), ["c"]);
+        assert_eq!(ids(View { query: "claude".into(), ..Default::default() }), ["a", "b"]);
+        assert!(ids(View::default()).is_empty());
+    }
+}

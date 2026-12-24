@@ -20,6 +20,7 @@ mod details;
 mod import;
 mod media;
 mod palette;
+mod picker;
 mod sections;
 mod settings;
 mod sidebar;
