@@ -25,7 +25,7 @@ fn local_day(secs: i64) -> i64 {
     let (at, mut tm) = (secs as libc::time_t, unsafe { std::mem::zeroed::<libc::tm>() });
     // SAFETY: localtime_r only writes the zeroed struct it is given.
     unsafe { libc::localtime_r(&at, &mut tm) };
-    (secs + tm.tm_gmtoff as i64).div_euclid(86_400)
+    (secs + tm.tm_gmtoff).div_euclid(86_400)
 }
 
 fn day_group(days_ago: i64) -> &'static str {
