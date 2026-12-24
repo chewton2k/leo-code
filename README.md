@@ -11,7 +11,7 @@
 - **Light and quick.** Leo is written in Rust, with no Electron and no background server. In a one-run test against T3 Code and Orca, it used the least memory and finished first.
 - **Spends fewer tokens.** A lead agent delegates through one tool, and only each worker's result comes back into its context, not the worker's whole session. Long command output is trimmed before the model reads it.
 - **Uses the accounts you already have.** Sign in to Claude Code, Codex or both. What is left of each plan stays in view. Turn on auto-switch and Leo moves to the other provider when one runs out.
-- **Keeps you in charge.** A safety gate always blocks destructive commands, and **Ask first** mode makes agents wait for your yes on risky ones. You review the diff, undo a turn, or bring a worker's changes into your folder when you are ready.
+- **Keeps you in charge.** A safety gate blocks commands such as `sudo` and `rm -rf ~`, and **Ask first** mode makes agents wait for your yes on risky ones such as a force push. You review the diff, undo a turn, or bring a worker's changes into your folder when you are ready.
 
 ## What you get
 
