@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod provider;
+#[cfg(test)]
+use provider::codex_for_tier;
+
 pub(crate) enum TurnEnd {
     Completed(Option<String>),
     Failed(String),
@@ -823,22 +827,6 @@ impl Core {
         });
     }
 
-    pub(crate) fn reap_claude(&self, limit: Duration) {
-        let st = self.lock();
-        let focus = self.focus.lock().unwrap();
-        self.claude.lock().unwrap().retain(|id, proc| {
-            let thread = st.thread(id);
-            let unattended = thread.is_some_and(|t| {
-                t.is_worker() && t.session.is_some() && t.status == Status::Idle && focus.as_deref() != Some(id.as_str())
-            });
-            if proc.can_reap(limit, unattended, thread.is_some_and(Thread::busy)) {
-                kill_group(proc.pid);
-                return false;
-            }
-            true
-        });
-    }
-
     pub fn set_focus(&self, thread: Option<&str>) {
         let mut f = self.focus.lock().unwrap();
         if f.as_deref() != thread {
@@ -1096,35 +1084,6 @@ impl Core {
             return Err("its saved commit could not be recorded".into());
         }
         crate::git::remove_saved_worktree(&repo, &path)
-    }
-
-    pub(crate) fn kill_agent(&self, thread: &str) {
-        let claude = self.claude.lock().unwrap().remove(thread).map(|p| p.pid);
-        let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(thread).map(|p| p.pid);
-        claude.into_iter().chain(agy).for_each(kill_group);
-    }
-
-    fn agent_pids(&self, threads: &[String]) -> Vec<u32> {
-        let claude = self.claude.lock().unwrap();
-        let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner());
-        threads.iter().flat_map(|id| claude.get(id).map(|p| p.pid).into_iter().chain(agy.get(id).map(|p| p.pid))).collect()
-    }
-
-    fn end_processes(&self, threads: &[String], mut pids: Vec<u32>) -> Result<(), String> {
-        pids.extend(threads.iter().flat_map(|id| {
-            let claude = self.claude.lock().unwrap().remove(id).map(|p| p.pid);
-            let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(id).map(|p| p.pid);
-            claude.into_iter().chain(agy)
-        }));
-        pids.iter().for_each(|&pid| kill_group(pid));
-        let deadline = Instant::now() + STOP_LIMIT;
-        while pids.iter().any(|&pid| group_alive(pid)) {
-            if Instant::now() > deadline {
-                return Err("its agent is still running".into());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(())
     }
 
     pub fn open_project(&self, path: &str) -> String {
@@ -1660,14 +1619,6 @@ impl Core {
         self.change_turns.lock().unwrap().get(&t.id).is_some_and(|w| w.turn == t.turn && w.ending)
     }
 
-    fn deliver(&self, provider: Provider, thread: &str, turn: u64, text: &str) -> Result<(), String> {
-        match provider {
-            Provider::Claude => claude::steer(self, thread, turn, text),
-            Provider::Codex => codex::steer(self, thread, turn, text),
-            Provider::Agy => crate::agy::steer(self, thread, turn, text),
-        }
-    }
-
     fn deliver_steer(self: &Arc<Self>, thread: &str, provider: Provider, turn: u64, item: &str, text: &str, slot: usize) {
         if self.deliver(provider, thread, turn, text).is_err() {
             let mut queued = false;
@@ -2030,13 +1981,7 @@ impl Core {
             }
             let fresh = provider != Provider::Codex && core.lock().thread(&id).is_some_and(State::starts_fresh_captain);
             let text = if fresh && !compact { core.with_journal(&id, text) } else { text };
-            let res = match provider {
-                Provider::Claude => claude::send(&core, &id, turn, &text, &images),
-                Provider::Codex if compact => codex::compact(&core, &id, turn),
-                Provider::Codex => codex::send(&core, &id, turn, &text, &images),
-                Provider::Agy => crate::agy::send(&core, &id, turn, &text, &images),
-            };
-            if let Err(e) = res {
+            if let Err(e) = core.send_turn(provider, &id, turn, &text, &images, compact) {
                 core.end_turn(&id, turn, TurnEnd::SendFailed(e));
             }
         });
@@ -2526,23 +2471,6 @@ impl Core {
         }
     }
 
-    pub(crate) fn expire_stop(self: &Arc<Self>, thread: &str, provider: Provider, turn: u64) {
-        if provider != Provider::Codex || !codex::retire_stalled_turn(self, thread, turn) {
-            self.end_turn(thread, turn, TurnEnd::StopTimedOut);
-        }
-    }
-
-    fn interrupt(self: &Arc<Self>, thread: &str, provider: Provider, turn: u64) {
-        match provider {
-            Provider::Claude => {
-                let (core, id) = (self.clone(), thread.to_string());
-                std::thread::spawn(move || claude::interrupt(&core, &id, turn));
-            }
-            Provider::Codex => codex::interrupt(self, thread, turn),
-            Provider::Agy => crate::agy::interrupt(self, thread, turn),
-        }
-    }
-
     pub fn rename(&self, thread: &str, title: &str) {
         let title = title.trim();
         if title.is_empty() {
@@ -2761,11 +2689,7 @@ impl Core {
                     let t = st.thread_mut_if(&id, Thread::busy)?;
                     finish_thread(t);
                     t.status = Status::Cancelled;
-                    let proc = match t.provider {
-                        Provider::Claude => self.claude.lock().unwrap().remove(&id).map(|p| p.pid),
-                        Provider::Agy => self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).map(|p| p.pid),
-                        Provider::Codex => None,
-                    };
+                    let proc = self.take_process(t.provider, &id);
                     self.save_thread(t);
                     Some((id, t.provider, t.turn, proc))
                 })
@@ -2840,14 +2764,8 @@ impl Core {
             self.log_event("approval", thread, json!({"how": how, "rule": rule}));
         }
         let applied = target.is_some();
-        match (target, asked) {
-            (Some((Provider::Claude, turn, req)), Some((qs, answers))) => claude::answer_question(self, thread, turn, &req, &qs, &answers),
-            (Some((Provider::Codex, _, req)), Some((qs, answers))) => codex::answer_question(&server.unwrap(), &req, &qs, &answers),
-            (Some((Provider::Agy, turn, req)), Some((qs, answers))) => crate::agy::answer_question(self, thread, turn, &req, &qs, &answers),
-            (Some((Provider::Claude, turn, req)), None) => claude::answer(self, thread, turn, &req, allow),
-            (Some((Provider::Codex, _, req)), None) => codex::answer(&server.unwrap(), &req, allow),
-            (Some((Provider::Agy, turn, req)), None) => crate::agy::answer(self, thread, turn, &req, allow),
-            (None, _) => {}
+        if let Some(target) = target {
+            self.send_answer(thread, target, asked, allow, server);
         }
         applied
     }
@@ -3014,11 +2932,7 @@ impl Core {
         self.update(|st| {
             let codex_reset = st.codex_limits.as_ref().filter(|l| l.used_percent >= 100.0).and_then(|l| l.resets_at);
             let t = st.thread(thread).filter(|t| t.active_turn(turn) && t.status != Status::Stopping && t.context.rebuilding == 0)?;
-            let reset = match t.provider {
-                Provider::Claude => claude::reset_at(why, now),
-                Provider::Agy => crate::agy::reset_at(why, now),
-                Provider::Codex => codex_reset,
-            };
+            let reset = provider::reset_at(t.provider, why, now, codex_reset);
             let mut retried = self.retried.lock().unwrap();
             let (tries, old) = retried.get(thread).filter(|r| r.turn == turn).map_or((0, String::new()), |r| (r.tries, r.notice.clone()));
             if !transient(why, reset.map(|at| at - now)) || tries >= RETRY_DELAYS.len() || self.compacting.lock().unwrap().get(thread) == Some(&turn) {
@@ -3265,32 +3179,8 @@ impl Core {
                     }
                     let next = settings.fallback_providers(from, &t.tried_providers).into_iter().find(|p| !(t.walled && *p == Provider::Agy)).expect("checked above");
                     let tier = t.tier.as_deref().unwrap_or(crate::mcp::DEFAULT_TIER);
-                    let (model, effort): (String, String) = if task_routing || t.is_worker() {
-                        match next {
-                            Provider::Claude => {
-                                let (m, e) = claude_for_tier(tier);
-                                (m.to_string(), e.to_string())
-                            }
-                            Provider::Codex => {
-                                let (m, e) = codex_for_tier(tier, &live, &listed);
-                                (m, e.to_string())
-                            }
-                            Provider::Agy => agy_for_tier(tier, &settings.agy, &agy_listed),
-                        }
-                    } else {
-                        let prefs = settings.prefs(next);
-                        let m = if !prefs.model.is_empty() {
-                            prefs.model.clone()
-                        } else {
-                            match next {
-                                Provider::Claude => "claude-opus-5-6".into(),
-                                Provider::Codex => listed.first().map(|(id, _)| id.clone()).unwrap_or_else(|| "default".into()),
-                                Provider::Agy => agy_listed.first().map(|(id, _)| id.clone()).unwrap_or_else(|| "gemini-helium".into()),
-                            }
-                        };
-                        let e = if !prefs.effort.is_empty() { prefs.effort.clone() } else { "high".into() };
-                        (m, e)
-                    };
+                    let listed = provider::Listed { codex_live: &live, codex: &listed, agy: &agy_listed };
+                    let (model, effort) = provider::fallback_model(next, task_routing || t.is_worker(), tier, &settings, listed);
                     let (task, images) = last_request(&t.items).map(|i| (i.text.clone(), i.attachments.clone())).unwrap_or_default();
                     t.handoff = Some(handoff(t, Some(&task)));
                     t.reset_context();
@@ -3309,14 +3199,7 @@ impl Core {
                     t.status = Status::Failed;
                     t.final_text = Some(truncate(&why, FINAL_CAP));
                     let now = unix_now();
-                    let reset = if !usage_spent(&why) {
-                        None
-                    } else if t.provider == Provider::Claude {
-                        // Claude's error only gives the reset to the minute.
-                        claude::reset_at(&why, now).map(|at| at + 60)
-                    } else {
-                        codex_reset.filter(|at| *at > now)
-                    };
+                    let reset = usage_spent(&why).then(|| provider::resume_at(t.provider, &why, now, codex_reset)).flatten();
                     if let Some(at) = reset
                         && !t.is_worker()
                         && !t.archived
@@ -3771,38 +3654,6 @@ pub(crate) fn next_local(now: i64, hour: i32, min: i32) -> i64 {
     }
     (tm.tm_mday, tm.tm_isdst) = (tm.tm_mday + 1, -1);
     unsafe { libc::mktime(&mut tm) as i64 }
-}
-
-fn agy_for_tier(tier: &str, prefs: &crate::state::ProviderPrefs, listed: &[(String, String)]) -> (String, String) {
-    let model = if prefs.model.is_empty() { crate::agy::model_for(tier, listed) } else { prefs.model.clone() };
-    let effort = if !prefs.effort.is_empty() {
-        prefs.effort.clone()
-    } else {
-        match tier {
-            "small" => "low".into(),
-            "large" => "high".into(),
-            _ => "medium".into(),
-        }
-    };
-    (model, effort)
-}
-
-fn claude_for_tier(tier: &str) -> (&'static str, &'static str) {
-    let (_, model, effort) = crate::mcp::route(tier, Some(Provider::Claude), "default")
-        .or_else(|_| crate::mcp::route(crate::mcp::DEFAULT_TIER, Some(Provider::Claude), "default"))
-        .expect("medium is a valid tier");
-    (model, effort)
-}
-
-/// Codex's model and effort for a delegation tier (the tier table and model picks of mcp.rs).
-/// `live` holds the server's small, mid and top picks; `listed` is the model list.
-fn codex_for_tier(tier: &str, live: &[String; 3], listed: &[(String, String)]) -> (String, &'static str) {
-    let pick = crate::mcp::codex_tier_index(tier)
-        .unwrap_or_else(|| crate::mcp::codex_tier_index(crate::mcp::DEFAULT_TIER).expect("medium is a valid tier"));
-    let (tier, _, _) = crate::mcp::CODEX_TIERS[pick];
-    let model = crate::mcp::tier_model(tier, live[pick].clone(), listed);
-    let (_, _, effort) = crate::mcp::route(tier, Some(Provider::Codex), &model).expect("known tier");
-    (model, effort)
 }
 
 /// `fox-1a2b` from the thread's animal name and id: a readable, unique branch name.
