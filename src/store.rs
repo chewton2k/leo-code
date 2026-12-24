@@ -44,11 +44,16 @@ impl WriteQueue {
         Arc::new(Self { inner: Mutex::new(VecDeque::new()), ready: Condvar::new(), closed: AtomicBool::new(false) })
     }
 
-    fn send(&self, job: Job) {
+    fn send(&self, mut job: Job) {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match &job {
-            Job::Write(path, ..) | Job::Remove(path) => {
-                q.retain(|j| !matches!(j, Job::Write(p, ..) | Job::Splice(p, ..) if p == path));
+        match &mut job {
+            Job::Write(path, _, durability) => {
+                if supersede(&mut q, path) {
+                    *durability = Durability::Full;
+                }
+            }
+            Job::Remove(path) => {
+                supersede(&mut q, path);
             }
             Job::Prune => {
                 q.retain(|j| !matches!(j, Job::Prune));
@@ -77,6 +82,20 @@ impl WriteQueue {
         }
         Some(batch)
     }
+}
+
+fn supersede(q: &mut VecDeque<Job>, path: &Path) -> bool {
+    let start = q.iter().rposition(|j| matches!(j, Job::Flush(_))).map_or(0, |i| i + 1);
+    let newer = q.split_off(start);
+    let mut full = false;
+    q.extend(newer.into_iter().filter(|j| match j {
+        Job::Write(p, _, durability) | Job::Splice(p, _, _, durability) if p == path => {
+            full |= *durability == Durability::Full;
+            false
+        }
+        _ => true,
+    }));
+    full
 }
 
 /// A full write supersedes earlier writes and splices for its file within the batch.
@@ -854,6 +873,23 @@ mod tests {
         let saved: State = serde_json::from_slice(&fs::read(store.dir.join("state.json")).unwrap()).unwrap();
         assert_eq!(saved.settings.max_procs, 3);
         assert!(!store.dir.join("state.json.bak").exists());
+    }
+
+    #[test]
+    fn a_newer_checkpoint_keeps_the_durability_of_the_save_it_replaces() {
+        let queue = WriteQueue::new();
+        let path = PathBuf::from("state.json");
+        let write = |bytes: &[u8], durability| queue.send(Job::Write(path.clone(), bytes.to_vec(), durability));
+        write(b"1", Durability::Full);
+        let (done, _wait) = mpsc::channel();
+        queue.send(Job::Flush(done));
+        write(b"2", Durability::Ordered);
+        assert_eq!(queue.inner.lock().unwrap().len(), 3, "the save a flush waits for stays ahead of it");
+        write(b"3", Durability::Full);
+        write(b"4", Durability::Ordered);
+        let q = queue.inner.lock().unwrap();
+        assert_eq!(q.len(), 3);
+        assert!(matches!(q.back(), Some(Job::Write(_, bytes, Durability::Full)) if bytes == b"4"));
     }
 
     #[test]
