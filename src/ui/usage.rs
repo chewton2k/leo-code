@@ -138,33 +138,57 @@ pub(super) fn graph(ui: &mut Ui, chart: &mut Chart, samples: &[Sample], now: i64
 }
 
 fn plot(ui: &mut Ui, metric: Metric, columns: &[Option<f32>], span: i64) {
-    const BLOCK: f32 = 4.0;
-    const ROWS: f32 = 12.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), BLOCK * ROWS), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 72.0), Sense::hover());
     let title = metric.title();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{title} over the last {}", ago(span))));
-    for level in [rect.top(), rect.center().y] {
-        ui.painter().hline(rect.x_range(), level, Stroke::new(1.0, p().line));
+    let area = egui::Rect::from_min_max(rect.min + egui::vec2(4.0, 8.0), rect.max - egui::vec2(38.0, 8.0));
+    let count = columns.len();
+    let place = |column: usize, percent: f32| {
+        let along = if count < 2 { 1.0 } else { column as f32 / (count - 1) as f32 };
+        egui::pos2(area.left() + area.width() * along, area.bottom() - area.height() * percent.clamp(0.0, 100.0) / 100.0)
+    };
+    for percent in [0.0, 50.0, 100.0] {
+        let level = place(0, percent).y;
+        ui.painter().hline(rect.left()..=area.right() + 4.0, level, Stroke::new(1.0, p().line));
+        ui.painter().text(egui::pos2(rect.right(), level), egui::Align2::RIGHT_CENTER, format!("{percent:.0}%"), medium(SMALL), p().faint);
     }
-    let gap = if columns.len() > 32 { 1.5 } else { 2.0 };
-    let step = (rect.width() + gap) / columns.len() as f32;
-    for (column, value) in columns.iter().enumerate() {
-        let blocks = value.map_or(1.0, |percent| (percent / 100.0 * ROWS).ceil().clamp(1.0, ROWS));
-        let color = value.map_or(p().line, |percent| usage_color(f64::from(percent), p().link));
-        let left = rect.left() + column as f32 * step;
-        for block in 0..blocks as usize {
-            let bottom = rect.bottom() - block as f32 * BLOCK;
-            let pixel = egui::Rect::from_min_max(egui::pos2(left, bottom - BLOCK + 1.0), egui::pos2(left + step - gap, bottom));
-            ui.painter().rect_filled(pixel, 0, color);
+    let Some(latest) = columns.iter().rev().find_map(|value| *value) else { return };
+    let color = usage_color(f64::from(latest), p().link);
+    let mut start = 0;
+    for run in columns.split(Option::is_none) {
+        let mut points: Vec<_> = run.iter().flatten().enumerate().map(|(i, percent)| place(start + i, *percent)).collect();
+        start += run.len() + 1;
+        if count == 1 && let Some(end) = points.first().copied() {
+            points.insert(0, egui::pos2(area.left(), end.y));
         }
+        let mut fill = egui::Mesh::default();
+        for point in &points {
+            fill.colored_vertex(*point, color.gamma_multiply(0.32));
+            fill.colored_vertex(egui::pos2(point.x, area.bottom()), color.gamma_multiply(0.03));
+        }
+        for i in 0..points.len().saturating_sub(1) as u32 {
+            fill.add_triangle(i * 2, i * 2 + 1, i * 2 + 2);
+            fill.add_triangle(i * 2 + 1, i * 2 + 3, i * 2 + 2);
+        }
+        ui.painter().add(egui::Shape::mesh(fill));
+        ui.painter().line(points, Stroke::new(2.0, color));
     }
+    let marker = |at: egui::Pos2| {
+        ui.painter().circle(at, 3.5, color, Stroke::new(1.5, p().page));
+    };
     let hovered = response.hover_pos().and_then(|at| {
-        let column = ((at.x - rect.left()) / step) as usize;
-        let seconds = span * (columns.len().checked_sub(column + 1)?) as i64 / columns.len() as i64;
-        columns.get(column).copied().flatten().map(|percent| format!("{percent:.0}%, {}", ago(seconds)))
+        let along = ((at.x - area.left()) / area.width()).clamp(0.0, 1.0);
+        let column = (along * count.saturating_sub(1) as f32).round() as usize;
+        columns.get(column).copied().flatten().map(|percent| (column, percent))
     });
-    if let Some(text) = hovered {
-        response.on_hover_text_at_pointer(text);
+    if let Some((column, percent)) = hovered {
+        let at = place(column, percent);
+        ui.painter().vline(at.x, rect.y_range(), Stroke::new(1.0, p().muted));
+        marker(at);
+        let seconds = span * (count - column - 1) as i64 / count as i64;
+        response.on_hover_text_at_pointer(format!("{percent:.0}%, {}", ago(seconds)));
+    } else if let Some(column) = columns.iter().rposition(Option::is_some) {
+        marker(place(column, latest));
     }
 }
 
