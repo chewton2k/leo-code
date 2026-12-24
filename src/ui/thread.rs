@@ -923,7 +923,7 @@ impl App {
                         }
                     });
                     ui.data_mut(|d| d.insert_temp(rect_id, message.response.rect));
-                    let mut quote = false;
+                    let (mut quote, mut fork) = (false, false);
                     area_menu(ui, rect_id.with("menu"), message.response.rect, |ui| {
                         if ui.button("Copy message").clicked() {
                             ui.ctx().copy_text(item.text.clone());
@@ -933,7 +933,15 @@ impl App {
                             quote = true;
                             ui.close();
                         }
+                        if !t.is_worker() && ui.add_enabled(!t.worktree_pending, egui::Button::new("Fork from here")).clicked() {
+                            fork = true;
+                            ui.close();
+                        }
                     });
+                    if fork && let Some(id) = self.core.fork(&t.id, &item.id) {
+                        self.thread = Some(id);
+                        self.sync_draft();
+                    }
                     if quote {
                         self.quote(ui.ctx(), &item.text);
                     }
@@ -991,6 +999,13 @@ impl App {
                             ui.ctx().copy_text(item.text.clone());
                         }
                     });
+                }
+                Kind::Notice if item.text == crate::core::REWOUND => {
+                    let ink = arrive(ui, item, p().muted, old);
+                    ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
+                    if item.snapshot.is_some() && !t.busy() {
+                        ui.horizontal(|ui| self.user_actions(ui, t, item, true));
+                    }
                 }
                 Kind::Notice => {
                     let ink = arrive(ui, item, p().muted, old);
@@ -1064,7 +1079,10 @@ impl App {
         let ask_id = ui.make_persistent_id(("undo-ask", &item.id));
         let now = ui.input(|i| i.time);
         let mut ask = ui.data(|d| d.get_temp::<UndoAsk>(ask_id)).filter(|(_, at)| at.is_none_or(|at| now - at < 8.0));
-        if !hovered && ask.is_none() {
+        let rewind_id = ui.make_persistent_id(("rewind-ask", &item.id));
+        let rewinding = ui.data(|d| d.get_temp::<f64>(rewind_id)).filter(|at| now - at < 8.0);
+        let mine = item.kind == Kind::User;
+        if !hovered && ask.is_none() && rewinding.is_none() {
             return;
         }
         let button = |text: &str| egui::Button::new(RichText::new(text).font(mono(12.0)).color(p().muted)).frame(false);
@@ -1086,7 +1104,8 @@ impl App {
             let label = match (&ask, &counted) {
                 (Some(_), Some(Ok(n))) => format!("Confirm undo · {n} file{}", if *n == 1 { "" } else { "s" }),
                 (Some(_), _) => "Counting files…".to_string(),
-                (None, _) => "Undo to here".to_string(),
+                (None, _) if mine => "Undo to here".to_string(),
+                (None, _) => "Restore files too".to_string(),
             };
             let undo = if matches!(counted, Some(Ok(_))) {
                 ui.add(egui::Button::new(RichText::new(label).color(p().danger)))
@@ -1101,7 +1120,9 @@ impl App {
                 match (&ask, &counted) {
                     (Some(_), Some(Ok(_))) => {
                         ui.data_mut(|d| d.remove_temp::<UndoAsk>(ask_id));
-                        self.recall(&item.text);
+                        if mine {
+                            self.recall(&item.text);
+                        }
                         std::thread::spawn(move || core.undo(&thread, &id));
                     }
                     (Some(_), _) => {}
@@ -1115,12 +1136,37 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_secs_f64((8.0 - (now - at)).max(0.0)));
             }
         }
+        if !mine {
+            return;
+        }
         if ui.add_enabled(!t.worktree_pending, button("Fork")).on_disabled_hover_text("Waiting for the worktree").clicked()
             && let Some(id) = self.core.fork(&t.id, &item.id)
         {
             self.thread = Some(id);
             self.sync_draft();
             self.recall(&item.text);
+        }
+        let label = if rewinding.is_some() { "Confirm rewind, drops what follows" } else { "Rewind" };
+        let color = if rewinding.is_some() { p().danger } else { p().muted };
+        let rewind = ui
+            .add_enabled(!t.worktree_pending, egui::Button::new(RichText::new(label).font(mono(12.0)).color(color)).frame(false))
+            .on_hover_text("Remove this message and everything after it from this thread. Files stay as they are.");
+        if ui.is_rect_visible(rewind.rect) {
+            self.hot.insert(if rewinding.is_some() { "confirm-rewind" } else { "rewind" }, rewind.rect);
+        }
+        if rewind.clicked() {
+            if rewinding.is_none() {
+                ui.data_mut(|d| d.insert_temp(rewind_id, now));
+            } else if let Some((text, images)) = self.core.rewind(&t.id, &item.id) {
+                ui.data_mut(|d| d.remove_temp::<f64>(rewind_id));
+                self.recall(&text);
+                for path in images {
+                    composer::add_image(&t.id, PathBuf::from(path));
+                }
+            }
+        }
+        if let Some(at) = rewinding {
+            ui.ctx().request_repaint_after(Duration::from_secs_f64((8.0 - (now - at)).max(0.0)));
         }
     }
 
@@ -2531,6 +2577,52 @@ mod tests {
         }
         step(&mut app, Some(true), 1, 2.0);
         assert_eq!(step(&mut app, Some(true), 1, 0.0).0.as_ref(), Some(&asks[1]), "a second press before the scroll settles still advances");
+    }
+
+    #[test]
+    fn rewinding_takes_two_clicks_and_hands_the_message_back() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        app.core.edit(&id, |t| {
+            t.items.push(Item::new(Kind::User, "try the other way"));
+            t.items.push(Item::new(Kind::Assistant, "done"));
+        });
+        app.open_thread(project, id.clone());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events| {
+            time += 0.1;
+            let input = egui::RawInput { time: Some(time), events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+            });
+        };
+        let click = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        let message = app.core.lock().thread(&id).unwrap().items[0].id.clone();
+        let count = |app: &App| app.core.lock().thread(&id).unwrap().items.len();
+        for (spot, left) in [("rewind", 2), ("confirm-rewind", 1)] {
+            for y in (40..300).step_by(6) {
+                frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(600.0, y as f32))]);
+                if app.hot.contains_key(spot) {
+                    break;
+                }
+            }
+            let pos = app.hot.get(spot).unwrap_or_else(|| panic!("no {spot} for {message}")).center();
+            frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            frame(&mut app, vec![click(pos, true)]);
+            frame(&mut app, vec![click(pos, false)]);
+            frame(&mut app, vec![]);
+            assert_eq!(count(&app), left, "after {spot}");
+        }
+        assert_eq!(app.draft, "try the other way");
     }
 
     #[test]

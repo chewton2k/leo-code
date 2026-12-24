@@ -63,6 +63,7 @@ pub(crate) const STEER_DETAIL: &str = "steer";
 pub(crate) const AUTO_DETAIL: &str = "auto";
 /// Start of the notice an undo leaves; the last such notice carries the Redo button.
 pub(crate) const UNDONE: &str = "Files restored to before this message";
+pub(crate) const REWOUND: &str = "Rewound: the agent starts again from here. Files are unchanged.";
 
 pub(crate) const CHIEF_PREFIX: &str = "[leo] From your chief captain";
 
@@ -2151,8 +2152,10 @@ impl Core {
         match self.restore_thread_worktree(thread).and_then(|()| self.undo_target(thread, item)).and_then(|(dir, snap)| crate::git::restore(&dir, &snap, thread)) {
             Ok((n, root, saved)) => {
                 let _ = crate::git::forget_brought(&root, thread);
+                let rewound = self.lock().thread(thread).is_some_and(|t| t.items.iter().any(|i| i.id == item && i.text == REWOUND));
+                let remembers = if rewound { "" } else { " The agent still remembers later turns." };
                 let mut notice = Item::new(Kind::Notice, format!(
-                    "{UNDONE} ({n} files). The agent still remembers later turns. To recover the previous files: git -C \"{root}\" restore --source={saved} -- ."
+                    "{UNDONE} ({n} files).{remembers} To recover the previous files: git -C \"{root}\" restore --source={saved} -- ."
                 ));
                 if let Ok(expected) = crate::git::snapshot(&root, Duration::from_secs(10)) {
                     notice.detail = expected;
@@ -2231,7 +2234,8 @@ impl Core {
             }
             let mut before = t.clone();
             if let Some(item) = upto {
-                before.items.truncate(t.items.iter().position(|i| i.id == item)?);
+                let at = t.items.iter().position(|i| i.id == item)?;
+                before.items.truncate(at + usize::from(t.items[at].kind != Kind::User));
                 // Later messages and edits are not part of the conversation up to here.
                 (before.queue, before.touched_paths) = (vec![], vec![]);
             }
@@ -2248,9 +2252,37 @@ impl Core {
         Some(id)
     }
 
-    /// A new thread that continues from before person's message `item`; returns its id.
+    /// A new thread that continues from before person's message `item`, or from after a reply; returns its id.
     pub fn fork(&self, thread: &str, item: &str) -> Option<String> {
         self.branch(thread, Some(item), |_| {})
+    }
+
+    pub fn rewind(&self, thread: &str, item: &str) -> Option<(String, Vec<String>)> {
+        self.ensure_loaded(thread);
+        self.update(|st| {
+            if st.descendants(thread).iter().filter_map(|id| st.thread(id)).any(|c| c.busy()) {
+                return None;
+            }
+            let t = st.thread_mut_if(thread, |t| t.loaded && !t.busy() && !t.worktree_pending && t.parent.is_none())?;
+            let at = t.items.iter().position(|i| i.id == item && i.kind == Kind::User)?;
+            let removed = t.items.split_off(at).swap_remove(0);
+            self.cancel_measure(t);
+            (t.harness.goal, t.harness.pokes) = (None, 0);
+            let said = t.items.iter().any(|i| matches!(i.kind, Kind::User | Kind::Assistant));
+            t.handoff = said.then(|| handoff(t, None));
+            (t.session, t.resume_at, t.resume_text) = (None, None, None);
+            (t.status, t.last_turn_stopped) = (Status::Idle, false);
+            t.reset_context();
+            let mut notice = Item::new(Kind::Notice, REWOUND);
+            notice.snapshot = removed.snapshot;
+            t.items.push(notice);
+            if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
+                kill_group(proc.pid);
+            }
+            self.save_thread(t);
+            self.store.save_meta(st);
+            Some((removed.text, removed.attachments))
+        })
     }
 
     /// `/leo:btw <question>`: a read-only top-level thread with this thread's context; returns its id.
@@ -5825,6 +5857,44 @@ pub(crate) mod tests {
         assert_eq!(core.unqueue(&id, 0, "oops", &png), Some(("oops".into(), vec!["/tmp/a.png".into()])));
         assert_eq!(core.unqueue(&id, 0, "oops", &png), None);
         assert!(core.lock().thread(&id).unwrap().queue.is_empty());
+    }
+
+    #[test]
+    fn a_fork_from_a_reply_keeps_it_and_a_rewind_drops_from_your_message_down() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            for (kind, text) in [(Kind::User, "first ask"), (Kind::Assistant, "first answer"), (Kind::User, "second ask"), (Kind::Assistant, "second answer")] {
+                t.items.push(Item::new(kind, text));
+            }
+            t.items[2].snapshot = Some("abc@".into());
+            t.items[2].attachments = vec!["/tmp/a.png".into()];
+            t.session = Some("s".into());
+        });
+        let ids: Vec<String> = core.lock().thread(&id).unwrap().items.iter().map(|i| i.id.clone()).collect();
+        let fork = core.fork(&id, &ids[1]).unwrap();
+        let carried = core.lock().thread(&fork).unwrap().handoff.clone().unwrap();
+        assert!(carried.contains("first ask") && carried.contains("first answer") && !carried.contains("second"), "{carried}");
+
+        core.edit(&id, |t| t.status = Status::Running);
+        assert_eq!(core.rewind(&id, &ids[2]), None, "a running turn is left alone");
+        core.edit(&id, |t| t.status = Status::Failed);
+        assert_eq!(core.rewind(&id, &ids[1]), None, "only your own message");
+        assert_eq!(core.rewind(&id, &ids[2]), Some(("second ask".into(), vec!["/tmp/a.png".into()])));
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            let texts: Vec<&str> = t.items.iter().map(|i| i.text.as_str()).collect();
+            assert_eq!(texts, ["first ask", "first answer", REWOUND]);
+            assert_eq!(t.items[2].snapshot.as_deref(), Some("abc@"), "files can still be put back");
+            assert_eq!((t.session.as_deref(), t.status), (None, Status::Idle));
+            let carried = t.handoff.as_ref().unwrap();
+            assert!(carried.contains("first answer") && !carried.contains("second"), "{carried}");
+        }
+        core.store.flush();
+        assert_eq!(core.store.read_items(&id).len(), 3, "the shorter transcript is on disk");
+        core.rewind(&id, &ids[0]).unwrap();
+        assert_eq!(core.lock().thread(&id).unwrap().handoff, None, "nothing is left to carry");
     }
 
     #[test]
