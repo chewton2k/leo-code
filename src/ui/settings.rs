@@ -833,26 +833,72 @@ impl App {
         ui.add_space(20.0);
         ui.add(text_field(egui::TextEdit::singleline(&mut query)).hint_text("Search shortcuts").desired_width(f32::INFINITY));
         let needle = query.trim().to_lowercase();
-        let shown: Vec<_> = SHORTCUTS.iter().filter(|(keys, what)| what.to_lowercase().contains(&needle) || keys.to_lowercase().contains(&needle)).collect();
         ui.data_mut(|d| d.insert_temp(id, query));
+        ui.add_space(10.0);
+        let note = match (&self.rebind_refused, self.recording) {
+            (Some(why), _) => RichText::new(why).color(p().warn),
+            (None, Some(_)) => RichText::new("Press the new shortcut, or esc to cancel.").color(p().agent),
+            (None, None) => RichText::new("Click a shortcut to change it.").color(p().faint),
+        };
+        ui.label(note);
+        let shown: Vec<_> = SHORTCUTS
+            .iter()
+            .map(|(bound, what)| match bound {
+                Bound::Fixed(keys) => (None, keys.to_string(), *what),
+                Bound::Set(action, ..) => (Some(*action), self.keys.label(*action), *what),
+            })
+            .filter(|(_, keys, what)| what.to_lowercase().contains(&needle) || keys.to_lowercase().contains(&needle))
+            .collect();
         section(ui, "", |ui| {
             if shown.is_empty() {
                 ui.add_space(10.0);
                 ui.label(RichText::new("No matching shortcuts").color(p().faint));
                 ui.add_space(10.0);
             }
-            for (i, &&(keys, what)) in shown.iter().enumerate() {
+            for (i, (action, keys, what)) in shown.iter().enumerate() {
                 if i > 0 {
                     let r = ui.cursor();
                     ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
                 }
                 ui.horizontal(|ui| {
                     ui.set_min_height(40.0);
-                    ui.label(RichText::new(what).color(p().text));
+                    ui.label(RichText::new(*what).color(p().text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        for cap in keycaps(keys).into_iter().rev() {
-                            keycap(ui, cap);
+                        let caps = |ui: &mut Ui| {
+                            for cap in keycaps(keys).into_iter().rev() {
+                                keycap(ui, cap);
+                            }
+                        };
+                        let Some(action) = *action else {
+                            caps(ui);
+                            return;
+                        };
+                        let waiting = self.recording == Some(action);
+                        let target = ui.scope_builder(egui::UiBuilder::new().id_salt(("rebind", action)).sense(Sense::click()), |ui| {
+                            if waiting {
+                                keycap(ui, "Press keys");
+                            } else {
+                                caps(ui);
+                            }
+                        });
+                        let target = target.response.on_hover_text("Change this shortcut").on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if action == Action::NewThread {
+                            self.hot.insert("rebind-new-thread", target.rect);
+                        }
+                        if target.clicked() {
+                            self.recording = (!waiting).then_some(action);
+                            self.rebind_refused = None;
+                        }
+                        if self.keys.changed(action) {
+                            ui.add_space(8.0);
+                            let reset = ui.add(egui::Button::new(tag("Reset")));
+                            if action == Action::NewThread {
+                                self.hot.insert("reset-new-thread", reset.rect);
+                            }
+                            if reset.clicked() {
+                                self.rebind(action, Keys::default_chord(action));
+                            }
                         }
                     });
                 });
@@ -904,7 +950,7 @@ impl App {
         let screen = ctx.content_rect().size();
         let size = egui::vec2((screen.x - 48.0).min(1080.0), (screen.y - 64.0).min(760.0));
         let frame = Frame::new().fill(p().page).stroke(Stroke::new(1.0, p().line)).shadow(lift()).corner_radius(16);
-        let close = ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Comma)));
+        let close = self.keys.consume(ctx, Action::Settings);
         let modal = egui::Modal::new(egui::Id::new("settings")).frame(frame).show(ctx, |ui| {
             if !self.settings_search.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
                 self.settings_search.clear();

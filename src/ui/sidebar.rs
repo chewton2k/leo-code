@@ -196,7 +196,8 @@ impl App {
         let color = if r.hovered() { p().text } else { p().muted };
         ui.put(rect, egui::Label::new(ico(icon::SIDEBAR_SIMPLE).color(color)).selectable(false));
         self.hot.insert("sidebar-toggle", rect);
-        if r.on_hover_text(if self.sidebar_hidden { "Show sidebar ⌘B" } else { "Hide sidebar ⌘B" }).clicked() {
+        let verb = if self.sidebar_hidden { "Show" } else { "Hide" };
+        if r.on_hover_text(format!("{verb} sidebar {}", self.keys.label(Action::Sidebar))).clicked() {
             self.sidebar_hidden = !self.sidebar_hidden;
         }
     }
@@ -230,7 +231,7 @@ impl App {
                 if row(ui, "New thread", false, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
                     ui.label(RichText::new("New thread").color(p().muted));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⌘N"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, &self.keys.label(Action::NewThread)));
                 })
                 .clicked()
                 {
@@ -246,7 +247,7 @@ impl App {
                         }
                         None => {
                             ui.label(RichText::new("Open project").color(p().muted));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⌘O"));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, &self.keys.label(Action::OpenProject)));
                         }
                     }
                 })
@@ -265,7 +266,7 @@ impl App {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(if live_agents > 0 { p().agent } else { p().faint })));
                     ui.label(RichText::new("Agents").color(if on_agents { p().text } else { p().muted }));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        keycap(ui, "⇧⌘A");
+                        keycap(ui, &self.keys.label(Action::Agents));
                         if live_agents > 0 {
                             let badge = if waiting_agents > 0 { format!("{waiting_agents}!") } else { live_agents.to_string() };
                             ui.label(RichText::new(badge).font(medium(11.5)).color(p().agent));
@@ -413,7 +414,7 @@ impl App {
                 if row(ui, "Settings", self.show_settings, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::GEAR_SIX).color(p().faint)));
                     ui.label(RichText::new("Settings").color(p().muted));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, "⌘,"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, &self.keys.label(Action::Settings)));
                 })
                 .clicked()
                 {

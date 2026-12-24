@@ -359,7 +359,8 @@ impl App {
             let width = |text: &str, font: egui::FontId| ui.painter().layout_no_wrap(text.into(), font, p().faint).size().x;
             let sep = ui.spacing().item_spacing.x;
             let total = width("⌘↵", mono(12.0)) + 8.0 + sep + width("to send", word.clone());
-            let hints = [("⌘P", "File"), ("⇧⌘O", "Symbol"), ("⌘D", "Changes & Code"), ("⌘K", "Commands")];
+            let hints = [(Action::Files, "File"), (Action::Symbols, "Symbol"), (Action::Changes, "Changes & Code"), (Action::Palette, "Commands")]
+                .map(|(action, label)| (self.keys.label(action), label));
             let row_w: f32 = hints
                 .iter()
                 .map(|(k, l)| width(k, mono(12.0)) + 12.0 + sep + width(l, word.clone()))
@@ -416,7 +417,7 @@ impl App {
                         self.overview_button(ui);
                     }
                     if self.details {
-                        ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text("⌃O to turn off");
+                        ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text(format!("{} to turn off", self.keys.label(Action::Details)));
                     }
                     if t.is_some_and(|t| t.scout && t.parent.is_none()) {
                         ui.add(egui::Label::new(tag("Read only")).truncate()).on_hover_text("A side question: this thread cannot change files");
@@ -1528,7 +1529,7 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if several {
                                 ui.label(RichText::new("next waiting").size(12.0).color(p().faint));
-                                keycap(ui, "⌘J");
+                                keycap(ui, &self.keys.label(Action::Waiting));
                             } else {
                                 ui.label(RichText::new("Esc stops the turn").size(12.0).color(p().faint));
                             }

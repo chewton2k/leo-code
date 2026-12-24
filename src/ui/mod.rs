@@ -18,6 +18,7 @@ mod compare;
 mod composer;
 mod details;
 mod history;
+mod keys;
 mod import;
 mod media;
 mod palette;
@@ -33,34 +34,10 @@ mod toast;
 mod usage;
 mod widgets;
 
+use keys::{Action, Bound, Keys, SHORTCUTS};
 use settings::*;
 use toast::{Toast, ToastAction};
 pub use widgets::*;
-
-pub(super) const SHORTCUTS: &[(&str, &str)] = &[
-    ("⌘N", "New thread"),
-    ("⌘O", "Open project"),
-    ("⌘↵", "Send, or send now while the agent works"),
-    ("esc", "Close overlay or settings, or stop the running turn"),
-    ("⌘J", "Next agent waiting for you"),
-    ("⌘D", "Changes"),
-    ("⌃`", "Terminal"),
-    ("⌘,", "Settings"),
-    ("⌘K", "Command palette"),
-    ("⌘T", "Switch thread"),
-    ("⌘P", "Add a file to the draft"),
-    ("⇧⌘O", "Add a symbol to the draft"),
-    ("⇧⌘A", "Agents overview"),
-    ("⌘Q", "Hold or press twice to quit"),
-    ("⌘B", "Toggle sidebar"),
-    ("⌘F", "Filter threads and projects"),
-    ("⇧⌘F", "Find in this thread"),
-    ("⌥⌘↑ / ⌥⌘↓", "Previous or next message of yours"),
-    ("Ctrl+Tab", "Next thread"),
-    ("Ctrl+Shift+Tab", "Previous thread"),
-    ("⌘/", "Toggle shortcuts"),
-    ("⌃O", "Details: show thinking and tool output"),
-];
 
 type Job<T> = Arc<Mutex<Option<T>>>;
 type GitJob = (String, egui::Id, Option<String>, Job<Result<String, String>>);
@@ -213,6 +190,10 @@ pub struct App {
     /// Screen rects of buttons the scripted driver can click, refreshed every frame.
     hot: std::collections::HashMap<&'static str, egui::Rect>,
     diag: Diag,
+    keys: Keys,
+    /// The shortcut Settings is waiting to hear a new key for.
+    recording: Option<Action>,
+    rebind_refused: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -294,6 +275,9 @@ impl App {
         let seen_turn = st.threads.iter().map(|t| (t.id.clone(), t.turn)).collect();
         drop(st);
         let mut app = App {
+            keys: Keys::new(&settings.shortcuts),
+            recording: None,
+            rebind_refused: None,
             core,
             _lock: lock,
             draft_owner: thread.clone().or_else(|| project.clone()),
@@ -580,26 +564,31 @@ impl App {
     fn shortcuts(&mut self, ui: &Ui) -> bool {
         use egui::{KeyboardShortcut as K, Modifiers as M};
         let ctx = ui.ctx();
+        if let Some(action) = self.recording.filter(|_| self.show_settings) {
+            self.record_shortcut(ctx, action);
+            return false;
+        }
+        self.recording = None;
         if ctx.memory(|m| m.top_modal_layer().is_some()) {
             return false;
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::Slash))) {
+        if self.keys.consume(ctx, Action::Shortcuts) {
             self.show_shortcuts = !self.show_shortcuts;
             return false;
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::A))) {
+        if self.keys.consume(ctx, Action::Agents) {
             self.show_shortcuts = false;
             self.palette = None;
             self.toggle_agents();
             return false;
         }
-        for (mods, key, mode) in [
-            (M::COMMAND, Key::K, palette::Mode::Commands),
-            (M::COMMAND, Key::T, palette::Mode::Threads),
-            (M::COMMAND, Key::P, palette::Mode::Files),
-            (M::COMMAND | M::SHIFT, Key::O, palette::Mode::Symbols),
+        for (action, mode) in [
+            (Action::Palette, palette::Mode::Commands),
+            (Action::Threads, palette::Mode::Threads),
+            (Action::Files, palette::Mode::Files),
+            (Action::Symbols, palette::Mode::Symbols),
         ] {
-            if ctx.input_mut(|i| i.consume_shortcut(&K::new(mods, key))) {
+            if self.keys.consume(ctx, action) {
                 self.show_shortcuts = false;
                 self.palette = self.palette.as_ref().is_none_or(|p| p.mode != mode).then(|| palette::Palette::new(mode));
                 return false;
@@ -620,14 +609,13 @@ impl App {
             }
             return false;
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::B))) {
+        if self.keys.consume(ctx, Action::Sidebar) {
             self.sidebar_hidden = !self.sidebar_hidden;
         }
-        // Before ⌘F, which also matches while Shift is held.
-        if !self.show_settings && !self.page_open() && self.thread.is_some() && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::F))) {
+        if !self.show_settings && !self.page_open() && self.thread.is_some() && self.keys.consume(ctx, Action::Find) {
             self.find.get_or_insert_with(Default::default).focused = false;
         }
-        if !self.show_settings && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::F))) {
+        if !self.show_settings && self.keys.consume(ctx, Action::Filter) {
             if self.show_changes && !self.page_open() && self.editor.tab == changes::RightTab::Code && self.editor.open_path.is_some() {
                 self.editor.open_find();
             } else {
@@ -636,8 +624,8 @@ impl App {
             }
         }
         if !self.show_settings && !self.page_open() {
-            for (key, back) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
-                if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND | M::ALT, key))) {
+            for (action, back) in [(Action::PrevPrompt, true), (Action::NextPrompt, false)] {
+                if self.keys.consume(ctx, action) {
                     self.prompt_step = Some(back);
                 }
             }
@@ -648,8 +636,7 @@ impl App {
             self.cycle_thread(ui, false);
         }
         let terminal_focused = !self.page_open() && self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
-        let settings = ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::Comma)));
-        if settings {
+        if self.keys.consume(ctx, Action::Settings) {
             self.toggle_settings();
         }
         // Outside the input lock: reading the frame number takes the context lock again.
@@ -661,13 +648,10 @@ impl App {
             || (!self.page_open() && self.find.is_some())
             || self.compare.as_ref().is_some_and(compare::Compare::dialog_open)
             || self.escape_text_edit.is_some();
-        let (n, o, d, j, tick, enter, esc) = ctx.input_mut(|i| {
+        let [n, o, d, j, tick] = [Action::NewThread, Action::OpenProject, Action::Changes, Action::Waiting, Action::Terminal]
+            .map(|action| self.keys.consume(ctx, action));
+        let (enter, esc) = ctx.input_mut(|i| {
             (
-                i.consume_shortcut(&K::new(M::COMMAND, Key::N)),
-                i.consume_shortcut(&K::new(M::COMMAND, Key::O)),
-                i.consume_shortcut(&K::new(M::COMMAND, Key::D)),
-                i.consume_shortcut(&K::new(M::COMMAND, Key::J)),
-                i.consume_shortcut(&K::new(M::CTRL, Key::Backtick)),
                 i.consume_shortcut(&K::new(M::COMMAND, Key::Enter)),
                 !escape_taken && (self.show_settings || !terminal_focused)
                     && i.events.iter().any(first_escape) && i.consume_key(M::NONE, Key::Escape),
@@ -689,7 +673,7 @@ impl App {
             self.toggle_terminal();
         }
         // The terminal gets its own ⌃O.
-        if !terminal_focused && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::CTRL, Key::O))) {
+        if !terminal_focused && self.keys.consume(ctx, Action::Details) {
             self.details = !self.details;
         }
         if enter && !self.page_open() && !self.show_settings && !terminal_focused
@@ -774,6 +758,43 @@ impl App {
         self.show_agents = false;
     }
 
+    fn record_shortcut(&mut self, ctx: &egui::Context, action: Action) {
+        let pressed = ctx.input_mut(|i| {
+            let pressed = i.events.iter().find_map(|event| match event {
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
+                _ => None,
+            });
+            i.events.retain(|event| {
+                !matches!(event, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))
+            });
+            pressed
+        });
+        match pressed {
+            Some((Key::Escape, modifiers)) if !modifiers.any() => {
+                self.recording = None;
+                self.rebind_refused = None;
+            }
+            Some((key, modifiers)) => self.rebind(action, keys::chord(modifiers, key)),
+            None => {}
+        }
+    }
+
+    fn rebind(&mut self, action: Action, wanted: egui::KeyboardShortcut) {
+        self.rebind_refused = self.keys.refusal(action, wanted);
+        if self.rebind_refused.is_some() {
+            return;
+        }
+        let mut settings = self.core.lock().settings.clone();
+        if wanted == Keys::default_chord(action) {
+            settings.shortcuts.remove(&format!("{action:?}"));
+        } else {
+            settings.shortcuts.insert(format!("{action:?}"), keys::write(wanted));
+        }
+        self.keys = Keys::new(&settings.shortcuts);
+        self.core.save_settings(settings);
+        self.recording = None;
+    }
+
     fn shortcuts_overlay(&mut self, ctx: &egui::Context) {
         let scrim_rect = ctx.content_rect();
         let scrim = egui::Area::new(egui::Id::new("shortcuts-scrim"))
@@ -811,9 +832,12 @@ impl App {
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             egui::Grid::new("shortcut-keys").spacing([16.0, 6.0]).show(ui, |ui| {
-                                for &(keys, description) in SHORTCUTS {
-                                    keycap(ui, keys);
-                                    ui.label(RichText::new(description).color(p().text));
+                                for (bound, description) in SHORTCUTS {
+                                    match bound {
+                                        Bound::Fixed(keys) => keycap(ui, keys),
+                                        Bound::Set(action, ..) => keycap(ui, &self.keys.label(*action)),
+                                    };
+                                    ui.label(RichText::new(*description).color(p().text));
                                     ui.end_row();
                                 }
                             });
@@ -1389,6 +1413,36 @@ mod tests {
     }
 
     #[test]
+    fn a_shortcut_recorded_in_settings_is_saved_and_takes_over() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        let press = |app: &mut App, key, modifiers| {
+            let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            let _ = ctx.run_ui(egui::RawInput { events: vec![event], ..Default::default() }, |ui| {
+                app.shortcuts(ui);
+            });
+        };
+        app.show_settings = true;
+        app.recording = Some(Action::Sidebar);
+        press(&mut app, Key::K, egui::Modifiers::COMMAND);
+        assert!(app.rebind_refused.as_ref().unwrap().contains("Command palette"));
+        assert_eq!(app.recording, Some(Action::Sidebar));
+        press(&mut app, Key::G, egui::Modifiers::COMMAND);
+        assert_eq!(app.recording, None);
+        assert_eq!(app.core.lock().settings.shortcuts["Sidebar"], "cmd+G");
+        app.show_settings = false;
+        press(&mut app, Key::B, egui::Modifiers::COMMAND);
+        assert!(!app.sidebar_hidden);
+        press(&mut app, Key::G, egui::Modifiers::COMMAND);
+        assert!(app.sidebar_hidden);
+        app.rebind(Action::Sidebar, Keys::default_chord(Action::Sidebar));
+        assert!(app.core.lock().settings.shortcuts.is_empty());
+    }
+
+    #[test]
     fn dock_badge_counts_unanswered_approvals_of_busy_threads() {
         let mut st = crate::state::State::default();
         let thread = |status, answer| {
@@ -1578,14 +1632,6 @@ mod tests {
         });
         assert_eq!(app.draft, "unfinished");
         assert!(app.core.lock().thread(&id).unwrap().queue.is_empty());
-    }
-
-    #[test]
-    fn shortcut_chords_are_unique() {
-        let mut chords = HashSet::new();
-        for &(chord, _) in SHORTCUTS {
-            assert!(chords.insert(chord), "duplicate shortcut: {chord}");
-        }
     }
 
     #[test]
