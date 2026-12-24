@@ -3027,9 +3027,9 @@ impl Core {
                 "confidence_first": trail.first(), "confidence_last": trail.last(), "spiked": spike.is_some(),
             });
             self.log_event("turn_end", thread, run);
-            // Record finished initial worker turns for adaptive routing (skip fixed-mode and transient/quota outages).
+            // Record finished initial worker turns for failure hints and adaptive routing (skip transient/quota outages).
             let worker_traj = (!compacted && t.is_worker() && t.turn == 1).then(|| {
-                let tier = t.tier.clone()?;
+                let tier = t.tier.clone().unwrap_or_default();
                 let (ok, failure) = match &end {
                     TurnEnd::Completed(_) => (true, String::new()),
                     TurnEnd::Failed(why) | TurnEnd::SendFailed(why) if !transient(why, None) && !usage_spent(why) => (false, why.clone()),
@@ -4148,6 +4148,25 @@ pub(crate) mod tests {
         let t = st.thread(&id).unwrap();
         assert_eq!(t.items[0].kind, Kind::Notice, "a failed steer keeps its transcript index");
         assert_eq!(t.queue, ["use the cache"]);
+    }
+
+    #[test]
+    fn a_failed_worker_warns_the_next_one_without_task_routing() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+        let task = "Fix the codex handshake timeout in the rpc client";
+        core.edit(&worker, |t| {
+            t.harness.task = task.into();
+            t.items.push(Item::new(Kind::User, task));
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        assert!(!core.lock().settings.task_routing);
+        core.finish_turn(&worker, 1, TurnEnd::Failed("the handshake test hung".into()));
+        let hints = core.memory.context_hints(&core.store, &project, task, 700);
+        assert!(hints.contains("[past failure] the handshake test hung"), "{hints}");
     }
 
     #[test]
