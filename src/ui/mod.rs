@@ -387,6 +387,8 @@ impl App {
     }
 
     fn select_project(&mut self, id: String) {
+        self.editor.expanded = false;
+        self.shells.wants_focus = false;
         if self.project.as_deref() != Some(&id) {
             self.terminal = None;
         }
@@ -400,6 +402,8 @@ impl App {
     }
 
     fn open_thread(&mut self, project: String, thread: String) {
+        self.editor.expanded = false;
+        self.shells.wants_focus = false;
         self.show_agents = false;
         self.show_settings = false;
         self.project = Some(project);
@@ -409,6 +413,8 @@ impl App {
     }
 
     fn new_thread(&mut self) {
+        self.editor.expanded = false;
+        self.shells.wants_focus = false;
         let st = self.core.lock();
         if self.project.as_ref().is_some_and(|id| st.project(id).is_none_or(|p| p.archived)) {
             self.project = st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
@@ -650,8 +656,7 @@ impl App {
         } else if ctx.input_mut(|i| i.consume_key(M::CTRL, Key::Tab)) {
             self.cycle_thread(ui, false);
         }
-        let terminal_focused = (!self.page_open() && self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused))
-            || self.side_terminal_focused();
+        let terminal_focused = self.terminal_focused();
         if self.keys.consume(ctx, Action::Settings) {
             self.toggle_settings();
         }
@@ -910,6 +915,7 @@ impl App {
         (self.compare, self.captain_form) = (None, None);
         self.show_settings = false;
         self.show_changes = open;
+        self.editor.expanded &= open;
         if self.show_changes && self.changes_job.is_none() {
             self.changes_at = None;
         }

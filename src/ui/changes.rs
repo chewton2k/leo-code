@@ -1073,7 +1073,6 @@ impl App {
         let mut reload_disk = false;
         let mut overwrite_disk = false;
         let mut changed = false;
-        let mut toggle_expand = false;
         // Breadcrumbs + actions bar
         Frame::new().fill(p().ground).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1086,13 +1085,6 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    let expand_icon = if expanded { icon::ARROWS_IN_SIMPLE } else { icon::ARROWS_OUT_SIMPLE };
-                    let expand_tip = if expanded { "Dock to side panel" } else { "Expand editor workspace" };
-                    let r_exp = ui.add(egui::Button::new(ico(expand_icon).color(p().muted)).frame(false)).on_hover_text(expand_tip);
-                    self.hot.insert("editor-expand", r_exp.rect);
-                    if r_exp.clicked() {
-                        toggle_expand = true;
-                    }
                     if ui.add(egui::Button::new(ico(icon::MAGNIFYING_GLASS).color(if self.editor.find_open { p().accent } else { p().muted })).frame(false)).on_hover_text(format!("Find in file ({})", self.keys.label(Action::Filter))).clicked() {
                         self.editor.find_open = !self.editor.find_open;
                         self.editor.find_focus = self.editor.find_open;
@@ -1281,9 +1273,6 @@ impl App {
                     });
                 });
             });
-        }
-        if toggle_expand {
-            self.editor.expanded = !self.editor.expanded;
         }
         if changed {
             self.editor.buffer_rev = self.editor.buffer_rev.wrapping_add(1);
@@ -1592,48 +1581,44 @@ impl App {
         if self.editor.expanded && self.sidebar_hidden {
             self.sidebar_toggle(ui);
         }
-        egui::ScrollArea::horizontal().id_salt("surfaces").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let mut close = None;
-                for surface in self.editor.opened.clone() {
-                    let (name, _, hot) = surface.describe();
-                    let selected = self.editor.tab == surface;
-                    let attention = surface == RightTab::Code && self.editor.has_attention();
-                    let label = if attention { format!("{name} •") } else { name.to_string() };
-                    let text = RichText::new(label).font(medium(13.0)).color(if attention { p().danger } else { p().text });
-                    let chip = ui.selectable_label(selected, text);
-                    let chip = if attention { chip.on_hover_text("A file has a save error or disk conflict") } else { chip };
-                    self.hot.insert(hot, chip.rect);
-                    if chip.clicked() {
-                        self.editor.tab = surface;
-                        self.shells.wants_focus = surface == RightTab::Terminal;
-                    }
-                    if chip.middle_clicked() {
-                        close = Some(surface);
-                    }
-                    if selected {
-                        let x = ui.add(egui::Button::new(ico(icon::X).size(11.0).color(p().faint)).frame(false));
-                        x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {name}")));
-                        self.hot.insert("tab-close", x.rect);
-                        if x.clicked() {
-                            close = Some(surface);
-                        }
-                    }
+        let mut close = None;
+        for surface in self.editor.opened.clone() {
+            let (name, _, hot) = surface.describe();
+            let selected = self.editor.tab == surface;
+            let attention = surface == RightTab::Code && self.editor.has_attention();
+            let label = if attention { format!("{name} •") } else { name.to_string() };
+            let text = RichText::new(label).font(medium(13.0)).color(if attention { p().danger } else { p().text });
+            let chip = ui.selectable_label(selected, text);
+            let chip = if attention { chip.on_hover_text("A file has a save error or disk conflict") } else { chip };
+            self.hot.insert(hot, chip.rect);
+            if chip.clicked() {
+                self.editor.tab = surface;
+                self.shells.grab = surface == RightTab::Terminal;
+            }
+            if chip.middle_clicked() {
+                close = Some(surface);
+            }
+            if selected {
+                let x = ui.add(egui::Button::new(ico(icon::X).size(11.0).color(p().faint)).frame(false));
+                x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {name}")));
+                self.hot.insert("tab-close", x.rect);
+                if x.clicked() {
+                    close = Some(surface);
                 }
-                if self.editor.tab != RightTab::Launcher {
-                    let add = ui.add(egui::Button::new(ico(icon::PLUS).color(p().muted)).frame(false));
-                    add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Open another view"));
-                    let add = add.on_hover_text("Open another view");
-                    self.hot.insert("tab-new", add.rect);
-                    if add.clicked() {
-                        self.editor.tab = RightTab::Launcher;
-                    }
-                }
-                if let Some(surface) = close {
-                    self.close_surface(surface);
-                }
-            });
-        });
+            }
+        }
+        if self.editor.tab != RightTab::Launcher {
+            let add = ui.add(egui::Button::new(ico(icon::PLUS).color(p().muted)).frame(false));
+            add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Open another view"));
+            let add = add.on_hover_text("Open another view");
+            self.hot.insert("tab-new", add.rect);
+            if add.clicked() {
+                self.editor.tab = RightTab::Launcher;
+            }
+        }
+        if let Some(surface) = close {
+            self.close_surface(surface);
+        }
     }
 
     fn launcher(&mut self, ui: &mut Ui) {
@@ -1652,7 +1637,7 @@ impl App {
                 self.hot.insert(hot, response.rect);
                 if response.clicked() {
                     self.editor.tab = surface;
-                    self.shells.wants_focus = surface == RightTab::Terminal;
+                    self.shells.grab = surface == RightTab::Terminal;
                     ui.ctx().request_repaint();
                 }
             }
@@ -1681,9 +1666,15 @@ impl App {
                 None => groups.push((dir, vec![f])),
             }
         }
-        Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
-            ui.set_height(52.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        Frame::new().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| ui.horizontal(|ui| {
+            let buttons = match (self.editor.tab, self.editor.expanded) {
+                (RightTab::Changes, _) => 100.0,
+                (_, true) => 68.0,
+                _ => 32.0,
+            };
+            let bar = egui::vec2((ui.available_width() - buttons).max(80.0), 28.0);
+            ui.allocate_ui_with_layout(bar, Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| self.surface_bar(ui));
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
                 let (glyph, tip) = if self.editor.expanded { (icon::ARROWS_IN_SIMPLE, "Back to thread") } else { (icon::ARROWS_OUT_SIMPLE, "Full view") };
                 let full = ui.add(egui::Button::new(ico(glyph).color(p().muted)).frame(false));
                 full.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
@@ -1692,6 +1683,9 @@ impl App {
                 if full.clicked() {
                     self.editor.expanded = !self.editor.expanded;
                     ui.ctx().request_repaint();
+                }
+                if self.editor.expanded && toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", "", self.show_terminal).clicked() {
+                    self.toggle_terminal();
                 }
                 if self.editor.tab == RightTab::Changes {
                     let refresh = egui::Button::new(ico(icon::ARROW_CLOCKWISE).color(p().muted)).frame(false);
@@ -1713,9 +1707,8 @@ impl App {
                         }
                     }
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.surface_bar(ui));
             });
-        });
+        }));
         if self.editor.tab == RightTab::Changes && matches!(changes, Some(Ok(_))) {
             let branch = self.focused.as_ref().and_then(|(_, t)| t.cwd.as_deref()).and_then(|c| std::path::Path::new(c).file_name());
             let branch = branch.map(|name| format!("leo/{}", name.to_string_lossy()));

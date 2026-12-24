@@ -401,7 +401,7 @@ impl App {
                         }
                         _ => String::new(),
                     };
-                    if toggle_button(ui, icon::GIT_DIFF, "Changes", &counts, self.show_changes).clicked() {
+                    if toggle_button(ui, icon::GIT_DIFF, "Changes", &counts, self.show_changes && self.editor.tab == super::changes::RightTab::Changes).clicked() {
                         self.toggle_changes();
                     }
                     if let Some(t) = t.filter(|t| t.loaded) {

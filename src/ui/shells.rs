@@ -85,6 +85,9 @@ pub(super) struct Shells {
     live: HashMap<u64, Terminal>,
     starting: HashMap<u64, Job<Terminal>>,
     last_id: u64,
+    shown: (Option<String>, String),
+    focus_id: Option<egui::Id>,
+    pub(super) grab: bool,
     pub(super) wants_focus: bool,
 }
 
@@ -93,8 +96,23 @@ impl Shells {
         self.last_id += 1;
         let (id, at, cwd) = (self.last_id, ctx.clone(), path.to_string());
         self.starting.insert(id, spawn_job(ctx, move || Terminal::new(&at, &cwd, id)));
-        self.wants_focus = true;
         id
+    }
+
+    fn follow(&mut self, owner: (Option<String>, String), keyboard: Option<egui::Id>) -> bool {
+        if self.shown != owner {
+            self.shown = owner;
+            self.wants_focus = false;
+        } else if keyboard.is_some() && keyboard != self.focus_id {
+            self.wants_focus = false;
+        }
+        let grabbed = std::mem::take(&mut self.grab);
+        self.wants_focus |= grabbed;
+        grabbed
+    }
+
+    fn has_shell(&self) -> bool {
+        self.folders.get(&self.shown.1).is_some_and(|f| !f.groups.is_empty())
     }
 
     fn kill(&mut self, path: &str, id: u64) {
@@ -159,7 +177,9 @@ impl Shells {
                 match self.live.get_mut(id) {
                     Some(terminal) => {
                         terminal.focused = active && self.wants_focus;
-                        terminal.show(&mut pane, allow_keyboard);
+                        if let Some(focused) = terminal.show(&mut pane, allow_keyboard) {
+                            self.focus_id = Some(focused);
+                        }
                     }
                     None => {
                         pane.label(RichText::new("Starting shell…").color(p().faint));
@@ -181,7 +201,13 @@ fn halves(rect: egui::Rect, beside: bool) -> (egui::Rect, egui::Rect) {
 
 impl App {
     pub(super) fn side_terminal_focused(&self) -> bool {
-        !self.page_open() && self.show_changes && self.editor.tab == changes::RightTab::Terminal && self.shells.wants_focus
+        !self.page_open() && self.show_changes && self.editor.tab == changes::RightTab::Terminal
+            && self.shells.wants_focus && self.shells.shown.0 == self.thread && self.shells.has_shell()
+    }
+
+    pub(super) fn terminal_focused(&self) -> bool {
+        (!self.page_open() && self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused))
+            || self.side_terminal_focused()
     }
 
     pub(super) fn reap_shells(&mut self) {
@@ -195,16 +221,35 @@ impl App {
         if let Some(error) = error {
             self.toast(&error);
         }
+        if self.shells.wants_focus && !self.shells.has_shell() {
+            self.shells.wants_focus = false;
+            self.focus_composer = true;
+        }
     }
 
     pub(super) fn terminals_content(&mut self, ui: &mut Ui) {
+        if ui.input(|i| i.pointer.any_pressed()) {
+            if ui.rect_contains_pointer(ui.max_rect()) {
+                self.shells.grab = true;
+            } else {
+                self.shells.wants_focus = false;
+            }
+        }
         let Some(path) = self.terminal_path() else {
+            self.shells.wants_focus = false;
             ui.vertical_centered(|ui| ui.label(RichText::new("Terminal unavailable until the worktree is ready.").color(p().faint)));
             return;
         };
         let ctx = ui.ctx().clone();
-        if ui.input(|i| i.pointer.any_pressed()) {
-            self.shells.wants_focus = ui.rect_contains_pointer(ui.max_rect());
+        let keyboard = ctx.memory(|m| m.focused());
+        if self.shells.follow((self.thread.clone(), path.clone()), keyboard)
+            && let Some(id) = keyboard
+            && Some(id) != self.shells.focus_id
+        {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        if self.shells.wants_focus {
+            self.terminal_wants_focus = false;
         }
         if !self.shells.folders.contains_key(&path) {
             let id = self.shells.start(&ctx, &path);
@@ -251,7 +296,7 @@ impl App {
         let rect = ui.available_rect_before_wrap();
         ui.painter().rect_filled(rect, 0, p().terminal_bg);
         ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p().line));
-        let allow_keyboard = self.palette.is_none() && !self.show_shortcuts;
+        let allow_keyboard = self.show_changes && self.palette.is_none() && !self.show_shortcuts;
         match groups.get(group) {
             Some(split) => {
                 self.shells.draw(ui, &path, split, rect, allow_keyboard, false);
@@ -265,10 +310,12 @@ impl App {
             }
         }
         if add {
+            self.shells.grab = true;
             let id = self.shells.start(&ctx, &path);
             self.shells.folders.entry(path.clone()).or_default().add(id);
         }
         if let Some(beside) = divide {
+            self.shells.grab = true;
             let id = self.shells.start(&ctx, &path);
             self.shells.folders.entry(path.clone()).or_default().divide(id, beside);
         }
@@ -276,7 +323,7 @@ impl App {
             && let Some(folder) = self.shells.folders.get_mut(&path)
         {
             folder.show_group(at);
-            self.shells.wants_focus = true;
+            self.shells.grab = true;
         }
         if trash {
             self.shells.kill(&path, active);
@@ -290,6 +337,34 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_terminals_give_up_the_keyboard_on_a_thread_switch_or_another_field() {
+        let owner = |thread: &str| (Some(thread.to_string()), "/project".to_string());
+        let mut shells = Shells { grab: true, ..Default::default() };
+        assert!(shells.follow(owner("a"), None) && shells.wants_focus);
+        shells.follow(owner("a"), None);
+        assert!(shells.wants_focus);
+        shells.follow(owner("b"), None);
+        assert!(!shells.wants_focus);
+        shells.grab = true;
+        shells.follow(owner("b"), None);
+        shells.follow(owner("b"), Some(egui::Id::new("composer")));
+        assert!(!shells.wants_focus);
+    }
+
+    #[test]
+    fn shells_of_a_removed_folder_and_killed_shells_are_dropped_even_while_starting() {
+        let mut shells = Shells::default();
+        for (id, path) in [(1, "/kept"), (2, "/kept"), (3, "/gone")] {
+            shells.folders.entry(path.to_string()).or_default().add(id);
+            shells.starting.insert(id, Job::default());
+        }
+        shells.kill("/kept", 2);
+        assert!(shells.reap(|path| path == "/kept").is_none());
+        assert_eq!(shells.starting.keys().collect::<Vec<_>>(), [&1]);
+        assert_eq!(shells.folders.keys().collect::<Vec<_>>(), ["/kept"]);
+    }
 
     #[test]
     fn splitting_and_trashing_keep_the_focus_on_a_pane_that_exists() {

@@ -520,7 +520,7 @@ impl App {
                 }
                 // Ordinary typing can return to an unfocused draft without taking Escape from the app.
                 let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
-                let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
+                let terminal_focused = self.terminal_focused();
                 let preview_id = edit_id.with("md-preview");
                 let mut preview = ui.data(|d| d.get_temp::<bool>(preview_id)).unwrap_or(false);
                 let covered = ui.memory(|m| m.top_modal_layer().is_some());
@@ -661,7 +661,7 @@ impl App {
         step = step.min(asked.len() - 1);
         let q = &asked[step];
         let last = step + 1 == asked.len();
-        let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
+        let terminal_focused = self.terminal_focused();
         let idle = !terminal_focused && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none());
         let mut pick = None;
         let mut forward = false;
