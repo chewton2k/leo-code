@@ -194,6 +194,7 @@ pub struct App {
     diag: Diag,
     keys: Keys,
     recording: Option<Action>,
+    pairing: Option<qrcode::QrCode>,
     rebind_refused: Option<String>,
 }
 
@@ -278,6 +279,7 @@ impl App {
         let mut app = App {
             keys: Keys::new(&settings.shortcuts),
             recording: None,
+            pairing: None,
             rebind_refused: None,
             core,
             _lock: lock,
@@ -563,7 +565,7 @@ impl App {
     fn shortcuts(&mut self, ui: &Ui) -> bool {
         use egui::{KeyboardShortcut as K, Modifiers as M};
         let ctx = ui.ctx();
-        if let Some(action) = self.recording.filter(|_| self.show_settings) {
+        if let Some(action) = self.recording.filter(|_| self.records_shortcuts()) {
             self.record_shortcut(ctx, action);
             return false;
         }
@@ -1430,6 +1432,11 @@ mod tests {
             });
         };
         app.show_settings = true;
+        app.recording = Some(Action::Sidebar);
+        press(&mut app, Key::H, egui::Modifiers::COMMAND);
+        assert_eq!(app.recording, None, "leaving the Shortcuts tab disarms the recorder");
+        assert!(app.core.lock().settings.shortcuts.is_empty());
+        app.settings_tab = settings::SHORTCUTS_TAB;
         app.recording = Some(Action::Sidebar);
         press(&mut app, Key::K, egui::Modifiers::COMMAND);
         assert!(app.rebind_refused.as_ref().unwrap().contains("Command palette"));

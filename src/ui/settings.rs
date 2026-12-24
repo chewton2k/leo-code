@@ -17,6 +17,8 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 8] = [
 const SETTINGS_NAV: [(&str, &[usize]); 4] = [("", &[0, 5]), ("Agents", &[1, 2]), ("Code", &[6]), ("Leo Code", &[3, 7, 4])];
 
 const AGENTS_TAB: usize = 2;
+const PHONE_TAB: usize = 7;
+pub(super) const SHORTCUTS_TAB: usize = 3;
 const RENAMED: &str = "renamed-profile";
 
 fn replacement_name(profiles: &[crate::state::Profile], i: usize) -> Option<String> {
@@ -658,14 +660,15 @@ impl App {
         let mut next = saved.clone();
         let reach = self.core.remote.get().map(|r| r.reach());
         let paired = self.core.remote.get().is_some_and(|r| r.paired());
+        let seen = self.core.remote.get().and_then(|r| r.seen_ago());
         let status = match &reach {
             None => "Phone access is not running. Restart Leo Code.".to_string(),
             Some(Reach::Off) => "Off".into(),
             Some(Reach::NoTailscale) => "Tailscale is not running on this Mac. Start it, or turn on the built-in connection.".into(),
             Some(Reach::Starting(why)) => why.clone(),
             Some(Reach::SignIn(_)) => "Sign in to add this Mac to your tailnet.".into(),
-            Some(Reach::Listening(addr)) if paired => format!("Listening on {addr}"),
-            Some(Reach::Listening(addr)) => format!("Listening on {addr}. No phone paired yet."),
+            Some(Reach::Listening(addr)) if !paired => format!("Listening on {addr}. No phone paired yet."),
+            Some(Reach::Listening(addr)) => format!("Listening on {addr}. {}", connected(seen)),
             Some(Reach::Failed(why)) => why.clone(),
         };
         let ready = matches!(reach, Some(Reach::Listening(_)));
@@ -682,7 +685,7 @@ impl App {
                 switch(ui, "Connect without the Tailscale app", &mut next.remote_builtin);
             });
             setting(ui, false, |ui| label_with_note(ui, "Status", &status), |ui| {
-                let button = ui.add_enabled(ready, egui::Button::new("Copy new pairing link")).on_hover_text("Signs out every phone paired so far");
+                let button = ui.add_enabled(ready, egui::Button::new("Pair a phone")).on_hover_text("Signs out every phone paired so far");
                 self.hot.insert("phone-copy", button.rect);
                 pair = button.clicked();
                 if let Some(url) = &sign_in
@@ -692,6 +695,27 @@ impl App {
                 }
             });
         });
+        if seen.is_some() || !ready {
+            self.pairing = None;
+        }
+        if let Some(code) = &self.pairing {
+            let mut hide = false;
+            section(ui, "Scan with your phone's camera", |ui| {
+                ui.add_space(14.0);
+                qr(ui, code);
+                ui.add_space(12.0);
+                ui.add(egui::Label::new(RichText::new("Open the link it shows in your browser. The link is also copied. Anyone who scans this code can control your agents.").size(12.0).color(p().faint)).wrap());
+                ui.add_space(8.0);
+                hide = ui.button("Hide code").clicked();
+                ui.add_space(14.0);
+            });
+            if hide {
+                self.pairing = None;
+            }
+        }
+        if paired && ready {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        }
         if saved.autonomous {
             ui.add_space(8.0);
             ui.add(egui::Label::new(RichText::new("Command approvals are set to Run freely, so agents rarely stop to ask. To approve from your phone, choose Ask first under Agents.").size(12.0).color(p().faint)).wrap());
@@ -699,8 +723,9 @@ impl App {
         if pair && let Some(remote) = self.core.remote.get() {
             match remote.new_link(&self.core) {
                 Ok(link) => {
+                    self.pairing = qrcode::QrCode::new(&link).ok();
                     ui.ctx().copy_text(link);
-                    self.toast("Copied. Open it on your phone.");
+                    self.toast("Pairing link copied");
                 }
                 Err(why) => self.toast(format!("Could not make a link: {why}")),
             }
@@ -957,6 +982,10 @@ impl App {
         }
     }
 
+    pub(super) fn records_shortcuts(&self) -> bool {
+        self.show_settings && self.settings_tab == SHORTCUTS_TAB && self.settings_search.is_empty()
+    }
+
     pub(super) fn settings_modal(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             return;
@@ -986,6 +1015,9 @@ impl App {
         let dismissed_a_menu = modal.any_popup_open && modal.backdrop_response.clicked();
         if close || modal.should_close() && !dismissed_a_menu {
             self.show_settings = false;
+        }
+        if !self.show_settings || self.settings_tab != PHONE_TAB {
+            self.pairing = None;
         }
         if !self.show_settings || self.settings_tab != AGENTS_TAB {
             self.settle_profile_name(ctx);
@@ -1654,6 +1686,29 @@ impl App {
                     ui.add_space(24.0);
                 });
             });
+        }
+    }
+}
+
+fn connected(seen: Option<std::time::Duration>) -> String {
+    match seen.map(|ago| ago.as_secs()) {
+        None => "No phone has connected since Leo started.".into(),
+        Some(0..15) => "A phone is connected.".into(),
+        Some(seconds @ 15..60) => format!("A phone connected {seconds} s ago."),
+        Some(seconds) => format!("A phone connected {} min ago.", seconds / 60),
+    }
+}
+
+fn qr(ui: &mut Ui, code: &qrcode::QrCode) {
+    const MODULE: f32 = 4.0;
+    const QUIET: usize = 4;
+    let width = code.width();
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat((width + 2 * QUIET) as f32 * MODULE), Sense::hover());
+    ui.painter().rect_filled(rect, 8.0, crate::theme::QR_LIGHT);
+    for (i, module) in code.to_colors().into_iter().enumerate() {
+        if module == qrcode::Color::Dark {
+            let at = rect.min + egui::vec2((i % width + QUIET) as f32, (i / width + QUIET) as f32) * MODULE;
+            ui.painter().rect_filled(egui::Rect::from_min_size(at, egui::Vec2::splat(MODULE)), 0.0, crate::theme::QR_DARK);
         }
     }
 }

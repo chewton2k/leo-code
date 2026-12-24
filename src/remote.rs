@@ -48,6 +48,7 @@ pub struct Remote {
     token_hash: Mutex<Option<String>>,
     run: String,
     sent: Mutex<VecDeque<String>>,
+    seen: Mutex<Option<Instant>>,
 }
 
 impl Remote {
@@ -58,6 +59,7 @@ impl Remote {
             token_hash: Mutex::new(token_hash),
             run: uuid::Uuid::new_v4().simple().to_string(),
             sent: Mutex::default(),
+            seen: Mutex::default(),
         }
     }
 
@@ -67,6 +69,10 @@ impl Remote {
 
     pub fn paired(&self) -> bool {
         self.token_hash.lock().unwrap().is_some()
+    }
+
+    pub fn seen_ago(&self) -> Option<Duration> {
+        self.seen.lock().unwrap().map(|at| at.elapsed())
     }
 
     pub fn new_link(&self, core: &Core) -> Result<String, String> {
@@ -79,6 +85,7 @@ impl Remote {
         let hash = fingerprint(&token);
         core.store.save_secret(TOKEN_FILE, &hash)?;
         *self.token_hash.lock().unwrap() = Some(hash);
+        *self.seen.lock().unwrap() = None;
         Ok(token)
     }
 
@@ -193,6 +200,8 @@ impl Helper {
             .arg(state)
             .args([device, &PORT.to_string(), &listener.local_addr()?.to_string()])
             .env("TS_NO_LOGS_NO_SUPPORT", "true")
+            .env_remove("TS_AUTHKEY")
+            .env_remove("TS_AUTH_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -525,6 +534,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         return (200, kind, body.into());
     }
     let Some(remote) = core.remote.get().filter(|r| r.accepts(&request.token)) else { return answer(401, json!({})) };
+    let first = remote.seen.lock().unwrap().replace(Instant::now()).is_none();
+    if first {
+        core.update(|_| {});
+    }
     match (request.method.as_str(), parts.as_slice()) {
         ("GET", ["api", "threads"]) => answer(200, listing(&core.lock())),
         ("GET", ["api", "threads", id]) => match transcript(core, remote, id, request.query.strip_prefix("rev=")) {
@@ -871,8 +884,12 @@ mod tests {
         for path in ["//api/threads", "/x/../api/threads", "/API/threads"] {
             assert_eq!(r.request("GET", path, "", "").0, 401, "{path}");
         }
-        r.core.remote.get().unwrap().new_token(&r.core).unwrap();
+        let remote = r.core.remote.get().unwrap();
+        assert!(remote.seen_ago().is_some());
+        remote.new_token(&r.core).unwrap();
+        assert!(remote.seen_ago().is_none());
         assert_eq!(r.request("GET", "/api/threads", &r.token, "").0, 401);
+        assert!(remote.seen_ago().is_none(), "a refused phone does not count");
         assert_eq!(r.request("GET", "/", "", "").0, 200);
         r.core.update(|st| st.settings.remote = false);
         assert_eq!(r.get("/api/threads").0, 403);

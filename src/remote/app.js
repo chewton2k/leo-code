@@ -260,7 +260,7 @@ function signedOut() {
   shown = "";
   composer.hidden = true;
   byId("stop").hidden = true;
-  note("This link no longer works. Make a new one in Leo Code, under Settings, Phone.");
+  note("This link no longer works. On your Mac, open Settings, Phone, and choose Pair a phone.");
 }
 
 function route() {
@@ -278,7 +278,7 @@ function route() {
   failures = 0;
   content.replaceChildren();
   message.value = unsent.get(current) || "";
-  note(token ? "" : "Open the pairing link from Leo Code, under Settings, Phone.");
+  note(token ? "" : "This phone is not paired. On your Mac, open Settings, Phone, choose Pair a phone, then scan the code with this phone's camera.");
   byId("back").hidden = !current;
   byId("stop").hidden = true;
   composer.hidden = !current;
