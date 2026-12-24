@@ -302,7 +302,6 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user
         // Commands run in Codex's OS sandbox without asking; Codex asks only to leave the sandbox,
         // and leo always shows that to the user.
         "approvalPolicy": "on-request",
-        // Some accounts default to Codex's own automatic reviewer, which would approve without leo ever asking.
         "approvalsReviewer": "user",
         "config": thread_config(t, mcp, user_servers),
     });
@@ -607,7 +606,6 @@ fn interrupt_turn(srv: &Arc<Server>, id: &str, number: u64, requested: bool) {
     });
 }
 
-/// Marks an approval for an MCP tool call, which Codex wants answered in a different shape.
 const TOOL_CALL: &str = "tool:";
 
 pub fn answer(srv: &Server, request: &str, allow: bool) {
@@ -930,7 +928,7 @@ fn rate_window(window: &Value) -> Option<Limits> {
 
 #[derive(Debug, PartialEq)]
 pub enum ApprovalKind {
-    Command { cwd: Option<String>, actions: Vec<String> },
+    Command { cwd: Option<String>, actions: Vec<String>, typed: bool },
     FileChange { item: String, root: bool },
 }
 
@@ -1049,7 +1047,11 @@ pub fn events(v: &Value) -> Vec<Ev> {
         }
         "item/commandExecution/requestApproval" => vec![Ev::Approval {
             request: v["id"].to_string(),
-            kind: ApprovalKind::Command { cwd: p["cwd"].as_str().map(str::to_string), actions: command_actions(p).map(str::to_string).collect() },
+            kind: ApprovalKind::Command {
+                cwd: p["cwd"].as_str().map(str::to_string),
+                actions: command_actions(p).map(str::to_string).collect(),
+                typed: p["kind"].as_str().is_some_and(|kind| kind != "command"),
+            },
             detail: p["command"].as_str().unwrap_or_default().into(),
         }],
         "item/fileChange/requestApproval" => vec![Ev::Approval {
@@ -1251,7 +1253,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             }
             let mut asked = Vec::new();
             let (title, detail, verdict, auto_rule) = match kind {
-                ApprovalKind::Command { cwd, actions } => {
+                ApprovalKind::Command { cwd, actions, typed } => {
                     let cwd = cwd.as_deref().filter(|cwd| !cwd.is_empty());
                     let base = Path::new(&project).join(cwd.unwrap_or(""));
                     // Codex asks only to leave its sandbox, so git here would run the repo's hooks unsandboxed.
@@ -1263,6 +1265,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     } else {
                         actions.iter().fold(judge(&detail), |verdict, action| verdict.max(judge(action)))
                     };
+                    let verdict = if typed { verdict.max(Verdict::Ask("runs a command leo cannot read")) } else { verdict };
                     asked = actions.iter().cloned().chain([detail.clone()]).collect();
                     let detail = if detail.is_empty() { actions.join("\n") } else { detail };
                     let mut detail = truncate(&detail, 8192);
@@ -1313,19 +1316,12 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let (verdict, stopping) = {
                 let st = core.lock();
                 let t = st.thread(id);
-                let verdict = match t {
-                    Some(t) if !t.scout => crate::gate::publish_guard(t, &name, ""),
-                    _ => crate::gate::Verdict::Block("is an outside tool, and this worker is read-only"),
-                };
+                let verdict = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::publish_guard(t, &name, ""));
                 (verdict, t.is_some_and(|t| t.status == Status::Stopping))
             };
             match verdict {
                 crate::gate::Verdict::Allow => answer(srv, &request, !stopping),
-                crate::gate::Verdict::Block(why) => {
-                    core.log_event("approval", id, json!({"how": "block", "rule": why}));
-                    answer(srv, &request, false);
-                }
-                crate::gate::Verdict::Ask(_) => {
+                crate::gate::Verdict::Block(_) | crate::gate::Verdict::Ask(_) => {
                     let mut presented = false;
                     core.edit_turn(id, number, |t| {
                         if t.status == Status::Stopping {
@@ -1936,6 +1932,22 @@ mod tests {
         assert_eq!(run("", Some(cwd), "ls").0, accept);
         core.update(|st| st.settings.autonomous = false);
         assert_eq!(run("", Some(cwd), "").1, Status::WaitingApproval);
+        for autonomous in [true, false] {
+            core.update(|st| st.settings.autonomous = autonomous);
+            let (srv, reader) = fake_server();
+            core.edit(&id, |t| t.items.clear());
+            bound_turn(&core, &srv, &id);
+            let typed = json!({"id": 8, "method": "item/commandExecution/requestApproval", "params": {
+                "threadId": "s", "turnId": "r", "kind": "writeStdin", "command": "write_stdin --session-id 1 'rm -rf ~/Documents\\n'"
+            }});
+            let written = replies(&core, srv, reader, &[typed]);
+            let status = core.lock().thread(&id).unwrap().status;
+            if autonomous {
+                assert_eq!((written.trim(), status), (decline, Status::Running));
+            } else {
+                assert_eq!((written.trim(), status), ("", Status::WaitingApproval));
+            }
+        }
 
         let sub = repo.join("sub");
         std::fs::create_dir(&sub).unwrap();
