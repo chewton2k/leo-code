@@ -124,4 +124,6 @@ With 500 threads loaded, Leo’s median switcher latency fell from **22.28 ms to
 
 ## License
 
+Leo Code is licensed under the [Apache License 2.0](LICENSE.md). Copyright 2026 Charlton Shih.
+
 Inter and JetBrains Mono are licensed under the SIL Open Font License. Font and license files are in `assets/fonts`.
