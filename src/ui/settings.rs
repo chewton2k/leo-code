@@ -11,7 +11,7 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 8] = [
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky reduce motion color"),
     (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone"),
-    (icon::DEVICE_MOBILE, "Phone", "tab-phone", "tailscale remote access phone pairing link token connect"),
+    (icon::DEVICE_MOBILE, "Phone", "tab-phone", "tailscale remote access phone pairing link token connect built-in sign in"),
 ];
 
 const SETTINGS_NAV: [(&str, &[usize]); 4] = [("", &[0, 5]), ("Agents", &[1, 2]), ("Code", &[6]), ("Leo Code", &[3, 7, 4])];
@@ -661,21 +661,35 @@ impl App {
         let status = match &reach {
             None => "Phone access is not running. Restart Leo Code.".to_string(),
             Some(Reach::Off) => "Off".into(),
-            Some(Reach::NoTailscale) => "Tailscale not found. Start Tailscale on this Mac.".into(),
+            Some(Reach::NoTailscale) => "Tailscale is not running on this Mac. Start it, or turn on the built-in connection.".into(),
+            Some(Reach::Starting(why)) => why.clone(),
+            Some(Reach::SignIn(_)) => "Sign in to add this Mac to your tailnet.".into(),
             Some(Reach::Listening(addr)) if paired => format!("Listening on {addr}"),
             Some(Reach::Listening(addr)) => format!("Listening on {addr}. No phone paired yet."),
             Some(Reach::Failed(why)) => why.clone(),
         };
         let ready = matches!(reach, Some(Reach::Listening(_)));
+        let sign_in = match &reach {
+            Some(Reach::SignIn(url)) => Some(url.clone()),
+            _ => None,
+        };
         let mut pair = false;
         section(ui, "Phone access", |ui| {
             setting(ui, true, |ui| label_with_note(ui, "Let your phone connect over Tailscale", "Anyone on your tailnet with the pairing link can read your chats, send messages and approve commands"), |ui| {
                 switch(ui, "Let your phone connect over Tailscale", &mut next.remote);
             });
+            setting(ui, false, |ui| label_with_note(ui, "Connect without the Tailscale app", "Used only while the app is not running. Adds this Mac to your tailnet as its own device, which you can remove in the Tailscale admin console. Its address differs from the app's, so pair the phone again after switching."), |ui| {
+                switch(ui, "Connect without the Tailscale app", &mut next.remote_builtin);
+            });
             setting(ui, false, |ui| label_with_note(ui, "Status", &status), |ui| {
                 let button = ui.add_enabled(ready, egui::Button::new("Copy new pairing link")).on_hover_text("Signs out every phone paired so far");
                 self.hot.insert("phone-copy", button.rect);
                 pair = button.clicked();
+                if let Some(url) = &sign_in
+                    && ui.button("Sign in to Tailscale").clicked()
+                {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
             });
         });
         if saved.autonomous {
@@ -1455,7 +1469,7 @@ impl App {
                     setting(ui, true, |ui| label_with_note(ui, "Choose models by task", "Workers use this thread’s model and effort by default. Enable to allow other models and plans, including retries after usage limits."), |ui| {
                         switch(ui, "Choose models by task", &mut next.task_routing);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Agents running at once", "Across all projects and threads"), |ui| {
+                    setting(ui, false, |ui| label_with_note(ui, "Agents running at once", "Delegated work and automatic resumes wait past this; your own messages always start"), |ui| {
                         choice(ui, &mut next.max_procs, &[(4, "4"), (10, "10"), (20, "20")]);
                     });
                 });

@@ -22,6 +22,8 @@ const MIN_TASK: usize = 80;
 const TOUCHED_CAP: usize = 30;
 const RUN_LIMIT: Duration = Duration::from_secs(1500);
 const WAIT_RESERVE: Duration = Duration::from_secs(30);
+const REPORT_CHARS: usize = 500;
+const REPORTS_MAX: usize = 5;
 const PACK_CAP: usize = 6000;
 const GIT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -41,8 +43,15 @@ struct Coordination {
     packs: Mutex<HashMap<String, Vec<String>>>,
     /// Dispatch-time fields (pack_files, tier_source, predicted_overlap) merged into a worker's Result.
     meta: Mutex<HashMap<String, Value>>,
+    reports: Mutex<HashMap<String, Reports>>,
     /// `diff_stat` and the bloat fields per (worker, turn), so a finished worker's git diff runs once.
     digests: Mutex<HashMap<(String, u64), Value>>,
+}
+
+#[derive(Default)]
+struct Reports {
+    sent: usize,
+    unread: Vec<String>,
 }
 
 pub struct Endpoint {
@@ -245,7 +254,7 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
 }
 
 const API: &str = r#"declare const leo: {
-{CONTEXT}{WORKER_CONTROL}  /** Project memory; ns: patterns|decisions|failures|tasks|swarm (lead-scoped, 24h; workers write only here). */
+{CONTEXT}{REPORT}{WORKER_CONTROL}  /** Project memory; ns: patterns|decisions|failures|tasks|swarm (lead-scoped, 24h; workers write only here). */
   memory: { put(k: string, v: string, o?: { namespace?: string; tags?: string[]; pin?: boolean }): any; get(k: string, ns?: string): any; search(q: string, o?: { namespace?: string; limit?: number }): any[]; list(ns?: string, limit?: number): any[]; delete(k: string, ns?: string): boolean; stats(): any };
   /** Measured goal (/leo:goal) of this thread or a worker id; null if none. */
   goal(id?: string): { cmd: string; max: boolean; target: number | null; objective: string; history: number[] } | null;
@@ -294,11 +303,11 @@ const WORKER_CONTROL_API: &str = r#"  status(id: string): Result;
    *  profile: "name" applies a preset from Settings > Agents.
    *  {provider_hint} */
   delegate(o: { task: string;{tier_option} key?: string; isolate?: boolean; scout?: boolean; pack?: boolean; profile?: string{provider_option} }): string;
-  /** Block until the worker finishes, needs a newly reported approval, or `seconds` pass.
+  /** Block until the worker finishes, reports (see reports on its Result; wait again for the rest), needs a newly reported approval, or `seconds` pass.
    *  The default is 600 seconds, limited by the remaining tool deadline.
    *  With {format: "json"}, json holds the worker's final text parsed as JSON when it parses. */
   wait(id: string, seconds?: number, o?: { format?: "json" }): Result;
-  /** Same as wait, returning every worker's status on completion, approval, or timeout. */
+  /** Same as wait, returning every worker's status on completion, report, approval, or timeout. reports arrive once, so return them. */
   waitAll(ids: string[], seconds?: number, o?: { format?: "json" }): Result[];
   /** Steer a worker's running turn with extra instructions (it reads them after its current tool calls);
    *  an idle worker gets them as a new message. Only your own workers. */
@@ -307,11 +316,16 @@ const WORKER_CONTROL_API: &str = r#"  status(id: string): Result;
   cancel(id: string): void;
 "#;
 
+const REPORT_API: &str = r#"  /** Tell your lead something to act on before you finish: a finding, blocker or wrong assumption.
+   *  A waiting lead wakes. At most 5 reports of 500 characters; your final message still has to say everything. */
+  report(text: string): void;
+"#;
+
 const COMPUTER_API: &str = r#"  /** Use this Mac (Settings > Agents > Let agents use this Mac). screenshot() saves a PNG of the main display; look at it with your image tool (Read or view_image).
    *  x, y are screen points from the top-left: screenshot pixels / scale. scroll is in lines, positive dy scrolls down. key takes "cmd+shift+t", "return", "escape", "tab", "up", "a". */
   computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };"#;
 
-const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated" | "learned"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
+const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; reports?: string[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated" | "learned"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
 // confidence and spike: the worker's `confidence: N` trail and whether it jumped without a check; a first value under 60 adds "verify" to suggestion.
 // plan (workers that keep a todo plan): steps done of total; a finished worker with open steps may have quit early.
 // dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
@@ -494,6 +508,7 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
                 Some((project, _)) => core.captain_hand(id, project).ok_or("that captain is gone")?,
                 None => id.clone(),
             };
+            wait_to_start(core, thread, &worker, deadline)?;
             let name = core.lock().thread(&worker).map(|t| t.title.clone()).ok_or("that captain is gone")?;
             let message = format!("{JOB_PREFIX} {me}, not from the user. Publishing needs the user's approval.\n\n{task}");
             if let Some(start) = core.prepare_send(&worker, &message, vec![]) {
@@ -604,6 +619,7 @@ pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
     };
     let api = API
         .replace("{CONTEXT}", context)
+        .replace("{REPORT}", if worker { REPORT_API } else { "" })
         .replace("{WORKER_CONTROL}", if worker { "" } else { WORKER_CONTROL_API })
         .replace("{WORKER_RESULT}", if worker { "" } else { WORKER_RESULT_API })
         .replace("{COMPUTER}", if settings.computer_use { COMPUTER_API } else { "" })
@@ -619,7 +635,7 @@ pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
              and return the ids, then wait in a later call. Filter and merge results in JavaScript. Check each result's overlaps \
              before merging workers that edited files. Once you have verified a lasting decision or failure, save it with leo.memory.put. ",
             "\n\nExample:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({ task: `List TODOs in ${f} as file:line. Read only that file. The lead will compare the list to rg -n TODO.` }));\n\
-             const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${r.id}: ${r.status}`).join(\"\\n\");",
+             const rs = leo.waitAll(ids);\nreturn rs.map(r => [r.status === \"done\" ? r.final : `${r.id}: ${r.status}`, ...(r.reports ?? [])].join(\"\\n\")).join(\"\\n\");",
         )
     };
     json!({
@@ -979,6 +995,38 @@ impl From<String> for HostError {
     }
 }
 
+fn has_room(st: &State, caller: &str) -> bool {
+    let running = || st.children(caller).any(Thread::busy)
+        || st.thread(caller).is_some_and(|t| t.harness.jobs.iter().any(|job| st.working(job)));
+    st.threads.iter().filter(|t| t.busy()).count() < st.settings.max_procs || !running()
+}
+
+fn wait_for_room(core: &Core, caller: &str, deadline: Instant) -> Result<(), HostError> {
+    let left = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(5));
+    let turn = core.lock().thread(caller).filter(|t| t.busy() && t.status != Status::Stopping).map(|t| t.turn);
+    let stopped = |st: &State| turn.is_some_and(|turn| !st.thread(caller).is_some_and(|t| t.active_turn(turn) && t.status != Status::Stopping));
+    core.wait_until(left, |st| stopped(st) || has_room(st, caller));
+    let st = core.lock();
+    if stopped(&st) {
+        return Err("this thread was stopped while waiting to start a worker".to_string().into());
+    }
+    if has_room(&st, caller) {
+        return Ok(());
+    }
+    let busy = st.threads.iter().filter(|t| t.busy()).count();
+    Err(HostError {
+        message: format!("leo is already running {busy} agents (limit {}); wait for one to finish", st.settings.max_procs),
+        retryable: true,
+    })
+}
+
+fn wait_to_start(core: &Core, caller: &str, target: &str, deadline: Instant) -> Result<(), String> {
+    if core.lock().thread(target).is_some_and(Thread::busy) {
+        return Ok(());
+    }
+    wait_for_room(core, caller, deadline).map_err(|e| e.message)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn delegate(
     core: &Arc<Core>,
@@ -992,6 +1040,7 @@ fn delegate(
     scout: bool,
     pack: bool,
     profile: Option<&Profile>,
+    deadline: Instant,
 ) -> Result<(String, Vec<String>, Option<TurnStart>), HostError> {
     if task.trim().is_empty() {
         return Err("task is empty".to_string().into());
@@ -1028,7 +1077,7 @@ fn delegate(
     route(&asked, provider, "default")?;
     let key = key.map(|key| (parent.to_string(), key.to_string()));
     let found = if pack && !repo.is_empty() { graph::relevant(&tree, task, 8) } else { vec![] };
-    let mem_hints = if pack && !project_id.is_empty() { core.memory.context_hints(&core.store, &project_id, task, 700) } else { String::new() };
+    let mem_hints = if pack && !project_id.is_empty() { core.memory.context_hints(&core.store, &project_id, task, parent, 700) } else { String::new() };
     let stat = if found.is_empty() || isolate { String::new() } else { diff_stat(&tree, &[]) };
     let hints = if found.is_empty() && mem_hints.is_empty() { String::new() } else { context_pack(&tree, task, &found, &stat, &mem_hints) };
     let named = if isolate || found.is_empty() { vec![] } else { graph::named_files(&tree, task) };
@@ -1047,6 +1096,7 @@ fn delegate(
             keys.retain(|_, id| st.thread(id).is_some_and(Thread::busy));
             coordination.packs.lock().unwrap().retain(|id, _| st.thread(id).is_some_and(Thread::busy));
             coordination.meta.lock().unwrap().retain(|id, _| st.thread(id).is_some());
+            coordination.reports.lock().unwrap().retain(|id, _| st.thread(id).is_some());
             if let Some(c) = &p.captain {
                 let asked = p.items.iter().rposition(|i| i.kind == Kind::User && i.detail.is_empty()).unwrap_or(0);
                 let used = p.items[asked..].iter().filter(|i| matches!(i.kind, Kind::Child { .. })).count();
@@ -1062,13 +1112,11 @@ fn delegate(
                     .map(|p| format!("{} is disabled. Reusing the existing worker on {}.", p.name(), worker.provider.name()));
                 return Ok((worker.id.clone(), notice.into_iter().collect(), None));
             }
-            let busy = st.threads.iter().filter(|t| t.busy()).count();
-            let max_procs = st.settings.max_procs;
-            if busy >= max_procs {
-                return Err(HostError {
-                    message: format!("leo is already running {busy} agents (limit {max_procs}); wait for one to finish"),
-                    retryable: true,
-                });
+            if !has_room(&st, parent) {
+                drop(st);
+                drop(keys);
+                wait_for_room(core, parent, deadline)?;
+                continue;
             }
             // Isolated workers cannot collide with a shared-tree one, so only shared-tree siblings count.
             let siblings: Vec<(String, String)> =
@@ -1302,6 +1350,34 @@ fn wait_timeout(seconds: f64, remaining: Duration) -> Duration {
     Duration::from_secs_f64(requested.min(remaining.saturating_sub(WAIT_RESERVE).as_secs_f64()))
 }
 
+fn report(core: &Core, coordination: &Coordination, thread: &str, text: &str) -> Result<(), String> {
+    let (project, lead, name) = {
+        let st = core.lock();
+        let t = st.thread(thread).ok_or("thread is gone")?;
+        (t.project.clone(), t.parent.clone().ok_or("only a worker has a lead to report to")?, t.name.clone())
+    };
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > REPORT_CHARS {
+        return Err(format!("a report is 1 to {REPORT_CHARS} characters"));
+    }
+    let sent = {
+        let mut reports = coordination.reports.lock().unwrap();
+        let entry = reports.entry(thread.to_string()).or_default();
+        if entry.sent == REPORTS_MAX {
+            return Err(format!("you have sent {REPORTS_MAX} reports; put the rest in your final message"));
+        }
+        entry.sent += 1;
+        entry.unread.push(text.to_string());
+        entry.sent
+    };
+    if !project.is_empty() {
+        let _ = core.memory.put(&core.store, &project, Some("swarm"), &format!("{name}-report-{sent}"), text, vec![], &lead, false);
+    }
+    core.log_event("report", thread, json!({"lead": lead}));
+    core.update(|_| {});
+    Ok(())
+}
+
 fn new_approval(st: &State, coordination: &Coordination, ids: &[String]) -> bool {
     let mut reported = coordination.approvals.lock().unwrap();
     reported.retain(|id, _| st.thread(id).is_some_and(|t| t.status == Status::WaitingApproval));
@@ -1340,7 +1416,8 @@ fn wait_ids(
     let results = |st: &State| -> Vec<Value> { ids.iter().map(|id| result_of(st, id, cap, json)).collect() };
     let mut ready = None;
     core.wait_until(wait_timeout(seconds, deadline.saturating_duration_since(Instant::now())), |st| {
-        if ready.is_none() && (ids.iter().all(|id| st.thread(id).is_none_or(|t| !t.busy())) || new_approval(st, coordination, ids)) {
+        let reported = || coordination.reports.lock().unwrap().iter().any(|(id, r)| !r.unread.is_empty() && ids.contains(id));
+        if ready.is_none() && (ids.iter().all(|id| st.thread(id).is_none_or(|t| !t.busy())) || new_approval(st, coordination, ids) || reported()) {
             ready = Some(results(st));
         }
         ready.is_some()
@@ -1361,6 +1438,10 @@ fn decorate(core: &Core, coordination: &Coordination, results: &mut [Value]) {
         let Some(id) = r["id"].as_str().map(str::to_string) else { continue };
         if let Some(Value::Object(extra)) = coordination.meta.lock().unwrap().get(&id) {
             r.as_object_mut().expect("result is an object").extend(extra.clone());
+        }
+        let unread = coordination.reports.lock().unwrap().get_mut(&id).map(|entry| std::mem::take(&mut entry.unread));
+        if let Some(unread) = unread.filter(|unread| !unread.is_empty()) {
+            r["reports"] = json!(unread);
         }
         if r["confidence"][0].as_u64().is_some_and(|c| c < 60) {
             add_suggestion(r, "verify");
@@ -1650,6 +1731,9 @@ fn run_with(
         let (c, t, start_captain) = (core.clone(), thread.to_string(), launch.clone());
         g.set("__captains", host(Box::new(move |v| Ok(captains_call(&c, &t, &v, deadline, &*start_captain)?))))?;
         let (c, t) = (core.clone(), thread.to_string());
+        let reports = coordination.clone();
+        g.set("__report", host(Box::new(move |v| Ok(report(&c, &reports, &t, v.as_str().unwrap_or_default()).map(|()| Value::Null)?))))?;
+        let (c, t) = (core.clone(), thread.to_string());
         let shared = coordination.clone();
         let l = logs.clone();
         g.set(
@@ -1675,7 +1759,7 @@ fn run_with(
                 // LEO_NO_PACK turns default packs off for the bench/eval A/B.
                 let pack = v["pack"].as_bool().unwrap_or(std::env::var_os("LEO_NO_PACK").is_none());
                 let task = v["task"].as_str().unwrap_or_default();
-                let (id, notices, start) = delegate(&c, &shared, &t, task, tier, provider, v["key"].as_str(), isolate, scout, pack, profile.as_ref())?;
+                let (id, notices, start) = delegate(&c, &shared, &t, task, tier, provider, v["key"].as_str(), isolate, scout, pack, profile.as_ref(), deadline)?;
                 if let Some(start) = start {
                     launch(&c, &id, start);
                 }
@@ -1731,6 +1815,7 @@ fn run_with(
             host(Box::new(move |v| {
                 let id = v["id"].as_str().unwrap_or_default();
                 owned_child(&c, &t, id)?;
+                wait_to_start(&c, &t, id, deadline)?;
                 c.steer(id, v["text"].as_str().unwrap_or_default())?;
                 Ok(Value::Null)
             })),
@@ -1870,6 +1955,7 @@ const leo = Object.freeze({
   wait: (id, seconds, o) => __call(__wait, { ids: [id], ...__opts(seconds, o) })[0],
   waitAll: (ids, seconds, o) => __call(__wait, { ids, ...__opts(seconds, o) }),
   status: (id) => __call(__status, id),
+  report: (text) => { __call(__report, text); },
   send: (id, text) => { __call(__send, { id, text }); },
   cancel: (id) => { __call(__cancel, id); },
   goal: (id) => __call(__goal, id),
@@ -1920,6 +2006,10 @@ mod tests {
     /// `run` with `T` bound to a task long enough to pass the lint.
     fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String> {
         super::run(core, thread, &format!("const T = '{TASK}';\n{code}"))
+    }
+
+    fn run_briefly(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String> {
+        run_with(core, thread, &format!("const T = '{TASK}';\n{code}"), Duration::from_secs(5), |_, _, _| {})
     }
 
     fn parent(core: &Arc<Core>, depth: u8) -> String {
@@ -2016,7 +2106,7 @@ mod tests {
         );
         let task = "Fix codex handshake timeout during server shutdown and verify all unit tests pass cleanly.";
         let coordination = Coordination::default();
-        let (child_id, notices, _) = delegate(&c, &coordination, &lead, task, None, None, None, false, false, true, None).unwrap();
+        let (child_id, notices, _) = delegate(&c, &coordination, &lead, task, None, None, None, false, false, true, None, Instant::now() + RUN_LIMIT).unwrap();
         assert!(notices.iter().any(|n| n.contains("medium -> large")), "notices={notices:?}");
         let meta = coordination.meta.lock().unwrap().get(&child_id).cloned().unwrap();
         assert_eq!(meta["tier_source"], "learned");
@@ -2341,7 +2431,7 @@ mod tests {
         let lead = lead_in(&c, &repo);
         let coordination = Coordination::default();
         std::thread::scope(|scope| {
-            let isolated = scope.spawn(|| delegate(&c, &coordination, &lead, TASK, None, None, None, true, false, false, None));
+            let isolated = scope.spawn(|| delegate(&c, &coordination, &lead, TASK, None, None, None, true, false, false, None, Instant::now() + RUN_LIMIT));
             let deadline = Instant::now() + Duration::from_secs(5);
             while !ready.exists() {
                 assert!(Instant::now() < deadline, "checkout hook did not start");
@@ -3041,6 +3131,25 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_report_wakes_its_waiting_lead_once() {
+        let (c, dir) = core();
+        let lead = parent(&c, 0);
+        let project = c.lock().thread(&lead).unwrap().project.clone();
+        let worker = c.new_thread(&project, Provider::Claude, "default", Some(&lead));
+        c.edit(&worker, |t| t.status = Status::Running);
+        assert!(c.mcp.set(Endpoint { port: 0, tokens: Mutex::default(), coordination: Arc::default(), dir: dir.0.join("mcp") }).is_ok());
+        assert!(run(&c, &lead, "leo.report('up')").unwrap_err().contains("only a worker"));
+        run(&c, &worker, "leo.report('The bug is in src/a.rs')").unwrap();
+        let started = Instant::now();
+        let first = run(&c, &lead, &format!("const r = leo.wait('{worker}', 60); return [r.status, r.reports]")).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(serde_json::from_str::<Value>(&first).unwrap(), json!(["running", ["The bug is in src/a.rs"]]));
+        assert_eq!(run(&c, &lead, &format!("return leo.status('{worker}').reports === undefined")).unwrap(), "true");
+        run(&c, &worker, "for (let i = 0; i < 4; i++) leo.report('more ' + i)").unwrap();
+        assert!(run(&c, &worker, "leo.report('too many')").unwrap_err().contains("you have sent 5 reports"));
+    }
+
+    #[test]
     fn delegation_limits() {
         let (c, _dir) = core();
         let t = parent(&c, 0);
@@ -3060,7 +3169,7 @@ mod tests {
             ("leo.status('someone-else')", "not one of your workers", false),
         ] {
             let script = format!("try {{ {code} }} catch (e) {{ return [e.message, e.retryable] }}");
-            let err: Value = serde_json::from_str(&run(&c, &t, &script).unwrap()).unwrap();
+            let err: Value = serde_json::from_str(&run_briefly(&c, &t, &script).unwrap()).unwrap();
             assert!(err[0].as_str().unwrap().contains(message), "{err}");
             assert_eq!(err[1], retryable);
         }
@@ -3120,14 +3229,69 @@ mod tests {
         let (c, _dir) = core();
         let lead = parent(&c, 0);
         let other = parent(&c, 0);
+        let project = c.lock().thread(&lead).unwrap().project.clone();
+        let child = c.new_thread(&project, Provider::Claude, "default", Some(&lead));
         c.update(|st| {
             st.settings.max_procs = 2;
-            st.thread_mut(&lead).unwrap().status = Status::WaitingApproval;
+            st.thread_mut(&lead).unwrap().status = Status::Running;
             st.thread_mut(&other).unwrap().status = Status::Stopping;
+            st.thread_mut(&child).unwrap().status = Status::Running;
         });
-        let result = run(&c, &lead, "try { leo.delegate({task: T}) } catch (e) { return [e.message, e.retryable] }").unwrap();
+        let result = run_briefly(&c, &lead, "try { leo.delegate({task: T}) } catch (e) { return [e.message, e.retryable] }").unwrap();
         let err: Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(err, json!(["leo is already running 2 agents (limit 2); wait for one to finish", true]));
+        assert_eq!(err, json!(["leo is already running 3 agents (limit 2); wait for one to finish", true]));
+    }
+
+    #[test]
+    fn a_delegation_at_the_limit_waits_and_every_lead_gets_one_worker() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let other = parent(&c, 0);
+        c.update(|st| {
+            st.settings.max_procs = 2;
+            st.thread_mut(&lead).unwrap().status = Status::Running;
+            st.thread_mut(&other).unwrap().status = Status::Running;
+        });
+        let code = "return leo.delegate({task: T, pack: false})";
+        let first = run_with(&c, &lead, &format!("const T = '{TASK}';\n{code}"), RUN_LIMIT, |_, _, _| {}).unwrap();
+        c.edit(&first, |t| t.status = Status::Running);
+        let second = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                c.update(|st| st.thread_mut(&other).unwrap().status = Status::Idle);
+                std::thread::sleep(Duration::from_millis(200));
+                c.turn_done(&first, None);
+            });
+            run_with(&c, &lead, &format!("const T = '{TASK}';\n{code}"), RUN_LIMIT, |_, _, _| {}).unwrap()
+        });
+        assert_ne!(first, second);
+        assert!(!c.lock().thread(&first).unwrap().busy(), "the second started only after a slot freed");
+    }
+
+    #[test]
+    fn stopping_a_lead_cancels_its_waiting_delegation_and_sends_wait_too() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let running = worker_of(&c, &lead, &[]);
+        let idle = worker_of(&c, &lead, &[]);
+        c.update(|st| {
+            st.settings.max_procs = 1;
+            st.thread_mut(&lead).unwrap().status = Status::Running;
+            st.thread_mut(&running).unwrap().status = Status::Running;
+        });
+        assert!(wait_to_start(&c, &lead, &running, Instant::now() + Duration::from_secs(5)).is_ok(), "a busy worker needs no slot");
+        assert!(wait_to_start(&c, &lead, &idle, Instant::now() + Duration::from_secs(5)).unwrap_err().contains("already running"));
+        let stopped = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                c.update(|st| {
+                    st.thread_mut(&lead).unwrap().status = Status::Stopping;
+                    st.thread_mut(&running).unwrap().status = Status::Idle;
+                });
+            });
+            wait_to_start(&c, &lead, &idle, Instant::now() + Duration::from_secs(30))
+        });
+        assert!(stopped.unwrap_err().contains("stopped"));
     }
 
     #[test]
@@ -3148,14 +3312,14 @@ mod tests {
         assert!(c.mcp.set(Endpoint { port: 0, tokens: Mutex::default(), coordination, dir: dir.0.join("mcp") }).is_ok());
         let script = "return leo.delegate({task: T, key: 'same'})";
         assert_eq!(run(&c, &lead, script).unwrap(), child);
-        assert!(run(&c, &other, script).unwrap_err().contains("already running"));
+        assert!(run_briefly(&c, &other, script).unwrap_err().contains("already running"));
         c.update(|st| st.settings.codex.enabled = false);
         let redirect = run(&c, &lead, "return leo.delegate({task: T, key: 'same', provider: 'codex'})").unwrap();
         assert_eq!(redirect, format!("codex is disabled. Reusing the existing worker on claude.\n{child}"));
         c.turn_done(&child, None);
         let replacement = c.new_thread(&project, Provider::Claude, "default", Some(&lead));
         c.edit(&replacement, |t| t.status = Status::Running);
-        assert!(run(&c, &lead, script).unwrap_err().contains("already running"));
+        assert!(run_briefly(&c, &lead, script).unwrap_err().contains("already running"));
     }
 
     #[test]

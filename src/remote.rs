@@ -2,9 +2,12 @@ use crate::core::Core;
 use crate::state::*;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -25,12 +28,17 @@ const IO_LIMIT: Duration = Duration::from_secs(5);
 const REQUEST_LIMIT: Duration = Duration::from_secs(10);
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 const WAIT: Duration = Duration::from_millis(500);
+const HELPER: &str = "leo-tailnet";
+const PREFACE_CAP: usize = 128;
+const RESTART_AFTER: Duration = Duration::from_secs(30);
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reach {
     Off,
     NoTailscale,
+    Starting(String),
+    SignIn(String),
     Listening(SocketAddr),
     Failed(String),
 }
@@ -122,18 +130,31 @@ type Open = Option<(SocketAddr, TcpListener)>;
 
 fn supervise(core: &Weak<Core>) {
     let mut open: Open = None;
+    let mut builtin = Builtin::default();
+    let program = helper_path();
     let live = Arc::new(AtomicUsize::new(0));
     while let Some(core) = core.upgrade() {
         let Some(remote) = core.remote.get() else { return };
-        let enabled = core.lock().settings.remote;
+        let (enabled, fallback) = {
+            let st = core.lock();
+            (st.settings.remote, st.settings.remote_builtin)
+        };
         let address = if enabled { tailscale_address(&interfaces()) } else { None };
-        let reach = reconcile(&mut open, enabled, address.map(|ip| SocketAddr::from((ip, PORT))));
+        let reach = if enabled && fallback && address.is_none() {
+            open = None;
+            let device = device_name(&crate::machine::name());
+            builtin.reach(program.as_deref(), &core.store.dir().join("mcp").join("tailnet"), &device)
+        } else {
+            builtin = Builtin::default();
+            reconcile(&mut open, enabled, address.map(|ip| SocketAddr::from((ip, PORT))))
+        };
         if remote.set_reach(reach) {
             core.update(|_| {});
         }
-        let broken = match &open {
-            Some((_, listener)) => !receive(&core, listener, &live, &|peer, local| tailnet_peer(peer, local, &interfaces())),
-            None => {
+        let broken = match (&open, &builtin.helper) {
+            (Some((_, listener)), _) => !receive(&core, listener, &live, &|peer, local| tailnet_peer(peer, local, &interfaces()), None),
+            (None, Some(helper)) => !receive(&core, &helper.listener, &live, &|peer, _| peer.is_loopback(), Some(&helper.secret)),
+            (None, None) => {
                 drop(core);
                 std::thread::sleep(WAIT);
                 false
@@ -141,9 +162,127 @@ fn supervise(core: &Weak<Core>) {
         };
         if broken {
             open = None;
+            builtin = Builtin::default();
             std::thread::sleep(WAIT);
         }
     }
+}
+
+struct Helper {
+    child: Child,
+    reader: Option<std::thread::JoinHandle<()>>,
+    listener: TcpListener,
+    secret: String,
+    said: Arc<Mutex<Reach>>,
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Helper {
+    fn start(program: &Path, state: &Path, device: &str) -> std::io::Result<Helper> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let secret = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(state)?;
+        let mut child = Command::new(program)
+            .arg(state)
+            .args([device, &PORT.to_string(), &listener.local_addr()?.to_string()])
+            .env("TS_NO_LOGS_NO_SUPPORT", "true")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let said = Arc::new(Mutex::new(Reach::Starting("Connecting to your tailnet".into())));
+        let (output, latest) = (child.stdout.take(), said.clone());
+        let reader = std::thread::spawn(move || {
+            for line in output.into_iter().flat_map(|out| BufReader::new(out).lines().map_while(Result::ok)) {
+                if let Some(reach) = heard(&line) {
+                    *latest.lock().unwrap() = reach;
+                }
+            }
+        });
+        let mut helper = Helper { child, reader: Some(reader), listener, secret, said };
+        if let Some(input) = &mut helper.child.stdin {
+            writeln!(input, "{}", helper.secret)?;
+        }
+        Ok(helper)
+    }
+}
+
+#[derive(Default)]
+struct Builtin {
+    helper: Option<Helper>,
+    failed: Option<(Instant, String)>,
+}
+
+impl Builtin {
+    fn reach(&mut self, program: Option<&Path>, state: &Path, device: &str) -> Reach {
+        if let Some(helper) = &mut self.helper {
+            let running = matches!(helper.child.try_wait(), Ok(None));
+            if !running && let Some(reader) = helper.reader.take() {
+                let _ = reader.join();
+            }
+            let said = helper.said.lock().unwrap().clone();
+            if running {
+                return said;
+            }
+            let why = match said {
+                Reach::Failed(why) => why,
+                _ => "Built-in Tailscale stopped. Trying again shortly.".into(),
+            };
+            self.helper = None;
+            self.failed = Some((Instant::now(), why));
+        }
+        if let Some((at, why)) = &self.failed
+            && at.elapsed() < RESTART_AFTER
+        {
+            return Reach::Failed(why.clone());
+        }
+        let Some(program) = program else { return Reach::Failed("This build does not include built-in Tailscale.".into()) };
+        match Helper::start(program, state, device) {
+            Ok(helper) => {
+                self.helper = Some(helper);
+                Reach::Starting("Connecting to your tailnet".into())
+            }
+            Err(e) => {
+                let why = format!("Could not start built-in Tailscale: {e}");
+                self.failed = Some((Instant::now(), why.clone()));
+                Reach::Failed(why)
+            }
+        }
+    }
+}
+
+fn helper_path() -> Option<PathBuf> {
+    let path = std::env::current_exe().ok()?.with_file_name(HELPER);
+    path.is_file().then_some(path)
+}
+
+fn device_name(machine: &str) -> String {
+    let clean: String = machine.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { ' ' }).collect();
+    let mut name = std::iter::once("leo").chain(clean.split_whitespace()).collect::<Vec<_>>().join("-");
+    name.truncate(63);
+    name.trim_end_matches('-').to_string()
+}
+
+fn heard(line: &str) -> Option<Reach> {
+    let said: Value = serde_json::from_str(line).ok()?;
+    if let Some(url) = said["login"].as_str() {
+        return url.starts_with("https://").then(|| Reach::SignIn(url.into()));
+    }
+    if let Some(ip) = said["ready"].as_str() {
+        let ip: Ipv4Addr = ip.parse().ok()?;
+        return tailnet(ip).then(|| Reach::Listening(SocketAddr::from((ip, PORT))));
+    }
+    if let Some(why) = said["wait"].as_str() {
+        return Some(Reach::Starting(why.into()));
+    }
+    said["error"].as_str().map(|why| Reach::Failed(format!("Built-in Tailscale stopped: {why}")))
 }
 
 fn reconcile(open: &mut Open, enabled: bool, address: Option<SocketAddr>) -> Reach {
@@ -170,7 +309,7 @@ impl Drop for Slot {
     }
 }
 
-fn receive(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, allowed: &dyn Fn(IpAddr, IpAddr) -> bool) -> bool {
+fn receive(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, allowed: &dyn Fn(IpAddr, IpAddr) -> bool, relay: Option<&str>) -> bool {
     let mut wait = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     if unsafe { libc::poll(&mut wait, 1, WAIT.as_millis() as libc::c_int) } == 0 {
         return true;
@@ -180,9 +319,16 @@ fn receive(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, al
             let admitted = stream.local_addr().is_ok_and(|local| allowed(peer.ip(), local.ip()));
             if admitted && live.load(Ordering::Relaxed) < CONNECTIONS {
                 live.fetch_add(1, Ordering::Relaxed);
-                let (core, slot) = (core.clone(), Slot(live.clone()));
+                let (core, slot, secret) = (core.clone(), Slot(live.clone()), relay.map(str::to_owned));
                 let _ = std::thread::Builder::new().spawn(move || {
-                    converse(&core, stream, peer.ip());
+                    let mut stream = stream;
+                    let from = match &secret {
+                        Some(secret) => relayed_peer(&mut stream, secret),
+                        None => Some(peer.ip()),
+                    };
+                    if let Some(from) = from {
+                        converse(&core, stream, from);
+                    }
                     drop(slot);
                 });
             }
@@ -190,6 +336,24 @@ fn receive(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, al
         }
         Err(e) => matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted),
     }
+}
+
+fn relayed_peer(stream: &mut TcpStream, secret: &str) -> Option<IpAddr> {
+    stream.set_nonblocking(false).ok()?;
+    let deadline = Instant::now() + IO_LIMIT;
+    let (mut line, mut byte) = (Vec::new(), [0; 1]);
+    while line.len() < PREFACE_CAP {
+        if read_before(stream, &mut byte, deadline).ok()? == 0 {
+            return None;
+        }
+        if byte[0] == b'\n' {
+            let (given, peer) = std::str::from_utf8(&line).ok()?.split_once(' ')?;
+            let peer: Ipv4Addr = peer.parse().ok()?;
+            return (same(given.as_bytes(), secret.as_bytes()) && tailnet(peer)).then_some(IpAddr::V4(peer));
+        }
+        line.push(byte[0]);
+    }
+    None
 }
 
 fn interfaces() -> Vec<(String, IpAddr)> {
@@ -564,6 +728,10 @@ mod tests {
 
     impl Running {
         fn new() -> Running {
+            Running::relayed(None)
+        }
+
+        fn relayed(secret: Option<&'static str>) -> Running {
             let dir = TestDir::new();
             let (core, id) = thread(&dir);
             core.update(|st| st.settings.remote = true);
@@ -577,7 +745,7 @@ mod tests {
                 let live = Arc::new(AtomicUsize::new(0));
                 while !done.load(Ordering::Relaxed) {
                     let (_, tcp) = open.as_ref().unwrap();
-                    receive(&owner, tcp, &live, &|peer, _| peer.is_loopback());
+                    receive(&owner, tcp, &live, &|peer, _| peer.is_loopback(), secret);
                 }
             });
             Running { core, id, addr, token, stop, listener: Some(listener), _dir: dir }
@@ -630,6 +798,52 @@ mod tests {
         fn claude(&self) {
             self.core.update(|st| st.thread_mut(&self.id).unwrap().provider = Provider::Claude);
         }
+    }
+
+    #[test]
+    fn only_the_built_in_helper_can_relay_a_tailnet_phone() {
+        let running = Running::relayed(Some("s3cret"));
+        let ask = |preface: &str, token: &str| {
+            running.raw(&format!("{preface}GET /api/threads/{} HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {token}\r\n\r\n", running.id)).0
+        };
+        assert_eq!(ask("s3cret 100.101.2.3\n", &running.token), 200);
+        assert_eq!(ask("s3cret 100.101.2.3\n", "guess"), 401);
+        for refused in ["", "wrong 100.101.2.3\n", "s3cret 192.168.1.4\n", "s3cret\n"] {
+            assert_eq!(ask(refused, &running.token), 0, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn the_helper_is_started_heard_and_stopped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let program = PathBuf::from(dir.file("helper", b"#!/bin/sh\necho '{\"ready\":\"100.101.2.3\"}'\nexec cat >/dev/null\n"));
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = dir.0.join("tailnet");
+        let mut builtin = Builtin::default();
+        let wanted = Reach::Listening("100.101.2.3:47433".parse().unwrap());
+        let until = Instant::now() + Duration::from_secs(10);
+        while builtin.reach(Some(&program), &state, "leo-test") != wanted {
+            assert!(Instant::now() < until, "the helper never reported an address");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::metadata(&state).unwrap().permissions().mode() & 0o777, 0o700);
+        let pid = builtin.helper.as_ref().unwrap().child.id() as libc::pid_t;
+        drop(builtin);
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the helper is gone");
+        assert!(matches!(Builtin::default().reach(None, &state, "leo-test"), Reach::Failed(_)));
+    }
+
+    #[test]
+    fn helper_reports_are_checked_before_they_are_shown() {
+        assert_eq!(heard(r#"{"ready":"100.101.2.3"}"#), Some(Reach::Listening("100.101.2.3:47433".parse().unwrap())));
+        assert_eq!(heard(r#"{"login":"https://login.tailscale.com/a/1"}"#), Some(Reach::SignIn("https://login.tailscale.com/a/1".into())));
+        for refused in [r#"{"ready":"192.168.0.2"}"#, r#"{"login":"file:///etc/passwd"}"#, "not json"] {
+            assert_eq!(heard(refused), None, "{refused}");
+        }
+        assert_eq!(device_name("Ada's MacBook Pro!"), "leo-ada-s-macbook-pro");
+        assert_eq!(device_name(""), "leo");
+        assert!(device_name(&"x".repeat(200)).len() <= 63);
     }
 
     fn command(detail: &str) -> Item {

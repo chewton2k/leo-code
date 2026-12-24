@@ -732,7 +732,7 @@ impl Core {
         let mut saved = self.saved.lock().unwrap();
         let (at, n) = saved.entry(t.id.clone()).or_insert((Instant::now(), t.items.len()));
         if at.elapsed() >= CHECKPOINT_EVERY || t.items.len() >= *n + CHECKPOINT_ITEMS {
-            self.save_thread(t);
+            self.checkpoint_thread(t);
             (*at, *n) = (Instant::now(), t.items.len());
         }
     }
@@ -800,6 +800,12 @@ impl Core {
         // An unloaded thread's items are empty in memory; writing them would erase its history.
         if t.loaded {
             self.store.save_items(&t.id, &t.items);
+        }
+    }
+
+    fn checkpoint_thread(&self, t: &Thread) {
+        if t.loaded {
+            self.store.checkpoint_items(&t.id, &t.items);
         }
     }
 
@@ -1554,7 +1560,7 @@ impl Core {
     fn start_request(&self, t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
         let compact = t.provider == Provider::Codex && text == "/compact" && images.is_empty();
         if !t.is_worker() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
-            let hints = self.memory.context_hints(&self.store, &t.project, &text, 700);
+            let hints = self.memory.context_hints(&self.store, &t.project, &text, &t.id, 700);
             t.recall = (!hints.is_empty()).then(|| format!("{}\n{hints}", crate::memory::HINTS_HEADER));
         }
         if let Some(c) = &t.captain {
@@ -1875,7 +1881,13 @@ impl Core {
             let on = [st.settings.claude.enabled, st.settings.codex.enabled];
             let mut starts = vec![];
             let mut cleared = false;
+            let mut room = st.settings.max_procs.saturating_sub(st.threads.iter().filter(|t| t.busy()).count());
             for t in st.threads.iter_mut().filter(|t| t.loaded && due(t)) {
+                let starts_work = t.resume_text.is_some() && !t.archived && t.status == Status::Failed
+                    && on[(t.provider == Provider::Codex) as usize];
+                if starts_work && room == 0 {
+                    continue;
+                }
                 t.resume_at = None;
                 t.rev += 1;
                 cleared = true;
@@ -1895,6 +1907,7 @@ impl Core {
                     self.log_turn_start(t, false);
                     self.save_thread(t);
                     starts.push((t.id.clone(), start));
+                    room -= 1;
                 }
             }
             if cleared {
@@ -2843,9 +2856,9 @@ impl Core {
     pub fn checkpoint(&self, thread: &str) {
         let st = self.lock();
         if let Some(t) = st.thread(thread) {
-            self.save_thread(t);
+            self.checkpoint_thread(t);
         }
-        self.store.save_meta(&st);
+        self.store.checkpoint_meta(&st);
     }
 
     pub(crate) fn end_turn(self: &Arc<Self>, thread: &str, turn: u64, end: TurnEnd) {
@@ -4290,7 +4303,7 @@ pub(crate) mod tests {
         });
         assert!(!core.lock().settings.task_routing);
         core.finish_turn(&worker, 1, TurnEnd::Failed("the handshake test hung".into()));
-        let hints = core.memory.context_hints(&core.store, &project, task, 700);
+        let hints = core.memory.context_hints(&core.store, &project, task, "", 700);
         assert!(hints.contains("[past failure] the handshake test hung"), "{hints}");
     }
 
@@ -5802,6 +5815,25 @@ pub(crate) mod tests {
         core.update(|st| st.settings.codex.enabled = true);
         core.cancel_resume(&id);
         assert!(core.prepare_due(at).is_empty());
+    }
+
+    #[test]
+    fn resumes_past_the_agent_limit_wait_for_a_free_slot() {
+        let dir = TestDir::new();
+        let (core, first) = thread(&dir);
+        let project = core.lock().projects[0].id.clone();
+        let second = core.new_thread(&project, Provider::Claude, "default", None);
+        core.update(|st| st.settings.max_procs = 1);
+        let at = unix_now();
+        for id in [&first, &second] {
+            core.edit(id, |t| (t.status, t.resume_at, t.resume_text) = (Status::Failed, Some(at), Some("go".into())));
+        }
+        assert_eq!(core.prepare_due(at).len(), 1);
+        assert!(core.prepare_due(at).is_empty());
+        let waiting = core.lock().threads.iter().filter(|t| t.resume_at == Some(at)).map(|t| t.id.clone()).collect::<Vec<_>>();
+        assert_eq!(waiting.len(), 1);
+        core.update(|st| st.threads.iter_mut().for_each(|t| if t.status == Status::Running { t.status = Status::Idle }));
+        assert_eq!(core.prepare_due(at)[0].0, waiting[0]);
     }
 
     #[test]
