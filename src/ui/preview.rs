@@ -235,16 +235,23 @@ mod tests {
         let covered_by = |id: &str, at: egui::Pos2| {
             let ctx = egui::Context::default();
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                egui::Area::new(egui::Id::new(id)).fixed_pos(at).show(ui.ctx(), |ui| {
-                    ui.label("over");
+            for _ in 0..2 {
+                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    egui::Area::new(egui::Id::new(id)).fixed_pos(at).show(ui.ctx(), |ui| {
+                        ui.label("over");
+                    });
                 });
+            }
+            let layers = ctx.memory(|memory| {
+                let visible = memory.areas().visible_layer_ids();
+                visible.into_iter().map(|layer| (layer.order, memory.area_rect(layer.id))).collect::<Vec<_>>()
             });
-            covered(&ctx, spot)
+            (covered(&ctx, spot), layers)
         };
-        assert!(covered_by("menu", egui::pos2(450.0, 150.0)));
-        assert!(!covered_by("menu", egui::pos2(10.0, 10.0)));
-        assert!(!covered_by("changes-overlay", egui::pos2(450.0, 150.0)));
+        let (over, layers) = covered_by("menu", egui::pos2(450.0, 150.0));
+        assert!(over, "{layers:?}");
+        assert!(!covered_by("menu", egui::pos2(10.0, 10.0)).0);
+        assert!(!covered_by("changes-overlay", egui::pos2(450.0, 150.0)).0);
     }
 
     #[test]
