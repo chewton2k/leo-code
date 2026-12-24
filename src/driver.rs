@@ -117,6 +117,7 @@ fn key(s: &str) -> Option<(Key, Modifiers)> {
         "," => Key::Comma,
         "/" => Key::Slash,
         "tab" => Key::Tab,
+        "backspace" => Key::Backspace,
         "up" => Key::ArrowUp,
         "down" => Key::ArrowDown,
         // Scripts quit through the `quit` step, never a real ⌘Q.

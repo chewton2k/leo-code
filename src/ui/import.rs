@@ -22,6 +22,7 @@ enum Step {
 #[derive(Clone)]
 enum Choice {
     Go(Step),
+    Paste(Source, String),
     Project(String),
     Enter(String),
 }
@@ -118,6 +119,10 @@ fn expand(path: &str, home: &str) -> PathBuf {
         Some(rest) if !home.is_empty() => PathBuf::from(format!("{}{rest}", home.trim_end_matches('/'))),
         _ => PathBuf::from(path),
     }
+}
+
+fn already_there(folder: &Path, name: &str) -> Option<String> {
+    (folder.is_absolute() && folder.join(name).exists()).then(|| format!("“{name}” already exists here. Choose another folder."))
 }
 
 fn parent_path(query: &str) -> Option<&str> {
@@ -289,6 +294,11 @@ impl App {
         match &import.step {
             Step::Start => {
                 let steps = [Step::Name, Step::Folder(Then::Add), Step::Address, Step::GitHub];
+                match git::pasted_source(&import.query) {
+                    Some(Ok((source, name))) => choices.push(Choice::Paste(source, name)),
+                    Some(Err(e)) => note = Some(e),
+                    None => {}
+                }
                 choices.extend(SOURCES.iter().zip(steps).filter(|((_, name, _), _)| name.to_lowercase().contains(&needle)).map(|(_, step)| Choice::Go(step)));
                 choices.extend(projects.iter().filter(|p| p.name.to_lowercase().contains(&needle)).map(|p| Choice::Project(p.id.clone())));
             }
@@ -324,6 +334,11 @@ impl App {
                 }
             }
         }
+
+        let taken = match &import.step {
+            Step::Folder(Then::Create(name) | Then::Clone(_, name)) => already_there(&expand(&import.query, &home), name),
+            _ => None,
+        };
 
         let count = choices.len();
         let end = egui::text::CCursor::new(import.query.chars().count()).index;
@@ -370,7 +385,7 @@ impl App {
                         import.query.clear();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !action.is_empty() && ui.add(primary_button(&format!("{action}  ⌘↵"))).clicked() {
+                        if !action.is_empty() && ui.add_enabled(taken.is_none(), primary_button(&format!("{action}  ⌘↵"))).clicked() {
                             confirm = true;
                         }
                         let field = egui::TextEdit::singleline(&mut import.query).id(egui::Id::new(FIELD)).hint_text(hint)
@@ -390,6 +405,14 @@ impl App {
             if import.step == Step::Start {
                 self.cloning_status(ui);
             }
+            let message = import.error.clone().map(|e| (e, p().bad))
+                .or_else(|| taken.clone().map(|t| (t, p().warn)))
+                .or_else(|| note.clone().map(|n| (n, p().muted)));
+            if let Some((message, color)) = &message {
+                Frame::new().inner_margin(Margin { left: 16, right: 16, top: 10, bottom: 2 }).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(message).color(*color)).wrap());
+                });
+            }
             Frame::new().inner_margin(8).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt(("import-rows", std::mem::discriminant(&import.step))).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -397,7 +420,7 @@ impl App {
                     let mut shortcut = 0;
                     for (i, choice) in choices.iter().enumerate() {
                         let title = match choice {
-                            Choice::Go(_) => "Sources",
+                            Choice::Go(_) | Choice::Paste(..) => "Sources",
                             Choice::Project(_) => "Projects",
                             Choice::Enter(_) => "Folders",
                         };
@@ -443,6 +466,16 @@ impl App {
                                     });
                                 })
                             }
+                            Choice::Paste(_, name) => {
+                                let label = format!("Clone {name}");
+                                let response = row_of(ui, 34.0, &label, selected, 0.0, |ui| {
+                                    ui.add_sized([20.0, 18.0], egui::Label::new(ico(icon::LINK).color(p().muted)));
+                                    ui.label(RichText::new(&label).color(p().text));
+                                    ui.label(RichText::new("From the link you pasted").size(12.0).color(p().faint));
+                                });
+                                self.hot.insert("import-paste", response.rect);
+                                response
+                            }
                             Choice::Enter(name) => row_of(ui, 34.0, name, selected, 0.0, |ui| {
                                 ui.add_sized([20.0, 18.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().muted)));
                                 ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
@@ -455,12 +488,7 @@ impl App {
                             picked = Some(i);
                         }
                     }
-                    let message = import.error.as_ref().map(|e| (e.clone(), p().bad)).or_else(|| note.clone().map(|n| (n, p().muted)));
-                    if let Some((message, color)) = message {
-                        Frame::new().inner_margin(Margin::symmetric(8, 8)).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(message).color(color)).wrap());
-                        });
-                    } else if choices.is_empty() && enter_step.is_none() {
+                    if message.is_none() && choices.is_empty() && enter_step.is_none() {
                         Frame::new().inner_margin(Margin::symmetric(8, 8)).show(ui, |ui| {
                             ui.label(RichText::new(if matches!(import.step, Step::Folder(_)) { "No folders here" } else { "No matches" }).color(p().muted));
                         });
@@ -546,6 +574,10 @@ impl App {
                     self.select_project(id);
                     return;
                 }
+                Choice::Paste(source, name) => {
+                    let query = self.start_folder(&home);
+                    import.show(Step::Folder(Then::Clone(source, name)), query);
+                }
                 Choice::Enter(name) => {
                     let query = format!("{}{name}/", split_path(&import.query).0);
                     import.show(import.step.clone(), query);
@@ -595,6 +627,14 @@ mod tests {
         }
         assert_eq!(list_folders(&dir.0.join("missing")), Ok(vec![]));
         assert!(list_folders(&dir.0.join("file")).is_err());
+    }
+
+    #[test]
+    fn a_taken_folder_name_is_reported_before_submitting() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(dir.0.join("app")).unwrap();
+        assert!(already_there(&dir.0, "app").is_some());
+        assert!(already_there(&dir.0, "other").is_none());
     }
 
     fn app(dir: &crate::core::tests::TestDir) -> App {

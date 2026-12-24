@@ -549,7 +549,7 @@ impl App {
                 }
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
-                    .hint_text(RichText::new("Describe the task").font(writing(15.0)).color(p().faint))
+                    .hint_text(RichText::new("Describe the task, / for skills, @ for files").font(writing(15.0)).color(p().faint))
                     .font(writing(15.0))
                     .layouter(&mut layouter)
                     .desired_rows(2)

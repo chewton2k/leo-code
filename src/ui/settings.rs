@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 const SETTINGS_TABS: [(&str, &str, &str, &str); 7] = [
     (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch"),
-    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify awake idle usage cache approvals profiles storage memory computer routing"),
+    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify awake idle usage cache context approvals permissions profiles storage build files memory computer routing runs"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky reduce motion color"),
@@ -14,6 +14,28 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 7] = [
 ];
 
 const SETTINGS_NAV: [(&str, &[usize]); 4] = [("", &[0, 5]), ("Agents", &[1, 2]), ("Code", &[6]), ("Leo Code", &[3, 4])];
+
+fn unused_name<'a>(base: &str, from: usize, taken: impl Iterator<Item = &'a str>) -> String {
+    let taken: Vec<&str> = taken.collect();
+    (from..).map(|n| format!("{base}-{n}")).find(|name| !taken.contains(&name.as_str())).expect("fewer names than numbers")
+}
+
+fn disclosure(ui: &mut Ui, title: &str, note: &str, force: bool) -> (egui::Rect, bool) {
+    let id = egui::Id::new(("settings-disclosure", title));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    ui.add_space(24.0);
+    let caret = if open || force { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+    let response = row_of(ui, 34.0, title, false, 0.0, |ui| {
+        ui.add_sized([16.0, 16.0], egui::Label::new(ico(caret).color(p().muted)));
+        ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
+        ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p().faint)).truncate());
+    });
+    if response.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    (response.rect, open || force)
+}
 
 fn tab_matches(tab: usize, query: &str) -> bool {
     let query = query.trim().to_lowercase();
@@ -1281,7 +1303,14 @@ impl App {
                         1 => self.providers_page(ui),
                         2 => {
                 let mut next = self.core.lock().settings.clone();
-                self.storage_section(ui, &mut next.auto_clear_build_files);
+                section(ui, "Permissions", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Command approvals", "Risky commands are blocked. Other commands can run freely or wait for your approval when required."), |ui| {
+                        choice(ui, &mut next.autonomous, &[(false, "Ask first"), (true, "Run freely")]);
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Let agents use this Mac", "Screenshots, clicks and typing through leo_run. Leo Code needs Screen Recording and Accessibility permission."), |ui| {
+                        switch(ui, "Let agents use this Mac", &mut next.computer_use);
+                    });
+                });
                 section(ui, "While agents work", |ui| {
                     setting(ui, true, |ui| label_with_note(ui, "Notify me", "When an agent finishes or needs you while leo is in the background"), |ui| {
                         switch(ui, "Notify me", &mut next.notify);
@@ -1294,20 +1323,6 @@ impl App {
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Plan usage warning", "Warns once per plan window when allowance is low"), |ui| {
                         choice(ui, &mut next.usage_warn, &[(0, "Off"), (75, "25% left"), (90, "10% left")]);
-                    });
-                });
-                section(ui, "Prompt cache", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Lead cache duration", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
-                        choice(ui, &mut next.lead_cache_1h, &[(false, "5 min"), (true, "1 hour")]);
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Let agents manage their context", "Agents can summarize earlier events and retrieve the originals by tag."), |ui| {
-                        switch(ui, "Let agents manage their context", &mut next.agent_context);
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Let agents use this Mac", "Screenshots, clicks and typing through leo_run. Leo Code needs Screen Recording and Accessibility permission."), |ui| {
-                        switch(ui, "Let agents use this Mac", &mut next.computer_use);
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Command approvals", "Risky commands are blocked. Other commands can run freely or wait for your approval when required."), |ui| {
-                        choice(ui, &mut next.autonomous, &[(false, "Ask first"), (true, "Run freely")]);
                     });
                 });
                 section(ui, "Workers", |ui| {
@@ -1323,15 +1338,28 @@ impl App {
                     let mut add = false;
                     setting(ui, true, |ui| label_with_note(ui, "Profiles", "Save instructions and permissions for repeat tasks."), |ui| add = ui.button("Add profile").clicked());
                     if add {
-                        next.profiles.push(crate::state::Profile { name: format!("profile-{}", next.profiles.len() + 1), ..Default::default() });
+                        let name = unused_name("profile", 1, next.profiles.iter().map(|p| p.name.as_str()));
+                        next.profiles.push(crate::state::Profile { name, ..Default::default() });
                     }
                     let mut remove = None;
+                    let mut renamed = None;
+                    let names: Vec<String> = next.profiles.iter().map(|p| p.name.clone()).collect();
                     for (i, prof) in next.profiles.iter_mut().enumerate() {
                         let efforts = prof.provider.unwrap_or(default_provider).efforts();
                         let (name, provider, model, effort, scout) = (&mut prof.name, &mut prof.provider, &mut prof.model, &mut prof.effort, &mut prof.scout);
-                        setting(ui, false, |ui| { ui.add(text_field(egui::TextEdit::singleline(name)).hint_text("Name").desired_width(ui.available_width().clamp(80.0, 180.0))); }, |ui| {
+                        let taken = name.trim().is_empty() || names.iter().enumerate().any(|(other, used)| other != i && used == name);
+                        let why = if name.trim().is_empty() { "Needs a name" } else { "Name already used" };
+                        setting(ui, false, |ui| {
+                            let field = ui.add(text_field(egui::TextEdit::singleline(name)).hint_text("Name").desired_width(ui.available_width().clamp(80.0, 180.0)));
+                            if field.lost_focus() && taken {
+                                renamed = Some(i);
+                            }
+                        }, |ui| {
                             if ui.button("Remove").clicked() {
                                 remove = Some(i);
+                            }
+                            if taken {
+                                ui.label(RichText::new(why).size(12.0).color(p().warn));
                             }
                         });
                         if next.task_routing {
@@ -1354,6 +1382,11 @@ impl App {
                         });
                         ui.add(text_field(egui::TextEdit::multiline(&mut prof.instructions)).hint_text("Instructions for this worker").desired_rows(3).desired_width(f32::INFINITY));
                         ui.add_space(10.0);
+                    }
+                    if let Some(i) = renamed {
+                        let base = next.profiles[i].name.trim().to_string();
+                        let others = names.iter().enumerate().filter(|(other, _)| *other != i).map(|(_, used)| used.as_str());
+                        next.profiles[i].name = if base.is_empty() { unused_name("profile", 1, others) } else { unused_name(&base, 2, others) };
                     }
                     if let Some(i) = remove {
                         next.profiles.remove(i);
@@ -1384,11 +1417,28 @@ impl App {
                         }
                     });
                 }
+                let searched = self.settings_search.trim().to_lowercase();
+                let found = !searched.is_empty() && "context cache storage build files memory worker runs".contains(&searched);
+                let (toggle, advanced) = disclosure(ui, "Advanced", "Context, cache, storage, memory and recent runs", found);
+                self.hot.insert("settings-advanced", toggle);
+                if advanced {
+                section(ui, "Context and cache", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Lead cache duration", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
+                        choice(ui, &mut next.lead_cache_1h, &[(false, "5 min"), (true, "1 hour")]);
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Let agents manage their context", "Agents can summarize earlier events and retrieve the originals by tag."), |ui| {
+                        switch(ui, "Let agents manage their context", &mut next.agent_context);
+                    });
+                });
+                self.storage_section(ui, &mut next.auto_clear_build_files);
+                }
                 if next != self.core.lock().settings {
                     self.core.save_settings(next);
                 }
-                self.memory_section(ui);
-                self.recent_runs(ui);
+                if advanced {
+                    self.memory_section(ui);
+                    self.recent_runs(ui);
+                }
 
                         }
                         3 => self.shortcuts_page(ui),
@@ -1505,6 +1555,13 @@ mod tests {
         assert_eq!(found("codex"), [1]);
         assert_eq!(found("").len(), SETTINGS_TABS.len());
         assert!(found("zzz").is_empty());
+    }
+
+    #[test]
+    fn a_new_or_renamed_profile_never_reuses_a_name() {
+        assert_eq!(unused_name("profile", 1, ["profile-2"].into_iter()), "profile-1");
+        assert_eq!(unused_name("profile", 1, ["profile-1", "profile-2"].into_iter()), "profile-3");
+        assert_eq!(unused_name("review", 2, ["review", "review-2"].into_iter()), "review-3");
     }
 
     #[test]

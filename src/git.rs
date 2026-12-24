@@ -1226,8 +1226,54 @@ pub enum Source {
     GitHub(String),
 }
 
+fn pasted_address(input: &str) -> &str {
+    let text = input.trim();
+    let text = text.strip_prefix("$ ").unwrap_or(text);
+    let address = match text.strip_prefix("git clone ").or_else(|| text.strip_prefix("gh repo clone ")) {
+        Some(rest) => {
+            let words = || rest.split_whitespace().map(|word| word.trim_matches(['"', '\'', '<', '>'])).filter(|word| !word.starts_with('-'));
+            words().find(|word| word.contains("://") || word.contains('@') || word.starts_with("github.com/"))
+                .or_else(|| words().find(|word| word.contains('/')))
+                .unwrap_or_default()
+        }
+        None => text,
+    };
+    address.trim_matches(['"', '\'', '<', '>'])
+}
+
+fn github_path(address: &str) -> Option<&str> {
+    ["https://github.com/", "http://github.com/", "https://www.github.com/", "github.com/", "www.github.com/"]
+        .iter()
+        .find_map(|prefix| address.strip_prefix(prefix))
+}
+
+fn github_repository(path: &str) -> &str {
+    let path = path.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
+    let mut slashes = path.match_indices('/').map(|(at, _)| at).skip(1);
+    let Some(end) = slashes.next() else { return path };
+    let page = path[end + 1..].split('/').next().unwrap_or_default();
+    let known = ["actions", "blob", "commit", "commits", "issues", "pull", "pulls", "releases", "tree", "wiki"];
+    if known.contains(&page) { &path[..end] } else { path }
+}
+
+pub fn pasted_source(input: &str) -> Option<Result<(Source, String), String>> {
+    let text = input.trim();
+    let text = text.strip_prefix("$ ").unwrap_or(text);
+    let address = pasted_address(text);
+    if text.starts_with("gh repo clone ") || github_path(address).is_some() {
+        return Some(github_source(input));
+    }
+    let link = text.starts_with("git clone ") || address.contains("://") || address.starts_with("git@");
+    link.then(|| url_source(input))
+}
+
 pub fn url_source(input: &str) -> Result<(Source, String), String> {
-    let url = input.trim();
+    let address = pasted_address(input);
+    let url = match github_path(address) {
+        Some(path) => format!("https://github.com/{}", github_repository(path)),
+        None => address.to_string(),
+    };
+    let url = url.as_str();
     let plain = !url.starts_with('-') && !url.contains("::") && !url.chars().any(|c| c.is_control() || c.is_whitespace());
     let remote = ["https://", "ssh://"].iter().any(|scheme| url.strip_prefix(scheme).is_some_and(|rest| !rest.is_empty() && !rest.starts_with('-')));
     let scp = !url.contains("://") && url.split_once(':').is_some_and(|(host, path)| {
@@ -1245,8 +1291,9 @@ pub fn url_source(input: &str) -> Result<(Source, String), String> {
 }
 
 pub fn github_source(input: &str) -> Result<(Source, String), String> {
-    let text = input.trim().trim_end_matches('/');
-    let text = text.strip_prefix("https://github.com/").unwrap_or(text);
+    let address = pasted_address(input);
+    let web = github_path(address).or_else(|| ["git@github.com:", "ssh://git@github.com/"].iter().find_map(|prefix| address.strip_prefix(prefix)));
+    let text = web.map_or_else(|| address.trim_end_matches('/'), github_repository);
     let text = text.strip_suffix(".git").unwrap_or(text);
     let part = |s: &str| !s.is_empty() && !s.starts_with(['-', '.']) && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     match text.split_once('/') {
@@ -1866,6 +1913,26 @@ mod tests {
         for input in ["ext::sh -c id", "ext::sh", "-oProxyCommand=x", "--upload-pack=x", "file:///etc", "/local/repo", "../repo", "https://", "https://-x/a", "git@-oProxyCommand:x", "https://host/..", "https://host/a b", "http://host/a"] {
             assert!(url_source(input).is_err(), "{input}");
         }
+        let app = |source: Source| Ok((source, "app".to_string()));
+        let web = || Source::Url("https://github.com/owner/app".into());
+        for (pasted, source) in [
+            ("git clone https://example.com/owner/app.git", Source::Url("https://example.com/owner/app.git".into())),
+            ("$ git clone --branch feature/x git@host.com:team/app.git somewhere", Source::Url("git@host.com:team/app.git".into())),
+            ("<https://example.com/a/app>", Source::Url("https://example.com/a/app".into())),
+            ("github.com/owner/app", web()),
+            ("https://github.com/owner/app/tree/main?tab=readme", web()),
+        ] {
+            assert_eq!(url_source(pasted), app(source), "{pasted}");
+        }
+        for pasted in ["github.com/owner/app", "gh repo clone owner/app", "git@github.com:owner/app.git", "https://github.com/owner/app/pull/3", "git clone 'https://github.com/owner/app.git'"] {
+            assert_eq!(github_source(pasted), app(Source::GitHub("owner/app".into())), "{pasted}");
+        }
+        assert!(url_source("git clone --upload-pack=touch").is_err());
+        assert!(github_source("a/b/c").is_err());
+        assert_eq!(pasted_source("https://github.com/owner/app"), Some(app(Source::GitHub("owner/app".into()))));
+        assert_eq!(pasted_source("ssh://host/team/app"), Some(app(Source::Url("ssh://host/team/app".into()))));
+        assert_eq!(pasted_source("notes"), None);
+        assert_eq!(pasted_source("owner/app"), None);
         assert_eq!(github_source("owner/app"), Ok((Source::GitHub("owner/app".into()), "app".into())));
         assert_eq!(github_source("https://github.com/owner/app.git/"), Ok((Source::GitHub("owner/app".into()), "app".into())));
         for input in ["owner", "-owner/app", "owner/-app", "owner/..", "owner/app/extra", "owner/a b", "owner/$(id)"] {
