@@ -732,7 +732,7 @@ impl Core {
         let mut saved = self.saved.lock().unwrap();
         let (at, n) = saved.entry(t.id.clone()).or_insert((Instant::now(), t.items.len()));
         if at.elapsed() >= CHECKPOINT_EVERY || t.items.len() >= *n + CHECKPOINT_ITEMS {
-            self.save_thread(t);
+            self.checkpoint_thread(t);
             (*at, *n) = (Instant::now(), t.items.len());
         }
     }
@@ -800,6 +800,12 @@ impl Core {
         // An unloaded thread's items are empty in memory; writing them would erase its history.
         if t.loaded {
             self.store.save_items(&t.id, &t.items);
+        }
+    }
+
+    fn checkpoint_thread(&self, t: &Thread) {
+        if t.loaded {
+            self.store.checkpoint_items(&t.id, &t.items);
         }
     }
 
@@ -2843,9 +2849,9 @@ impl Core {
     pub fn checkpoint(&self, thread: &str) {
         let st = self.lock();
         if let Some(t) = st.thread(thread) {
-            self.save_thread(t);
+            self.checkpoint_thread(t);
         }
-        self.store.save_meta(&st);
+        self.store.checkpoint_meta(&st);
     }
 
     pub(crate) fn end_turn(self: &Arc<Self>, thread: &str, turn: u64, end: TurnEnd) {
