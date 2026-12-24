@@ -228,7 +228,7 @@ fn panel_size_range(minimum: f32, preferred_max: f32, space: f32, reserve: f32) 
 }
 
 impl ResizePanel {
-    fn show(self, ui: &mut Ui, core: Arc<Core>, frame: Frame, contents: impl FnOnce(&mut Ui)) {
+    fn show(self, ui: &mut Ui, open: bool, core: Arc<Core>, frame: Frame, contents: impl FnOnce(&mut Ui)) {
         let width = ui.available_width();
         let height = ui.available_height();
         let (id, panel, default, range, setting): (_, _, _, _, fn(&mut Settings) -> &mut Option<f32>) = match self {
@@ -240,26 +240,36 @@ impl ResizePanel {
                 panel_size_range(140.0, 620.0, height, 300.0), |s| &mut s.terminal_height),
         };
         let id = egui::Id::new(id);
+        let slide = ui.ctx().animate_bool_responsive(id.with("animation"), open);
+        if slide == 0.0 {
+            ui.skip_ahead_auto_ids(1);
+            return;
+        }
         let handle = ui.read_response(id.with("__resize"));
         let reset = handle.as_ref().is_some_and(|r| r.double_clicked());
         let released = handle.as_ref().is_some_and(|r| r.drag_stopped());
         let saved = *setting(&mut core.lock().settings);
         let axis = matches!(self, Self::Terminal) as usize;
         ui.data_mut(|d| d.remove::<egui::panel::PanelState>(id));
-        let response = panel
+        let panel = panel
             .resizable(true)
             .show_separator_line(false)
             .default_size(if reset { default } else { saved.unwrap_or(default) })
             .size_range(range.clone())
-            .frame(frame)
-            .show(ui, |ui| {
-                if axis == 0 {
-                    ui.set_min_width(ui.available_width());
-                } else {
-                    ui.set_min_height(ui.available_height());
-                }
-                contents(ui);
-            });
+            .frame(frame);
+        let filled = |ui: &mut Ui| {
+            if axis == 0 {
+                ui.set_min_width(ui.available_width());
+            } else {
+                ui.set_min_height(ui.available_height());
+            }
+            contents(ui);
+        };
+        if slide < 1.0 {
+            panel.show_collapsible(ui, &mut { open }, filled);
+            return;
+        }
+        let response = panel.show(ui, filled);
         if reset || released {
             let size = response.response.rect.size()[axis].clamp(*range.start(), *range.end());
             let next = (!reset).then_some(size);
@@ -1014,10 +1024,11 @@ impl eframe::App for App {
         self.sync_draft();
         // Without the sidebar the header would sit under the macOS traffic lights.
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        if self.sidebar_hidden && !full && cfg!(target_os = "macos") {
+        let sidebar_shown = ctx.animate_bool_responsive(egui::Id::new("sidebar").with("animation"), !self.sidebar_hidden);
+        if sidebar_shown < 1.0 && !full && cfg!(target_os = "macos") {
             egui::Panel::left("traffic-spacer")
                 .show_separator_line(false)
-                .exact_size(60.0)
+                .exact_size(60.0 * (1.0 - sidebar_shown))
                 .resizable(false)
                 .frame(Frame::new().fill(p().page))
                 .show(ui, |ui| {
@@ -1040,11 +1051,12 @@ impl eframe::App for App {
         let editor_workspace = self.editor.expanded && self.show_changes && !self.page_open();
         let overlay = ctx.viewport_rect().width() < 900.0;
         let was_changes = self.show_changes;
-        if !editor_workspace && self.show_changes && !self.page_open() && !overlay {
+        if !editor_workspace && !self.page_open() && !overlay {
             self.changes_panel(ui);
         }
         let was_terminal = self.show_terminal;
-        if self.show_terminal && !self.page_open() {
+        let drawer = ctx.animate_bool_responsive(egui::Id::new("terminal").with("animation"), self.show_terminal);
+        if drawer > 0.0 && !self.page_open() {
             self.terminal_drawer(ui);
         }
         let changes_bottom = ui.available_rect_before_wrap().bottom();
@@ -1347,6 +1359,34 @@ fn pending_approvals(st: &crate::state::State) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panel_slides_open_and_closed_instead_of_jumping() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = Core::new(crate::store::Store::open(dir.0.clone()), || {});
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut taken = |open: bool| {
+            time += 0.03;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), predicted_dt: 0.03, ..Default::default() };
+            let mut left = 0.0;
+            let mut out = ctx.run_ui(input, |ui| {
+                ResizePanel::Sidebar.show(ui, open, core.clone(), Frame::NONE, |_| {});
+                left = ui.available_rect_before_wrap().left();
+            });
+            out.textures_delta.clear();
+            left
+        };
+        assert_eq!(taken(false), 0.0);
+        let opening: Vec<f32> = (0..10).map(|_| taken(true)).collect();
+        let full = opening[9];
+        assert!(full >= 200.0, "{opening:?}");
+        assert!(opening.iter().any(|&w| w > 0.0 && w < full), "{opening:?}");
+        let closing: Vec<f32> = (0..10).map(|_| taken(false)).collect();
+        assert!(closing.iter().any(|&w| w > 0.0 && w < full), "{closing:?}");
+        assert_eq!(closing[9], 0.0, "{closing:?}");
+    }
 
     #[test]
     fn dock_badge_counts_unanswered_approvals_of_busy_threads() {

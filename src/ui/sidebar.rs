@@ -206,12 +206,10 @@ impl App {
     }
 
     pub(super) fn sidebar(&mut self, ui: &mut Ui) {
-        if self.sidebar_hidden {
-            return;
-        }
+        let open = !self.sidebar_hidden;
         let frame = Frame::new().fill(p().ground).inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 12 });
         ResizePanel::Sidebar
-            .show(ui, self.core.clone(), frame, |ui| {
+            .show(ui, open, self.core.clone(), frame, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 // The leo mark is the one living mark: it breathes (opacity only) while any agent works.
                 let working = self.core.lock().threads.iter().any(|t| t.busy());
