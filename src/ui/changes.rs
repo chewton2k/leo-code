@@ -1586,7 +1586,7 @@ impl App {
     }
 
     pub(super) fn changes_panel(&mut self, ui: &mut Ui) {
-        ResizePanel::Changes.show(ui, self.core.clone(), Frame::new().fill(p().ground), |ui| self.changes_content(ui));
+        ResizePanel::Changes.show(ui, self.show_changes, self.core.clone(), Frame::new().fill(p().ground), |ui| self.changes_content(ui));
     }
 
     pub(super) fn changes_overlay(&mut self, ctx: &egui::Context, bottom: f32) {
@@ -2101,7 +2101,7 @@ impl App {
             if self.terminal_cmd.take().is_some() {
                 self.toast("Select an available project before signing in or out.");
             }
-            egui::Panel::bottom("terminal").show(ui, |ui| {
+            egui::Panel::bottom("terminal").show_collapsible(ui, &mut { self.show_terminal }, |ui| {
                 ui.label(RichText::new("Terminal unavailable until the worktree is ready.").color(p().faint));
             });
             return;
@@ -2109,7 +2109,7 @@ impl App {
         if self.terminal.is_none() {
             self.terminal = self.parked_terminals.remove(&path);
         }
-        if self.terminal.is_none() {
+        if self.terminal.is_none() && self.show_terminal {
             if self.terminal_job.as_ref().is_none_or(|(cwd, _)| cwd != &path) {
                 let ctx = ui.ctx().clone();
                 let cwd = path.clone();
@@ -2128,7 +2128,7 @@ impl App {
         }
         let frame = Frame::new().fill(p().ground).stroke(Stroke::new(1.0, p().line)).inner_margin(Margin::symmetric(16, 8));
         ResizePanel::Terminal
-            .show(ui, self.core.clone(), frame, |ui| {
+            .show(ui, self.show_terminal, self.core.clone(), frame, |ui| {
                 if ui.input(|i| i.pointer.any_pressed()) {
                     let rect = ui.max_rect() + frame.total_margin();
                     self.terminal_wants_focus = ui.ctx().rect_contains_pointer(ui.layer_id(), rect);
@@ -2149,7 +2149,7 @@ impl App {
                     });
                 });
                 if let Some(t) = self.terminal.as_mut().filter(|t| t.cwd == path) {
-                    t.focused = self.terminal_wants_focus;
+                    t.focused = self.show_terminal && self.terminal_wants_focus;
                     let mut command_failed = false;
                     if let Some(cmd) = self.terminal_cmd.take() {
                         if t.failed_to_start() {
@@ -2158,7 +2158,7 @@ impl App {
                             t.run(&cmd);
                         }
                     }
-                    t.show(ui, self.palette.is_none() && !self.show_shortcuts);
+                    t.show(ui, self.show_terminal && self.palette.is_none() && !self.show_shortcuts);
                     if command_failed {
                         self.toast("The shell could not start. Try the command again after reopening Terminal.");
                     }

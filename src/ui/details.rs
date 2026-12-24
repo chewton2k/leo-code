@@ -152,7 +152,8 @@ impl App {
     }
 
     pub(super) fn overview_card(&mut self, ui: &mut Ui) {
-        egui::Panel::right("overview-card").frame(Frame::NONE).show_separator_line(false).resizable(false).exact_size(CARD_WIDTH).show(ui, |ui| {
+        let panel = egui::Panel::right("overview-card").frame(Frame::NONE).show_separator_line(false).resizable(false).exact_size(CARD_WIDTH);
+        panel.show_collapsible(ui, &mut { self.side.card }, |ui| {
             Frame::new().outer_margin(Margin { left: 0, right: 12, top: 8, bottom: 8 }).show(ui, |ui| self.overview_content(ui));
         });
     }

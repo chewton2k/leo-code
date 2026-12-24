@@ -181,11 +181,9 @@ impl App {
         self.overlaps = thread.map_or_else(Vec::new, |t| overlaps(&self.core.lock(), &t.id));
         self.header(ui, thread);
         self.find_bar(ui, thread);
-        if self.side.card {
-            self.focused = focused;
-            self.overview_card(ui);
-            focused = self.focused.take();
-        }
+        self.focused = focused;
+        self.overview_card(ui);
+        focused = self.focused.take();
         let thread = focused.as_ref().map(|(_, t)| t);
         let available = ui.available_rect_before_wrap();
         let composer = egui::Panel::bottom("composer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {

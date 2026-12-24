@@ -51,11 +51,11 @@ fn moved(order: &mut Vec<Section>, section: Section, to: usize) -> bool {
     true
 }
 
-fn drop_place(order: &[Section], centres: &[(Section, f32)], dragged: Section, pointer: f32) -> Option<usize> {
+fn drop_place(order: &[Section], centres: &[(Section, f32)], dragged: Section, card: egui::Rangef) -> Option<usize> {
     let from = order.iter().position(|other| *other == dragged)?;
     let passed = centres.iter().filter_map(|&(section, centre)| {
         let at = order.iter().position(|other| *other == section)?;
-        ((at < from && pointer < centre) || (at > from && pointer > centre)).then_some(at)
+        ((at < from && card.min < centre) || (at > from && card.max > centre)).then_some(at)
     });
     passed.max_by_key(|at| at.abs_diff(from))
 }
@@ -65,6 +65,10 @@ impl App {
         let mut order = self.side.order.clone().unwrap_or_else(|| ordered(&self.core.lock().settings.panel_order));
         let mut centres = Vec::new();
         let (mut dragged, mut released, mut step) = (None, false, None);
+        let origin = ui.cursor().top();
+        let grab_id = egui::Id::new("panel-section-grab");
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let mut floating = None;
         for section in order.clone() {
             if section == Section::Agent && self.focused.is_none() {
                 continue;
@@ -73,13 +77,19 @@ impl App {
             let lifted = ui.ctx().is_being_dragged(id);
             let mut grip = egui::Rect::NOTHING;
             let edge = if lifted { p().link } else { p().line };
-            let rect = Frame::new()
+            let slot = ui.cursor().top() - origin;
+            let held = pointer.filter(|_| lifted).map(|at| at.y - origin - ui.data(|d| d.get_temp::<f32>(grab_id)).unwrap_or_default());
+            let glide = if held.is_some() { 0.0 } else { ui.style().animation_time };
+            let shown = ui.ctx().animate_value_with_time(id.with("top"), held.unwrap_or(slot), glide);
+            let layer = if lifted { egui::LayerId::new(egui::Order::Tooltip, id.with("layer")) } else { ui.layer_id() };
+            let offset = egui::emath::TSTransform::from_translation(egui::vec2(0.0, shown - slot));
+            let card = Frame::new()
                 .fill(p().raised)
                 .stroke(Stroke::new(1.0, edge))
-                .shadow(lift())
+                .shadow(if lifted { pop() } else { lift() })
                 .corner_radius(14)
-                .inner_margin(Margin::symmetric(6, 4))
-                .show(ui, |ui| {
+                .inner_margin(Margin::symmetric(6, 4));
+            let mut body = |ui: &mut Ui| card.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
@@ -94,12 +104,27 @@ impl App {
                 })
                 .response
                 .rect;
+            let rect = if lifted {
+                let response = ui.scope_builder(egui::UiBuilder::new().layer_id(layer), &mut body);
+                ui.ctx().transform_layer_shapes(layer, offset);
+                response.inner
+            } else {
+                ui.with_visual_transform(offset, &mut body).inner
+            };
+            if lifted {
+                floating = Some(egui::Rangef::new(origin + shown, origin + shown + rect.height()));
+            }
             let handle = ui.interact(grip, id, Sense::click_and_drag()).on_hover_and_drag_cursor(egui::CursorIcon::Grab);
             let title = section.title();
             handle.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Move the {title} section")));
             if ui.rect_contains_pointer(rect) || lifted || handle.has_focus() {
                 let ink = if handle.hovered() || lifted || handle.has_focus() { p().text } else { p().muted };
                 ui.painter().text(grip.center(), egui::Align2::CENTER_CENTER, icon::DOTS_SIX_VERTICAL, icon_font(17.0), ink);
+            }
+            if handle.drag_started()
+                && let Some(at) = pointer
+            {
+                ui.data_mut(|d| d.insert_temp(grab_id, at.y - rect.top()));
             }
             if handle.dragged() {
                 dragged = Some(section);
@@ -115,7 +140,7 @@ impl App {
             centres.push((section, rect.center().y));
         }
         if let Some(section) = dragged {
-            let place = ui.input(|i| i.pointer.interact_pos()).and_then(|at| drop_place(&order, &centres, section, at.y));
+            let place = floating.and_then(|card| drop_place(&order, &centres, section, card));
             if place.is_some_and(|to| moved(&mut order, section, to)) {
                 ui.ctx().request_repaint();
             }
@@ -149,12 +174,45 @@ mod tests {
     }
 
     #[test]
+    fn a_dragged_section_follows_the_pointer_and_is_saved_where_it_lands() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.05;
+            let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 900.0)));
+            let input = egui::RawInput { screen_rect: screen, time: Some(time), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| app.panel_sections(ui));
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let grip = ctx.read_response(egui::Id::new(("panel-section", "workspace"))).unwrap().rect.center();
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut app, vec![egui::Event::PointerMoved(grip), button(grip, true)]);
+        let far = grip + egui::vec2(0.0, 700.0);
+        for step in 1..=10 {
+            frame(&mut app, vec![egui::Event::PointerMoved(grip.lerp(far, step as f32 / 10.0))]);
+        }
+        assert_eq!(app.side.order.as_ref().and_then(|order| order.last()), Some(&Workspace));
+        assert!(app.core.lock().settings.panel_order.is_empty());
+        frame(&mut app, vec![button(far, false)]);
+        frame(&mut app, vec![]);
+        assert!(app.side.order.is_none());
+        assert_eq!(app.core.lock().settings.panel_order.last().map(String::as_str), Some("workspace"));
+    }
+
+    #[test]
     fn dragging_past_a_sections_middle_takes_its_place() {
         let mut order = ALL.to_vec();
         let centres = [(Workspace, 100.0), (Git, 300.0), (Resources, 500.0)];
-        assert_eq!(drop_place(&order, &centres, Workspace, 290.0), None);
-        assert_eq!(drop_place(&order, &centres, Workspace, 510.0), Some(3));
-        assert_eq!(drop_place(&order, &centres, Resources, 90.0), Some(0));
+        let card = |top: f32| egui::Rangef::new(top, top + 150.0);
+        assert_eq!(drop_place(&order, &centres, Workspace, card(140.0)), None);
+        assert_eq!(drop_place(&order, &centres, Workspace, card(360.0)), Some(3));
+        assert_eq!(drop_place(&order, &centres, Resources, card(90.0)), Some(0));
         assert!(moved(&mut order, Workspace, 1));
         assert_eq!(order, [Git, Workspace, Agent, Resources]);
         assert!(!moved(&mut order, Resources, 9));
