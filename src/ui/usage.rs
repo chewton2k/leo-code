@@ -92,7 +92,7 @@ fn buckets(samples: &[Sample], metric: Metric, now: i64, span: i64) -> Vec<Optio
             sums[column].1 += 1;
         }
     }
-    let mut values: Vec<_> = sums.into_iter().map(|(sum, count)| (count > 0).then(|| sum / count as f32)).collect();
+    let mut values: Vec<_> = sums.into_iter().map(|(sum, count)| (count > 0).then_some(sum / count as f32)).collect();
     for i in 1..values.len().saturating_sub(1) {
         if values[i].is_none() && values[i + 1].is_some() {
             values[i] = values[i - 1];

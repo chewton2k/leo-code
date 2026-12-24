@@ -854,7 +854,7 @@ pub fn relevant(root: &str, task: &str, limit: usize) -> Vec<(String, f32, Vec<S
                 let mut m: Vec<(bool, f32, usize, &Sym)> = e
                     .syms
                     .iter()
-                    .filter(|y| hit(&y.name) || y.doc.as_deref().is_some_and(&hit))
+                    .filter(|y| hit(&y.name) || y.doc.as_deref().is_some_and(hit))
                     .filter_map(|y| {
                         let w = words(&y.name);
                         let k = w.iter().filter(|x| tw.contains(x)).count();
