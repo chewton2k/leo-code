@@ -14,11 +14,17 @@ const BACKUP_DAYS: u64 = 30;
 const KEEP_BACKUPS: usize = 3;
 const TAIL: u64 = 64 * 1024;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Durability {
+    Full,
+    Ordered,
+}
+
 enum Job {
-    Write(PathBuf, Vec<u8>),
+    Write(PathBuf, Vec<u8>, Durability),
     Append(PathBuf, Vec<u8>),
     /// Cut the file to the given length, then append: keeps the finished prefix, replaces the in-flight tail.
-    Splice(PathBuf, u64, Vec<u8>),
+    Splice(PathBuf, u64, Vec<u8>, Durability),
     Remove(PathBuf),
     SweepAttachments(HashSet<std::ffi::OsString>),
     Prune,
@@ -41,8 +47,8 @@ impl WriteQueue {
     fn send(&self, job: Job) {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match &job {
-            Job::Write(path, _) | Job::Remove(path) => {
-                q.retain(|j| !matches!(j, Job::Write(p, _) | Job::Splice(p, _, _) if p == path));
+            Job::Write(path, ..) | Job::Remove(path) => {
+                q.retain(|j| !matches!(j, Job::Write(p, ..) | Job::Splice(p, ..) if p == path));
             }
             Job::Prune => {
                 q.retain(|j| !matches!(j, Job::Prune));
@@ -77,20 +83,20 @@ impl WriteQueue {
 fn coalesce(batch: Vec<Job>) -> Vec<Job> {
     let mut last = HashMap::new();
     for (i, job) in batch.iter().enumerate() {
-        if let Job::Write(path, _) = job {
+        if let Job::Write(path, ..) = job {
             last.insert(path.clone(), i);
         }
     }
     batch
         .into_iter()
         .enumerate()
-        .filter(|(i, job)| !matches!(job, Job::Write(path, _) | Job::Splice(path, _, _) if last.get(path).is_some_and(|end| i < end)))
+        .filter(|(i, job)| !matches!(job, Job::Write(path, ..) | Job::Splice(path, ..) if last.get(path).is_some_and(|end| i < end)))
         .map(|(_, job)| job)
         .collect()
 }
 
-fn splice(path: &Path, keep: u64, mut tail: impl Read) -> std::io::Result<()> {
-    atomic_stage(path, |tmp| {
+fn splice(path: &Path, keep: u64, mut tail: impl Read, durability: Durability) -> std::io::Result<()> {
+    atomic_stage(path, durability, |tmp| {
         if fs::copy(path, tmp)? < keep {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "transcript prefix is missing"));
         }
@@ -205,17 +211,20 @@ impl Store {
             while let Some(batch) = rx.recv_batch() {
                 for job in coalesce(batch) {
                     let (path, result) = match job {
-                        Job::Write(path, bytes) => {
+                        Job::Write(path, bytes, durability) => {
                             failed.remove(&path);
-                            let result = atomic_write(&path, &bytes);
+                            let result = match durability {
+                                Durability::Full => atomic_write(&path, &bytes),
+                                Durability::Ordered => atomic_replace(&path, &bytes, durability).map_err(|e| e.to_string()),
+                            };
                             (path, result)
                         }
-                        Job::Splice(path, keep, bytes) => {
+                        Job::Splice(path, keep, bytes, durability) => {
                             // Already queued splices still depend on the failed write.
                             if failed.contains(&path) {
                                 continue;
                             }
-                            let result = splice(&path, keep, bytes.as_slice()).map_err(|e| e.to_string());
+                            let result = splice(&path, keep, bytes.as_slice(), durability).map_err(|e| e.to_string());
                             (path, result)
                         }
                         Job::Append(path, bytes) => {
@@ -289,7 +298,7 @@ impl Store {
         let folder = self.dir.join("mcp");
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder).map_err(|e| e.to_string())?;
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
-        atomic_stage(&folder.join(name), |tmp| {
+        atomic_stage(&folder.join(name), Durability::Full, |tmp| {
             let mut staged = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp)?;
             staged.write_all(value.as_bytes())?;
             Ok(staged)
@@ -456,16 +465,32 @@ impl Store {
     }
 
     pub fn save_meta(&self, st: &State) {
+        self.write_meta(st, Durability::Full);
+    }
+
+    pub fn checkpoint_meta(&self, st: &State) {
+        self.write_meta(st, Durability::Ordered);
+    }
+
+    fn write_meta(&self, st: &State, durability: Durability) {
         if !self.meta_blocked.load(Ordering::Relaxed)
             && let Ok(bytes) = serde_json::to_vec(st)
         {
-            self.tx.send(Job::Write(self.dir.join("state.json"), bytes));
+            self.tx.send(Job::Write(self.dir.join("state.json"), bytes, durability));
         }
     }
 
     /// Rewrites the file only when a finished item changed; otherwise keeps the finished prefix and
     /// replaces just the in-flight tail after it, so a long transcript is not rewritten every checkpoint.
     pub fn save_items(&self, thread: &str, items: &[Item]) {
+        self.write_items(thread, items, Durability::Full);
+    }
+
+    pub fn checkpoint_items(&self, thread: &str, items: &[Item]) {
+        self.write_items(thread, items, Durability::Ordered);
+    }
+
+    fn write_items(&self, thread: &str, items: &[Item], durability: Durability) {
         let path = self.thread_path(thread);
         if self.damaged_blocked.lock().unwrap_or_else(|e| e.into_inner()).contains(&path) {
             return;
@@ -498,7 +523,7 @@ impl Store {
             }
         }
         disk.insert(path.clone(), Disk { count: done, bytes, hash: h.finish() });
-        self.tx.send(if keep.is_some() { Job::Splice(path, offset, out) } else { Job::Write(path, out) });
+        self.tx.send(if keep.is_some() { Job::Splice(path, offset, out, durability) } else { Job::Write(path, out, durability) });
     }
 
     pub fn touch_attachments(&self, paths: &[String]) {
@@ -580,7 +605,7 @@ impl Store {
 
     pub(crate) fn save_memory(&self, project: &str, bytes: Vec<u8>) {
         if let Some(path) = self.memory_path(project) {
-            self.tx.send(Job::Write(path, bytes));
+            self.tx.send(Job::Write(path, bytes, Durability::Full));
         }
     }
 
@@ -625,7 +650,7 @@ fn keep_damaged_transcript(path: &Path, bytes: Option<&[u8]>) -> std::io::Result
             Ok(saved) if saved.as_slice() == bytes => return Ok(kept),
             Ok(_) => collision += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                atomic_replace(&kept, bytes)?;
+                atomic_replace(&kept, bytes, Durability::Full)?;
                 return Ok(kept);
             }
             Err(e) => return Err(e),
@@ -729,15 +754,15 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if path.file_name().is_some_and(|n| n == "state.json")
         && let Ok(previous) = fs::read(path)
         && serde_json::from_slice::<State>(&previous).is_ok()
-        && let Err(error) = atomic_replace(&path.with_extension("json.bak"), &previous)
+        && let Err(error) = atomic_replace(&path.with_extension("json.bak"), &previous, Durability::Full)
     {
         eprintln!("leo: could not replace the state backup: {error}");
     }
-    atomic_replace(path, bytes).map_err(|e| e.to_string())
+    atomic_replace(path, bytes, Durability::Full).map_err(|e| e.to_string())
 }
 
-fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    atomic_stage(path, |tmp| {
+fn atomic_replace(path: &Path, bytes: &[u8], durability: Durability) -> std::io::Result<()> {
+    atomic_stage(path, durability, |tmp| {
         let mut staged = fs::OpenOptions::new().write(true).create_new(true).open(tmp)?;
         staged.write_all(bytes)?;
         Ok(staged)
@@ -751,16 +776,30 @@ fn remove_if_exists(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn atomic_stage(path: &Path, stage: impl FnOnce(&Path) -> std::io::Result<fs::File>) -> std::io::Result<()> {
+fn order(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(file), libc::F_BARRIERFSYNC) } != -1 {
+        return Ok(());
+    }
+    file.sync_data()
+}
+
+fn atomic_stage(path: &Path, durability: Durability, stage: impl FnOnce(&Path) -> std::io::Result<fs::File>) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     // Reclaim an interrupted stage without following a link or touching the published file.
     remove_if_exists(&tmp)?;
-    if let Err(error) = stage(&tmp).and_then(|file| file.sync_all()).and_then(|_| fs::rename(&tmp, path)) {
+    let push = |file: fs::File| match durability {
+        Durability::Full => file.sync_all(),
+        Durability::Ordered => order(&file),
+    };
+    if let Err(error) = stage(&tmp).and_then(push).and_then(|_| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
     // The rename is only durable once the directory entry is synced too.
-    if let Some(dir) = path.parent().and_then(|d| fs::File::open(d).ok()) {
+    if durability == Durability::Full
+        && let Some(dir) = path.parent().and_then(|d| fs::File::open(d).ok())
+    {
         let _ = dir.sync_all();
     }
     Ok(())
@@ -791,11 +830,30 @@ mod tests {
         let tmp = path.with_extension("tmp");
         fs::write(&tmp, b"stale").unwrap();
         let tail = (&b"partial tail\n"[..]).chain(FailingTail);
-        assert!(splice(&path, 7, tail).is_err());
+        assert!(splice(&path, 7, tail, Durability::Ordered).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"prefix\noriginal tail\n");
         assert!(!tmp.exists());
-        splice(&path, 7, &b"new tail\n"[..]).unwrap();
+        splice(&path, 7, &b"new tail\n"[..], Durability::Full).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"prefix\nnew tail\n");
+    }
+
+    #[test]
+    fn a_checkpoint_saves_what_a_full_save_would_and_leaves_the_backup() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let mut st = State::default();
+        store.save_meta(&st);
+        st.settings.max_procs = 3;
+        store.checkpoint_meta(&st);
+        let mut items = vec![Item::new(Kind::User, "ask")];
+        store.checkpoint_items("t", &items);
+        items.push(Item::new(Kind::Assistant, "answer"));
+        store.checkpoint_items("t", &items);
+        store.flush();
+        assert_eq!(store.read_items("t"), items);
+        let saved: State = serde_json::from_slice(&fs::read(store.dir.join("state.json")).unwrap()).unwrap();
+        assert_eq!(saved.settings.max_procs, 3);
+        assert!(!store.dir.join("state.json.bak").exists());
     }
 
     #[test]
@@ -1018,14 +1076,14 @@ mod tests {
     fn queued_writes_to_one_file_keep_only_the_last() {
         let (a, b) = (PathBuf::from("a"), PathBuf::from("b"));
         let batch = vec![
-            Job::Write(a.clone(), b"1".to_vec()),
-            Job::Splice(a.clone(), 1, b"a".to_vec()),
-            Job::Write(b.clone(), b"x".to_vec()),
-            Job::Write(a.clone(), b"2".to_vec()),
+            Job::Write(a.clone(), b"1".to_vec(), Durability::Full),
+            Job::Splice(a.clone(), 1, b"a".to_vec(), Durability::Ordered),
+            Job::Write(b.clone(), b"x".to_vec(), Durability::Full),
+            Job::Write(a.clone(), b"2".to_vec(), Durability::Ordered),
         ];
         let jobs = coalesce(batch);
         assert_eq!(jobs.len(), 2);
-        let kept: Vec<_> = jobs.into_iter().filter_map(|j| if let Job::Write(p, v) = j { Some((p, v)) } else { None }).collect();
+        let kept: Vec<_> = jobs.into_iter().filter_map(|j| if let Job::Write(p, v, _) = j { Some((p, v)) } else { None }).collect();
         assert_eq!(kept, [(b, b"x".to_vec()), (a, b"2".to_vec())]);
 
         let dir = TestDir::new();
@@ -1042,14 +1100,14 @@ mod tests {
         let q = WriteQueue::new();
         let a = PathBuf::from("a.json");
         let b = PathBuf::from("b.json");
-        q.send(Job::Write(a.clone(), b"1".into()));
-        q.send(Job::Splice(a.clone(), 1, b"2".into()));
-        q.send(Job::Write(a.clone(), b"3".into()));
-        q.send(Job::Write(b.clone(), b"x".into()));
+        q.send(Job::Write(a.clone(), b"1".into(), Durability::Full));
+        q.send(Job::Splice(a.clone(), 1, b"2".into(), Durability::Full));
+        q.send(Job::Write(a.clone(), b"3".into(), Durability::Full));
+        q.send(Job::Write(b.clone(), b"x".into(), Durability::Full));
         q.send(Job::Remove(b.clone()));
         let batch = q.recv_batch().unwrap();
         assert_eq!(batch.len(), 2);
-        assert!(matches!(&batch[0], Job::Write(p, bytes) if p == &a && bytes == b"3"));
+        assert!(matches!(&batch[0], Job::Write(p, bytes, _) if p == &a && bytes == b"3"));
         assert!(matches!(&batch[1], Job::Remove(p) if p == &b));
     }
 
@@ -1203,7 +1261,7 @@ mod tests {
         fs::create_dir(&path).unwrap();
         items[0].text = "changed".into();
         store.save_items("t", &items);
-        store.tx.send(Job::Splice(path.clone(), 0, b"bad tail\n".to_vec()));
+        store.tx.send(Job::Splice(path.clone(), 0, b"bad tail\n".to_vec(), Durability::Full));
         store.flush();
         assert_eq!(fs::read(&original).unwrap(), original_bytes);
         assert_eq!(store.read_logs(1).lines().filter(|line| line.contains("store_error")).count(), 1);
