@@ -444,6 +444,8 @@ pub struct Thread {
     /// Local summary of the earlier conversation, prefixed to the next prompt after a provider or session change.
     #[serde(default)]
     pub handoff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited: Option<String>,
     #[serde(default)]
     pub recall: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -564,6 +566,7 @@ impl Thread {
             resume_at: self.resume_at,
             resume_text: None,
             handoff: None,
+            inherited: None,
             recall: None,
             pair: self.pair.clone(),
             harness: self.harness.clone(),
@@ -1023,6 +1026,7 @@ mod tests {
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
+                inherited: None,
                 recall: None,
                 pair: None,
                 harness: Default::default(),
@@ -1075,6 +1079,7 @@ mod tests {
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
+                inherited: None,
                 recall: None,
                 pair: None,
                 harness: Default::default(),

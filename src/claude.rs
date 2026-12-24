@@ -1365,6 +1365,7 @@ mod tests {
             resume_at: None,
             resume_text: None,
             handoff: None,
+            inherited: None,
             recall: None,
             pair: None,
             harness: Default::default(),

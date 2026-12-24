@@ -466,7 +466,12 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                 buf
             })
             .unwrap_or_default();
-        core_out.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
+        {
+            let mut procs = core_out.agy.lock().unwrap_or_else(|e| e.into_inner());
+            if procs.get(&tid).is_some_and(|p| Arc::ptr_eq(p, &proc_out)) {
+                procs.remove(&tid);
+            }
+        }
         kill_group_and_wait(&mut child);
         core_out.update(|st| st.procs.retain(|(p, _)| *p != pid));
         if !saw_result {
@@ -599,6 +604,7 @@ mod tests {
             resume_at: None,
             resume_text: None,
             handoff: None,
+            inherited: None,
             recall: None,
             pair: None,
             harness: Default::default(),
@@ -651,5 +657,28 @@ mod tests {
 
         let usage = parse_usage("5h window: 40% used\n7d window: 80% remaining\n");
         assert_eq!(usage, vec![("5h".into(), 40.0, None), ("7d".into(), 20.0, None)]);
+    }
+
+    #[test]
+    fn a_rewind_ends_the_live_antigravity_process() {
+        use std::os::unix::process::CommandExt;
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project("/tmp");
+        let id = core.new_thread(&project, Provider::Agy, "default", None);
+        core.edit(&id, |t| t.items.push(Item::new(Kind::User, "ask")));
+        let item = core.lock().thread(&id).unwrap().items[0].id.clone();
+        let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).process_group(0).spawn().unwrap();
+        let proc = AgyProc {
+            pid: child.id(),
+            stdin: Arc::new(Mutex::new(child.stdin.take().unwrap())),
+            last_used: Arc::new(Mutex::new(Instant::now())),
+            turn: Default::default(),
+            streaming: Default::default(),
+        };
+        core.agy.lock().unwrap().insert(id.clone(), Arc::new(proc));
+        core.rewind(&id, &item).unwrap();
+        assert!(core.agy.lock().unwrap().is_empty(), "the next send must start a fresh agent");
+        child.wait().unwrap();
     }
 }
