@@ -415,7 +415,7 @@ impl App {
             let failed = active.iter().filter(|a| a.status == Status::Failed).count();
             let mut draw_agent = |ui: &mut Ui, agent: &Thread| {
                 let r = row_of(ui, ROW, &agent.title, agent.id == thread.id, 0.0, |ui| {
-                    agent_mark(ui, agent.provider, status_color(agent));
+                    agent_mark(ui, &face(agent), agent.provider, Some(status_color(agent)));
                     name(ui, &agent.title);
                 });
                 if r.clicked() {

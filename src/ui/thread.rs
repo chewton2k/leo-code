@@ -470,6 +470,9 @@ impl App {
                             ui.set_width(title_width);
                             if let Some(c) = t.and_then(|t| t.captain.as_ref()) {
                                 sprites::sprite(ui, &c.sprite, 22.0, if t.is_some_and(Thread::busy) { sprites::Pose::Working } else { sprites::Pose::Still });
+                            } else if let Some(t) = t.filter(|t| !t.name.is_empty()) {
+                                agent_mark(ui, &face(t), t.provider, None);
+                                ui.label(tag(&call_sign(&t.name)));
                             }
                             let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
                             ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate()).on_hover_text(title);
@@ -632,7 +635,7 @@ impl App {
                     });
                     let mut agent_row = |ui: &mut Ui, agent: &Thread| {
                         let resp = row(ui, &agent.title, agent.id == t.id, 0.0, |ui| {
-                            agent_mark(ui, agent.provider, status_color(agent));
+                            agent_mark(ui, &face(agent), agent.provider, Some(status_color(agent)));
                             if agent.status == Status::WaitingApproval {
                                 ui.label(RichText::new("Needs you").size(12.0).color(p().agent));
                             }
@@ -1506,7 +1509,7 @@ impl App {
     }
 
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
-        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress(), c.last_turn_stopped, c.captain.as_ref().map(|k| (k.sprite.clone(), k.name.clone())), c.provider));
+        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, face(c), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress(), c.last_turn_stopped, c.provider));
         let latest = c.as_ref().map_or_else(String::new, |c| self.cached_child_line(ui.ctx(), child, c.5).to_owned());
         let shared: Vec<(&str, &[String])> = self.overlaps.iter().filter_map(|o| o.other(child).map(|n| (n, o.paths.as_slice()))).collect();
         let overlap = shared.first().map(|(name, paths)| {
@@ -1533,7 +1536,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 // Status on the right first, so a long task line truncates instead of overlapping it.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some((_, status, _, _, _, _, _, stopped, _, _)) = &c {
+                    if let Some((_, status, _, _, _, _, _, stopped, _)) = &c {
                         let word = match status {
                             Status::Running => "running",
                             Status::WaitingApproval => "needs you",
@@ -1548,18 +1551,14 @@ impl App {
                     if let Some((done, total)) = c.as_ref().and_then(|c| c.6) {
                         ui.label(tag(&format!("{done}/{total}")));
                     }
-                    let captain = c.as_ref().and_then(|c| c.8.as_ref());
-                    let name = captain.map(|(_, captain)| captain.as_str()).or(c.as_ref().map(|c| c.2.as_str())).unwrap_or_default();
+                    let name = c.as_ref().map_or_else(String::new, |c| c.2.1.clone());
                     ui.add_space(8.0);
-                    ui.label(tag(&if item.detail.is_empty() { name.to_string() } else { format!("{name} · {}", item.detail) }));
+                    ui.label(tag(&if item.detail.is_empty() { name } else { format!("{name} · {}", item.detail) }));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         match &c {
-                            Some(c) => agent_mark(ui, c.9, c.0),
+                            Some(c) => agent_mark(ui, &c.2, c.8, Some(c.0)),
                             None => ui.label(ico(icon::GIT_FORK).color(p().muted)),
                         };
-                        if let Some((art, _)) = captain {
-                            sprites::sprite(ui, art, 16.0, sprites::Pose::Still);
-                        }
                         ui.add(egui::Label::new(RichText::new(&item.text).color(p().text)).truncate());
                     });
                 });
@@ -1648,7 +1647,7 @@ fn overlaps(st: &State, lead: &str) -> Vec<Overlap> {
         for (b, paths_b) in &kids[i + 1..] {
             let paths: Vec<String> = a.touched_paths.iter().filter(|x| paths_b.contains(x.as_str())).cloned().collect();
             if !paths.is_empty() {
-                out.push(Overlap { a: (a.id.clone(), a.name.clone()), b: (b.id.clone(), b.name.clone()), paths });
+                out.push(Overlap { a: (a.id.clone(), call_sign(&a.name)), b: (b.id.clone(), call_sign(&b.name)), paths });
             }
         }
     }

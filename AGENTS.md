@@ -52,6 +52,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/import.rs` | ⌘O picker: new project, local folder, clone and its progress |
 | `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows and the create form |
 | `src/ui/sprites.rs` | pixel-art captain and crew characters |
+| `src/ui/animals.rs` | the pixel portrait for each thread's animal name |
 | `src/ui/usage.rs` | CPU, memory and disk gauges and their graph over time |
 | `src/ui/sections.rs` | the Overview card's sections and dragging them into a new order |
 | `src/ui/details.rs` | the Overview card: folder, editor, scripts, branch, PR checks and merge, agents, context, machine load |

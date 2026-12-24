@@ -26,6 +26,7 @@ mod picker;
 mod preview;
 mod shells;
 mod activity;
+mod animals;
 mod sections;
 mod settings;
 mod sidebar;

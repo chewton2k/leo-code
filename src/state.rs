@@ -1068,6 +1068,12 @@ fn transcript_slug(path: &std::path::Path) -> String {
     path.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
+/// "Agent Bee" from the stored "bee"; empty stays empty.
+pub fn call_sign(name: &str) -> String {
+    let mut chars = name.chars();
+    chars.next().map_or_else(String::new, |first| format!("Agent {}{}", first.to_uppercase(), chars.as_str()))
+}
+
 pub const NAMES: &[&str] = &[
     "octopus",
     "turtle",

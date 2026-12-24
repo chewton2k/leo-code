@@ -127,15 +127,33 @@ pub(super) fn dot(ui: &mut Ui, color: Color32) -> egui::Response {
     resp
 }
 
-/// An agent's provider logo with its status as a dot on the corner.
-pub(super) fn agent_mark(ui: &mut Ui, provider: Provider, status: Color32) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0, 16.0), Sense::hover());
-    let logo = egui::Rect::from_center_size(r.center() - egui::vec2(1.0, 0.0), egui::vec2(14.0, 14.0));
-    provider_logo(provider, 14.0).paint_at(ui, logo);
-    let corner = logo.right_bottom() - egui::vec2(1.0, 2.0);
-    ui.painter().circle_filled(corner, 4.5, p().raised);
-    ui.painter().circle_filled(corner, 3.0, status);
-    resp.on_hover_text(provider.name())
+/// A thread's portrait and what to call it: its captain's, else its animal.
+pub(super) fn face(t: &Thread) -> (String, String) {
+    t.captain.as_ref().map_or_else(|| (t.name.clone(), call_sign(&t.name)), |c| (c.sprite.clone(), c.name.clone()))
+}
+
+/// A thread's portrait with its provider in a small badge, or the provider's logo when there is none.
+/// The status dot takes the top corner under a badge, else the bottom one.
+pub(super) fn agent_mark(ui: &mut Ui, (art, who): &(String, String), provider: Provider, status: Option<Color32>) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(28.0, 20.0), Sense::hover());
+    let main = egui::Rect::from_min_size(r.left_top() + egui::vec2(0.0, 1.0), egui::Vec2::splat(18.0));
+    let portrait = sprites::has(art);
+    let corner = if portrait {
+        sprites::paint(ui, main, art, sprites::Pose::Still);
+        let badge = main.right_bottom() + egui::vec2(3.0, -4.0);
+        ui.painter().circle(badge, 5.5, p().raised, Stroke::new(1.0, p().line));
+        provider_logo(provider, 8.0).paint_at(ui, egui::Rect::from_center_size(badge, egui::Vec2::splat(8.0)));
+        main.right_top() + egui::vec2(3.0, 3.0)
+    } else {
+        let logo = main.shrink(2.0);
+        provider_logo(provider, 14.0).paint_at(ui, logo);
+        logo.right_bottom() - egui::vec2(1.0, 2.0)
+    };
+    if let Some(status) = status {
+        ui.painter().circle_filled(corner, 4.0, p().raised);
+        ui.painter().circle_filled(corner, 2.8, status);
+    }
+    resp.on_hover_text(if portrait { format!("{who} · {}", provider.name()) } else { provider.name().to_string() })
 }
 
 pub(super) fn status_color(t: &Thread) -> Color32 {
