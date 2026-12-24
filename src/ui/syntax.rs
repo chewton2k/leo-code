@@ -21,14 +21,14 @@ pub(super) enum Lang {
 pub(super) fn detect(path: &str) -> Lang {
     let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
     match ext.as_str() {
-        "rs" => Lang::Rust,
-        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" => Lang::JsTs,
-        "py" | "pyi" => Lang::Python,
+        "rs" | "rust" => Lang::Rust,
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "javascript" | "typescript" => Lang::JsTs,
+        "py" | "pyi" | "python" => Lang::Python,
         "json" | "jsonc" => Lang::Json,
         "toml" => Lang::Toml,
         "yaml" | "yml" => Lang::Yaml,
-        "sh" | "bash" | "zsh" => Lang::Shell,
-        "go" => Lang::Go,
+        "sh" | "bash" | "zsh" | "shell" => Lang::Shell,
+        "go" | "golang" => Lang::Go,
         "md" | "html" | "xml" | "svg" | "css" | "scss" => Lang::Markup,
         _ => Lang::Plain,
     }

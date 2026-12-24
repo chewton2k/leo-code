@@ -60,6 +60,13 @@ pub(super) fn draft_id() -> egui::Id {
     egui::Id::new("composer-draft")
 }
 
+pub(super) fn cursor_to_end(ctx: &egui::Context, edit_id: egui::Id, text: &str) {
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, edit_id) {
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
+        state.store(ctx, edit_id);
+    }
+}
+
 /// Files pasted with Cmd+V, attached on the composer's next frame.
 static PASTED: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
@@ -853,13 +860,9 @@ impl App {
         };
         let text = if next == 0 { Some(String::new()) } else { prompt(next) };
         let Some(text) = text else { return };
-        let end = egui::text::CCursor::new(text.chars().count());
         self.draft = text;
         ui.data_mut(|d| d.insert_temp(at, next));
-        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
-            state.store(ui.ctx(), edit_id);
-        }
+        cursor_to_end(ui.ctx(), edit_id, &self.draft);
     }
 
     /// Stopping a turn must not strand what was queued behind it: it goes back into the composer, in order.
