@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 mod imp {
     use objc2_app_kit::NSApplication;
-    use objc2_foundation::{MainThreadMarker, NSString};
+    use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
     pub fn process_info(pid: u32) -> Option<libc::proc_taskallinfo> {
         let mut info = std::mem::MaybeUninit::<libc::proc_taskallinfo>::zeroed();
@@ -151,6 +151,79 @@ mod imp {
         }
     }
 
+    pub struct WebView {
+        view: objc2::rc::Retained<objc2_web_kit::WKWebView>,
+        shown: bool,
+    }
+
+    impl WebView {
+        pub fn url(url: &str) -> Option<Self> {
+            let url = unsafe { objc2_foundation::NSURL::URLWithString(&NSString::from_str(url)) }?;
+            let web = Self::attach()?;
+            unsafe { web.view.loadRequest(&objc2_foundation::NSURLRequest::requestWithURL(&url)) };
+            Some(web)
+        }
+
+        pub fn file(path: &std::path::Path) -> Option<Self> {
+            let file = unsafe { objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?)) };
+            let folder = unsafe { objc2_foundation::NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path.parent()?.to_str()?), true) };
+            let web = Self::attach()?;
+            unsafe { web.view.loadFileURL_allowingReadAccessToURL(&file, &folder) };
+            Some(web)
+        }
+
+        fn attach() -> Option<Self> {
+            use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
+            let mtm = MainThreadMarker::new()?;
+            let window = unsafe { NSApplication::sharedApplication(mtm).windows().firstObject() }?;
+            let content = window.contentView()?;
+            let view = unsafe {
+                let configuration = WKWebViewConfiguration::new();
+                configuration.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore());
+                WKWebView::initWithFrame_configuration(mtm.alloc(), NSRect::ZERO, &configuration)
+            };
+            view.setHidden(true);
+            unsafe { content.addSubview(&view) };
+            Some(Self { view, shown: false })
+        }
+
+        pub fn place(&mut self, rect: [f32; 4]) {
+            let Some(content) = (unsafe { self.view.superview() }) else { return };
+            let [left, top, width, height] = rect.map(f64::from);
+            let y = if content.isFlipped() { top } else { content.bounds().size.height - top - height };
+            let frame = NSRect::new(NSPoint::new(left, y), NSSize::new(width, height));
+            unsafe { self.view.setFrame(frame) };
+            self.view.setHidden(false);
+            self.shown = true;
+        }
+
+        pub fn hide(&mut self) {
+            if !std::mem::take(&mut self.shown) {
+                return;
+            }
+            self.view.setHidden(true);
+            if let Some(window) = self.view.window() {
+                let content = window.contentView();
+                window.makeFirstResponder(content.as_deref().map(|view| &**view));
+            }
+        }
+
+        pub fn loading(&self) -> bool {
+            unsafe { self.view.isLoading() }
+        }
+
+        pub fn failed(&self) -> bool {
+            !self.loading() && unsafe { self.view.URL() }.is_none()
+        }
+    }
+
+    impl Drop for WebView {
+        fn drop(&mut self) {
+            self.hide();
+            unsafe { self.view.removeFromSuperview() };
+        }
+    }
+
     #[link(name = "UserNotifications", kind = "framework")]
     unsafe extern "C" {}
 
@@ -200,6 +273,24 @@ mod imp {
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
+    pub struct WebView;
+    impl WebView {
+        pub fn url(_: &str) -> Option<Self> {
+            None
+        }
+        pub fn file(_: &std::path::Path) -> Option<Self> {
+            None
+        }
+        pub fn place(&mut self, _: [f32; 4]) {}
+        pub fn hide(&mut self) {}
+        pub fn loading(&self) -> bool {
+            false
+        }
+        pub fn failed(&self) -> bool {
+            false
+        }
+    }
+
     pub fn hide_app() {}
     pub fn default_browser() -> Option<std::path::PathBuf> {
         None

@@ -84,7 +84,7 @@ fn file_line(line: &str) -> Option<Part<'_>> {
     (local && is_page(Path::new(target)).is_some()).then_some(Part::File { name, target })
 }
 
-fn is_page(path: &Path) -> Option<bool> {
+pub(super) fn is_page(path: &Path) -> Option<bool> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" | "jpg" | "jpeg" => Some(false),
         "html" | "htm" => Some(true),
@@ -100,7 +100,7 @@ pub(super) fn resolve(target: &str, cwd: &str) -> PathBuf {
     }
 }
 
-fn openable(path: &Path) -> Option<(PathBuf, bool)> {
+pub(super) fn openable(path: &Path) -> Option<(PathBuf, bool)> {
     let real = path.canonicalize().ok().filter(|real| real.is_file())?;
     let page = is_page(&real)?;
     (is_page(path) == Some(page)).then_some((real, page))
@@ -149,7 +149,7 @@ fn thumbnail(page: &Path, out: &Path) -> Option<egui::ColorImage> {
     Some(square.region_by_pixels([0, 0], [width, height.min(width * 5 / 8)]))
 }
 
-fn open_file(path: PathBuf) {
+pub(super) fn open_file(path: PathBuf) {
     std::thread::spawn(move || {
         let Some((real, page)) = openable(&path) else { return };
         let mut open = std::process::Command::new("open");
@@ -198,6 +198,7 @@ impl App {
         let label = if name.is_empty() || name == file { file.to_string() } else { format!("{name} · {file}") };
         let label = label.as_str();
         let action = if is_page(path) == Some(true) { "Open in browser" } else { "Open in Preview" };
+        let mut previewed = false;
         card(p().tint).show(ui, |ui| {
             ui.set_width(ui.available_width().min(560.0));
             let mut open = false;
@@ -226,6 +227,9 @@ impl App {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     open |= ui.small_button(action).clicked();
+                    if is_page(path) == Some(true) {
+                        previewed = ui.small_button("Preview").clicked();
+                    }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(label).color(p().muted)).truncate()).on_hover_text(path.to_string_lossy());
                     });
@@ -235,6 +239,10 @@ impl App {
                 open_file(path.to_owned());
             }
         });
+        if previewed {
+            self.preview_file(path.to_owned());
+            ui.ctx().request_repaint();
+        }
     }
 }
 

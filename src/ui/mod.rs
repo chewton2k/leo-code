@@ -23,6 +23,7 @@ mod import;
 mod media;
 mod palette;
 mod picker;
+mod preview;
 mod sections;
 mod settings;
 mod sidebar;
@@ -152,6 +153,7 @@ pub struct App {
     escape_text_edit: Option<egui::Id>,
     models_requested: bool,
     editor: changes::CodeEditor,
+    preview: preview::Preview,
     side: details::Side,
     show_changes: bool,
     show_terminal: bool,
@@ -330,6 +332,7 @@ impl App {
             escape_text_edit: None,
             models_requested: false,
             editor: Default::default(),
+            preview: Default::default(),
             side: Default::default(),
             show_changes: false,
             show_terminal: false,
@@ -1024,6 +1027,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let started = Instant::now();
         self.hot.clear();
+        self.preview.start_frame();
         let ctx = ui.ctx().clone();
         let (theme, background, reduce_motion) = {
             let st = self.core.lock();
@@ -1104,6 +1108,7 @@ impl eframe::App for App {
             self.shortcuts_overlay(&ctx);
         }
         self.draw_toasts(&ctx);
+        self.preview.settle(&ctx);
         if self.draft_key() != self.draft_owner.as_deref() {
             ctx.request_repaint();
         }

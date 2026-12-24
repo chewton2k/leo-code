@@ -21,6 +21,7 @@ The installer checks the download and installs **Leo Code.app** in your Applicat
 1. Press **⌘O** to open a project and **⌘N** to start a thread. Choose your model and send a request with **⌘Enter**.
 2. Ask for parallel work in separate Git worktrees. Workers inherit the thread’s model and effort unless you enable **Choose models by task** in Settings → Agents.
 3. Use **⌘J** to jump to an agent waiting for you. Expand a tool call to inspect its output, then open **Changes** with **⌘D** to review the diff.
+4. Open the globe tab in the right panel to see a local server (`localhost:3000`) or an HTML file beside the thread. HTML files in replies also have a **Preview** button.
 
 Press **⌘K** for commands or **⌘/** for shortcuts. Closing the window keeps agents running. **⌘Q** stops them.
 
