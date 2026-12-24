@@ -168,7 +168,7 @@ impl App {
                 self.open_thread(project, id);
             }
             Cmd::NewThread => self.new_thread(),
-            Cmd::Prompt(back) => self.prompt_step = Some(back),
+            Cmd::Prompt(back) => self.prompt_step = (!self.show_settings && !self.page_open()).then_some(back),
             Cmd::OpenProject => self.open_project(),
             Cmd::Settings => self.toggle_settings(),
             Cmd::Changes => self.toggle_changes(),

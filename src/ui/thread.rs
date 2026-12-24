@@ -30,6 +30,10 @@ const HIGHLIGHT_CAP: usize = 20_000;
 const QUOTE_LINES: usize = 12;
 const PROMPT_SLACK: f32 = 24.0;
 
+fn jump_to_latest_id(thread: Option<&str>) -> egui::Id {
+    egui::Id::new(("jump-to-latest", thread))
+}
+
 fn quoted(text: &str) -> String {
     let mut lines = text.trim().lines();
     let mut out: Vec<String> = lines.by_ref().take(QUOTE_LINES).map(|line| format!("> {line}")).collect();
@@ -192,7 +196,7 @@ impl App {
             ui.ctx().request_discard("composer height changed");
         }
         let thread_id = thread.map(|t| t.id.as_str());
-        let jump_id = ui.make_persistent_id(("jump-to-latest", thread_id));
+        let jump_id = jump_to_latest_id(thread_id);
         let jump = ui.data(|d| d.get_temp::<bool>(jump_id)).unwrap_or(false);
         let area = egui::ScrollArea::vertical().id_salt(("transcript", thread_id)).min_scrolled_height(0.0).auto_shrink(false).stick_to_bottom(true);
         let scroll = area.show(ui, |ui| {
@@ -211,6 +215,7 @@ impl App {
                     }
                 });
             });
+        self.prompt_step = None;
         let viewport = scroll.inner_rect;
         if jump {
             if scroll.content_size.y - viewport.height() - scroll.state.offset.y <= 2.0 {
@@ -778,6 +783,7 @@ impl App {
         let mut prompt: Option<&str> = None;
         // Hidden thinking is dropped first so it neither leaves a gap nor splits a run of tool calls.
         let shown: Vec<&Item> = t.items.iter().filter(|i| self.details || i.kind != Kind::Thinking).collect();
+        let anchor = flash.as_ref().filter(|(_, at)| now - at < FIND_FLASH).and_then(|(id, _)| shown.iter().position(|i| &i.id == id));
         for run in shown.chunk_by(|left, right| left.kind == Kind::Tool && right.kind == Kind::Tool) {
             let item = run[0];
             let first = index;
@@ -785,9 +791,13 @@ impl App {
             let estimate = rows.estimate(&item.id);
             let top = ui.cursor().min.y + skipped;
             if item.kind == Kind::User && item.detail != crate::core::AUTO_DETAIL {
+                let (before, after) = match anchor {
+                    Some(at) => (first < at, first > at),
+                    None => (top < view.top() - 4.0, top > view.top() + PROMPT_SLACK),
+                };
                 match step {
-                    Some(true) if top < view.top() - 4.0 => prompt = Some(&item.id),
-                    Some(false) if prompt.is_none() && top > view.top() + PROMPT_SLACK => prompt = Some(&item.id),
+                    Some(true) if before => prompt = Some(&item.id),
+                    Some(false) if prompt.is_none() && after => prompt = Some(&item.id),
                     _ => {}
                 }
             }
@@ -1030,7 +1040,12 @@ impl App {
             });
             ui.ctx().request_repaint();
         } else if step == Some(false) {
-            ui.scroll_to_cursor(Some(Align::BOTTOM));
+            ui.data_mut(|d| {
+                d.remove_temp::<(String, u8)>(egui::Id::new(FIND_JUMP));
+                d.remove_temp::<(String, f64)>(egui::Id::new(FIND_HIT));
+                d.insert_temp(jump_to_latest_id(Some(&t.id)), true);
+            });
+            ui.ctx().request_repaint();
         }
     }
 
@@ -2468,30 +2483,44 @@ mod tests {
         let mut app = App::new(Core::new(store, || {}), lock, Default::default());
         let project = app.core.open_project(&dir.0.to_string_lossy());
         let id = app.core.new_thread(&project, Provider::Claude, "default", None);
-        let mut thread = app.core.lock().thread(&id).unwrap().clone();
         let reply = "A long reply line.\n\n".repeat(40);
-        for n in 0..3 {
-            thread.items.push(Item::new(Kind::User, format!("ask {n}")));
-            thread.items.push(Item::new(Kind::Assistant, reply.clone()));
-        }
-        let asks: Vec<String> = thread.items.iter().filter(|i| i.kind == Kind::User).map(|i| i.id.clone()).collect();
+        app.core.edit(&id, |t| {
+            for n in 0..3 {
+                t.items.push(Item::new(Kind::User, format!("ask {n}")));
+                t.items.push(Item::new(Kind::Assistant, reply.clone()));
+            }
+        });
+        let asks: Vec<String> = app.core.lock().thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::User).map(|i| i.id.clone()).collect();
+        app.open_thread(project, id);
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
-        let step = |app: &mut App, back: Option<bool>| {
+        let mut time = 0.0;
+        let mut step = |app: &mut App, back: Option<bool>, frames: usize, wait: f64| {
+            time += wait;
             app.prompt_step = back;
-            for _ in 0..20 {
-                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))), ..Default::default() };
-                let _ = ctx.run_ui(input, |ui| {
-                    egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| app.transcript(ui, &thread));
+            let mut latest_offered = false;
+            for _ in 0..frames {
+                time += 1.0 / 60.0;
+                let input = egui::RawInput { time: Some(time), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))), ..Default::default() };
+                let output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
                 });
+                latest_offered = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Jump to latest"));
             }
-            ctx.data(|d| d.get_temp::<(String, f64)>(egui::Id::new(FIND_HIT))).map(|(id, _)| id)
+            let hit = ctx.data(|d| d.get_temp::<(String, f64)>(egui::Id::new(FIND_HIT))).map(|(id, _)| id);
+            (hit, latest_offered)
         };
-        assert_eq!(step(&mut app, None), None);
-        assert_eq!(step(&mut app, Some(true)).as_ref(), Some(&asks[2]));
-        assert_eq!(step(&mut app, Some(true)).as_ref(), Some(&asks[1]));
-        assert_eq!(step(&mut app, Some(true)).as_ref(), Some(&asks[0]));
-        assert_eq!(step(&mut app, Some(false)).as_ref(), Some(&asks[1]));
+        assert_eq!(step(&mut app, None, 40, 0.0), (None, false));
+        for wait in [2.0, 0.0] {
+            assert_eq!(step(&mut app, Some(true), 40, wait).0.as_ref(), Some(&asks[2]));
+            assert_eq!(step(&mut app, Some(true), 40, wait).0.as_ref(), Some(&asks[1]));
+            assert_eq!(step(&mut app, Some(true), 40, wait).0.as_ref(), Some(&asks[0]));
+            assert_eq!(step(&mut app, Some(false), 40, wait).0.as_ref(), Some(&asks[1]));
+            assert_eq!(step(&mut app, Some(false), 40, wait).0.as_ref(), Some(&asks[2]));
+            assert_eq!(step(&mut app, Some(false), 40, 2.0), (None, false), "past the last one is the very bottom");
+        }
+        step(&mut app, Some(true), 1, 2.0);
+        assert_eq!(step(&mut app, Some(true), 1, 0.0).0.as_ref(), Some(&asks[1]), "a second press before the scroll settles still advances");
     }
 
     #[test]
