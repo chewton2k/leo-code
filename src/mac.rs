@@ -1,5 +1,6 @@
 #[cfg(target_os = "macos")]
 mod imp {
+    use objc2::{ClassType, DeclaredClass};
     use objc2_app_kit::NSApplication;
     use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
     use objc2_web_kit::WKNavigationDelegate;
