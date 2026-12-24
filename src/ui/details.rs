@@ -52,7 +52,7 @@ fn installed_editors() -> Vec<&'static str> {
         .collect()
 }
 
-fn open_in(app: Option<&'static str>, dir: String) {
+pub(super) fn open_in(app: Option<&'static str>, dir: String) {
     std::thread::spawn(move || {
         let mut command = std::process::Command::new("open");
         if let Some(app) = app {
@@ -60,6 +60,10 @@ fn open_in(app: Option<&'static str>, dir: String) {
         }
         let _ = command.arg(dir).status();
     });
+}
+
+pub(super) fn editor_name(app: &str) -> &str {
+    if app == "Visual Studio Code" { "VS Code" } else { app }
 }
 
 fn gigabytes(bytes: u64) -> f64 {
@@ -153,12 +157,13 @@ impl App {
         });
     }
 
+    pub(super) fn editors(&mut self) -> Vec<&'static str> {
+        self.side.editors.get_or_insert_with(installed_editors).clone()
+    }
+
     pub(super) fn overview_content(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll_side(&ctx);
-        if self.side.editors.is_none() {
-            self.side.editors = Some(installed_editors());
-        }
         egui::ScrollArea::vertical().id_salt("overview-panel").auto_shrink([false, true]).show(ui, |ui| {
             for (style, font) in &mut ui.style_mut().text_styles {
                 font.size = if *style == egui::TextStyle::Small { SMALL } else { TEXT };
@@ -187,9 +192,9 @@ impl App {
             ui.ctx().copy_text(dir.clone());
             self.toast("Copied path");
         }
-        let editors = self.side.editors.clone().unwrap_or_default();
+        let editors = self.editors();
         let first = editors.first().copied();
-        let label = format!("Open in {}", first.map_or("Finder", |e| if e == "Visual Studio Code" { "VS Code" } else { e }));
+        let label = format!("Open in {}", first.map_or("Finder", editor_name));
         with_trailing(
             ui,
             |ui| {
@@ -253,7 +258,7 @@ impl App {
                 }
             }
             Some(mut text) => {
-                let field = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Command, then Enter").font(mono(TEXT)).desired_width(f32::INFINITY));
+                let field = ui.add(text_field(egui::TextEdit::singleline(&mut text)).hint_text("Command, then Enter").font(mono(TEXT)).desired_width(f32::INFINITY));
                 let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if entered && !text.trim().is_empty() {
                     let mut scripts = scripts;
@@ -452,24 +457,7 @@ impl App {
                 ui.add(egui::Label::new(small(&label)).truncate());
             });
         });
-        if !limits.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                for (window, remaining, _) in limits {
-                    let title = match window.as_str() {
-                        "5h" => "Session",
-                        "7d" => "Weekly",
-                        other => other,
-                    };
-                    let color = if remaining <= 10.0 { p().bad } else if remaining <= 30.0 { p().warn } else { p().text };
-                    Frame::new().fill(p().tint).corner_radius(8).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(title).size(SMALL).color(p().muted));
-                            ui.label(RichText::new(format!("{remaining:.0}% left")).font(medium(SMALL)).color(color));
-                        });
-                    });
-                }
-            });
-        }
+        super::thread::plan_rows(ui, limits);
         let used = 100.0 * thread.context_tokens as f64 / thread.effective_context_window() as f64;
         let text = format!("{} / {}", compact(thread.context_tokens), compact(thread.effective_context_window()));
         let (bar, _) = super::thread::usage_row(ui, "Context", &text);
