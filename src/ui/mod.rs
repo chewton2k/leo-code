@@ -1026,6 +1026,7 @@ impl eframe::App for App {
         }
         self.settings_modal(&ctx);
         self.setup_modal(&ctx);
+        self.removal_modal(&ctx);
         if let Some(text) = self.diag.take_copy() {
             ctx.copy_text(text);
             self.toast("Diagnostics copied");
