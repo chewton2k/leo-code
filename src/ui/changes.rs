@@ -61,10 +61,13 @@ pub(super) enum RightTab {
     Code,
     Terminal,
     Preview,
+    Agents,
+    Pulls,
+    Usage,
 }
 
 impl RightTab {
-    const SURFACES: [Self; 5] = [Self::Code, Self::Changes, Self::Terminal, Self::Preview, Self::Overview];
+    const SURFACES: [Self; 8] = [Self::Code, Self::Changes, Self::Terminal, Self::Preview, Self::Agents, Self::Pulls, Self::Usage, Self::Overview];
 
     fn describe(self) -> (&'static str, &'static str, &'static str) {
         match self {
@@ -74,6 +77,9 @@ impl RightTab {
             Self::Code => ("Files", icon::FILE_CODE, "tab-code"),
             Self::Terminal => ("Terminal", icon::TERMINAL_WINDOW, "tab-terminal"),
             Self::Preview => ("Preview", icon::GLOBE, "tab-preview"),
+            Self::Agents => ("Agents", icon::ROBOT, "tab-agents"),
+            Self::Pulls => ("Pull requests", icon::GIT_PULL_REQUEST, "tab-pulls"),
+            Self::Usage => ("Usage", icon::CHART_BAR, "tab-usage"),
         }
     }
 }
@@ -1622,6 +1628,10 @@ impl App {
     }
 
     fn launcher(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical().id_salt("launcher").auto_shrink([false, true]).show(ui, |ui| self.launcher_rows(ui));
+    }
+
+    fn launcher_rows(&mut self, ui: &mut Ui) {
         ui.add_space((ui.available_height() * 0.25).max(24.0));
         ui.vertical_centered(|ui| ui.label(RichText::new("Open a view").font(medium(14.0)).color(p().text)));
         ui.add_space(12.0);
@@ -1749,6 +1759,15 @@ impl App {
             RightTab::Launcher => {
                 self.changes = changes;
                 self.launcher(ui);
+                return;
+            }
+            RightTab::Agents | RightTab::Pulls | RightTab::Usage => {
+                self.changes = changes;
+                Frame::new().inner_margin(Margin::symmetric(12, 0)).show(ui, |ui| match self.editor.tab {
+                    RightTab::Agents => self.agents_content(ui),
+                    RightTab::Pulls => self.pulls_content(ui),
+                    _ => self.usage_content(ui),
+                });
                 return;
             }
             RightTab::Changes => {}

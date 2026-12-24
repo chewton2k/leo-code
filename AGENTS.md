@@ -58,6 +58,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/sky.rs` | pixel-art backgrounds behind threads, dark mode only |
 | `src/ui/changes.rs` | the side panel (launcher, Changes, Files editor, full view), terminal drawer |
 | `src/ui/shells.rs` | the side panel's terminals: tabs, splits, trash |
+| `src/ui/activity.rs` | the side panel's Agents, Pull requests and Usage views |
 | `src/ui/settings.rs` | settings tabs, provider checks |
 | `src/ui/widgets.rs` | shared widgets: blot, row, keycap, switch, choice, column |
 | `src/ui/toast.rs` | toasts |

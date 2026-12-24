@@ -457,6 +457,8 @@ pub struct Thread {
     /// leo's own loop state: the agent's plan, a measured goal, a deadline and worker checks.
     #[serde(default)]
     pub harness: Harness,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub helpers: Vec<Helper>,
     /// Bumped before edits so the UI can reuse its cached transcript between changes.
     #[serde(skip)]
     pub rev: u64,
@@ -469,7 +471,97 @@ pub struct Thread {
     pub touched: Option<std::time::Instant>,
 }
 
+const HELPERS_KEPT: usize = 200;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HelperStatus {
+    #[default]
+    Running,
+    Done,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Helper {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub status: HelperStatus,
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub millis: u64,
+    #[serde(default)]
+    pub report: String,
+}
+
 impl Thread {
+    /// Returns whether an agent just ended, which is when it is worth saving.
+    pub fn see_helper(&mut self, mut seen: Helper, mut status: Option<HelperStatus>) -> bool {
+        use HelperStatus::{Running, Stopped};
+        seen.name = seen.name.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().chars().take(120).collect();
+        seen.report = seen.report.chars().take(600).collect();
+        let id = seen.id.clone();
+        let parent_ended = seen.parent.as_ref().and_then(|p| self.helpers.iter().find(|h| h.id == *p)).map(|h| h.status).filter(|s| *s != Running);
+        // A workflow that ended still lists the agents it never finished.
+        if status == Some(Running) && parent_ended.is_some() {
+            status = parent_ended;
+        }
+        let ended;
+        if let Some(helper) = self.helpers.iter_mut().find(|h| h.id == id) {
+            if !seen.name.is_empty() {
+                helper.name = seen.name;
+            }
+            if !seen.model.is_empty() {
+                helper.model = seen.model;
+            }
+            if !seen.report.is_empty() {
+                helper.report = seen.report;
+            }
+            helper.tokens = helper.tokens.max(seen.tokens);
+            helper.millis = helper.millis.max(seen.millis);
+            // Closing an agent that already finished keeps how it finished.
+            let next = match status {
+                Some(Stopped) if helper.status != Running => helper.status,
+                other => other.unwrap_or(helper.status),
+            };
+            ended = helper.status == Running && next != Running;
+            helper.status = next;
+        } else if !seen.name.is_empty() {
+            if self.helpers.len() >= HELPERS_KEPT {
+                let done = self.helpers.iter().find(|h| h.parent.is_none() && h.status != Running && Some(&h.id) != seen.parent.as_ref());
+                let Some(old) = done.map(|h| h.id.clone()) else { return false };
+                self.helpers.retain(|h| h.id != old && h.parent.as_ref() != Some(&old));
+            }
+            seen.status = status.unwrap_or_default();
+            ended = seen.status != Running;
+            self.helpers.push(seen);
+        } else {
+            return false;
+        }
+        if let Some(end) = status.filter(|s| *s != Running) {
+            for child in self.helpers.iter_mut().filter(|h| h.parent.as_deref() == Some(id.as_str()) && h.status == Running) {
+                child.status = end;
+            }
+        }
+        ended
+    }
+
+    pub fn has_running_helpers(&self) -> bool {
+        self.helpers.iter().any(|h| h.status == HelperStatus::Running)
+    }
+
+    pub fn stop_helpers(&mut self) {
+        for helper in self.helpers.iter_mut().filter(|h| h.status == HelperStatus::Running) {
+            helper.status = HelperStatus::Stopped;
+        }
+    }
+
     pub(crate) fn effective_context_window(&self) -> u64 {
         if self.context_window > 0 { self.context_window } else { context_window(self.provider, &self.model) }
     }
@@ -575,6 +667,7 @@ impl Thread {
             recall: None,
             pair: self.pair.clone(),
             harness: self.harness.clone(),
+            helpers: Vec::new(),
             rev: self.rev,
             items: Vec::new(),
             loaded: self.loaded,
@@ -1030,6 +1123,29 @@ pub fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_finished_sub_agent_takes_its_running_children_with_it() {
+        use super::{Helper, HelperStatus};
+        let mut t: super::Thread = serde_json::from_value(serde_json::json!({"id": "t", "project": "p", "title": "t", "provider": "claude", "model": "default", "status": "Idle"})).unwrap();
+        let helper = |id: &str, name: &str, parent: Option<&str>| Helper { id: id.into(), name: name.into(), parent: parent.map(Into::into), ..Default::default() };
+        t.see_helper(helper("shell", "", None), Some(HelperStatus::Done));
+        t.see_helper(helper("flow", "review", None), Some(HelperStatus::Running));
+        t.see_helper(helper("flow/1", "first", Some("flow")), Some(HelperStatus::Running));
+        t.see_helper(helper("flow", "", None), Some(HelperStatus::Failed));
+        t.see_helper(helper("solo", "second", None), None);
+        t.stop_helpers();
+        let seen: Vec<_> = t.helpers.iter().map(|h| (h.name.as_str(), h.status)).collect();
+        assert_eq!(seen, [("review", HelperStatus::Failed), ("first", HelperStatus::Failed), ("second", HelperStatus::Stopped)]);
+        t.see_helper(helper("flow/2", "late", Some("flow")), Some(HelperStatus::Running));
+        t.see_helper(helper("flow/1", "", Some("flow")), Some(HelperStatus::Stopped));
+        assert_eq!((t.helpers[3].status, t.helpers[1].status), (HelperStatus::Failed, HelperStatus::Failed));
+        for n in 0..super::HELPERS_KEPT {
+            t.see_helper(helper(&format!("n{n}"), "more", None), Some(HelperStatus::Running));
+        }
+        assert_eq!(t.helpers.len(), super::HELPERS_KEPT);
+        assert!(t.helpers.iter().all(|h| h.status == HelperStatus::Running), "finished groups make room first");
+    }
+
+    #[test]
     fn workers_running_freely_never_stop_to_ask_but_your_own_threads_do() {
         let thread = |id: &str, parent: Option<&str>| {
             serde_json::from_value::<super::Thread>(serde_json::json!({"id": id, "project": "p", "title": id, "provider": "codex", "model": "default", "status": "Idle", "parent": parent})).unwrap()
@@ -1140,6 +1256,7 @@ mod tests {
                 recall: None,
                 pair: None,
                 harness: Default::default(),
+                helpers: Default::default(),
                 rev: 0,
                 items: vec![],
                 loaded: true,
@@ -1194,6 +1311,7 @@ mod tests {
                 recall: None,
                 pair: None,
                 harness: Default::default(),
+                helpers: Default::default(),
                 rev: 0,
                 items: vec![],
                 loaded: true,

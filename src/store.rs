@@ -1232,6 +1232,7 @@ mod tests {
             recall: None,
             pair: None,
             harness: Default::default(),
+            helpers: Default::default(),
             cwd: None,
             worktree_pending: false,
             rev: 0,

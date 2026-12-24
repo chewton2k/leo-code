@@ -650,6 +650,7 @@ mod tests {
             recall: None,
             pair: None,
             harness: Default::default(),
+            helpers: Default::default(),
             rev: 0,
             items: vec![],
             loaded: true,

@@ -582,6 +582,7 @@ impl Core {
             if t.resume_at.is_some_and(|at| at < now - 86_400) {
                 (t.resume_at, t.resume_text) = (None, None);
             }
+            t.stop_helpers();
             if t.busy() {
                 let (items, pending_approval) = store.read_items_for_restart(&t.id);
                 t.items = items;
@@ -690,6 +691,23 @@ impl Core {
                 f(t)
             }
         });
+    }
+
+    pub(crate) fn see_helpers(&self, thread: &str, seen: Vec<(Helper, Option<HelperStatus>)>) {
+        // Background shells end with the same event; skip those so nothing is redrawn or saved.
+        let known = self.lock().thread(thread).is_some_and(|t| seen.iter().any(|(new, _)| !new.name.is_empty() || t.helpers.iter().any(|h| h.id == new.id)));
+        if !known {
+            return;
+        }
+        let mut ended = false;
+        self.edit(thread, |t| {
+            for (helper, status) in seen {
+                ended |= t.see_helper(helper, status);
+            }
+        });
+        if ended {
+            self.checkpoint(thread);
+        }
     }
 
     pub(crate) fn edit_turn(&self, thread: &str, turn: u64, f: impl FnOnce(&mut Thread)) -> bool {
@@ -1152,6 +1170,7 @@ impl Core {
                 recall: None,
                 pair: None,
                 harness: Default::default(),
+                helpers: Default::default(),
                 rev: 0,
                 items: vec![],
                 loaded: true,

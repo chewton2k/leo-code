@@ -983,6 +983,49 @@ pub enum Ev {
     Resolved(String),
     /// `turn/plan/updated`: the agent's whole plan.
     Plan(Vec<Step>),
+    Helpers(Vec<(Helper, Option<HelperStatus>)>),
+}
+
+fn helpers(item: &Value) -> Vec<Ev> {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let seen: Vec<(Helper, Option<HelperStatus>)> = if item["type"] == "subAgentActivity" {
+        let status = match item["kind"].as_str() {
+            Some("started") => Some(HelperStatus::Running),
+            Some("completed") => Some(HelperStatus::Done),
+            Some("interrupted") => Some(HelperStatus::Stopped),
+            _ => None,
+        };
+        let helper = item["agentThreadId"].as_str().map(|id| Helper { id: id.into(), name: text(&item["agentPath"]), model: text(&item["model"]), ..Default::default() });
+        helper.map(|h| (h, status)).into_iter().collect()
+    } else {
+        let spawned = item["tool"] == "spawnAgent";
+        let states = item["agentsStates"].as_object();
+        let mut ids: Vec<&str> = item["receiverThreadIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        ids.extend(states.into_iter().flat_map(|s| s.keys()).map(String::as_str));
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .map(|id| {
+                let state = states.and_then(|s| s.get(id));
+                let status = match state.and_then(|s| s["status"].as_str()) {
+                    Some("pendingInit" | "running") => Some(HelperStatus::Running),
+                    Some("completed") => Some(HelperStatus::Done),
+                    Some("errored") => Some(HelperStatus::Failed),
+                    Some("interrupted" | "shutdown" | "notFound") => Some(HelperStatus::Stopped),
+                    _ => None,
+                };
+                let helper = Helper {
+                    id: id.into(),
+                    name: if spawned { item["prompt"].as_str().filter(|p| !p.trim().is_empty()).unwrap_or("Agent").into() } else { String::new() },
+                    model: if spawned { text(&item["model"]) } else { String::new() },
+                    report: state.map(|s| text(&s["message"])).unwrap_or_default(),
+                    ..Default::default()
+                };
+                (helper, status)
+            })
+            .collect()
+    };
+    if seen.is_empty() { vec![] } else { vec![Ev::Helpers(seen)] }
 }
 
 pub fn events(v: &Value) -> Vec<Ev> {
@@ -1005,6 +1048,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 text: format!("{}.{}", item["server"].as_str().unwrap_or("mcp"), item["tool"].as_str().unwrap_or("")),
             }],
             "webSearch" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("Search {}", item["query"].as_str().unwrap_or("")) }],
+            "collabAgentToolCall" | "subAgentActivity" => helpers(item),
             _ => vec![],
         },
         "item/commandExecution/outputDelta" => {
@@ -1018,6 +1062,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
         }
         "item/completed" => match item["type"].as_str().unwrap_or_default() {
             "contextCompaction" => vec![Ev::Compacted],
+            "collabAgentToolCall" | "subAgentActivity" => helpers(item),
             "agentMessage" => vec![Ev::Completed { id, text: item["text"].as_str().map(str::to_string), detail: None }],
             "commandExecution" => {
                 let out = item["aggregatedOutput"].as_str().unwrap_or("");
@@ -1398,6 +1443,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
         Ev::Error(msg) => core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, msg))),
         Ev::Retry(msg) => core.retry_notice(id, number, "Codex is retrying: ", &msg),
         Ev::Plan(steps) => core.apply_plan(id, number, |plan| *plan = steps),
+        Ev::Helpers(seen) => return core.see_helpers(id, seen),
         Ev::Resolved(req) => core.edit_turn(id, number, |t| {
             let start = t.items.iter().rposition(|i| i.kind == Kind::User).map_or(0, |n| n + 1);
             for i in &mut t.items[start..] {
@@ -1735,6 +1781,21 @@ mod tests {
     }
 
     #[test]
+    fn collaborators_become_sub_agents() {
+        let item = |method, status| {
+            json!({"method": method, "params": {"threadId": "s", "item": {"type": "collabAgentToolCall", "id": "c1", "tool": "spawnAgent", "status": "completed",
+                "prompt": "Check the parser\nthoroughly", "model": "m", "receiverThreadIds": ["a1"], "agentsStates": {"a1": {"status": status, "message": null}}}}})
+        };
+        let Some(Ev::Helpers(seen)) = events(&item("item/completed", "running")).pop() else { panic!("no sub-agent") };
+        assert_eq!((seen[0].0.id.as_str(), seen[0].0.model.as_str(), seen[0].1), ("a1", "m", Some(HelperStatus::Running)));
+        let Some(Ev::Helpers(seen)) = events(&item("item/started", "errored")).pop() else { panic!("no sub-agent") };
+        assert_eq!(seen[0].1, Some(HelperStatus::Failed));
+        let activity = json!({"method": "item/completed", "params": {"item": {"type": "subAgentActivity", "id": "x", "kind": "completed", "agentThreadId": "a1", "agentPath": "root/checker"}}});
+        let Some(Ev::Helpers(seen)) = events(&activity).pop() else { panic!("no sub-agent") };
+        assert_eq!((seen[0].0.name.as_str(), seen[0].1), ("root/checker", Some(HelperStatus::Done)));
+    }
+
+    #[test]
     fn reasoning_summary_becomes_a_thinking_item() {
         let done = |summary: Value| json!({"method": "item/completed", "params": {"item": {"type": "reasoning", "id": "r1", "summary": summary, "content": []}}});
         assert_eq!(
@@ -1884,6 +1945,7 @@ mod tests {
             recall: None,
             pair: None,
             harness: Default::default(),
+            helpers: Default::default(),
             rev: 0,
             items: vec![],
             loaded: true,

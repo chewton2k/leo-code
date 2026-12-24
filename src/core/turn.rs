@@ -228,6 +228,10 @@ impl Core {
             if st.thread(thread).is_some_and(|t| t.parent.is_some()) {
                 st.settling.insert(thread.to_string());
             }
+            // Codex collaborators are only reported while their lead's turn runs.
+            if let Some(t) = st.thread_mut(thread).filter(|t| t.provider == Provider::Codex) {
+                t.stop_helpers();
+            }
             let settings = st.settings.clone();
             let codex_on = settings.codex.enabled;
             let codex_reset = st.codex_limits.as_ref().and_then(|l| l.resets_at);
@@ -364,6 +368,7 @@ impl Core {
                         let start = self.follow(t, next);
                         // A worker nobody is watching frees its process; the next send resumes it.
                         if start.is_none()
+                            && !t.has_running_helpers()
                             && t.is_worker()
                             && t.provider == Provider::Claude
                             && t.session.is_some()

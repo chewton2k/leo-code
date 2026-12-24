@@ -25,6 +25,7 @@ mod palette;
 mod picker;
 mod preview;
 mod shells;
+mod activity;
 mod sections;
 mod settings;
 mod sidebar;
@@ -181,6 +182,7 @@ pub struct App {
     parked_terminals: HashMap<String, crate::terminal::Terminal>,
     terminal_job: Option<(String, Job<crate::terminal::Terminal>)>,
     shells: shells::Shells,
+    pulls: activity::Pulls,
     quitting: bool,
     quit_shortcut: QuitShortcut,
     first_frame: bool,
@@ -361,6 +363,7 @@ impl App {
             parked_terminals: HashMap::new(),
             terminal_job: None,
             shells: Default::default(),
+            pulls: Default::default(),
             quitting: false,
             quit_shortcut: QuitShortcut::default(),
             first_frame: true,
