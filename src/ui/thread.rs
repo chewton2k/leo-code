@@ -724,23 +724,7 @@ impl App {
                 if limits.is_empty() {
                     ui.label(tag("No usage limits reported yet"));
                 }
-                let now = crate::core::unix_now();
-                for (window, remaining, reset) in limits {
-                    let name = match window.as_str() {
-                        "5h" => "Session",
-                        "7d" => "Weekly",
-                        other => other,
-                    };
-                    let (bar, response) = usage_row(ui, name, &format!("{remaining:.0}% left"));
-                    plan_bar(ui, bar, remaining);
-                    if let Some(even) = even_pace_left(&window, reset, now) {
-                        let x = bar.left() + bar.width() * (even / 100.0) as f32;
-                        ui.painter().vline(x, bar.center().y - 5.0..=bar.center().y + 5.0, Stroke::new(1.0, p().text));
-                    }
-                    if let Some(at) = reset {
-                        response.on_hover_text(format!("Resets {}. The mark is where an even pace would be.", clock(at)));
-                    }
-                }
+                plan_rows(ui, limits);
                 ui.separator();
                 let (bar, _) = usage_row(ui, "Context", &format!("{} / {}", compact(t.context_tokens), compact(t.effective_context_window())));
                 usage_bar(ui, bar, percent);
@@ -1971,6 +1955,26 @@ pub(super) fn usage_row(ui: &mut Ui, name: &str, value: &str) -> (egui::Rect, eg
     ui.painter().text(egui::pos2(rect.right(), y), egui::Align2::RIGHT_CENTER, value, mono(12.0), p().text);
     let bar = egui::Rect::from_min_max(egui::pos2(rect.left() + 68.0, y - 2.0), egui::pos2(rect.right() - 96.0, y + 2.0));
     (bar, response)
+}
+
+pub(super) fn plan_rows(ui: &mut Ui, limits: Vec<(String, f64, Option<i64>)>) {
+    let now = crate::core::unix_now();
+    for (window, remaining, reset) in limits {
+        let name = match window.as_str() {
+            "5h" => "Session",
+            "7d" => "Weekly",
+            other => other,
+        };
+        let (bar, response) = usage_row(ui, name, &format!("{remaining:.0}% left"));
+        plan_bar(ui, bar, remaining);
+        if let Some(even) = even_pace_left(&window, reset, now) {
+            let x = bar.left() + bar.width() * (even / 100.0) as f32;
+            ui.painter().vline(x, bar.center().y - 5.0..=bar.center().y + 5.0, Stroke::new(1.0, p().text));
+        }
+        if let Some(at) = reset {
+            response.on_hover_text(format!("Resets {}. The mark is where an even pace would be.", clock(at)));
+        }
+    }
 }
 
 fn even_pace_left(window: &str, reset: Option<i64>, now: i64) -> Option<f64> {

@@ -457,24 +457,7 @@ impl App {
                 ui.add(egui::Label::new(small(&label)).truncate());
             });
         });
-        if !limits.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                for (window, remaining, _) in limits {
-                    let title = match window.as_str() {
-                        "5h" => "Session",
-                        "7d" => "Weekly",
-                        other => other,
-                    };
-                    let color = if remaining <= 10.0 { p().bad } else if remaining <= 30.0 { p().warn } else { p().text };
-                    Frame::new().fill(p().tint).corner_radius(8).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(title).size(SMALL).color(p().muted));
-                            ui.label(RichText::new(format!("{remaining:.0}% left")).font(medium(SMALL)).color(color));
-                        });
-                    });
-                }
-            });
-        }
+        super::thread::plan_rows(ui, limits);
         let used = 100.0 * thread.context_tokens as f64 / thread.effective_context_window() as f64;
         let text = format!("{} / {}", compact(thread.context_tokens), compact(thread.effective_context_window()));
         let (bar, _) = super::thread::usage_row(ui, "Context", &text);
