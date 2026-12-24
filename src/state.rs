@@ -457,6 +457,8 @@ pub struct Thread {
     /// leo's own loop state: the agent's plan, a measured goal, a deadline and worker checks.
     #[serde(default)]
     pub harness: Harness,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub helpers: Vec<Helper>,
     /// Bumped before edits so the UI can reuse its cached transcript between changes.
     #[serde(skip)]
     pub rev: u64,
@@ -469,7 +471,74 @@ pub struct Thread {
     pub touched: Option<std::time::Instant>,
 }
 
+const HELPERS_KEPT: usize = 100;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HelperStatus {
+    #[default]
+    Running,
+    Done,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Helper {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub status: HelperStatus,
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub millis: u64,
+    #[serde(default)]
+    pub report: String,
+}
+
 impl Thread {
+    pub fn see_helper(&mut self, mut seen: Helper, status: Option<HelperStatus>) {
+        seen.name = seen.name.lines().next().unwrap_or_default().chars().take(120).collect();
+        seen.report = seen.report.chars().take(600).collect();
+        let id = seen.id.clone();
+        if let Some(helper) = self.helpers.iter_mut().find(|h| h.id == id) {
+            if !seen.name.is_empty() {
+                helper.name = seen.name;
+            }
+            if !seen.model.is_empty() {
+                helper.model = seen.model;
+            }
+            if !seen.report.is_empty() {
+                helper.report = seen.report;
+            }
+            helper.tokens = helper.tokens.max(seen.tokens);
+            helper.millis = helper.millis.max(seen.millis);
+            helper.status = status.unwrap_or(helper.status);
+        } else if !seen.name.is_empty() {
+            if self.helpers.len() >= HELPERS_KEPT {
+                let oldest = self.helpers.iter().position(|h| h.status != HelperStatus::Running).unwrap_or(0);
+                self.helpers.remove(oldest);
+            }
+            seen.status = status.unwrap_or_default();
+            self.helpers.push(seen);
+        }
+        if let Some(ended) = status.filter(|s| *s != HelperStatus::Running) {
+            for child in self.helpers.iter_mut().filter(|h| h.parent.as_deref() == Some(id.as_str()) && h.status == HelperStatus::Running) {
+                child.status = ended;
+            }
+        }
+    }
+
+    pub fn stop_helpers(&mut self) {
+        for helper in self.helpers.iter_mut().filter(|h| h.status == HelperStatus::Running) {
+            helper.status = HelperStatus::Stopped;
+        }
+    }
+
     pub(crate) fn effective_context_window(&self) -> u64 {
         if self.context_window > 0 { self.context_window } else { context_window(self.provider, &self.model) }
     }
@@ -575,6 +644,7 @@ impl Thread {
             recall: None,
             pair: self.pair.clone(),
             harness: self.harness.clone(),
+            helpers: self.helpers.clone(),
             rev: self.rev,
             items: Vec::new(),
             loaded: self.loaded,
@@ -1030,6 +1100,21 @@ pub fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_finished_sub_agent_takes_its_running_children_with_it() {
+        use super::{Helper, HelperStatus};
+        let mut t: super::Thread = serde_json::from_value(serde_json::json!({"id": "t", "project": "p", "title": "t", "provider": "claude", "model": "default", "status": "Idle"})).unwrap();
+        let helper = |id: &str, name: &str, parent: Option<&str>| Helper { id: id.into(), name: name.into(), parent: parent.map(Into::into), ..Default::default() };
+        t.see_helper(helper("shell", "", None), Some(HelperStatus::Done));
+        t.see_helper(helper("flow", "review", None), Some(HelperStatus::Running));
+        t.see_helper(helper("flow/1", "first", Some("flow")), Some(HelperStatus::Running));
+        t.see_helper(helper("flow", "", None), Some(HelperStatus::Failed));
+        t.see_helper(helper("solo", "second", None), None);
+        t.stop_helpers();
+        let seen: Vec<_> = t.helpers.iter().map(|h| (h.name.as_str(), h.status)).collect();
+        assert_eq!(seen, [("review", HelperStatus::Failed), ("first", HelperStatus::Failed), ("second", HelperStatus::Stopped)]);
+    }
+
+    #[test]
     fn workers_running_freely_never_stop_to_ask_but_your_own_threads_do() {
         let thread = |id: &str, parent: Option<&str>| {
             serde_json::from_value::<super::Thread>(serde_json::json!({"id": id, "project": "p", "title": id, "provider": "codex", "model": "default", "status": "Idle", "parent": parent})).unwrap()
@@ -1140,6 +1225,7 @@ mod tests {
                 recall: None,
                 pair: None,
                 harness: Default::default(),
+                helpers: Default::default(),
                 rev: 0,
                 items: vec![],
                 loaded: true,
@@ -1194,6 +1280,7 @@ mod tests {
                 recall: None,
                 pair: None,
                 harness: Default::default(),
+                helpers: Default::default(),
                 rev: 0,
                 items: vec![],
                 loaded: true,

@@ -69,7 +69,7 @@ impl App {
         self.core.lock().thread(id).is_some_and(|t| !t.loaded)
     }
 
-    fn load_transcript(&mut self, ctx: &egui::Context, id: &str) {
+    pub(super) fn load_transcript(&mut self, ctx: &egui::Context, id: &str) {
         if self.transcript_unloaded(id) && !self.transcript_loads.contains_key(id) {
             let core = self.core.clone();
             let thread = id.to_owned();

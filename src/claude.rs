@@ -280,13 +280,17 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         let code = crate::core::kill_group_and_wait(&mut child);
         core2.log_event("proc_exit", &id2, json!({"program": "claude", "pid": proc2.pid, "code": code}));
         core2.remove_pid(proc2.pid);
-        let turn = {
+        let (turn, replaced) = {
             let mut map = core2.claude.lock().unwrap();
-            map.get(&id2).is_some_and(|p| Arc::ptr_eq(p, &proc2)).then(|| {
+            let turn = map.get(&id2).is_some_and(|p| Arc::ptr_eq(p, &proc2)).then(|| {
                 map.remove(&id2);
                 proc2.turn.lock().unwrap().number
-            })
+            });
+            (turn, map.contains_key(&id2))
         };
+        if !replaced {
+            core2.edit(&id2, Thread::stop_helpers);
+        }
         if let Some(turn) = turn {
             let gone = session_missing(&stderr.lock().unwrap_or_else(|e| e.into_inner()));
             let base = if gone {
@@ -512,6 +516,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     core.update(|_| ());
                 }
             }
+            Ev::Helpers(seen) => core.see_helpers(id, seen),
             Ev::BackgroundEnded { task, tool } => {
                 let changed = proc.background.lock().unwrap().end(task.as_deref(), tool.as_deref());
                 if changed {
@@ -798,6 +803,7 @@ pub enum Ev {
     /// The CLI is retrying a failed API call itself (`system/api_retry`).
     Retry(String),
     Result { text: Option<String>, error: Option<String> },
+    Helpers(Vec<(Helper, Option<HelperStatus>)>),
     /// TodoWrite: the agent's whole plan.
     Plan(Vec<Step>),
     /// TaskCreate: one new pending step.
@@ -908,8 +914,68 @@ fn task_notification(text: &str) -> Option<Ev> {
     })
 }
 
+fn helper_events(v: &Value) -> Option<Ev> {
+    let task = v["task_id"].as_str().filter(|_| v["type"] == "system")?;
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let ended = |value: &Value| match value.as_str()? {
+        "completed" => Some(HelperStatus::Done),
+        "failed" => Some(HelperStatus::Failed),
+        "killed" | "stopped" => Some(HelperStatus::Stopped),
+        _ => None,
+    };
+    let usage = &v["usage"];
+    let totals = Helper {
+        id: task.into(),
+        tokens: usage["total_tokens"].as_u64().unwrap_or_default(),
+        millis: usage["duration_ms"].as_u64().unwrap_or_default(),
+        ..Default::default()
+    };
+    let seen = match v["subtype"].as_str()? {
+        "task_started" if matches!(v["task_type"].as_str(), Some("local_agent" | "local_workflow")) => {
+            let name = v["workflow_name"].as_str().or(v["description"].as_str()).unwrap_or("Agent");
+            vec![(Helper { name: name.into(), ..totals }, Some(HelperStatus::Running))]
+        }
+        "task_updated" => vec![(totals, Some(ended(&v["patch"]["status"])?))],
+        "task_progress" | "task_notification" => {
+            let report = if v["summary_is_report"] == true { text(&v["summary"]) } else { String::new() };
+            let mut seen = vec![(Helper { report, ..totals }, ended(&v["status"]))];
+            let agents = v["workflow_progress"].as_array().into_iter().flatten().filter(|a| a["type"] == "workflow_agent");
+            seen.extend(agents.filter_map(|a| {
+                let helper = Helper {
+                    id: format!("{task}/{}", a["index"].as_u64()?),
+                    parent: Some(task.into()),
+                    name: text(&a["label"]),
+                    model: text(&a["model"]),
+                    tokens: a["tokens"].as_u64().unwrap_or_default(),
+                    millis: a["durationMs"].as_u64().unwrap_or_default(),
+                    report: text(&a["resultPreview"]),
+                    ..Default::default()
+                };
+                let status = match a["state"].as_str() {
+                    Some("done") => HelperStatus::Done,
+                    Some("error" | "failed") => HelperStatus::Failed,
+                    _ => HelperStatus::Running,
+                };
+                Some((helper, Some(status)))
+            }));
+            seen
+        }
+        _ => return None,
+    };
+    Some(Ev::Helpers(seen))
+}
+
 /// Normalize one stream-json line into zero or more events.
 pub fn events(v: &Value) -> Vec<Ev> {
+    let mut evs: Vec<Ev> = helper_events(v).into_iter().chain(turn_events(v)).collect();
+    // A sub-agent's words and context size are its own, not this thread's.
+    if v["parent_tool_use_id"].is_string() {
+        evs.retain(|ev| matches!(ev, Ev::Preparing { .. } | Ev::ToolUse { .. } | Ev::ToolResult { .. } | Ev::Permission { .. }));
+    }
+    evs
+}
+
+fn turn_events(v: &Value) -> Vec<Ev> {
     let s = |p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_string);
     match v["type"].as_str() {
         Some("system") if v["subtype"] == "init" => s("/session_id").map(Ev::Session).into_iter().collect(),
@@ -1204,6 +1270,32 @@ mod tests {
     }
 
     #[test]
+    fn captured_sub_agents_are_tracked_and_stay_out_of_the_thread() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let lines = include_str!("../tests/fixtures/claude_subagents.jsonl").lines();
+        for ev in lines.flat_map(|line| events(&serde_json::from_str(line).unwrap())) {
+            match ev {
+                Ev::Helpers(seen) => core.see_helpers(&id, seen),
+                Ev::BackgroundEnded { .. } => {}
+                other => panic!("a sub-agent line reached the thread: {other:?}"),
+            }
+        }
+        let helpers = core.lock().thread(&id).unwrap().helpers.clone();
+        let seen: Vec<_> = helpers.iter().map(|h| (h.name.as_str(), h.parent.as_deref(), h.status, h.tokens)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("two-ok-check", None, HelperStatus::Done, 48_452),
+                ("check:1", Some("task1"), HelperStatus::Done, 24_226),
+                ("check:2", Some("task1"), HelperStatus::Done, 24_226),
+                ("Reply ok", None, HelperStatus::Done, 26_138),
+            ]
+        );
+        assert_eq!(helpers[3].report, "ok");
+    }
+
+    #[test]
     fn interrupt_ack_waits_for_result_and_keeps_the_process() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -1459,6 +1551,7 @@ mod tests {
             recall: None,
             pair: None,
             harness: Default::default(),
+            helpers: Default::default(),
             rev: 0,
             items: vec![],
             loaded: true,

@@ -107,7 +107,11 @@ fn counts(ui: &mut Ui, added: usize, removed: usize) {
 }
 
 impl App {
-    fn poll_side(&mut self, ctx: &egui::Context) {
+    pub(super) fn branch_pr(&self) -> Option<Pr> {
+        self.side.git.pr.clone()
+    }
+
+    pub(super) fn poll_side(&mut self, ctx: &egui::Context) {
         let dir = self.git_dir();
         if self.side.dir != dir {
             self.side = Side {
@@ -319,7 +323,7 @@ impl App {
         }
     }
 
-    fn pr_rows(&mut self, ui: &mut Ui, pr: &Pr) {
+    pub(super) fn pr_rows(&mut self, ui: &mut Ui, pr: &Pr) {
         let (glyph, color, state) = match (pr.state.as_str(), pr.draft) {
             ("MERGED", _) => (icon::GITHUB_LOGO, p().merged, "Merged"),
             ("CLOSED", _) => (icon::GITHUB_LOGO, p().bad, "Closed"),
@@ -449,7 +453,7 @@ impl App {
         }
     }
 
-    fn provider_rows(&self, ui: &mut Ui, thread: &Thread) {
+    pub(super) fn provider_rows(&self, ui: &mut Ui, thread: &Thread) {
         let (label, limits) = {
             let st = self.core.lock();
             (model_label(&st, &thread.model), plan_limits(&st, thread.provider))
