@@ -17,6 +17,11 @@ const ROLES: [Role; 4] = [
     Role { name: "Helper", captain: "Mochi", sprite: "mochi", job: "", skills: "" },
 ];
 
+const BLOCK_MIN: f32 = 90.0;
+const BLOCK_HEIGHT: f32 = 100.0;
+const GAP: f32 = 6.0;
+const ART: f32 = 40.0;
+
 pub(super) struct Form {
     editing: Option<String>,
     project: String,
@@ -57,6 +62,11 @@ fn status(captain: &Thread, all: &[Thread]) -> (&'static str, Color32, Pose) {
     } else {
         ("idle", p().faint, Pose::Asleep)
     }
+}
+
+fn hop(time: f64) -> f32 {
+    let beat = (time % 1.2) as f32;
+    if beat < 0.6 { (beat / 0.3 * std::f32::consts::PI).sin().abs() * 8.0 } else { 0.0 }
 }
 
 fn field(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
@@ -203,6 +213,60 @@ impl App {
         }
     }
 
+    fn captain_block(&mut self, ui: &mut Ui, width: f32, thread: &Thread, all: &[Thread]) {
+        let Some(captain) = &thread.captain else { return };
+        let (word, color, pose) = status(thread, all);
+        let selected = self.thread.as_deref() == Some(thread.id.as_str()) && !self.show_agents;
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, BLOCK_HEIGHT), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &captain.name));
+        ui.painter().rect_filled(rect, 10, row_fill(ui, &response, selected));
+        if response.has_focus() {
+            ui.painter().rect_stroke(rect, 10, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+        }
+        self.hot.insert("captain-block", response.rect);
+        let hovered = response.hovered() || response.has_focus();
+        let moving = ui.style().animation_time > 0.0;
+        let amount = if moving { ui.ctx().animate_bool_with_time(response.id.with("hop"), hovered, 0.15) } else { 0.0 };
+        let start = response.id.with("since");
+        let mut jump = 0.0;
+        if amount > 0.0 {
+            ui.ctx().request_repaint();
+            let now = ui.input(|i| i.time);
+            jump = hop(now - ui.data_mut(|d| *d.get_temp_mut_or_insert_with(start, || now))) * amount;
+        } else {
+            ui.data_mut(|d| d.remove::<f64>(start));
+        }
+        let pose = if hovered && pose == Pose::Asleep { Pose::Still } else { pose };
+        let art = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 32.0 - jump), egui::Vec2::splat(ART));
+        sprite(&mut ui.new_child(egui::UiBuilder::new().max_rect(art)), &captain.sprite, ART, pose);
+        let area = rect.shrink2(egui::vec2(6.0, 0.0)).with_min_y(rect.top() + 58.0);
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Center)));
+        inner.spacing_mut().item_spacing.y = 3.0;
+        inner.style_mut().interaction.selectable_labels = false;
+        inner.add(egui::Label::new(RichText::new(&captain.name).font(medium(13.0)).color(p().text)).truncate());
+        inner.label(RichText::new(word).size(12.0).color(color));
+        let crew = all.iter().filter(|t| t.parent.as_deref() == Some(thread.id.as_str()) && t.busy());
+        for (i, _) in crew.enumerate().take(3) {
+            let at = egui::Rect::from_min_size(egui::pos2(rect.right() - 20.0, rect.top() + 8.0 + i as f32 * 17.0), egui::Vec2::splat(14.0));
+            sprite(&mut ui.new_child(egui::UiBuilder::new().max_rect(at)), HANDS[i % HANDS.len()], 14.0, Pose::Working);
+        }
+        let response = response.on_hover_text(&captain.name);
+        if response.clicked() {
+            self.open_thread(thread.project.clone(), thread.id.clone());
+        }
+        response.context_menu(|ui| {
+            menu_rows(ui);
+            if ui.button("Captain settings").clicked() {
+                self.edit_captain(thread);
+                ui.close();
+            }
+            if ui.button("Delete captain").clicked() {
+                ui.data_mut(|data| data.insert_temp(egui::Id::new(sidebar::DELETE), thread.id.clone()));
+                ui.close();
+            }
+        });
+    }
+
     pub(super) fn captain_rows(&mut self, ui: &mut Ui, captains: &[&Thread], all: &[Thread]) {
         ui.horizontal(|ui| {
             ui.add_space(8.0);
@@ -213,34 +277,16 @@ impl App {
                 }
             });
         });
-        for thread in captains {
-            let Some(captain) = &thread.captain else { continue };
-            let (word, color, pose) = status(thread, all);
-            let selected = self.thread.as_deref() == Some(thread.id.as_str()) && !self.show_agents;
-            let response = row(ui, &captain.name, selected, 0.0, |ui| {
-                sprite(ui, &captain.sprite, 20.0, pose);
-                ui.label(RichText::new(&captain.name).color(p().text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(word).size(12.0).color(color));
-                    for (i, _) in all.iter().filter(|t| t.parent.as_deref() == Some(thread.id.as_str()) && t.busy()).enumerate().take(4) {
-                        sprite(ui, HANDS[i % HANDS.len()], 14.0, Pose::Working);
-                    }
-                });
-            });
-            if response.clicked() {
-                self.open_thread(thread.project.clone(), thread.id.clone());
-            }
-            response.context_menu(|ui| {
-                menu_rows(ui);
-                if ui.button("Captain settings").clicked() {
-                    self.edit_captain(thread);
-                    ui.close();
-                }
-                if ui.button("Delete captain").clicked() {
-                    ui.data_mut(|data| data.insert_temp(egui::Id::new(sidebar::DELETE), thread.id.clone()));
-                    ui.close();
+        let columns = (((ui.available_width() + GAP) / (BLOCK_MIN + GAP)) as usize).max(1);
+        let width = (ui.available_width() - GAP * (columns - 1) as f32) / columns as f32;
+        for line in captains.chunks(columns) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                for thread in line {
+                    self.captain_block(ui, width, thread, all);
                 }
             });
+            ui.add_space(GAP);
         }
         if captains.is_empty() {
             let response = row(ui, "New captain", false, 0.0, |ui| {
@@ -252,5 +298,18 @@ impl App {
                 self.new_captain_form();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hovered_captain_hops_twice_then_rests_without_leaving_its_block() {
+        let heights: Vec<f32> = (0..120).map(|i| hop(f64::from(i) * 0.01)).collect();
+        assert!(heights.iter().all(|h| (0.0..=8.0).contains(h)), "{heights:?}");
+        assert!(heights[15] > 7.9 && heights[45] > 7.9 && heights[30] < 0.1, "{heights:?}");
+        assert!(heights[60..].iter().all(|h| *h == 0.0), "{heights:?}");
     }
 }
