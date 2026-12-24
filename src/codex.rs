@@ -1,7 +1,7 @@
 use crate::core::{Core, TurnEnd, spawn, with_stderr};
 use crate::state::*;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufReader, Write};
 use std::path::Path;
 use std::process::ChildStdin;
@@ -41,7 +41,7 @@ pub struct Server {
     turns: Mutex<HashMap<String, ActiveTurn>>,
     closed: AtomicBool,
     /// codex threads loaded in this server process (resumed or started)
-    loaded: Mutex<HashSet<String>>,
+    loaded: Mutex<HashMap<String, Vec<std::path::PathBuf>>>,
     shell_hook: OnceLock<Value>,
     models: OnceLock<HashMap<&'static str, String>>,
     pub(crate) pid: u32,
@@ -165,7 +165,7 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         pending: Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
         closed: AtomicBool::new(false),
-        loaded: Mutex::new(HashSet::new()),
+        loaded: Mutex::new(HashMap::new()),
         shell_hook: OnceLock::new(),
         models: OnceLock::new(),
         pid,
@@ -279,7 +279,7 @@ pub fn codex_model(core: &Core, class: &str) -> String {
 
 pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String]) -> Value {
     let mut servers = serde_json::Map::new();
-    if t.is_worker() {
+    if t.is_worker() || t.walled {
         // Lean worker: keep the user's MCP servers out of its process tree and its prompt.
         for name in user_servers {
             servers.insert(name.clone(), json!({"enabled": false}));
@@ -354,12 +354,13 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
         return Ok(None);
     }
-    if let Some(sid) = t.session.as_ref().filter(|sid| srv.loaded.lock().unwrap().contains(*sid)).cloned() {
+    let walls = core.lock().walls(&t, core.store.dir());
+    let live = t.session.as_ref().and_then(|sid| srv.loaded.lock().unwrap().get(sid).map(|seen| (sid.clone(), *seen == walls)));
+    if let Some((sid, true)) = &live {
         core.checkpoint(id);
-        return Ok(Some((srv, t, sid)));
+        return Ok(Some((srv, t, sid.clone())));
     }
     let user_servers = if t.is_worker() || t.walled { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
-    let walls = core.lock().walls(&t, core.store.dir());
     let mut params = thread_params(&t, &cwd, core.mcp.get(), &user_servers, &walls);
     set_reply_style(&mut params, core.lock().settings.terse_replies, t.is_worker());
     if !t.scout
@@ -370,9 +371,14 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     let codex_id = match &t.session {
         Some(sid) => {
             params["threadId"] = json!(sid);
-            match request_thread(core, &srv, "thread/resume", params.clone()) {
+            let method = if live.is_some() { "thread/fork" } else { "thread/resume" };
+            match request_thread(core, &srv, method, params.clone()) {
+                Ok(r) if live.is_some() => {
+                    srv.loaded.lock().unwrap().remove(sid);
+                    r["thread"]["id"].as_str().map(str::to_string).ok_or("Codex did not return a thread id")?
+                }
                 Ok(_) => sid.clone(),
-                Err(e) if thread_missing(&e) => {
+                Err(e) if live.is_some() || thread_missing(&e) => {
                     core.edit_turn(id, number, |t| {
                         t.reset_context();
                         t.items.push(Item::new(Kind::Notice, "Codex could not reopen the earlier conversation, so this turn starts fresh"))
@@ -394,7 +400,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         return Ok(None);
     }
     core.checkpoint(id);
-    srv.loaded.lock().unwrap().insert(codex_id.clone());
+    srv.loaded.lock().unwrap().insert(codex_id.clone(), walls);
     Ok(Some((srv, t, codex_id)))
 }
 
@@ -1258,7 +1264,9 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     let cwd = cwd.as_deref().filter(|cwd| !cwd.is_empty());
                     let base = Path::new(&project).join(cwd.unwrap_or(""));
                     // Codex asks only to leave its sandbox, so git here would run the repo's hooks unsandboxed.
-                    let escape = if core.lock().thread(id).is_some_and(|t| t.walled) { crate::gate::walled_escape } else { crate::gate::sandbox_escape };
+                    let walled = core.lock().thread(id).is_some_and(|t| t.walled);
+                    let escape = if walled { crate::gate::walled_escape } else { crate::gate::sandbox_escape };
+                    let outside = walled && !base.canonicalize().is_ok_and(|b| Path::new(&project).canonicalize().is_ok_and(|own| b.starts_with(own)));
                     let judge = |cmd: &str| judge_command_in(cmd, &project, Some(base.as_path())).max(escape(cmd, &base.to_string_lossy()));
                     let verdict = if detail.trim().is_empty() && actions.iter().all(|a| a.trim().is_empty()) {
                         Verdict::Ask("runs an unspecified command")
@@ -1266,6 +1274,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                         actions.iter().fold(judge(&detail), |verdict, action| verdict.max(judge(action)))
                     };
                     let verdict = if typed { verdict.max(Verdict::Ask("runs a command leo cannot read")) } else { verdict };
+                    let verdict = if outside { verdict.max(Verdict::Ask("runs outside the sandbox")) } else { verdict };
                     asked = actions.iter().cloned().chain([detail.clone()]).collect();
                     let detail = if detail.is_empty() { actions.join("\n") } else { detail };
                     let mut detail = truncate(&detail, 8192);
@@ -1471,7 +1480,7 @@ mod tests {
             pending: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
-            loaded: Mutex::new(HashSet::new()),
+            loaded: Mutex::new(HashMap::new()),
             shell_hook: OnceLock::new(),
             models: OnceLock::new(),
             pid: 0,
@@ -1492,7 +1501,7 @@ mod tests {
         let (core, id) = thread(&dir);
         let (srv, mut reader) = fake_server();
         srv.models.get_or_init(HashMap::new);
-        srv.loaded.lock().unwrap().insert("warm".into());
+        srv.loaded.lock().unwrap().insert("warm".into(), vec![]);
         *core.codex.lock().unwrap() = Some(srv.clone());
         core.edit(&id, |t| {
             t.parent = Some("lead".into());
@@ -2124,6 +2133,10 @@ mod tests {
         assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".git"], "read");
         let walled = thread_params(&plain, "/tmp", None, &[], &["/other".into()]);
         assert_eq!(walled["config"]["permissions"]["leo"]["filesystem"]["/other"], "none");
+        let user = ["github".to_string()];
+        assert!(thread_config(&plain, None, &user)["mcp_servers"].get("github").is_none());
+        plain.walled = true;
+        assert_eq!(thread_config(&plain, None, &user)["mcp_servers"]["github"]["enabled"], false);
     }
 
     #[test]

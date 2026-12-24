@@ -338,6 +338,8 @@ pub struct Harness {
     pub measuring: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub awaiting: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<String>,
 }
 
 impl Harness {
@@ -880,14 +882,25 @@ impl State {
         let real = |path: std::path::PathBuf| path.canonicalize().unwrap_or(path);
         let own = real(thread_dir(self, t).into());
         let projects = self.projects.iter().filter(|p| p.id != t.project).map(|p| std::path::PathBuf::from(&p.path));
-        let history = ["threads", "memory", "logs", "captains", "state.json", "editor-drafts.json"].map(|name| data.join(name));
-        projects.chain(history).map(real).filter(|wall| !own.starts_with(wall)).collect()
+        let homes = std::fs::read_dir(data.with_extension("captains")).into_iter().flatten().flatten().map(|e| e.path());
+        let user = std::env::var_os("HOME").map(std::path::PathBuf::from).into_iter()
+            .flat_map(|home| [".codex/sessions", ".codex/history.jsonl", ".claude/history.jsonl"].map(|name| home.join(name)));
+        let mut walls = vec![];
+        for wall in projects.chain([data.to_path_buf()]).chain(homes).chain(user).map(real) {
+            carve(wall, &own, &mut walls);
+        }
+        walls.sort();
+        walls.dedup();
+        walls
     }
     pub fn children(&self, id: &str) -> impl Iterator<Item = &Thread> {
         self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id))
     }
     pub fn crew<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Thread> {
         self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id) || t.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(id)))
+    }
+    pub fn working(&self, id: &str) -> bool {
+        self.thread(id).is_some_and(Thread::busy) || self.descendants(id).iter().any(|d| self.thread(d).is_some_and(Thread::busy))
     }
     pub fn descendants(&self, id: &str) -> Vec<String> {
         let mut out = vec![];
@@ -898,6 +911,17 @@ impl State {
             stack.extend(found);
         }
         out
+    }
+}
+
+fn carve(wall: std::path::PathBuf, own: &std::path::Path, walls: &mut Vec<std::path::PathBuf>) {
+    if wall == own {
+    } else if !own.starts_with(&wall) {
+        walls.push(wall);
+    } else {
+        for entry in std::fs::read_dir(&wall).into_iter().flatten().flatten() {
+            carve(entry.path(), own, walls);
+        }
     }
 }
 

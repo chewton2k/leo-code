@@ -399,9 +399,12 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
     let open_project = || {
         let asked = v["project"].as_str().map(str::trim).unwrap_or_default();
         let st = core.lock();
-        st.projects.iter().find(|p| !p.archived && (p.id == asked || p.name.eq_ignore_ascii_case(asked)))
-            .map(|p| (p.id.clone(), p.name.clone()))
-            .ok_or("name an open project; see leo.captains.list().projects")
+        let mut found = st.projects.iter().filter(|p| !p.archived && (p.id == asked || p.name.eq_ignore_ascii_case(asked)));
+        match (found.next(), found.next()) {
+            (Some(p), None) => Ok((p.id.clone(), p.name.clone())),
+            (Some(_), Some(_)) => Err("two open projects share that name; ask the user to close one"),
+            _ => Err("name an open project; see leo.captains.list().projects"),
+        }
     };
     match v["op"].as_str().unwrap_or_default() {
         "list" => {
@@ -441,10 +444,12 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
                 if !st.settings.prefs(t.provider).enabled {
                     return Err(format!("that captain's provider, {}, is turned off in Settings", t.provider.short_label()));
                 }
-                if let Some((_, name)) = &project {
+                let reaches = project.as_ref().map(|(_, name)| name.as_str())
+                    .or_else(|| home.then(|| st.project(&t.project).map(|p| p.name.as_str())).flatten());
+                if let Some(name) = reaches {
                     let only = st.projects.iter().filter(|p| !p.archived).count() == 1;
                     if !only && !user_named(caller, name) {
-                        return Err(format!("the user did not name {name} in their last message; ask them which project before running anything there"));
+                        return Err(format!("the user did not name {name} in their last message; ask them to type the project name before running anything there"));
                     }
                 }
             }
@@ -463,6 +468,9 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
                     let mut card = Item::new(Kind::Child { thread: worker.clone() }, first.clone());
                     card.detail = format!("{JOB_CARD}{project}");
                     t.items.push(card);
+                    if !t.harness.jobs.contains(&worker) {
+                        t.harness.jobs.push(worker.clone());
+                    }
                 }),
                 None => core.notice(thread, format!("{ASKED}{name}: {first}")),
             };
@@ -481,10 +489,20 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
             let asked = v["seconds"].as_f64().filter(|s| *s >= 0.0).unwrap_or(600.0).min(3600.0);
             let left = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(5));
             core.wait_until(left.min(Duration::from_secs_f64(asked)), |st| {
-                st.thread(&worker).is_none_or(|t| !t.busy() || t.status == Status::WaitingApproval)
+                !st.working(&worker) || st.thread(&worker).is_some_and(|t| t.status == Status::WaitingApproval)
             });
             core.ensure_loaded(&worker);
-            core.lock().thread(&worker).map(captain_state).ok_or_else(|| "that captain is gone".into())
+            let (mut state, working, waiting) = {
+                let st = core.lock();
+                let t = st.thread(&worker).ok_or("that captain is gone")?;
+                (captain_state(t), st.working(&worker), t.status == Status::WaitingApproval)
+            };
+            if working && !waiting {
+                state["status"] = json!("working");
+            } else if !working {
+                core.edit(thread, |t| t.harness.jobs.retain(|job| job != &worker));
+            }
+            Ok(state)
         }
         "propose" => {
             if !chief {
@@ -605,9 +623,9 @@ pub(crate) fn codex_tier_model(core: &Core, tier: &str) -> String {
     tier_model(tier, live, &core.lock().codex_models)
 }
 
-fn worker_route(core: &Core, tier: &str, provider: Option<Provider>) -> Result<(Provider, String, &'static str, Option<String>), String> {
+fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, walled: bool) -> Result<(Provider, String, &'static str, Option<String>), String> {
     let st = core.lock();
-    let enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled).collect();
+    let enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && !(walled && p == Provider::Agy)).collect();
     if enabled.is_empty() {
         return Err("delegation is disabled in settings".into());
     }
@@ -1011,10 +1029,11 @@ fn delegate(
         let advisor = scout && !advising;
         let capped = cap_tier(&asked, lead, advisor);
         let tier = capped.unwrap_or(&asked);
+        let walled = core.lock().thread(parent).is_some_and(|t| t.walled);
         let (prov, model, effort, redirect) = if fixed {
             (lead_provider, lead_model.clone(), "", None)
         } else {
-            worker_route(core, tier, provider)?
+            worker_route(core, tier, provider, walled)?
         };
         // A profile's model and effort apply only on the provider it was written for.
         let routed_profile = profile.filter(|p| !fixed && profile_provider(p).is_none_or(|w| w == prov));
@@ -1217,7 +1236,8 @@ fn graph_limit(v: &Value) -> usize {
 
 fn owned_child(core: &Core, parent: &str, id: &str) -> Result<(), String> {
     let st = core.lock();
-    if st.descendants(parent).iter().any(|d| d == id) { Ok(()) } else { Err(format!("{id} is not one of your workers")) }
+    let mine = std::iter::successors(st.thread(id), |t| st.thread(t.parent.as_deref()?)).skip(1).any(|t| t.id == parent);
+    if mine { Ok(()) } else { Err(format!("{id} is not one of your workers")) }
 }
 
 fn wait_timeout(seconds: f64, remaining: Duration) -> Duration {
@@ -1498,6 +1518,9 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
 
 /// One leo.computer call, gated by Settings.computer_use. The log names the action only, never typed text.
 fn computer_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
+    if core.lock().thread(thread).is_some_and(|t| t.walled) {
+        return Err("captains cannot use this Mac: it reaches outside their walls".into());
+    }
     if !core.lock().settings.computer_use {
         return Err("Computer use is off: turn on Settings > Agents > Let agents use this Mac".into());
     }
@@ -2544,10 +2567,10 @@ mod tests {
             let description = list["result"]["tools"][0]["description"].as_str().unwrap().to_ascii_lowercase();
             assert!(description.contains(enabled.name()) && !description.contains(disabled.name()));
             for tier in ["small", "medium", "large"] {
-                let (provider, model, effort, notice) = worker_route(&c, tier, None).unwrap();
+                let (provider, model, effort, notice) = worker_route(&c, tier, None, false).unwrap();
                 assert_eq!((provider, model.as_str(), effort), route(tier, Some(enabled), "default").unwrap());
                 assert!(notice.is_none());
-                let (provider, model, effort, notice) = worker_route(&c, tier, Some(disabled)).unwrap();
+                let (provider, model, effort, notice) = worker_route(&c, tier, Some(disabled), false).unwrap();
                 assert_eq!((provider, model.as_str(), effort), route(tier, Some(enabled), "default").unwrap());
                 assert_eq!(notice.unwrap(), format!("{} is disabled. Routed this worker to {}.", disabled.name(), enabled.name()));
             }
@@ -2566,7 +2589,7 @@ mod tests {
         for (tier, model, effort) in
             [("small", "cached-terra", "high"), ("medium", "cached-sol", "medium"), ("large", "cached-astra", "high")]
         {
-            let (provider, picked, actual_effort, _) = worker_route(&c, tier, Some(Provider::Codex)).unwrap();
+            let (provider, picked, actual_effort, _) = worker_route(&c, tier, Some(Provider::Codex), false).unwrap();
             assert_eq!((provider, picked.as_str(), actual_effort), (Provider::Codex, model, effort));
         }
         assert!(c.codex.lock().unwrap().is_none());
@@ -2686,9 +2709,10 @@ mod tests {
 
     #[test]
     fn a_global_captain_runs_tasks_only_in_a_project_the_user_named() {
-        let (c, d) = core();
+        let (c, _d) = core();
+        let folder = TestDir::new();
         let [alpha, beta] = ["alpha", "beta"].map(|name| {
-            let path = d.0.join(name);
+            let path = folder.0.join(name);
             std::fs::create_dir_all(&path).unwrap();
             c.open_project(&path.to_string_lossy())
         });
@@ -2726,10 +2750,12 @@ mod tests {
             assert_eq!(t.captain.as_ref().unwrap().home.as_deref(), Some(home.as_str()));
             let walls = st.walls(t, c.store.dir());
             let real = |id: &str| std::fs::canonicalize(&st.project(id).unwrap().path).unwrap();
+            let data = std::fs::canonicalize(c.store.dir()).unwrap();
+            let folder = |id: &str| std::fs::canonicalize(st.thread(id).unwrap().cwd.clone().unwrap()).unwrap();
             assert!(walls.contains(&real(&beta)) && !walls.contains(&real(&alpha)), "{walls:?}");
-            assert!(walls.iter().any(|w| w.ends_with("threads")) && walls.iter().any(|w| w.ends_with("captains")), "{walls:?}");
+            assert!(walls.contains(&data) && walls.contains(&folder(&home)) && !folder(&home).starts_with(&data), "{walls:?}");
             let own = st.walls(st.thread(&home).unwrap(), c.store.dir());
-            assert!(own.contains(&real(&alpha)) && own.contains(&real(&beta)) && !own.iter().any(|w| w.ends_with("captains")), "{own:?}");
+            assert!(own.contains(&real(&alpha)) && own.contains(&real(&beta)) && own.contains(&data) && !own.contains(&folder(&home)), "{own:?}");
             assert!(st.descendants(&home).contains(&hand));
             let card = st.thread(&home).unwrap().items.iter().find(|i| matches!(&i.kind, Kind::Child { thread } if *thread == hand)).unwrap();
             assert_eq!(card.detail, "job · alpha");
@@ -2740,11 +2766,20 @@ mod tests {
         call("leo.captains.send('me', 'again', 'alpha')").unwrap();
         assert_eq!(sent.borrow().last().unwrap().0, hand);
         assert_eq!(call("return leo.captains.list().jobs.map(j => j.project)").unwrap(), r#"["alpha"]"#);
-        c.edit(&home, |t| t.harness.awaiting = vec![hand.clone()]);
+        assert_eq!(c.lock().thread(&home).unwrap().harness.jobs, std::slice::from_ref(&hand));
+        assert!(call(&format!("leo.send('{hand}', 'also push')")).unwrap_err().contains("not one of your workers"));
+        assert!(call(&format!("leo.send('{worker}', 'also push')")).unwrap_err().contains("not one of your workers"));
+        c.edit(&home, |t| t.status = Status::Running);
+        c.edit(&worker, |t| t.status = Status::Running);
         c.edit(&hand, |t| (t.status, t.final_text) = (Status::Idle, Some("tests pass".into())));
-        let (woken, start) = c.wake_lead(&hand).expect("the job finished");
+        assert!(c.wake_lead(&hand).is_none() && c.wake_jobs(&home).is_none());
+        c.edit(&home, |t| t.status = Status::Idle);
+        assert!(c.wake_jobs(&home).is_none(), "the job's crew is still working");
+        c.edit(&worker, |t| t.status = Status::Idle);
+        let (woken, start) = c.wake_jobs(&home).expect("a job that finished during the captain's turn is still reported");
         assert_eq!(woken, home);
         assert!(start.2.starts_with("[leo] Your jobs finished") && start.2.contains("tests pass"), "{}", start.2);
+        assert!(c.lock().thread(&home).unwrap().harness.jobs.is_empty());
         c.edit(&home, |t| t.status = Status::Idle);
         let asked = c.lock().thread(&home).unwrap().items.iter().find(|i| i.kind == Kind::User).unwrap().id.clone();
         assert!(c.fork(&home, &asked).is_none());
@@ -2753,6 +2788,28 @@ mod tests {
         c.delete_anyway(&home);
         c.wait_until(Duration::from_secs(5), |st| st.thread(&home).is_none() && st.thread(&hand).is_none());
         assert!(c.lock().thread(&hand).is_none() && !std::path::Path::new(&folder).exists());
+    }
+
+    #[test]
+    fn a_walled_thread_cannot_use_the_mac_and_a_wall_around_its_own_folder_still_closes_the_rest() {
+        let (c, d) = core();
+        let [outer, inner] = ["code", "code/inner"].map(|name| {
+            let path = d.0.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            c.open_project(&path.to_string_lossy())
+        });
+        std::fs::create_dir_all(d.0.join("code/other")).unwrap();
+        let t = c.new_thread(&inner, Provider::Claude, "default", None);
+        c.edit(&t, |t| t.walled = true);
+        c.update(|st| st.settings.computer_use = true);
+        let err = run(&c, &t, "return leo.computer.screenshot()").unwrap_err();
+        assert!(err.contains("cannot use this Mac"), "{err}");
+        let st = c.lock();
+        let walls = st.walls(st.thread(&t).unwrap(), c.store.dir());
+        let real = |p: std::path::PathBuf| std::fs::canonicalize(p).unwrap();
+        assert!(walls.contains(&real(d.0.join("code/other"))), "{walls:?}");
+        assert!(!walls.contains(&real(st.project(&outer).unwrap().path.clone().into())), "{walls:?}");
+        assert!(!walls.iter().any(|w| real(d.0.join("code/inner")).starts_with(w)), "{walls:?}");
     }
 
     #[test]

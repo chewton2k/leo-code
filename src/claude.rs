@@ -18,6 +18,7 @@ pub struct Proc {
     streaming: Mutex<Option<String>>,
     turn: Mutex<ProcTurn>,
     background: Mutex<BackgroundTasks>,
+    walls: Vec<std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -159,6 +160,9 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if !denied_paths.is_empty() {
         settings["permissions"] = json!({"deny": denied_paths});
     }
+    if t.walled {
+        settings["permissions"]["ask"] = json!(["Bash", "Edit", "Write", "NotebookEdit"]);
+    }
     if let Some(effort) = &t.effort {
         a.extend(["--effort".into(), effort.clone()]);
     }
@@ -204,10 +208,11 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
 }
 
 fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, String> {
-    let (t, cwd, prefs) = {
+    let (t, cwd, prefs, walls) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
-        if let Some(p) = core.claude.lock().unwrap().get(id) {
+        let walls = st.walls(t, core.store.dir());
+        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls) {
             *p.turn.lock().unwrap() = ProcTurn { number: turn, ..ProcTurn::default() };
             return Ok(Some(p.clone()));
         }
@@ -215,14 +220,14 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         if cwd.is_empty() {
             return Err("project is gone".into());
         }
-        (t.summary(), cwd, st.settings.clone())
+        (t.summary(), cwd, st.settings.clone(), walls)
     };
+    core.kill_agent(id);
     // Every thread gets leo's tools: workers for leo.context, leads also to delegate.
     let cfg = match core.mcp.get() {
         Some(m) => Some(m.claude_config_file(id)?),
         _ => None,
     };
-    let walls = core.lock().walls(&t, core.store.dir());
     let a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), &walls, crate::env::resolve("rtk", "").is_some());
     let (mut child, stderr) = match spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())]) {
         Ok(pair) => pair,
@@ -242,6 +247,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         streaming: Mutex::new(None),
         turn: Mutex::new(ProcTurn { number: turn, ..ProcTurn::default() }),
         background: Mutex::default(),
+        walls,
     });
     let registered = {
         let st = core.lock();
@@ -1152,6 +1158,7 @@ mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, interrupt: Some("stop".into()), ..ProcTurn::default() }),
             background: Mutex::default(),
+            walls: vec![],
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| {
@@ -1324,6 +1331,7 @@ mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
+            walls: vec![],
         };
         core.edit(&id, |t| {
             t.provider = Provider::Claude;
@@ -1463,6 +1471,7 @@ mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready, ..ProcTurn::default() }),
             background: Mutex::default(),
+            walls: vec![],
         });
         core.claude.lock().unwrap().insert(id.into(), proc.clone());
         core.edit(id, |t| {
@@ -1529,6 +1538,7 @@ mod tests {
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert_eq!(settings["permissions"]["deny"], json!(["Read(//other)", "Read(//other/**)", "Edit(//other)", "Edit(//other/**)"]));
+        assert_eq!(settings["permissions"]["ask"], json!(["Bash", "Edit", "Write", "NotebookEdit"]));
     }
 
     #[test]

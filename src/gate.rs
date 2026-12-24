@@ -744,9 +744,7 @@ fn edit_verdict(path: &str, project: &str) -> Verdict {
     let abs = if p.is_relative() { Path::new(project).join(p) } else { p.to_path_buf() };
     let (target, root) = (resolve(&abs), resolve(Path::new(project)));
     let protected_part = |rel: &Path| rel.components().any(|c| PROTECTED.iter().any(|x| c.as_os_str() == *x));
-    let data = resolve(&crate::store::Store::default_dir());
-    let captain_home = root.starts_with(data.join("captains")) && target.starts_with(&root);
-    if target.starts_with(&data) && !captain_home {
+    if target.starts_with(resolve(&crate::store::Store::default_dir())) {
         return Verdict::Block("edits leo's own data");
     }
     match target.strip_prefix(&root) {
@@ -1007,17 +1005,6 @@ mod tests {
         ] {
             assert!(!matches!(walled_escape(cmd, &repo), Verdict::Allow), "{cmd}");
         }
-    }
-
-    #[test]
-    fn a_captain_edits_its_own_folder_and_nothing_else_of_leos() {
-        let data = crate::store::Store::default_dir();
-        let home = data.join("captains/one").to_string_lossy().into_owned();
-        assert!(matches!(edit_verdict("notes.md", &home), Verdict::Allow));
-        for other in [data.join("captains/two/notes.md"), data.join("state.json"), data.join("captains/one/../../state.json")] {
-            assert!(matches!(edit_verdict(&other.to_string_lossy(), &home), Verdict::Block(_)), "{}", other.display());
-        }
-        assert!(matches!(edit_verdict("x", &data.to_string_lossy()), Verdict::Block(_)));
     }
 
     #[test]

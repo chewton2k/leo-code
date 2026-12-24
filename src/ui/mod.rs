@@ -418,6 +418,9 @@ impl App {
 
     /// Drafts follow their thread or project.
     fn sync_draft(&mut self) {
+        if self.thread.is_none() && self.project.as_deref() == Some("") {
+            self.project = self.core.lock().projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
+        }
         if self.draft_key() == self.draft_owner.as_deref() {
             return;
         }

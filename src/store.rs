@@ -325,13 +325,13 @@ impl Store {
     }
 
     pub fn captain_home(&self, thread: &str) -> PathBuf {
-        let home = self.dir.join("captains").join(thread);
+        let home = self.dir.with_extension("captains").join(thread);
         let _ = fs::create_dir_all(&home);
         home
     }
 
     pub fn remove_captain_home(&self, thread: &str) {
-        let _ = fs::remove_dir_all(self.dir.join("captains").join(thread));
+        let _ = fs::remove_dir_all(self.dir.with_extension("captains").join(thread));
     }
 
     pub fn default_dir() -> PathBuf {
