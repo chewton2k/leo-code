@@ -121,9 +121,13 @@ static IS_NIGHT: AtomicBool = AtomicBool::new(false);
 
 /// The palette for the current appearance.
 pub fn p() -> &'static Palette {
-    if IS_LIGHT.load(Ordering::Relaxed) {
+    palette(IS_LIGHT.load(Ordering::Relaxed), IS_NIGHT.load(Ordering::Relaxed))
+}
+
+pub fn palette(light: bool, night: bool) -> &'static Palette {
+    if light {
         &LIGHT
-    } else if IS_NIGHT.load(Ordering::Relaxed) {
+    } else if night {
         &NIGHT
     } else {
         &DARK

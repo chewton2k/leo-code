@@ -478,7 +478,8 @@ impl App {
                 let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
                 let preview_id = edit_id.with("md-preview");
                 let mut preview = ui.data(|d| d.get_temp::<bool>(preview_id)).unwrap_or(false);
-                if !terminal_focused && (self.focus_composer || typing && ui.memory(|m| m.focused().is_none())) {
+                let covered = ui.memory(|m| m.top_modal_layer().is_some());
+                if !terminal_focused && !covered && (self.focus_composer || typing && ui.memory(|m| m.focused().is_none())) {
                     preview = false;
                     ui.memory_mut(|m| m.request_focus(edit_id));
                     self.focus_composer = false;
@@ -548,7 +549,7 @@ impl App {
                 }
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
-                    .hint_text(RichText::new("Describe the task").font(writing(15.0)).color(p().faint))
+                    .hint_text(RichText::new("Describe the task, / for skills, @ for files").font(writing(15.0)).color(p().faint))
                     .font(writing(15.0))
                     .layouter(&mut layouter)
                     .desired_rows(2)

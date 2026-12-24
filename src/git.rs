@@ -1211,6 +1211,228 @@ mod pr_tests {
     }
 }
 
+const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
+
+pub fn folder_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    let bad = name.is_empty() || name.len() > 100 || name.starts_with(['-', '.'])
+        || name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'));
+    if bad { Err("Use a plain folder name, without slashes or a leading dot or dash".into()) } else { Ok(name) }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    Url(String),
+    GitHub(String),
+}
+
+fn pasted_address(input: &str) -> &str {
+    let text = input.trim();
+    let text = text.strip_prefix("$ ").unwrap_or(text);
+    let address = match text.strip_prefix("git clone ").or_else(|| text.strip_prefix("gh repo clone ")) {
+        Some(rest) => {
+            let words = || rest.split_whitespace().map(|word| word.trim_matches(['"', '\'', '<', '>'])).filter(|word| !word.starts_with('-'));
+            words().find(|word| word.contains("://") || word.contains('@') && word.contains(':') || word.starts_with("github.com/"))
+                .or_else(|| words().find(|word| word.contains('/')))
+                .unwrap_or_default()
+        }
+        None => text,
+    };
+    address.trim_matches(['"', '\'', '<', '>'])
+}
+
+fn github_path(address: &str) -> Option<&str> {
+    ["https://github.com/", "http://github.com/", "https://www.github.com/", "github.com/", "www.github.com/"]
+        .iter()
+        .find_map(|prefix| address.strip_prefix(prefix))
+}
+
+fn github_repository(path: &str) -> &str {
+    let path = path.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
+    let end = path.match_indices('/').nth(1).map_or(path.len(), |(at, _)| at);
+    &path[..end]
+}
+
+pub fn pasted_source(input: &str) -> Option<Result<(Source, String), String>> {
+    let text = input.trim();
+    let text = text.strip_prefix("$ ").unwrap_or(text);
+    let address = pasted_address(text);
+    if text.starts_with("gh repo clone ") || github_path(address).is_some() {
+        return Some(github_source(input));
+    }
+    let link = text.starts_with("git clone ") || address.contains("://") || address.starts_with("git@") || url_source(input).is_ok();
+    link.then(|| url_source(input))
+}
+
+pub fn url_source(input: &str) -> Result<(Source, String), String> {
+    let address = pasted_address(input);
+    let url = match github_path(address) {
+        Some(path) => format!("https://github.com/{}", github_repository(path)),
+        None => address.to_string(),
+    };
+    let url = url.as_str();
+    let plain = !url.starts_with('-') && !url.contains("::") && !url.chars().any(|c| c.is_control() || c.is_whitespace());
+    let remote = ["https://", "ssh://"].iter().any(|scheme| url.strip_prefix(scheme).is_some_and(|rest| !rest.is_empty() && !rest.starts_with('-')));
+    let scp = !url.contains("://") && url.split_once(':').is_some_and(|(host, path)| {
+        host.split_once('@').is_some_and(|(user, host)| {
+            let word = |s: &str| !s.is_empty() && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+            word(user) && word(host) && !path.is_empty()
+        })
+    });
+    if !plain || !(remote || scp) {
+        return Err("Enter an https:// or ssh:// address, or user@host:path".into());
+    }
+    let last = url.trim_end_matches('/').rsplit(['/', ':']).next().unwrap_or_default();
+    let name = folder_name(last.strip_suffix(".git").unwrap_or(last))?.to_string();
+    Ok((Source::Url(url.to_string()), name))
+}
+
+pub fn github_source(input: &str) -> Result<(Source, String), String> {
+    let address = pasted_address(input);
+    let web = github_path(address).or_else(|| ["git@github.com:", "ssh://git@github.com/"].iter().find_map(|prefix| address.strip_prefix(prefix)));
+    let text = web.map_or_else(|| address.trim_end_matches('/'), github_repository);
+    let text = text.strip_suffix(".git").unwrap_or(text);
+    let part = |s: &str| !s.is_empty() && !s.starts_with(['-', '.']) && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    match text.split_once('/') {
+        Some((owner, name)) if part(owner) && part(name) => Ok((Source::GitHub(text.to_string()), folder_name(name)?.to_string())),
+        _ => Err("Enter a repository as owner/name".into()),
+    }
+}
+
+fn into_new_folder(dest: &Path, fill: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    std::fs::create_dir(dest).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("{} already exists", dest.display()),
+        _ => format!("Could not create {}: {e}", dest.display()),
+    })?;
+    fill().inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(dest);
+    })
+}
+
+pub const CANCELLED: &str = "Cancelled";
+
+#[derive(Default)]
+pub struct Progress {
+    cancel: std::sync::atomic::AtomicBool,
+    line: std::sync::Mutex<String>,
+}
+
+impl Progress {
+    pub fn cancel(&self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn line(&self) -> String {
+        self.line.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+fn hear(mut from: impl Read, progress: &Progress, said: &std::sync::Mutex<Vec<String>>) {
+    let (mut buffer, mut line) = ([0; 4096], Vec::new());
+    let finish = |line: &mut Vec<u8>| {
+        let text = String::from_utf8_lossy(line).trim().to_string();
+        line.clear();
+        if text.is_empty() {
+            return;
+        }
+        progress.line.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&text);
+        let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
+        if said.len() == 20 {
+            said.remove(0);
+        }
+        said.push(text);
+    };
+    while let Ok(read @ 1..) = from.read(&mut buffer) {
+        for &byte in &buffer[..read] {
+            if byte == b'\r' || byte == b'\n' {
+                finish(&mut line);
+            } else if line.len() < 400 {
+                line.push(byte);
+            }
+        }
+    }
+    finish(&mut line);
+}
+
+fn reason(said: &[String]) -> String {
+    let causes: Vec<&str> = said.iter().map(String::as_str).filter(|l| ["fatal:", "error:", "ERROR:"].iter().any(|mark| l.starts_with(mark))).collect();
+    if causes.is_empty() {
+        said[said.len().saturating_sub(3)..].join("\n")
+    } else {
+        causes.join("\n")
+    }
+}
+
+fn run_setup(mut command: Command, progress: &std::sync::Arc<Progress>) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    command.env("PATH", crate::env::login_path()).env("GIT_TERMINAL_PROMPT", "0").env("GH_PROMPT_DISABLED", "1");
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).process_group(0);
+    let mut child = command.spawn().map_err(|e| format!("Could not run {}: {e}", command.get_program().to_string_lossy()))?;
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reader = std::thread::spawn({
+        let (progress, said) = (progress.clone(), said.clone());
+        move || hear(stderr, &progress, &said)
+    });
+    let end = Instant::now() + CLONE_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        let cancelled = progress.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        if cancelled || Instant::now() >= end {
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+            return Err(if cancelled { CANCELLED.into() } else { "Timed out after 10 minutes".into() });
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let grace = Instant::now() + Duration::from_millis(500);
+    while !reader.is_finished() && Instant::now() < grace {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if status.success() {
+        return Ok(());
+    }
+    Err(reason(&said.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
+fn gh_signed_in() -> bool {
+    let mut command = Command::new("gh");
+    command.args(["auth", "status", "--hostname", "github.com"]).env("PATH", crate::env::login_path()).env("GH_PROMPT_DISABLED", "1");
+    crate::env::run_capped(&mut command, READ_TIMEOUT, 1 << 14).is_ok_and(|(status, _, _)| status.success())
+}
+
+pub fn clone_project(source: &Source, dest: &Path, progress: &std::sync::Arc<Progress>) -> Result<(), String> {
+    into_new_folder(dest, || {
+        let mut command;
+        match source {
+            Source::GitHub(slug) if gh_signed_in() => {
+                command = Command::new("gh");
+                command.args(["repo", "clone", slug]).arg(dest).args(["--", "--progress"]);
+            }
+            _ => {
+                let url = match source {
+                    Source::GitHub(slug) => format!("https://github.com/{slug}.git"),
+                    Source::Url(url) => url.clone(),
+                };
+                command = Command::new("git");
+                command.args(["-c", "protocol.ext.allow=never", "clone", "--progress", "--"]).arg(url).arg(dest);
+            }
+        }
+        run_setup(command, progress)
+    })
+}
+
+pub fn new_project(dest: &Path, progress: &std::sync::Arc<Progress>) -> Result<(), String> {
+    into_new_folder(dest, || {
+        let mut command = Command::new("git");
+        command.args(["init", "-q", "--"]).arg(dest);
+        run_setup(command, progress)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1681,6 +1903,67 @@ mod tests {
     }
 
     #[test]
+    fn only_remote_addresses_and_plain_names_become_projects() {
+        for (input, name) in [("https://github.com/o/app.git", "app"), ("ssh://git@host/team/app/", "app"), ("git@github.com:o/my.app.git", "my.app")] {
+            assert_eq!(url_source(input), Ok((Source::Url(input.into()), name.into())), "{input}");
+        }
+        for input in ["ext::sh -c id", "ext::sh", "-oProxyCommand=x", "--upload-pack=x", "file:///etc", "/local/repo", "../repo", "https://", "https://-x/a", "git@-oProxyCommand:x", "https://host/..", "https://host/a b", "http://host/a"] {
+            assert!(url_source(input).is_err(), "{input}");
+        }
+        let app = |source: Source| Ok((source, "app".to_string()));
+        let web = || Source::Url("https://github.com/owner/app".into());
+        for (pasted, source) in [
+            ("git clone https://example.com/owner/app.git", Source::Url("https://example.com/owner/app.git".into())),
+            ("$ git clone --branch feature/x git@host.com:team/app.git somewhere", Source::Url("git@host.com:team/app.git".into())),
+            ("<https://example.com/a/app>", Source::Url("https://example.com/a/app".into())),
+            ("github.com/owner/app", web()),
+            ("https://github.com/owner/app/tree/main?tab=readme", web()),
+        ] {
+            assert_eq!(url_source(pasted), app(source), "{pasted}");
+        }
+        for pasted in ["github.com/owner/app", "gh repo clone owner/app", "git@github.com:owner/app.git", "https://github.com/owner/app/pull/3", "git clone 'https://github.com/owner/app.git'"] {
+            assert_eq!(github_source(pasted), app(Source::GitHub("owner/app".into())), "{pasted}");
+        }
+        assert!(url_source("git clone --upload-pack=touch").is_err());
+        assert!(github_source("a/b/c").is_err());
+        assert_eq!(pasted_source("https://github.com/owner/app"), Some(app(Source::GitHub("owner/app".into()))));
+        assert_eq!(pasted_source("ssh://host/team/app"), Some(app(Source::Url("ssh://host/team/app".into()))));
+        assert_eq!(pasted_source("notes"), None);
+        assert_eq!(pasted_source("owner/app"), None);
+        assert_eq!(url_source("https://github.com/owner/app/discussions/4"), Ok((web(), "app".into())));
+        assert_eq!(url_source("git clone --branch pkg@1.2.0 https://github.com/owner/app"), Ok((web(), "app".into())));
+        assert_eq!(pasted_source("deploy@host:team/app.git"), Some(Ok((Source::Url("deploy@host:team/app.git".into()), "app".into()))));
+        assert_eq!(github_source("owner/app"), Ok((Source::GitHub("owner/app".into()), "app".into())));
+        assert_eq!(github_source("https://github.com/owner/app.git/"), Ok((Source::GitHub("owner/app".into()), "app".into())));
+        for input in ["owner", "-owner/app", "owner/-app", "owner/..", "owner/app/extra", "owner/a b", "owner/$(id)"] {
+            assert!(github_source(input).is_err(), "{input}");
+        }
+        for input in ["", "  ", "..", ".git", "-x", "a/b", "a:b", "a\nb"] {
+            assert!(folder_name(input).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn new_and_cloned_projects_never_touch_an_existing_folder_and_leave_nothing_behind() {
+        let temp = TestDir::new();
+        let origin = repo(&temp);
+        initial_commit(origin.to_str().unwrap());
+        let root = origin.parent().unwrap();
+        new_project(&root.join("fresh"), &Default::default()).unwrap();
+        assert!(root.join("fresh/.git").is_dir());
+        clone_project(&Source::Url(origin.to_string_lossy().into_owned()), &root.join("copy"), &Default::default()).unwrap();
+        assert!(root.join("copy/.git").is_dir());
+
+        std::fs::write(root.join("fresh/keep.txt"), "mine").unwrap();
+        for result in [new_project(&root.join("fresh"), &Default::default()), clone_project(&Source::Url("x".into()), &root.join("fresh"), &Default::default())] {
+            assert!(result.unwrap_err().contains("already exists"));
+        }
+        assert_eq!(std::fs::read_to_string(root.join("fresh/keep.txt")).unwrap(), "mine");
+        assert!(clone_project(&Source::Url(root.join("missing").to_string_lossy().into_owned()), &root.join("failed"), &Default::default()).is_err());
+        assert!(!root.join("failed").exists());
+    }
+
+    #[test]
     fn worktree_add_and_remove() {
         let temp = TestDir::new();
         let dir = repo(&temp);
@@ -1722,5 +2005,34 @@ mod tests {
         std::fs::write(&marker, original).unwrap();
         assert!(worktree_state(d, "/nonexistent-leo-path").is_err());
         remove_worktree(d, &path).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_or_failed_setup_says_why_and_removes_its_folder() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let dest = dir.0.join("slow");
+        let progress = std::sync::Arc::<Progress>::default();
+        let stop = std::thread::spawn({
+            let progress = progress.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(200));
+                progress.cancel();
+            }
+        });
+        let began = Instant::now();
+        let result = into_new_folder(&dest, || {
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            run_setup(command, &progress)
+        });
+        stop.join().unwrap();
+        assert_eq!(result, Err(CANCELLED.into()));
+        assert!(!dest.exists() && began.elapsed() < Duration::from_secs(10));
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'Receiving 1%%\\rReceiving 100%%\\n' >&2; echo 'fatal: nope' >&2; echo 'hint: later' >&2; exit 1"]);
+        let progress = std::sync::Arc::<Progress>::default();
+        assert_eq!(run_setup(command, &progress), Err("fatal: nope".into()));
+        assert_eq!(progress.line(), "hint: later");
     }
 }

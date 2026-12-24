@@ -3,13 +3,110 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub(super) const SETTINGS_TABS: [(&str, &str, &str); 5] = [
-    (icon::SLIDERS_HORIZONTAL, "General", "How new threads start and how leo looks"),
-    (icon::PLUG, "Providers", "The agent CLIs leo runs, signed in with your own accounts"),
-    (icon::TREE_STRUCTURE, "Agents", "How agents run unattended and hand work to each other"),
-    (icon::KEYBOARD, "Shortcuts", "Everything you can do from the keyboard"),
-    (icon::INFO, "About", "Version and where leo keeps your threads"),
+const SETTINGS_TABS: [(&str, &str, &str, &str); 7] = [
+    (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue"),
+    (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch"),
+    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
+    (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
+    (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
+    (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky reduce motion color"),
+    (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone"),
 ];
+
+const SETTINGS_NAV: [(&str, &[usize]); 4] = [("", &[0, 5]), ("Agents", &[1, 2]), ("Code", &[6]), ("Leo Code", &[3, 4])];
+
+const AGENTS_TAB: usize = 2;
+const RENAMED: &str = "renamed-profile";
+
+fn replacement_name(profiles: &[crate::state::Profile], i: usize) -> Option<String> {
+    let name = &profiles.get(i)?.name;
+    let base = name.trim();
+    let others = || profiles.iter().enumerate().filter(move |(other, _)| *other != i).map(|(_, p)| p.name.as_str());
+    if base.is_empty() {
+        return Some(unused_name("profile", 1, others()));
+    }
+    others().any(|used| used == name).then(|| unused_name(base, 2, others()))
+}
+
+fn unused_name<'a>(base: &str, from: usize, taken: impl Iterator<Item = &'a str>) -> String {
+    let taken: Vec<&str> = taken.collect();
+    (from..).map(|n| format!("{base}-{n}")).find(|name| !taken.contains(&name.as_str())).expect("fewer names than numbers")
+}
+
+fn disclosure(ui: &mut Ui, title: &str, note: &str, force: bool) -> (egui::Rect, bool) {
+    let id = egui::Id::new(("settings-disclosure", title));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    ui.add_space(24.0);
+    let caret = if open || force { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+    let response = row_of(ui, 34.0, title, false, 0.0, |ui| {
+        ui.add_sized([16.0, 16.0], egui::Label::new(ico(caret).color(p().muted)));
+        ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
+        ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p().faint)).truncate());
+    });
+    if response.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    (response.rect, open || force)
+}
+
+fn tab_matches(tab: usize, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    let (_, name, _, keywords) = SETTINGS_TABS[tab];
+    name.to_lowercase().contains(&query) || keywords.contains(&query)
+}
+
+fn keycaps(keys: &str) -> Vec<&str> {
+    if keys.contains('+') {
+        return keys.split('+').collect();
+    }
+    let rest = keys.trim_start_matches(['⌘', '⇧', '⌃', '⌥']);
+    let (modifiers, key) = keys.split_at(keys.len() - rest.len());
+    let mut caps: Vec<&str> = modifiers.char_indices().map(|(at, c)| &modifiers[at..at + c.len_utf8()]).collect();
+    if !key.is_empty() {
+        caps.push(key);
+    }
+    caps
+}
+
+fn pick_card(ui: &mut Ui, label: &str, on: bool, size: egui::Vec2, paint: impl FnOnce(&mut Ui, egui::Rect)) -> egui::Response {
+    let (area, response) = ui.allocate_exact_size(size + egui::vec2(0.0, 24.0), Sense::click());
+    let rect = egui::Rect::from_min_size(area.min, size);
+    paint(ui, rect);
+    let stroke = if response.has_focus() {
+        Stroke::new(2.0, p().text)
+    } else if on {
+        Stroke::new(2.0, p().accent)
+    } else if response.hovered() {
+        Stroke::new(1.0, p().faint)
+    } else {
+        Stroke::new(1.0, p().line)
+    };
+    ui.painter().rect_stroke(rect, 8, stroke, egui::StrokeKind::Outside);
+    let ink = if on { p().text } else { p().muted };
+    ui.painter().text(egui::pos2(rect.center().x, rect.bottom() + 8.0), egui::Align2::CENTER_TOP, label, medium(12.5), ink);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, response.enabled(), on, label));
+    response
+}
+
+fn scheme_preview(painter: &egui::Painter, rect: egui::Rect, palette: &crate::theme::Palette) {
+    let block = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(rect.min + egui::vec2(x, y), egui::vec2(w, h));
+    let (w, h) = (rect.width(), rect.height());
+    let side = (w * 0.28).round();
+    painter.rect_filled(rect, 8, palette.page);
+    painter.rect_filled(block(0.0, 0.0, side, h), egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, palette.ground);
+    for i in 0..4 {
+        painter.rect_filled(block(8.0, 12.0 + 11.0 * i as f32, side - 18.0, 4.0), 2, palette.line);
+    }
+    let body = w - side;
+    painter.rect_filled(block(side + body * 0.45, 12.0, body * 0.45, 12.0), 4, palette.tint);
+    for (i, width) in [0.78, 0.66, 0.42].into_iter().enumerate() {
+        painter.rect_filled(block(side + 10.0, 34.0 + 10.0 * i as f32, (body - 20.0) * width, 4.0), 2, palette.muted);
+    }
+    let composer = block(side + 10.0, h - 28.0, body - 20.0, 18.0);
+    painter.rect(composer, 6, palette.raised, Stroke::new(1.0, palette.line), egui::StrokeKind::Inside);
+    painter.circle_filled(composer.right_center() - egui::vec2(9.0, 0.0), 4.0, palette.accent);
+}
 
 /// What each provider CLI reports about itself, read off the UI thread.
 #[derive(Clone, Default)]
@@ -304,6 +401,16 @@ fn provider_default(ui: &mut Ui, id: (&str, &str), value: &mut String, selected:
     });
 }
 
+const SELECTED_PROVIDER: &str = "settings-provider";
+
+fn selected_provider(ui: &Ui) -> Provider {
+    ui.data(|d| d.get_temp::<Provider>(egui::Id::new(SELECTED_PROVIDER))).unwrap_or(Provider::Claude)
+}
+
+fn provider_index(provider: Provider) -> usize {
+    PROVIDERS.iter().position(|(p, _)| *p == provider).unwrap_or(0)
+}
+
 fn auth_command(binary: &Path, args: &str) -> String {
     format!("'{}' {args}", binary.to_string_lossy().replace('\'', "'\\''"))
 }
@@ -343,7 +450,7 @@ impl App {
             (st.settings.clone(), st.codex_models.clone(), st.agy_models.clone())
         };
         let mut next = saved.clone();
-        section(ui, "Priority and auto-switch", |ui| {
+        section(ui, "", |ui| {
             setting(
                 ui,
                 true,
@@ -352,153 +459,27 @@ impl App {
                     switch(ui, "Auto-switch on limit", &mut next.auto_switch);
                 },
             );
-            let mut order = next.normalized_order();
-            let mut swap = None;
-            for (idx, &prov) in order.iter().enumerate() {
-                let enabled = next.prefs(prov).enabled;
-                setting(
-                    ui,
-                    false,
-                    |ui| {
-                        ui.label(RichText::new(format!("{}.", idx + 1)).font(mono(12.0)).color(p().faint));
-                        ui.add(provider_logo(prov, 16.0));
-                        ui.label(RichText::new(prov.label()).color(if enabled { p().text } else { p().faint }));
-                        if !enabled {
-                            ui.label(tag("disabled"));
-                        }
-                    },
-                    |ui| {
-                        if ui.add_enabled(idx + 1 < order.len(), egui::Button::new(ico(icon::CARET_DOWN)).frame(false)).on_hover_text("Move down").clicked() {
-                            swap = Some((idx, idx + 1));
-                        }
-                        if ui.add_enabled(idx > 0, egui::Button::new(ico(icon::CARET_UP)).frame(false)).on_hover_text("Move up").clicked() {
-                            swap = Some((idx, idx - 1));
-                        }
-                    },
-                );
-            }
-            if let Some((a, b)) = swap {
-                order.swap(a, b);
-                next.provider_order = order;
-            }
         });
         let info = providers.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let needs_refresh = info.as_ref().is_some_and(|info| {
             info[0].path != saved.claude.path || info[1].path != saved.codex.path || info[2].path != saved.agy.path
         });
-        let enabled_count = usize::from(next.claude.enabled) + usize::from(next.codex.enabled) + usize::from(next.agy.enabled);
-        for (i, (provider, name)) in PROVIDERS.into_iter().enumerate() {
-            let other_enabled = enabled_count > usize::from(next.prefs(provider).enabled);
-            let prefs = next.prefs_mut(provider);
-            let info = info.as_ref().map(|info| &info[i]);
-            let status = info.filter(|info| info.path == prefs.path);
-            let note = match status {
-                None => "Checking".into(),
-                Some(x) if !x.installed && !x.path.is_empty() => "Could not run the configured CLI".into(),
-                Some(x) if !x.installed => format!("Not installed. Install the {} CLI to use it", provider.name()),
-                Some(x) if x.signed_in => format!("Signed in {} · {}", x.how, x.version),
-                Some(x) => format!("Not signed in · {}", x.version),
-            };
-            let models = match provider {
-                Provider::Claude => CLAUDE_MODELS.iter().map(|&(id, name)| (id.to_string(), name.to_string())).collect(),
-                Provider::Codex => codex_models.clone(),
-                Provider::Agy => {
-                    if agy_models.is_empty() {
-                        AGY_MODELS.iter().map(|&(id, name)| (id.to_string(), name.to_string())).collect()
-                    } else {
-                        agy_models.clone()
-                    }
-                }
-            };
-            section(ui, name, |ui| {
-                setting(
-                    ui,
-                    true,
-                    |ui| {
-                        ui.add(provider_logo(provider, 22.0));
-                        ui.add(egui::Label::new(RichText::new(note).color(p().muted)).wrap());
-                    },
-                    |ui| {
-                        if let Some(status) = status
-                            && let Some(binary) = &status.binary
-                        {
-                            let (login, logout) = match provider {
-                                Provider::Claude => ("auth login", "auth logout"),
-                                Provider::Codex | Provider::Agy => ("login", "logout"),
-                            };
-                            let args = if status.signed_in {
-                                let button = ui.button("Sign out");
-                                egui::Popup::menu(&button)
-                                    .show(|ui| {
-                                        ui.label(format!("Sign out of {name}?"));
-                                        ui.button("Sign out").clicked()
-                                    })
-                                    .is_some_and(|response| response.inner)
-                                    .then_some(logout)
-                            } else {
-                                ui.add(primary_button("Sign in"))
-                                    .on_hover_text("Runs the provider's own sign-in in the terminal")
-                                    .clicked()
-                                    .then_some(login)
-                            };
-                            if let Some(args) = args {
-                                let binary = if status.path.is_empty() { Path::new(provider.name()) } else { binary };
-                                self.terminal_cmd = Some(auth_command(binary, args));
-                                if !self.show_terminal {
-                                    self.toggle_terminal();
-                                } else if self.terminal.as_ref().is_some_and(|t| t.failed_to_start()) {
-                                    self.terminal = None;
-                                }
-                            }
-                        }
-                    },
-                );
-                setting(
-                    ui,
-                    false,
-                    |ui| label_with_note(ui, "Enabled", ""),
-                    |ui| {
-                        ui.add_enabled_ui(other_enabled || !prefs.enabled, |ui| switch(ui, &format!("Enable {name}"), &mut prefs.enabled))
-                            .response
-                            .on_disabled_hover_text("At least one provider must stay enabled");
-                    },
-                );
-                setting(
-                    ui,
-                    false,
-                    |ui| label_with_note(ui, "CLI path", ""),
-                    |ui| {
-                        cli_path_field(ui, provider, &prefs.path, info.map_or("Use PATH", |info| &info.path_hint));
-                    },
-                );
-                setting(
-                    ui,
-                    false,
-                    |ui| label_with_note(ui, "Default model", ""),
-                    |ui| {
-                        let selected = models.iter().find(|(id, _)| id == &prefs.model).map_or_else(
-                            || if prefs.model.is_empty() { "CLI default".into() } else { prefs.model.clone() },
-                            |(_, label)| label.clone(),
-                        );
-                        provider_default(ui, (provider.name(), "model"), &mut prefs.model, selected, models);
-                    },
-                );
-                setting(
-                    ui,
-                    false,
-                    |ui| label_with_note(ui, "Default effort", ""),
-                    |ui| {
-                        let selected = match prefs.effort.as_str() {
-                            "" => "CLI default".into(),
-                            effort if provider.efforts().contains(&effort) => effort_label(effort),
-                            effort => effort.to_string(),
-                        };
-                        let efforts = provider.efforts().iter().map(|&effort| (effort.to_string(), effort_label(effort)));
-                        provider_default(ui, (provider.name(), "effort"), &mut prefs.effort, selected, efforts);
-                    },
-                );
+        if ui.available_width() >= 600.0 {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.allocate_ui_with_layout(egui::vec2(220.0, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(220.0);
+                    ui.add_space(24.0);
+                    self.provider_list(ui, &mut next, info.as_ref());
+                });
+                ui.vertical(|ui| self.provider_detail(ui, &mut next, info.as_ref(), &codex_models, &agy_models));
             });
+        } else {
+            ui.add_space(24.0);
+            self.provider_list(ui, &mut next, info.as_ref());
+            self.provider_detail(ui, &mut next, info.as_ref(), &codex_models, &agy_models);
         }
+        ui.add_space(12.0);
         if next != saved {
             self.core.save_settings(next);
         }
@@ -515,6 +496,399 @@ impl App {
             if saved.agy.enabled && agy_models.is_empty() {
                 crate::agy::load_models(&self.core);
             }
+        }
+    }
+
+    fn provider_list(&self, ui: &mut Ui, next: &mut Settings, info: Option<&[ProviderInfo; 3]>) {
+        let selected = selected_provider(ui);
+        let enabled_count = next.normalized_order().into_iter().filter(|&p| next.prefs(p).enabled).count();
+        for (position, provider) in next.normalized_order().into_iter().enumerate() {
+            let mut enabled = next.prefs(provider).enabled;
+            let status = match info.map(|info| &info[provider_index(provider)]) {
+                None => "Checking".to_string(),
+                Some(x) if !x.installed => "Not installed".into(),
+                Some(x) if x.signed_in => format!("Signed in · {}", x.version),
+                Some(x) => format!("Signed out · {}", x.version),
+            };
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), Sense::click());
+            let on = selected == provider;
+            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, provider.label()));
+            let fill = if on { p().tint } else if response.hovered() { p().wash } else { Color32::TRANSPARENT };
+            let edge = if response.has_focus() { Stroke::new(2.0, p().text) } else if on { Stroke::new(1.0, p().line) } else { Stroke::NONE };
+            ui.painter().rect(rect, 10, fill, edge, egui::StrokeKind::Inside);
+            if response.clicked() {
+                ui.data_mut(|d| d.insert_temp(egui::Id::new(SELECTED_PROVIDER), provider));
+                ui.ctx().request_repaint();
+            }
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(10.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+            row.spacing_mut().item_spacing.x = 8.0;
+            row.label(RichText::new(format!("{}", position + 1)).font(mono(12.0)).color(p().faint));
+            row.add(provider_logo(provider, 18.0));
+            row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(enabled_count > usize::from(enabled) || !enabled, |ui| switch(ui, &format!("Enable {}", provider.label()), &mut enabled))
+                    .response
+                    .on_disabled_hover_text("At least one provider must stay enabled");
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add_space(9.0);
+                    let ink = if enabled { p().text } else { p().faint };
+                    ui.add(egui::Label::new(RichText::new(provider.label()).color(ink)).truncate().selectable(false));
+                    ui.add(egui::Label::new(RichText::new(status).size(11.5).color(p().faint)).truncate().selectable(false));
+                });
+            });
+            next.prefs_mut(provider).enabled = enabled;
+        }
+    }
+
+    fn provider_detail(&mut self, ui: &mut Ui, next: &mut Settings, info: Option<&[ProviderInfo; 3]>, codex_models: &[(String, String)], agy_models: &[(String, String)]) {
+        let provider = selected_provider(ui);
+        let index = provider_index(provider);
+        let name = PROVIDERS[index].1;
+        let mut order = next.normalized_order();
+        let position = order.iter().position(|&p| p == provider).unwrap_or(0);
+        let last = order.len() - 1;
+        let prefs = next.prefs_mut(provider);
+        let info = info.map(|info| &info[index]);
+        let status = info.filter(|info| info.path == prefs.path);
+        let note = match status {
+            None => "Checking".into(),
+            Some(x) if !x.installed && !x.path.is_empty() => "Could not run the configured CLI".into(),
+            Some(x) if !x.installed => format!("Not installed. Install the {} CLI to use it", provider.name()),
+            Some(x) if x.signed_in => format!("Signed in {} · {}", x.how, x.version),
+            Some(x) => format!("Not signed in · {}", x.version),
+        };
+        let listed = |models: &[(&str, &str)]| models.iter().map(|&(id, name)| (id.to_string(), name.to_string())).collect::<Vec<_>>();
+        let models = match provider {
+            Provider::Claude => listed(CLAUDE_MODELS),
+            Provider::Codex => codex_models.to_vec(),
+            Provider::Agy if agy_models.is_empty() => listed(AGY_MODELS),
+            Provider::Agy => agy_models.to_vec(),
+        };
+        let mut sign = None;
+        let mut moved = None;
+        section(ui, "", |ui| {
+            setting(
+                ui,
+                true,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(provider_logo(provider, 22.0));
+                        ui.vertical(|ui| label_with_note(ui, name, &note));
+                    });
+                },
+                |ui| {
+                    if let Some(status) = status
+                        && let Some(binary) = &status.binary
+                    {
+                        let (login, logout) = match provider {
+                            Provider::Claude => ("auth login", "auth logout"),
+                            Provider::Codex | Provider::Agy => ("login", "logout"),
+                        };
+                        let args = if status.signed_in {
+                            let button = ui.button("Sign out");
+                            egui::Popup::menu(&button)
+                                .show(|ui| {
+                                    ui.label(format!("Sign out of {name}?"));
+                                    ui.button("Sign out").clicked()
+                                })
+                                .is_some_and(|response| response.inner)
+                                .then_some(logout)
+                        } else {
+                            ui.add(primary_button("Sign in"))
+                                .on_hover_text("Runs the provider's own sign-in in the terminal")
+                                .clicked()
+                                .then_some(login)
+                        };
+                        if let Some(args) = args {
+                            let binary = if status.path.is_empty() { Path::new(provider.name()) } else { binary };
+                            sign = Some(auth_command(binary, args));
+                        }
+                    }
+                },
+            );
+            setting(ui, false, |ui| label_with_note(ui, "CLI path", ""), |ui| {
+                cli_path_field(ui, provider, &prefs.path, info.map_or("Use PATH", |info| &info.path_hint));
+            });
+            setting(ui, false, |ui| label_with_note(ui, "Default model", ""), |ui| {
+                let selected = models.iter().find(|(id, _)| id == &prefs.model).map_or_else(
+                    || if prefs.model.is_empty() { "CLI default".into() } else { prefs.model.clone() },
+                    |(_, label)| label.clone(),
+                );
+                provider_default(ui, (provider.name(), "model"), &mut prefs.model, selected, models.clone());
+            });
+            setting(ui, false, |ui| label_with_note(ui, "Default effort", ""), |ui| {
+                let selected = match prefs.effort.as_str() {
+                    "" => "CLI default".into(),
+                    effort if provider.efforts().contains(&effort) => effort_label(effort),
+                    effort => effort.to_string(),
+                };
+                let efforts = provider.efforts().iter().map(|&effort| (effort.to_string(), effort_label(effort)));
+                provider_default(ui, (provider.name(), "effort"), &mut prefs.effort, selected, efforts);
+            });
+            setting(ui, false, |ui| label_with_note(ui, "Priority", "Auto-switch follows this order"), |ui| {
+                if ui.add_enabled(position < last, egui::Button::new("Move down")).clicked() {
+                    moved = Some(position + 1);
+                }
+                if ui.add_enabled(position > 0, egui::Button::new("Move up")).clicked() {
+                    moved = Some(position - 1);
+                }
+            });
+        });
+        if let Some(to) = moved {
+            order.swap(position, to);
+            next.provider_order = order;
+        }
+        if let Some(command) = sign {
+            self.terminal_cmd = Some(command);
+            self.show_settings = false;
+            self.show_agents = false;
+            (self.compare, self.captain_form) = (None, None);
+            if !self.show_terminal {
+                self.toggle_terminal();
+            } else if self.terminal.as_ref().is_some_and(|t| t.failed_to_start()) {
+                self.terminal = None;
+            }
+        }
+    }
+
+    fn appearance_page(&mut self, ui: &mut Ui) {
+        let saved = self.core.lock().settings.clone();
+        let mut next = saved.clone();
+        let night = super::sky::active(&saved.background);
+        section(ui, "Color scheme", |ui| {
+            ui.add_space(14.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(14.0, 14.0);
+                for (value, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
+                    let response = pick_card(ui, label, saved.theme == value, egui::vec2(176.0, 108.0), |ui, rect| {
+                        if value == "system" {
+                            let middle = rect.center().x;
+                            let left = ui.painter().with_clip_rect(rect.with_max_x(middle).intersect(ui.clip_rect()));
+                            scheme_preview(&left, rect, crate::theme::palette(false, night));
+                            let right = ui.painter().with_clip_rect(rect.with_min_x(middle).intersect(ui.clip_rect()));
+                            scheme_preview(&right, rect, crate::theme::palette(true, false));
+                        } else {
+                            scheme_preview(ui.painter(), rect, crate::theme::palette(value == "light", night));
+                        }
+                    });
+                    if response.clicked() {
+                        next.theme = value.to_string();
+                    }
+                }
+            });
+            ui.add_space(14.0);
+        });
+        section(ui, "Background", |ui| {
+            ui.add_space(14.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(14.0, 14.0);
+                for (value, label) in super::sky::SCENES {
+                    let response = pick_card(ui, label, saved.background == value, egui::vec2(148.0, 84.0), |ui, rect| {
+                        super::sky::thumbnail(ui, rect, value);
+                    });
+                    if response.clicked() {
+                        next.background = value.to_string();
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            ui.label(RichText::new("A pixel sky behind threads, in dark mode").size(12.0).color(p().faint));
+            ui.add_space(12.0);
+        });
+        section(ui, "Motion", |ui| {
+            setting(ui, true, |ui| label_with_note(ui, "Reduce motion", "Skip transitions and pulsing activity indicators"), |ui| {
+                switch(ui, "Reduce motion", &mut next.reduce_motion);
+            });
+        });
+        if next != saved {
+            self.core.save_settings(next);
+        }
+    }
+
+    fn projects_page(&mut self, ui: &mut Ui) {
+        let projects = self.core.lock().projects.clone();
+        let (mut add, mut add_at, mut setup_at) = (false, None, None);
+        section(ui, "", |ui| {
+            setting(ui, true, |ui| label_with_note(ui, "Add a project", "Start a new one, open a folder or clone a repository"), |ui| {
+                let button = ui.add(primary_button("Add project"));
+                (add, add_at) = (button.clicked(), Some(button.rect));
+            });
+        });
+        let home = std::env::var("HOME").unwrap_or_default();
+        let (mut open, mut setup) = (None, None);
+        if !projects.is_empty() {
+            section(ui, "Your projects", |ui| {
+                for (i, project) in projects.iter().enumerate() {
+                    let mut place = tilde(&project.path, &home);
+                    if project.archived {
+                        place += " · closed";
+                    }
+                    setting(
+                        ui,
+                        i == 0,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                self.project_icon(ui, project, 28.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    ui.add(egui::Label::new(RichText::new(&project.name).color(p().text)).truncate());
+                                    ui.add(egui::Label::new(RichText::new(place).size(12.0).color(p().faint)).truncate());
+                                });
+                            });
+                        },
+                        |ui| {
+                            if ui.button("Open").clicked() {
+                                open = Some(project.id.clone());
+                            }
+                            let command = icon_button(ui, icon::TERMINAL_WINDOW, "Setup command", false, true);
+                            setup_at.get_or_insert(command.rect);
+                            if command.clicked() {
+                                setup = Some((project.id.clone(), project.setup.clone()));
+                            }
+                            if icon_button(ui, icon::FOLDER_OPEN, "Show in Finder", false, true).clicked() {
+                                let path = project.path.clone();
+                                std::thread::spawn(move || {
+                                    let _ = Command::new("open").arg("-R").arg(path).status();
+                                });
+                            }
+                        },
+                    );
+                }
+            });
+        }
+        for (name, rect) in [("projects-add", add_at), ("projects-setup", setup_at)] {
+            if let Some(rect) = rect {
+                self.hot.insert(name, rect);
+            }
+        }
+        if add {
+            self.open_project();
+        }
+        if let Some(id) = open {
+            self.core.set_project_archived(&id, false);
+            self.select_project(id);
+        }
+        if let Some(setup) = setup {
+            self.show_settings = false;
+            ui.data_mut(|data| data.insert_temp(egui::Id::new(sidebar::SETUP), setup));
+        }
+    }
+
+    fn shortcuts_page(&mut self, ui: &mut Ui) {
+        let id = egui::Id::new("settings-shortcut-search");
+        let mut query = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+        ui.add_space(20.0);
+        ui.add(text_field(egui::TextEdit::singleline(&mut query)).hint_text("Search shortcuts").desired_width(f32::INFINITY));
+        let needle = query.trim().to_lowercase();
+        let shown: Vec<_> = SHORTCUTS.iter().filter(|(keys, what)| what.to_lowercase().contains(&needle) || keys.to_lowercase().contains(&needle)).collect();
+        ui.data_mut(|d| d.insert_temp(id, query));
+        section(ui, "", |ui| {
+            if shown.is_empty() {
+                ui.add_space(10.0);
+                ui.label(RichText::new("No matching shortcuts").color(p().faint));
+                ui.add_space(10.0);
+            }
+            for (i, &&(keys, what)) in shown.iter().enumerate() {
+                if i > 0 {
+                    let r = ui.cursor();
+                    ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+                }
+                ui.horizontal(|ui| {
+                    ui.set_min_height(40.0);
+                    ui.label(RichText::new(what).color(p().text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for cap in keycaps(keys).into_iter().rev() {
+                            keycap(ui, cap);
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    fn settings_nav(&mut self, ui: &mut Ui) {
+        let search = ui.add(text_field(egui::TextEdit::singleline(&mut self.settings_search)).hint_text("Search settings").desired_width(f32::INFINITY));
+        self.hot.insert("settings-search", search.rect);
+        let shown: Vec<usize> = SETTINGS_NAV.iter().flat_map(|(_, tabs)| tabs.iter().copied()).filter(|&i| tab_matches(i, &self.settings_search)).collect();
+        if let Some(&first) = shown.first()
+            && !shown.contains(&self.settings_tab)
+        {
+            self.settings_tab = first;
+        }
+        for (group, tabs) in SETTINGS_NAV {
+            if !tabs.iter().any(|i| shown.contains(i)) {
+                continue;
+            }
+            ui.add_space(12.0);
+            if !group.is_empty() {
+                ui.label(RichText::new(group).size(12.0).color(p().faint));
+                ui.add_space(2.0);
+            }
+            for &i in tabs.iter().filter(|i| shown.contains(i)) {
+                let (glyph, name, hot, _) = SETTINGS_TABS[i];
+                let on = self.settings_tab == i;
+                let r = row(ui, name, on, 0.0, |ui| {
+                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(glyph).color(if on { p().text } else { p().faint })));
+                    ui.label(RichText::new(name).color(if on { p().text } else { p().muted }));
+                });
+                self.hot.insert(hot, r.rect);
+                if r.clicked() {
+                    self.settings_tab = i;
+                }
+            }
+        }
+        if shown.is_empty() {
+            ui.add_space(12.0);
+            ui.label(RichText::new("No matching settings").color(p().faint));
+        }
+    }
+
+    pub(super) fn settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let screen = ctx.content_rect().size();
+        let size = egui::vec2((screen.x - 48.0).min(1080.0), (screen.y - 64.0).min(760.0));
+        let frame = Frame::new().fill(p().page).stroke(Stroke::new(1.0, p().line)).shadow(lift()).corner_radius(16);
+        let close = ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Comma)));
+        let modal = egui::Modal::new(egui::Id::new("settings")).frame(frame).show(ctx, |ui| {
+            if !self.settings_search.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+                self.settings_search.clear();
+            } else if self.escape_text_edit.is_some() {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            }
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let nav = rect.with_max_x(rect.left() + 220.0);
+            let corners = egui::CornerRadius { nw: 16, sw: 16, ne: 0, se: 0 };
+            ui.painter().rect_filled(nav, corners, p().ground);
+            ui.painter().vline(nav.right(), nav.y_range(), Stroke::new(1.0, p().line));
+            let mut side = ui.new_child(egui::UiBuilder::new().id_salt("settings-nav").max_rect(nav.shrink(12.0)).layout(Layout::top_down(Align::Min)));
+            egui::ScrollArea::vertical().id_salt("settings-nav-scroll").show(&mut side, |ui| self.settings_nav(ui));
+            let body = rect.with_min_x(nav.right() + 1.0);
+            let mut page = ui.new_child(egui::UiBuilder::new().id_salt("settings-body").max_rect(body).layout(Layout::top_down(Align::Min)));
+            page.set_clip_rect(body);
+            self.settings_page(&mut page);
+        });
+        let dismissed_a_menu = modal.any_popup_open && modal.backdrop_response.clicked();
+        if close || modal.should_close() && !dismissed_a_menu {
+            self.show_settings = false;
+        }
+        if !self.show_settings || self.settings_tab != AGENTS_TAB {
+            self.settle_profile_name(ctx);
+        }
+        if !self.show_settings {
+            self.settings_search.clear();
+            ctx.request_repaint();
+        }
+    }
+
+    fn settle_profile_name(&self, ctx: &egui::Context) {
+        let Some(i) = ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::new(RENAMED))) else { return };
+        let mut next = self.core.lock().settings.clone();
+        if let Some(name) = replacement_name(&next.profiles, i) {
+            next.profiles[i].name = name;
+            self.core.save_settings(next);
         }
     }
 
@@ -881,26 +1255,30 @@ impl App {
     }
 
     pub(super) fn settings_page(&mut self, ui: &mut Ui) {
-        // The header and its hairline match the thread header: 52 pt, no row gap under it.
+        let tab = self.settings_tab.min(SETTINGS_TABS.len() - 1);
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
-                ui.label(RichText::new("Settings").font(medium(15.0)).color(p().text));
+                ui.label(RichText::new("Settings  /").font(medium(15.0)).color(p().faint));
+                ui.label(RichText::new(SETTINGS_TABS[tab].1).font(medium(15.0)).color(p().text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close = icon_button(ui, icon::X, "Close settings (esc)", false, true);
+                    self.hot.insert("settings-close", close.rect);
+                    if close.clicked() {
+                        self.show_settings = false;
+                    }
+                });
             });
         });
         let r = ui.cursor();
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
         ui.spacing_mut().item_spacing.y = gap;
-        const TABS: [(&str, &str, &str); 5] = SETTINGS_TABS;
         {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("settings-scroll", tab)).auto_shrink(false).show(ui, |ui| {
                 column(ui, |ui| {
-                    ui.add_space(20.0);
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let (_, _, blurb) = TABS[self.settings_tab.min(TABS.len() - 1)];
-                    ui.add(egui::Label::new(RichText::new(blurb).color(p().muted)).wrap());
-                    match self.settings_tab {
+                    match tab {
                         0 => {
                 let saved = self.core.lock().settings.clone();
                 // The chips edit the composer's choice, so they borrow those fields for the default and give them back.
@@ -929,51 +1307,6 @@ impl App {
                     self.core.save_settings(crate::state::Settings { model: picked.1, effort: picked.2, ..saved.clone() });
                 }
 
-                section(ui, "Appearance", |ui| {
-                    setting(
-                        ui,
-                        true,
-                        |ui| label_with_note(ui, "Theme", "Warm paper, dark or light, like leo notes"),
-                        |ui| {
-                            let mut theme = saved.theme.clone();
-                            for (value, label) in [("dark", "Dark"), ("light", "Light"), ("system", "System")] {
-                                let on = theme == value;
-                                let b = egui::Button::new(RichText::new(label).color(if on { p().text } else { p().muted }))
-                                    .fill(if on { p().soft() } else { Color32::TRANSPARENT });
-                                if ui.add(b).clicked() {
-                                    theme = value.to_string();
-                                }
-                            }
-                            if theme != saved.theme {
-                                let current = self.core.lock().settings.clone();
-                                self.core.save_settings(crate::state::Settings { theme, ..current });
-                            }
-                        },
-                    );
-                    setting(ui, false, |ui| label_with_note(ui, "Background", "A pixel sky behind threads, in dark mode"), |ui| {
-                        let mut background = saved.background.clone();
-                        for (value, label) in super::sky::SCENES {
-                            let on = background == value;
-                            let b = egui::Button::new(RichText::new(label).color(if on { p().text } else { p().muted }))
-                                .fill(if on { p().soft() } else { Color32::TRANSPARENT });
-                            if ui.add(b).clicked() {
-                                background = value.to_string();
-                            }
-                        }
-                        if background != saved.background {
-                            let current = self.core.lock().settings.clone();
-                            self.core.save_settings(crate::state::Settings { background, ..current });
-                        }
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Reduce motion", "Skip transitions and pulsing activity indicators"), |ui| {
-                        let mut reduce_motion = saved.reduce_motion;
-                        if switch(ui, "Reduce motion", &mut reduce_motion) {
-                            let current = self.core.lock().settings.clone();
-                            self.core.save_settings(crate::state::Settings { reduce_motion, ..current });
-                        }
-                    });
-                });
-
                 section(ui, "Replies", |ui| {
                     setting(ui, true, |ui| label_with_note(ui, "Reply style", "Applies to both agents"), |ui| {
                         let mut terse_replies = saved.terse_replies;
@@ -993,9 +1326,16 @@ impl App {
 
                         }
                         1 => self.providers_page(ui),
-                        2 => {
+                        AGENTS_TAB => {
                 let mut next = self.core.lock().settings.clone();
-                self.storage_section(ui, &mut next.auto_clear_build_files);
+                section(ui, "Permissions", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Command approvals", "Risky commands are blocked. Other commands can run freely or wait for your approval when required."), |ui| {
+                        choice(ui, &mut next.autonomous, &[(false, "Ask first"), (true, "Run freely")]);
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Let agents use this Mac", "Screenshots, clicks and typing through leo_run. Leo Code needs Screen Recording and Accessibility permission."), |ui| {
+                        switch(ui, "Let agents use this Mac", &mut next.computer_use);
+                    });
+                });
                 section(ui, "While agents work", |ui| {
                     setting(ui, true, |ui| label_with_note(ui, "Notify me", "When an agent finishes or needs you while leo is in the background"), |ui| {
                         switch(ui, "Notify me", &mut next.notify);
@@ -1008,20 +1348,6 @@ impl App {
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Plan usage warning", "Warns once per plan window when allowance is low"), |ui| {
                         choice(ui, &mut next.usage_warn, &[(0, "Off"), (75, "25% left"), (90, "10% left")]);
-                    });
-                });
-                section(ui, "Prompt cache", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Lead cache duration", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
-                        choice(ui, &mut next.lead_cache_1h, &[(false, "5 min"), (true, "1 hour")]);
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Let agents manage their context", "Agents can summarize earlier events and retrieve the originals by tag."), |ui| {
-                        switch(ui, "Let agents manage their context", &mut next.agent_context);
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Let agents use this Mac", "Screenshots, clicks and typing through leo_run. Leo Code needs Screen Recording and Accessibility permission."), |ui| {
-                        switch(ui, "Let agents use this Mac", &mut next.computer_use);
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Command approvals", "Risky commands are blocked. Other commands can run freely or wait for your approval when required."), |ui| {
-                        choice(ui, &mut next.autonomous, &[(false, "Ask first"), (true, "Run freely")]);
                     });
                 });
                 section(ui, "Workers", |ui| {
@@ -1037,15 +1363,32 @@ impl App {
                     let mut add = false;
                     setting(ui, true, |ui| label_with_note(ui, "Profiles", "Save instructions and permissions for repeat tasks."), |ui| add = ui.button("Add profile").clicked());
                     if add {
-                        next.profiles.push(crate::state::Profile { name: format!("profile-{}", next.profiles.len() + 1), ..Default::default() });
+                        let name = unused_name("profile", 1, next.profiles.iter().map(|p| p.name.as_str()));
+                        next.profiles.push(crate::state::Profile { name, ..Default::default() });
                     }
                     let mut remove = None;
+                    let mut renamed = None;
+                    let edited = egui::Id::new(RENAMED);
+                    let names: Vec<String> = next.profiles.iter().map(|p| p.name.clone()).collect();
                     for (i, prof) in next.profiles.iter_mut().enumerate() {
                         let efforts = prof.provider.unwrap_or(default_provider).efforts();
                         let (name, provider, model, effort, scout) = (&mut prof.name, &mut prof.provider, &mut prof.model, &mut prof.effort, &mut prof.scout);
-                        setting(ui, false, |ui| { ui.add(text_field(egui::TextEdit::singleline(name)).hint_text("Name").desired_width(ui.available_width().clamp(80.0, 180.0))); }, |ui| {
+                        let taken = name.trim().is_empty() || names.iter().enumerate().any(|(other, used)| other != i && used == name);
+                        let why = if name.trim().is_empty() { "Needs a name" } else { "Name already used" };
+                        setting(ui, false, |ui| {
+                            let field = ui.add(text_field(egui::TextEdit::singleline(name)).hint_text("Name").desired_width(ui.available_width().clamp(80.0, 180.0)));
+                            if field.changed() {
+                                ui.data_mut(|d| d.insert_temp(edited, i));
+                            }
+                            if field.lost_focus() && taken {
+                                renamed = Some(i);
+                            }
+                        }, |ui| {
                             if ui.button("Remove").clicked() {
                                 remove = Some(i);
+                            }
+                            if taken {
+                                ui.label(RichText::new(why).size(12.0).color(p().warn));
                             }
                         });
                         if next.task_routing {
@@ -1069,7 +1412,13 @@ impl App {
                         ui.add(text_field(egui::TextEdit::multiline(&mut prof.instructions)).hint_text("Instructions for this worker").desired_rows(3).desired_width(f32::INFINITY));
                         ui.add_space(10.0);
                     }
+                    if let Some(i) = renamed
+                        && let Some(name) = replacement_name(&next.profiles, i)
+                    {
+                        next.profiles[i].name = name;
+                    }
                     if let Some(i) = remove {
+                        ui.data_mut(|d| d.remove::<usize>(edited));
                         next.profiles.remove(i);
                     }
                 });
@@ -1098,29 +1447,33 @@ impl App {
                         }
                     });
                 }
+                let searched = self.settings_search.trim().to_lowercase();
+                let found = !searched.is_empty() && "advanced context lead cache storage build files memory worker recent runs".contains(&searched);
+                let (toggle, advanced) = disclosure(ui, "Advanced", "Context, cache, storage, memory and recent runs", found);
+                self.hot.insert("settings-advanced", toggle);
+                if advanced {
+                section(ui, "Context and cache", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Lead cache duration", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
+                        choice(ui, &mut next.lead_cache_1h, &[(false, "5 min"), (true, "1 hour")]);
+                    });
+                    setting(ui, false, |ui| label_with_note(ui, "Let agents manage their context", "Agents can summarize earlier events and retrieve the originals by tag."), |ui| {
+                        switch(ui, "Let agents manage their context", &mut next.agent_context);
+                    });
+                });
+                self.storage_section(ui, &mut next.auto_clear_build_files);
+                }
                 if next != self.core.lock().settings {
                     self.core.save_settings(next);
                 }
-                self.memory_section(ui);
-                self.recent_runs(ui);
+                if advanced {
+                    self.memory_section(ui);
+                    self.recent_runs(ui);
+                }
 
                         }
-                        3 => {
-                section(ui, "Shortcuts", |ui| {
-                    for (i, &(keys, what)) in SHORTCUTS.iter().enumerate() {
-                        if i > 0 {
-                            let r = ui.cursor();
-                            ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
-                        }
-                        ui.horizontal(|ui| {
-                            ui.set_min_height(40.0);
-                            ui.label(RichText::new(what).color(p().text));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| keycap(ui, keys));
-                        });
-                    }
-                });
-
-                        }
+                        3 => self.shortcuts_page(ui),
+                        5 => self.appearance_page(ui),
+                        6 => self.projects_page(ui),
                         _ => {
                 section(ui, "About", |ui| {
                     let result = match self.updates.as_ref().map(|watch| &watch.state) {
@@ -1182,6 +1535,7 @@ impl App {
                 self.diagnostics(ui, &crate::store::Store::default_dir());
                         }
                     }
+                    ui.add_space(24.0);
                 });
             });
         }
@@ -1219,6 +1573,38 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(slot.lock().unwrap().as_ref().unwrap().iter().all(|p| p.path == "/bin/echo"));
+    }
+
+    #[test]
+    fn every_tab_is_in_the_menu_once_and_search_finds_settings_by_what_they_hold() {
+        let mut listed: Vec<usize> = SETTINGS_NAV.iter().flat_map(|(_, tabs)| tabs.iter().copied()).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, (0..SETTINGS_TABS.len()).collect::<Vec<_>>());
+        let found = |query| (0..SETTINGS_TABS.len()).filter(|&i| tab_matches(i, query)).collect::<Vec<_>>();
+        assert_eq!(found(" Theme "), [5]);
+        assert_eq!(found("codex"), [1]);
+        assert_eq!(found("").len(), SETTINGS_TABS.len());
+        assert!(found("zzz").is_empty());
+    }
+
+    #[test]
+    fn a_new_or_renamed_profile_never_reuses_a_name() {
+        assert_eq!(unused_name("profile", 1, ["profile-2"].into_iter()), "profile-1");
+        assert_eq!(unused_name("profile", 1, ["profile-1", "profile-2"].into_iter()), "profile-3");
+        assert_eq!(unused_name("review", 2, ["review", "review-2"].into_iter()), "review-3");
+        let named = |names: &[&str]| names.iter().map(|n| crate::state::Profile { name: n.to_string(), ..Default::default() }).collect::<Vec<_>>();
+        assert_eq!(replacement_name(&named(&["review", "review"]), 0).as_deref(), Some("review-2"));
+        assert_eq!(replacement_name(&named(&["review", " "]), 1).as_deref(), Some("profile-1"));
+        assert_eq!(replacement_name(&named(&["review", "tests"]), 1), None);
+        assert_eq!(replacement_name(&named(&[]), 0), None);
+    }
+
+    #[test]
+    fn shortcuts_split_into_one_cap_per_key() {
+        assert_eq!(keycaps("⇧⌘O"), ["⇧", "⌘", "O"]);
+        assert_eq!(keycaps("⌃`"), ["⌃", "`"]);
+        assert_eq!(keycaps("Ctrl+Shift+Tab"), ["Ctrl", "Shift", "Tab"]);
+        assert_eq!(keycaps("esc"), ["esc"]);
     }
 
     #[test]

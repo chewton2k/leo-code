@@ -98,10 +98,6 @@ impl App {
                 },
             );
         }
-        if self.show_settings {
-            self.settings_page(ui);
-            return;
-        }
         if self.show_agents {
             self.agents_page(ui);
             return;
@@ -384,7 +380,7 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
-                if self.sidebar_hidden && !self.show_settings {
+                if self.sidebar_hidden {
                     self.sidebar_toggle(ui);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

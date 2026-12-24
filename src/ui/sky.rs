@@ -37,6 +37,20 @@ pub(super) fn paint(ui: &mut Ui, rect: Rect, scene: &str, veil: Option<(f32, f32
     }
 }
 
+pub(super) fn thumbnail(ui: &mut Ui, rect: Rect, scene: &str) {
+    ui.painter().rect_filled(rect, 8, crate::theme::palette(false, active(scene)).page);
+    if !active(scene) {
+        return;
+    }
+    let id = egui::Id::new(("sky-thumbnail", scene));
+    let texture = ui.data(|d| d.get_temp::<TextureHandle>(id)).unwrap_or_else(|| {
+        let texture = ui.ctx().load_texture("sky-thumbnail", render(scene, [224, 128]), TextureOptions::LINEAR);
+        ui.data_mut(|d| d.insert_temp(id, texture.clone()));
+        texture
+    });
+    ui.painter().image(texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+}
+
 fn paint_veil(painter: &egui::Painter, rect: Rect, centre: f32, width: f32) {
     let page = p().page;
     let solid = Color32::from_rgba_unmultiplied(page.r(), page.g(), page.b(), 178);

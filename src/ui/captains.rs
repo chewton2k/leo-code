@@ -149,7 +149,8 @@ impl App {
                     });
                 }
                 field(ui, "Name", |ui| {
-                    ui.add(text_field(egui::TextEdit::singleline(&mut form.captain.name)).desired_width(240.0));
+                    let name = ui.add(text_field(egui::TextEdit::singleline(&mut form.captain.name)).desired_width(240.0));
+                    self.hot.insert("captain-name", name.rect);
                 });
                 field(ui, "Character", |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -207,12 +208,22 @@ impl App {
                     ui.label(RichText::new("The chief needs Claude or Codex. Pick one of them in the composer first.").color(p().warn));
                 }
                 ui.horizontal(|ui| {
-                    let ready = !cannot_lead && !form.captain.name.trim().is_empty() && projects.iter().any(|(id, _)| *id == form.project);
+                    let missing = if form.captain.name.trim().is_empty() {
+                        Some("Give the captain a name")
+                    } else if !projects.iter().any(|(id, _)| *id == form.project) {
+                        Some("Choose a project")
+                    } else {
+                        None
+                    };
+                    let ready = !cannot_lead && missing.is_none();
                     let label = if form.editing.is_some() { "Save" } else { "Create captain" };
                     let create = ui.add_enabled(ready, primary_button(label));
                     self.hot.insert("create-captain", create.rect);
                     save = create.clicked();
                     cancel = ui.button("Cancel").clicked();
+                    if let Some(missing) = missing {
+                        ui.label(RichText::new(missing).size(12.0).color(p().warn));
+                    }
                 });
                 ui.add_space(24.0);
             });
