@@ -1352,6 +1352,7 @@ impl App {
             working_step(tool.text.lines().next().unwrap_or(""))
         } else {
             match t.status {
+                Status::WaitingApproval if t.items.iter().any(|i| i.text == QUESTION && matches!(i.kind, Kind::Approval { answer: None, .. })) => "Waiting for your answer",
                 Status::WaitingApproval => "Waiting for approval",
                 Status::Stopping => "Stopping",
                 _ => "Working",
@@ -1387,58 +1388,20 @@ impl App {
         }
     }
 
-    /// An agent's question: its options as buttons (one or several per question) plus a line for another answer.
-    fn question_card(&mut self, ui: &mut Ui, t: &Thread, item: &Item, answer: Option<bool>) {
-        let asked = item.questions().filter(|_| answer.is_none());
-        let frame = card(if asked.is_some() { p().raised } else { p().tint });
-        let frame = if asked.is_some() { frame.shadow(lift()) } else { frame };
-        frame.show(ui, |ui| {
+    /// An agent's question in the transcript; it is answered in the composer.
+    fn question_card(&mut self, ui: &mut Ui, item: &Item, answer: Option<bool>) {
+        if answer.is_none() {
+            return;
+        }
+        card(p().tint).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.0;
             ui.horizontal(|ui| {
                 ui.label(ico(icon::QUESTION).color(p().muted));
                 ui.label(RichText::new("Question from the agent").color(p().text));
             });
-            let Some(asked) = asked else {
-                let text = if answer == Some(true) { item.detail.as_str() } else { "Not answered" };
-                ui.add(egui::Label::new(RichText::new(text).color(p().muted)).wrap());
-                return;
-            };
-            let key = egui::Id::new(("answers", &item.id));
-            let mut chosen: Vec<(Vec<String>, String)> = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| vec![Default::default(); asked.len()]);
-            for (q, (picked, typed)) in asked.iter().zip(&mut chosen) {
-                ui.add(egui::Label::new(RichText::new(&q.question).color(p().text)).wrap());
-                ui.horizontal_wrapped(|ui| {
-                    for (label, note) in &q.options {
-                        let on = picked.contains(label);
-                        let button = egui::Button::new(RichText::new(label).color(if on { p().text } else { p().muted }))
-                            .fill(if on { p().soft() } else { Color32::TRANSPARENT });
-                        let response = ui.add(button);
-                        let response = if note.is_empty() { response } else { response.on_hover_text(note.as_str()) };
-                        if response.clicked() {
-                            match (on, q.multi) {
-                                (true, _) => picked.retain(|l| l != label),
-                                (false, true) => picked.push(label.clone()),
-                                (false, false) => *picked = vec![label.clone()],
-                            }
-                        }
-                    }
-                });
-                ui.add(text_field(egui::TextEdit::singleline(typed)).hint_text("Or type an answer").desired_width(f32::INFINITY));
-            }
-            let ready = chosen.iter().all(|(picked, typed)| !picked.is_empty() || !typed.trim().is_empty());
-            ui.horizontal(|ui| {
-                if icon_button(ui, icon::ARROW_UP, "Send", true, ready).on_hover_text("Send your answer").on_disabled_hover_text("Answer every question to send").clicked() {
-                    let join = |(picked, typed): &(Vec<String>, String)| {
-                        picked.iter().cloned().chain((!typed.trim().is_empty()).then(|| typed.trim().to_string())).collect::<Vec<_>>()
-                    };
-                    self.core.answer_question(&t.id, &item.id, chosen.iter().map(join).collect());
-                }
-                if ui.button("Skip").clicked() {
-                    self.core.answer(&t.id, &item.id, false);
-                }
-            });
-            ui.data_mut(|d| d.insert_temp(key, chosen));
+            let text = if answer == Some(true) { item.detail.as_str() } else { "Not answered" };
+            ui.add(egui::Label::new(RichText::new(text).color(p().muted)).wrap());
         });
     }
 
@@ -1489,7 +1452,7 @@ impl App {
 
     pub(super) fn approval(&mut self, ui: &mut Ui, t: &Thread, item: &Item, answer: Option<bool>) {
         if item.text == QUESTION {
-            return self.question_card(ui, t, item, answer);
+            return self.question_card(ui, item, answer);
         }
         let waiting = answer.is_none();
         let frame = card(if waiting { p().raised } else { p().tint });

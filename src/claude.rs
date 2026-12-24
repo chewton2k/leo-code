@@ -573,6 +573,8 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     None => t.items.push(Item::new(Kind::Thinking, text)),
                 });
             }
+            // The question card is its record, and the tool reads as failed because the answer rides a denial.
+            Ev::Preparing { name, .. } | Ev::ToolUse { name, .. } if name == "AskUserQuestion" => {}
             Ev::Preparing { id: tid, name } => {
                 core.edit_turn(id, turn, |t| {
                     if t.item_mut(&tid).is_none() {
@@ -661,7 +663,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     (thread_dir(&st, t), t.summary())
                 };
                 if name == "AskUserQuestion" {
-                    let asked = if core.lock().settings.autonomous { vec![] } else { questions_of(&input) };
+                    let asked = if core.lock().may_ask(id) { questions_of(&input) } else { vec![] };
                     if asked.is_empty() {
                         let msg = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
                         core.log_event("approval", id, json!({"how": "deny", "rule": name}));

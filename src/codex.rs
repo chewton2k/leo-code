@@ -147,7 +147,8 @@ fn trusted_shell_hook(list: &Value, command: &str) -> Option<Value> {
 fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     let hook = crate::compact::hook_command_for("codex");
-    let mut args = vec!["app-server".into()];
+    // Codex otherwise offers its question tool only in plan mode.
+    let mut args = vec!["app-server".into(), "-c".into(), "features.default_mode_request_user_input=true".into()];
     if let Some(command) = &hook {
         args.extend(["-c".into(), format!(
             r#"hooks.PreToolUse=[{{matcher="^Bash$",hooks=[{{type="command",command={},timeout=10}}]}}]"#,
@@ -1361,7 +1362,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
         }
         Ev::Question { request, asked } => {
             let mut presented = false;
-            if !asked.is_empty() && !core.lock().settings.autonomous {
+            if !asked.is_empty() && core.lock().may_ask(id) {
                 core.edit_turn(id, number, |t| {
                     if t.status == Status::Stopping {
                         return;
@@ -2007,13 +2008,14 @@ mod tests {
         assert_eq!(question_response(&asked, &[]), json!({"answers": {"db": {"answers": []}, "name": {"answers": []}}}));
 
         core.update(|st| st.settings.autonomous = true);
+        core.edit(&id, |t| t.parent = Some("lead".into()));
         let (srv, reader) = fake_server();
         bound_turn(&core, &srv, &id);
         let written = replies(&core, srv, reader, std::slice::from_ref(&request));
         assert!(written.contains(r#""id":5"#) && written.contains("-32601"), "{written}");
         assert_eq!(core.lock().thread(&id).unwrap().status, Status::Running);
 
-        core.update(|st| st.settings.autonomous = false);
+        core.edit(&id, |t| t.parent = None);
         let (srv, reader) = fake_server();
         bound_turn(&core, &srv, &id);
         let written = replies(&core, srv, reader, &[request]);
