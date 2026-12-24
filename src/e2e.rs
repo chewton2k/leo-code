@@ -104,6 +104,36 @@ fn e2e_claude_global_captain_runs_a_walled_job() {
 
 #[test]
 #[ignore]
+fn e2e_claude_captain_remembers_in_a_new_session() {
+    let e = env();
+    let captain = Captain { name: "Pinch".into(), role: "Helper".into(), ..Default::default() };
+    let home = e.core.new_captain("", Provider::Claude, "claude-haiku-5-5", None, captain);
+    let ask = |text: &str| {
+        e.core.send(&home, text);
+        assert!(e.core.wait_until(Duration::from_secs(200), |st| st.thread(&home).is_some_and(|t| !t.busy())), "no reply to {text}");
+        e.core.lock().thread(&home).unwrap().clone()
+    };
+    for n in 1..=7 {
+        e.core.memory.journal(&e.core.store, &home, "note", &format!("Older task {n} was finished."), "").unwrap();
+    }
+    ask("Remember this for later sessions: our release day is Thursday. Just note it and say ok.");
+    let kept = e.core.memory.journal_view(&e.core.store, &home).expect("the captain saved no note");
+    println!("{kept}");
+    assert!(kept.to_lowercase().contains("thursday"), "{kept}");
+    let due = e.core.memory.journal(&e.core.store, &home, "log", "", "").unwrap();
+    assert!(due["summarize"].is_null(), "the captain left the summary of notes 1-8 unwritten: {due}");
+    println!("{}", e.core.memory.journal(&e.core.store, &home, "zoom", "", "1-8").unwrap());
+    e.core.edit(&home, |t| t.session = None);
+    e.core.kill_agent(&home);
+    e.core.memory.journal(&e.core.store, &home, "note", "The deploy codeword is marmalade.", "").unwrap();
+    let t = ask("What is the deploy codeword? Reply with the word only.");
+    let reply = t.items.iter().rev().find(|i| i.kind == Kind::Assistant).map(|i| i.text.clone()).unwrap_or_default();
+    println!("{reply}");
+    assert!(reply.to_lowercase().contains("marmalade"), "{reply}");
+}
+
+#[test]
+#[ignore]
 fn e2e_codex_streams() {
     let e = env();
     let (_, th) = run(&e, Provider::Codex, "default", "Reply with exactly the word: pong");

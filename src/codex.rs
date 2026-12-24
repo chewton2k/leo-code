@@ -341,7 +341,7 @@ fn user_mcp_servers(srv: &Server, cwd: &str) -> Result<Vec<String>, String> {
 
 /// Start the shared server if needed and open the thread's Codex session in it.
 fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, Thread, String)>, String> {
-    let (t, cwd) = {
+    let (mut t, cwd) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(number)) else { return Ok(None) };
         let cwd = thread_dir(&st, t);
@@ -384,6 +384,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
                         t.items.push(Item::new(Kind::Notice, "Codex could not reopen the earlier conversation, so this turn starts fresh"))
                     });
                     params.as_object_mut().unwrap().remove("threadId");
+                    t.session = None;
                     start(core, &srv, params)?
                 }
                 Err(e) => return Err(e),
@@ -466,6 +467,7 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[Strin
         .flatten()
         .and_then(|listed| skill_item(text, &listed));
     let prompt = mentioned_files(text, &cwd).map_or(text.to_string(), |files| format!("{text}\n\n{files}"));
+    let prompt = if State::starts_fresh_captain(&t) { core.with_journal(id, prompt) } else { prompt };
     submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images)))
 }
 

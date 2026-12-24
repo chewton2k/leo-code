@@ -3,7 +3,7 @@
 
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,6 +17,11 @@ const MAX_TAGS: usize = 8;
 const MAX_TAG_LEN: usize = 32;
 const SWARM_TTL_SECS: i64 = 86_400;
 const SCHEMA_VERSION: u32 = 1;
+const NOTE_CHARS: usize = 280;
+const BLOCK: usize = 8;
+const RECENT: usize = 16;
+const VIEW_LINES: usize = 60;
+const RECALL_HITS: usize = 20;
 pub(crate) const HINTS_HEADER: &str = "Project memory (from prior runs; verify before relying on it):";
 
 const STOP: &[&str] = &[
@@ -124,9 +129,104 @@ struct ProjectMemory {
     trajectories: Vec<Trajectory>,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct Journal {
+    #[serde(default)]
+    notes: Vec<String>,
+    #[serde(default)]
+    summaries: BTreeMap<String, String>,
+}
+
+fn span(lo: usize, size: usize) -> String {
+    format!("{}-{}", lo + 1, lo + size)
+}
+
+fn parse_span(text: &str, notes: usize) -> Result<(usize, usize), String> {
+    let parsed = text.trim().trim_start_matches('#').split_once('-').and_then(|(a, b)| Some((a.parse::<usize>().ok()?.checked_sub(1)?, b.parse::<usize>().ok()?)));
+    parsed
+        .and_then(|(lo, hi)| Some((lo, hi.checked_sub(lo).filter(|_| hi <= notes)?)))
+        .filter(|&(lo, size)| size % BLOCK == 0 && (size / BLOCK).is_power_of_two() && lo % size == 0)
+        .ok_or_else(|| format!("{text:?} is not a summary span; use one leo gave you, such as 1-8"))
+}
+
+fn one_line(text: &str) -> Result<String, String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() || text.chars().count() > NOTE_CHARS {
+        return Err(format!("write one line of 1 to {NOTE_CHARS} characters"));
+    }
+    if looks_secret(&text) {
+        return Err("refused to store content that looks like a secret or private key".into());
+    }
+    Ok(text)
+}
+
+impl Journal {
+    fn summary(&self, lo: usize, size: usize) -> Option<&String> {
+        self.summaries.get(&span(lo, size))
+    }
+
+    fn raw(&self, lo: usize, hi: usize) -> impl Iterator<Item = String> + '_ {
+        (lo..hi).map(|i| format!("#{} {}", i + 1, self.notes[i]))
+    }
+
+    fn parts(&self, lo: usize, size: usize) -> Vec<String> {
+        if size == BLOCK {
+            return self.raw(lo, lo + size).collect();
+        }
+        let half = size / 2;
+        [lo, lo + half].map(|lo| match self.summary(lo, half) {
+            Some(text) => format!("#{}: {text}", span(lo, half)),
+            None => format!("#{}: (no summary yet; zoom into it)", span(lo, half)),
+        }).into()
+    }
+
+    fn due(&self) -> Option<serde_json::Value> {
+        let n = self.notes.len();
+        let (lo, size) = std::iter::successors(Some(BLOCK), |size| Some(size * 2))
+            .take_while(|size| *size <= n)
+            .flat_map(|size| (0..=n - size).step_by(size).map(move |lo| (lo, size)))
+            .find(|&(lo, size)| {
+                let half = size / 2;
+                self.summary(lo, size).is_none() && (size == BLOCK || self.summary(lo, half).is_some() && self.summary(lo + half, half).is_some())
+            })?;
+        Some(serde_json::json!({"span": span(lo, size), "lines": self.parts(lo, size)}))
+    }
+
+    fn view(&self) -> Vec<String> {
+        let n = self.notes.len();
+        let older = n.saturating_sub(RECENT) / BLOCK * BLOCK;
+        let (mut lo, mut lines) = (0, vec![]);
+        while lo < older {
+            let widest = std::iter::successors(Some(BLOCK), |size| Some(size * 2))
+                .take_while(|size| lo % size == 0 && lo + size <= older)
+                .filter(|&size| self.summary(lo, size).is_some())
+                .last();
+            match widest {
+                Some(size) => lines.push(format!("#{}: {}", span(lo, size), self.summaries[&span(lo, size)])),
+                None => lines.extend(self.raw(lo, lo + BLOCK)),
+            }
+            lo += widest.unwrap_or(BLOCK);
+        }
+        let recent: Vec<String> = self.raw(older, n).collect();
+        let mut excess = lines.len().saturating_sub(VIEW_LINES - recent.len());
+        if excess > 0 {
+            lines.retain(|line| {
+                let cut = excess > 0 && !line.split(' ').next().is_some_and(|head| head.ends_with(':'));
+                excess -= usize::from(cut);
+                !cut
+            });
+            lines.drain(..excess.min(lines.len()));
+            lines.insert(0, "(older lines not shown; search them with recall)".into());
+        }
+        lines.extend(recent);
+        lines
+    }
+}
+
 #[derive(Default)]
 struct MemoryState {
     projects: HashMap<String, ProjectMemory>,
+    journals: HashMap<String, Journal>,
     dirty_hits: std::collections::HashSet<String>,
 }
 
@@ -317,9 +417,69 @@ impl Memory {
         f: impl FnOnce(&mut ProjectMemory, &mut std::collections::HashSet<String>) -> R,
     ) -> R {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let MemoryState { projects, dirty_hits } = &mut *st;
+        let MemoryState { projects, dirty_hits, .. } = &mut *st;
         let mem = projects.entry(project.to_string()).or_insert_with(|| load_project(store, project));
         f(mem, dirty_hits)
+    }
+
+    fn with_journal<R>(&self, store: &Store, thread: &str, f: impl FnOnce(&mut Journal) -> R) -> R {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let journal = st.journals.entry(thread.to_string()).or_insert_with(|| {
+            let file = format!("journal-{thread}");
+            let Some(bytes) = store.read_memory(&file) else { return Journal::default() };
+            serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                store.quarantine_memory(&file, &e.to_string());
+                Journal::default()
+            })
+        });
+        f(journal)
+    }
+
+    pub fn journal(&self, store: &Store, thread: &str, op: &str, text: &str, at: &str) -> Result<serde_json::Value, String> {
+        self.with_journal(store, thread, |journal| {
+            let save = |journal: &Journal| {
+                if let Ok(bytes) = serde_json::to_vec(journal) {
+                    store.save_memory(&format!("journal-{thread}"), bytes);
+                }
+            };
+            match op {
+                "note" => {
+                    journal.notes.push(one_line(text)?);
+                    save(journal);
+                    Ok(serde_json::json!({"saved": journal.notes.len(), "summarize": journal.due()}))
+                }
+                "summarize" => {
+                    let (lo, size) = parse_span(at, journal.notes.len())?;
+                    journal.summaries.insert(span(lo, size), one_line(text)?);
+                    save(journal);
+                    Ok(serde_json::json!({"summarize": journal.due()}))
+                }
+                "zoom" => {
+                    let (lo, size) = parse_span(at, journal.notes.len())?;
+                    Ok(serde_json::json!(journal.parts(lo, size)))
+                }
+                "recall" => {
+                    let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+                    let hit = |note: &str| !words.is_empty() && words.iter().all(|w| note.to_lowercase().contains(w));
+                    let mut hits: Vec<String> = journal.notes.iter().enumerate().rev().filter(|(_, note)| hit(note))
+                        .take(RECALL_HITS).map(|(i, note)| format!("#{} {note}", i + 1)).collect();
+                    hits.reverse();
+                    Ok(serde_json::json!(hits))
+                }
+                "log" => Ok(serde_json::json!({"memory": journal.view(), "summarize": journal.due()})),
+                _ => Err(format!("unknown memory operation {op:?}")),
+            }
+        })
+    }
+
+    pub fn journal_view(&self, store: &Store, thread: &str) -> Option<String> {
+        let lines = self.with_journal(store, thread, |journal| journal.view());
+        (!lines.is_empty()).then(|| lines.join("\n").replace('@', "@ "))
+    }
+
+    pub fn forget_journal(&self, store: &Store, thread: &str) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).journals.insert(thread.to_string(), Journal::default());
+        store.remove_memory(&format!("journal-{thread}"));
     }
 
     /// Persist projects whose hit counters were updated by reads without a subsequent write.
