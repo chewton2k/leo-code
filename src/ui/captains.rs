@@ -17,10 +17,10 @@ const ROLES: [Role; 4] = [
     Role { name: "Helper", captain: "Mochi", sprite: "mochi", job: "", skills: "" },
 ];
 
-const BLOCK_MIN: f32 = 90.0;
-const BLOCK_HEIGHT: f32 = 100.0;
-const GAP: f32 = 6.0;
-const ART: f32 = 40.0;
+const BLOCK_MIN: f32 = 68.0;
+const BLOCK_HEIGHT: f32 = 70.0;
+const GAP: f32 = 4.0;
+const ART: f32 = 28.0;
 
 pub(super) struct Form {
     editing: Option<String>,
@@ -66,7 +66,7 @@ fn status(captain: &Thread, all: &[Thread]) -> (&'static str, Color32, Pose) {
 
 fn hop(time: f64) -> f32 {
     let beat = (time % 1.2) as f32;
-    if beat < 0.6 { (beat / 0.3 * std::f32::consts::PI).sin().abs() * 8.0 } else { 0.0 }
+    if beat < 0.6 { (beat / 0.3 * std::f32::consts::PI).sin().abs() * 6.0 } else { 0.0 }
 }
 
 fn field(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
@@ -237,18 +237,18 @@ impl App {
             ui.data_mut(|d| d.remove::<f64>(start));
         }
         let pose = if hovered && pose == Pose::Asleep { Pose::Still } else { pose };
-        let art = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 32.0 - jump), egui::Vec2::splat(ART));
+        let art = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 21.0 - jump), egui::Vec2::splat(ART));
         sprite(&mut ui.new_child(egui::UiBuilder::new().max_rect(art)), &captain.sprite, ART, pose);
-        let area = rect.shrink2(egui::vec2(6.0, 0.0)).with_min_y(rect.top() + 58.0);
+        let area = rect.shrink2(egui::vec2(4.0, 0.0)).with_min_y(rect.top() + 39.0);
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Center)));
-        inner.spacing_mut().item_spacing.y = 3.0;
+        inner.spacing_mut().item_spacing.y = 0.0;
         inner.style_mut().interaction.selectable_labels = false;
-        inner.add(egui::Label::new(RichText::new(&captain.name).font(medium(13.0)).color(p().text)).truncate());
-        inner.label(RichText::new(word).size(12.0).color(color));
+        inner.add(egui::Label::new(RichText::new(&captain.name).font(medium(12.0)).color(p().text)).truncate());
+        inner.label(RichText::new(word).size(11.0).color(color));
         let crew = all.iter().filter(|t| t.parent.as_deref() == Some(thread.id.as_str()) && t.busy());
         for (i, _) in crew.enumerate().take(3) {
-            let at = egui::Rect::from_min_size(egui::pos2(rect.right() - 20.0, rect.top() + 8.0 + i as f32 * 17.0), egui::Vec2::splat(14.0));
-            sprite(&mut ui.new_child(egui::UiBuilder::new().max_rect(at)), HANDS[i % HANDS.len()], 14.0, Pose::Working);
+            let at = egui::Rect::from_min_size(egui::pos2(rect.right() - 13.0, rect.top() + 6.0 + i as f32 * 12.0), egui::Vec2::splat(10.0));
+            sprite(&mut ui.new_child(egui::UiBuilder::new().max_rect(at)), HANDS[i % HANDS.len()], 10.0, Pose::Working);
         }
         let response = response.on_hover_text(&captain.name);
         if response.clicked() {
@@ -308,8 +308,8 @@ mod tests {
     #[test]
     fn a_hovered_captain_hops_twice_then_rests_without_leaving_its_block() {
         let heights: Vec<f32> = (0..120).map(|i| hop(f64::from(i) * 0.01)).collect();
-        assert!(heights.iter().all(|h| (0.0..=8.0).contains(h)), "{heights:?}");
-        assert!(heights[15] > 7.9 && heights[45] > 7.9 && heights[30] < 0.1, "{heights:?}");
+        assert!(heights.iter().all(|h| (0.0..=6.0).contains(h)), "{heights:?}");
+        assert!(heights[15] > 5.9 && heights[45] > 5.9 && heights[30] < 0.1, "{heights:?}");
         assert!(heights[60..].iter().all(|h| *h == 0.0), "{heights:?}");
     }
 }
