@@ -536,6 +536,18 @@ pub struct Core {
 
 const STOP_LIMIT: Duration = Duration::from_secs(15);
 
+fn leave_plan_mode(store: &Store, t: &mut Thread) {
+    let mut items = if t.loaded { std::mem::take(&mut t.items) } else { store.read_items(&t.id) };
+    if items.iter().any(|i| i.kind == Kind::Notice && i.text.starts_with("Plan mode on")) {
+        t.scout = false;
+        items.push(Item::new(Kind::Notice, "Plan mode was removed, so this thread can make changes again"));
+        store.save_items(&t.id, &items);
+    }
+    if t.loaded {
+        t.items = items;
+    }
+}
+
 impl Core {
     pub fn new(store: Store, repaint: impl Fn() + Send + Sync + 'static) -> Arc<Core> {
         let mut st = store.load();
@@ -582,6 +594,9 @@ impl Core {
                 }
                 store.save_items(&t.id, &t.items);
             }
+        }
+        for t in st.threads.iter_mut().filter(|t| t.scout && t.parent.is_none()) {
+            leave_plan_mode(&store, t);
         }
         store.save_meta(&st);
         let core = Arc::new(Core {
@@ -786,13 +801,6 @@ impl Core {
             t.items = items;
             t.loaded = true;
             t.touched = Some(std::time::Instant::now());
-            let left_in_plan_mode = t.scout && t.parent.is_none() && t.items.iter().any(|i| i.kind == Kind::Notice && i.text.starts_with("Plan mode on"));
-            if left_in_plan_mode {
-                t.scout = false;
-                t.items.push(Item::new(Kind::Notice, "Plan mode was removed, so this thread can make changes again"));
-                self.save_thread(t);
-                self.store.save_meta(st);
-            }
         });
     }
 
@@ -5689,25 +5697,33 @@ pub(crate) mod tests {
     #[test]
     fn a_thread_left_in_plan_mode_can_edit_again_but_a_side_question_stays_read_only() {
         let dir = TestDir::new();
-        let (core, id) = thread(&dir);
-        let reopen = |items: Vec<Item>| {
-            core.update(|st| {
-                let t = st.thread_mut(&id).unwrap();
+        let (core, idle) = thread(&dir);
+        let project = core.lock().thread(&idle).unwrap().project.clone();
+        let running = core.new_thread(&project, Provider::Codex, "m", None);
+        let side = core.new_thread(&project, Provider::Codex, "m", None);
+        let plan = Item::new(Kind::Notice, "Plan mode on: read-only until you turn it off");
+        for (id, item, status) in [
+            (&idle, plan.clone(), Status::Idle),
+            (&running, plan, Status::Running),
+            (&side, Item::new(Kind::User, "why step 2?"), Status::Idle),
+        ] {
+            core.edit(id, |t| {
                 t.scout = true;
-                t.items = items;
+                t.status = status;
+                t.items.push(item);
             });
-            core.checkpoint(&id);
-            core.store.flush();
-            core.update(|st| {
-                let t = st.thread_mut(&id).unwrap();
-                t.items.clear();
-                t.loaded = false;
-            });
-            core.ensure_loaded(&id);
-            core.lock().thread(&id).unwrap().scout
-        };
-        assert!(reopen(vec![Item::new(Kind::User, "why step 2?")]));
-        assert!(!reopen(vec![Item::new(Kind::Notice, "Plan mode on: read-only until you turn it off")]));
+            core.checkpoint(id);
+        }
+        core.store.flush();
+        drop(core);
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        for id in [&idle, &running, &side] {
+            core.ensure_loaded(id);
+        }
+        let st = core.lock();
+        let scout = |id: &str| st.thread(id).unwrap().scout;
+        assert_eq!((scout(&idle), scout(&running), scout(&side)), (false, false, true));
+        assert!(st.thread(&running).unwrap().items.iter().any(|i| i.text.starts_with("Plan mode was removed")));
     }
 
     #[test]
