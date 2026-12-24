@@ -1554,7 +1554,7 @@ impl Core {
     fn start_request(&self, t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
         let compact = t.provider == Provider::Codex && text == "/compact" && images.is_empty();
         if !t.is_worker() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
-            let hints = self.memory.context_hints(&self.store, &t.project, &text, 700);
+            let hints = self.memory.context_hints(&self.store, &t.project, &text, &t.id, 700);
             t.recall = (!hints.is_empty()).then(|| format!("{}\n{hints}", crate::memory::HINTS_HEADER));
         }
         if let Some(c) = &t.captain {
@@ -4300,7 +4300,7 @@ pub(crate) mod tests {
         });
         assert!(!core.lock().settings.task_routing);
         core.finish_turn(&worker, 1, TurnEnd::Failed("the handshake test hung".into()));
-        let hints = core.memory.context_hints(&core.store, &project, task, 700);
+        let hints = core.memory.context_hints(&core.store, &project, task, "", 700);
         assert!(hints.contains("[past failure] the handshake test hung"), "{hints}");
     }
 
