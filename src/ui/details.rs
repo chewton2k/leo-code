@@ -52,7 +52,7 @@ fn installed_editors() -> Vec<&'static str> {
         .collect()
 }
 
-fn open_in(app: Option<&'static str>, dir: String) {
+pub(super) fn open_in(app: Option<&'static str>, dir: String) {
     std::thread::spawn(move || {
         let mut command = std::process::Command::new("open");
         if let Some(app) = app {
@@ -60,6 +60,10 @@ fn open_in(app: Option<&'static str>, dir: String) {
         }
         let _ = command.arg(dir).status();
     });
+}
+
+pub(super) fn editor_name(app: &str) -> &str {
+    if app == "Visual Studio Code" { "VS Code" } else { app }
 }
 
 fn gigabytes(bytes: u64) -> f64 {
@@ -153,12 +157,13 @@ impl App {
         });
     }
 
+    pub(super) fn editors(&mut self) -> Vec<&'static str> {
+        self.side.editors.get_or_insert_with(installed_editors).clone()
+    }
+
     pub(super) fn overview_content(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll_side(&ctx);
-        if self.side.editors.is_none() {
-            self.side.editors = Some(installed_editors());
-        }
         egui::ScrollArea::vertical().id_salt("overview-panel").auto_shrink([false, true]).show(ui, |ui| {
             for (style, font) in &mut ui.style_mut().text_styles {
                 font.size = if *style == egui::TextStyle::Small { SMALL } else { TEXT };
@@ -187,9 +192,9 @@ impl App {
             ui.ctx().copy_text(dir.clone());
             self.toast("Copied path");
         }
-        let editors = self.side.editors.clone().unwrap_or_default();
+        let editors = self.editors();
         let first = editors.first().copied();
-        let label = format!("Open in {}", first.map_or("Finder", |e| if e == "Visual Studio Code" { "VS Code" } else { e }));
+        let label = format!("Open in {}", first.map_or("Finder", editor_name));
         with_trailing(
             ui,
             |ui| {

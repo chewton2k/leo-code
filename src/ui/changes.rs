@@ -68,6 +68,7 @@ pub(super) struct CodeEditor {
     pub(super) tab: RightTab,
     pub(super) expanded: bool,
     tree_hidden: bool,
+    wrap: bool,
     root: Option<String>,
     branch: Option<String>,
     branch_root: Option<String>,
@@ -102,8 +103,7 @@ pub(super) struct CodeEditor {
     saved_at: Option<Instant>,
     note: Option<(bool, String)>,
     line_count: usize,
-    gutter: String,
-    gutter_dirty: bool,
+    lines_dirty: bool,
     find_open: bool,
     find_focus: bool,
     find_query: String,
@@ -150,23 +150,10 @@ impl CodeEditor {
         self.conflict || !self.failed_saves.is_empty() || self.drafts.values().any(|draft| draft.conflict)
     }
 
-    fn ensure_gutter(&mut self) {
-        if !self.gutter_dirty && self.line_count > 0 {
-            return;
+    fn count_lines(&mut self) {
+        if std::mem::take(&mut self.lines_dirty) || self.line_count == 0 {
+            self.line_count = self.buffer.split('\n').count();
         }
-        let lines = self.buffer.bytes().filter(|&b| b == b'\n').count() + 1;
-        let digits = lines.to_string().len().max(2);
-        let mut g = String::with_capacity(lines * (digits + 1));
-        for n in 1..=lines {
-            use std::fmt::Write;
-            if n > 1 {
-                g.push('\n');
-            }
-            let _ = write!(g, "{n:>digits$}");
-        }
-        self.line_count = lines;
-        self.gutter = g;
-        self.gutter_dirty = false;
     }
 
     fn stash_draft(&mut self) {
@@ -385,8 +372,7 @@ impl CodeEditor {
             self.saved_at = None;
             self.note = None;
             self.line_count = 0;
-            self.gutter.clear();
-            self.gutter_dirty = true;
+            self.lines_dirty = true;
         }
     }
 
@@ -419,7 +405,7 @@ impl CodeEditor {
                         self.save_at = None;
                         self.watch_at = Some(Instant::now());
                         self.note = None;
-                        self.gutter_dirty = true;
+                        self.lines_dirty = true;
                     }
                     Err(e) => {
                         self.saved.clear();
@@ -429,7 +415,7 @@ impl CodeEditor {
                         self.load_error = true;
                         self.save_at = None;
                         self.note = Some((true, e));
-                        self.gutter_dirty = true;
+                        self.lines_dirty = true;
                     }
                 }
             }
@@ -489,7 +475,7 @@ impl CodeEditor {
                         self.saved = loaded.text.clone();
                         self.buffer = loaded.text;
                         self.buffer_rev = self.buffer_rev.wrapping_add(1);
-                        self.gutter_dirty = true;
+                        self.lines_dirty = true;
                         self.reloaded_at = Some(Instant::now());
                         self.saved_at = None;
                     }
@@ -507,6 +493,12 @@ impl CodeEditor {
         }
         saved_ok
     }
+}
+
+fn reveal_in_finder(path: String) {
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("open").arg("-R").arg(path).status();
+    });
 }
 
 fn file_sig(meta: &std::fs::Metadata) -> FileSig {
@@ -624,7 +616,7 @@ impl App {
         self.editor.watch_at = None;
         self.editor.watch_job = None;
         self.editor.reload_job = None;
-        self.editor.gutter_dirty = true;
+        self.editor.lines_dirty = true;
         if let Some(draft) = self.editor.drafts.remove(&(root.clone(), rel.clone())) {
             self.editor.saved = draft.saved;
             self.editor.buffer = draft.buffer;
@@ -739,6 +731,41 @@ impl App {
         }
     }
 
+    fn open_file_menu(&mut self, ui: &mut Ui, rel: &str) {
+        let editors = self.editors();
+        let root = self.editor.root.clone();
+        let open = |app: Option<&'static str>| {
+            let Some(path) = root.as_deref().and_then(|root| resolve_inside(root, rel).ok()) else { return };
+            let path = path.to_string_lossy().into_owned();
+            match app {
+                Some(app) => details::open_in(Some(app), path),
+                None => reveal_in_finder(path),
+            }
+        };
+        let more = egui::Button::new(ico(icon::CARET_DOWN).size(12.0).color(p().faint)).frame_when_inactive(false);
+        let more = ui.add(more);
+        more.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Other apps"));
+        egui::Popup::menu(&more).show(|ui| {
+            menu_rows(ui);
+            for app in editors.iter().copied() {
+                if ui.button(format!("Open in {}", details::editor_name(app))).clicked() {
+                    open(Some(app));
+                    ui.close();
+                }
+            }
+            if ui.button("Show in Finder").clicked() {
+                open(None);
+                ui.close();
+            }
+        });
+        let first = editors.first().copied();
+        let tip = first.map_or("Show in Finder".to_string(), |app| format!("Open in {}", details::editor_name(app)));
+        let glyph = if first.is_some() { icon::ARROW_SQUARE_OUT } else { icon::FOLDER_OPEN };
+        if toggle_button(ui, glyph, &tip, "", false).clicked() {
+            open(first);
+        }
+    }
+
     fn save_editor_file(&mut self, ctx: &egui::Context, force: bool) {
         if self.editor.flush_current(ctx, force) {
             self.changes_at = None;
@@ -780,8 +807,7 @@ impl App {
             self.editor.buffer.clear();
             self.editor.buffer_rev = self.editor.buffer_rev.wrapping_add(1);
             self.editor.line_count = 0;
-            self.editor.gutter.clear();
-            self.editor.gutter_dirty = true;
+            self.editor.lines_dirty = true;
             self.editor.cursor_pos = (1, 1);
         self.editor.find_open = false;
         }
@@ -1039,10 +1065,8 @@ impl App {
                 } else if ui.add(egui::Button::new(ico(icon::SIDEBAR_SIMPLE).color(p().muted)).frame(false)).on_hover_text("Toggle file explorer").clicked() {
                     self.editor.tree_hidden = !self.editor.tree_hidden;
                 }
-                let crumbs = open_path.split('/').collect::<Vec<_>>().join(" › ");
-                let label = if dirty { format!("• {crumbs}") } else { crumbs };
-                ui.add(egui::Label::new(RichText::new(label).font(mono(12.0)).color(p().text)).truncate()).on_hover_text(&open_path);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     let expand_icon = if expanded { icon::ARROWS_IN_SIMPLE } else { icon::ARROWS_OUT_SIMPLE };
                     let expand_tip = if expanded { "Dock to side panel" } else { "Expand editor workspace" };
                     let r_exp = ui.add(egui::Button::new(ico(expand_icon).color(p().muted)).frame(false)).on_hover_text(expand_tip);
@@ -1054,9 +1078,27 @@ impl App {
                         self.editor.find_open = !self.editor.find_open;
                         self.editor.find_focus = self.editor.find_open;
                     }
-                    if dirty && !conflict && ui.add_enabled(!saving && !loading, egui::Button::new("Revert").frame(false)).clicked() {
-                        revert_file = true;
+                    let wrap = toggle_button(ui, icon::ARROW_ELBOW_DOWN_LEFT, "Wrap long lines", "", self.editor.wrap);
+                    self.hot.insert("editor-wrap", wrap.rect);
+                    if wrap.clicked() {
+                        self.editor.wrap = !self.editor.wrap;
                     }
+                    if toggle_button(ui, icon::COPY, "Copy path", "", false).clicked() {
+                        ui.ctx().copy_text(open_path.clone());
+                        self.toast("Copied path");
+                    }
+                    self.open_file_menu(ui, &open_path);
+                    if dirty && !conflict {
+                        let revert = ui.add_enabled_ui(!saving && !loading, |ui| toggle_button(ui, icon::ARROW_COUNTER_CLOCKWISE, "Revert to the saved file", "", false)).inner;
+                        if revert.clicked() {
+                            revert_file = true;
+                        }
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let crumbs = open_path.split('/').collect::<Vec<_>>().join(" › ");
+                        let label = if dirty { format!("• {crumbs}") } else { crumbs };
+                        ui.add(egui::Label::new(RichText::new(label).font(mono(12.0)).color(p().text)).truncate()).on_hover_text(&open_path);
+                    });
                 });
             });
         });
@@ -1135,7 +1177,7 @@ impl App {
         if loading {
             Frame::new().inner_margin(16).show(ui, |ui| ui.label(RichText::new("Loading file…").color(p().muted)));
         } else if !self.editor.load_error {
-            self.editor.ensure_gutter();
+            self.editor.count_lines();
             self.editor.ensure_matches();
             let line_count = self.editor.line_count;
             let byte_count = self.editor.buffer.len();
@@ -1173,30 +1215,46 @@ impl App {
                 });
             let matches_snapshot = self.editor.cached_matches.clone();
             let active_match = self.editor.find_idx;
-            let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
-                let job = super::syntax::highlight_job(text.as_str(), lang, mono(12.5), f32::INFINITY, &matches_snapshot, active_match);
+            let wrap = self.editor.wrap;
+            let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
+                let width = if wrap { width } else { f32::INFINITY };
+                let job = super::syntax::highlight_job(text.as_str(), lang, mono(12.5), width, &matches_snapshot, active_match);
                 ui.fonts_mut(|f| f.layout_job(job))
             };
             Frame::new().fill(p().code_bg).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-                egui::ScrollArea::both().id_salt(("code-editor", &open_path)).auto_shrink(false).show(ui, |ui| {
+                let scroll = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
+                scroll.id_salt(("code-editor", &open_path)).auto_shrink(false).show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        let g = ui.add(
-                            egui::Label::new(RichText::new(self.editor.gutter.as_str()).font(mono(12.5)).color(p().faint))
-                                .selectable(false),
-                        );
-                        ui.add_space(6.0);
-                        let sep_x = g.rect.right() + 6.0;
-                        ui.painter().vline(sep_x, g.rect.top()..=ui.max_rect().bottom().max(g.rect.bottom()), Stroke::new(1.0, p().line));
-                        ui.add_space(6.0);
+                        let digits = line_count.max(1).to_string().len();
+                        let gutter = ui.fonts_mut(|f| f.glyph_width(&mono(12.5), '0')) * digits as f32;
+                        let (column, _) = ui.allocate_exact_size(egui::vec2(gutter, 0.0), Sense::hover());
+                        ui.add_space(12.0);
+                        let line_x = column.right() + 6.0;
+                        let width = if wrap { ui.available_width() } else { f32::INFINITY };
                         let output = egui::TextEdit::multiline(&mut self.editor.buffer)
                             .code_editor()
                             .font(mono(12.5))
                             .layouter(&mut layouter)
                             .frame(Frame::NONE)
                             .margin(Margin::ZERO)
-                            .desired_width(f32::INFINITY)
+                            .desired_width(width)
                             .desired_rows(line_count.max(if expanded { 24 } else { 12 }))
                             .show(ui);
+                        let clip = ui.clip_rect();
+                        ui.painter().vline(line_x, clip.y_range(), Stroke::new(1.0, p().line));
+                        let (mut number, mut starts_line) = (1, true);
+                        for placed in &output.galley.rows {
+                            let top = output.galley_pos.y + placed.pos.y;
+                            if top > clip.bottom() {
+                                break;
+                            }
+                            if starts_line && top + placed.row.size.y >= clip.top() {
+                                let at = egui::pos2(column.right(), top);
+                                ui.painter().text(at, egui::Align2::RIGHT_TOP, number, mono(12.5), p().faint);
+                            }
+                            starts_line = placed.ends_with_newline;
+                            number += usize::from(starts_line);
+                        }
                         changed = output.response.changed();
                         if let Some(cr) = output.cursor_range {
                             self.editor.cursor_pos = super::syntax::cursor_line_col(&self.editor.buffer, cr.primary.index.into());
@@ -1210,7 +1268,7 @@ impl App {
         }
         if changed {
             self.editor.buffer_rev = self.editor.buffer_rev.wrapping_add(1);
-            self.editor.gutter_dirty = true;
+            self.editor.lines_dirty = true;
             if !self.editor.conflict {
                 self.editor.note = None;
                 self.editor.saved_at = None;
@@ -1246,7 +1304,7 @@ impl App {
         } else if revert_file {
             self.editor.buffer = self.editor.saved.clone();
             self.editor.buffer_rev = self.editor.buffer_rev.wrapping_add(1);
-            self.editor.gutter_dirty = true;
+            self.editor.lines_dirty = true;
             self.editor.save_at = None;
             self.editor.saved_at = None;
             self.editor.conflict = false;
@@ -1593,7 +1651,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         let r_ov = ui.selectable_value(&mut self.editor.tab, RightTab::Overview, RichText::new("Overview").font(medium(13.0)));
                         let r_ch = ui.selectable_value(&mut self.editor.tab, RightTab::Changes, RichText::new("Changes").font(medium(13.0)));
-                        let code_label = if self.editor.has_attention() { "Code •" } else { "Code" };
+                        let code_label = if self.editor.has_attention() { "Files •" } else { "Files" };
                         let code_color = if self.editor.has_attention() { p().danger } else { p().text };
                         let r_co = ui.selectable_value(&mut self.editor.tab, RightTab::Code, RichText::new(code_label).font(medium(13.0)).color(code_color));
                         if self.editor.has_attention() {
@@ -1726,10 +1784,7 @@ impl App {
                         if let Some(root) = &root
                             && ui.button("Show in Finder").clicked()
                         {
-                            let path = format!("{root}/{}", f.path);
-                            std::thread::spawn(move || {
-                                let _ = std::process::Command::new("open").arg("-R").arg(path).status();
-                            });
+                            reveal_in_finder(format!("{root}/{}", f.path));
                             ui.close();
                         }
                     });
@@ -2368,7 +2423,7 @@ mod tests {
     }
 
     #[test]
-    fn code_editor_detects_conflict_queues_switches_and_caches_gutter() {
+    fn code_editor_detects_conflict_queues_switches_and_caches_line_count() {
         let dir = crate::core::tests::TestDir::new();
         std::fs::create_dir_all(&dir.0).unwrap();
         let a = dir.0.join("a.rs");
@@ -2399,19 +2454,17 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "b2\n");
         assert!(!app.editor.has_attention());
 
-        // Cached gutter updates only when marked dirty.
+        // The cached line count updates only when marked dirty.
         app.editor.buffer = "one\ntwo\nthree\n".into();
-        app.editor.gutter_dirty = true;
-        app.editor.ensure_gutter();
+        app.editor.lines_dirty = true;
+        app.editor.count_lines();
         assert_eq!(app.editor.line_count, 4);
-        assert_eq!(app.editor.gutter, " 1\n 2\n 3\n 4");
         app.editor.buffer = "single".into();
-        app.editor.ensure_gutter();
+        app.editor.count_lines();
         assert_eq!(app.editor.line_count, 4);
-        app.editor.gutter_dirty = true;
-        app.editor.ensure_gutter();
+        app.editor.lines_dirty = true;
+        app.editor.count_lines();
         assert_eq!(app.editor.line_count, 1);
-        assert_eq!(app.editor.gutter, " 1");
     }
 
     #[test]
