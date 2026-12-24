@@ -1232,7 +1232,7 @@ fn pasted_address(input: &str) -> &str {
     let address = match text.strip_prefix("git clone ").or_else(|| text.strip_prefix("gh repo clone ")) {
         Some(rest) => {
             let words = || rest.split_whitespace().map(|word| word.trim_matches(['"', '\'', '<', '>'])).filter(|word| !word.starts_with('-'));
-            words().find(|word| word.contains("://") || word.contains('@') || word.starts_with("github.com/"))
+            words().find(|word| word.contains("://") || word.contains('@') && word.contains(':') || word.starts_with("github.com/"))
                 .or_else(|| words().find(|word| word.contains('/')))
                 .unwrap_or_default()
         }
@@ -1249,11 +1249,8 @@ fn github_path(address: &str) -> Option<&str> {
 
 fn github_repository(path: &str) -> &str {
     let path = path.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
-    let mut slashes = path.match_indices('/').map(|(at, _)| at).skip(1);
-    let Some(end) = slashes.next() else { return path };
-    let page = path[end + 1..].split('/').next().unwrap_or_default();
-    let known = ["actions", "blob", "commit", "commits", "issues", "pull", "pulls", "releases", "tree", "wiki"];
-    if known.contains(&page) { &path[..end] } else { path }
+    let end = path.match_indices('/').nth(1).map_or(path.len(), |(at, _)| at);
+    &path[..end]
 }
 
 pub fn pasted_source(input: &str) -> Option<Result<(Source, String), String>> {
@@ -1263,7 +1260,7 @@ pub fn pasted_source(input: &str) -> Option<Result<(Source, String), String>> {
     if text.starts_with("gh repo clone ") || github_path(address).is_some() {
         return Some(github_source(input));
     }
-    let link = text.starts_with("git clone ") || address.contains("://") || address.starts_with("git@");
+    let link = text.starts_with("git clone ") || address.contains("://") || address.starts_with("git@") || url_source(input).is_ok();
     link.then(|| url_source(input))
 }
 
@@ -1933,6 +1930,9 @@ mod tests {
         assert_eq!(pasted_source("ssh://host/team/app"), Some(app(Source::Url("ssh://host/team/app".into()))));
         assert_eq!(pasted_source("notes"), None);
         assert_eq!(pasted_source("owner/app"), None);
+        assert_eq!(url_source("https://github.com/owner/app/discussions/4"), Ok((web(), "app".into())));
+        assert_eq!(url_source("git clone --branch pkg@1.2.0 https://github.com/owner/app"), Ok((web(), "app".into())));
+        assert_eq!(pasted_source("deploy@host:team/app.git"), Some(Ok((Source::Url("deploy@host:team/app.git".into()), "app".into()))));
         assert_eq!(github_source("owner/app"), Ok((Source::GitHub("owner/app".into()), "app".into())));
         assert_eq!(github_source("https://github.com/owner/app.git/"), Ok((Source::GitHub("owner/app".into()), "app".into())));
         for input in ["owner", "-owner/app", "owner/-app", "owner/..", "owner/app/extra", "owner/a b", "owner/$(id)"] {

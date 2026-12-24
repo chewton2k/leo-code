@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 const SETTINGS_TABS: [(&str, &str, &str, &str); 7] = [
     (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch"),
-    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify awake idle usage cache context approvals permissions profiles storage build files memory computer routing runs"),
+    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky reduce motion color"),
@@ -14,6 +14,19 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 7] = [
 ];
 
 const SETTINGS_NAV: [(&str, &[usize]); 4] = [("", &[0, 5]), ("Agents", &[1, 2]), ("Code", &[6]), ("Leo Code", &[3, 4])];
+
+const AGENTS_TAB: usize = 2;
+const RENAMED: &str = "renamed-profile";
+
+fn replacement_name(profiles: &[crate::state::Profile], i: usize) -> Option<String> {
+    let name = &profiles.get(i)?.name;
+    let base = name.trim();
+    let others = || profiles.iter().enumerate().filter(move |(other, _)| *other != i).map(|(_, p)| p.name.as_str());
+    if base.is_empty() {
+        return Some(unused_name("profile", 1, others()));
+    }
+    others().any(|used| used == name).then(|| unused_name(base, 2, others()))
+}
 
 fn unused_name<'a>(base: &str, from: usize, taken: impl Iterator<Item = &'a str>) -> String {
     let taken: Vec<&str> = taken.collect();
@@ -861,9 +874,21 @@ impl App {
         if close || modal.should_close() && !dismissed_a_menu {
             self.show_settings = false;
         }
+        if !self.show_settings || self.settings_tab != AGENTS_TAB {
+            self.settle_profile_name(ctx);
+        }
         if !self.show_settings {
             self.settings_search.clear();
             ctx.request_repaint();
+        }
+    }
+
+    fn settle_profile_name(&self, ctx: &egui::Context) {
+        let Some(i) = ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::new(RENAMED))) else { return };
+        let mut next = self.core.lock().settings.clone();
+        if let Some(name) = replacement_name(&next.profiles, i) {
+            next.profiles[i].name = name;
+            self.core.save_settings(next);
         }
     }
 
@@ -1301,7 +1326,7 @@ impl App {
 
                         }
                         1 => self.providers_page(ui),
-                        2 => {
+                        AGENTS_TAB => {
                 let mut next = self.core.lock().settings.clone();
                 section(ui, "Permissions", |ui| {
                     setting(ui, true, |ui| label_with_note(ui, "Command approvals", "Risky commands are blocked. Other commands can run freely or wait for your approval when required."), |ui| {
@@ -1343,6 +1368,7 @@ impl App {
                     }
                     let mut remove = None;
                     let mut renamed = None;
+                    let edited = egui::Id::new(RENAMED);
                     let names: Vec<String> = next.profiles.iter().map(|p| p.name.clone()).collect();
                     for (i, prof) in next.profiles.iter_mut().enumerate() {
                         let efforts = prof.provider.unwrap_or(default_provider).efforts();
@@ -1351,6 +1377,9 @@ impl App {
                         let why = if name.trim().is_empty() { "Needs a name" } else { "Name already used" };
                         setting(ui, false, |ui| {
                             let field = ui.add(text_field(egui::TextEdit::singleline(name)).hint_text("Name").desired_width(ui.available_width().clamp(80.0, 180.0)));
+                            if field.changed() {
+                                ui.data_mut(|d| d.insert_temp(edited, i));
+                            }
                             if field.lost_focus() && taken {
                                 renamed = Some(i);
                             }
@@ -1383,12 +1412,13 @@ impl App {
                         ui.add(text_field(egui::TextEdit::multiline(&mut prof.instructions)).hint_text("Instructions for this worker").desired_rows(3).desired_width(f32::INFINITY));
                         ui.add_space(10.0);
                     }
-                    if let Some(i) = renamed {
-                        let base = next.profiles[i].name.trim().to_string();
-                        let others = names.iter().enumerate().filter(|(other, _)| *other != i).map(|(_, used)| used.as_str());
-                        next.profiles[i].name = if base.is_empty() { unused_name("profile", 1, others) } else { unused_name(&base, 2, others) };
+                    if let Some(i) = renamed
+                        && let Some(name) = replacement_name(&next.profiles, i)
+                    {
+                        next.profiles[i].name = name;
                     }
                     if let Some(i) = remove {
+                        ui.data_mut(|d| d.remove::<usize>(edited));
                         next.profiles.remove(i);
                     }
                 });
@@ -1418,7 +1448,7 @@ impl App {
                     });
                 }
                 let searched = self.settings_search.trim().to_lowercase();
-                let found = !searched.is_empty() && "context cache storage build files memory worker runs".contains(&searched);
+                let found = !searched.is_empty() && "advanced context lead cache storage build files memory worker recent runs".contains(&searched);
                 let (toggle, advanced) = disclosure(ui, "Advanced", "Context, cache, storage, memory and recent runs", found);
                 self.hot.insert("settings-advanced", toggle);
                 if advanced {
@@ -1562,6 +1592,11 @@ mod tests {
         assert_eq!(unused_name("profile", 1, ["profile-2"].into_iter()), "profile-1");
         assert_eq!(unused_name("profile", 1, ["profile-1", "profile-2"].into_iter()), "profile-3");
         assert_eq!(unused_name("review", 2, ["review", "review-2"].into_iter()), "review-3");
+        let named = |names: &[&str]| names.iter().map(|n| crate::state::Profile { name: n.to_string(), ..Default::default() }).collect::<Vec<_>>();
+        assert_eq!(replacement_name(&named(&["review", "review"]), 0).as_deref(), Some("review-2"));
+        assert_eq!(replacement_name(&named(&["review", " "]), 1).as_deref(), Some("profile-1"));
+        assert_eq!(replacement_name(&named(&["review", "tests"]), 1), None);
+        assert_eq!(replacement_name(&named(&[]), 0), None);
     }
 
     #[test]
