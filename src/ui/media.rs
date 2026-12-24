@@ -6,8 +6,41 @@ use std::path::{Path, PathBuf};
 const PICTURE_MAX: u32 = 1120;
 const PAGE_CAP: u64 = 5 * 1024 * 1024;
 const CARDS_PER_REPLY: usize = 8;
-const CARDS_KEPT: usize = 48;
+const PREVIEW_BYTES: usize = 64 * 1024 * 1024;
+const CARD_HEIGHT: f32 = 180.0;
 const THUMBNAIL_WAIT: Duration = Duration::from_secs(15);
+
+pub(super) struct Card {
+    early: bool,
+    preview: Option<ImagePreview>,
+    height: f32,
+    seen: u64,
+}
+
+impl Card {
+    fn bytes(&self) -> usize {
+        match &self.preview {
+            Some(ImagePreview::Ready(Some(texture))) => texture.byte_size(),
+            _ => 0,
+        }
+    }
+}
+
+fn evict<K>(cards: &mut HashMap<K, Card>, frame: u64, cap: usize) {
+    let mut total: usize = cards.values().map(Card::bytes).sum();
+    if total <= cap {
+        return;
+    }
+    let mut unseen: Vec<&mut Card> = cards.values_mut().filter(|card| card.seen + 1 < frame && card.bytes() > 0).collect();
+    unseen.sort_by_key(|card| card.seen);
+    for card in unseen {
+        if total <= cap {
+            break;
+        }
+        total -= card.bytes();
+        card.preview = None;
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Part<'a> {
@@ -133,22 +166,34 @@ fn open_file(path: PathBuf) {
 impl App {
     pub(super) fn file_card(&mut self, ui: &mut Ui, item: &str, name: &str, path: &Path, busy: bool) {
         let key = (item.to_owned(), path.to_owned());
-        if !busy && self.shown_files.get(&key).is_some_and(|(early, _)| *early) {
+        if !busy && self.shown_files.get(&key).is_some_and(|card| card.early) {
             self.shown_files.remove(&key);
         }
-        if self.shown_files.len() >= CARDS_KEPT && !self.shown_files.contains_key(&key) {
-            self.shown_files.clear();
-        }
-        let (_, preview) = self.shown_files.entry(key).or_insert_with(|| {
+        let frame = ui.ctx().cumulative_frame_nr();
+        let load = |ctx: &egui::Context| {
             let path = path.to_owned();
-            (busy, ImagePreview::Loading(spawn_job(ui.ctx(), move || picture(&path))))
-        });
-        if let ImagePreview::Loading(job) = preview {
-            let loaded = job.lock().unwrap().take();
-            if let Some(image) = loaded {
-                *preview = ImagePreview::Ready(image.map(|image| ui.ctx().load_texture(name, image, egui::TextureOptions::LINEAR)));
+            ImagePreview::Loading(spawn_job(ctx, move || picture(&path)))
+        };
+        let shown = self.shown_files.entry(key).or_insert_with(|| Card { early: busy, preview: Some(load(ui.ctx())), height: CARD_HEIGHT, seen: frame });
+        let area = egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(ui.available_width().min(560.0), shown.height));
+        if ui.is_rect_visible(area) {
+            shown.seen = frame;
+            if shown.preview.is_none() {
+                shown.preview = Some(load(ui.ctx()));
             }
         }
+        let mut arrived = false;
+        if let Some(ImagePreview::Loading(job)) = &shown.preview {
+            let loaded = job.lock().unwrap().take();
+            if let Some(image) = loaded {
+                shown.preview = Some(ImagePreview::Ready(image.map(|image| ui.ctx().load_texture(name, image, egui::TextureOptions::LINEAR))));
+                arrived = true;
+            }
+        }
+        if arrived {
+            evict(&mut self.shown_files, frame, PREVIEW_BYTES);
+        }
+        let Some(shown) = self.shown_files.get_mut(&(item.to_owned(), path.to_owned())) else { return };
         let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
         let label = if name.is_empty() || name == file { file.to_string() } else { format!("{name} · {file}") };
         let label = label.as_str();
@@ -156,11 +201,14 @@ impl App {
         card(p().tint).show(ui, |ui| {
             ui.set_width(ui.available_width().min(560.0));
             let mut open = false;
-            match preview {
-                ImagePreview::Loading(_) => {
-                    ui.add_sized([ui.available_width(), 180.0], egui::Spinner::new().size(20.0));
+            match &shown.preview {
+                None => {
+                    ui.allocate_space(egui::vec2(ui.available_width(), shown.height));
                 }
-                ImagePreview::Ready(Some(texture)) => {
+                Some(ImagePreview::Loading(_)) => {
+                    ui.add_sized([ui.available_width(), shown.height], egui::Spinner::new().size(20.0));
+                }
+                Some(ImagePreview::Ready(Some(texture))) => {
                     let image = egui::Image::from_texture(egui::load::SizedTexture::from_handle(texture))
                         .fit_to_original_size(1.0)
                         .max_size(egui::vec2(ui.available_width(), 360.0))
@@ -169,8 +217,9 @@ impl App {
                     let response = ui.add(image);
                     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
                     open = response.clicked();
+                    shown.height = response.rect.height();
                 }
-                ImagePreview::Ready(None) => {
+                Some(ImagePreview::Ready(None)) => {
                     ui.label(RichText::new("No preview for this file").color(p().muted));
                 }
             }
@@ -192,6 +241,23 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_off_screen_give_their_memory_back_oldest_first() {
+        let ctx = egui::Context::default();
+        let card = |seen| {
+            let image = egui::ColorImage::filled([8, 8], egui::Color32::BLACK);
+            let texture = ctx.load_texture("t", image, egui::TextureOptions::LINEAR);
+            Card { early: false, preview: Some(ImagePreview::Ready(Some(texture))), height: 8.0, seen }
+        };
+        let mut cards = HashMap::from([("old", card(1)), ("newer", card(5)), ("shown", card(20))]);
+        let one = cards["old"].bytes();
+        evict(&mut cards, 20, 2 * one);
+        assert!(cards["old"].preview.is_none() && cards["newer"].preview.is_some() && cards["shown"].preview.is_some());
+        evict(&mut cards, 20, 0);
+        assert!(cards["newer"].preview.is_none() && cards["shown"].preview.is_some(), "what is on screen stays");
+        assert_eq!(cards["old"].height, 8.0);
+    }
 
     #[test]
     fn only_a_local_picture_or_page_alone_on_its_line_becomes_a_card() {
