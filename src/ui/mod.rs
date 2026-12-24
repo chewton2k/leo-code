@@ -995,7 +995,7 @@ impl eframe::App for App {
             let st = self.core.lock();
             (st.settings.theme.clone(), st.settings.background.clone(), st.settings.reduce_motion)
         };
-        crate::theme::follow_system(&ctx, &theme, sky::active(&background), reduce_motion);
+        crate::theme::follow_system(&ctx, &theme, reduce_motion);
         if self.thread.is_some() || self.composing {
             (self.compare, self.captain_form) = (None, None);
         }

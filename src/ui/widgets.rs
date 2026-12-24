@@ -516,14 +516,14 @@ mod tests {
     #[test]
     fn reduced_motion_disables_pulses_and_switches_back() {
         let ctx = egui::Context::default();
-        crate::theme::follow_system(&ctx, "system", false, true);
+        crate::theme::follow_system(&ctx, "system", true);
         assert_eq!(ctx.global_style().animation_time, 0.0);
         assert_eq!(breathe(&ctx), 1.0);
-        crate::theme::follow_system(&ctx, "system", false, false);
+        crate::theme::follow_system(&ctx, "system", false);
         assert!(ctx.global_style().animation_time > 0.0);
         let p0 = reveal(&ctx, Instant::now(), 150);
         assert!((0.0..=1.0).contains(&p0));
-        crate::theme::follow_system(&ctx, "system", false, true);
+        crate::theme::follow_system(&ctx, "system", true);
         assert_eq!(reveal(&ctx, Instant::now(), 150), 1.0);
     }
 

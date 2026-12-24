@@ -699,7 +699,6 @@ impl App {
     fn appearance_page(&mut self, ui: &mut Ui) {
         let saved = self.core.lock().settings.clone();
         let mut next = saved.clone();
-        let night = super::sky::active(&saved.background);
         section(ui, "Color scheme", |ui| {
             ui.add_space(14.0);
             ui.horizontal_wrapped(|ui| {
@@ -709,11 +708,11 @@ impl App {
                         if value == "system" {
                             let middle = rect.center().x;
                             let left = ui.painter().with_clip_rect(rect.with_max_x(middle).intersect(ui.clip_rect()));
-                            scheme_preview(&left, rect, crate::theme::palette(false, night));
+                            scheme_preview(&left, rect, crate::theme::palette(false));
                             let right = ui.painter().with_clip_rect(rect.with_min_x(middle).intersect(ui.clip_rect()));
-                            scheme_preview(&right, rect, crate::theme::palette(true, false));
+                            scheme_preview(&right, rect, crate::theme::palette(true));
                         } else {
-                            scheme_preview(ui.painter(), rect, crate::theme::palette(value == "light", night));
+                            scheme_preview(ui.painter(), rect, crate::theme::palette(value == "light"));
                         }
                     });
                     if response.clicked() {
@@ -728,7 +727,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(14.0, 14.0);
                 for (value, label) in super::sky::SCENES {
-                    let response = pick_card(ui, label, saved.background == value, egui::vec2(148.0, 84.0), |ui, rect| {
+                    let response = pick_card(ui, label, super::sky::scene(&saved.background) == value, egui::vec2(148.0, 84.0), |ui, rect| {
                         super::sky::thumbnail(ui, rect, value);
                     });
                     if response.clicked() {
@@ -737,7 +736,7 @@ impl App {
                 }
             });
             ui.add_space(10.0);
-            ui.label(RichText::new("A pixel sky behind threads, in dark mode").size(12.0).color(p().faint));
+            ui.label(RichText::new("A pixel sky behind threads").size(12.0).color(p().faint));
             ui.add_space(12.0);
         });
         section(ui, "Motion", |ui| {
