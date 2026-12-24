@@ -92,6 +92,7 @@ enum Cmd {
     Details,
     Waiting,
     Agents,
+    Prompt(bool),
 }
 
 fn subsequence(hay: &str, needle: &str) -> bool {
@@ -120,6 +121,8 @@ impl App {
             (Cmd::CodeEditor, "Open Code editor", ""),
             (Cmd::CodeWorkspace, "Open Code workspace (expanded)", ""),
             (Cmd::Details, "Toggle tool details and thinking", "⌃O"),
+            (Cmd::Prompt(true), "Previous message of yours", "⌥⌘↑"),
+            (Cmd::Prompt(false), "Next message of yours", "⌥⌘↓"),
             (Cmd::Terminal, "Toggle Terminal", "⌃`"),
             (Cmd::OpenProject, "Open project", "⌘O"),
             (Cmd::Settings, "Settings", "⌘,"),
@@ -165,6 +168,7 @@ impl App {
                 self.open_thread(project, id);
             }
             Cmd::NewThread => self.new_thread(),
+            Cmd::Prompt(back) => self.prompt_step = Some(back),
             Cmd::OpenProject => self.open_project(),
             Cmd::Settings => self.toggle_settings(),
             Cmd::Changes => self.toggle_changes(),

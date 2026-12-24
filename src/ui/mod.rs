@@ -52,6 +52,7 @@ pub(super) const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘B", "Toggle sidebar"),
     ("⌘F", "Filter threads and projects"),
     ("⇧⌘F", "Find in this thread"),
+    ("⌥⌘↑ / ⌥⌘↓", "Previous or next message of yours"),
     ("Ctrl+Tab", "Next thread"),
     ("Ctrl+Shift+Tab", "Previous thread"),
     ("⌘/", "Toggle shortcuts"),
@@ -182,6 +183,7 @@ pub struct App {
     child_lines: HashMap<String, thread::ChildLine>,
     /// ⇧⌘F: the open find-in-thread bar.
     find: Option<thread::Find>,
+    prompt_step: Option<bool>,
     /// Active or recently finished workers of the focused lead that edited the same files.
     overlaps: Vec<thread::Overlap>,
     shot_image: Option<Arc<egui::ColorImage>>,
@@ -339,6 +341,7 @@ impl App {
             transcript_loads: HashMap::new(),
             child_lines: HashMap::new(),
             find: None,
+            prompt_step: None,
             overlaps: Vec::new(),
             shot_image: None,
             shot_write: None,
@@ -612,6 +615,13 @@ impl App {
             } else {
                 self.sidebar_hidden = false;
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new(sidebar::FILTER_EDIT)));
+            }
+        }
+        if !self.show_settings && !self.page_open() {
+            for (key, back) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
+                if ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND | M::ALT, key))) {
+                    self.prompt_step = Some(back);
+                }
             }
         }
         if ctx.input_mut(|i| i.consume_key(M::CTRL | M::SHIFT, Key::Tab)) {

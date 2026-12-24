@@ -26,6 +26,18 @@ const FIND_JUMP: &str = "thread-find-jump";
 /// Temp data: (item id, time) of the match to flash.
 const FIND_HIT: &str = "thread-find-hit";
 const FIND_FLASH: f64 = 1.5;
+const HIGHLIGHT_CAP: usize = 20_000;
+const QUOTE_LINES: usize = 12;
+const PROMPT_SLACK: f32 = 24.0;
+
+fn quoted(text: &str) -> String {
+    let mut lines = text.trim().lines();
+    let mut out: Vec<String> = lines.by_ref().take(QUOTE_LINES).map(|line| format!("> {line}")).collect();
+    if lines.next().is_some() {
+        out.push("> …".into());
+    }
+    out.join("\n")
+}
 
 /// Positions in `texts` that contain `query`, ignoring case; none for an empty query.
 fn find_matches<'a>(texts: impl Iterator<Item = &'a str>, query: &str) -> Vec<usize> {
@@ -762,6 +774,8 @@ impl App {
         let flash = ui.data(|d| d.get_temp::<(String, f64)>(egui::Id::new(FIND_HIT)));
         let now = ui.input(|i| i.time);
         let mut landed = false;
+        let step = self.prompt_step.take();
+        let mut prompt: Option<&str> = None;
         // Hidden thinking is dropped first so it neither leaves a gap nor splits a run of tool calls.
         let shown: Vec<&Item> = t.items.iter().filter(|i| self.details || i.kind != Kind::Thinking).collect();
         for run in shown.chunk_by(|left, right| left.kind == Kind::Tool && right.kind == Kind::Tool) {
@@ -770,6 +784,13 @@ impl App {
             index += run.len();
             let estimate = rows.estimate(&item.id);
             let top = ui.cursor().min.y + skipped;
+            if item.kind == Kind::User && item.detail != crate::core::AUTO_DETAIL {
+                match step {
+                    Some(true) if top < view.top() - 4.0 => prompt = Some(&item.id),
+                    Some(false) if prompt.is_none() && top > view.top() + PROMPT_SLACK => prompt = Some(&item.id),
+                    _ => {}
+                }
+            }
             let target = jump.as_ref().is_some_and(|(id, _)| run.iter().any(|i| &i.id == id));
             if target {
                 // Rows above may still be estimates, so this repeats each frame until the row is drawn at the top.
@@ -882,12 +903,20 @@ impl App {
                         markdown(ui, &mut self.md, &item.id, &item.text, ink, hovered);
                     });
                     ui.data_mut(|d| d.insert_temp(rect_id, message.response.rect));
+                    let mut quote = false;
                     area_menu(ui, rect_id.with("menu"), message.response.rect, |ui| {
                         if ui.button("Copy message").clicked() {
                             ui.ctx().copy_text(item.text.clone());
                             ui.close();
                         }
+                        if ui.button("Quote in composer").clicked() {
+                            quote = true;
+                            ui.close();
+                        }
                     });
+                    if quote {
+                        self.quote(ui.ctx(), &item.text);
+                    }
                     if !item.text.lines().any(|line| line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~")) {
                         let area = egui::Rect::from_min_size(message.response.rect.min, egui::vec2(width, message.response.rect.height()));
                         copy_button(ui, &item.text, area, "Copy message", ui.make_persistent_id(("copied", &item.id)));
@@ -994,6 +1023,15 @@ impl App {
         rows.known = shown.len();
         ui.data_mut(|d| d.insert_temp(cache_id, rows));
         self.working_row(ui, t);
+        if let Some(id) = prompt {
+            ui.data_mut(|d| {
+                d.insert_temp(egui::Id::new(FIND_JUMP), (id.to_string(), 0u8));
+                d.insert_temp(egui::Id::new(FIND_HIT), (id.to_string(), now));
+            });
+            ui.ctx().request_repaint();
+        } else if step == Some(false) {
+            ui.scroll_to_cursor(Some(Align::BOTTOM));
+        }
     }
 
     /// Fork and undo for a person's message. Undo counts the files first and runs on a second click.
@@ -1082,6 +1120,16 @@ impl App {
     }
 
     /// Put a message back in the composer, ahead of anything the person is already typing.
+    fn quote(&mut self, ctx: &egui::Context, text: &str) {
+        let before = self.draft.trim_end();
+        let gap = if before.is_empty() { "" } else { "\n\n" };
+        self.draft = format!("{before}{gap}{}\n\n", quoted(text));
+        self.focus_composer = true;
+        if let Some(key) = self.draft_key() {
+            composer::cursor_to_end(ctx, composer::draft_id().with(key), &self.draft);
+        }
+    }
+
     fn recall(&mut self, text: &str) {
         self.draft = if self.draft.trim().is_empty() { text.to_string() } else { format!("{text}\n\n{}", self.draft) };
         self.focus_composer = true;
@@ -1596,7 +1644,7 @@ fn copy_button(ui: &mut Ui, text: &str, area: egui::Rect, label: &str, id: egui:
 
 enum MarkdownBlock<'a> {
     Text(&'a str),
-    Code(&'a str),
+    Code(&'a str, &'a str),
     Table(Vec<Vec<&'a str>>),
 }
 
@@ -1662,7 +1710,8 @@ fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
                     blocks.push(MarkdownBlock::Text(&text[rest..start]));
                 }
                 let code = &text[body..end];
-                blocks.push(MarkdownBlock::Code(code.strip_suffix("\r\n").or_else(|| code.strip_suffix('\n')).unwrap_or(code)));
+                let lang = trimmed.trim_start_matches(['`', '~']).split([' ', ',', '{', '\r', '\n']).find(|word| !word.is_empty()).unwrap_or_default();
+                blocks.push(MarkdownBlock::Code(lang, code.strip_suffix("\r\n").or_else(|| code.strip_suffix('\n')).unwrap_or(code)));
                 rest = lines.peek().map_or(text.len(), |&(start, _)| start);
             }
             continue;
@@ -1716,7 +1765,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                     egui_commonmark::CommonMarkViewer::new().show(ui, cache, &github_links(text));
                 });
             }
-            MarkdownBlock::Code(code) => {
+            MarkdownBlock::Code(lang, code) => {
                 let id = ui.make_persistent_id(("copy-code", index));
                 Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(9)
                     .inner_margin(Margin { left: 12, right: 6, top: 6, bottom: 6 }).show(ui, |ui| {
@@ -1726,7 +1775,14 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         ui.set_width((available - 36.0).max(0.0));
                         ui.set_min_height(28.0);
                         ui.add_space(5.0);
-                        ui.add(egui::Label::new(RichText::new(code).font(mono(egui::TextStyle::Monospace.resolve(ui.style()).size)).color(p().text)).selectable(true).wrap());
+                        let font = mono(egui::TextStyle::Monospace.resolve(ui.style()).size);
+                        let lang = super::syntax::detect(lang);
+                        let text = if lang == super::syntax::Lang::Plain || code.len() > HIGHLIGHT_CAP {
+                            egui::WidgetText::from(RichText::new(code).font(font).color(p().text))
+                        } else {
+                            super::syntax::highlight_job(code, lang, font, ui.available_width(), &[], 0).into()
+                        };
+                        ui.add(egui::Label::new(text).selectable(true).wrap());
                         let area = egui::Rect::from_min_size(start, egui::vec2(available, ui.min_rect().height()));
                         copy_button(ui, code, area, "Copy code", id);
                         ui.set_width(available);
@@ -2190,7 +2246,7 @@ mod tests {
         let second = "| Only |\n| --- |\nText row\n";
         let text = format!("{code}{first}\nBetween\n\n{second}\nAfter");
         let blocks = markdown_blocks(&text);
-        let [MarkdownBlock::Text(before), MarkdownBlock::Code(body), MarkdownBlock::Table(first), MarkdownBlock::Text(between),
+        let [MarkdownBlock::Text(before), MarkdownBlock::Code(_, body), MarkdownBlock::Table(first), MarkdownBlock::Text(between),
             MarkdownBlock::Table(second), MarkdownBlock::Text(after)] = blocks.as_slice() else {
             panic!("expected alternating text and tables");
         };
@@ -2402,6 +2458,48 @@ mod tests {
             samples.sort_unstable();
             eprintln!("{count} messages median {} us p95 {} us", samples[24], samples[47]);
         }
+    }
+
+    #[test]
+    fn prompt_steps_walk_between_your_messages() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let mut thread = app.core.lock().thread(&id).unwrap().clone();
+        let reply = "A long reply line.\n\n".repeat(40);
+        for n in 0..3 {
+            thread.items.push(Item::new(Kind::User, format!("ask {n}")));
+            thread.items.push(Item::new(Kind::Assistant, reply.clone()));
+        }
+        let asks: Vec<String> = thread.items.iter().filter(|i| i.kind == Kind::User).map(|i| i.id.clone()).collect();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let step = |app: &mut App, back: Option<bool>| {
+            app.prompt_step = back;
+            for _ in 0..20 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| app.transcript(ui, &thread));
+                });
+            }
+            ctx.data(|d| d.get_temp::<(String, f64)>(egui::Id::new(FIND_HIT))).map(|(id, _)| id)
+        };
+        assert_eq!(step(&mut app, None), None);
+        assert_eq!(step(&mut app, Some(true)).as_ref(), Some(&asks[2]));
+        assert_eq!(step(&mut app, Some(true)).as_ref(), Some(&asks[1]));
+        assert_eq!(step(&mut app, Some(true)).as_ref(), Some(&asks[0]));
+        assert_eq!(step(&mut app, Some(false)).as_ref(), Some(&asks[1]));
+    }
+
+    #[test]
+    fn a_quote_keeps_the_first_lines_and_says_when_it_stops() {
+        assert_eq!(quoted("  one\ntwo\n"), "> one\n> two");
+        let long = quoted(&"line\n".repeat(30));
+        assert_eq!(long.lines().count(), QUOTE_LINES + 1);
+        assert!(long.ends_with("> …"));
     }
 
     #[test]
