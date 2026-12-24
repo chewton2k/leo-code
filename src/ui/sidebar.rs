@@ -260,9 +260,10 @@ impl App {
                         (b + 1, w + usize::from(t.status == Status::WaitingApproval))
                     })
                 };
-                let agents = row(ui, "Agents", self.show_agents, 0.0, |ui| {
+                let on_agents = self.show_agents && !self.history;
+                let agents = row(ui, "Agents", on_agents, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(if live_agents > 0 { p().agent } else { p().faint })));
-                    ui.label(RichText::new("Agents").color(if self.show_agents { p().text } else { p().muted }));
+                    ui.label(RichText::new("Agents").color(if on_agents { p().text } else { p().muted }));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         keycap(ui, "⇧⌘A");
                         if live_agents > 0 {
@@ -275,6 +276,16 @@ impl App {
                 if agents.clicked() {
                     self.toggle_agents();
                 }
+                let on_history = self.show_agents && self.history;
+                let history = row(ui, "History", on_history, 0.0, |ui| {
+                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::CLOCK_COUNTER_CLOCKWISE).color(p().faint)));
+                    ui.label(RichText::new("History").color(if on_history { p().text } else { p().muted }));
+                });
+                self.hot.insert("history", history.rect);
+                if history.clicked() {
+                    self.toggle_overview(true);
+                }
+                ui.add_space(4.0);
                 let filter_id = egui::Id::new(FILTER);
                 let rename_id = egui::Id::new(RENAME);
                 let delete_id = egui::Id::new(DELETE);
@@ -551,7 +562,7 @@ impl App {
         }
         if leads.is_empty() {
             let empty_msg = if archived_leads > 0 && !filtering {
-                format!("No active threads · search for {archived_leads} archived")
+                format!("No active threads · {archived_leads} in History")
             } else {
                 "No threads yet".to_string()
             };

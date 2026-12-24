@@ -17,9 +17,11 @@ mod changes;
 mod compare;
 mod composer;
 mod details;
+mod history;
 mod import;
 mod media;
 mod palette;
+mod picker;
 mod sections;
 mod settings;
 mod sidebar;
@@ -135,6 +137,7 @@ pub struct App {
     model: String,
     effort: String,
     show_agents: bool,
+    history: bool,
     show_settings: bool,
     settings_tab: usize,
     settings_search: String,
@@ -308,6 +311,7 @@ impl App {
             model: settings.model.clone(),
             effort: settings.effort.clone(),
             show_agents: false,
+            history: false,
             show_settings: false,
             settings_tab: 0,
             settings_search: String::new(),

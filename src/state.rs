@@ -664,6 +664,7 @@ pub struct Settings {
     pub autonomous: bool,
     /// Named worker presets for `leo.delegate({profile})`.
     pub profiles: Vec<Profile>,
+    pub favorite_models: Vec<String>,
 }
 
 /// A reusable worker: unset fields leave the delegation's own choice.
@@ -730,6 +731,7 @@ impl Default for Settings {
             computer_use: false,
             max_procs: 10,
             autonomous: true,
+            favorite_models: Vec::new(),
             profiles: vec![],
         }
     }

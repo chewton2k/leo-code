@@ -1116,7 +1116,7 @@ impl App {
                             .id(find_id)
                             .hint_text("Find in file…")
                             .background_color(p().tint)
-                            .margin(Margin::symmetric(8, 4))
+                            .margin(Margin::symmetric(10, 6))
                             .desired_width((ui.available_width() - 120.0).clamp(80.0, 260.0)),
                     );
                     if self.editor.find_focus {
@@ -2285,7 +2285,7 @@ pub(super) fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id, comment
                             egui::TextEdit::singleline(&mut d.note)
                                 .hint_text(RichText::new("Comment · Enter adds, Esc cancels").color(p().muted))
                                 .desired_width(f32::INFINITY)
-                                .margin(Margin::symmetric(8, 4)),
+                                .margin(Margin::symmetric(10, 8)),
                         );
                         if std::mem::take(&mut d.fresh) {
                             edit.request_focus();
