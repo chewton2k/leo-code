@@ -1577,6 +1577,7 @@ fn run_with(
     let coordination = core.mcp.get().map_or_else(Arc::default, |e| e.coordination.clone());
     let return_cap = Rc::new(Cell::new(RETURN_CAP));
     let collapsed = Rc::new(Cell::new(false));
+    let owed: Rc<std::cell::RefCell<Option<String>>> = Rc::default();
     let turn = core.lock().thread(thread).map(|t| t.turn);
     ctx.with(|ctx| {
         let g = ctx.globals();
@@ -1750,10 +1751,13 @@ fn run_with(
             })),
         )?;
         let (c, t) = (core.clone(), thread.to_string());
-        let cap = return_cap.clone();
+        let (cap, owed) = (return_cap.clone(), owed.clone());
         g.set("__memory", host(Box::new(move |v| {
             let value = memory_call(&c, &t, &v)?;
             if matches!(v["op"].as_str(), Some("note" | "summarize" | "zoom" | "recall" | "log")) {
+                if matches!(v["op"].as_str(), Some("note" | "summarize")) {
+                    owed.replace(summary_request(&value["summarize"]));
+                }
                 cap.set(cap.get().max(value.to_string().len()));
             }
             Ok(value)
@@ -1791,7 +1795,13 @@ fn run_with(
         }
         Err(e) => return Err(cap_return(if printed.is_empty() { e } else { format!("{printed}\n{e}") }) + note),
     };
-    Ok((if text.len() <= return_cap.get() { text } else { cap_return(text) }) + note)
+    Ok((if text.len() <= return_cap.get() { text } else { cap_return(text) }) + note + &owed.take().unwrap_or_default())
+}
+
+fn summary_request(due: &Value) -> Option<String> {
+    let span = due["span"].as_str()?;
+    let lines = due["lines"].as_array()?.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+    Some(format!("\n\nYour memory needs a summary before anything else. Call leo.memory.summarize('{span}', one line covering these):\n{lines}"))
 }
 
 const PRELUDE: &str = r#"
@@ -2882,10 +2892,12 @@ mod tests {
         let (c, d) = core();
         let captain = c.new_captain("", Provider::Claude, "default", None, Captain { name: "Pinch".into(), ..Default::default() });
         let out = run(&c, &captain, "let due; for (let i = 1; i <= 64; i++) due = leo.memory.note('note ' + i + (i == 3 ? ' ship on friday' : '')).summarize; return due.span").unwrap();
-        assert_eq!(out, "1-8", "the oldest smallest span is asked for first");
+        assert!(out.starts_with("1-8\n\nYour memory needs a summary") && out.matches("needs a summary").count() == 1, "{out}");
+        let unread = run(&c, &captain, "leo.memory.summarize('1-8', 'redone')").unwrap();
+        assert!(unread.contains("summarize('9-16'") && unread.contains("#9 note 9"), "a script that returns nothing is still asked: {unread}");
         assert!(run(&c, &captain, "return leo.memory.summarize('1-16', 'too soon')").is_ok());
         let out = run(&c, &captain, "let due = leo.memory.log().summarize; const asked = []; while (due) { asked.push(due.span); due = leo.memory.summarize(due.span, 'about ' + due.span).summarize; } return asked.join(' ')").unwrap();
-        assert_eq!(out, "1-8 9-16 17-24 25-32 33-40 41-48 49-56 57-64 17-32 33-48 49-64 1-32 33-64 1-64");
+        assert_eq!(out, "9-16 17-24 25-32 33-40 41-48 49-56 57-64 17-32 33-48 49-64 1-32 33-64 1-64");
         let view = c.memory.journal_view(&c.store, &captain).unwrap();
         let lines: Vec<&str> = view.lines().collect();
         assert_eq!(&lines[..2], ["#1-32: about 1-32", "#33-48: about 33-48"]);
