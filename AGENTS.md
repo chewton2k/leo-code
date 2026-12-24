@@ -20,6 +20,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `tailnet/` | Go helper that joins the tailnet with `tsnet` when the Tailscale app is not running |
 | `src/state.rs` | `State`, `Thread`, `Item`, `Kind` — the UI/core contract |
 | `src/core.rs` | `Core`: state mutex + condvar, send/stop/cancel/answer, process spawn and sweep |
+| `src/core/provider.rs` | what differs by provider: send, steer, answer, interrupt, ending processes, reset times, the model a task moves to |
 | `src/compact.rs` | built-in Bash output compaction and the hidden hook modes that run it |
 | `src/claude.rs` | `claude -p` stream-json adapter, one process per active thread, idle reap, `--resume` |
 | `src/codex.rs` | one shared `codex app-server` (JSON-RPC stdio) for all Codex threads |
