@@ -350,8 +350,36 @@ pub fn add_worktree(repo: &str, name: &str) -> Result<(String, String), String> 
     Ok((path, branch))
 }
 
-/// Marks, inside a worktree's Git folder, that it has its local files and setup.
+/// Holds, inside a worktree's Git folder, the setup command it was last set up with.
 pub(crate) const SET_UP: &str = "leo-setup";
+/// Lists, inside a worktree's Git folder, the local files leo copied into it.
+const COPIED: &str = "leo-copied";
+
+/// Where the project folder sits inside one of its worktrees: a project can be a subfolder of its repository.
+pub(crate) fn in_worktree(repo: &str, worktree: &Path) -> Result<PathBuf, String> {
+    let prefix = git(repo, &["rev-parse", "--show-prefix"])?;
+    Ok(match prefix.trim_end_matches(['\n', '/']) {
+        "" => worktree.to_path_buf(),
+        sub => worktree.join(sub),
+    })
+}
+
+/// Size and modification time, so a copy leo made can be told from one edited since.
+fn stamp(file: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(file).ok()?;
+    let at = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{} {}", meta.len(), at.as_nanos()))
+}
+
+/// Whether every ignored file in the worktree is an untouched copy leo made, so nothing is lost by removing it.
+fn only_copies(git_dir: &Path, worktree: &Path, ignored: &str) -> bool {
+    let copies = std::fs::read_to_string(git_dir.join(COPIED)).unwrap_or_default();
+    ignored.split_terminator('\0').all(|path| {
+        stamp(&worktree.join(path)).is_some_and(|now| {
+            copies.split_terminator('\0').any(|line| line.strip_suffix(path).and_then(|l| l.strip_suffix(' ')) == Some(now.as_str()))
+        })
+    })
+}
 
 /// Copy the local files a fresh worktree lacks: ignored `.env` files, or the ignored files `.worktreeinclude` lists.
 pub(crate) fn copy_ignored(repo: &str, worktree: &str) -> Result<(), String> {
@@ -363,7 +391,7 @@ pub(crate) fn copy_ignored(repo: &str, worktree: &str) -> Result<(), String> {
     let source = Path::new(repo);
     let ignored = list(source, &["--ignored", "--exclude-standard", "--directory"])?;
     let wanted: Vec<String> = if source.join(".worktreeinclude").is_file() {
-        list(source, &["--ignored", "--exclude-from=.worktreeinclude"])?
+        list(source, &["--ignored", "--exclude-per-directory=.worktreeinclude"])?
             .into_iter()
             .filter(|path| ignored.iter().any(|i| path == i || (i.ends_with('/') && path.starts_with(i.as_str()))))
             .collect()
@@ -371,8 +399,7 @@ pub(crate) fn copy_ignored(repo: &str, worktree: &str) -> Result<(), String> {
         ignored.into_iter().filter(|path| path.rsplit('/').next().is_some_and(|name| name == ".env" || name.starts_with(".env."))).collect()
     };
     let root = Path::new(worktree).canonicalize().map_err(|e| format!("worktree path: {e}"))?;
-    let prefix = git(repo, &["rev-parse", "--show-prefix"])?;
-    let target = root.join(prefix.trim_end_matches('\n'));
+    let target = in_worktree(repo, &root)?;
     let (mut copied, mut failed) = (Vec::new(), None);
     for path in wanted.iter().filter(|path| !path.starts_with(".leo/")) {
         let (from, to) = (source.join(path), target.join(path));
@@ -387,12 +414,25 @@ pub(crate) fn copy_ignored(repo: &str, worktree: &str) -> Result<(), String> {
             Err(e) => failed = Some(format!("{path}: {e}")),
         }
     }
-    // The worktree's own commit may not ignore a file the project folder does; Git must never pick one up.
     if !copied.is_empty() {
+        // The worktree's own commit may not ignore a file the project folder does; Git must never pick one up.
         let seen = list(&target, &["--exclude-standard"]).unwrap_or_else(|_| copied.clone());
-        for path in copied.iter().filter(|path| seen.contains(path)) {
+        let (exposed, kept): (Vec<_>, Vec<_>) = copied.into_iter().partition(|path| seen.contains(path));
+        for path in &exposed {
             let _ = std::fs::remove_file(target.join(path));
         }
+        if !exposed.is_empty() {
+            failed = Some(format!("{}: the last commit does not ignore it. Commit your .gitignore", exposed.join(", ")));
+        }
+        let record = worktree_git_dir(repo, worktree)?.join(COPIED);
+        let mut copies = std::fs::read_to_string(&record).unwrap_or_default();
+        for path in &kept {
+            let file = target.join(path);
+            if let (Some(now), Some(relative)) = (stamp(&file), file.strip_prefix(&root).ok().and_then(Path::to_str)) {
+                copies.push_str(&format!("{now} {relative}\0"));
+            }
+        }
+        std::fs::write(record, copies).map_err(|e| format!("could not record the copies: {e}"))?;
     }
     failed.map_or(Ok(()), Err)
 }
@@ -421,7 +461,7 @@ pub(crate) fn clean_worktree_head(repo: &str, path: &str) -> Option<String> {
     let read = |args: &[&str]| git_timed_at(path, args, READ_TIMEOUT, Some(&dir), None).ok();
     if read(&["symbolic-ref", "--short", "HEAD"])?.trim_end() != branch
         || worktree_counts(repo, path).ok()? != (0, 0)
-        || !read(&["ls-files", "--others", "--ignored", "--exclude-standard"])?.is_empty()
+        || !only_copies(&dir, Path::new(path), &read(&["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?)
         || read(&["ls-files", "-v"])?.lines().any(|line| !line.starts_with("H "))
     {
         return None;
@@ -1131,7 +1171,7 @@ mod tests {
             std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
             std::fs::write(dir.join(name), text).unwrap();
         };
-        write(".gitignore", ".env*\n!.env.example\nlocal/\nnode_modules/\n");
+        write(".gitignore", ".env*\n!.env.example\nlocal/\ncfg/\nnode_modules/\n");
         write(".env.example", "tracked");
         write("app/main.txt", "x");
         git(root, &["add", "."]).unwrap();
@@ -1158,6 +1198,17 @@ mod tests {
         assert_eq!(read(&listed, ".env"), None);
         assert_eq!(read(&listed, "app/main.txt").as_deref(), Some("x"));
         assert_eq!(worktree_counts(root, &listed), Ok((0, 0)));
+        assert!(clean_worktree_head(root, &listed).is_some());
+        std::fs::write(Path::new(&listed).join("local/dev.json"), "edited").unwrap();
+        assert!(clean_worktree_head(root, &listed).is_none());
+
+        write("app/.worktreeinclude", "/cfg/\n");
+        write("app/cfg/dev.json", "sub");
+        let app = dir.join("app");
+        let (sub, _) = add_worktree(app.to_str().unwrap(), "elk-3").unwrap();
+        copy_ignored(app.to_str().unwrap(), &sub).unwrap();
+        assert_eq!(read(&sub, "app/cfg/dev.json").as_deref(), Some("sub"));
+        assert!(clean_worktree_head(app.to_str().unwrap(), &sub).is_some());
     }
 
     #[test]

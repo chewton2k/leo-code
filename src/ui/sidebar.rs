@@ -97,7 +97,7 @@ impl App {
         let modal = egui::Modal::new(id).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.label("New worktrees get your .env files, then run this command:");
-            let edit = ui.add(egui::TextEdit::singleline(&mut command).font(mono(12.5)).hint_text("npm install").desired_width(f32::INFINITY));
+            let edit = ui.add(egui::TextEdit::singleline(&mut command).font(mono(12.5)).hint_text("npm ci").desired_width(f32::INFINITY));
             let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.memory(|memory| memory.focused().is_none()) {
                 edit.request_focus();
