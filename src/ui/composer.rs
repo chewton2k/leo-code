@@ -107,17 +107,28 @@ pub(super) enum ImagePreview {
     Ready(Option<egui::TextureHandle>),
 }
 
+const FILE_CAP: u64 = 50 * 1024 * 1024;
+
 pub(super) fn decode_preview(path: &Path, max: u32) -> Option<egui::ColorImage> {
     static DECODING: Mutex<()> = Mutex::new(());
     let _decoding = DECODING.lock().ok()?;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).ok()?, FILE_CAP + 1), &mut bytes).ok()?;
+    if bytes.len() as u64 > FILE_CAP {
+        return None;
+    }
     // shortcut: GIF and WebP use system Preview until inline decoding is needed.
-    let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(12_000);
     limits.max_image_height = Some(12_000);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode().ok()?.thumbnail(max, max).to_rgba8();
+    let image = reader.decode().ok()?;
+    let image = if image.width() > max || image.height() > max { image.thumbnail(max, max) } else { image }.to_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw()))
 }
 

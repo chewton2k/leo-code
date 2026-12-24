@@ -130,7 +130,7 @@ pub struct App {
     /// Large pastes shown as chips in the draft, chip text to full text; expanded on send.
     pastes: HashMap<String, String>,
     image_previews: HashMap<PathBuf, composer::ImagePreview>,
-    shown_files: HashMap<(String, PathBuf), composer::ImagePreview>,
+    shown_files: HashMap<(String, PathBuf), (bool, composer::ImagePreview)>,
     provider: Provider,
     model: String,
     effort: String,

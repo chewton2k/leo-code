@@ -3,7 +3,10 @@ use super::*;
 use eframe::egui::{RichText, Sense, Ui};
 use std::path::{Path, PathBuf};
 
-const PICTURE_MAX: u32 = 1280;
+const PICTURE_MAX: u32 = 1120;
+const PAGE_CAP: u64 = 5 * 1024 * 1024;
+const CARDS_PER_REPLY: usize = 8;
+const CARDS_KEPT: usize = 48;
 const THUMBNAIL_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, PartialEq)]
@@ -12,14 +15,14 @@ pub(super) enum Part<'a> {
     File { name: &'a str, target: &'a str },
 }
 
-pub(super) fn parts(text: &str) -> Vec<Part<'_>> {
-    let mut parts = Vec::new();
+pub(super) fn parts(text: &str, live: bool) -> Vec<Part<'_>> {
+    let (mut parts, mut cards) = (Vec::new(), 0);
     let (mut at, mut rest, mut fence) = (0, 0, None);
     for line in text.split_inclusive('\n') {
         let start = at;
         at += line.len();
         let fenced = fence.is_some();
-        if thread::code_fence(line, &mut fence) || fenced {
+        if thread::code_fence(line, &mut fence) || fenced || cards == CARDS_PER_REPLY || (live && !line.ends_with('\n')) {
             continue;
         }
         let Some(file) = file_line(line) else { continue };
@@ -27,6 +30,7 @@ pub(super) fn parts(text: &str) -> Vec<Part<'_>> {
             parts.push(Part::Text(&text[rest..start]));
         }
         parts.push(file);
+        cards += 1;
         rest = at;
     }
     if !text[rest..].trim().is_empty() {
@@ -66,13 +70,18 @@ pub(super) fn resolve(target: &str, cwd: &str) -> PathBuf {
 fn openable(path: &Path) -> Option<(PathBuf, bool)> {
     let real = path.canonicalize().ok().filter(|real| real.is_file())?;
     let page = is_page(&real)?;
-    Some((real, page))
+    (is_page(path) == Some(page)).then_some((real, page))
 }
 
 fn picture(path: &Path) -> Option<egui::ColorImage> {
     let (real, page) = openable(path)?;
     if !page {
         return decode_preview(&real, PICTURE_MAX);
+    }
+    static DRAWING: Mutex<()> = Mutex::new(());
+    let _drawing = DRAWING.lock().ok()?;
+    if real.metadata().ok()?.len() > PAGE_CAP {
+        return None;
     }
     let out = std::env::temp_dir().join(format!("leo-thumb-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&out).ok()?;
@@ -114,15 +123,25 @@ fn open_file(path: PathBuf) {
         if !page {
             open.args(["-a", "Preview"]);
         }
+        if page {
+            open.arg("-a").arg(crate::mac::default_browser().unwrap_or_else(|| "Safari".into()));
+        }
         let _ = open.arg(real).status();
     });
 }
 
 impl App {
-    pub(super) fn file_card(&mut self, ui: &mut Ui, item: &str, name: &str, path: &Path) {
-        let preview = self.shown_files.entry((item.to_owned(), path.to_owned())).or_insert_with(|| {
+    pub(super) fn file_card(&mut self, ui: &mut Ui, item: &str, name: &str, path: &Path, busy: bool) {
+        let key = (item.to_owned(), path.to_owned());
+        if !busy && self.shown_files.get(&key).is_some_and(|(early, _)| *early) {
+            self.shown_files.remove(&key);
+        }
+        if self.shown_files.len() >= CARDS_KEPT && !self.shown_files.contains_key(&key) {
+            self.shown_files.clear();
+        }
+        let (_, preview) = self.shown_files.entry(key).or_insert_with(|| {
             let path = path.to_owned();
-            ImagePreview::Loading(spawn_job(ui.ctx(), move || picture(&path)))
+            (busy, ImagePreview::Loading(spawn_job(ui.ctx(), move || picture(&path))))
         });
         if let ImagePreview::Loading(job) = preview {
             let loaded = job.lock().unwrap().take();
@@ -131,7 +150,8 @@ impl App {
             }
         }
         let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-        let label = if name.is_empty() { file.as_ref() } else { name };
+        let label = if name.is_empty() || name == file { file.to_string() } else { format!("{name} · {file}") };
+        let label = label.as_str();
         let action = if is_page(path) == Some(true) { "Open in browser" } else { "Open in Preview" };
         card(p().tint).show(ui, |ui| {
             ui.set_width(ui.available_width().min(560.0));
@@ -142,6 +162,7 @@ impl App {
                 }
                 ImagePreview::Ready(Some(texture)) => {
                     let image = egui::Image::from_texture(egui::load::SizedTexture::from_handle(texture))
+                        .fit_to_original_size(1.0)
                         .max_size(egui::vec2(ui.available_width(), 360.0))
                         .corner_radius(8)
                         .sense(Sense::click());
@@ -175,15 +196,19 @@ mod tests {
     #[test]
     fn only_a_local_picture_or_page_alone_on_its_line_becomes_a_card() {
         let text = "Before\n![home](/tmp/a.png)\n[mockup](<file:///tmp/my page.html>)\nAfter [inline](/tmp/b.png)\n```\n![code](/tmp/c.png)\n```\n";
-        let found = parts(text);
+        let found = parts(text, false);
         assert_eq!(found[0], Part::Text("Before\n"));
         assert_eq!(found[1], Part::File { name: "home", target: "/tmp/a.png" });
         assert_eq!(found[2], Part::File { name: "mockup", target: "/tmp/my page.html" });
         assert!(matches!(found[3], Part::Text(rest) if rest.contains("inline") && rest.contains("code")));
         assert_eq!(found.len(), 4);
         for line in ["![web](https://example.com/a.png)", "[source](src/main.rs)", "[a](x.png) and [b](y.png)", "    ![indented](/tmp/a.png)", "- [ ] task"] {
-            assert_eq!(parts(line), [Part::Text(line)], "{line}");
+            assert_eq!(parts(line, false), [Part::Text(line)], "{line}");
         }
+        assert_eq!(parts("![a](/tmp/a.png)", true), [Part::Text("![a](/tmp/a.png)")], "still arriving");
+        assert_eq!(parts("![a](/tmp/a.png)\nmore", true)[0], Part::File { name: "a", target: "/tmp/a.png" });
+        let many = "![a](/tmp/a.png)\n".repeat(30);
+        assert_eq!(parts(&many, false).iter().filter(|p| matches!(p, Part::File { .. })).count(), CARDS_PER_REPLY);
         assert_eq!(resolve("shots/a%20b.png", "/work"), Path::new("/work/shots/a b.png"));
         assert_eq!(resolve("/abs.png", "/work"), Path::new("/abs.png"));
     }
@@ -200,5 +225,8 @@ mod tests {
         std::fs::remove_file(&page).unwrap();
         std::fs::write(&page, "<p>hi</p>").unwrap();
         assert!(openable(&page).is_some_and(|(_, page)| page));
+        let shot = dir.0.join("shot.png");
+        std::os::unix::fs::symlink(&page, &shot).unwrap();
+        assert_eq!(openable(&shot), None, "a picture that is really a page");
     }
 }
