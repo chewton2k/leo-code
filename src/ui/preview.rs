@@ -30,6 +30,12 @@ pub(super) fn target(input: &str, folder: Option<&Path>) -> Option<Target> {
     {
         return Some(Target::Url(format!("http://localhost:{port}")));
     }
+    let every = ["0.0.0.0", "[::]"]
+        .iter()
+        .find_map(|host| input.strip_prefix(host).filter(|rest| rest.is_empty() || rest.starts_with([':', '/'])));
+    if let Some(rest) = every {
+        return Some(Target::Url(format!("http://localhost{rest}")));
+    }
     let path = input.strip_prefix("file://").unwrap_or(input);
     let absolute = path.starts_with('/') || path.starts_with("~/");
     let relative_page = media::is_page(Path::new(path)) == Some(true) && !path.split_once('/').is_some_and(|(host, _)| host.trim_start_matches('.').contains('.'));
@@ -46,6 +52,7 @@ pub(super) struct Preview {
     note: Option<String>,
     spot: Option<egui::Rect>,
     view: Option<WebView>,
+    typing_in_page: bool,
 }
 
 impl Preview {
@@ -69,15 +76,17 @@ impl Preview {
     }
 
     pub(super) fn settle(&mut self, ctx: &egui::Context) {
-        let Some(spot) = self.spot.filter(|spot| !covered(ctx, *spot)) else {
+        let Some(spot) = self.spot else {
+            self.view = None;
+            return;
+        };
+        if covered(ctx, spot) {
             if let Some(view) = &mut self.view {
                 view.hide();
             }
-            if self.spot.is_some() {
-                ctx.request_repaint_after(Duration::from_millis(100));
-            }
+            ctx.request_repaint_after(Duration::from_millis(100));
             return;
-        };
+        }
         if self.view.is_none() {
             self.view = match &self.target {
                 Some(Target::Url(url)) => WebView::url(url),
@@ -92,6 +101,15 @@ impl Preview {
         };
         let zoom = ctx.zoom_factor();
         view.place([spot.min.x, spot.min.y, spot.width(), spot.height()].map(|side| side * zoom));
+        let focused = view.focused();
+        let wanted_elsewhere = focused && self.typing_in_page && ctx.egui_wants_keyboard_input();
+        if wanted_elsewhere {
+            view.release_focus();
+        } else if focused && !self.typing_in_page {
+            ctx.memory_mut(|memory| memory.stop_text_input());
+            ctx.request_repaint();
+        }
+        self.typing_in_page = focused && !wanted_elsewhere;
         if view.loading() {
             ctx.request_repaint_after(Duration::from_millis(200));
         } else if view.failed() {
@@ -190,6 +208,8 @@ mod tests {
         for (input, expected) in [
             (" localhost:3000 ", url("http://localhost:3000")),
             ("127.0.0.1:8080/a", url("http://127.0.0.1:8080/a")),
+            ("0.0.0.0:3000", url("http://localhost:3000")),
+            ("[::]:8000/a", url("http://localhost:8000/a")),
             (":5173", url("http://localhost:5173")),
             ("http://example.com", url("http://example.com")),
             ("example.com", url("https://example.com")),
@@ -207,6 +227,24 @@ mod tests {
         ] {
             assert_eq!(target(input, folder), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn a_floating_layer_over_the_page_covers_it() {
+        let spot = egui::Rect::from_min_size(egui::pos2(400.0, 100.0), egui::vec2(200.0, 200.0));
+        let covered_by = |id: &str, at: egui::Pos2| {
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                egui::Area::new(egui::Id::new(id)).fixed_pos(at).show(ui.ctx(), |ui| {
+                    ui.label("over");
+                });
+            });
+            covered(&ctx, spot)
+        };
+        assert!(covered_by("menu", egui::pos2(450.0, 150.0)));
+        assert!(!covered_by("menu", egui::pos2(10.0, 10.0)));
+        assert!(!covered_by("changes-overlay", egui::pos2(450.0, 150.0)));
     }
 
     #[test]

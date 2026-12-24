@@ -1117,6 +1117,8 @@ impl eframe::App for App {
         }
         if self.first_frame {
             self.first_frame = false;
+            let click_ctx = ctx.clone();
+            crate::mac::watch_clicks(move || click_ctx.request_repaint_after(Duration::from_millis(50)));
             let paste_ctx = ctx.clone();
             let data_dir = crate::store::Store::default_dir();
             crate::mac::watch_paste(move |pasted| {

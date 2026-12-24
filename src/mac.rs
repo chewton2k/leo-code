@@ -87,6 +87,19 @@ mod imp {
         });
     }
 
+    pub fn watch_clicks(on: impl Fn() + 'static) {
+        use objc2_app_kit::{NSEvent, NSEventMask};
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        let Some(_mtm) = MainThreadMarker::new() else { return };
+        INSTALL.call_once(|| {
+            let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+                on();
+                event.as_ptr()
+            });
+            std::mem::forget(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &handler) });
+        });
+    }
+
     /// Move the traffic lights into leo's 52px top bar, as leo notes does (Tauri's
     /// traffic_light_position): grow the title bar container, then place the three buttons.
     pub fn place_traffic_lights(x: f64, y: f64) {
@@ -151,8 +164,38 @@ mod imp {
         }
     }
 
+    objc2::declare_class!(
+        struct PreviewGuard;
+
+        unsafe impl ClassType for PreviewGuard {
+            type Super = objc2_foundation::NSObject;
+            type Mutability = objc2::mutability::MainThreadOnly;
+            const NAME: &'static str = "LeoPreviewGuard";
+        }
+
+        impl DeclaredClass for PreviewGuard {}
+
+        unsafe impl objc2_foundation::NSObjectProtocol for PreviewGuard {}
+
+        unsafe impl objc2_web_kit::WKNavigationDelegate for PreviewGuard {
+            #[method(webView:decidePolicyForNavigationAction:decisionHandler:)]
+            unsafe fn decide(
+                &self,
+                _view: &objc2_web_kit::WKWebView,
+                action: &objc2_web_kit::WKNavigationAction,
+                answer: &block2::Block<dyn Fn(objc2_web_kit::WKNavigationActionPolicy)>,
+            ) {
+                use objc2_web_kit::WKNavigationActionPolicy as Policy;
+                let scheme = unsafe { action.request().URL().and_then(|url| url.scheme()) };
+                let web = scheme.is_some_and(|scheme| super::stays_in_the_page(&scheme.to_string()));
+                answer.call((if web { Policy::Allow } else { Policy::Cancel },));
+            }
+        }
+    );
+
     pub struct WebView {
         view: objc2::rc::Retained<objc2_web_kit::WKWebView>,
+        _guard: objc2::rc::Retained<PreviewGuard>,
         shown: bool,
     }
 
@@ -177,14 +220,30 @@ mod imp {
             let mtm = MainThreadMarker::new()?;
             let window = unsafe { NSApplication::sharedApplication(mtm).windows().firstObject() }?;
             let content = window.contentView()?;
+            let guard = mtm.alloc::<PreviewGuard>().set_ivars(());
+            let guard: objc2::rc::Retained<PreviewGuard> = unsafe { objc2::msg_send_id![super(guard), init] };
             let view = unsafe {
                 let configuration = WKWebViewConfiguration::new();
                 configuration.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore());
                 WKWebView::initWithFrame_configuration(mtm.alloc(), NSRect::ZERO, &configuration)
             };
+            unsafe { view.setNavigationDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*guard))) };
             view.setHidden(true);
             unsafe { content.addSubview(&view) };
-            Some(Self { view, shown: false })
+            Some(Self { view, _guard: guard, shown: false })
+        }
+
+        pub fn focused(&self) -> bool {
+            let first = self.view.window().and_then(|window| window.firstResponder());
+            let own: &objc2_app_kit::NSResponder = &self.view;
+            first.is_some_and(|first| std::ptr::eq(&*first, own))
+        }
+
+        pub fn release_focus(&self) {
+            if let Some(window) = self.view.window() {
+                let content = window.contentView();
+                window.makeFirstResponder(content.as_deref().map(|view| &**view));
+            }
         }
 
         pub fn place(&mut self, rect: [f32; 4]) {
@@ -201,11 +260,10 @@ mod imp {
             if !std::mem::take(&mut self.shown) {
                 return;
             }
-            self.view.setHidden(true);
-            if let Some(window) = self.view.window() {
-                let content = window.contentView();
-                window.makeFirstResponder(content.as_deref().map(|view| &**view));
+            if self.focused() {
+                self.release_focus();
             }
+            self.view.setHidden(true);
         }
 
         pub fn loading(&self) -> bool {
@@ -283,6 +341,10 @@ mod imp {
         }
         pub fn place(&mut self, _: [f32; 4]) {}
         pub fn hide(&mut self) {}
+        pub fn focused(&self) -> bool {
+            false
+        }
+        pub fn release_focus(&self) {}
         pub fn loading(&self) -> bool {
             false
         }
@@ -297,6 +359,7 @@ mod imp {
     }
     pub fn clear_native_quit_shortcut() {}
     pub fn watch_paste(_: impl Fn(super::Pasted) -> bool + 'static) {}
+    pub fn watch_clicks(_: impl Fn() + 'static) {}
     pub fn place_traffic_lights(_: f64, _: f64) {}
     pub fn show_for_tests() {}
     pub fn window_number() -> Option<isize> {
@@ -308,6 +371,10 @@ mod imp {
     }
 }
 
+fn stays_in_the_page(scheme: &str) -> bool {
+    ["http", "https", "about", "data", "blob", "file"].iter().any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+}
+
 /// What a Cmd+V carried that egui does not deliver.
 pub enum Pasted {
     Image(Vec<u8>),
@@ -315,3 +382,16 @@ pub enum Pasted {
 }
 
 pub use imp::*;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_previewed_page_cannot_hand_a_link_to_another_app() {
+        for scheme in ["http", "HTTPS", "about", "data", "blob", "file"] {
+            assert!(super::stays_in_the_page(scheme), "{scheme}");
+        }
+        for scheme in ["mailto", "tel", "vscode", "x-apple.systempreferences", "javascript", ""] {
+            assert!(!super::stays_in_the_page(scheme), "{scheme}");
+        }
+    }
+}
