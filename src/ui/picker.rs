@@ -85,6 +85,7 @@ impl App {
             }
         }
         let open = egui::Popup::menu(&chip)
+            .frame(Frame::popup(ui.style()).inner_margin(12))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.picker_panel(ui, chip.id))
             .is_some();
@@ -120,7 +121,9 @@ impl App {
             });
         });
         ui.separator();
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
+            ui.add_space(4.0);
             ui.add(text("Approvals, all threads", p().muted));
             let mut autonomous = settings.autonomous;
             let area = ui.scope(|ui| choice(ui, &mut autonomous, &[(false, "Ask first"), (true, "Run freely")]));
@@ -141,7 +144,7 @@ impl App {
         });
         self.hot.insert("picker-favorites", star.rect);
         if star.on_hover_text("Favorites").clicked() {
-            view.favorites = true;
+            (view.favorites, view.focus) = (true, true);
             view.query.clear();
         }
         ui.separator();
@@ -157,7 +160,7 @@ impl App {
             };
             self.hot.insert(hot, tab.rect);
             if tab.on_hover_text(provider.short_label()).clicked() {
-                view.favorites = false;
+                (view.favorites, view.focus) = (false, true);
                 view.tab = Some(provider);
                 view.query.clear();
             }
@@ -175,7 +178,8 @@ impl App {
     }
 
     fn picker_list(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, view: &mut View) {
-        let search = ui.add(egui::TextEdit::singleline(&mut view.query).hint_text("Search models").desired_width(f32::INFINITY));
+        let search = ui.add(text_field(egui::TextEdit::singleline(&mut view.query)).hint_text("Search models").desired_width(f32::INFINITY));
+        ui.add_space(4.0);
         if std::mem::take(&mut view.focus) {
             search.request_focus();
         }
@@ -222,6 +226,7 @@ impl App {
                         star = button.clicked();
                     });
                 });
+                view.focus |= star || row.clicked();
                 if star {
                     self.change_settings(|s| {
                         if favorite {
