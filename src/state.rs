@@ -361,6 +361,7 @@ pub struct Captain {
     pub switch: bool,
     pub resume: bool,
     pub chief: bool,
+    pub home: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -426,6 +427,8 @@ pub struct Thread {
     /// Read-only worker: no edits, shell limited to readers.
     #[serde(default)]
     pub scout: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub walled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captain: Option<Captain>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -559,6 +562,7 @@ impl Thread {
             touched_paths: Vec::new(),
             change_trees: Default::default(),
             scout: self.scout,
+            walled: self.walled,
             captain: self.captain.clone(),
             ask_push: self.ask_push,
             routed_note: self.routed_note.clone(),
@@ -862,17 +866,36 @@ impl State {
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
     }
+    pub fn place(&self, t: &Thread) -> Option<(&str, bool)> {
+        match self.project(&t.project) {
+            Some(p) => Some((p.name.as_str(), p.archived)),
+            None => (t.project.is_empty() && t.captain.is_some()).then_some(("Captain", false)),
+        }
+    }
+
+    pub fn walls(&self, t: &Thread, data: &std::path::Path) -> Vec<std::path::PathBuf> {
+        if !t.walled {
+            return vec![];
+        }
+        let real = |path: std::path::PathBuf| path.canonicalize().unwrap_or(path);
+        let own = real(thread_dir(self, t).into());
+        let projects = self.projects.iter().filter(|p| p.id != t.project).map(|p| std::path::PathBuf::from(&p.path));
+        let history = ["threads", "memory", "logs", "captains", "state.json", "editor-drafts.json"].map(|name| data.join(name));
+        projects.chain(history).map(real).filter(|wall| !own.starts_with(wall)).collect()
+    }
     pub fn children(&self, id: &str) -> impl Iterator<Item = &Thread> {
         self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id))
+    }
+    pub fn crew<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Thread> {
+        self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id) || t.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(id)))
     }
     pub fn descendants(&self, id: &str) -> Vec<String> {
         let mut out = vec![];
         let mut stack = vec![id.to_string()];
         while let Some(cur) = stack.pop() {
-            for c in self.children(&cur) {
-                out.push(c.id.clone());
-                stack.push(c.id.clone());
-            }
+            let found: Vec<String> = self.crew(&cur).map(|c| c.id.clone()).collect();
+            out.extend(found.iter().cloned());
+            stack.extend(found);
         }
         out
     }
@@ -1023,6 +1046,7 @@ mod tests {
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
+                walled: false,
                 captain: None,
                 ask_push: false,
                 routed_note: None,
@@ -1076,6 +1100,7 @@ mod tests {
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
+                walled: false,
                 captain: None,
                 ask_push: false,
                 routed_note: None,

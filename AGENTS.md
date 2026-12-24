@@ -67,6 +67,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 - Provider failures become a per-thread `Notice` item and `Status::Failed`; there is no global error banner.
 - Persist with `store` only; never write state files directly.
 - UI colors and fonts come from `theme.rs` tokens; `p().agent` marks running agents and approvals; `good`, `bad`, `warn`, `merged` and `link` mark state (branches, PRs, checks, line counts, limits). Decorative icons stay muted.
+- Global captains and their jobs are walled (`Thread.walled`): providers get `State::walls` as denied folders, nothing auto-approves, and Antigravity refuses them. Every new provider or way of creating a thread from another must keep this.
 - Workers (threads with a parent) run lean: no user MCP servers; their Bash output is compacted by the RTK hook when `rtk` is installed, else by leo's own.
 - Tests use temp dirs they delete. Regular tests never spawn `claude` or `codex`. The ignored tests in `src/e2e.rs` exercise real providers.
 - Commit messages: imperative summary, no `Co-Authored-By` or AI attribution trailers.

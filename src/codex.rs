@@ -296,7 +296,7 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
     config
 }
 
-fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String]) -> Value {
+fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String], walls: &[std::path::PathBuf]) -> Value {
     let mut p = json!({
         "cwd": cwd,
         // Commands run in Codex's OS sandbox without asking; Codex asks only to leave the sandbox,
@@ -311,6 +311,9 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user
     let mut files = json!({":project_roots": {".git": "read", ".codex": "read", ".agents": "read", ".claude": "read"}});
     if let Some(m) = mcp {
         files[m.dir().to_string_lossy().as_ref()] = json!("none");
+    }
+    for wall in walls {
+        files[wall.to_string_lossy().as_ref()] = json!("none");
     }
     p["config"]["default_permissions"] = json!("leo");
     p["config"]["permissions"] = json!({"leo": {"extends": if t.scout { ":read-only" } else { ":workspace" }, "filesystem": files}});
@@ -355,8 +358,9 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         core.checkpoint(id);
         return Ok(Some((srv, t, sid)));
     }
-    let user_servers = if t.is_worker() { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
-    let mut params = thread_params(&t, &cwd, core.mcp.get(), &user_servers);
+    let user_servers = if t.is_worker() || t.walled { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
+    let walls = core.lock().walls(&t, core.store.dir());
+    let mut params = thread_params(&t, &cwd, core.mcp.get(), &user_servers, &walls);
     set_reply_style(&mut params, core.lock().settings.terse_replies, t.is_worker());
     if !t.scout
         && let Some(hook) = srv.shell_hook.get()
@@ -469,7 +473,7 @@ fn turn_params(t: &Thread, codex_id: &str, input: Value) -> Value {
         turn["model"] = json!(t.model);
     }
     // The server may still hold the loaded thread with its old sandbox, so a scout asks per turn.
-    if t.scout {
+    if t.scout && !t.walled {
         turn["sandboxPolicy"] = json!({"type": "readOnly"});
     }
     turn
@@ -1254,9 +1258,8 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     let cwd = cwd.as_deref().filter(|cwd| !cwd.is_empty());
                     let base = Path::new(&project).join(cwd.unwrap_or(""));
                     // Codex asks only to leave its sandbox, so git here would run the repo's hooks unsandboxed.
-                    let judge = |cmd: &str| {
-                        judge_command_in(cmd, &project, Some(base.as_path())).max(crate::gate::sandbox_escape(cmd, &base.to_string_lossy()))
-                    };
+                    let escape = if core.lock().thread(id).is_some_and(|t| t.walled) { crate::gate::walled_escape } else { crate::gate::sandbox_escape };
+                    let judge = |cmd: &str| judge_command_in(cmd, &project, Some(base.as_path())).max(escape(cmd, &base.to_string_lossy()));
                     let verdict = if detail.trim().is_empty() && actions.iter().all(|a| a.trim().is_empty()) {
                         Verdict::Ask("runs an unspecified command")
                     } else {
@@ -1278,7 +1281,10 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     ("Edit files", truncate(&detail, 8192), verdict, "file edit")
                 }
             };
-            let autonomous = core.lock().settings.autonomous;
+            let autonomous = {
+                let st = core.lock();
+                st.settings.autonomous && !st.thread(id).is_some_and(|t| t.walled)
+            };
             let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
             let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| crate::gate::publish_guard(t, "Bash", &asked.join("\n"))));
             if verdict == Verdict::Allow {
@@ -1839,6 +1845,7 @@ mod tests {
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
+            walled: false,
             captain: None,
             ask_push: false,
             routed_note: None,
@@ -2067,7 +2074,7 @@ mod tests {
     fn approvals_come_to_leo_and_outside_tools_are_answered_in_their_own_shape() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
-        assert_eq!(thread_params(core.lock().thread(&id).unwrap(), "/tmp", None, &[])["approvalsReviewer"], "user");
+        assert_eq!(thread_params(core.lock().thread(&id).unwrap(), "/tmp", None, &[], &[])["approvalsReviewer"], "user");
         let call = json!({"id": 9, "method": "mcpServer/elicitation/request", "params": {"threadId": "s", "turnId": "r", "serverName": "notes",
             "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "create_pull_request", "tool_params": {"title": "x"}}}});
         let (srv, reader) = fake_server();
@@ -2107,14 +2114,16 @@ mod tests {
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(t.status == Status::Running && t.items.iter().any(|i| i.text.contains("read-only")));
-        assert_eq!(thread_params(t, "/tmp", None, &[])["config"]["permissions"]["leo"]["extends"], ":read-only");
+        assert_eq!(thread_params(t, "/tmp", None, &[], &[])["config"]["permissions"]["leo"]["extends"], ":read-only");
         let mut plain = t.clone();
         plain.scout = false;
-        let p = thread_params(&plain, "/tmp", None, &[]);
+        let p = thread_params(&plain, "/tmp", None, &[], &[]);
         assert_eq!(p["config"]["default_permissions"], "leo");
         assert_eq!(p["config"]["permissions"]["leo"]["extends"], ":workspace");
         assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".claude"], "read");
         assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".git"], "read");
+        let walled = thread_params(&plain, "/tmp", None, &[], &["/other".into()]);
+        assert_eq!(walled["config"]["permissions"]["leo"]["filesystem"]["/other"], "none");
     }
 
     #[test]
@@ -2146,7 +2155,7 @@ mod tests {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let t = core.lock().thread(&id).unwrap().clone();
-        assert!(thread_params(&t, "/tmp", None, &[])["config"].get("model_auto_compact_token_limit").is_none());
+        assert!(thread_params(&t, "/tmp", None, &[], &[])["config"].get("model_auto_compact_token_limit").is_none());
     }
 
     #[test]

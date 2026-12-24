@@ -377,7 +377,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
 }
 
 fn shown(state: &State, t: &Thread) -> bool {
-    !t.archived && state.project(&t.project).is_some_and(|p| !p.archived)
+    !t.archived && state.place(t).is_some_and(|(_, closed)| !closed)
 }
 
 fn visible<'a>(state: &'a State, id: &str) -> Option<&'a Thread> {
@@ -388,7 +388,7 @@ fn summary(state: &State, t: &Thread) -> Value {
     json!({
         "id": t.id,
         "parent": t.parent,
-        "project": state.project(&t.project).map(|p| &p.name),
+        "project": state.place(t).map(|(name, _)| name),
         "title": if t.title.is_empty() { &t.name } else { &t.title },
         "provider": t.provider.short_label(),
         "status": t.status,

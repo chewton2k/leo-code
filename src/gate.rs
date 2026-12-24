@@ -744,7 +744,9 @@ fn edit_verdict(path: &str, project: &str) -> Verdict {
     let abs = if p.is_relative() { Path::new(project).join(p) } else { p.to_path_buf() };
     let (target, root) = (resolve(&abs), resolve(Path::new(project)));
     let protected_part = |rel: &Path| rel.components().any(|c| PROTECTED.iter().any(|x| c.as_os_str() == *x));
-    if target.starts_with(resolve(&crate::store::Store::default_dir())) {
+    let data = resolve(&crate::store::Store::default_dir());
+    let captain_home = root.starts_with(data.join("captains")) && target.starts_with(&root);
+    if target.starts_with(&data) && !captain_home {
         return Verdict::Block("edits leo's own data");
     }
     match target.strip_prefix(&root) {
@@ -950,6 +952,22 @@ pub fn publish_guard(t: &Thread, tool: &str, cmd: &str) -> Verdict {
     if t.ask_push && publishes { Verdict::Ask(PUBLISHES) } else { Verdict::Allow }
 }
 
+pub fn walled_escape(cmd: &str, cwd: &str) -> Verdict {
+    let mut words = cmd.split_whitespace();
+    let records_work = !cmd.contains(['\\', '{', '*', '?', '['])
+        && words.next() == Some("git")
+        && matches!(words.next(), Some("add" | "commit"))
+        && words.map(|w| w.trim_matches(['"', '\''])).all(|w| {
+            if w.starts_with('-') {
+                ["-m", "-a", "-am", "-A", "-u", "--all", "--update", "--amend", "--no-edit"].contains(&w)
+            } else {
+                !w.starts_with(['/', '~']) && !w.contains("..")
+            }
+        });
+    let verdict = sandbox_escape(cmd, cwd);
+    if records_work { verdict } else { verdict.max(Verdict::Ask("runs outside the sandbox")) }
+}
+
 pub fn judge_for(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdict {
     let role = match tool {
         "Agent" | "Task" if !t.is_worker() => Verdict::Block("starts a subagent outside leo's workers; delegate with leo_run instead"),
@@ -962,6 +980,7 @@ pub fn judge_for(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdic
         } => {
             Verdict::Block("is not a read-only command, and this worker is read-only")
         }
+        "Bash" if t.walled && input["dangerouslyDisableSandbox"] == true => walled_escape(input["command"].as_str().unwrap_or(""), project),
         _ => Verdict::Allow,
     };
     role.max(judge(tool, input, project))
@@ -971,6 +990,35 @@ pub fn judge_for(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdic
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_walled_thread_leaves_its_sandbox_only_to_record_its_own_work() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let repo = dir.0.to_string_lossy().into_owned();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+        for cmd in ["git add -A", "git add src/lib.rs", "git commit -m 'fix the list'", "git commit -am done"] {
+            assert!(matches!(walled_escape(cmd, &repo), Verdict::Allow), "{cmd}");
+        }
+        for cmd in [
+            "git diff --no-index /other/secret /dev/null", "git log -p", "git commit -F /other/secret", "git commit -aF /other/secret",
+            "git commit \"-F\" x", "git commit \\-F x", "git commit --fil=x", "git commit {-F,x}", "git add ../other", "git add /other/secret",
+            "git -c a=b commit -m x", "cat /other/secret",
+        ] {
+            assert!(!matches!(walled_escape(cmd, &repo), Verdict::Allow), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_captain_edits_its_own_folder_and_nothing_else_of_leos() {
+        let data = crate::store::Store::default_dir();
+        let home = data.join("captains/one").to_string_lossy().into_owned();
+        assert!(matches!(edit_verdict("notes.md", &home), Verdict::Allow));
+        for other in [data.join("captains/two/notes.md"), data.join("state.json"), data.join("captains/one/../../state.json")] {
+            assert!(matches!(edit_verdict(&other.to_string_lossy(), &home), Verdict::Block(_)), "{}", other.display());
+        }
+        assert!(matches!(edit_verdict("x", &data.to_string_lossy()), Verdict::Block(_)));
+    }
 
     #[test]
     fn a_rule_that_blocks_unattended_is_never_hidden_by_a_milder_one() {

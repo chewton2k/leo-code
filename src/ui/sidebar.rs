@@ -333,8 +333,9 @@ impl App {
                 let filtering = !filter.is_empty();
                 let scope: Vec<_> = threads.iter().filter(|t| filtering || !(t.archived || closed.contains(t.project.as_str()))).collect();
                 let shown_projects: Vec<_> = projects.iter().filter(|proj| filtering || !proj.archived).collect();
-                let is_captain: HashSet<&str> = threads.iter().filter(|t| t.captain.is_some()).map(|t| t.id.as_str()).collect();
-                let captains: Vec<&Thread> = scope.iter().copied().filter(|t| t.captain.is_some()).collect();
+                let standing = |t: &Thread| t.captain.as_ref().is_some_and(|c| c.home.is_none());
+                let is_captain: HashSet<&str> = threads.iter().filter(|t| standing(t)).map(|t| t.id.as_str()).collect();
+                let captains: Vec<&Thread> = scope.iter().copied().filter(|t| standing(t)).collect();
                 let scope: Vec<&Thread> = scope.into_iter().filter(|t| !is_captain.contains(t.id.as_str()) && !t.parent.as_deref().is_some_and(|p| is_captain.contains(p))).collect();
                 let visible = matching_threads(&scope, &projects, &filter);
                 let query = filter.to_lowercase();
@@ -676,8 +677,12 @@ impl App {
                     mark.on_hover_text(word);
                 }
             }
-            let name = t.name.split(' ').next().unwrap_or("");
-            ui.label(RichText::new(name).size(16.0).color(if t.archived { p().faint } else { p().muted })).on_hover_text(&t.name);
+            if let Some(c) = &t.captain {
+                super::sprites::sprite(ui, &c.sprite, 16.0, super::sprites::Pose::Still);
+            } else {
+                let name = t.name.split(' ').next().unwrap_or("");
+                ui.label(RichText::new(name).size(16.0).color(if t.archived { p().faint } else { p().muted })).on_hover_text(&t.name);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if hovered && draft.is_none() {
                     let label = if t.archived { "Unarchive" } else { "Archive" };

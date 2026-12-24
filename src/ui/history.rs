@@ -45,15 +45,15 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
         .iter()
         .filter(|t| t.parent.is_none() && (t.archived || !(t.busy() || t.status == Status::WaitingApproval)))
         .filter_map(|t| {
-            let project = st.project(&t.project)?;
+            let (place, closed) = st.place(t)?;
             let reply = t.final_text.as_deref().unwrap_or_default();
             let found = query.is_empty()
-                || [t.title.as_str(), t.harness.task.as_str(), reply, project.name.as_str()].iter().any(|text| text.to_lowercase().contains(&query));
+                || [t.title.as_str(), t.harness.task.as_str(), reply, place].iter().any(|text| text.to_lowercase().contains(&query));
             if !found {
                 return None;
             }
-            let mut detail = format!("{} · {}", project.name, t.provider.short_label());
-            if project.archived {
+            let mut detail = format!("{place} · {}", t.provider.short_label());
+            if closed {
                 detail.push_str(" · Closed project");
             }
             if t.archived {
