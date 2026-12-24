@@ -1105,7 +1105,7 @@ impl eframe::App for App {
                 let full = ui.max_rect();
                 let on_thread = self.thread.is_some() && !self.page_open();
                 self.side.fits = full.width() >= details::CARD_NEEDS;
-                let card = on_thread && self.side.fits && !self.show_changes && self.core.lock().settings.details_card;
+                let card = !self.page_open() && self.side.fits && !self.show_changes && self.core.lock().settings.details_card;
                 if !self.page_open() {
                     let column = full.width() - if card { details::CARD_WIDTH } else { 0.0 };
                     let reading = on_thread.then(|| (full.left() + column / 2.0, (column - 40.0).clamp(0.0, 760.0)));

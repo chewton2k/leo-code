@@ -829,6 +829,61 @@ fn plan_event(name: &str, input: &Value) -> Option<Ev> {
     }
 }
 
+/// Fetch the plan windows off the UI thread; `/usage` answers without a model call.
+pub fn load_usage(core: &Arc<Core>) {
+    let core = core.clone();
+    std::thread::spawn(move || {
+        let path = core.lock().settings.claude.path.clone();
+        let Some(binary) = crate::env::resolve("claude", &path) else { return };
+        let mut command = std::process::Command::new(binary);
+        command
+            .args(["-p", "/usage", "--output-format", "json", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--tools", ""])
+            .env("PATH", crate::env::login_path())
+            .current_dir(std::env::temp_dir());
+        if let Ok((status, stdout, _)) = crate::env::run_capped(&mut command, Duration::from_secs(30), 64 * 1024)
+            && status.success()
+            && let Ok(v) = serde_json::from_slice::<Value>(&stdout)
+        {
+            for (window, percent, resets_at) in usage_windows(v["result"].as_str().unwrap_or_default(), crate::core::unix_now()) {
+                core.usage_warn("Claude", &window, percent, resets_at);
+                core.update(|st| upsert_limit(&mut st.claude_limits, window, percent, resets_at));
+            }
+        }
+    });
+}
+
+/// (window, percent used, reset unix seconds) from the text of `/usage`.
+fn usage_windows(text: &str, now: i64) -> Vec<(String, f64, Option<i64>)> {
+    text.lines()
+        .filter_map(|line| {
+            let (name, rest) = line.split_once(':')?;
+            let window = match name {
+                "Current session" => "five_hour",
+                "Current week (all models)" => "seven_day",
+                _ => return None,
+            };
+            let percent = rest.split_once("% used")?.0.trim().parse().ok()?;
+            let resets_at = rest.split_once("resets ").and_then(|(_, at)| dated_reset(at, now));
+            Some((window.to_string(), percent, resets_at))
+        })
+        .collect()
+}
+
+/// `Dec 28 at 4am` on the local clock, or a bare clock time.
+fn dated_reset(at: &str, now: i64) -> Option<i64> {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let mut words = at.split_whitespace();
+    let month = words.next()?;
+    match MONTHS.iter().position(|m| *m == month) {
+        Some(month) => {
+            let day = words.next()?.trim_end_matches(',').parse().ok()?;
+            let (hour, min) = clock_of(at.split_once(" at ")?.1)?;
+            Some(crate::core::local_date(now, month as i32, day, hour, min))
+        }
+        None => clock_of(at).map(|(hour, min)| crate::core::next_local(now, hour, min)),
+    }
+}
+
 /// (window, percent used, reset unix seconds) of a `rate_limit_event`; `utilization` is a 0..1 fraction.
 fn rate_windows(v: &Value) -> Vec<(String, f64, Option<i64>)> {
     let info = &v["rate_limit_info"];
@@ -1251,6 +1306,19 @@ mod tests {
         upsert_limit(&mut limits, "five_hour".into(), 32.0, None);
         upsert_limit(&mut limits, "five_hour".into(), 77.0, Some(1_795_884_600));
         assert_eq!(limits, vec![("five_hour".to_string(), 77.0, Some(1_795_884_600))]);
+    }
+
+    #[test]
+    fn usage_text_gives_both_windows_and_their_reset_times() {
+        let text = "You are currently using your subscription to power your Claude Code usage\n\nCurrent session: 2% used · 4m of 5h · resets Dec 24 at 6:50pm (America/Los_Angeles)\nCurrent week (all models): 31% used · day 4 of 7 · resets Dec 28 at 4am (America/Los_Angeles)\n\nWhat's contributing: 80% of requests";
+        let now = crate::core::local_date(1_798_149_000, 11, 24, 14, 0);
+        assert_eq!(usage_windows(text, now), [
+            ("five_hour".to_string(), 2.0, Some(crate::core::local_date(now, 11, 24, 18, 50))),
+            ("seven_day".to_string(), 31.0, Some(crate::core::local_date(now, 11, 28, 4, 0))),
+        ]);
+        let december = crate::core::local_date(1_798_149_000, 11, 30, 23, 0);
+        assert!(dated_reset("Jan 2 at 4am", december).unwrap() > december);
+        assert!(usage_windows("Claude is signed out", now).is_empty());
     }
 
     #[test]

@@ -24,6 +24,7 @@ const FIND_EDIT: &str = "thread-find-edit";
 /// Temp data: (item id, frames spent scrolling) while a match is being scrolled to.
 const FIND_JUMP: &str = "thread-find-jump";
 const SCROLL_SHIFT: &str = "transcript-scroll-shift";
+const SCROLL_STUCK: &str = "transcript-stuck-to-end";
 /// Temp data: (item id, time) of the match to flash.
 const FIND_HIT: &str = "thread-find-hit";
 const FIND_FLASH: f64 = 1.5;
@@ -227,6 +228,10 @@ impl App {
             ui.ctx().request_repaint();
         }
         let viewport = scroll.inner_rect;
+        let stuck = scroll.content_size.y - viewport.height() - scroll.state.offset.y <= 0.5;
+        if let Some(t) = thread {
+            ui.data_mut(|d| d.insert_temp(egui::Id::new((SCROLL_STUCK, &t.id)), stuck));
+        }
         if jump {
             if scroll.content_size.y - viewport.height() - scroll.state.offset.y <= 2.0 {
                 ui.data_mut(|d| d.remove::<bool>(jump_id));
@@ -366,36 +371,6 @@ impl App {
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(RichText::new(shown).color(p().muted)).truncate());
             }
-            ui.add_space(14.0);
-            let word = egui::FontId::new(12.0, egui::TextStyle::Body.resolve(ui.style()).family);
-            let width = |text: &str, font: egui::FontId| ui.painter().layout_no_wrap(text.into(), font, p().faint).size().x;
-            let sep = ui.spacing().item_spacing.x;
-            let total = width("⌘↵", mono(12.0)) + 8.0 + sep + width("to send", word.clone());
-            let hints = [(Action::Files, "File"), (Action::Symbols, "Symbol"), (Action::Changes, "Changes & Code"), (Action::Palette, "Commands")]
-                .map(|(action, label)| (self.keys.label(action), label));
-            let row_w: f32 = hints
-                .iter()
-                .map(|(k, l)| width(k, mono(12.0)) + 12.0 + sep + width(l, word.clone()))
-                .sum::<f32>()
-                + sep * 3.0;
-            ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
-                keycap(ui, "⌘↵");
-                ui.label(RichText::new("to send").size(12.0).color(p().faint));
-            });
-            ui.add_space(16.0);
-            if ui.available_width() >= row_w {
-                ui.horizontal(|ui| {
-                    ui.add_space(((ui.available_width() - row_w) / 2.0).max(0.0));
-                    for (i, (k, l)) in hints.iter().enumerate() {
-                        if i > 0 {
-                            ui.add_space(sep);
-                        }
-                        keycap(ui, k);
-                        ui.label(RichText::new(*l).size(12.0).color(p().faint));
-                    }
-                });
-            }
         });
     }
 
@@ -426,6 +401,8 @@ impl App {
                     }
                     if let Some(t) = t.filter(|t| t.loaded) {
                         self.lineage_header_button(ui, t);
+                    }
+                    if t.is_none_or(|t| t.loaded) {
                         self.overview_button(ui);
                     }
                     if self.details {
@@ -781,6 +758,9 @@ impl App {
             rows = RowHeights { width, known: rows.known, ..Default::default() };
         }
         let view = ui.clip_rect();
+        // Only egui's own stick-to-end holds the view; any distance from it, however small, is the reader's.
+        let follows = ui.data(|d| d.get_temp::<bool>(egui::Id::new((SCROLL_STUCK, &t.id)))).unwrap_or(true)
+            && ui.input(|i| i.smooth_scroll_delta().y <= 0.0);
         let known = rows.known;
         let (root, provider) = self.menu_scope(Some(t));
         let ctx = ui.ctx().clone();
@@ -1040,7 +1020,7 @@ impl App {
             let height = used.bottom() + spacing - top;
             // A row nobody can see keeps its old space for one frame, so its new height and the scroll that
             // makes up for it take effect together.
-            let hidden = !rows.at_bottom && top + height.max(estimate) <= view.top();
+            let hidden = !follows && top + height.max(estimate) <= view.top();
             let bottom = if hidden { top + estimate - spacing } else { used.bottom() };
             ui.advance_cursor_after_rect(egui::Rect::from_x_y_ranges(rect.x_range(), used.top()..=bottom));
             landed |= target && (top - view.top()).abs() <= 2.0;
@@ -1065,8 +1045,7 @@ impl App {
             ui.add_space(skipped);
         }
         // Rows measured above the viewport must not push what the reader is looking at; at the bottom, stick-to-bottom owns the offset.
-        rows.at_bottom = ui.cursor().min.y - view.bottom() <= 2.0;
-        if above.abs() > 0.5 && !rows.at_bottom {
+        if above.abs() > 0.5 && !follows {
             ui.data_mut(|d| d.insert_temp(egui::Id::new(SCROLL_SHIFT), (above, shifted)));
         }
         if let Some((id, frames)) = jump {
@@ -1935,7 +1914,6 @@ fn markdown_table(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, row
 struct RowHeights {
     width: u32,
     known: usize,
-    at_bottom: bool,
     n: u32,
     avg: f32,
     /// An unmeasured row keeps its first guess. Following the moving mean, every new row would resize all the
@@ -2618,6 +2596,51 @@ mod tests {
             }
         }
         assert!(worst.is_empty(), "{} jumps, first {:?}", worst.len(), &worst[..worst.len().min(8)]);
+    }
+
+    #[test]
+    fn a_row_changing_height_just_after_leaving_the_bottom_does_not_move_the_view() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        app.core.edit(&id, |t| {
+            t.items.push(Item::new(Kind::Assistant, "A long line of the reply.\n\n".repeat(30)));
+            t.items.push(Item::new(Kind::Assistant, "A row above the view.\n\n".repeat(6)));
+            t.items.push(Item::new(Kind::Assistant, format!("{}The last line.", "A long line of the reply.\n\n".repeat(14))));
+        });
+        app.open_thread(project, id.clone());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let size = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0));
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 1.0 / 60.0;
+            let input = egui::RawInput { time: Some(time), screen_rect: Some(size), events, ..Default::default() };
+            let output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+            });
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "The last line." => Some(t.pos.y),
+                _ => None,
+            })
+        };
+        for _ in 0..30 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(380.0, 250.0))]);
+        frame(&mut app, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 10.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE }]);
+        let mut before = None;
+        for _ in 0..30 {
+            before = frame(&mut app, vec![]);
+        }
+        app.core.edit(&id, |t| t.items[1].text = "A row above the view.".into());
+        for step in 0..5 {
+            let after = frame(&mut app, vec![]);
+            assert!((after.unwrap() - before.unwrap()).abs() <= 0.5, "step {step}: moved from {before:?} to {after:?}");
+        }
     }
 
     #[test]

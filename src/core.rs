@@ -3206,6 +3206,19 @@ pub(crate) fn next_local(now: i64, hour: i32, min: i32) -> i64 {
     unsafe { libc::mktime(&mut tm) as i64 }
 }
 
+/// A month (from 0) and day on the local clock, taken as the next one unless it passed within a day.
+pub(crate) fn local_date(now: i64, month: i32, day: i32, hour: i32, min: i32) -> i64 {
+    let year = local_tm(now).tm_year;
+    let at = |year| {
+        let mut tm = local_tm(now);
+        (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst) = (year, month, day, hour, min, 0, -1);
+        // SAFETY: mktime only normalizes the struct it is given.
+        unsafe { libc::mktime(&mut tm) as i64 }
+    };
+    let this = at(year);
+    if this >= now - 86_400 { this } else { at(year + 1) }
+}
+
 /// `fox-1a2b` from the thread's animal name and id: a readable, unique branch name.
 fn worktree_name(name: &str, id: &str) -> String {
     let word: String = name.split_whitespace().last().unwrap_or("thread").chars().filter(char::is_ascii_alphanumeric).collect();
