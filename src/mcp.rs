@@ -1750,7 +1750,14 @@ fn run_with(
             })),
         )?;
         let (c, t) = (core.clone(), thread.to_string());
-        g.set("__memory", host(Box::new(move |v| Ok(memory_call(&c, &t, &v)?))))?;
+        let cap = return_cap.clone();
+        g.set("__memory", host(Box::new(move |v| {
+            let value = memory_call(&c, &t, &v)?;
+            if matches!(v["op"].as_str(), Some("note" | "summarize" | "zoom" | "recall" | "log")) {
+                cap.set(cap.get().max(value.to_string().len()));
+            }
+            Ok(value)
+        })))?;
         let (c, t) = (core.clone(), thread.to_string());
         g.set("__computer", host(Box::new(move |v| Ok(computer_call(&c, &t, &v)?))))?;
         let l = logs.clone();
@@ -2890,18 +2897,40 @@ mod tests {
             assert!(run(&c, &captain, &format!("return {bad}")).is_err(), "{bad}");
         }
         assert!(c.with_journal(&captain, "hi".into()).starts_with("hi\n\n[leo] Your memory") && c.with_journal(&captain, "/compact".into()) == "/compact");
+        let fresh = || State::starts_fresh_captain(c.lock().thread(&captain).unwrap());
+        assert!(fresh());
         c.edit(&captain, |t| t.session = Some("live".into()));
-        assert_eq!(c.with_journal(&captain, "hi".into()), "hi", "a running session already has it");
+        assert!(!fresh(), "a running session already has it");
         let worker = c.new_thread("", Provider::Claude, "default", Some(&captain));
         assert!(run(&c, &worker, "return leo.memory.log()").unwrap_err().contains("only a captain"));
+        let listed = |id: &str| handle(&c, id, &json!({"id": 1, "method": "tools/list"})).unwrap()["result"]["tools"][0]["description"].as_str().unwrap().contains("running memory");
+        let mut job = c.lock().thread(&captain).unwrap().captain.clone().unwrap();
+        job.home = Some(captain.clone());
+        let hand = c.new_thread("", Provider::Claude, "default", None);
+        c.edit(&hand, |t| t.captain = Some(job));
+        assert!(run(&c, &hand, "return leo.memory.note('mine')").unwrap_err().contains("only a captain"));
+        assert!(listed(&captain) && !listed(&worker) && !listed(&hand));
+
+        run(&c, &captain, "for (let i = 0; i < 20; i++) leo.memory.note('@src/main.rs ' + i + ' ' + 'é'.repeat(250))").unwrap();
+        let logged = run(&c, &captain, "return leo.memory.log()").unwrap();
+        assert!(logged.len() > RETURN_CAP && logged.contains("#84 ") && logged.contains("summarize"), "{}", logged.len());
+        assert!(!c.memory.journal_view(&c.store, &captain).unwrap().contains("@s"));
+        run(&c, &captain, "for (let i = 0; i < 600; i++) leo.memory.note('n' + i)").unwrap();
+        let view = c.memory.journal_view(&c.store, &captain).unwrap();
+        assert!(view.lines().count() <= 61 && view.contains("#1-64: about 1-64") && view.ends_with("n599"), "{view}");
+
         let file = d.0.join(format!("memory/journal-{captain}.json"));
         c.store.flush();
-        assert!(file.exists());
+        std::fs::write(&file, "not json").unwrap();
+        assert!(crate::memory::Memory::default().journal_view(&c.store, &captain).is_none());
+        let damaged = || std::fs::read_dir(d.0.join("memory")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".damaged-"));
+        assert!(damaged());
+        std::fs::write(&file, serde_json::to_vec(&json!({"notes": ["back"]})).unwrap()).unwrap();
         let reloaded = crate::memory::Memory::default();
-        assert_eq!(reloaded.journal_view(&c.store, &captain).unwrap(), view);
+        assert_eq!(reloaded.journal_view(&c.store, &captain).unwrap(), "#1 back");
         c.delete_anyway(&captain);
         c.store.flush();
-        assert!(!file.exists() && c.memory.journal_view(&c.store, &captain).is_none());
+        assert!(!file.exists() && !damaged() && c.memory.journal_view(&c.store, &captain).is_none());
     }
 
     #[test]

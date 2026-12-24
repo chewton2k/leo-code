@@ -634,14 +634,14 @@ fn keep_damaged_transcript(path: &Path, bytes: Option<&[u8]>) -> std::io::Result
 }
 
 fn remove_damaged_transcripts(path: &Path) {
-    if path.extension().is_some_and(|ext| ext == "jsonl")
-        && let (Some(dir), Some(stem)) = (path.parent(), path.file_stem())
+    if let (Some(dir), Some(stem), Some(ext)) = (path.parent(), path.file_stem(), path.extension())
+        && (ext == "jsonl" || stem.to_string_lossy().starts_with("journal-"))
     {
         let prefix = format!("{}.damaged-", stem.to_string_lossy());
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with(&prefix) && name.ends_with(".jsonl") {
+            if name.starts_with(&prefix) && Path::new(&*name).extension() == Some(ext) {
                 let _ = fs::remove_file(entry.path());
             }
         }

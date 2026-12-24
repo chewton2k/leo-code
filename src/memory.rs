@@ -207,11 +207,18 @@ impl Journal {
             }
             lo += widest.unwrap_or(BLOCK);
         }
-        lines.extend(self.raw(older, n));
-        if let Some(cut) = lines.len().checked_sub(VIEW_LINES).filter(|cut| *cut > 0) {
-            lines.drain(..cut);
+        let recent: Vec<String> = self.raw(older, n).collect();
+        let mut excess = lines.len().saturating_sub(VIEW_LINES - recent.len());
+        if excess > 0 {
+            lines.retain(|line| {
+                let cut = excess > 0 && !line.split(' ').next().is_some_and(|head| head.ends_with(':'));
+                excess -= usize::from(cut);
+                !cut
+            });
+            lines.drain(..excess.min(lines.len()));
             lines.insert(0, "(older lines not shown; search them with recall)".into());
         }
+        lines.extend(recent);
         lines
     }
 }
@@ -467,7 +474,7 @@ impl Memory {
 
     pub fn journal_view(&self, store: &Store, thread: &str) -> Option<String> {
         let lines = self.with_journal(store, thread, |journal| journal.view());
-        (!lines.is_empty()).then(|| lines.join("\n"))
+        (!lines.is_empty()).then(|| lines.join("\n").replace('@', "@ "))
     }
 
     pub fn forget_journal(&self, store: &Store, thread: &str) {
