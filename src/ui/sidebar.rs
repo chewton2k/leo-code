@@ -35,7 +35,7 @@ fn dismiss_guarded_modal(ctx: &egui::Context, id: egui::Id) -> bool {
 
 /// Confirm, run the git-backed check off the UI thread, and offer "Delete anyway" if it refuses.
 /// None while open, Some(true) once done, Some(false) when cancelled.
-fn guarded_modal(ctx: &egui::Context, id: egui::Id, text: &str, verb: &str, run: Run) -> Option<bool> {
+fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, verb: &str, run: Run) -> Option<bool> {
     let key = id.with("phase");
     let mut phase = ctx.data(|data| data.get_temp::<Phase>(key)).unwrap_or(Phase::Ask);
     let landed = match &phase {
@@ -50,19 +50,24 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, text: &str, verb: &str, run:
     }
     if outcome.is_none() {
         let working = matches!(phase, Phase::Working(..));
-        let modal = egui::Modal::new(id).show(ctx, |ui| {
-            match &phase {
-                Phase::Ask => ui.label(text),
-                Phase::Working(_, anyway) => ui.label(if *anyway { "Deleting…" } else { "Checking…" }),
-                Phase::Refused(reason) => ui.label(format!("{reason}. Delete anyway? This removes the worktree and its uncommitted work.")),
+        let modal = dialog(ctx, id).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.add(egui::Label::new(RichText::new(title).font(medium(16.0)).color(p().text)).wrap());
+            let body = match &phase {
+                Phase::Ask => body.to_string(),
+                Phase::Working(_, anyway) => if *anyway { "Deleting…" } else { "Checking…" }.to_string(),
+                Phase::Refused(reason) => format!("{reason}. Delete anyway? This removes the worktree and its uncommitted work."),
             };
+            ui.add(egui::Label::new(RichText::new(body).color(p().muted)).wrap());
             if working {
                 return (false, false);
             }
-            ui.horizontal(|ui| {
-                let cancel = ui.button("Cancel").clicked();
+            ui.add_space(10.0);
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                 let label = if matches!(phase, Phase::Refused(_)) { "Delete anyway" } else { verb };
-                (cancel, ui.button(RichText::new(label).color(p().danger)).clicked())
+                let go = ui.button(RichText::new(label).color(p().danger)).clicked();
+                (ui.button("Cancel").clicked(), go)
             })
             .inner
         });
@@ -94,8 +99,7 @@ impl App {
     pub(super) fn setup_modal(&mut self, ctx: &egui::Context) {
         let id = egui::Id::new(SETUP);
         let Some((project, mut command)) = ctx.data(|data| data.get_temp::<(String, String)>(id)) else { return };
-        let frame = Frame::popup(&ctx.global_style()).inner_margin(16);
-        let modal = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
+        let modal = dialog(ctx, id).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.label("New worktrees get your .env files, then run this command:");
             let edit = ui.add(text_field(egui::TextEdit::singleline(&mut command)).font(mono(12.5)).hint_text("npm ci").desired_width(f32::INFINITY));
@@ -131,8 +135,9 @@ impl App {
         let (core, pid) = (self.core.clone(), project.clone());
         let run: Run = Arc::new(move |anyway| if anyway { core.remove_project_anyway(&pid); Ok(()) } else { core.remove_project(&pid) });
         let history = if count == 1 { "Its thread and history".into() } else { format!("Its {count} threads and their history") };
-        let text = format!("Remove “{name}” from leo? {history} will be deleted from leo. The folder on disk is not touched.");
-        if let Some(done) = guarded_modal(ctx, id, &text, "Remove", run) {
+        let title = format!("Remove “{name}” from leo?");
+        let body = format!("{history} will be deleted from leo. The folder on disk is not touched.");
+        if let Some(done) = guarded_modal(ctx, id, &title, &body, "Remove", run) {
             ctx.data_mut(|data| data.remove::<String>(id));
             if done {
                 self.forget(Some(&project));
@@ -388,8 +393,8 @@ impl App {
                     if let Some(t) = threads.iter().find(|t| t.id == id) {
                         let (core, tid) = (self.core.clone(), id.clone());
                         let run: Run = Arc::new(move |anyway| if anyway { core.delete_anyway(&tid); Ok(()) } else { core.delete(&tid) });
-                        let text = format!("Delete “{}”? This permanently clears its history and its workers.", t.title);
-                        if let Some(done) = guarded_modal(ui.ctx(), delete_id, &text, "Delete", run) {
+                        let title = format!("Delete “{}”?", t.title);
+                        if let Some(done) = guarded_modal(ui.ctx(), delete_id, &title, "This permanently clears its history and its workers.", "Delete", run) {
                             ui.data_mut(|data| data.remove::<String>(delete_id));
                             if done {
                                 self.forget(None);
