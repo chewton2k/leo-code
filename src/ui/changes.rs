@@ -1887,7 +1887,7 @@ impl App {
                         self.start_git_action(ui.ctx(), Some(self.commit_msg.clone()), committable.to_vec());
                     }
                     let label = if pending == Some(false) && !self.bringing { "Creating PR…" } else { "Create PR" };
-                    let pr = egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().muted), label));
+                    let pr = egui::Button::new((ico(icon::GITHUB_LOGO).color(p().link), label));
                     if ui.add_enabled(idle, pr).clicked() {
                         self.start_git_action(ui.ctx(), None, vec![]);
                     }

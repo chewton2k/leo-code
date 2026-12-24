@@ -301,10 +301,10 @@ impl App {
 
     fn pr_rows(&mut self, ui: &mut Ui, pr: &Pr) {
         let (glyph, color, state) = match (pr.state.as_str(), pr.draft) {
-            ("MERGED", _) => (icon::GIT_MERGE, p().merged, "Merged"),
-            ("CLOSED", _) => (icon::GIT_PULL_REQUEST, p().bad, "Closed"),
-            (_, true) => (icon::GIT_PULL_REQUEST, p().faint, "Draft"),
-            _ => (icon::GIT_PULL_REQUEST, p().good, "Open"),
+            ("MERGED", _) => (icon::GITHUB_LOGO, p().merged, "Merged"),
+            ("CLOSED", _) => (icon::GITHUB_LOGO, p().bad, "Closed"),
+            (_, true) => (icon::GITHUB_LOGO, p().faint, "Draft"),
+            _ => (icon::GITHUB_LOGO, p().link, "Open"),
         };
         let title = format!("#{} {}", pr.number, pr.title);
         let merging = self.side.merge_job.is_some();
@@ -320,7 +320,9 @@ impl App {
                 }
             },
             |ui| {
-                let open = line(ui, &title, glyph, color, |ui| name(ui, &title));
+                let open = line(ui, &title, glyph, color, |ui| {
+                    ui.add(egui::Label::new(RichText::new(&title).color(color)).truncate());
+                });
                 if open.on_hover_text(format!("{title} (open on GitHub)")).clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(&pr.url));
                 }

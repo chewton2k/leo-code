@@ -211,6 +211,7 @@ pub fn install(ctx: &egui::Context) {
         fonts.font_data.insert("apple-symbols".into(), Arc::new(FontData::from_owned(data)));
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("apple-symbols".into());
     }
+    fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("phosphor".into());
     let mut medium = fonts.families[&FontFamily::Proportional].clone();
     medium.insert(0, "inter-medium".into());
     fonts.families.insert(FontFamily::Name("medium".into()), medium);
