@@ -156,13 +156,17 @@ fn confidence_in(line: &str) -> Option<u32> {
 }
 
 /// Decide the follow-up for a thread whose turn just completed. Pure: the caller applies it.
+fn asks(items: &[Item]) -> bool {
+    let rest = &items[turn_opening(items).map_or(0, |n| n + 1)..];
+    rest.iter().rev().find(|i| i.kind == Kind::Assistant).is_some_and(|i| i.text.trim_end().ends_with('?'))
+}
+
 pub(crate) fn follow_up(t: &Thread, children_busy: bool, auto_continue: bool, now: i64) -> FollowUp {
     let h = &t.harness;
     let opening = turn_opening(&t.items).map(|n| &t.items[n]);
     let rest = &t.items[turn_opening(&t.items).map_or(0, |n| n + 1)..];
     let auto = opening.is_some_and(|i| i.detail == AUTO_DETAIL);
-    let asks = rest.iter().rev().find(|i| i.kind == Kind::Assistant).is_some_and(|i| i.text.trim_end().ends_with('?'));
-    if children_busy || asks {
+    if children_busy || asks(&t.items) {
         return FollowUp::None;
     }
     let rechecked = auto && opening.is_some_and(|i| i.text.starts_with(RECHECK));
@@ -2242,6 +2246,9 @@ impl Core {
 
     fn stop_threads(self: &Arc<Self>, thread: &str, cascade: bool, rebuild: bool) {
         let stopping = self.update(|st| {
+            if let Some(t) = st.thread_mut_if(thread, |t| !t.harness.awaiting.is_empty()) {
+                t.harness.awaiting.clear();
+            }
             let mut ids = if cascade { st.descendants(thread) } else { vec![] };
             ids.push(thread.to_string());
             let stopping: Vec<_> = ids
@@ -2543,6 +2550,9 @@ impl Core {
     /// Stop a thread and all its descendants, marking them cancelled.
     pub fn cancel(self: &Arc<Self>, thread: &str) {
         let cancelled = self.update(|st| {
+            if let Some(t) = st.thread_mut_if(thread, |t| !t.harness.awaiting.is_empty()) {
+                t.harness.awaiting.clear();
+            }
             let mut ids = st.descendants(thread);
             ids.push(thread.to_string());
             let cancelled: Vec<_> = ids
@@ -2571,6 +2581,9 @@ impl Core {
             } else if provider == Provider::Codex {
                 self.interrupt(&id, provider, turn);
             }
+        }
+        if let Some((lead, start)) = self.wake_lead(thread) {
+            self.launch_turn(&lead, start);
         }
     }
 
@@ -2712,7 +2725,29 @@ impl Core {
             self.launch_turn(thread, start);
         } else if self.lock().thread(thread).is_some_and(|t| t.turn == turn && t.harness.measuring) {
             self.measure(thread, turn);
+        } else if let Some((lead, start)) = self.wake_lead(thread) {
+            self.launch_turn(&lead, start);
         }
+    }
+
+    /// Once the last worker a lead left running has finished, start a lead turn that reports their results.
+    fn wake_lead(&self, worker: &str) -> Option<(String, TurnStart)> {
+        self.update(|st| {
+            let lead = st.thread(worker)?.parent.clone()?;
+            let t = st.thread(&lead)?;
+            if !st.settings.auto_continue || t.busy() || !t.queue.is_empty() || t.archived || t.harness.pokes >= MAX_POKES {
+                return None;
+            }
+            if t.harness.awaiting.is_empty() || st.children(&lead).any(Thread::busy) {
+                return None;
+            }
+            let report: String = st.children(&lead).filter(|c| t.harness.awaiting.contains(&c.id)).map(worker_report).collect();
+            let t = st.thread_mut(&lead)?;
+            let start = self.auto_turn(t, format!("{WORKERS_DONE}{report}"));
+            self.save_thread(t);
+            self.store.save_meta(st);
+            Some((lead, start))
+        })
     }
 
     /// A transiently failed turn stays Running and is sent again after 5, 20, then 60 s, resuming its
@@ -2806,7 +2841,8 @@ impl Core {
             let agy_listed = if settings.agy.enabled { st.agy_models.clone() } else { vec![] };
             let task_routing = settings.task_routing;
             let mut codex_spent = false;
-            let (children_busy, auto_continue) = (st.children(thread).any(Thread::busy), settings.auto_continue);
+            let busy_workers: Vec<String> = st.children(thread).filter(|c| c.busy()).map(|c| c.id.clone()).collect();
+            let (children_busy, auto_continue) = (!busy_workers.is_empty(), settings.auto_continue);
             let t = st.thread_mut(thread).unwrap();
             // A provider may report completion while the MCP response is still being written.
             // Its stop acknowledgement or the existing stop timeout finishes the rebuild after the reply.
@@ -2931,6 +2967,9 @@ impl Core {
                     // A worker's answer outlives the compaction turn that follows it.
                     t.final_text = if compacted && text.is_none() { t.final_text.take() } else { text.map(|s| truncate(&s, FINAL_CAP)) };
                     if t.queue.is_empty() {
+                        if !asks(&t.items) {
+                            t.harness.awaiting = busy_workers;
+                        }
                         // A compaction that just finished still owes the turn before it its follow-up.
                         let next = if asking || rebuilding > 0 { FollowUp::None } else { follow_up(t, children_busy, auto_continue, unix_now()) };
                         let start = self.follow(t, next);
@@ -3245,6 +3284,21 @@ fn begin_turn(t: &mut Thread, text: String) -> TurnStart {
     begin_turn_with(t, text, vec![])
 }
 
+const WORKERS_DONE: &str = "[leo] Your workers finished. Check their results against the task, then report. leo.wait(id) returns a full result.";
+
+fn worker_report(c: &Thread) -> String {
+    let outcome = match c.status {
+        Status::Failed => "failed",
+        Status::Cancelled => "cancelled",
+        _ if c.last_turn_stopped => "stopped",
+        _ => "done",
+    };
+    let text = truncate(c.final_text.as_deref().unwrap_or_default().trim(), WORKER_REPORT_CAP);
+    format!("\n\n- {} {} (id {}): {outcome}\n{text}", c.name, c.title, c.id)
+}
+
+const WORKER_REPORT_CAP: usize = 800;
+
 fn begin_turn_with(t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
     if t.title == "New thread" && !text.is_empty() {
         t.title = title_from(&text);
@@ -3455,6 +3509,7 @@ fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.context.warned = false;
     t.context.rebuilding = 0;
     t.harness.edited = false;
+    t.harness.awaiting.clear();
     t.touched = Some(Instant::now());
     (t.provider, t.turn, text, vec![])
 }
@@ -5870,6 +5925,63 @@ pub(crate) mod tests {
         assert_eq!(run_metric("echo 7; exit 3", &dir, Duration::from_secs(30), |_| {}), Err("exit 3".into()));
         assert_eq!(run_metric("echo none", &dir, Duration::from_secs(30), |_| {}), Err("no number in its last line".into()));
         assert!(run_metric("sleep 30", &dir, Duration::from_secs(1), |_| {}).unwrap_err().starts_with("timed out"));
+    }
+
+    #[test]
+    fn a_lead_is_woken_once_when_the_workers_it_left_running_finish() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let (a, b) = (core.new_thread(&project, Provider::Codex, "default", Some(&lead)), core.new_thread(&project, Provider::Codex, "default", Some(&lead)));
+        core.update(|st| {
+            begin_turn(st.thread_mut(&lead).unwrap(), "fix both".into());
+            begin_turn(st.thread_mut(&a).unwrap(), "fix a".into());
+            begin_turn(st.thread_mut(&b).unwrap(), "fix b".into());
+        });
+        core.finish_turn(&lead, 1, TurnEnd::Completed(Some("Both are running.".into())));
+        core.finish_turn(&a, 1, TurnEnd::Completed(Some("a is fixed".into())));
+        assert!(core.wake_lead(&a).is_none(), "one worker is still running");
+        core.finish_turn(&b, 1, TurnEnd::Failed("no such file".into()));
+        let (woken, start) = core.wake_lead(&b).expect("the last worker finished");
+        assert_eq!(woken, lead);
+        assert!(start.2.starts_with(WORKERS_DONE), "{}", start.2);
+        assert!(start.2.contains("done\na is fixed") && start.2.contains("failed\nno such file"), "{}", start.2);
+        assert!(core.wake_lead(&b).is_none(), "only once");
+    }
+
+    #[test]
+    fn a_lead_that_was_stopped_or_asked_a_question_is_not_woken() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+        let run = |end: TurnEnd| {
+            core.update(|st| {
+                begin_turn(st.thread_mut(&lead).unwrap(), "go".into());
+                begin_turn(st.thread_mut(&worker).unwrap(), "task".into());
+            });
+            let (turn, w) = {
+                let st = core.lock();
+                (st.thread(&lead).unwrap().turn, st.thread(&worker).unwrap().turn)
+            };
+            core.finish_turn(&lead, turn, end);
+            core.finish_turn(&worker, w, TurnEnd::Completed(None));
+            core.wake_lead(&worker).is_some()
+        };
+        assert!(!run(TurnEnd::Stopped(None)));
+        core.update(|st| st.thread_mut(&lead).unwrap().items.clear());
+        core.update(|st| {
+            begin_turn(st.thread_mut(&lead).unwrap(), "go".into());
+            begin_turn(st.thread_mut(&worker).unwrap(), "task".into());
+            st.thread_mut(&lead).unwrap().items.push(Item::new(Kind::Assistant, "Which file?"));
+        });
+        let (turn, w) = {
+            let st = core.lock();
+            (st.thread(&lead).unwrap().turn, st.thread(&worker).unwrap().turn)
+        };
+        core.finish_turn(&lead, turn, TurnEnd::Completed(None));
+        core.finish_turn(&worker, w, TurnEnd::Completed(None));
+        assert!(core.wake_lead(&worker).is_none(), "a question waits for the person");
     }
 
     #[test]

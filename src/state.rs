@@ -336,6 +336,8 @@ pub struct Harness {
     /// A goal metric is running; the next turn waits for it.
     #[serde(skip)]
     pub measuring: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting: Vec<String>,
 }
 
 impl Harness {
