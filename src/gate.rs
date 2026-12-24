@@ -74,7 +74,8 @@ impl Verdict {
     }
     /// The stricter of two verdicts.
     pub fn max(self, other: Verdict) -> Verdict {
-        if other.rank() > self.rank() { other } else { self }
+        let hard = |v: Verdict| matches!(v, Verdict::Ask(why) if HARD.contains(&why));
+        if (other.rank(), hard(other)) > (self.rank(), hard(self)) { other } else { self }
     }
 }
 
@@ -970,6 +971,16 @@ pub fn judge_for(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdic
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_rule_that_blocks_unattended_is_never_hidden_by_a_milder_one() {
+        let (mild, hard) = (Verdict::Ask("runs outside the sandbox"), Verdict::Ask("runs a command leo cannot read"));
+        for both in [mild.max(hard), hard.max(mild)] {
+            assert_eq!(both, hard);
+            assert_eq!(autonomous(both), Verdict::Block("runs a command leo cannot read"));
+        }
+        assert_eq!(hard.max(Verdict::Block("no")), Verdict::Block("no"));
+    }
 
     #[test]
     fn a_captain_without_publish_permission_is_asked_for_publishing_commands_only() {
