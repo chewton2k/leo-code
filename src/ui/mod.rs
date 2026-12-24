@@ -191,7 +191,6 @@ pub struct App {
     hot: std::collections::HashMap<&'static str, egui::Rect>,
     diag: Diag,
     keys: Keys,
-    /// The shortcut Settings is waiting to hear a new key for.
     recording: Option<Action>,
     rebind_refused: Option<String>,
 }

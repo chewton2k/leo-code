@@ -665,7 +665,6 @@ pub struct Settings {
     /// Named worker presets for `leo.delegate({profile})`.
     pub profiles: Vec<Profile>,
     pub favorite_models: Vec<String>,
-    /// Shortcuts changed from their defaults, by action name.
     pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
