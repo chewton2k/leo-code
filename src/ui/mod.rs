@@ -25,6 +25,7 @@ mod sprites;
 mod syntax;
 mod thread;
 mod toast;
+mod usage;
 mod widgets;
 
 use settings::*;

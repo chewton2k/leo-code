@@ -1,11 +1,14 @@
 use super::*;
 use crate::git::{CheckState, Pr};
-use crate::machine::Load;
+use super::usage::{Metric, gauge, graph};
+use crate::machine::{Load, share};
 
 pub(super) const CARD_WIDTH: f32 = 280.0;
 pub(super) const CARD_NEEDS: f32 = 760.0;
 const GIT_EVERY: Duration = Duration::from_secs(30);
-const LOAD_EVERY: Duration = Duration::from_secs(3);
+const LOAD_EVERY: Duration = crate::machine::EVERY;
+const TEXT: f32 = 13.0;
+const SMALL: f32 = 12.0;
 const EDITORS: [&str; 5] = ["Visual Studio Code", "Cursor", "Zed", "Xcode", "Sublime Text"];
 
 #[derive(Default)]
@@ -17,6 +20,7 @@ pub(super) struct Side {
     load_job: Option<Job<Load>>,
     load: Option<Load>,
     load_at: Option<Instant>,
+    chart: super::usage::Chart,
     merge_job: Option<(u64, Job<Result<(), String>>)>,
     confirm_merge: Option<(u64, String)>,
     checks_open: bool,
@@ -79,6 +83,10 @@ fn padded(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     Frame::new().inner_margin(Margin::symmetric(8, 2)).show(ui, content);
 }
 
+fn small(text: &str) -> RichText {
+    RichText::new(text).size(SMALL).color(p().muted)
+}
+
 fn caret(ui: &mut Ui, open: bool) {
     ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().faint));
 }
@@ -88,15 +96,21 @@ fn name(ui: &mut Ui, text: &str) {
 }
 
 fn counts(ui: &mut Ui, added: usize, removed: usize) {
-    ui.label(RichText::new(format!("−{removed}")).font(mono(12.0)).color(p().bad));
-    ui.label(RichText::new(format!("+{added}")).font(mono(12.0)).color(p().good));
+    ui.label(RichText::new(format!("−{removed}")).font(mono(SMALL)).color(p().bad));
+    ui.label(RichText::new(format!("+{added}")).font(mono(SMALL)).color(p().good));
 }
 
 impl App {
     fn poll_side(&mut self, ctx: &egui::Context) {
         let dir = self.git_dir();
         if self.side.dir != dir {
-            self.side = Side { dir, editors: self.side.editors.take(), fits: self.side.fits, ..Side::default() };
+            self.side = Side {
+                dir,
+                editors: self.side.editors.take(),
+                chart: self.side.chart,
+                fits: self.side.fits,
+                ..Side::default()
+            };
         }
         if let Some(info) = self.side.git_job.as_ref().and_then(take) {
             self.side.git = info;
@@ -150,6 +164,9 @@ impl App {
         }
         egui::ScrollArea::vertical().id_salt("overview-panel").auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
+            for (style, font) in &mut ui.style_mut().text_styles {
+                font.size = if *style == egui::TextStyle::Small { SMALL } else { TEXT };
+            }
             self.folder_rows(ui);
             ui.separator();
             self.git_rows(ui);
@@ -214,7 +231,7 @@ impl App {
         let mut remove = None;
         for (i, script) in scripts.iter().enumerate() {
             let run = line(ui, script, icon::PLAY, p().muted, |ui| {
-                ui.add(egui::Label::new(RichText::new(script).font(mono(12.0)).color(p().text)).truncate());
+                ui.add(egui::Label::new(RichText::new(script).font(mono(TEXT)).color(p().text)).truncate());
             });
             if run.clicked() {
                 let dir = self.side.dir.as_deref().unwrap_or(".").replace('\'', "'\\''");
@@ -242,7 +259,7 @@ impl App {
                 }
             }
             Some(mut text) => {
-                let field = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Command, then Enter").font(mono(12.0)).desired_width(f32::INFINITY));
+                let field = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Command, then Enter").font(mono(TEXT)).desired_width(f32::INFINITY));
                 let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if entered && !text.trim().is_empty() {
                     let mut scripts = scripts;
@@ -261,7 +278,7 @@ impl App {
         let branch = self.poll_branch(&ctx).map(str::to_string);
         if let Some(branch) = branch {
             let r = line(ui, &branch, icon::GIT_BRANCH, p().link, |ui| {
-                ui.add(egui::Label::new(RichText::new(&branch).font(mono(12.5)).color(p().link)).truncate());
+                ui.add(egui::Label::new(RichText::new(&branch).font(mono(TEXT)).color(p().link)).truncate());
             });
             if r.on_hover_text("Click to copy branch name").clicked() {
                 ui.ctx().copy_text(branch.clone());
@@ -283,7 +300,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match totals {
                 Some((added, removed)) => counts(ui, added, removed),
                 None => {
-                    ui.label(tag("…"));
+                    ui.label(small("…"));
                 }
             });
         });
@@ -316,7 +333,7 @@ impl App {
                         self.side.confirm_merge = Some((pr.number, pr.head.clone()));
                     }
                 } else {
-                    ui.label(RichText::new(if merging { "Merging…" } else { state }).size(12.0).color(color));
+                    ui.label(RichText::new(if merging { "Merging…" } else { state }).size(SMALL).color(color));
                 }
             },
             |ui| {
@@ -330,7 +347,7 @@ impl App {
         );
         if self.side.confirm_merge.as_ref().is_some_and(|(n, head)| *n == pr.number && *head == pr.head) {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Merge #{} into its base branch?", pr.number)).size(12.0).color(p().warn));
+                ui.label(RichText::new(format!("Merge #{} into its base branch?", pr.number)).size(SMALL).color(p().warn));
                 if ui.button("Confirm merge").clicked() {
                     self.side.confirm_merge = None;
                     if let Some(dir) = self.side.dir.clone() {
@@ -373,7 +390,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_space(22.0);
                     ui.label(ico(glyph).color(color));
-                    ui.add(egui::Label::new(RichText::new(check).size(12.0).color(p().muted)).truncate());
+                    ui.add(egui::Label::new(RichText::new(check).size(SMALL).color(p().muted)).truncate());
                 });
             }
         }
@@ -406,9 +423,9 @@ impl App {
                     name(ui, "Previous agents");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         caret(ui, show_previous);
-                        ui.label(tag(&finished.len().to_string()));
+                        ui.label(small(&finished.len().to_string()));
                         if failed > 0 {
-                            ui.label(RichText::new(format!("{failed} failed")).size(12.0).color(p().bad));
+                            ui.label(RichText::new(format!("{failed} failed")).size(SMALL).color(p().bad));
                         }
                     });
                 });
@@ -437,9 +454,9 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.add(provider_logo(thread.provider, 14.0));
-            ui.label(RichText::new(thread.provider.name()).font(medium(13.0)).color(p().text));
+            ui.label(RichText::new(thread.provider.name()).font(medium(TEXT)).color(p().text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(egui::Label::new(tag(&label)).truncate());
+                ui.add(egui::Label::new(small(&label)).truncate());
             });
         });
         if !limits.is_empty() {
@@ -453,8 +470,8 @@ impl App {
                     let color = if remaining <= 10.0 { p().bad } else if remaining <= 30.0 { p().warn } else { p().text };
                     Frame::new().fill(p().tint).corner_radius(8).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(title).size(12.0).color(p().muted));
-                            ui.label(RichText::new(format!("{remaining:.0}% left")).font(medium(12.0)).color(color));
+                            ui.label(RichText::new(title).size(SMALL).color(p().muted));
+                            ui.label(RichText::new(format!("{remaining:.0}% left")).font(medium(SMALL)).color(color));
                         });
                     });
                 }
@@ -468,18 +485,33 @@ impl App {
 
     fn machine_rows(&mut self, ui: &mut Ui) {
         let Some(load) = self.side.load else {
-            ui.label(tag("Reading machine load…"));
+            ui.label(small("Reading machine load…"));
             return;
         };
-        let share = |(used, total): (u64, u64)| if total == 0 { 0.0 } else { 100.0 * used as f64 / total as f64 };
-        let size = |(used, total): (u64, u64)| format!("{:.0} / {:.0} GB", gigabytes(used), gigabytes(total));
-        for (title, percent, text) in [
-            ("CPU", load.cpu_percent, format!("{:.0}%", load.cpu_percent)),
-            ("Memory", share(load.memory), size(load.memory)),
-            ("Disk", share(load.disk), size(load.disk)),
-        ] {
-            let (bar, _) = super::thread::usage_row(ui, title, &text);
-            usage_bar(ui, bar, percent);
+        let short = |(used, total): (u64, u64)| format!("{:.0}/{:.0} GB", gigabytes(used), gigabytes(total));
+        let long = |name: &str, (used, total): (u64, u64)| {
+            format!("{name}: {:.1} of {:.0} GB in use, {:.1} GB free", gigabytes(used), gigabytes(total), gigabytes(total.saturating_sub(used)))
+        };
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let open = self.side.chart.open;
+        let gauges = [
+            (Metric::Cpu, load.cpu_percent, format!("{cores} cores"), format!("CPU: average load over the last minute across {cores} cores")),
+            (Metric::Memory, share(load.memory), short(load.memory), long("Memory", load.memory)),
+            (Metric::Disk, share(load.disk), short(load.disk), long("Disk", load.disk)),
+        ];
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let width = ui.available_width() / 3.0;
+            for (metric, percent, detail, hint) in &gauges {
+                let response = gauge(ui, width, *metric, *percent, detail, hint, open == Some(*metric));
+                self.hot.insert(metric.title(), response.rect);
+                if response.clicked() {
+                    self.side.chart.toggle(*metric);
+                }
+            }
+        });
+        if self.side.chart.open.is_some() {
+            graph(ui, &mut self.side.chart, &crate::machine::history(), crate::core::unix_now());
         }
     }
 }

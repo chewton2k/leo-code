@@ -42,6 +42,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
 | `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows and the create form |
 | `src/ui/sprites.rs` | pixel-art captain and crew characters |
+| `src/ui/usage.rs` | CPU, memory and disk gauges and their graph over time |
 | `src/ui/details.rs` | the Overview card: folder, editor, scripts, branch, PR checks and merge, agents, context, machine load |
 | `src/ui/sky.rs` | pixel-art backgrounds behind threads, dark mode only |
 | `src/ui/changes.rs` | Changes panel, terminal drawer |

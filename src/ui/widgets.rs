@@ -376,8 +376,11 @@ pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
 
 /// A 4px meter: hairline track, muted fill, the bad colour from 90%.
 pub(super) fn usage_bar(ui: &Ui, rect: egui::Rect, percent: f64) {
-    let color = if percent >= 90.0 { p().bad } else if percent >= 70.0 { p().warn } else { p().muted };
-    meter(ui, rect, percent, color);
+    meter(ui, rect, percent, usage_color(percent, p().muted));
+}
+
+pub(super) fn usage_color(percent: f64, normal: Color32) -> Color32 {
+    if percent >= 90.0 { p().bad } else if percent >= 70.0 { p().warn } else { normal }
 }
 
 

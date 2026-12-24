@@ -1,10 +1,51 @@
+use std::collections::VecDeque;
 use std::ffi::CString;
+use std::sync::Mutex;
+use std::time::Duration;
+
+pub const EVERY: Duration = Duration::from_secs(3);
+const KEEP_SECONDS: i64 = 30 * 60;
+static HISTORY: Mutex<VecDeque<Sample>> = Mutex::new(VecDeque::new());
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sample {
+    pub at: i64,
+    pub cpu: f32,
+    pub memory: f32,
+    pub disk: f32,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Load {
     pub cpu_percent: f64,
     pub memory: (u64, u64),
     pub disk: (u64, u64),
+}
+
+pub fn share((used, total): (u64, u64)) -> f64 {
+    if total == 0 { 0.0 } else { 100.0 * used as f64 / total as f64 }
+}
+
+fn keep(history: &mut VecDeque<Sample>, sample: Sample) {
+    history.push_back(sample);
+    while history.front().is_some_and(|first| first.at <= sample.at - KEEP_SECONDS) {
+        history.pop_front();
+    }
+}
+
+pub fn record(dir: String) {
+    std::thread::spawn(move || {
+        loop {
+            let load = load(&dir);
+            let sample = Sample { at: crate::core::unix_now(), cpu: load.cpu_percent as f32, memory: share(load.memory) as f32, disk: share(load.disk) as f32 };
+            keep(&mut HISTORY.lock().unwrap_or_else(|e| e.into_inner()), sample);
+            std::thread::sleep(EVERY);
+        }
+    });
+}
+
+pub fn history() -> Vec<Sample> {
+    HISTORY.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect()
 }
 
 pub fn name() -> String {
@@ -65,6 +106,17 @@ fn memory() -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_keeps_half_an_hour() {
+        let mut history = VecDeque::new();
+        for at in [0, 10, KEEP_SECONDS, KEEP_SECONDS + 5] {
+            keep(&mut history, Sample { at, cpu: 1.0, memory: 2.0, disk: 3.0 });
+        }
+        assert_eq!(history.iter().map(|s| s.at).collect::<Vec<_>>(), [10, KEEP_SECONDS, KEEP_SECONDS + 5]);
+        assert_eq!(share((1, 4)), 25.0);
+        assert_eq!(share((1, 0)), 0.0);
+    }
 
     #[test]
     fn the_load_of_this_machine_is_plausible() {
