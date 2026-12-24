@@ -3,7 +3,7 @@
 //! the program's return value goes back into the agent's context.
 
 use crate::codex::codex_model;
-use crate::core::{Core, TurnStart, transient, usage_spent};
+use crate::core::{CHIEF_PREFIX, Core, TurnStart, transient, usage_spent};
 use crate::computer;
 use crate::graph;
 use crate::state::*;
@@ -186,7 +186,14 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
         "ping" => Ok(json!({})),
         "tools/list" => {
             let st = core.lock();
-            Ok(json!({"tools": [tool_definition(&st.settings, st.thread(thread).is_some_and(Thread::is_worker))]}))
+            let t = st.thread(thread);
+            let mut tool = tool_definition(&st.settings, t.is_some_and(Thread::is_worker));
+            if t.is_some_and(is_chief)
+                && let Some(api) = tool["description"].as_str()
+            {
+                tool["description"] = format!("{api}\n\n{CHIEF_API}").into();
+            }
+            Ok(json!({"tools": [tool]}))
         }
         "tools/call" if msg["params"]["name"] == "leo_run" => {
             let code = msg["params"]["arguments"]["code"].as_str().unwrap_or_default();
@@ -278,6 +285,147 @@ const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; sta
 // diff_stat (finished workers that edited files): git diff --stat of the touched paths in the worker's directory.
 // added_lines, removed_lines, added_symbols (same workers): lines changed since HEAD in the touched paths (new files count whole) and the symbol names they gained. Committed work no longer shows.
 "#;
+
+const CHIEF_API: &str = r#"You are the chief captain, so you also have leo.captains. Captains are standing agents, each owning one job in one project; the user sees them and can stop them.
+leo.captains: {
+  list(): { captains: { id: string; name: string; project: string; job: string; status: "idle" | "working" | "needs_user" | "failed"; last: string | null }[]; projects: string[] };
+  /** Give a captain (id or name) a task and get its id back; it queues if the captain is busy. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. */
+  send(id: string, task: string): string;
+  /** Block until that captain is idle, needs the user, or `seconds` pass. */
+  wait(id: string, seconds?: number): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
+  /** Suggest a new captain. Only this call records the suggestion: writing it in your reply does nothing. Nothing is created until the user clicks it in their Captains list. */
+  propose(o: { project: string; name: string; job: string; skills?: string[] }): string;
+};"#;
+
+const CHIEF_SENDS: usize = 8;
+const ASKED: &str = "Asked ";
+const PROPOSALS: usize = 4;
+
+fn is_chief(t: &Thread) -> bool {
+    !t.is_worker() && t.captain.as_ref().is_some_and(|c| c.chief)
+}
+
+fn captain_state(t: &Thread) -> Value {
+    let status = if t.status == Status::WaitingApproval {
+        "needs_user"
+    } else if t.busy() {
+        "working"
+    } else if t.status == Status::Failed {
+        "failed"
+    } else {
+        "idle"
+    };
+    json!({"status": status, "last": t.final_text.as_deref().map(|s| s.chars().take(1500).collect::<String>())})
+}
+
+fn one_line<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, String> {
+    let text = v[key].as_str().map(str::trim).unwrap_or_default();
+    if text.is_empty() || text.chars().count() > max || text.chars().any(char::is_control) {
+        return Err(format!("{key} must be one line of 1 to {max} characters"));
+    }
+    Ok(text)
+}
+
+fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, launch: &dyn Fn(&Arc<Core>, &str, TurnStart)) -> Result<Value, String> {
+    let others = |st: &State| -> Vec<String> {
+        let other = |t: &&Thread| t.id != thread && !t.archived && !t.is_worker() && t.captain.as_ref().is_some_and(|c| !c.chief);
+        st.threads.iter().filter(other).map(|t| t.id.clone()).collect()
+    };
+    let (chief, known) = {
+        let st = core.lock();
+        let t = st.thread(thread).filter(|t| is_chief(t)).ok_or("only the chief captain can use leo.captains")?;
+        (t.captain.as_ref().map(|c| c.name.clone()).unwrap_or_default(), others(&st))
+    };
+    let target = || {
+        let asked = v["id"].as_str().unwrap_or_default();
+        let st = core.lock();
+        let named = |id: &&String| st.thread(id).and_then(|t| t.captain.as_ref()).is_some_and(|c| c.name.eq_ignore_ascii_case(asked));
+        let mut matches = known.iter().filter(|id| *id == asked);
+        let mut by_name = known.iter().filter(named);
+        matches.next().or_else(|| by_name.next().filter(|_| by_name.next().is_none())).cloned()
+            .ok_or("no such captain, or two share that name; use an id from leo.captains.list()")
+    };
+    match v["op"].as_str().unwrap_or_default() {
+        "list" => {
+            let st = core.lock();
+            let open = |id: &str| st.project(id).filter(|p| !p.archived).map(|p| p.name.clone());
+            let captains: Vec<Value> = known.iter().filter_map(|id| {
+                let t = st.thread(id)?;
+                let c = t.captain.as_ref()?;
+                let mut entry = captain_state(t);
+                (entry["id"], entry["name"], entry["project"], entry["job"]) = (json!(id), json!(c.name), json!(open(&t.project)?), json!(c.job));
+                Some(entry)
+            }).collect();
+            let projects: Vec<&str> = st.projects.iter().filter(|p| !p.archived).map(|p| p.name.as_str()).collect();
+            Ok(json!({"captains": captains, "projects": projects}))
+        }
+        "send" => {
+            let id = &target()?;
+            let task = v["task"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 8000).ok_or("task must be 1 to 8000 bytes of text")?;
+            core.ensure_loaded(thread);
+            let name = {
+                let st = core.lock();
+                let chief_thread = st.thread(thread).ok_or("thread is gone")?;
+                let sent = chief_thread.items.iter().rev().take_while(|i| i.kind != Kind::User || !i.detail.is_empty())
+                    .filter(|i| i.kind == Kind::Notice && i.text.starts_with(ASKED)).count();
+                if sent >= CHIEF_SENDS {
+                    return Err(format!("you have handed out {CHIEF_SENDS} tasks for this message; report to the user"));
+                }
+                let t = st.thread(id).ok_or("that captain is gone")?;
+                if !st.settings.prefs(t.provider).enabled {
+                    return Err(format!("that captain's provider, {}, is turned off in Settings", t.provider.short_label()));
+                }
+                t.title.clone()
+            };
+            let message = format!("{CHIEF_PREFIX} {chief}, not from the user. Publishing needs the user's approval.\n\n{task}");
+            if let Some(start) = core.prepare_send(id, &message, vec![]) {
+                launch(core, id, start);
+            }
+            let first: String = task.lines().next().unwrap_or_default().chars().take(120).collect();
+            core.notice(thread, format!("{ASKED}{name}: {first}"));
+            Ok(json!(id))
+        }
+        "wait" => {
+            let id = &target()?;
+            let asked = v["seconds"].as_f64().filter(|s| *s >= 0.0).unwrap_or(600.0).min(3600.0);
+            let left = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(5));
+            core.wait_until(left.min(Duration::from_secs_f64(asked)), |st| {
+                st.thread(id).is_none_or(|t| !t.busy() || t.status == Status::WaitingApproval)
+            });
+            core.ensure_loaded(id);
+            core.lock().thread(id).map(captain_state).ok_or_else(|| "that captain is gone".into())
+        }
+        "propose" => {
+            let name = one_line(v, "name", 40)?;
+            let job = v["job"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 600).ok_or("job must be 1 to 600 characters")?;
+            let project = one_line(v, "project", 200)?;
+            let skills: Vec<String> = v["skills"].as_array().into_iter().flatten().take(8)
+                .filter_map(|s| s.as_str()).map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 60 && !s.chars().any(|c| c.is_control() || c == ','))
+                .map(str::to_string).collect();
+            let project = {
+                let st = core.lock();
+                let found = st.projects.iter().find(|p| !p.archived && (p.id == project || p.name == project));
+                let id = found.map(|p| p.id.clone()).ok_or("no open project by that name; see leo.captains.list().projects")?;
+                let taken = st.threads.iter().filter(|t| !t.archived && t.project == id).filter_map(|t| t.captain.as_ref())
+                    .chain(st.proposals.iter().filter(|(p, _)| *p == id).map(|(_, c)| c))
+                    .any(|c| c.name.eq_ignore_ascii_case(name));
+                if taken {
+                    return Err(format!("{name} already exists or is already proposed there"));
+                }
+                if st.proposals.len() >= PROPOSALS {
+                    return Err("too many proposals are waiting for the user".into());
+                }
+                id
+            };
+            let captain = Captain { name: name.into(), role: "Helper".into(), job: job.into(), skills, crew_limit: 4, resume: true, ..Default::default() };
+            core.update(|st| st.proposals.push((project, captain)));
+            core.notice(thread, format!("Suggested a new captain, {name}. Click it in Captains to create it."));
+            Ok(json!(format!("{name} is now suggested in the user's Captains list. It does not exist and is not in list() until the user creates it.")))
+        }
+        _ => Err("unknown captains call".into()),
+    }
+}
 
 /// `worker` threads cannot delegate, so their text leaves out the API from `delegate` through `cancel`.
 pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
@@ -1317,6 +1465,9 @@ fn run_with(
             }
             Ok(value)
         })))?;
+        let launch = Rc::new(launch);
+        let (c, t, start_captain) = (core.clone(), thread.to_string(), launch.clone());
+        g.set("__captains", host(Box::new(move |v| Ok(captains_call(&c, &t, &v, deadline, &*start_captain)?))))?;
         let (c, t) = (core.clone(), thread.to_string());
         let shared = coordination.clone();
         let l = logs.clone();
@@ -1510,6 +1661,12 @@ const leo = Object.freeze({
     events: (from, to) => __call(__context, { op: 'events', from, to }),
     collapse: (from, to, summary) => __call(__context, { op: 'collapse', from, to, summary }),
     get: (tag) => __call(__context, { op: 'get', tag }),
+  }),
+  captains: Object.freeze({
+    list: () => __call(__captains, { op: 'list' }),
+    send: (id, task) => __call(__captains, { op: 'send', id, task }),
+    wait: (id, seconds) => __call(__captains, { op: 'wait', id, seconds }),
+    propose: (o) => __call(__captains, { ...o, op: 'propose' }),
   }),
   delegate: (o) => __call(__delegate, o),
   wait: (id, seconds, o) => __call(__wait, { ids: [id], ...__opts(seconds, o) })[0],
@@ -2382,6 +2539,65 @@ mod tests {
             run(&c, &t, "return [typeof require, typeof fetch, typeof std, typeof os].join(',')").unwrap(),
             "undefined,undefined,undefined,undefined"
         );
+    }
+
+    fn captain_in(c: &Arc<Core>, captain: Captain) -> String {
+        let t = parent(c, 0);
+        c.set_captain(&t, captain);
+        t
+    }
+
+    #[test]
+    fn only_the_chief_reaches_other_captains_and_its_tasks_ask_before_publishing() {
+        let (c, _d) = core();
+        let chief = captain_in(&c, Captain { name: "Leo".into(), chief: true, ..Default::default() });
+        let pinch = captain_in(&c, Captain { name: "Pinch".into(), push: true, ..Default::default() });
+        let iris = captain_in(&c, Captain { name: "Iris".into(), push: true, ..Default::default() });
+        let plain = parent(&c, 0);
+        let sent: Rc<std::cell::RefCell<Vec<(String, String)>>> = Rc::default();
+        let call = |thread: &str, code: String| {
+            let sent = sent.clone();
+            run_with(&c, thread, &code, RUN_LIMIT, move |_, id, start| sent.borrow_mut().push((id.to_string(), start.2)))
+        };
+
+        assert!(call(&pinch, "return leo.captains.list()".into()).unwrap_err().contains("only the chief"));
+        let listed = call(&chief, "return leo.captains.list().captains.map(x => x.name).sort()".into()).unwrap();
+        assert_eq!(listed, r#"["Iris","Pinch"]"#);
+        for wrong in [&plain, &chief] {
+            let err = call(&chief, format!("leo.captains.send('{wrong}', 'ship it')")).unwrap_err();
+            assert!(err.contains("no such captain"), "{err}");
+        }
+        assert!(sent.borrow().is_empty());
+        assert_eq!(call(&chief, "return leo.captains.send('pinch', 'look')".into()).unwrap(), pinch);
+        assert_eq!(sent.borrow_mut().pop().unwrap().0, pinch);
+        c.edit(&pinch, |t| t.status = Status::Idle);
+
+        call(&chief, format!("leo.captains.send('{pinch}', 'Fix the draft bug')")).unwrap();
+        assert_eq!(sent.borrow()[0].0, pinch);
+        assert!(sent.borrow()[0].1.starts_with(CHIEF_PREFIX), "{}", sent.borrow()[0].1);
+        c.prepare_send(&iris, "push when done", vec![]);
+        let st = c.lock();
+        assert!(st.thread(&pinch).unwrap().ask_push);
+        assert!(!st.thread(&iris).unwrap().ask_push);
+        drop(st);
+
+        let many = format!("for (let i = 0; i < 8; i++) leo.captains.send('{pinch}', 'again')");
+        assert!(call(&chief, many).unwrap_err().contains("8 tasks"));
+    }
+
+    #[test]
+    fn a_proposed_captain_waits_for_the_user_and_gets_no_permissions() {
+        let (c, _d) = core();
+        let chief = captain_in(&c, Captain { name: "Leo".into(), chief: true, ..Default::default() });
+        let before = c.lock().threads.len();
+        let project = c.lock().projects[0].name.clone();
+        run(&c, &chief, &format!("leo.captains.propose({{ project: '{project}', name: 'Quill', job: 'Release notes', push: true, switch: true, chief: true, crew_limit: 99 }})")).unwrap();
+        let err = run(&c, &chief, "leo.captains.propose({ project: 'nope', name: 'Other', job: 'x' })").unwrap_err();
+        assert!(err.contains("no open project"), "{err}");
+        let st = c.lock();
+        assert_eq!((st.threads.len(), st.proposals.len()), (before, 1));
+        let captain = &st.proposals[0].1;
+        assert_eq!((captain.name.as_str(), captain.push, captain.switch, captain.chief, captain.crew_limit), ("Quill", false, false, false, 4));
     }
 
     #[test]

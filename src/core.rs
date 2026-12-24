@@ -64,6 +64,8 @@ pub(crate) const AUTO_DETAIL: &str = "auto";
 /// Start of the notice an undo leaves; the last such notice carries the Redo button.
 pub(crate) const UNDONE: &str = "Files restored to before this message";
 
+pub(crate) const CHIEF_PREFIX: &str = "[leo] From your chief captain";
+
 /// The latest complete user request for retry or resume.
 pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
     items.iter().rev().find(|i| i.kind == Kind::User && i.detail != STEER_DETAIL && i.detail != AUTO_DETAIL)
@@ -1480,6 +1482,9 @@ impl Core {
         if !t.is_worker() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
             let hints = self.memory.context_hints(&self.store, &t.project, &text, 700);
             t.recall = (!hints.is_empty()).then(|| format!("{}\n{hints}", crate::memory::HINTS_HEADER));
+        }
+        if let Some(c) = &t.captain {
+            t.ask_push = !c.push || text.starts_with(CHIEF_PREFIX);
         }
         let start = begin_turn_with(t, text, images);
         if compact {
@@ -3385,7 +3390,11 @@ fn apply_captain(st: &mut State, thread: &str, captain: Captain) {
 }
 
 fn captain_brief(c: &Captain) -> String {
-    let mut brief = format!("[leo] You are {}, a standing {} captain for this project, working in your own copy of it.", c.name, c.role.to_lowercase());
+    let mut brief = if c.chief {
+        format!("[leo] You are {}, the chief captain. The user talks to you. Hand work to the captain that owns it with leo.captains (list, send, wait), check what comes back, and report plainly. If no captain fits, do small things yourself, or suggest one by calling leo.captains.propose; only that call suggests a captain, naming one in your reply does nothing.", c.name)
+    } else {
+        format!("[leo] You are {}, a standing {} captain for this project, working in your own copy of it.", c.name, c.role.to_lowercase())
+    };
     if !c.job.trim().is_empty() {
         brief.push_str(&format!("\nYour job: {}", c.job.trim()));
     }

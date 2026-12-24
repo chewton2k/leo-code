@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const PICKS: [&str; 9] = ["pinch", "iris", "quill", "mochi", "ribbit", "bolt", "inky", "pip", "boo"];
+pub(super) const PICKS: [&str; 10] = ["leo", "pinch", "iris", "quill", "mochi", "ribbit", "bolt", "inky", "pip", "boo"];
 pub(super) const HANDS: [&str; 3] = ["hand1", "hand2", "hand3"];
 
 struct Sprite {
@@ -10,7 +10,13 @@ struct Sprite {
     rows: &'static [&'static str],
 }
 
-const SPRITES: [Sprite; 12] = [
+const SPRITES: [Sprite; 13] = [
+    Sprite {
+        name: "leo",
+        eye_socket: 'Y',
+        colors: &[('M', 0xb5652d), ('Y', 0xf0b54e), ('E', 0x1c1712), ('W', 0xf6f2e9), ('N', 0x6d3a22)],
+        rows: &["................", "...MM......MM...", "..MYYMMMMMMYYM..", "..MMMMMMMMMMMM..", ".MMMMYYYYYYMMMM.", ".MMYYYYYYYYYYMM.", "MMYYEEYYYYEEYYMM", "MMYYEEYYYYEEYYMM", "MMYYYYYYYYYYYYMM", "MMYYWWWNNWWWYYMM", ".MMYWWWNNWWWYMM.", ".MMYWWNWWNWWYMM.", "..MMMWWWWWWMMM..", "...MMMMMMMMMM...", ".....MMMMMM.....", "................"],
+    },
     Sprite {
         name: "pinch",
         eye_socket: 'W',
@@ -93,7 +99,7 @@ pub(super) enum Pose {
 }
 
 fn find(name: &str) -> &'static Sprite {
-    SPRITES.iter().find(|s| s.name == name).unwrap_or(&SPRITES[3])
+    SPRITES.iter().find(|s| s.name == name).unwrap_or(&SPRITES[4])
 }
 
 fn cell(sprite: &Sprite, ch: char, pose: Pose) -> Option<Color32> {

@@ -10,7 +10,10 @@ struct Role {
     skills: &'static str,
 }
 
-const ROLES: [Role; 4] = [
+const CHIEF: &str = "Chief";
+
+const ROLES: [Role; 5] = [
+    Role { name: CHIEF, captain: "Leo", sprite: "leo", job: "Take what the user asks, give each part to the captain who owns it, check the results and report back.", skills: "" },
     Role { name: "Bug fixer", captain: "Pinch", sprite: "pinch", job: "Reproduce each bug first, then fix it with a test that fails without the fix.", skills: "diagnosing-bugs, tdd" },
     Role { name: "Reviewer", captain: "Iris", sprite: "iris", job: "Review open pull requests for real bugs.", skills: "deep-review" },
     Role { name: "Release notes", captain: "Quill", sprite: "quill", job: "Write what changed each week, for the people who use the app.", skills: "humanizer" },
@@ -28,17 +31,19 @@ pub(super) struct Form {
     captain: Captain,
     skills: String,
     notes: String,
+    proposal: Option<(String, String)>,
 }
 
 impl Form {
-    fn new(project: String) -> Self {
-        let mut form = Form { editing: None, project, captain: Captain { crew_limit: 4, resume: true, ..Default::default() }, skills: String::new(), notes: String::new() };
-        form.apply(&ROLES[0]);
+    fn new(project: String, has_chief: bool) -> Self {
+        let mut form = Form { editing: None, project, captain: Captain { crew_limit: 4, resume: true, ..Default::default() }, skills: String::new(), notes: String::new(), proposal: None };
+        form.apply(&ROLES[usize::from(has_chief)]);
         form
     }
 
     fn apply(&mut self, role: &Role) {
         self.captain.role = role.name.into();
+        self.captain.chief = role.name == CHIEF;
         self.captain.name = role.captain.into();
         self.captain.sprite = role.sprite.into();
         self.captain.job = role.job.into();
@@ -76,6 +81,10 @@ fn field(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
 }
 
 impl App {
+    fn has_chief(&self) -> bool {
+        self.core.lock().threads.iter().any(|t| !t.archived && t.captain.as_ref().is_some_and(|c| c.chief))
+    }
+
     pub(super) fn new_captain_form(&mut self) {
         let project = {
             let st = self.core.lock();
@@ -83,7 +92,10 @@ impl App {
             self.project.as_ref().filter(open).cloned().or_else(|| st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone()))
         };
         match project {
-            Some(project) => self.show_captain_form(Form::new(project)),
+            Some(project) => {
+                let form = Form::new(project, self.has_chief());
+                self.show_captain_form(form);
+            }
             None => self.toast("Open a project first; a captain works in one project"),
         }
     }
@@ -91,7 +103,7 @@ impl App {
     fn edit_captain(&mut self, thread: &Thread) {
         let Some(captain) = thread.captain.clone() else { return };
         let (skills, notes) = (captain.skills.join(", "), captain.notes.join("\n"));
-        self.show_captain_form(Form { editing: Some(thread.id.clone()), project: thread.project.clone(), captain, skills, notes });
+        self.show_captain_form(Form { editing: Some(thread.id.clone()), project: thread.project.clone(), captain, skills, notes, proposal: None });
     }
 
     fn show_captain_form(&mut self, form: Form) {
@@ -107,6 +119,8 @@ impl App {
         let Some(mut form) = self.captain_form.take() else { return };
         let projects: Vec<(String, String)> = self.core.lock().projects.iter().filter(|p| !p.archived).map(|p| (p.id.clone(), p.name.clone())).collect();
         let (mut save, mut cancel) = (false, false);
+        let has_chief = self.has_chief();
+        let cannot_lead = form.captain.chief && form.editing.is_none() && self.provider == Provider::Agy;
         egui::ScrollArea::vertical().id_salt("captain-form").auto_shrink(false).show(ui, |ui| {
             column(ui, |ui| {
                 ui.add_space(64.0);
@@ -115,13 +129,18 @@ impl App {
                     ui.vertical(|ui| {
                         let title = if form.editing.is_some() { "Captain settings" } else { "New captain" };
                         ui.label(RichText::new(title).font(medium(18.0)).color(p().text));
-                        ui.label(RichText::new("A standing helper for one job in one project. It works in its own copy.").color(p().muted));
+                        let about = if form.captain.chief {
+                            "Your main agent. You talk to it, and it gives work to your other captains."
+                        } else {
+                            "A standing helper for one job in one project. It works in its own copy."
+                        };
+                        ui.label(RichText::new(about).color(p().muted));
                     });
                 });
                 if form.editing.is_none() {
                     field(ui, "Job type", |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            for role in &ROLES {
+                            for role in ROLES.iter().filter(|role| role.name != CHIEF || !has_chief) {
                                 if ui.selectable_label(form.captain.role == role.name, role.name).clicked() {
                                     form.apply(role);
                                 }
@@ -184,8 +203,11 @@ impl App {
                     ui.label(RichText::new("Changes to the job, skills and notes apply from its next new session.").size(12.0).color(p().faint));
                 }
                 ui.add_space(16.0);
+                if cannot_lead {
+                    ui.label(RichText::new("The chief needs Claude or Codex. Pick one of them in the composer first.").color(p().warn));
+                }
                 ui.horizontal(|ui| {
-                    let ready = !form.captain.name.trim().is_empty() && projects.iter().any(|(id, _)| *id == form.project);
+                    let ready = !cannot_lead && !form.captain.name.trim().is_empty() && projects.iter().any(|(id, _)| *id == form.project);
                     let label = if form.editing.is_some() { "Save" } else { "Create captain" };
                     let create = ui.add_enabled(ready, primary_button(label));
                     self.hot.insert("create-captain", create.rect);
@@ -204,6 +226,9 @@ impl App {
                 }
                 None => {
                     let effort = (!self.effort.is_empty()).then(|| self.effort.clone());
+                    if let Some((project, name)) = &form.proposal {
+                        self.core.update(|st| st.proposals.retain(|(p, c)| !(p == project && c.name == *name)));
+                    }
                     self.core.new_captain(&form.project, self.provider, &self.model, effort, captain)
                 }
             };
@@ -213,12 +238,10 @@ impl App {
         }
     }
 
-    fn captain_block(&mut self, ui: &mut Ui, width: f32, thread: &Thread, all: &[Thread]) {
-        let Some(captain) = &thread.captain else { return };
-        let (word, color, pose) = status(thread, all);
-        let selected = self.thread.as_deref() == Some(thread.id.as_str()) && !self.show_agents;
+    #[allow(clippy::too_many_arguments)]
+    fn block(&mut self, ui: &mut Ui, width: f32, name: &str, art: &str, word: &str, color: Color32, pose: Pose, selected: bool) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, BLOCK_HEIGHT), Sense::click());
-        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &captain.name));
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name));
         ui.painter().rect_filled(rect, 10, row_fill(ui, &response, selected));
         if response.has_focus() {
             ui.painter().rect_stroke(rect, 10, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
@@ -237,20 +260,28 @@ impl App {
             ui.data_mut(|d| d.remove::<f64>(start));
         }
         let pose = if hovered && pose == Pose::Asleep { Pose::Still } else { pose };
-        let art = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 21.0 - jump), egui::Vec2::splat(ART));
-        sprite(&mut ui.new_child(egui::UiBuilder::new().max_rect(art)), &captain.sprite, ART, pose);
+        let at = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 21.0 - jump), egui::Vec2::splat(ART));
+        sprite(&mut ui.new_child(egui::UiBuilder::new().max_rect(at)), art, ART, pose);
         let area = rect.shrink2(egui::vec2(4.0, 0.0)).with_min_y(rect.top() + 39.0);
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Center)));
         inner.spacing_mut().item_spacing.y = 0.0;
         inner.style_mut().interaction.selectable_labels = false;
-        inner.add(egui::Label::new(RichText::new(&captain.name).font(medium(12.0)).color(p().text)).truncate());
+        inner.add(egui::Label::new(RichText::new(name).font(medium(12.0)).color(p().text)).truncate());
         inner.label(RichText::new(word).size(11.0).color(color));
+        response.on_hover_text(name)
+    }
+
+    fn captain_block(&mut self, ui: &mut Ui, width: f32, thread: &Thread, all: &[Thread]) {
+        let Some(captain) = &thread.captain else { return };
+        let (word, color, pose) = status(thread, all);
+        let selected = self.thread.as_deref() == Some(thread.id.as_str()) && !self.show_agents;
+        let response = self.block(ui, width, &captain.name, &captain.sprite, word, color, pose, selected);
         let crew = all.iter().filter(|t| t.parent.as_deref() == Some(thread.id.as_str()) && t.busy());
         for (i, _) in crew.enumerate().take(3) {
-            let at = egui::Rect::from_min_size(egui::pos2(rect.right() - 13.0, rect.top() + 6.0 + i as f32 * 12.0), egui::Vec2::splat(10.0));
+            let min = egui::pos2(response.rect.right() - 13.0, response.rect.top() + 6.0 + i as f32 * 12.0);
+            let at = egui::Rect::from_min_size(min, egui::Vec2::splat(10.0));
             sprite(&mut ui.new_child(egui::UiBuilder::new().max_rect(at)), HANDS[i % HANDS.len()], 10.0, Pose::Working);
         }
-        let response = response.on_hover_text(&captain.name);
         if response.clicked() {
             self.open_thread(thread.project.clone(), thread.id.clone());
         }
@@ -267,28 +298,58 @@ impl App {
         });
     }
 
+    fn proposal_block(&mut self, ui: &mut Ui, width: f32, project: &str, captain: &Captain) {
+        let response = self.block(ui, width, &captain.name, &captain.sprite, "suggested", p().link, Pose::Still, false);
+        if response.clicked() {
+            let (skills, notes) = (captain.skills.join(", "), String::new());
+            let proposal = Some((project.to_string(), captain.name.clone()));
+            self.show_captain_form(Form { editing: None, project: project.into(), captain: captain.clone(), skills, notes, proposal });
+        }
+        response.context_menu(|ui| {
+            menu_rows(ui);
+            if ui.button("Dismiss").clicked() {
+                self.core.update(|st| st.proposals.retain(|(p, c)| !(p == project && c.name == captain.name)));
+                ui.close();
+            }
+        });
+    }
+
     pub(super) fn captain_rows(&mut self, ui: &mut Ui, captains: &[&Thread], all: &[Thread]) {
+        let proposals = self.core.lock().proposals.clone();
+        let empty = captains.is_empty() && proposals.is_empty();
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             ui.label(RichText::new("Captains").size(12.0).color(p().faint));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !captains.is_empty() && ui.add(egui::Button::new(ico(icon::PLUS).color(p().muted)).frame(false)).on_hover_text("New captain").clicked() {
+                if !empty && ui.add(egui::Button::new(ico(icon::PLUS).color(p().muted)).frame(false)).on_hover_text("New captain").clicked() {
                     self.new_captain_form();
                 }
             });
         });
         let columns = (((ui.available_width() + GAP) / (BLOCK_MIN + GAP)) as usize).max(1);
         let width = (ui.available_width() - GAP * (columns - 1) as f32) / columns as f32;
-        for line in captains.chunks(columns) {
+        let mut ordered = captains.to_vec();
+        ordered.sort_by_key(|t| !t.captain.as_ref().is_some_and(|c| c.chief));
+        let used: Vec<&str> = captains.iter().filter_map(|t| t.captain.as_ref()).map(|c| c.sprite.as_str()).collect();
+        let mut free = PICKS.iter().skip(1).filter(|art| !used.contains(*art)).cycle();
+        let mut blocks: Vec<Result<&Thread, Box<(String, Captain)>>> = ordered.into_iter().map(Ok).collect();
+        blocks.extend(proposals.into_iter().map(|(project, captain)| {
+            let sprite = free.next().copied().unwrap_or(PICKS[1]).to_string();
+            Err(Box::new((project, Captain { sprite, ..captain })))
+        }));
+        for line in blocks.chunks(columns) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
-                for thread in line {
-                    self.captain_block(ui, width, thread, all);
+                for block in line {
+                    match block {
+                        Ok(thread) => self.captain_block(ui, width, thread, all),
+                        Err(suggested) => self.proposal_block(ui, width, &suggested.0, &suggested.1),
+                    }
                 }
             });
             ui.add_space(GAP);
         }
-        if captains.is_empty() {
+        if empty {
             let response = row(ui, "New captain", false, 0.0, |ui| {
                 ui.add_sized([20.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
                 ui.label(RichText::new("New captain").color(p().muted));

@@ -360,6 +360,7 @@ pub struct Captain {
     pub push: bool,
     pub switch: bool,
     pub resume: bool,
+    pub chief: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -601,6 +602,8 @@ pub struct State {
     /// One-time message for the user, e.g. that saved state had to be recovered.
     #[serde(skip)]
     pub notice: Option<String>,
+    #[serde(skip)]
+    pub proposals: Vec<(String, Captain)>,
 }
 
 /// Appended to both providers' instructions while short replies are on.
