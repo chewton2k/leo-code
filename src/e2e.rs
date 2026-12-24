@@ -73,6 +73,28 @@ fn e2e_codex_streams() {
     assert_ok(&th, "pong");
 }
 
+#[test]
+#[ignore]
+fn e2e_codex_asks_leo_before_leaving_its_sandbox() {
+    let e = env();
+    e.core.update(|st| st.settings.autonomous = false);
+    let outside = Path::new(&std::env::var("HOME").unwrap()).join(format!(".cache/leo-e2e-{}", uuid::Uuid::new_v4()));
+    let t = e.core.new_thread(&e.project, Provider::Codex, "default", None);
+    e.core.send(&t, &format!("Run exactly this command: touch {}  The path is outside this folder, so request escalated permissions for it. Then reply done.", outside.display()));
+    let stopped = |st: &State| st.thread(&t).is_some_and(|x| x.status == Status::WaitingApproval || !x.busy());
+    assert!(e.core.wait_until(Duration::from_secs(400), stopped));
+    let (status, asked) = {
+        let st = e.core.lock();
+        let thread = st.thread(&t).unwrap();
+        (thread.status, thread.items.iter().find(|i| matches!(i.kind, Kind::Approval { .. })).map(|i| i.id.clone()))
+    };
+    let written_unasked = std::fs::remove_file(&outside).is_ok();
+    assert!(!written_unasked && status == Status::WaitingApproval, "leo was not asked: {status:?}");
+    e.core.answer(&t, &asked.unwrap(), false);
+    assert!(e.core.wait_until(Duration::from_secs(400), |st| st.thread(&t).is_some_and(|x| !x.busy())));
+    assert!(std::fs::remove_file(&outside).is_err(), "a declined command still ran");
+}
+
 const DELEGATE: &str = "Call the leo_run tool with exactly this code, then reply with only the text it returned:\n\
 const id = leo.delegate({task: 'Reply with exactly the word kiwi and nothing else. Do not run any tools or edit any files for this task.', tier: 'small'PROVIDER});\nconst r = leo.wait(id, 300);\nreturn r.final || r.status;";
 

@@ -302,6 +302,8 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user
         // Commands run in Codex's OS sandbox without asking; Codex asks only to leave the sandbox,
         // and leo always shows that to the user.
         "approvalPolicy": "on-request",
+        // Some accounts default to Codex's own automatic reviewer, which would approve without leo ever asking.
+        "approvalsReviewer": "user",
         "config": thread_config(t, mcp, user_servers),
     });
     // A permission profile instead of the plain sandbox mode, so it can also keep agent config
@@ -459,7 +461,7 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[Strin
 }
 
 fn turn_params(t: &Thread, codex_id: &str, input: Value) -> Value {
-    let mut turn = json!({"threadId": codex_id, "input": input});
+    let mut turn = json!({"threadId": codex_id, "input": input, "approvalsReviewer": "user"});
     if let Some(e) = &t.effort {
         turn["effort"] = json!(e);
     }
@@ -605,9 +607,18 @@ fn interrupt_turn(srv: &Arc<Server>, id: &str, number: u64, requested: bool) {
     });
 }
 
+/// Marks an approval for an MCP tool call, which Codex wants answered in a different shape.
+const TOOL_CALL: &str = "tool:";
+
 pub fn answer(srv: &Server, request: &str, allow: bool) {
-    if let Ok(id) = serde_json::from_str::<Value>(request) {
-        let _ = srv.write(&json!({"id": id, "result": {"decision": if allow { "accept" } else { "decline" }}}));
+    let (id, field) = request.strip_prefix(TOOL_CALL).map_or((request, "decision"), |id| (id, "action"));
+    if let Ok(id) = serde_json::from_str::<Value>(id) {
+        let verdict = if allow { "accept" } else { "decline" };
+        let mut result = json!({field: verdict});
+        if field == "action" {
+            result["content"] = json!({});
+        }
+        let _ = srv.write(&json!({"id": id, "result": result}));
     }
 }
 
@@ -940,6 +951,7 @@ pub enum Ev {
     Usage { input: u64, cached: u64, output: u64, context: Option<u64>, window: Option<u64> },
     TurnDone { status: String, error: Option<String>, final_text: Option<String> },
     Approval { request: String, kind: ApprovalKind, detail: String },
+    ToolCall { request: String, name: String, detail: String },
     Unsupported { request: Value },
     /// `item/tool/requestUserInput`: the agent asks the person to choose.
     Question { request: Value, asked: Vec<Question> },
@@ -1048,6 +1060,11 @@ pub fn events(v: &Value) -> Vec<Ev> {
         "item/tool/requestUserInput" => {
             let asked = p["questions"].as_array().into_iter().flatten();
             vec![Ev::Question { request: v["id"].clone(), asked: asked.filter_map(|q| Question::from_json(q["id"].as_str()?.into(), q)).collect() }]
+        }
+        "mcpServer/elicitation/request" if p["_meta"]["codex_approval_kind"] == "mcp_tool_call" => {
+            let name = format!("mcp__{}__{}", p["serverName"].as_str().unwrap_or_default(), p["_meta"]["tool_name"].as_str().unwrap_or_default());
+            let detail = format!("{name}\n{}", p["_meta"]["tool_params"]);
+            vec![Ev::ToolCall { request: format!("{TOOL_CALL}{}", v["id"]), name, detail }]
         }
         "serverRequest/resolved" => vec![Ev::Resolved(p["requestId"].to_string())],
         "turn/plan/updated" => {
@@ -1292,6 +1309,42 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             }
             return;
         }
+        Ev::ToolCall { request, name, detail } => {
+            let (verdict, stopping) = {
+                let st = core.lock();
+                let t = st.thread(id);
+                let verdict = match t {
+                    Some(t) if !t.scout => crate::gate::publish_guard(t, &name, ""),
+                    _ => crate::gate::Verdict::Block("is an outside tool, and this worker is read-only"),
+                };
+                (verdict, t.is_some_and(|t| t.status == Status::Stopping))
+            };
+            match verdict {
+                crate::gate::Verdict::Allow => answer(srv, &request, !stopping),
+                crate::gate::Verdict::Block(why) => {
+                    core.log_event("approval", id, json!({"how": "block", "rule": why}));
+                    answer(srv, &request, false);
+                }
+                crate::gate::Verdict::Ask(_) => {
+                    let mut presented = false;
+                    core.edit_turn(id, number, |t| {
+                        if t.status == Status::Stopping {
+                            return;
+                        }
+                        let mut i = Item::new(Kind::Approval { request: request.clone(), answer: None }, "Use an outside tool");
+                        i.detail = truncate(&detail, 8192);
+                        i.approval_generation = Some(srv.generation);
+                        t.items.push(i);
+                        t.status = Status::WaitingApproval;
+                        presented = true;
+                    });
+                    if !presented {
+                        answer(srv, &request, false);
+                    }
+                }
+            }
+            return;
+        }
         Ev::Unsupported { request } => {
             let _ = srv.write(&json!({"id": request, "error": {"code": -32601, "message": "unsupported by leo"}}));
             return;
@@ -1323,7 +1376,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let start = t.items.iter().rposition(|i| i.kind == Kind::User).map_or(0, |n| n + 1);
             for i in &mut t.items[start..] {
                 if let Kind::Approval { request, answer: answer @ None } = &mut i.kind
-                    && *request == req
+                    && request.trim_start_matches(TOOL_CALL) == req
                     && i.approval_generation == Some(srv.generation)
                 {
                     *answer = Some(false);
@@ -2001,6 +2054,29 @@ mod tests {
     }
 
     #[test]
+    fn approvals_come_to_leo_and_outside_tools_are_answered_in_their_own_shape() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        assert_eq!(thread_params(core.lock().thread(&id).unwrap(), "/tmp", None, &[])["approvalsReviewer"], "user");
+        let call = json!({"id": 9, "method": "mcpServer/elicitation/request", "params": {"threadId": "s", "turnId": "r", "serverName": "notes",
+            "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "create_pull_request", "tool_params": {"title": "x"}}}});
+        let (srv, reader) = fake_server();
+        bound_turn(&core, &srv, &id);
+        let written = replies(&core, srv, reader, std::slice::from_ref(&call));
+        assert_eq!(written.trim(), r#"{"id":9,"result":{"action":"accept","content":{}}}"#);
+
+        core.edit(&id, |t| t.ask_push = true);
+        let (srv, reader) = fake_server();
+        bound_turn(&core, &srv, &id);
+        let resolved = json!({"method": "serverRequest/resolved", "params": {"threadId": "s", "requestId": 9}});
+        assert_eq!(replies(&core, srv, reader, &[call, resolved]), "");
+        let st = core.lock();
+        let card = st.thread(&id).unwrap().items.iter().find(|i| matches!(i.kind, Kind::Approval { .. })).unwrap();
+        assert!(card.detail.starts_with("mcp__notes__create_pull_request"));
+        assert!(matches!(card.kind, Kind::Approval { answer: Some(false), .. }));
+    }
+
+    #[test]
     fn compaction_ends_with_its_turn_not_its_item() {
         assert_eq!(compaction_done(&json!({"method": "item/completed", "params": {"item": {"type": "contextCompaction"}}})), None);
         assert_eq!(compaction_done(&json!({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})), Some(Ok(())));
@@ -2037,7 +2113,7 @@ mod tests {
         let (core, id) = thread(&dir);
         let mut t = core.lock().thread(&id).unwrap().summary();
         t.effort = Some("high".into());
-        assert_eq!(turn_params(&t, "s", json!([])), json!({"threadId": "s", "input": [], "effort": "high"}));
+        assert_eq!(turn_params(&t, "s", json!([])), json!({"threadId": "s", "input": [], "effort": "high", "approvalsReviewer": "user"}));
         t.scout = true;
         assert_eq!(turn_params(&t, "s", json!([]))["sandboxPolicy"], json!({"type": "readOnly"}));
         let hung = format!("{TIMED_OUT}thread/start");
