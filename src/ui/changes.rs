@@ -1074,7 +1074,7 @@ impl App {
                     if r_exp.clicked() {
                         toggle_expand = true;
                     }
-                    if ui.add(egui::Button::new(ico(icon::MAGNIFYING_GLASS).color(if self.editor.find_open { p().accent } else { p().muted })).frame(false)).on_hover_text("Find in file (⌘F)").clicked() {
+                    if ui.add(egui::Button::new(ico(icon::MAGNIFYING_GLASS).color(if self.editor.find_open { p().accent } else { p().muted })).frame(false)).on_hover_text(format!("Find in file ({})", self.keys.label(Action::Filter))).clicked() {
                         self.editor.find_open = !self.editor.find_open;
                         self.editor.find_focus = self.editor.find_open;
                     }
@@ -2136,7 +2136,7 @@ impl App {
                 let short_path = tilde(&path, &std::env::var("HOME").unwrap_or_default());
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        keycap(ui, "⌃`");
+                        keycap(ui, &self.keys.label(Action::Terminal));
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.label(ico(icon::TERMINAL_WINDOW).color(p().faint));
                             ui.add(

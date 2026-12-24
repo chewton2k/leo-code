@@ -112,27 +112,27 @@ impl App {
     /// Actions first, then live threads (newest first, project name faint), filtered by `query`.
     fn palette_items(&self, mode: Mode, query: &str) -> Vec<(Cmd, String, String)> {
         let actions = [
-            (Cmd::Search(Mode::Threads), "Switch thread", "⌘T"),
-            (Cmd::NewThread, "New thread", "⌘N"),
-            (Cmd::Search(Mode::Files), "Add file to draft", "⌘P"),
-            (Cmd::Search(Mode::Symbols), "Add symbol to draft", "⇧⌘O"),
-            (Cmd::Agents, "Agents overview", "⇧⌘A"),
-            (Cmd::History, "Thread history", ""),
-            (Cmd::Waiting, "Jump to thread that needs you", "⌘J"),
-            (Cmd::Changes, "Toggle Changes and checkpoints", "⌘D"),
-            (Cmd::CodeEditor, "Open Code editor", ""),
-            (Cmd::CodeWorkspace, "Open Code workspace (expanded)", ""),
-            (Cmd::Details, "Toggle tool details and thinking", "⌃O"),
-            (Cmd::Prompt(true), "Previous message of yours", "⌥⌘↑"),
-            (Cmd::Prompt(false), "Next message of yours", "⌥⌘↓"),
-            (Cmd::Terminal, "Toggle Terminal", "⌃`"),
-            (Cmd::OpenProject, "Open project", "⌘O"),
-            (Cmd::Settings, "Settings", "⌘,"),
+            (Cmd::Search(Mode::Threads), "Switch thread", Some(Action::Threads)),
+            (Cmd::NewThread, "New thread", Some(Action::NewThread)),
+            (Cmd::Search(Mode::Files), "Add file to draft", Some(Action::Files)),
+            (Cmd::Search(Mode::Symbols), "Add symbol to draft", Some(Action::Symbols)),
+            (Cmd::Agents, "Agents overview", Some(Action::Agents)),
+            (Cmd::History, "Thread history", None),
+            (Cmd::Waiting, "Jump to thread that needs you", Some(Action::Waiting)),
+            (Cmd::Changes, "Toggle Changes and checkpoints", Some(Action::Changes)),
+            (Cmd::CodeEditor, "Open Code editor", None),
+            (Cmd::CodeWorkspace, "Open Code workspace (expanded)", None),
+            (Cmd::Details, "Toggle tool details and thinking", Some(Action::Details)),
+            (Cmd::Prompt(true), "Previous message of yours", Some(Action::PrevPrompt)),
+            (Cmd::Prompt(false), "Next message of yours", Some(Action::NextPrompt)),
+            (Cmd::Terminal, "Toggle Terminal", Some(Action::Terminal)),
+            (Cmd::OpenProject, "Open project", Some(Action::OpenProject)),
+            (Cmd::Settings, "Settings", Some(Action::Settings)),
         ];
         let st = self.core.lock();
         let matches_draft = mode == Mode::Threads && subsequence("draft", query);
         actions.into_iter().filter(|(_, label, _)| mode == Mode::Commands && subsequence(label, query))
-            .map(|(cmd, label, keys)| (cmd, label.to_string(), keys.to_owned()))
+            .map(|(cmd, label, action)| (cmd, label.to_string(), action.map_or_else(String::new, |a| self.keys.label(a))))
             .chain(st.threads.iter().rev().filter(|t| !t.archived).filter_map(|t| {
                 let project = st.project(&t.project).filter(|p| !p.archived)?;
                 let matches = subsequence(&t.title, query) || subsequence(&project.name, query);
@@ -259,13 +259,14 @@ impl App {
                     }).inner;
                     ui.memory_mut(|m| m.request_focus(input_id));
                     let reset_scroll = palette.results.is_none() || edit.changed();
+                    let none_yet = format!("No threads yet. Close this panel and press {} to start one.", self.keys.label(Action::NewThread));
                     let empty = if matches!(palette.mode, Mode::Commands | Mode::Threads) {
                         if edit.changed() || palette.results.is_none() {
                             palette.results = Some(self.palette_items(palette.mode, &palette.query));
                             palette.sel = 0;
                         }
                         match (palette.mode, palette.query.trim().is_empty()) {
-                            (Mode::Threads, true) => "No threads yet. Close this panel and press ⌘N to start one.",
+                            (Mode::Threads, true) => &none_yet,
                             (Mode::Threads, false) => "No matching threads. Try a project name or “draft”.",
                             _ => "No matching commands or threads.",
                         }

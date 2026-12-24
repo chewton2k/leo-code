@@ -665,6 +665,7 @@ pub struct Settings {
     /// Named worker presets for `leo.delegate({profile})`.
     pub profiles: Vec<Profile>,
     pub favorite_models: Vec<String>,
+    pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
 /// A reusable worker: unset fields leave the delegation's own choice.
@@ -732,6 +733,7 @@ impl Default for Settings {
             max_procs: 10,
             autonomous: true,
             favorite_models: Vec::new(),
+            shortcuts: Default::default(),
             profiles: vec![],
         }
     }
