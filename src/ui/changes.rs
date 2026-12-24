@@ -54,11 +54,28 @@ struct SaveJob {
 /// Active tab in the resizable right-hand panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum RightTab {
-    Overview,
     #[default]
+    Launcher,
+    Overview,
     Changes,
     Code,
+    Terminal,
     Preview,
+}
+
+impl RightTab {
+    const SURFACES: [Self; 5] = [Self::Code, Self::Changes, Self::Terminal, Self::Preview, Self::Overview];
+
+    fn describe(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Launcher => ("New", icon::PLUS, "tab-new"),
+            Self::Overview => ("Overview", icon::INFO, "tab-overview"),
+            Self::Changes => ("Changes", icon::GIT_DIFF, "tab-changes"),
+            Self::Code => ("Files", icon::FILE_CODE, "tab-code"),
+            Self::Terminal => ("Terminal", icon::TERMINAL_WINDOW, "tab-terminal"),
+            Self::Preview => ("Preview", icon::GLOBE, "tab-preview"),
+        }
+    }
 }
 
 type ReloadJob = (String, String, Job<Result<LoadedFile, String>>);
@@ -67,6 +84,7 @@ type ReloadJob = (String, String, Job<Result<LoadedFile, String>>);
 #[derive(Default)]
 pub(super) struct CodeEditor {
     pub(super) tab: RightTab,
+    opened: Vec<RightTab>,
     pub(super) expanded: bool,
     tree_hidden: bool,
     wrap: bool,
@@ -1321,54 +1339,6 @@ impl App {
         }
     }
 
-    pub(super) fn expanded_editor_workspace(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        let root = self.git_dir();
-        self.editor.reset_root(&ctx, root);
-        self.tick_editor(&ctx);
-        if self.editor.root.is_some() && !self.editor.files_loaded && self.editor.files_job.is_none() {
-            self.refresh_editor_files(&ctx);
-        }
-        // Top workspace bar matching the app's 52px header rhythm
-        let project_name = self.project.as_ref().and_then(|id| self.core.lock().project(id).map(|p| p.name.clone())).unwrap_or_else(|| "Code".into());
-        let header = Frame::new().fill(p().ground).inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
-            ui.set_height(52.0);
-            ui.horizontal_centered(|ui| {
-                if self.sidebar_hidden {
-                    self.sidebar_toggle(ui);
-                }
-                ui.label(ico(icon::FILE_CODE).color(p().muted));
-                ui.label(RichText::new(&project_name).font(medium(14.0)).color(p().text));
-                if let Some(branch) = self.poll_branch(&ctx).map(str::to_string) {
-                    ui.label(ico(icon::GIT_BRANCH).size(13.0).color(p().faint));
-                    ui.label(tag(&branch));
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new((ico(icon::ARROWS_IN_SIMPLE).color(p().muted), "Back to thread")).frame(false)).clicked() {
-                        self.editor.expanded = false;
-                    }
-                    if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", "", self.show_terminal).clicked() {
-                        self.toggle_terminal();
-                    }
-                });
-            });
-        }).response.rect;
-        ui.painter().hline(header.x_range(), header.bottom(), Stroke::new(1.0, p().line));
-        if !self.editor.tree_hidden {
-            egui::Panel::left("code-explorer-panel")
-                .resizable(true)
-                .default_size(240.0)
-                .size_range(160.0..=380.0)
-                .show_separator_line(true)
-                .frame(Frame::new().fill(p().ground))
-                .show(ui, |ui| {
-                    self.editor_tree(ui, &ctx);
-                });
-        }
-        self.editor_tabs_bar(ui, &ctx);
-        self.editor_surface(ui, &ctx, true);
-    }
-
     fn code_content(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let root = self.git_dir();
@@ -1377,19 +1347,21 @@ impl App {
         if self.editor.root.is_some() && !self.editor.files_loaded && self.editor.files_job.is_none() {
             self.refresh_editor_files(&ctx);
         }
+        if self.editor.expanded {
+            if !self.editor.tree_hidden {
+                egui::Panel::right("code-explorer-panel")
+                    .resizable(true)
+                    .default_size(260.0)
+                    .size_range(160.0..=380.0)
+                    .show_separator_line(true)
+                    .frame(Frame::new().fill(p().ground))
+                    .show(ui, |ui| self.editor_tree(ui, &ctx));
+            }
+            self.editor_tabs_bar(ui, &ctx);
+            self.editor_surface(ui, &ctx, true);
+            return;
+        }
         if self.editor.open_path.is_none() {
-            Frame::new().inner_margin(Margin::symmetric(12, 2)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(tag("Explorer"));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let r_exp = ui.add(egui::Button::new(ico(icon::ARROWS_OUT_SIMPLE).color(p().muted)).frame(false)).on_hover_text("Expand editor workspace");
-                        self.hot.insert("editor-expand", r_exp.rect);
-                        if r_exp.clicked() {
-                            self.editor.expanded = true;
-                        }
-                    });
-                });
-            });
             self.editor_tree(ui, &ctx);
             return;
         }
@@ -1607,7 +1579,91 @@ impl App {
             });
     }
 
-    fn changes_content(&mut self, ui: &mut Ui) {
+    pub(super) fn close_surface(&mut self, surface: RightTab) {
+        let at = self.editor.opened.iter().position(|open| *open == surface);
+        self.editor.opened.retain(|open| *open != surface);
+        if self.editor.tab == surface {
+            let next = at.and_then(|at| self.editor.opened.get(at.min(self.editor.opened.len().saturating_sub(1))));
+            self.editor.tab = next.copied().unwrap_or_default();
+        }
+    }
+
+    fn surface_bar(&mut self, ui: &mut Ui) {
+        if self.editor.expanded && self.sidebar_hidden {
+            self.sidebar_toggle(ui);
+        }
+        egui::ScrollArea::horizontal().id_salt("surfaces").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let mut close = None;
+                for surface in self.editor.opened.clone() {
+                    let (name, _, hot) = surface.describe();
+                    let selected = self.editor.tab == surface;
+                    let attention = surface == RightTab::Code && self.editor.has_attention();
+                    let label = if attention { format!("{name} •") } else { name.to_string() };
+                    let text = RichText::new(label).font(medium(13.0)).color(if attention { p().danger } else { p().text });
+                    let chip = ui.selectable_label(selected, text);
+                    let chip = if attention { chip.on_hover_text("A file has a save error or disk conflict") } else { chip };
+                    self.hot.insert(hot, chip.rect);
+                    if chip.clicked() {
+                        self.editor.tab = surface;
+                        self.shells.wants_focus = surface == RightTab::Terminal;
+                    }
+                    if chip.middle_clicked() {
+                        close = Some(surface);
+                    }
+                    if selected {
+                        let x = ui.add(egui::Button::new(ico(icon::X).size(11.0).color(p().faint)).frame(false));
+                        x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {name}")));
+                        self.hot.insert("tab-close", x.rect);
+                        if x.clicked() {
+                            close = Some(surface);
+                        }
+                    }
+                }
+                if self.editor.tab != RightTab::Launcher {
+                    let add = ui.add(egui::Button::new(ico(icon::PLUS).color(p().muted)).frame(false));
+                    add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Open another view"));
+                    let add = add.on_hover_text("Open another view");
+                    self.hot.insert("tab-new", add.rect);
+                    if add.clicked() {
+                        self.editor.tab = RightTab::Launcher;
+                    }
+                }
+                if let Some(surface) = close {
+                    self.close_surface(surface);
+                }
+            });
+        });
+    }
+
+    fn launcher(&mut self, ui: &mut Ui) {
+        ui.add_space((ui.available_height() * 0.25).max(24.0));
+        ui.vertical_centered(|ui| ui.label(RichText::new("Open a view").font(medium(14.0)).color(p().text)));
+        ui.add_space(12.0);
+        let width = (ui.available_width() - 32.0).min(240.0);
+        let column = egui::Rect::from_min_size(egui::pos2(ui.max_rect().center().x - width / 2.0, ui.cursor().top()), egui::vec2(width, ui.available_height()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+            for surface in RightTab::SURFACES {
+                let (name, glyph, hot) = surface.describe();
+                let response = row(ui, name, false, 0.0, |ui| {
+                    ui.label(ico(glyph).color(p().muted));
+                    ui.label(RichText::new(name).color(p().text));
+                });
+                self.hot.insert(hot, response.rect);
+                if response.clicked() {
+                    self.editor.tab = surface;
+                    self.shells.wants_focus = surface == RightTab::Terminal;
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+    }
+
+    pub(super) fn changes_content(&mut self, ui: &mut Ui) {
+        let tab = self.editor.tab;
+        if tab != RightTab::Launcher && !self.editor.opened.contains(&tab) {
+            self.editor.opened.push(tab);
+        }
         let changes = self.changes.take();
         let (files, committable) = match &changes {
             Some(Ok(view)) => (view.files.as_slice(), view.committable.as_slice()),
@@ -1628,6 +1684,15 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (glyph, tip) = if self.editor.expanded { (icon::ARROWS_IN_SIMPLE, "Back to thread") } else { (icon::ARROWS_OUT_SIMPLE, "Full view") };
+                let full = ui.add(egui::Button::new(ico(glyph).color(p().muted)).frame(false));
+                full.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+                let full = full.on_hover_text(tip);
+                self.hot.insert("editor-expand", full.rect);
+                if full.clicked() {
+                    self.editor.expanded = !self.editor.expanded;
+                    ui.ctx().request_repaint();
+                }
                 if self.editor.tab == RightTab::Changes {
                     let refresh = egui::Button::new(ico(icon::ARROW_CLOCKWISE).color(p().muted)).frame(false);
                     let refresh = ui.add_enabled(self.changes_job.is_none() && self.git_job.is_none(), refresh);
@@ -1648,48 +1713,24 @@ impl App {
                         }
                     }
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let r_ov = ui.selectable_value(&mut self.editor.tab, RightTab::Overview, RichText::new("Overview").font(medium(13.0)));
-                        let r_ch = ui.selectable_value(&mut self.editor.tab, RightTab::Changes, RichText::new("Changes").font(medium(13.0)));
-                        let code_label = if self.editor.has_attention() { "Files •" } else { "Files" };
-                        let code_color = if self.editor.has_attention() { p().danger } else { p().text };
-                        let r_co = ui.selectable_value(&mut self.editor.tab, RightTab::Code, RichText::new(code_label).font(medium(13.0)).color(code_color));
-                        if self.editor.has_attention() {
-                            r_co.clone().on_hover_text("A file has a save error or disk conflict");
-                        }
-                        self.hot.insert("tab-overview", r_ov.rect);
-                        self.hot.insert("tab-changes", r_ch.rect);
-                        self.hot.insert("tab-code", r_co.rect);
-                        let r_pv = ui.selectable_value(&mut self.editor.tab, RightTab::Preview, ico(icon::GLOBE));
-                        r_pv.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Preview"));
-                        let r_pv = r_pv.on_hover_text("Preview a local server or an HTML file");
-                        self.hot.insert("tab-preview", r_pv.rect);
-                        if self.editor.tab == RightTab::Changes {
-                            ui.add_space(6.0);
-                            let branch = self.focused.as_ref().and_then(|(_, t)| t.cwd.as_deref()).and_then(|c| std::path::Path::new(c).file_name());
-                            let counts = matches!(changes, Some(Ok(_))).then(|| {
-                                let (added, removed) = (files.iter().map(|f| f.added).sum::<usize>(), files.iter().map(|f| f.removed).sum::<usize>());
-                                let count = files.len();
-                                (format!("{count} file{} · +{added} −{removed}", if count == 1 { "" } else { "s" }), format!("+{added} −{removed}"))
-                            });
-                            // The counts outrank the branch, and a short form replaces them before they could elide.
-                            let (gap, room) = (ui.spacing().item_spacing.x, ui.available_width());
-                            let wide = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), mono(12.0), p().faint).size().x + gap;
-                            let branch = branch.map(|name| format!("leo/{}", name.to_string_lossy()));
-                            let full = counts.as_ref().map_or(0.0, |c| wide(&c.0));
-                            let branch = branch.filter(|b| wide(b) + full <= room);
-                            if let Some(name) = &branch {
-                                ui.add(egui::Label::new(tag(name)).truncate());
-                            }
-                            if let Some((full_text, short)) = &counts {
-                                ui.add(egui::Label::new(tag(if branch.is_none() && full > room { short } else { full_text })).truncate());
-                            }
-                        }
-                    });
-                });
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.surface_bar(ui));
             });
         });
+        if self.editor.tab == RightTab::Changes && matches!(changes, Some(Ok(_))) {
+            let branch = self.focused.as_ref().and_then(|(_, t)| t.cwd.as_deref()).and_then(|c| std::path::Path::new(c).file_name());
+            let branch = branch.map(|name| format!("leo/{}", name.to_string_lossy()));
+            let (added, removed) = (files.iter().map(|f| f.added).sum::<usize>(), files.iter().map(|f| f.removed).sum::<usize>());
+            let count = files.len();
+            let counts = format!("{count} file{} · +{added} −{removed}", if count == 1 { "" } else { "s" });
+            Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tag(&counts));
+                    if let Some(name) = &branch {
+                        ui.add(egui::Label::new(tag(name)).truncate());
+                    }
+                });
+            });
+        }
         match self.editor.tab {
             RightTab::Overview => {
                 self.overview_content(ui);
@@ -1704,6 +1745,16 @@ impl App {
             RightTab::Preview => {
                 self.changes = changes;
                 self.preview_content(ui);
+                return;
+            }
+            RightTab::Terminal => {
+                self.changes = changes;
+                self.terminals_content(ui);
+                return;
+            }
+            RightTab::Launcher => {
+                self.changes = changes;
+                self.launcher(ui);
                 return;
             }
             RightTab::Changes => {}
@@ -2058,6 +2109,7 @@ impl App {
         self.show_terminal = was_hidden || !self.show_terminal;
         if self.show_terminal {
             self.terminal_wants_focus = true;
+            self.shells.wants_focus = false;
             if self.terminal.as_ref().is_some_and(|terminal| terminal.failed_to_start()) {
                 self.terminal = None;
             }
@@ -2092,7 +2144,7 @@ impl App {
         close
     }
 
-    fn terminal_path(&self) -> Option<String> {
+    pub(super) fn terminal_path(&self) -> Option<String> {
         if self.project.is_some() || self.thread.is_some() {
             return self.git_dir();
         }
@@ -2123,7 +2175,7 @@ impl App {
             if self.terminal_job.as_ref().is_none_or(|(cwd, _)| cwd != &path) {
                 let ctx = ui.ctx().clone();
                 let cwd = path.clone();
-                self.terminal_job = Some((path.clone(), spawn_job(ui.ctx(), move || crate::terminal::Terminal::new(&ctx, &cwd))));
+                self.terminal_job = Some((path.clone(), spawn_job(ui.ctx(), move || crate::terminal::Terminal::new(&ctx, &cwd, 0))));
             }
             let terminal = self.terminal_job.as_ref().and_then(|(_, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
             if let Some(terminal) = terminal {
@@ -2145,18 +2197,13 @@ impl App {
                 }
                 let short_path = tilde(&path, &std::env::var("HOME").unwrap_or_default());
                 ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        keycap(ui, &self.keys.label(Action::Terminal));
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.label(ico(icon::TERMINAL_WINDOW).color(p().faint));
-                            ui.add(
-                                egui::Label::new(RichText::new(short_path).size(12.0).color(p().faint))
-                                    .truncate()
-                                    .show_tooltip_when_elided(false),
-                            )
-                            .on_hover_text(&path);
-                        });
-                    });
+                    ui.label(ico(icon::TERMINAL_WINDOW).color(p().faint));
+                    ui.add(
+                        egui::Label::new(RichText::new(short_path).size(12.0).color(p().faint))
+                            .truncate()
+                            .show_tooltip_when_elided(false),
+                    )
+                    .on_hover_text(&path);
                 });
                 if let Some(t) = self.terminal.as_mut().filter(|t| t.cwd == path) {
                     t.focused = self.show_terminal && self.terminal_wants_focus;

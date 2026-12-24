@@ -24,6 +24,7 @@ mod media;
 mod palette;
 mod picker;
 mod preview;
+mod shells;
 mod sections;
 mod settings;
 mod sidebar;
@@ -179,6 +180,7 @@ pub struct App {
     terminal: Option<crate::terminal::Terminal>,
     parked_terminals: HashMap<String, crate::terminal::Terminal>,
     terminal_job: Option<(String, Job<crate::terminal::Terminal>)>,
+    shells: shells::Shells,
     quitting: bool,
     quit_shortcut: QuitShortcut,
     first_frame: bool,
@@ -219,7 +221,7 @@ impl ResizePanel {
             Self::Sidebar => ("sidebar", egui::Panel::left("sidebar"), 248.0,
                 panel_size_range(200.0, (width - 560.0).clamp(248.0, 420.0), width, 360.0), |s| &mut s.sidebar_width),
             Self::Changes => ("changes", egui::Panel::right("changes"), (width * 0.34).clamp(280.0, 380.0),
-                panel_size_range(200.0, 560.0, width, 360.0), |s| &mut s.changes_width),
+                panel_size_range(200.0, 900.0, width, 360.0), |s| &mut s.changes_width),
             Self::Terminal => ("terminal", egui::Panel::bottom("terminal"), (height * 0.36).clamp(140.0, 300.0),
                 panel_size_range(140.0, 620.0, height, 300.0), |s| &mut s.terminal_height),
         };
@@ -358,6 +360,7 @@ impl App {
             terminal: None,
             parked_terminals: HashMap::new(),
             terminal_job: None,
+            shells: Default::default(),
             quitting: false,
             quit_shortcut: QuitShortcut::default(),
             first_frame: true,
@@ -647,7 +650,8 @@ impl App {
         } else if ctx.input_mut(|i| i.consume_key(M::CTRL, Key::Tab)) {
             self.cycle_thread(ui, false);
         }
-        let terminal_focused = !self.page_open() && self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
+        let terminal_focused = (!self.page_open() && self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused))
+            || self.side_terminal_focused();
         if self.keys.consume(ctx, Action::Settings) {
             self.toggle_settings();
         }
@@ -892,11 +896,20 @@ impl App {
     }
 
     fn toggle_changes(&mut self) {
-        let was_hidden = self.page_open() || self.show_settings;
+        let showing = self.panel_showing() && self.editor.tab == changes::RightTab::Changes;
+        self.editor.tab = changes::RightTab::Changes;
+        self.set_panel(!showing);
+    }
+
+    fn panel_showing(&self) -> bool {
+        self.show_changes && !self.page_open() && !self.show_settings
+    }
+
+    fn set_panel(&mut self, open: bool) {
         self.show_agents = false;
         (self.compare, self.captain_form) = (None, None);
         self.show_settings = false;
-        self.show_changes = was_hidden || !self.show_changes;
+        self.show_changes = open;
         if self.show_changes && self.changes_job.is_none() {
             self.changes_at = None;
         }
@@ -1027,6 +1040,7 @@ impl eframe::App for App {
         }
         self.check_quit_shortcut(ctx);
         self.reap_terminal();
+        self.reap_shells();
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::mac::hide_app();
@@ -1100,7 +1114,10 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| {
             if editor_workspace {
                 self.side.card = false;
-                self.expanded_editor_workspace(ui);
+                Frame::new().fill(p().ground).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    self.changes_content(ui);
+                });
             } else {
                 let full = ui.max_rect();
                 let on_thread = self.thread.is_some() && !self.page_open();
@@ -1183,6 +1200,7 @@ impl eframe::App for App {
         self.save_editor_recovery();
         self.terminal = None;
         self.parked_terminals.clear();
+        self.shells.clear();
         self.core.shutdown();
     }
 }
@@ -1569,6 +1587,37 @@ mod tests {
         crate::theme::install(&ctx);
         let _ = ctx.run_ui(Default::default(), |_| app.draw_toasts(&ctx));
         assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn the_side_panel_opens_on_the_launcher_and_closing_a_view_picks_a_neighbour() {
+        use changes::RightTab;
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let draw = |app: &mut App| {
+            let _ = ctx.run_ui(Default::default(), |ui| app.changes_content(ui));
+        };
+
+        app.set_panel(true);
+        assert!(app.editor.tab == RightTab::Launcher);
+        draw(&mut app);
+        assert!(["tab-code", "tab-changes", "tab-terminal", "tab-preview", "tab-overview"].iter().all(|hot| app.hot.contains_key(hot)));
+
+        app.toggle_changes();
+        assert!(app.show_changes && app.editor.tab == RightTab::Changes);
+        draw(&mut app);
+        app.editor.tab = RightTab::Overview;
+        draw(&mut app);
+        app.close_surface(RightTab::Overview);
+        assert!(app.editor.tab == RightTab::Changes);
+        app.close_surface(RightTab::Changes);
+        assert!(app.editor.tab == RightTab::Launcher);
+        app.set_panel(false);
+        assert!(!app.show_changes);
     }
 
     #[test]

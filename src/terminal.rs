@@ -14,7 +14,7 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    pub fn new(ctx: &egui::Context, cwd: &str) -> Self {
+    pub fn new(ctx: &egui::Context, cwd: &str, id: u64) -> Self {
         let started_at = Instant::now();
         let (tx, events) = channel();
         let settings = BackendSettings {
@@ -23,7 +23,7 @@ impl Terminal {
             args: vec!["TERM=xterm-256color".into(), std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()), "-l".into()],
             working_directory: Some(cwd.into()),
         };
-        let (backend, error) = match TerminalBackend::new(0, ctx.clone(), tx, settings) {
+        let (backend, error) = match TerminalBackend::new(id, ctx.clone(), tx, settings) {
             Ok(b) => (Some(b), None),
             Err(e) => (None, Some(format!("Could not start a shell: {e}"))),
         };

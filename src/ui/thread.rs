@@ -387,6 +387,11 @@ impl App {
                     self.sidebar_toggle(ui);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let panel = toggle_button(ui, icon::SQUARE_HALF, "Side panel", "", self.show_changes);
+                    self.hot.insert("panel-toggle", panel.rect);
+                    if panel.clicked() {
+                        self.set_panel(!self.panel_showing());
+                    }
                     if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", "", self.show_terminal).clicked() {
                         self.toggle_terminal();
                     }
@@ -544,7 +549,7 @@ impl App {
         let settings = self.core.lock().settings.clone();
         let docked = self.show_changes && self.editor.tab == super::changes::RightTab::Overview;
         let on = if self.side.fits { settings.details_card && !self.show_changes } else { docked };
-        if !toggle_button(ui, icon::SIDEBAR_SIMPLE, "Overview", "", on).clicked() {
+        if !toggle_button(ui, icon::INFO, "Overview", "", on).clicked() {
             return;
         }
         if !self.side.fits {
@@ -552,9 +557,7 @@ impl App {
             self.editor.tab = super::changes::RightTab::Overview;
             return;
         }
-        if self.show_changes {
-            self.toggle_changes();
-        }
+        self.show_changes = false;
         self.core.save_settings(crate::state::Settings { details_card: !on, ..settings });
     }
 
@@ -672,7 +675,7 @@ impl App {
                     let (bar, _) = usage_row(ui, "Context", &format!("{percent:.0}%"));
                     usage_bar(ui, bar.with_max_x(bar.right() + 48.0), percent);
                     if row(ui, "Open Overview panel", false, 0.0, |ui| {
-                        ui.label(ico(icon::SIDEBAR_SIMPLE).color(p().muted));
+                        ui.label(ico(icon::INFO).color(p().muted));
                         ui.label(RichText::new("Open Overview panel").color(p().text));
                     })
                     .clicked()
