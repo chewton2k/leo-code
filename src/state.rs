@@ -214,6 +214,9 @@ pub struct Project {
     /// Hidden from the main list with its threads; nothing on disk changes.
     #[serde(default)]
     pub archived: bool,
+    /// Shell command run once in each new worktree. Set in leo, never read from the repository.
+    #[serde(default)]
+    pub setup: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

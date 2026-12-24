@@ -91,6 +91,7 @@ pub(crate) const GOAL_ITERATIONS: usize = 10;
 /// Measurements without a new best before a goal stops.
 const GOAL_PATIENCE: usize = 3;
 const METRIC_TIMEOUT: Duration = Duration::from_secs(600);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// What leo does when a turn completes cleanly with nothing queued.
 #[derive(Debug, PartialEq)]
@@ -366,50 +367,72 @@ fn review_step(g: &mut Goal, verdict: Result<(bool, String), String>) -> (String
     (format!("{notice}\n{shown}").trim_end().to_string(), Some(next))
 }
 
-/// Run a metric command through the login shell in its own process group: the last number it prints,
-/// or why it failed (non-zero exit, no number, timeout).
-fn run_metric(cmd: &str, dir: &str, timeout: Duration, on_spawn: impl FnOnce(u32)) -> Result<f64, String> {
+/// Run the person's command through their login shell in its own process group until it exits,
+/// `timeout` passes or `stop` says so. Returns the tail of what it printed, or why it failed and that tail.
+fn run_shell(
+    cmd: &str,
+    dir: &str,
+    envs: &[(&str, &str)],
+    errors: bool,
+    timeout: Duration,
+    on_spawn: impl FnOnce(u32),
+    stop: impl Fn() -> bool,
+) -> Result<String, (String, String)> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
+    let start_error = |e: std::io::Error| (format!("could not start it: {e}"), String::new());
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let mut child = Command::new(shell)
-        .args(["-lc", cmd])
-        .current_dir(dir)
-        .env("PATH", crate::env::login_path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("could not start it: {e}"))?;
+    let (mut reader, writer) = std::io::pipe().map_err(start_error)?;
+    let mut command = Command::new(shell);
+    command.args(["-lc", cmd]).current_dir(dir).env("PATH", crate::env::login_path()).stdin(Stdio::null()).process_group(0);
+    command.envs(envs.iter().copied());
+    command.stderr(if errors { Stdio::from(writer.try_clone().map_err(start_error)?) } else { Stdio::null() });
+    command.stdout(writer);
+    let mut child = command.spawn().map_err(start_error)?;
+    // The command holds the pipe's write ends; the reader only sees the end once they are gone.
+    drop(command);
     on_spawn(child.id());
-    let mut stdout = child.stdout.take().ok_or("no output pipe")?;
+    let tail = Arc::new(Mutex::new(String::new()));
+    let kept = tail.clone();
     // Drained on its own thread so a chatty command never blocks on a full pipe.
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
+    let drain = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            push_tail(&mut kept.lock().unwrap_or_else(|e| e.into_inner()), &String::from_utf8_lossy(&buf[..n]));
+        }
     });
     let deadline = Instant::now() + timeout;
-    let status = loop {
+    let failed = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
-            Ok(None) => {
-                kill_group(child.id());
-                let _ = child.wait();
-                return Err(format!("timed out after {} min", timeout.as_secs() / 60));
-            }
-            Err(e) => {
-                kill_group(child.id());
-                return Err(e.to_string());
-            }
+            Ok(Some(status)) if status.success() => break None,
+            Ok(Some(status)) => break Some(status.code().map_or_else(|| "it was killed".to_string(), |c| format!("exit {c}"))),
+            Ok(None) if stop() => break Some("stopped".to_string()),
+            Ok(None) if Instant::now() >= deadline => break Some(format!("timed out after {} min", timeout.as_secs() / 60)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => break Some(e.to_string()),
         }
     };
-    let out = reader.join().unwrap_or_default();
-    if !status.success() {
-        return Err(status.code().map_or_else(|| "it was killed".to_string(), |c| format!("exit {c}")));
+    if matches!(child.try_wait(), Ok(None)) {
+        kill_group_and_wait(&mut child);
     }
+    // A daemon that kept the pipe open must not hold the result back.
+    let grace = Instant::now() + Duration::from_millis(500);
+    while !drain.is_finished() && Instant::now() < grace {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let out = std::mem::take(&mut *tail.lock().unwrap_or_else(|e| e.into_inner()));
+    match failed {
+        None => Ok(out),
+        Some(why) => Err((why, out)),
+    }
+}
+
+/// Run a metric command: the last number it prints, or why it failed (non-zero exit, no number, timeout).
+fn run_metric(cmd: &str, dir: &str, timeout: Duration, on_spawn: impl FnOnce(u32)) -> Result<f64, String> {
+    let out = run_shell(cmd, dir, &[], false, timeout, on_spawn, || false).map_err(|(why, _)| why)?;
     last_number(&out).ok_or_else(|| "no number in its last line".to_string())
 }
 
@@ -475,6 +498,8 @@ pub struct Core {
     focus: Mutex<Option<String>>,
     /// Thread -> the turn that is a manual compaction. Locked innermost, after `state`.
     compacting: Mutex<HashMap<String, u64>>,
+    /// Worktrees whose setup is running; threads can share one.
+    setting_up: Mutex<HashSet<String>>,
     /// Active worktree comparisons, locked after `state`.
     change_turns: Mutex<HashMap<String, ChangeTurn>>,
     /// Thread -> (run token, pid of its running goal metric; 0 until spawned). Locked innermost, after `state`.
@@ -567,6 +592,7 @@ impl Core {
             mcp: OnceLock::new(),
             focus: Mutex::new(None),
             compacting: Mutex::new(HashMap::new()),
+            setting_up: Mutex::new(HashSet::new()),
             change_turns: Mutex::new(HashMap::new()),
             metrics: Mutex::new(HashMap::new()),
             stalled: Mutex::new(HashMap::new()),
@@ -1066,7 +1092,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new() });
             self.store.save_meta(st);
             id
         })
@@ -1847,7 +1873,7 @@ impl Core {
                 core.end_turn(&id, turn, TurnEnd::SendFailed(format!("Could not restore the worktree: {error}")));
                 false
             });
-            if !prepared {
+            if !prepared || !core.set_up_worktree(&id, turn) {
                 return;
             }
             let compact = core.compacting.lock().unwrap().get(&id) == Some(&turn);
@@ -1864,6 +1890,83 @@ impl Core {
                 core.end_turn(&id, turn, TurnEnd::SendFailed(e));
             }
         });
+    }
+
+    /// A new or restored worktree gets the project's local files and runs its setup command, once per command.
+    /// False when the turn was stopped meanwhile.
+    fn set_up_worktree(self: &Arc<Self>, thread: &str, turn: u64) -> bool {
+        let (repo, path, command) = {
+            let st = self.lock();
+            let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return false };
+            let (Some(project), Some(path)) = (st.project(&t.project), &t.cwd) else { return true };
+            (project.path.clone(), path.clone(), project.setup.clone())
+        };
+        if crate::git::managed_worktree(&repo, &path).is_none() {
+            return true;
+        }
+        let wanted = || {
+            !self.closing.load(Ordering::Acquire)
+                && self.lock().thread(thread).is_some_and(|t| t.turn == turn && t.status == Status::Running)
+        };
+        let mut ours = false;
+        while !ours && wanted() {
+            ours = self.setting_up.lock().unwrap().insert(path.clone());
+            if !ours {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        if ours {
+            self.run_setup(thread, &repo, &path, &command, &wanted);
+            self.setting_up.lock().unwrap().remove(&path);
+        }
+        if wanted() {
+            return true;
+        }
+        if self.lock().thread(thread).is_some_and(|t| t.turn == turn && t.status == Status::Stopping) {
+            self.end_turn(thread, turn, TurnEnd::Stopped(None));
+        }
+        false
+    }
+
+    fn run_setup(&self, thread: &str, repo: &str, path: &str, command: &str, wanted: &dyn Fn() -> bool) {
+        let Ok(marker) = crate::git::worktree_git_dir(repo, path).map(|dir| dir.join(crate::git::SET_UP)) else { return };
+        if std::fs::read_to_string(&marker).is_ok_and(|done| done == command) {
+            return;
+        }
+        if let Err(error) = crate::git::copy_ignored(repo, path) {
+            self.notice(thread, format!("Could not copy local files into the worktree: {error}"));
+        }
+        if !command.is_empty() && wanted() {
+            self.notice(thread, format!("Setting up the worktree: {command}"));
+            let folder = crate::git::in_worktree(repo, Path::new(path)).map_or_else(|_| path.to_string(), |f| f.to_string_lossy().into_owned());
+            let envs = [("LEO_PROJECT_ROOT", repo), ("LEO_WORKTREE_PATH", folder.as_str())];
+            let mut group = None;
+            let ran = run_shell(command, &folder, &envs, true, SETUP_TIMEOUT, |pid| {
+                group = Some(pid);
+                self.add_pid(pid);
+            }, || !wanted());
+            if let Some(pid) = group {
+                self.remove_pid(pid);
+            }
+            // A long silent setup is not a silent agent.
+            self.edit(thread, |_| {});
+            if let Err((why, tail)) = ran
+                && wanted()
+            {
+                self.notice(thread, format!("Worktree setup failed ({why}). The agent starts anyway.\n{}", tail.trim()));
+            }
+        }
+        if wanted() {
+            let _ = std::fs::write(marker, command);
+        }
+    }
+
+    /// A setup that was just stopped may still be winding down in the folder.
+    fn wait_for_setup(&self, path: &str) {
+        let deadline = Instant::now() + STOP_LIMIT;
+        while self.setting_up.lock().unwrap().contains(path) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Capture the files before the turn, also using the tree for undo on new user messages.
@@ -1890,7 +1993,7 @@ impl Core {
             windows.insert(thread.to_string(), ChangeTurn {
                 turn, dir: dir.clone(), before: None, reported: HashSet::new(), shared, ending: false,
             });
-            let item = t.items.last().filter(|i| {
+            let item = t.items.iter().rev().find(|i| i.kind != Kind::Notice).filter(|i| {
                 !t.is_worker() && i.kind == Kind::User && i.detail != STEER_DETAIL && i.detail != AUTO_DETAIL && i.snapshot.is_none()
             }).map(|i| i.id.clone());
             (item, dir)
@@ -2265,6 +2368,15 @@ impl Core {
         });
     }
 
+    pub fn set_project_setup(&self, project: &str, command: &str) {
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.setup = command.trim().to_string();
+            }
+            self.store.save_meta(st);
+        });
+    }
+
     /// Archive or restore a project; its threads go with it.
     pub fn set_project_archived(&self, project: &str, archived: bool) {
         self.update(|st| {
@@ -2392,6 +2504,9 @@ impl Core {
         if !worktrees.is_empty() || !undo_refs.is_empty() {
             let (core, thread) = (self.clone(), thread.to_string());
             std::thread::spawn(move || {
+                for (_, path) in &worktrees {
+                    core.wait_for_setup(path);
+                }
                 let _cleanup = core.worktree_cleanup.lock().unwrap();
                 for (repo, id) in undo_refs {
                     if let Err(error) = crate::git::remove_undo_refs(&repo, &id) {
@@ -2403,6 +2518,8 @@ impl Core {
                         if !Path::new(&path).exists() { continue }
                         crate::git::remove_worktree(&repo, &path)
                     } else {
+                        // Setup installs what would otherwise keep the folder from counting as clean.
+                        crate::git::clear_build_files(&repo, &path);
                         let Some(head) = crate::git::clean_worktree_head(&repo, &path) else { continue };
                         crate::git::remove_clean_worktree(&repo, &path, &head)
                     };
@@ -3987,6 +4104,33 @@ pub(crate) mod tests {
         });
         core.clean_worktrees(now, false);
         assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    fn a_worktree_is_set_up_once_per_command_and_a_failed_setup_is_reported() {
+        let dir = TestDir::new();
+        let (core, lead, _, path) = isolated_worker(&dir);
+        let repo = dir.0.join("repo");
+        std::fs::write(repo.join(".git/info/exclude"), ".env\n.leo/\n").unwrap();
+        std::fs::write(repo.join(".env"), "secret").unwrap();
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        core.set_project_setup(&project, " echo \"$LEO_PROJECT_ROOT\" >> ran ");
+        core.edit(&lead, |t| t.cwd = Some(path.clone()));
+        core.update(|st| begin_turn(st.thread_mut(&lead).unwrap(), "go".into()));
+        assert!(core.set_up_worktree(&lead, 1));
+        assert!(core.set_up_worktree(&lead, 1));
+        let worktree = Path::new(&path);
+        assert_eq!(std::fs::read_to_string(worktree.join(".env")).unwrap(), "secret");
+        assert_eq!(std::fs::read_to_string(worktree.join("ran")).unwrap(), format!("{}\n", repo.display()));
+
+        core.snapshot_turn(&lead, 1);
+        let asked = core.lock().thread(&lead).unwrap().items.iter().find(|i| i.kind == Kind::User).cloned().unwrap();
+        assert!(asked.snapshot.is_some(), "setup notices must not cost the message its undo snapshot");
+
+        core.set_project_setup(&project, "echo broken >&2; exit 3");
+        assert!(core.set_up_worktree(&lead, 1));
+        let notice = core.lock().thread(&lead).unwrap().items.last().unwrap().text.clone();
+        assert!(notice.contains("exit 3") && notice.contains("broken"), "{notice}");
     }
 
     #[test]
