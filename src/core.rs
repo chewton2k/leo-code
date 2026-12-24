@@ -1860,6 +1860,22 @@ impl Core {
         })
     }
 
+    pub fn queue_up(&self, thread: &str, index: usize, text: &str) {
+        self.update(|st| {
+            let Some(t) = st.thread_mut_if(thread, |t| index > 0 && t.queue.get(index).is_some_and(|q| q == text)) else { return };
+            let (text, images) = t.queue_take(index);
+            t.queue_insert(index - 1, text, images);
+            self.store.save_meta(st);
+        });
+    }
+
+    pub fn send_queued_now(self: &Arc<Self>, thread: &str, index: usize, text: &str) {
+        let has_images = self.lock().thread(thread).is_some_and(|t| t.queue_images.get(index).is_some_and(|i| !i.is_empty()));
+        if !has_images && let Some((text, _)) = self.unqueue(thread, index, text) {
+            let _ = self.steer(thread, &text);
+        }
+    }
+
     fn prepare_worktree(&self, thread: &str, turn: u64) -> bool {
         let (repo, name) = {
             let st = self.lock();
@@ -5721,6 +5737,28 @@ pub(crate) mod tests {
         let worker = core.new_thread(&project, Provider::Claude, "default", Some(&id));
         core.set_plan_mode(&worker, true);
         assert!(!core.lock().thread(&worker).unwrap().scout, "workers have no plan mode");
+    }
+
+    #[test]
+    fn queued_messages_move_up_and_go_out_early_but_never_lose_images() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.status = Status::Running;
+            t.queue_insert(0, "a".into(), vec![]);
+            t.queue_insert(1, "b".into(), vec!["/tmp/a.png".into()]);
+            t.queue_insert(2, "c".into(), vec![]);
+        });
+        let queue = || core.lock().thread(&id).unwrap().queue.clone();
+        core.queue_up(&id, 2, "c");
+        core.queue_up(&id, 0, "a");
+        core.queue_up(&id, 2, "stale");
+        assert_eq!(queue(), ["a", "c", "b"]);
+        assert_eq!(core.lock().thread(&id).unwrap().queue_images[2], ["/tmp/a.png"]);
+        core.send_queued_now(&id, 2, "b");
+        assert_eq!(queue(), ["a", "c", "b"]);
+        core.send_queued_now(&id, 1, "c");
+        assert!(core.lock().thread(&id).unwrap().items.iter().any(|i| i.text.ends_with('c')));
     }
 
     #[test]

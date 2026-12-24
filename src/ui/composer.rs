@@ -904,29 +904,43 @@ impl App {
             for (index, text) in t.queue.iter().enumerate() {
                 ui.push_id(index, |ui| {
                     card(p().tint).show(ui, |ui| {
-                        ui.set_max_width(ui.available_width().min(300.0));
+                        ui.set_max_width(ui.available_width().min(420.0));
                         ui.spacing_mut().interact_size.y = 20.0;
                         ui.horizontal(|ui| {
+                            let images = t.queue_images.get(index).map_or(0, Vec::len);
                             let line: String = text.chars().take_while(|c| !matches!(c, '\n' | '\r')).take(48).collect();
                             let suffix = if line.len() < text.len() { "…" } else { "" };
                             let label = if text.is_empty() {
-                                let count = t.queue_images.get(index).map_or(0, Vec::len);
-                                format!("Queued: {count} image{}", if count == 1 { "" } else { "s" })
+                                format!("Queued: {images} image{}", if images == 1 { "" } else { "s" })
                             } else {
                                 format!("Queued: {line}{suffix}")
                             };
                             ui.scope(|ui| {
-                                ui.set_max_width((ui.available_width() - 28.0).max(0.0));
-                                ui.add(egui::Label::new(RichText::new(label).color(p().muted)).truncate());
+                                ui.set_width((ui.available_width() - 144.0).max(0.0));
+                                ui.add(egui::Label::new(RichText::new(label).color(p().muted)).truncate()).on_hover_text(text);
                             });
-                            let clicked = ui.small_button("×").on_hover_text("Back to the composer").clicked();
-                            if let Some((text, imgs)) = clicked.then(|| self.core.unqueue(&t.id, index, text)).flatten() {
-                                // An accidental Enter queues; × brings the message back so it can go out with Send now.
+                            let button = |ui: &mut Ui, glyph: &str, tip: &'static str, enabled: bool| {
+                                let response = ui.add_enabled(enabled, egui::Button::new(ico(glyph)).small().frame_when_inactive(false)).on_hover_text(tip);
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tip));
+                                response.clicked()
+                            };
+                            if button(ui, icon::LIGHTNING, "Send now", images == 0) {
+                                self.core.send_queued_now(&t.id, index, text);
+                            }
+                            if button(ui, icon::ARROW_UP, "Move up", index > 0) {
+                                self.core.queue_up(&t.id, index, text);
+                            }
+                            if button(ui, icon::PENCIL_SIMPLE, "Edit in the composer", true)
+                                && let Some((text, images)) = self.core.unqueue(&t.id, index, text)
+                            {
                                 self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
-                                for path in imgs.into_iter().map(PathBuf::from) {
+                                for path in images.into_iter().map(PathBuf::from) {
                                     add_image(&t.id, path);
                                 }
                                 self.focus_composer = true;
+                            }
+                            if button(ui, icon::TRASH, "Delete", true) {
+                                self.core.unqueue(&t.id, index, text);
                             }
                         });
                     });
