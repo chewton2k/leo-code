@@ -254,7 +254,7 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(20, 4)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(ico(icon::MAGNIFYING_GLASS).color(p().muted));
-                let edit = ui.add(egui::TextEdit::singleline(&mut find.query).id(egui::Id::new(FIND_EDIT)).hint_text("Find in thread").desired_width(220.0));
+                let edit = ui.add(text_field(egui::TextEdit::singleline(&mut find.query)).id(egui::Id::new(FIND_EDIT)).hint_text("Find in thread").desired_width(220.0));
                 if !find.focused {
                     edit.request_focus();
                     find.focused = true;
@@ -1297,7 +1297,7 @@ impl App {
                         }
                     }
                 });
-                ui.add(egui::TextEdit::singleline(typed).hint_text("Or type an answer").desired_width(f32::INFINITY));
+                ui.add(text_field(egui::TextEdit::singleline(typed)).hint_text("Or type an answer").desired_width(f32::INFINITY));
             }
             let ready = chosen.iter().all(|(picked, typed)| !picked.is_empty() || !typed.trim().is_empty());
             ui.horizontal(|ui| {

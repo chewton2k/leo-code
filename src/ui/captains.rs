@@ -149,7 +149,7 @@ impl App {
                     });
                 }
                 field(ui, "Name", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut form.captain.name).desired_width(240.0));
+                    ui.add(text_field(egui::TextEdit::singleline(&mut form.captain.name)).desired_width(240.0));
                 });
                 field(ui, "Character", |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -175,13 +175,13 @@ impl App {
                     });
                 }
                 field(ui, "Job", |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut form.captain.job).desired_rows(2).desired_width(f32::INFINITY).hint_text("What this captain is for"));
+                    ui.add(text_field(egui::TextEdit::multiline(&mut form.captain.job)).desired_rows(2).desired_width(f32::INFINITY).hint_text("What this captain is for"));
                 });
                 field(ui, "Skills, separated by commas", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut form.skills).desired_width(f32::INFINITY).hint_text("tdd, deep-review"));
+                    ui.add(text_field(egui::TextEdit::singleline(&mut form.skills)).desired_width(f32::INFINITY).hint_text("tdd, deep-review"));
                 });
                 field(ui, "Standing notes, one per line", |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut form.notes).desired_rows(3).desired_width(f32::INFINITY).hint_text("Run only the tests for the files you changed."));
+                    ui.add(text_field(egui::TextEdit::multiline(&mut form.notes)).desired_rows(3).desired_width(f32::INFINITY).hint_text("Run only the tests for the files you changed."));
                 });
                 field(ui, "Largest crew per task", |ui| {
                     choice(ui, &mut form.captain.crew_limit, &[(0, "No crew"), (2, "2"), (4, "4"), (6, "6")]);

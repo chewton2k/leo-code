@@ -274,7 +274,7 @@ fn cli_path_field(ui: &mut Ui, provider: Provider, saved: &str, hint: &str) {
             last_drawn: 0,
             check: PathCheck::Editing,
         });
-        let response = ui.add(egui::TextEdit::singleline(&mut edit.draft).id(id).hint_text(hint.to_string()).desired_width(width));
+        let response = ui.add(text_field(egui::TextEdit::singleline(&mut edit.draft)).id(id).hint_text(hint.to_string()).desired_width(width));
         if response.changed() || response.lost_focus() && matches!(edit.check, PathCheck::Invalid) {
             edit.check = PathCheck::Editing;
         }
@@ -607,7 +607,7 @@ impl App {
             );
             if cache.open {
                 ui.add_space(6.0);
-                ui.add(egui::TextEdit::singleline(&mut cache.query).hint_text("Search key, value, or tag…").desired_width(f32::INFINITY));
+                ui.add(text_field(egui::TextEdit::singleline(&mut cache.query)).hint_text("Search key, value, or tag…").desired_width(f32::INFINITY));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut cache.ns, None, "All");
@@ -860,6 +860,7 @@ impl App {
             } else {
                 ui.label("Calculating storage…");
             }
+            ui.add_space(12.0);
         });
         let refresh = Duration::from_secs(30);
         if !pending && (clear || usage.is_none() || scanned.elapsed() >= refresh) {
@@ -1042,7 +1043,7 @@ impl App {
                     for (i, prof) in next.profiles.iter_mut().enumerate() {
                         let efforts = prof.provider.unwrap_or(default_provider).efforts();
                         let (name, provider, model, effort, scout) = (&mut prof.name, &mut prof.provider, &mut prof.model, &mut prof.effort, &mut prof.scout);
-                        setting(ui, false, |ui| { ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(ui.available_width().clamp(80.0, 180.0))); }, |ui| {
+                        setting(ui, false, |ui| { ui.add(text_field(egui::TextEdit::singleline(name)).hint_text("Name").desired_width(ui.available_width().clamp(80.0, 180.0))); }, |ui| {
                             if ui.button("Remove").clicked() {
                                 remove = Some(i);
                             }
@@ -1053,7 +1054,7 @@ impl App {
                             });
                             let mut text = model.clone().unwrap_or_default();
                             setting(ui, false, |ui| label_with_note(ui, "Model", "Blank: leo picks by tier"), |ui| {
-                                ui.add(egui::TextEdit::singleline(&mut text).hint_text("Default").desired_width(ui.available_width().clamp(80.0, 160.0)));
+                                ui.add(text_field(egui::TextEdit::singleline(&mut text)).hint_text("Default").desired_width(ui.available_width().clamp(80.0, 160.0)));
                             });
                             *model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
                             let mut options: Vec<(Option<String>, &str)> = vec![(None, "Auto")];
@@ -1065,7 +1066,7 @@ impl App {
                         setting(ui, false, |ui| label_with_note(ui, "Worker access", ""), |ui| {
                             choice(ui, scout, &[(true, "Read only"), (false, "Read and edit")]);
                         });
-                        ui.add(egui::TextEdit::multiline(&mut prof.instructions).hint_text("Instructions for this worker").desired_rows(3).desired_width(f32::INFINITY));
+                        ui.add(text_field(egui::TextEdit::multiline(&mut prof.instructions)).hint_text("Instructions for this worker").desired_rows(3).desired_width(f32::INFINITY));
                         ui.add_space(10.0);
                     }
                     if let Some(i) = remove {

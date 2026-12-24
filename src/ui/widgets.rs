@@ -308,13 +308,17 @@ pub(super) fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
 }
 
 /// One settings row: label (and an optional quiet line under it) left, controls right.
+pub(super) fn text_field(edit: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
+    edit.margin(egui::Margin::symmetric(10, 8)).background_color(p().tint)
+}
+
 pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
     if !first {
         let r = ui.cursor();
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
     }
     let width = ui.available_width();
-    let controls_width = 248.0;
+    let controls_width = (width * 0.46).clamp(248.0, 336.0);
     let controls_layout = Layout::right_to_left(Align::Center).with_main_wrap(true);
     if width < 520.0 {
         ui.add_space(10.0);

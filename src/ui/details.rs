@@ -258,7 +258,7 @@ impl App {
                 }
             }
             Some(mut text) => {
-                let field = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Command, then Enter").font(mono(TEXT)).desired_width(f32::INFINITY));
+                let field = ui.add(text_field(egui::TextEdit::singleline(&mut text)).hint_text("Command, then Enter").font(mono(TEXT)).desired_width(f32::INFINITY));
                 let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if entered && !text.trim().is_empty() {
                     let mut scripts = scripts;
