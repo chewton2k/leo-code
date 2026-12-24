@@ -45,6 +45,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/composer.rs` | composer |
 | `src/ui/picker.rs` | model, effort and approvals picker, favorite models |
 | `src/ui/media.rs` | pictures and HTML mockups shown inside replies |
+| `src/ui/preview.rs` | the Preview tab: a local server or HTML file in a native web view (`src/mac.rs`) |
 | `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
 | `src/ui/import.rs` | ⌘O picker: new project, local folder, clone and its progress |
 | `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows and the create form |

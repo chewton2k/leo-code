@@ -63,6 +63,11 @@ cat > "$contents/Info.plist" <<EOF
     <true/>
     <key>CFBundleShortVersionString</key>
     <string>$version</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
 </dict>
 </plist>
 EOF

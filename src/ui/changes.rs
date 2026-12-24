@@ -58,6 +58,7 @@ pub(super) enum RightTab {
     #[default]
     Changes,
     Code,
+    Preview,
 }
 
 type ReloadJob = (String, String, Job<Result<LoadedFile, String>>);
@@ -1660,6 +1661,10 @@ impl App {
                         self.hot.insert("tab-overview", r_ov.rect);
                         self.hot.insert("tab-changes", r_ch.rect);
                         self.hot.insert("tab-code", r_co.rect);
+                        let r_pv = ui.selectable_value(&mut self.editor.tab, RightTab::Preview, ico(icon::GLOBE));
+                        r_pv.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Preview"));
+                        let r_pv = r_pv.on_hover_text("Preview a local server or an HTML file");
+                        self.hot.insert("tab-preview", r_pv.rect);
                         if self.editor.tab == RightTab::Changes {
                             ui.add_space(6.0);
                             let branch = self.focused.as_ref().and_then(|(_, t)| t.cwd.as_deref()).and_then(|c| std::path::Path::new(c).file_name());
@@ -1694,6 +1699,11 @@ impl App {
             RightTab::Code => {
                 self.changes = changes;
                 self.code_content(ui);
+                return;
+            }
+            RightTab::Preview => {
+                self.changes = changes;
+                self.preview_content(ui);
                 return;
             }
             RightTab::Changes => {}

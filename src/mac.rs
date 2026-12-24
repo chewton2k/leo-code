@@ -1,7 +1,9 @@
 #[cfg(target_os = "macos")]
 mod imp {
+    use objc2::{ClassType, DeclaredClass};
     use objc2_app_kit::NSApplication;
-    use objc2_foundation::{MainThreadMarker, NSString};
+    use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+    use objc2_web_kit::WKNavigationDelegate;
 
     pub fn process_info(pid: u32) -> Option<libc::proc_taskallinfo> {
         let mut info = std::mem::MaybeUninit::<libc::proc_taskallinfo>::zeroed();
@@ -87,6 +89,19 @@ mod imp {
         });
     }
 
+    pub fn watch_clicks(on: impl Fn() + 'static) {
+        use objc2_app_kit::{NSEvent, NSEventMask};
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        let Some(_mtm) = MainThreadMarker::new() else { return };
+        INSTALL.call_once(|| {
+            let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+                on();
+                event.as_ptr()
+            });
+            std::mem::forget(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &handler) });
+        });
+    }
+
     /// Move the traffic lights into leo's 52px top bar, as leo notes does (Tauri's
     /// traffic_light_position): grow the title bar container, then place the three buttons.
     pub fn place_traffic_lights(x: f64, y: f64) {
@@ -151,6 +166,124 @@ mod imp {
         }
     }
 
+    objc2::declare_class!(
+        struct PreviewGuard;
+
+        unsafe impl ClassType for PreviewGuard {
+            type Super = objc2_foundation::NSObject;
+            type Mutability = objc2::mutability::MainThreadOnly;
+            const NAME: &'static str = "LeoPreviewGuard";
+        }
+
+        impl DeclaredClass for PreviewGuard {}
+
+        unsafe impl NSObjectProtocol for PreviewGuard {}
+
+        unsafe impl WKNavigationDelegate for PreviewGuard {
+            #[method(webView:decidePolicyForNavigationAction:decisionHandler:)]
+            unsafe fn decide(
+                &self,
+                _view: &objc2_web_kit::WKWebView,
+                action: &objc2_web_kit::WKNavigationAction,
+                answer: &block2::Block<dyn Fn(objc2_web_kit::WKNavigationActionPolicy)>,
+            ) {
+                use objc2_web_kit::WKNavigationActionPolicy as Policy;
+                let scheme = unsafe { action.request().URL().and_then(|url| url.scheme()) };
+                let web = scheme.is_some_and(|scheme| super::stays_in_the_page(&scheme.to_string()));
+                answer.call((if web { Policy::Allow } else { Policy::Cancel },));
+            }
+        }
+    );
+
+    pub struct WebView {
+        view: objc2::rc::Retained<objc2_web_kit::WKWebView>,
+        _guard: objc2::rc::Retained<PreviewGuard>,
+        shown: bool,
+    }
+
+    impl WebView {
+        pub fn url(url: &str) -> Option<Self> {
+            let url = unsafe { objc2_foundation::NSURL::URLWithString(&NSString::from_str(url)) }?;
+            let web = Self::attach()?;
+            unsafe { web.view.loadRequest(&objc2_foundation::NSURLRequest::requestWithURL(&url)) };
+            Some(web)
+        }
+
+        pub fn file(path: &std::path::Path) -> Option<Self> {
+            let file = unsafe { objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?)) };
+            let folder = unsafe { objc2_foundation::NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path.parent()?.to_str()?), true) };
+            let web = Self::attach()?;
+            unsafe { web.view.loadFileURL_allowingReadAccessToURL(&file, &folder) };
+            Some(web)
+        }
+
+        fn attach() -> Option<Self> {
+            use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
+            let mtm = MainThreadMarker::new()?;
+            let window = unsafe { NSApplication::sharedApplication(mtm).windows().firstObject() }?;
+            let content = window.contentView()?;
+            let guard = mtm.alloc::<PreviewGuard>().set_ivars(());
+            let guard: objc2::rc::Retained<PreviewGuard> = unsafe { objc2::msg_send_id![super(guard), init] };
+            let view = unsafe {
+                let configuration = WKWebViewConfiguration::new();
+                configuration.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore());
+                WKWebView::initWithFrame_configuration(mtm.alloc(), NSRect::ZERO, &configuration)
+            };
+            unsafe { view.setNavigationDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*guard))) };
+            view.setHidden(true);
+            unsafe { content.addSubview(&view) };
+            Some(Self { view, _guard: guard, shown: false })
+        }
+
+        pub fn focused(&self) -> bool {
+            let first = self.view.window().and_then(|window| window.firstResponder());
+            let own: &objc2_app_kit::NSResponder = &self.view;
+            first.is_some_and(|first| std::ptr::eq(&*first, own))
+        }
+
+        pub fn release_focus(&self) {
+            if let Some(window) = self.view.window() {
+                let content = window.contentView();
+                window.makeFirstResponder(content.as_deref().map(|view| &**view));
+            }
+        }
+
+        pub fn place(&mut self, rect: [f32; 4]) {
+            let Some(content) = (unsafe { self.view.superview() }) else { return };
+            let [left, top, width, height] = rect.map(f64::from);
+            let y = if content.isFlipped() { top } else { content.bounds().size.height - top - height };
+            let frame = NSRect::new(NSPoint::new(left, y), NSSize::new(width, height));
+            unsafe { self.view.setFrame(frame) };
+            self.view.setHidden(false);
+            self.shown = true;
+        }
+
+        pub fn hide(&mut self) {
+            if !std::mem::take(&mut self.shown) {
+                return;
+            }
+            if self.focused() {
+                self.release_focus();
+            }
+            self.view.setHidden(true);
+        }
+
+        pub fn loading(&self) -> bool {
+            unsafe { self.view.isLoading() }
+        }
+
+        pub fn failed(&self) -> bool {
+            !self.loading() && unsafe { self.view.URL() }.is_none()
+        }
+    }
+
+    impl Drop for WebView {
+        fn drop(&mut self) {
+            self.hide();
+            unsafe { self.view.removeFromSuperview() };
+        }
+    }
+
     #[link(name = "UserNotifications", kind = "framework")]
     unsafe extern "C" {}
 
@@ -200,12 +333,35 @@ mod imp {
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
+    pub struct WebView;
+    impl WebView {
+        pub fn url(_: &str) -> Option<Self> {
+            None
+        }
+        pub fn file(_: &std::path::Path) -> Option<Self> {
+            None
+        }
+        pub fn place(&mut self, _: [f32; 4]) {}
+        pub fn hide(&mut self) {}
+        pub fn focused(&self) -> bool {
+            false
+        }
+        pub fn release_focus(&self) {}
+        pub fn loading(&self) -> bool {
+            false
+        }
+        pub fn failed(&self) -> bool {
+            false
+        }
+    }
+
     pub fn hide_app() {}
     pub fn default_browser() -> Option<std::path::PathBuf> {
         None
     }
     pub fn clear_native_quit_shortcut() {}
     pub fn watch_paste(_: impl Fn(super::Pasted) -> bool + 'static) {}
+    pub fn watch_clicks(_: impl Fn() + 'static) {}
     pub fn place_traffic_lights(_: f64, _: f64) {}
     pub fn show_for_tests() {}
     pub fn window_number() -> Option<isize> {
@@ -217,6 +373,10 @@ mod imp {
     }
 }
 
+fn stays_in_the_page(scheme: &str) -> bool {
+    ["http", "https", "about", "data", "blob", "file"].iter().any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+}
+
 /// What a Cmd+V carried that egui does not deliver.
 pub enum Pasted {
     Image(Vec<u8>),
@@ -224,3 +384,16 @@ pub enum Pasted {
 }
 
 pub use imp::*;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_previewed_page_cannot_hand_a_link_to_another_app() {
+        for scheme in ["http", "HTTPS", "about", "data", "blob", "file"] {
+            assert!(super::stays_in_the_page(scheme), "{scheme}");
+        }
+        for scheme in ["mailto", "tel", "vscode", "x-apple.systempreferences", "javascript", ""] {
+            assert!(!super::stays_in_the_page(scheme), "{scheme}");
+        }
+    }
+}
