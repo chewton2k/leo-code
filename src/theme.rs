@@ -6,6 +6,15 @@ use eframe::egui::epaint::text::VariationCoords;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub const TILES: [Color32; 6] = [
+    Color32::from_rgb(0x3b, 0x6f, 0xd8),
+    Color32::from_rgb(0x2e, 0x8b, 0x57),
+    Color32::from_rgb(0x8a, 0x55, 0xc9),
+    Color32::from_rgb(0xc2, 0x55, 0x6b),
+    Color32::from_rgb(0xb8, 0x72, 0x1d),
+    Color32::from_rgb(0x1f, 0x86, 0x8c),
+];
+
 pub struct Palette {
     /// Window ground: sidebar, panels, drawers.
     pub ground: Color32,

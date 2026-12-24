@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 mod agents;
+mod avatar;
 mod captains;
 mod changes;
 mod compare;
@@ -168,6 +169,7 @@ pub struct App {
     terminal_wants_focus: bool,
     expanded: HashSet<String>,
     md: egui_commonmark::CommonMarkCache,
+    project_icons: HashMap<String, avatar::ProjectIcon>,
     /// The focused thread as of `rev`, re-cloned only when it changes.
     focused: Option<(u64, Thread)>,
     transcript_loads: HashMap<String, Job<()>>,
@@ -323,6 +325,7 @@ impl App {
             terminal_wants_focus: true,
             expanded: HashSet::new(),
             md: Default::default(),
+            project_icons: HashMap::new(),
             focused: None,
             transcript_loads: HashMap::new(),
             child_lines: HashMap::new(),

@@ -450,7 +450,7 @@ impl App {
             .data(|data| data.get_temp::<(String, String)>(project_rename_id))
             .filter(|(id, _)| id == &proj.id)
             .map(|(_, name)| name);
-        let (caret, label, more) = ui
+        let (caret, badge, label, more) = ui
             .scope(|ui| {
                 ui.spacing_mut().interact_size.y = 20.0;
                 ui.horizontal(|ui| {
@@ -464,6 +464,8 @@ impl App {
                         .sense(Sense::click()),
                     );
                     caret.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if folded { "Expand project" } else { "Collapse project" }));
+                    let badge = self.project_icon(ui, proj, 18.0);
+                    ui.add_space(4.0);
                     let label = if let Some(name) = &mut draft {
                         ui.add(
                             egui::TextEdit::singleline(name)
@@ -472,10 +474,10 @@ impl App {
                                 .desired_width(f32::INFINITY),
                         )
                     } else {
-                        let size = egui::vec2((ui.available_width() - 27.0).max(0.0), 20.0);
+                        let size = egui::vec2((ui.available_width() - 27.0).max(0.0), 24.0);
                         ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                             ui.set_min_size(size);
-                            ui.add(egui::Label::new(RichText::new(&proj.name).size(12.0).color(if selected_project { p().text } else { p().muted }))
+                            ui.add(egui::Label::new(RichText::new(&proj.name).size(14.0).color(if selected_project { p().text } else { p().muted }))
                                 .truncate().sense(Sense::click()))
                         }).inner
                     };
@@ -484,11 +486,14 @@ impl App {
                         button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Project actions"));
                         button.on_hover_text("Project actions")
                     });
-                    (caret, label, more)
+                    (caret, badge, label, more)
                 })
                 .inner
             })
             .inner;
+        if badge.clicked() && !proj.archived {
+            self.select_project(proj.id.clone());
+        }
         if caret.clicked() && !collapsed.remove(&proj.id) {
             collapsed.insert(proj.id.clone());
         }
