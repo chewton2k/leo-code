@@ -567,6 +567,11 @@ fn steer_params(session: &str, remote_turn: &str, text: &str) -> Value {
 /// Append `text` to the in-flight turn with `turn/steer`. Blocks for the reply: never call it from `dispatch`.
 pub fn steer(core: &Core, id: &str, number: u64, text: &str) -> Result<(), String> {
     let srv = core.codex.lock().unwrap().clone().ok_or("Codex is not running")?;
+    let cwd = {
+        let st = core.lock();
+        st.thread(id).map(|t| thread_dir(&st, t))
+    };
+    let text = &cwd.and_then(|cwd| mentioned_files(text, &cwd)).map_or(text.to_string(), |files| format!("{text}\n\n{files}"));
     let params = {
         let turns = srv.turns.lock().unwrap();
         let (session, turn) = turns.iter().find(|(_, t)| t.leo_id == id && t.number == number).ok_or("Codex is not running this turn")?;

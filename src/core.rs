@@ -548,6 +548,14 @@ fn leave_plan_mode(store: &Store, t: &mut Thread) {
     }
 }
 
+fn record_steer(t: &mut Thread, text: &str) -> (Provider, u64, String) {
+    let mut i = Item::new(Kind::User, text);
+    i.detail = STEER_DETAIL.into();
+    let item = i.id.clone();
+    t.items.push(i);
+    (t.provider, t.turn, item)
+}
+
 impl Core {
     pub fn new(store: Store, repaint: impl Fn() + Send + Sync + 'static) -> Arc<Core> {
         let mut st = store.load();
@@ -1566,9 +1574,13 @@ impl Core {
             self.send(thread, text);
             return Ok(());
         };
-        let (core, id, text) = (self.clone(), thread.to_string(), text.to_string());
-        std::thread::spawn(move || core.deliver_steer(&id, provider, turn, &item, &text));
+        self.spawn_steer(thread, (provider, turn, item), text.to_string(), usize::MAX);
         Ok(())
+    }
+
+    fn spawn_steer(self: &Arc<Self>, thread: &str, (provider, turn, item): (Provider, u64, String), text: String, slot: usize) {
+        let (core, id) = (self.clone(), thread.to_string());
+        std::thread::spawn(move || core.deliver_steer(&id, provider, turn, &item, &text, slot));
     }
 
     /// Record the steer in a running thread's transcript; `None` when the thread is not mid-turn.
@@ -1581,15 +1593,15 @@ impl Core {
             let Some(t) = st.thread_mut_if(thread, |t| matches!(t.status, Status::Running | Status::WaitingApproval)) else {
                 return Ok(None);
             };
-            if self.change_turns.lock().unwrap().get(thread).is_some_and(|w| w.turn == t.turn && w.ending) {
+            if self.turn_ending(t) {
                 return Ok(None);
             }
-            let mut i = Item::new(Kind::User, text);
-            i.detail = STEER_DETAIL.into();
-            let item = i.id.clone();
-            t.items.push(i);
-            Ok(Some((t.provider, t.turn, item)))
+            Ok(Some(record_steer(t, text)))
         })
+    }
+
+    fn turn_ending(&self, t: &Thread) -> bool {
+        self.change_turns.lock().unwrap().get(&t.id).is_some_and(|w| w.turn == t.turn && w.ending)
     }
 
     fn deliver(&self, provider: Provider, thread: &str, turn: u64, text: &str) -> Result<(), String> {
@@ -1600,7 +1612,7 @@ impl Core {
         }
     }
 
-    fn deliver_steer(self: &Arc<Self>, thread: &str, provider: Provider, turn: u64, item: &str, text: &str) {
+    fn deliver_steer(self: &Arc<Self>, thread: &str, provider: Provider, turn: u64, item: &str, text: &str, slot: usize) {
         if self.deliver(provider, thread, turn, text).is_err() {
             let mut queued = false;
             self.edit(thread, |t| {
@@ -1610,12 +1622,14 @@ impl Core {
                     i.text = format!("Steer queued for delivery: {}", i.text);
                 }
                 // A turn waiting out a retry backoff is still busy: queue behind it, since a send would replace it.
-                if t.busy() {
-                    t.queue_insert(t.queue.len(), text.to_string(), vec![]);
+                if t.busy() || t.last_turn_stopped {
+                    t.queue_insert(slot.min(t.queue.len()), text.to_string(), vec![]);
                     queued = true;
                 }
             });
-            if !queued {
+            if queued {
+                self.update(|st| self.store.save_meta(st));
+            } else {
                 self.send(thread, text);
             }
         }
@@ -1845,18 +1859,18 @@ impl Core {
     }
 
     /// Take a queued message out, returning its text and images so the composer can hold them again.
-    /// Take queued message `index` back, only if it is still `text`: the queue may have drained meanwhile.
-    pub fn unqueue(&self, thread: &str, index: usize, text: &str) -> Option<(String, Vec<String>)> {
+    /// Take queued message `index` back, only if it is still this one: the queue may have drained meanwhile.
+    pub fn unqueue(&self, thread: &str, index: usize, text: &str, images: &[String]) -> Option<(String, Vec<String>)> {
         self.update(|st| {
-            let taken = st.thread_mut_if(thread, |t| t.queue.get(index).is_some_and(|q| q == text))?.queue_take(index);
+            let taken = st.thread_mut_if(thread, |t| t.queued_is(index, text, images))?.queue_take(index);
             self.store.save_meta(st);
             Some(taken)
         })
     }
 
-    pub fn queue_up(&self, thread: &str, index: usize, text: &str) {
+    pub fn queue_up(&self, thread: &str, index: usize, text: &str, images: &[String]) {
         self.update(|st| {
-            let Some(t) = st.thread_mut_if(thread, |t| index > 0 && t.queue.get(index).is_some_and(|q| q == text)) else { return };
+            let Some(t) = st.thread_mut_if(thread, |t| index > 0 && t.queued_is(index, text, images)) else { return };
             let (text, images) = t.queue_take(index);
             t.queue_insert(index - 1, text, images);
             self.store.save_meta(st);
@@ -1864,10 +1878,34 @@ impl Core {
     }
 
     pub fn send_queued_now(self: &Arc<Self>, thread: &str, index: usize, text: &str) {
-        let has_images = self.lock().thread(thread).is_some_and(|t| t.queue_images.get(index).is_some_and(|i| !i.is_empty()));
-        if !has_images && let Some((text, _)) = self.unqueue(thread, index, text) {
-            let _ = self.steer(thread, &text);
+        self.ensure_loaded(thread);
+        match self.take_queued(thread, index, text) {
+            Some(Some(steer)) => self.spawn_steer(thread, steer, text.to_string(), index),
+            Some(None) => self.send(thread, text),
+            None => {}
         }
+    }
+
+    fn take_queued(&self, thread: &str, index: usize, text: &str) -> Option<Option<(Provider, u64, String)>> {
+        self.update(|st| {
+            let t = st.thread(thread).filter(|t| t.queued_is(index, text, &[]))?;
+            let enabled = st.settings.prefs(t.provider).enabled;
+            let waiting = self.retried.lock().unwrap().get(thread).is_some_and(|r| r.waiting && r.turn == t.turn && t.status == Status::Running);
+            let steering = t.busy() && !waiting;
+            if steering && (t.status == Status::Stopping || t.worktree_pending || text.starts_with('/') || self.turn_ending(t)) {
+                return None;
+            }
+            let t = st.thread_mut(thread)?;
+            if !steering && !enabled {
+                t.items.push(Item::new(Kind::Notice, format!("{} is turned off in Settings", t.provider.short_label())));
+                self.save_thread(t);
+                return None;
+            }
+            t.queue_take(index);
+            let steer = steering.then(|| record_steer(t, text));
+            self.store.save_meta(st);
+            Some(steer)
+        })
     }
 
     fn prepare_worktree(&self, thread: &str, turn: u64) -> bool {
@@ -3846,11 +3884,11 @@ pub(crate) mod tests {
         let (core, id) = thread(&dir);
         let revision = || core.lock().thread(&id).unwrap().rev;
         let before = revision();
-        core.unqueue(&id, 0, "");
+        core.unqueue(&id, 0, "", &[]);
         assert_eq!(revision(), before);
         core.edit(&id, |t| t.queue.push("next".into()));
         let ready = revision();
-        core.unqueue(&id, 0, "next");
+        core.unqueue(&id, 0, "next", &[]);
         assert_eq!(revision(), ready + 1);
     }
 
@@ -4060,7 +4098,7 @@ pub(crate) mod tests {
             let i = st.thread(&id).unwrap().items.last().unwrap();
             assert_eq!((i.kind.clone(), i.text.as_str(), i.detail.as_str()), (Kind::User, "use the cache", "steer"));
         }
-        core.deliver_steer(&id, provider, turn, &item, "use the cache");
+        core.deliver_steer(&id, provider, turn, &item, "use the cache", usize::MAX);
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert_eq!(t.items[0].kind, Kind::Notice, "a failed steer keeps its transcript index");
@@ -4663,9 +4701,9 @@ pub(crate) mod tests {
         core.send(&id, "first");
         core.send(&id, "remove me");
         core.send(&id, "second");
-        assert_eq!(core.unqueue(&id, 0, "remove me"), None, "index 0 holds another message");
-        core.unqueue(&id, 1, "remove me");
-        core.unqueue(&id, 5, "second");
+        assert_eq!(core.unqueue(&id, 0, "remove me", &[]), None, "index 0 holds another message");
+        core.unqueue(&id, 1, "remove me", &[]);
+        core.unqueue(&id, 5, "second", &[]);
         assert_eq!(core.finish_turn(&id, 1, TurnEnd::Completed(None)), Some((Provider::Codex, 2, "first".into(), vec![])));
         assert_eq!(core.finish_turn(&id, 2, TurnEnd::Completed(None)), Some((Provider::Codex, 3, "second".into(), vec![])));
         core.edit(&id, |t| t.status = Status::Stopping);
@@ -5746,22 +5784,36 @@ pub(crate) mod tests {
     fn queued_messages_move_up_and_go_out_early_but_never_lose_images() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
+        let png = vec!["/tmp/a.png".to_string()];
         core.edit(&id, |t| {
-            t.status = Status::Running;
+            t.status = Status::Stopping;
             t.queue_insert(0, "a".into(), vec![]);
-            t.queue_insert(1, "b".into(), vec!["/tmp/a.png".into()]);
+            t.queue_insert(1, "".into(), png.clone());
             t.queue_insert(2, "c".into(), vec![]);
+            t.queue_insert(3, "/compact".into(), vec![]);
         });
         let queue = || core.lock().thread(&id).unwrap().queue.clone();
-        core.queue_up(&id, 2, "c");
-        core.queue_up(&id, 0, "a");
-        core.queue_up(&id, 2, "stale");
-        assert_eq!(queue(), ["a", "c", "b"]);
-        assert_eq!(core.lock().thread(&id).unwrap().queue_images[2], ["/tmp/a.png"]);
-        core.send_queued_now(&id, 2, "b");
-        assert_eq!(queue(), ["a", "c", "b"]);
-        core.send_queued_now(&id, 1, "c");
-        assert!(core.lock().thread(&id).unwrap().items.iter().any(|i| i.text.ends_with('c')));
+        core.queue_up(&id, 2, "c", &[]);
+        core.queue_up(&id, 0, "a", &[]);
+        core.queue_up(&id, 2, "", &[]);
+        assert_eq!(queue(), ["a", "c", "", "/compact"]);
+        assert_eq!(core.unqueue(&id, 2, "", &[]), None, "same text, other images");
+        core.send_queued_now(&id, 0, "a");
+        assert_eq!(queue(), ["a", "c", "", "/compact"], "a stopping turn takes nothing");
+        core.edit(&id, |t| t.status = Status::Running);
+        core.send_queued_now(&id, 2, "");
+        core.send_queued_now(&id, 3, "/compact");
+        assert_eq!(queue(), ["a", "c", "", "/compact"]);
+
+        let (provider, turn, item) = core.take_queued(&id, 1, "c").unwrap().unwrap();
+        assert_eq!(queue(), ["a", "", "/compact"]);
+        core.deliver_steer(&id, provider, turn, &item, "c", 1);
+        assert_eq!(queue(), ["a", "c", "", "/compact"], "a failed delivery puts it back where it was");
+
+        core.edit(&id, |t| t.status = Status::Idle);
+        core.update(|st| st.settings.prefs_mut(provider).enabled = false);
+        core.send_queued_now(&id, 0, "a");
+        assert_eq!(queue(), ["a", "c", "", "/compact"], "a turned-off provider keeps the message");
     }
 
     #[test]
@@ -5769,8 +5821,9 @@ pub(crate) mod tests {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         core.edit(&id, |t| t.queue_insert(0, "oops".into(), vec!["/tmp/a.png".into()]));
-        assert_eq!(core.unqueue(&id, 0, "oops"), Some(("oops".into(), vec!["/tmp/a.png".into()])));
-        assert_eq!(core.unqueue(&id, 0, "oops"), None);
+        let png = ["/tmp/a.png".to_string()];
+        assert_eq!(core.unqueue(&id, 0, "oops", &png), Some(("oops".into(), vec!["/tmp/a.png".into()])));
+        assert_eq!(core.unqueue(&id, 0, "oops", &png), None);
         assert!(core.lock().thread(&id).unwrap().queue.is_empty());
     }
 
