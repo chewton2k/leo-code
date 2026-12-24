@@ -1097,12 +1097,12 @@ pub fn start_reaper(core: &Arc<Core>) {
             std::thread::sleep(Duration::from_secs(5));
             let Some(core) = weak.upgrade() else { return };
             core.resume_due(crate::core::unix_now());
+            let limit = Duration::from_secs(core.lock().settings.idle_minutes.max(1) * 60);
+            core.reap_claude(limit);
             if swept.elapsed() < Duration::from_secs(60) {
                 continue;
             }
             swept = Instant::now();
-            let limit = Duration::from_secs(core.lock().settings.idle_minutes.max(1) * 60);
-            core.reap_claude(limit);
             core.collect_garbage(Duration::from_secs(300));
             core.check_stalls(crate::core::stall_limit());
             // Codex keeps its turn-time memory (hundreds of MiB) until the process exits, and restarting it costs under a second.

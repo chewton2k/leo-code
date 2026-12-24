@@ -2523,8 +2523,10 @@ mod tests {
         let mut thread = app.core.lock().thread(&id).unwrap().clone();
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
-        for count in [100, 3000] {
-            thread.items = (0..count).map(|_| Item::new(Kind::Assistant, "Review the **changes** and run the tests.")).collect();
+        let code: String = (0..60).map(|n| format!("    let value_{n} = compute(\"item {n}\", {n} * 2); // step\n")).collect();
+        let long = format!("## Result\n\nThe **parser** now handles `quoted` fields.\n\n- one\n- two\n- three\n\n```rust\nfn main() {{\n{code}}}\n```\n\nRun the tests.");
+        for (count, reply) in [(100, "Review the **changes** and run the tests."), (3000, "Review the **changes** and run the tests."), (100, long.as_str())] {
+            thread.items = (0..count).map(|_| Item::new(Kind::Assistant, reply)).collect();
             let mut samples = Vec::new();
             for i in 0..55 {
                 let input = egui::RawInput {
@@ -2542,7 +2544,7 @@ mod tests {
                 }
             }
             samples.sort_unstable();
-            eprintln!("{count} messages median {} us p95 {} us", samples[24], samples[47]);
+            eprintln!("{count} messages of {} bytes: median {} us p95 {} us", reply.len(), samples[24], samples[47]);
         }
     }
 
