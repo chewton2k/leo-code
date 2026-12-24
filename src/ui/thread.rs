@@ -764,6 +764,7 @@ impl App {
     pub(super) fn transcript(&mut self, ui: &mut Ui, t: &Thread) {
         // Messages stay selectable for copying; everywhere else a label must not take a row's click.
         ui.style_mut().interaction.selectable_labels = true;
+        read_regular(ui);
         ui.spacing_mut().item_spacing.y = 16.0;
         let cache_id = ui.make_persistent_id(("row-heights", &t.id, self.details));
         let mut rows: RowHeights = ui.data_mut(|d| d.remove_temp(cache_id)).unwrap_or_default();

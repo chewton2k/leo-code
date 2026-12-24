@@ -164,12 +164,24 @@ pub fn mono(size: f32) -> FontId {
 
 /// What a person writes: their messages and thread titles.
 pub fn writing(size: f32) -> FontId {
-    FontId::proportional(size)
+    reading(size)
 }
 
 /// The agents' voice: their replies, like notes from a colleague.
 pub fn voice(size: f32) -> FontId {
-    FontId::proportional(size)
+    reading(size)
+}
+
+fn reading(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("reading".into()))
+}
+
+pub fn read_regular(ui: &mut egui::Ui) {
+    for (style, font) in &mut ui.style_mut().text_styles {
+        if matches!(style, TextStyle::Small | TextStyle::Body | TextStyle::Button) {
+            font.family = reading(font.size).family;
+        }
+    }
 }
 
 pub fn medium(size: f32) -> FontId {
@@ -241,8 +253,10 @@ pub fn install(ctx: &egui::Context) {
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("apple-symbols".into());
     }
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("phosphor".into());
+    fonts.families.insert(FontFamily::Name("reading".into()), fonts.families[&FontFamily::Proportional].clone());
     let mut medium = fonts.families[&FontFamily::Proportional].clone();
     medium.insert(0, "inter-medium".into());
+    fonts.families.insert(FontFamily::Proportional, medium.clone());
     fonts.families.insert(FontFamily::Name("medium".into()), medium);
     ctx.set_fonts(fonts);
     egui_extras::install_image_loaders(ctx);
