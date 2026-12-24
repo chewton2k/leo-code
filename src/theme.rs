@@ -2,6 +2,7 @@
 //! accent, a signature blue for "an agent is doing this right now", and vivid colours for git state.
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, TextStyle};
+use eframe::egui::epaint::text::VariationCoords;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -193,6 +194,23 @@ pub fn ico(glyph: &str) -> egui::RichText {
     egui::RichText::new(glyph).font(icon_font(15.0))
 }
 
+pub fn prose_code(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("prose-code".into()))
+}
+
+fn taller_lines(mut font: Vec<u8>) -> Vec<u8> {
+    let read = |font: &[u8], at: usize, len: usize| font.get(at..at + len).map(|bytes| bytes.iter().fold(0usize, |n, &b| n << 8 | usize::from(b)));
+    let hhea = (0..read(&font, 4, 2).unwrap_or(0))
+        .map(|table| 12 + 16 * table)
+        .find(|&record| font.get(record..record + 4) == Some(b"hhea"))
+        .and_then(|record| read(&font, record + 8, 4));
+    if let Some(hhea) = hhea.filter(|&at| at + 10 <= font.len()) {
+        font[hhea + 4..hhea + 6].copy_from_slice(&2196_i16.to_be_bytes());
+        font[hhea + 8..hhea + 10].copy_from_slice(&120_i16.to_be_bytes());
+    }
+    font
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     for (name, bytes) in [
@@ -207,6 +225,17 @@ pub fn install(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Name("icons".into()), vec!["phosphor".into()]);
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "inter".into());
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "jbmono".into());
+    let mut prose_code = fonts.families[&FontFamily::Monospace].clone();
+    if let Ok(data) = std::fs::read("/System/Library/Fonts/SFNSMono.ttf") {
+        for (name, bytes) in [("sf-mono", data.clone()), ("sf-mono-prose", taller_lines(data))] {
+            let mut face = FontData::from_owned(bytes);
+            face.tweak.coords = VariationCoords::new([(b"wght", 400.0)]);
+            fonts.font_data.insert(name.into(), Arc::new(face));
+        }
+        fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "sf-mono".into());
+        prose_code.insert(0, "sf-mono-prose".into());
+    }
+    fonts.families.insert(FontFamily::Name("prose-code".into()), prose_code);
     if let Ok(data) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
         fonts.font_data.insert("apple-symbols".into(), Arc::new(FontData::from_owned(data)));
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("apple-symbols".into());
@@ -297,4 +326,17 @@ fn apply(ctx: &egui::Context, light: bool) {
         // A blinking caret repaints every 0.5 s, which keeps macOS from reclaiming ~157 MB of GPU memory it frees once the GPU idles.
         v.text_cursor.blink = false;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn taller_lines_changes_only_the_line_metrics() {
+        let font = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").to_vec();
+        let tall = super::taller_lines(font.clone());
+        assert_eq!(tall.len(), font.len());
+        let changed: Vec<usize> = (0..font.len()).filter(|&i| font[i] != tall[i]).collect();
+        assert!(!changed.is_empty() && changed.len() <= 4 && changed[changed.len() - 1] - changed[0] < 6, "{changed:?}");
+        assert_eq!(super::taller_lines(b"not a font".to_vec()), b"not a font");
+    }
 }

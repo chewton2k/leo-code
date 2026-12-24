@@ -1747,7 +1747,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         ui.set_width((available - 36.0).max(0.0));
                         ui.set_min_height(28.0);
                         ui.add_space(5.0);
-                        ui.add(egui::Label::new(RichText::new(code).font(egui::TextStyle::Monospace.resolve(ui.style())).color(p().text)).selectable(true).wrap());
+                        ui.add(egui::Label::new(RichText::new(code).font(mono(egui::TextStyle::Monospace.resolve(ui.style()).size)).color(p().text)).selectable(true).wrap());
                         let area = egui::Rect::from_min_size(start, egui::vec2(available, ui.min_rect().height()));
                         copy_button(ui, code, area, "Copy code", id);
                         ui.set_width(available);
@@ -1997,7 +1997,7 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache
     // CommonMark centres its copy button at (right - icon_width / 2 - pad.x, top + 2 * pad.y): 8 pt inside the block corner.
     ui.spacing_mut().button_padding = egui::vec2(8.0, 3.5);
     let body = egui::TextStyle::Body.resolve(ui.style()).size;
-    ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, mono(body - 1.5));
+    ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, prose_code(body - 1.5));
     let chips = ui.painter().add(egui::Shape::Noop);
     ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0)));
     pad_code(ui, chips);
