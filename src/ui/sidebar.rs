@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) const FILTER: &str = "sidebar-filter";
 const RENAME: &str = "sidebar-rename";
-const DELETE: &str = "sidebar-delete";
+pub(super) const DELETE: &str = "sidebar-delete";
 const COLLAPSED: &str = "sidebar-collapsed";
 const PROJECT_RENAME: &str = "sidebar-project-rename";
 const REMOVE: &str = "sidebar-remove-project";
@@ -317,6 +317,9 @@ impl App {
                 let filtering = !filter.is_empty();
                 let scope: Vec<_> = threads.iter().filter(|t| filtering || !(t.archived || closed.contains(t.project.as_str()))).collect();
                 let shown_projects: Vec<_> = projects.iter().filter(|proj| filtering || !proj.archived).collect();
+                let is_captain: HashSet<&str> = threads.iter().filter(|t| t.captain.is_some()).map(|t| t.id.as_str()).collect();
+                let captains: Vec<&Thread> = scope.iter().copied().filter(|t| t.captain.is_some()).collect();
+                let scope: Vec<&Thread> = scope.into_iter().filter(|t| !is_captain.contains(t.id.as_str()) && !t.parent.as_deref().is_some_and(|p| is_captain.contains(p))).collect();
                 let visible = matching_threads(&scope, &projects, &filter);
                 let query = filter.to_lowercase();
                 if filtering {
@@ -345,6 +348,9 @@ impl App {
                 let footer = limits.len() as f32 * 24.0 + if limits.is_empty() { 0.0 } else { 4.0 } + 52.0;
                 egui::ScrollArea::vertical().id_salt("projects").max_height((ui.available_height() - footer).max(0.0))
                     .auto_shrink(false).show(ui, |ui| {
+                        if !filtering {
+                            self.captain_rows(ui, &captains, &threads);
+                        }
                         for proj in shown_projects {
                             if !filtering || proj.name.to_lowercase().contains(&query)
                                 || scope.iter().any(|t| t.project == proj.id && visible.contains(t.id.as_str()))

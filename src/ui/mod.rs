@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 mod agents;
+mod captains;
 mod changes;
 mod compare;
 mod composer;
@@ -19,6 +20,7 @@ mod palette;
 mod settings;
 mod sidebar;
 mod sky;
+mod sprites;
 mod syntax;
 mod thread;
 mod toast;
@@ -151,6 +153,7 @@ pub struct App {
     conflicts: Conflicts,
     second: Option<(Provider, String, String)>,
     compare: Option<compare::Compare>,
+    captain_form: Option<captains::Form>,
     keeping: Option<compare::Keeping>,
     uncommitted: compare::Uncommitted,
     providers: Option<ProviderChecks>,
@@ -305,6 +308,7 @@ impl App {
             conflicts: Default::default(),
             second: None,
             compare: None,
+            captain_form: None,
             keeping: None,
             uncommitted: Default::default(),
             providers: Default::default(),
@@ -370,7 +374,7 @@ impl App {
         }
         self.show_agents = false;
         self.show_settings = false;
-        self.compare = None;
+        (self.compare, self.captain_form) = (None, None);
         self.project = Some(id);
         self.thread = None;
         self.composing = false;
@@ -426,7 +430,7 @@ impl App {
     }
 
     fn page_open(&self) -> bool {
-        self.show_agents || self.compare.is_some()
+        self.show_agents || self.compare.is_some() || self.captain_form.is_some()
     }
 
     fn provider_enabled(&mut self) -> bool {
@@ -671,7 +675,7 @@ impl App {
         }
         if esc && self.page_open() {
             if !std::mem::take(&mut self.show_agents) {
-                self.compare = None;
+                (self.compare, self.captain_form) = (None, None);
             }
             return false;
         }
@@ -821,7 +825,7 @@ impl App {
     fn toggle_changes(&mut self) {
         let was_hidden = self.page_open() || self.show_settings;
         self.show_agents = false;
-        self.compare = None;
+        (self.compare, self.captain_form) = (None, None);
         self.show_settings = false;
         self.show_changes = was_hidden || !self.show_changes;
         if self.show_changes && self.changes_job.is_none() {
@@ -974,7 +978,7 @@ impl eframe::App for App {
         };
         crate::theme::follow_system(&ctx, &theme, sky::active(&background), reduce_motion);
         if self.thread.is_some() || self.composing {
-            self.compare = None;
+            (self.compare, self.captain_form) = (None, None);
         }
         self.poll_keep();
         self.sync_draft();

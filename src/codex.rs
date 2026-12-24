@@ -1261,6 +1261,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             };
             let autonomous = core.lock().settings.autonomous;
             let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
+            let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| crate::gate::publish_guard(t, &detail)));
             if verdict == Verdict::Allow {
                 core.log_event("approval", id, json!({"how": "auto", "rule": auto_rule}));
                 answer(srv, &request, !stopping);
@@ -1790,6 +1791,8 @@ mod tests {
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
+            captain: None,
+            ask_push: false,
             routed_note: None,
             tried_providers: Vec::new(),
             resume_at: None,

@@ -1989,7 +1989,7 @@ impl App {
     pub(super) fn toggle_terminal(&mut self) {
         let was_hidden = self.page_open() && !self.show_settings;
         self.show_agents = false;
-        self.compare = None;
+        (self.compare, self.captain_form) = (None, None);
         self.show_terminal = was_hidden || !self.show_terminal;
         if self.show_terminal {
             self.terminal_wants_focus = true;

@@ -110,6 +110,10 @@ impl App {
             self.compare_page(ui);
             return;
         }
+        if self.captain_form.is_some() {
+            self.captain_page(ui);
+            return;
+        }
         let Some(_) = &self.project else {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
@@ -298,6 +302,11 @@ impl App {
         }
     }
 
+    fn focused_captain(&self) -> Option<crate::state::Captain> {
+        let id = self.thread.as_deref()?;
+        self.core.lock().thread(id)?.captain.clone()
+    }
+
     fn empty_state(&self, ui: &mut Ui) {
         let home_line = (self.thread.is_none() && !self.composing).then(|| {
             let st = self.core.lock();
@@ -313,10 +322,18 @@ impl App {
         let shown = tilde(&full_path, &std::env::var("HOME").unwrap_or_default());
         ui.add_space((ui.available_height() * 0.22).max(24.0));
         ui.vertical_centered(|ui| {
-            blot(ui, 44.0, p().text);
+            let captain = self.focused_captain();
+            match &captain {
+                Some(c) => {
+                    sprites::sprite(ui, &c.sprite, 64.0, sprites::Pose::Still);
+                }
+                None => {
+                    blot(ui, 44.0, p().text);
+                }
+            }
             ui.add_space(12.0);
             // ⌘N (or an empty open thread) asks the question; plain "nothing selected" is home and shows the swarm.
-            let headline = home_line.unwrap_or_else(|| "What should we build?".into());
+            let headline = home_line.unwrap_or_else(|| captain.map_or_else(|| "What should we build?".into(), |c| format!("What should {} do?", c.name)));
             ui.label(RichText::new(headline).font(medium(22.0)).color(p().text));
             if !project_name.is_empty() {
                 ui.add_space(4.0);
@@ -444,9 +461,13 @@ impl App {
                             ui.set_width(title_width);
                             if let Some(t) = t
                                 && title_width >= 40.0
+                                && t.captain.is_none()
                             {
                                 let emoji = t.name.split(' ').next().unwrap_or("");
                                 ui.label(RichText::new(emoji).size(14.0).color(p().muted)).on_hover_text(&t.name);
+                            }
+                            if let Some(c) = t.and_then(|t| t.captain.as_ref()) {
+                                sprites::sprite(ui, &c.sprite, 22.0, if t.is_some_and(Thread::busy) { sprites::Pose::Working } else { sprites::Pose::Still });
                             }
                             let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
                             ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate()).on_hover_text(title);

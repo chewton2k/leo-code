@@ -728,6 +728,14 @@ fn delegate(
             if p.is_worker() || p.depth >= MAX_DEPTH {
                 return Err(format!("workers cannot delegate further (depth limit {MAX_DEPTH})").into());
             }
+            if let Some(c) = &p.captain {
+                let asked = p.items.iter().rposition(|i| i.kind == Kind::User && i.detail.is_empty()).unwrap_or(0);
+                let used = p.items[asked..].iter().filter(|i| matches!(i.kind, Kind::Child { .. })).count();
+                let reused = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).is_some();
+                if !reused && used >= usize::from(c.crew_limit) {
+                    return Err(format!("this captain's crew limit is {} per task; finish with the crew you have or do it yourself", c.crew_limit).into());
+                }
+            }
             keys.retain(|_, id| st.thread(id).is_some_and(Thread::busy));
             coordination.packs.lock().unwrap().retain(|id, _| st.thread(id).is_some_and(Thread::busy));
             coordination.meta.lock().unwrap().retain(|id, _| st.thread(id).is_some());
@@ -811,8 +819,9 @@ fn delegate(
         };
         let overlap = if isolate || found.is_empty() { vec![] } else { predict_overlap(&named, &found, &others) };
         let child = core.new_thread(&project, prov, &model, Some(parent));
-        let shared = core.lock().thread(parent).and_then(|p| p.cwd.clone());
+        let (shared, ask_push) = core.lock().thread(parent).map_or((None, false), |p| (p.cwd.clone(), p.ask_push));
         core.edit(&child, |t| {
+            t.ask_push = ask_push;
             t.effort = if fixed { lead_effort } else { Some(effort.into()) };
             t.tier = (!fixed).then(|| tier.into());
             t.cwd = worktree.take().map(|(path, _)| path).or(shared);
@@ -2373,6 +2382,19 @@ mod tests {
             run(&c, &t, "return [typeof require, typeof fetch, typeof std, typeof os].join(',')").unwrap(),
             "undefined,undefined,undefined,undefined"
         );
+    }
+
+    #[test]
+    fn a_captains_crew_limit_counts_every_worker_since_the_last_message() {
+        let (c, _dir) = core();
+        let t = parent(&c, 0);
+        c.set_captain(&t, crate::state::Captain { name: "Pinch".into(), crew_limit: 1, ..Default::default() });
+        c.edit(&t, |th| {
+            th.items.push(Item::new(Kind::User, "fix it"));
+            th.items.push(Item::new(Kind::Child { thread: "gone".into() }, "earlier crew"));
+        });
+        let e = run(&c, &t, "return leo.delegate({task: T})").unwrap_err();
+        assert!(e.contains("crew limit is 1"), "{e}");
     }
 
     #[test]

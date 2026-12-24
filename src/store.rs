@@ -1084,6 +1084,8 @@ mod tests {
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
+            captain: None,
+            ask_push: false,
             routed_note: None,
             tried_providers: Vec::new(),
             resume_at: None,

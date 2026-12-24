@@ -1136,6 +1136,8 @@ impl Core {
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
+                captain: None,
+                ask_push: false,
                 routed_note: None,
                 tried_providers: Vec::new(),
                 resume_at: None,
@@ -1152,6 +1154,22 @@ impl Core {
             self.store.save_meta(st);
             id
         })
+    }
+
+    pub fn new_captain(&self, project: &str, provider: Provider, model: &str, effort: Option<String>, captain: Captain) -> String {
+        let in_repo = self.lock().project(project).is_some_and(|p| std::path::Path::new(&p.path).ancestors().any(|d| d.join(".git").exists()));
+        let id = self.new_thread(project, provider, model, None);
+        self.edit(&id, |t| (t.effort, t.worktree_pending) = (effort, in_repo));
+        self.set_captain(&id, captain);
+        id
+    }
+
+    pub fn set_captain(&self, thread: &str, captain: Captain) {
+        self.edit(thread, |t| {
+            t.title = captain.name.clone();
+            t.ask_push = !captain.push;
+            t.captain = Some(captain);
+        });
     }
 
     pub fn send(self: &Arc<Self>, thread: &str, text: &str) {
@@ -3000,6 +3018,7 @@ impl Core {
                 // auto_switch is enabled and a worker/thread hits a usage limit.
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why)
                     if (settings.auto_switch || (t.is_worker() && task_routing && t.routed_note.is_none()))
+                        && t.captain.as_ref().is_none_or(|c| c.switch)
                         && usage_spent(&why)
                         && !settings.fallback_providers(t.provider, &t.tried_providers).is_empty() =>
                 {
@@ -3067,6 +3086,7 @@ impl Core {
                     if let Some(at) = reset
                         && !t.is_worker()
                         && !t.archived
+                        && t.captain.as_ref().is_none_or(|c| c.resume)
                         && let Some(task) = last_request(&t.items).map(|i| i.text.clone())
                     {
                         (t.resume_at, t.resume_text) = (Some(at), Some(task));
@@ -3335,11 +3355,37 @@ fn replied(t: &Thread) -> bool {
 
 fn turn_prompt(t: &Thread, text: &str) -> String {
     let prompt = t.handoff.as_deref().map_or_else(|| text.to_string(), |h| format!("{h}\n\n{text}"));
-    match &t.recall {
+    let prompt = match &t.recall {
         // After the text, so a leading slash command or skill still reads as one.
         Some(recall) if !text.starts_with('/') && !replied(t) => format!("{prompt}\n\n{recall}"),
         _ => prompt,
+    };
+    match &t.captain {
+        Some(c) if t.session.is_none() && !text.starts_with('/') => format!("{prompt}\n\n{}", captain_brief(c)),
+        _ => prompt,
     }
+}
+
+fn captain_brief(c: &Captain) -> String {
+    let mut brief = format!("[leo] You are {}, a standing {} captain for this project, working in your own copy of it.", c.name, c.role.to_lowercase());
+    if !c.job.trim().is_empty() {
+        brief.push_str(&format!("\nYour job: {}", c.job.trim()));
+    }
+    if !c.notes.is_empty() {
+        brief.push_str("\nStanding notes:");
+        for note in &c.notes {
+            brief.push_str(&format!("\n- {note}"));
+        }
+    }
+    if !c.skills.is_empty() {
+        brief.push_str(&format!("\nUse these skills where they apply: {}.", c.skills.join(", ")));
+    }
+    if c.crew_limit > 0 {
+        brief.push_str(&format!("\nFor big jobs, bring in a crew with leo.delegate, at most {} workers per task. Check their work before you report.", c.crew_limit));
+    } else {
+        brief.push_str("\nDo the work yourself; you have no crew.");
+    }
+    brief
 }
 
 fn rebuilt_context(t: &Thread) -> String {
@@ -5925,6 +5971,25 @@ pub(crate) mod tests {
         assert_eq!(run_metric("echo 7; exit 3", &dir, Duration::from_secs(30), |_| {}), Err("exit 3".into()));
         assert_eq!(run_metric("echo none", &dir, Duration::from_secs(30), |_| {}), Err("no number in its last line".into()));
         assert!(run_metric("sleep 30", &dir, Duration::from_secs(1), |_| {}).unwrap_err().starts_with("timed out"));
+    }
+
+    #[test]
+    fn a_captain_is_briefed_until_its_session_exists_and_asks_before_publishing() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let captain = Captain { name: "Pinch".into(), role: "Bug fixer".into(), job: "Fix bugs with a test.".into(), notes: vec!["Keep the save format.".into()], crew_limit: 4, ..Default::default() };
+        let id = core.new_captain(&project, Provider::Codex, "default", None, captain.clone());
+        let mut t = core.lock().thread(&id).unwrap().clone();
+        assert_eq!((t.title.as_str(), t.ask_push, t.list_entry().captain), ("Pinch", true, Some(captain.clone())));
+        let prompt = turn_prompt(&t, "quitting loses the draft");
+        assert!(prompt.starts_with("quitting loses the draft\n\n[leo] You are Pinch, a standing bug fixer captain"), "{prompt}");
+        assert!(prompt.contains("Keep the save format.") && prompt.contains("at most 4 workers"), "{prompt}");
+        assert_eq!(turn_prompt(&t, "/compact"), "/compact");
+        t.session = Some("s".into());
+        assert_eq!(turn_prompt(&t, "and now?"), "and now?");
+        core.set_captain(&id, Captain { push: true, ..captain });
+        assert!(!core.lock().thread(&id).unwrap().ask_push);
     }
 
     #[test]

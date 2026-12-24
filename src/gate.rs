@@ -931,6 +931,20 @@ fn read_only(cmd: &str) -> bool {
 }
 
 /// `judge` plus the rules of the thread's role: leads delegate only through leo, scouts only read.
+const PUBLISHES: &str = "pushes or changes a pull request, which this captain asks about first";
+
+/// Asked even when nobody is otherwise asked: apply after `autonomous`.
+pub fn publish_guard(t: &Thread, cmd: &str) -> Verdict {
+    let publishes = t.ask_push
+        && cmd.split([';', '&', '|', '\n', '(', ')']).any(|segment| {
+            let words: Vec<&str> = segment.split_whitespace().map(|w| w.trim_matches(['"', '\''])).collect();
+            let has = |program: &str| words.iter().position(|w| *w == program || w.ends_with(&format!("/{program}")));
+            has("git").is_some_and(|i| words[i..].contains(&"push"))
+                || has("gh").is_some_and(|i| words[i..].contains(&"pr") && words[i..].iter().any(|w| matches!(*w, "create" | "merge")))
+        });
+    if publishes { Verdict::Ask(PUBLISHES) } else { Verdict::Allow }
+}
+
 pub fn judge_for(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdict {
     let role = match tool {
         "Agent" | "Task" if !t.is_worker() => Verdict::Block("starts a subagent outside leo's workers; delegate with leo_run instead"),
@@ -952,6 +966,22 @@ pub fn judge_for(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdic
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_captain_without_publish_permission_is_asked_for_publishing_commands_only() {
+        let mut t = thread(None, false);
+        t.ask_push = true;
+        let publishing = ["push -u origin x", "-C sub push"].map(|rest| format!("cargo test && git {rest}"));
+        let pulls = ["gh pr create --fill", "gh pr merge 3 --merge"].map(String::from);
+        for cmd in publishing.iter().chain(&pulls) {
+            assert_eq!(kind(publish_guard(&t, cmd)), "ask", "{cmd}");
+        }
+        for cmd in ["git status", "git log --grep=push", "gh pr view", "echo pushed", "cargo test"] {
+            assert_eq!(publish_guard(&t, cmd), Verdict::Allow, "{cmd}");
+        }
+        t.ask_push = false;
+        assert_eq!(publish_guard(&t, &publishing[0]), Verdict::Allow);
+    }
 
     fn thread(parent: Option<&str>, scout: bool) -> Thread {
         let mut t: Thread = serde_json::from_value(json!({

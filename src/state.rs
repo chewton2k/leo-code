@@ -347,6 +347,21 @@ impl Harness {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Captain {
+    pub name: String,
+    pub sprite: String,
+    pub role: String,
+    pub job: String,
+    pub skills: Vec<String>,
+    pub notes: Vec<String>,
+    pub crew_limit: u8,
+    pub push: bool,
+    pub switch: bool,
+    pub resume: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
@@ -410,6 +425,10 @@ pub struct Thread {
     /// Read-only worker: no edits, shell limited to readers.
     #[serde(default)]
     pub scout: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captain: Option<Captain>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask_push: bool,
     /// Why this worker moved to another provider, shown on its card.
     #[serde(default)]
     pub routed_note: Option<String>,
@@ -534,6 +553,8 @@ impl Thread {
             touched_paths: Vec::new(),
             change_trees: Default::default(),
             scout: self.scout,
+            captain: self.captain.clone(),
+            ask_push: self.ask_push,
             routed_note: self.routed_note.clone(),
             tried_providers: Vec::new(),
             resume_at: self.resume_at,
@@ -978,6 +999,8 @@ mod tests {
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
+                captain: None,
+                ask_push: false,
                 routed_note: None,
                 tried_providers: Vec::new(),
                 resume_at: None,
@@ -1028,6 +1051,8 @@ mod tests {
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
+                captain: None,
+                ask_push: false,
                 routed_note: None,
                 tried_providers: Vec::new(),
                 resume_at: None,
