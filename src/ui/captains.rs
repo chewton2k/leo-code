@@ -99,7 +99,7 @@ impl App {
         let (mut save, mut cancel) = (false, false);
         egui::ScrollArea::vertical().id_salt("captain-form").auto_shrink(false).show(ui, |ui| {
             column(ui, |ui| {
-                ui.add_space(20.0);
+                ui.add_space(64.0);
                 ui.horizontal(|ui| {
                     sprite(ui, &form.captain.sprite, 48.0, Pose::Still);
                     ui.vertical(|ui| {
