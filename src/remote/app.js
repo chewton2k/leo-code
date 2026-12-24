@@ -51,6 +51,98 @@ function button(text, cls, press) {
   return node;
 }
 
+const BLOT = "M50 17.4C55.4 17.3 61.1 21.3 66.6 24.2C72.1 27.1 80.7 30 82.9 35C85 40 80.6 47.9 79.5 54.2C78.4 60.6 79.7 68.3 76.4 72.9C73 77.4 65.1 80.8 59.3 81.7C53.5 82.6 47.6 79.9 41.7 78.4C35.7 76.9 27.3 76.7 23.9 72.6C20.4 68.6 21.7 60.3 20.9 54.2C20.1 48.1 17.1 40.8 19.3 36C21.5 31.1 28.8 28 33.9 25C39 21.9 44.6 17.6 50 17.4Z";
+
+function blot() {
+  const space = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(space, "svg");
+  svg.setAttribute("class", "blot");
+  svg.setAttribute("viewBox", "14 14 72 72");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(space, "path");
+  path.setAttribute("d", BLOT);
+  svg.append(path);
+  return svg;
+}
+
+function subtitle(text) {
+  byId("subtitle").textContent = text;
+}
+
+function summary(threads) {
+  const running = threads.filter((t) => t.status === "Running").length;
+  const waiting = threads.filter((t) => t.status === "WaitingApproval").length;
+  const line = running ? `${running} agent${running > 1 ? "s" : ""} running.` : "Nothing running.";
+  return waiting ? `${line} ${waiting} need${waiting > 1 ? "" : "s"} you.` : line;
+}
+
+function tile(name) {
+  let sum = 0;
+  for (const letter of name) sum = (sum + letter.codePointAt(0)) % 6;
+  return el("span", "tile tile" + sum, [...name][0]?.toUpperCase() || "?");
+}
+
+function inline(node, text) {
+  text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/).forEach((part, at) => {
+    if (!part) return;
+    if (at % 2 === 0) node.append(part);
+    else if (part[0] === "`") node.append(el("code", "", part.slice(1, -1)));
+    else node.append(el("strong", "", part.slice(2, -2)));
+  });
+  return node;
+}
+
+function markdown(text) {
+  const root = el("div", "assistant");
+  let list = null;
+  let paragraph = [];
+  let fence = null;
+  const flush = () => {
+    if (paragraph.length) root.append(inline(el("p"), paragraph.join("\n")));
+    paragraph = [];
+    list = null;
+  };
+  for (const line of text.split("\n")) {
+    if (line.trimStart().startsWith("```")) {
+      if (fence) {
+        fence = null;
+      } else {
+        flush();
+        fence = el("code");
+        const block = el("pre");
+        block.append(fence);
+        root.append(block);
+      }
+      continue;
+    }
+    if (fence) {
+      fence.append(line + "\n");
+      continue;
+    }
+    const heading = line.match(/^#{1,6}\s+(.*)/);
+    const entry = line.match(/^\s*(?:([-*])|\d+[.)])\s+(.*)/);
+    if (heading) {
+      flush();
+      root.append(inline(el("h3"), heading[1]));
+    } else if (entry) {
+      const tag = entry[1] ? "ul" : "ol";
+      if (!list || list.localName !== tag) {
+        flush();
+        list = el(tag);
+        root.append(list);
+      }
+      list.append(inline(el("li"), entry[2]));
+    } else if (!line.trim()) {
+      flush();
+    } else {
+      if (list) flush();
+      paragraph.push(line);
+    }
+  }
+  flush();
+  return root;
+}
+
 function note(text) {
   byId("note").textContent = text;
   byId("note").hidden = !text;
@@ -98,6 +190,7 @@ function showList(threads) {
   if (key === shown) return;
   shown = key;
   content.replaceChildren();
+  subtitle(summary(threads));
   const ids = new Set(threads.map((t) => t.id));
   const under = (id) => threads.filter((t) => t.parent === id).flatMap((t) => [t, ...under(t.id)]);
   const projects = new Map();
@@ -107,17 +200,25 @@ function showList(threads) {
   }
   if (!threads.length) content.append(el("p", "empty", "No agents yet. Start one on your Mac."));
   for (const [project, rows] of projects) {
-    content.append(el("h2", "", project));
+    const heading = el("h2", "");
+    heading.append(tile(project || ""), project || "No project");
+    const group = el("section", "group");
     for (const thread of rows) {
       const row = button("", "row " + thread.status + (thread.parent ? " worker" : ""), () => (location.hash = "t=" + thread.id));
-      row.append(el("span", "name", thread.title), el("span", "meta", `${thread.provider} · ${labels[thread.status] || thread.status}`));
-      content.append(row);
+      const label = el("span", "label");
+      const waiting = thread.status === "WaitingApproval";
+      const state = waiting ? thread.provider : `${thread.provider} · ${labels[thread.status] || thread.status}`;
+      label.append(el("span", "name", thread.title), el("span", "meta", state));
+      row.append(blot(), label);
+      if (waiting) row.append(el("span", "pill", "Needs you"));
+      group.append(row);
     }
+    content.append(heading, group);
   }
 }
 
 function approval(item) {
-  const card = el("section", "card approval");
+  const card = el("section", item.waiting ? "card approval open" : "card approval");
   if (item.questions) {
     questions(card, item);
     return card;
@@ -192,9 +293,12 @@ function entry(item) {
     return fold;
   }
   if (item.kind === "child") {
-    return button(item.text, "child", () => (location.hash = "t=" + item.thread));
+    const child = button("", "child", () => (location.hash = "t=" + item.thread));
+    child.append(blot(), item.text);
+    return child;
   }
   const pictures = item.attachments ? ` [${item.attachments} image${item.attachments > 1 ? "s" : ""}]` : "";
+  if (item.kind === "assistant") return markdown(item.text + pictures);
   return el("div", item.kind, item.text + pictures);
 }
 
@@ -217,6 +321,7 @@ function place(nodes) {
 
 function showThread(data) {
   byId("title").textContent = data.thread.title;
+  subtitle(`${data.thread.provider} · ${labels[data.thread.status] || data.thread.status}`);
   workers = data.thread.workers;
   byId("stop").hidden = !data.thread.busy && !workers;
   byId("stop").disabled = sending.has("stop" + current);
@@ -230,7 +335,11 @@ function showThread(data) {
   shown = key;
   const nodes = items.map(cached);
   for (const text of data.thread.queue) nodes.push(el("div", "user queued", "Queued: " + text));
-  if (data.thread.status === "Running") nodes.push(el("div", "working", "Working…"));
+  if (data.thread.status === "Running") {
+    const working = el("div", "working");
+    working.append(blot(), "Working…");
+    nodes.push(working);
+  }
   place(nodes);
   if (atEnd) window.scrollTo(0, document.body.scrollHeight);
 }
@@ -280,6 +389,8 @@ function route() {
   message.value = unsent.get(current) || "";
   note(token ? "" : "This phone is not paired. On your Mac, open Settings, Phone, choose Pair a phone, then scan the code with this phone's camera.");
   byId("back").hidden = !current;
+  byId("mark").style.display = current ? "none" : "";
+  subtitle("");
   byId("stop").hidden = true;
   composer.hidden = !current;
   byId("title").textContent = "Leo Code";
