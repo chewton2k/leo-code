@@ -107,17 +107,28 @@ pub(super) enum ImagePreview {
     Ready(Option<egui::TextureHandle>),
 }
 
-fn decode_preview(path: &Path) -> Option<egui::ColorImage> {
+const FILE_CAP: u64 = 50 * 1024 * 1024;
+
+pub(super) fn decode_preview(path: &Path, max: u32) -> Option<egui::ColorImage> {
     static DECODING: Mutex<()> = Mutex::new(());
     let _decoding = DECODING.lock().ok()?;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).ok()?, FILE_CAP + 1), &mut bytes).ok()?;
+    if bytes.len() as u64 > FILE_CAP {
+        return None;
+    }
     // shortcut: GIF and WebP use system Preview until inline decoding is needed.
-    let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(12_000);
     limits.max_image_height = Some(12_000);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode().ok()?.thumbnail(640, 640).to_rgba8();
+    let image = reader.decode().ok()?;
+    let image = if image.width() > max || image.height() > max { image.thumbnail(max, max) } else { image }.to_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw()))
 }
 
@@ -358,7 +369,7 @@ impl App {
         ui.painter().rect_filled(rect, 8, p().tint);
         let preview = self.image_previews.entry(path.to_owned()).or_insert_with(|| {
             let path = path.to_owned();
-            ImagePreview::Loading(spawn_job(ui.ctx(), move || decode_preview(&path)))
+            ImagePreview::Loading(spawn_job(ui.ctx(), move || decode_preview(&path, 640)))
         });
         if let ImagePreview::Loading(job) = preview {
             let loaded = job.lock().unwrap().take();
@@ -1137,9 +1148,9 @@ mod tests {
     fn image_preview_scales_a_screenshot_and_handles_an_unreadable_file() {
         let dir = crate::core::tests::TestDir::new();
         let path = dir.file("screenshot.png", &[]);
-        assert!(decode_preview(Path::new(&path)).is_none());
+        assert!(decode_preview(Path::new(&path), 640).is_none());
         image::RgbaImage::from_pixel(1280, 640, image::Rgba([0, 130, 180, 255])).save(&path).unwrap();
-        let preview = decode_preview(Path::new(&path)).unwrap();
+        let preview = decode_preview(Path::new(&path), 640).unwrap();
         assert_eq!(preview.size, [640, 320]);
         assert_eq!(preview.pixels[0], egui::Color32::from_rgb(0, 130, 180));
     }

@@ -801,6 +801,13 @@ pub struct Limits {
     pub resets_at: Option<i64>,
 }
 
+pub const SHOW_FILES: &str = "Your replies are read in a desktop app that draws pictures and HTML mockups inline. To show one, save a .png or .jpg, or one self-contained .html file that needs no scripts or remote files, then put ![name](/absolute/path.png) or [name](/absolute/path.html) alone on its own line.";
+
+pub fn system_hints(terse: bool, worker: bool) -> Option<String> {
+    let hints: Vec<&str> = [terse.then_some(TERSE_REPLIES), (!worker).then_some(SHOW_FILES)].into_iter().flatten().collect();
+    (!hints.is_empty()).then(|| hints.join("\n"))
+}
+
 pub fn remaining_percent(used: f64) -> f64 {
     100.0 - used.clamp(0.0, 100.0)
 }

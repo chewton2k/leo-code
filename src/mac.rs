@@ -14,6 +14,12 @@ mod imp {
         (info.pbsd.pbi_pid == pid && info.pbsd.pbi_start_tvsec != 0).then_some(info)
     }
 
+    pub fn default_browser() -> Option<std::path::PathBuf> {
+        let web = unsafe { objc2_foundation::NSURL::URLWithString(&NSString::from_str("https://example.com")) }?;
+        let app = unsafe { objc2_app_kit::NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&web) }?;
+        unsafe { app.path() }.map(|path| path.to_string().into())
+    }
+
     pub fn hide_app() {
         if let Some(mtm) = MainThreadMarker::new() {
             NSApplication::sharedApplication(mtm).hide(None);
@@ -195,6 +201,9 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     pub fn hide_app() {}
+    pub fn default_browser() -> Option<std::path::PathBuf> {
+        None
+    }
     pub fn clear_native_quit_shortcut() {}
     pub fn watch_paste(_: impl Fn(super::Pasted) -> bool + 'static) {}
     pub fn place_traffic_lights(_: f64, _: f64) {}

@@ -320,9 +320,9 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user
     p
 }
 
-fn set_reply_style(params: &mut Value, terse: bool) {
-    if terse {
-        params["developerInstructions"] = json!(TERSE_REPLIES);
+fn set_reply_style(params: &mut Value, terse: bool, worker: bool) {
+    if let Some(hints) = system_hints(terse, worker) {
+        params["developerInstructions"] = json!(hints);
     }
 }
 
@@ -357,7 +357,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     }
     let user_servers = if t.is_worker() { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
     let mut params = thread_params(&t, &cwd, core.mcp.get(), &user_servers);
-    set_reply_style(&mut params, core.lock().settings.terse_replies);
+    set_reply_style(&mut params, core.lock().settings.terse_replies, t.is_worker());
     if !t.scout
         && let Some(hook) = srv.shell_hook.get()
     {
@@ -2132,10 +2132,12 @@ mod tests {
     #[test]
     fn short_replies_reach_developer_instructions_only_when_on() {
         let mut p = json!({});
-        set_reply_style(&mut p, false);
+        set_reply_style(&mut p, false, true);
         assert!(p.get("developerInstructions").is_none());
-        set_reply_style(&mut p, true);
+        set_reply_style(&mut p, true, true);
         assert_eq!(p["developerInstructions"], TERSE_REPLIES);
+        set_reply_style(&mut p, false, false);
+        assert_eq!(p["developerInstructions"], SHOW_FILES, "a lead is told it can show pictures");
     }
 
     #[test]

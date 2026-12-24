@@ -40,6 +40,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/avatar.rs` | a project's own icon from its folder, or a lettered tile |
 | `src/ui/thread.rs` | header, transcript, approvals, child cards |
 | `src/ui/composer.rs` | composer, model and effort picker |
+| `src/ui/media.rs` | pictures and HTML mockups shown inside replies |
 | `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
 | `src/ui/import.rs` | ⌘O picker: new project, local folder, clone and its progress |
 | `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows and the create form |

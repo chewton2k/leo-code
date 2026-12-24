@@ -18,6 +18,7 @@ mod compare;
 mod composer;
 mod details;
 mod import;
+mod media;
 mod palette;
 mod sections;
 mod settings;
@@ -129,6 +130,7 @@ pub struct App {
     /// Large pastes shown as chips in the draft, chip text to full text; expanded on send.
     pastes: HashMap<String, String>,
     image_previews: HashMap<PathBuf, composer::ImagePreview>,
+    shown_files: HashMap<(String, PathBuf), (bool, composer::ImagePreview)>,
     provider: Provider,
     model: String,
     effort: String,
@@ -291,6 +293,7 @@ impl App {
             drafts: Default::default(),
             pastes: Default::default(),
             image_previews: Default::default(),
+            shown_files: Default::default(),
             provider: settings.provider(),
             model: settings.model.clone(),
             effort: settings.effort.clone(),
@@ -430,6 +433,7 @@ impl App {
         (self.draft, self.pastes) = self.drafts.remove(&owner).unwrap_or_default();
         self.draft_owner = owner;
         self.image_previews.clear();
+        self.shown_files.clear();
     }
 
     fn clear_draft(&mut self) {
