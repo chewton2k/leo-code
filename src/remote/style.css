@@ -202,8 +202,12 @@ pre {
   text-align: left;
 }
 
-.choice.on {
+.choice[aria-pressed="true"] {
   border: 2px solid var(--agent);
+}
+
+button.child {
+  text-align: left;
 }
 
 #composer {

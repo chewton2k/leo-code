@@ -352,6 +352,7 @@ impl Store {
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let Some(mut state) = backup() else { return State::default() };
+                state.settings.remote = false;
                 state.notice = Some("Your saved state was missing. Leo restored the last good copy.".into());
                 return state;
             }
@@ -373,6 +374,7 @@ impl Store {
         let backup = backup();
         let recovery = if backup.is_some() { "leo restored the last good copy." } else { "leo started fresh." };
         let mut st = backup.unwrap_or_default();
+        st.settings.remote = false;
         st.notice = Some(format!("{notice} {recovery}"));
         st
     }

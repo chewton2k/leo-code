@@ -1,19 +1,29 @@
 use crate::core::Core;
 use crate::state::*;
 use serde_json::{Value, json};
-use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
-use tiny_http::{Header, Method, Request, Response, Server};
+use std::time::{Duration, Instant};
 
 const PORT: u16 = 47433;
-const TOKEN_FILE: &str = "remote-token";
-const BODY_CAP: u64 = 64 * 1024;
+const TOKEN_FILE: &str = "phone-token-hash";
+const HEAD_CAP: usize = 8 * 1024;
+const BODY_CAP: usize = 64 * 1024;
+const DRAIN_CAP: usize = 256 * 1024;
 const MESSAGE_CAP: usize = 32_000;
-const ITEM_CAP: usize = 200;
+const ITEM_CAP: usize = 100;
+const REPLY_BUDGET: usize = 256 * 1024;
 const TEXT_CAP: usize = 20_000;
 const DETAIL_CAP: usize = 4_000;
+const CONNECTIONS: usize = 16;
+const REMEMBERED: usize = 64;
+const IO_LIMIT: Duration = Duration::from_secs(5);
+const REQUEST_LIMIT: Duration = Duration::from_secs(10);
+const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 const WAIT: Duration = Duration::from_millis(500);
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'";
 
@@ -27,45 +37,57 @@ pub enum Reach {
 
 pub struct Remote {
     reach: Mutex<Reach>,
-    token: Mutex<String>,
+    token_hash: Mutex<Option<String>>,
     run: String,
+    sent: Mutex<VecDeque<String>>,
 }
 
 impl Remote {
-    fn load(core: &Core) -> Result<Remote, String> {
-        let saved = core.store.read_secret(TOKEN_FILE).filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()));
-        let token = match saved {
-            Some(token) => token,
-            None => {
-                let token = fresh_token();
-                core.store.save_secret(TOKEN_FILE, &token)?;
-                token
-            }
-        };
-        Ok(Remote { reach: Mutex::new(Reach::Off), token: Mutex::new(token), run: uuid::Uuid::new_v4().simple().to_string() })
+    fn load(core: &Core) -> Remote {
+        let token_hash = core.store.read_secret(TOKEN_FILE).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        Remote {
+            reach: Mutex::new(Reach::Off),
+            token_hash: Mutex::new(token_hash),
+            run: uuid::Uuid::new_v4().simple().to_string(),
+            sent: Mutex::default(),
+        }
     }
 
     pub fn reach(&self) -> Reach {
         self.reach.lock().unwrap().clone()
     }
 
-    pub fn link(&self) -> Option<String> {
-        match self.reach() {
-            Reach::Listening(addr) => Some(format!("http://{addr}/#token={}", self.token.lock().unwrap())),
-            _ => None,
+    pub fn paired(&self) -> bool {
+        self.token_hash.lock().unwrap().is_some()
+    }
+
+    pub fn new_link(&self, core: &Core) -> Result<String, String> {
+        let Reach::Listening(address) = self.reach() else { return Err("phone access is not listening".into()) };
+        Ok(format!("http://{address}/#token={}", self.new_token(core)?))
+    }
+
+    fn new_token(&self, core: &Core) -> Result<String, String> {
+        let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let hash = fingerprint(&token);
+        core.store.save_secret(TOKEN_FILE, &hash)?;
+        *self.token_hash.lock().unwrap() = Some(hash);
+        Ok(token)
+    }
+
+    fn accepts(&self, token: &str) -> bool {
+        self.token_hash.lock().unwrap().as_ref().is_some_and(|hash| same(fingerprint(token).as_bytes(), hash.as_bytes()))
+    }
+
+    fn first_time(&self, key: String) -> bool {
+        let mut sent = self.sent.lock().unwrap();
+        if sent.contains(&key) {
+            return false;
         }
-    }
-
-    pub fn new_token(&self, core: &Core) -> Result<(), String> {
-        let token = fresh_token();
-        core.store.save_secret(TOKEN_FILE, &token)?;
-        *self.token.lock().unwrap() = token;
-        Ok(())
-    }
-
-    fn accepts(&self, request: &Request) -> bool {
-        let expected = format!("Bearer {}", self.token.lock().unwrap());
-        request.headers().iter().find(|h| h.field.equiv("Authorization")).is_some_and(|h| same(h.value.as_str().as_bytes(), expected.as_bytes()))
+        if sent.len() == REMEMBERED {
+            sent.pop_front();
+        }
+        sent.push_back(key);
+        true
     }
 
     fn set_reach(&self, reach: Reach) -> bool {
@@ -76,27 +98,31 @@ impl Remote {
     }
 }
 
-fn fresh_token() -> String {
-    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+fn fingerprint(token: &str) -> String {
+    unsafe extern "C" {
+        fn CC_SHA256(data: *const u8, len: u32, digest: *mut u8) -> *mut u8;
+    }
+    let mut digest = [0u8; 32];
+    unsafe { CC_SHA256(token.as_ptr(), token.len() as u32, digest.as_mut_ptr()) };
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
-pub fn start(core: &Arc<Core>) -> Result<(), String> {
-    let remote = Remote::load(core).map_err(|e| format!("Phone access is off: {e}"))?;
-    if core.remote.set(remote).is_ok() {
+pub fn start(core: &Arc<Core>) {
+    if core.remote.set(Remote::load(core)).is_ok() {
         let weak = Arc::downgrade(core);
         std::thread::spawn(move || supervise(&weak));
     }
-    Ok(())
 }
 
-type Open = Option<(SocketAddr, Server)>;
+type Open = Option<(SocketAddr, TcpListener)>;
 
 fn supervise(core: &Weak<Core>) {
     let mut open: Open = None;
+    let live = Arc::new(AtomicUsize::new(0));
     while let Some(core) = core.upgrade() {
         let Some(remote) = core.remote.get() else { return };
         let enabled = core.lock().settings.remote;
@@ -105,12 +131,17 @@ fn supervise(core: &Weak<Core>) {
         if remote.set_reach(reach) {
             core.update(|_| {});
         }
-        match &open {
-            Some((_, server)) => receive(&core, server, &|peer| tailnet_peer(peer, &interfaces())),
+        let broken = match &open {
+            Some((_, listener)) => !receive(&core, listener, &live, &|peer, local| tailnet_peer(peer, local, &interfaces())),
             None => {
                 drop(core);
                 std::thread::sleep(WAIT);
+                false
             }
+        };
+        if broken {
+            open = None;
+            std::thread::sleep(WAIT);
         }
     }
 }
@@ -122,29 +153,46 @@ fn reconcile(open: &mut Open, enabled: bool, address: Option<SocketAddr>) -> Rea
     }
     let Some(wanted) = wanted else { return if enabled { Reach::NoTailscale } else { Reach::Off } };
     if open.is_none() {
-        match Server::http(wanted) {
-            Ok(server) => *open = Some((wanted, server)),
+        match TcpListener::bind(wanted).and_then(|l| l.set_nonblocking(true).map(|_| l)) {
+            Ok(listener) => *open = Some((wanted, listener)),
             Err(e) => return Reach::Failed(format!("Could not open port {}: {e}", wanted.port())),
         }
     }
-    let bound = open.as_ref().and_then(|(_, server)| server.server_addr().to_ip());
+    let bound = open.as_ref().and_then(|(_, listener)| listener.local_addr().ok());
     Reach::Listening(bound.unwrap_or(wanted))
 }
 
-fn receive(core: &Arc<Core>, server: &Server, allowed: &dyn Fn(IpAddr) -> bool) {
-    let Ok(Some(request)) = server.recv_timeout(WAIT) else { return };
-    let admitted = core.lock().settings.remote && request.remote_addr().is_some_and(|a| allowed(a.ip()));
-    if !admitted {
-        reply(request, 403, json!({}));
-    } else if request.url().starts_with("/api/") && !core.remote.get().is_some_and(|r| r.accepts(&request)) {
-        reply(request, 401, json!({}));
-    } else {
-        let core = core.clone();
-        std::thread::spawn(move || serve(&core, request));
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-fn interfaces() -> Vec<(String, Ipv4Addr)> {
+fn receive(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, allowed: &dyn Fn(IpAddr, IpAddr) -> bool) -> bool {
+    let mut wait = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    if unsafe { libc::poll(&mut wait, 1, WAIT.as_millis() as libc::c_int) } == 0 {
+        return true;
+    }
+    match listener.accept() {
+        Ok((stream, peer)) => {
+            let admitted = stream.local_addr().is_ok_and(|local| allowed(peer.ip(), local.ip()));
+            if admitted && live.load(Ordering::Relaxed) < CONNECTIONS {
+                live.fetch_add(1, Ordering::Relaxed);
+                let (core, slot) = (core.clone(), Slot(live.clone()));
+                std::thread::spawn(move || {
+                    converse(&core, stream, peer.ip());
+                    drop(slot);
+                });
+            }
+            true
+        }
+        Err(e) => matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted),
+    }
+}
+
+fn interfaces() -> Vec<(String, IpAddr)> {
     let mut list = std::ptr::null_mut();
     let mut found = vec![];
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
@@ -153,12 +201,22 @@ fn interfaces() -> Vec<(String, Ipv4Addr)> {
     let mut next = list;
     while !next.is_null() {
         let entry = unsafe { &*next };
-        if !entry.ifa_addr.is_null() && i32::from(unsafe { (*entry.ifa_addr).sa_family }) == libc::AF_INET {
-            let address = unsafe { std::ptr::read_unaligned(entry.ifa_addr.cast::<libc::sockaddr_in>()) };
-            let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_string_lossy().into_owned();
-            found.push((name, Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr))));
-        }
         next = entry.ifa_next;
+        if entry.ifa_addr.is_null() {
+            continue;
+        }
+        let address = match i32::from(unsafe { (*entry.ifa_addr).sa_family }) {
+            libc::AF_INET => {
+                let raw = unsafe { std::ptr::read_unaligned(entry.ifa_addr.cast::<libc::sockaddr_in>()) };
+                IpAddr::V4(Ipv4Addr::from(u32::from_be(raw.sin_addr.s_addr)))
+            }
+            libc::AF_INET6 => {
+                let raw = unsafe { std::ptr::read_unaligned(entry.ifa_addr.cast::<libc::sockaddr_in6>()) };
+                IpAddr::V6(Ipv6Addr::from(raw.sin6_addr.s6_addr))
+            }
+            _ => continue,
+        };
+        found.push((unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_string_lossy().into_owned(), address));
     }
     unsafe { libc::freeifaddrs(list) };
     found
@@ -169,71 +227,153 @@ fn tailnet(ip: Ipv4Addr) -> bool {
     first == 100 && (64..128).contains(&second)
 }
 
-fn tailscale_address(interfaces: &[(String, Ipv4Addr)]) -> Option<Ipv4Addr> {
-    interfaces.iter().find(|(name, ip)| name.starts_with("utun") && tailnet(*ip)).map(|(_, ip)| *ip)
+fn tailscale_address(interfaces: &[(String, IpAddr)]) -> Option<Ipv4Addr> {
+    let tailscale = |name: &str| {
+        interfaces.iter().any(|(other, ip)| other == name && matches!(ip, IpAddr::V6(ip) if ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]))
+    };
+    interfaces.iter().find_map(|(name, ip)| match ip {
+        IpAddr::V4(ip) if name.starts_with("utun") && tailnet(*ip) && tailscale(name) => Some(*ip),
+        _ => None,
+    })
 }
 
-fn tailnet_peer(peer: IpAddr, own: &[(String, Ipv4Addr)]) -> bool {
-    matches!(peer, IpAddr::V4(ip) if tailnet(ip) && own.iter().all(|(_, mine)| *mine != ip))
+fn tailnet_peer(peer: IpAddr, local: IpAddr, own: &[(String, IpAddr)]) -> bool {
+    let remote_device = !own.is_empty() && peer != local && own.iter().all(|(_, mine)| *mine != peer);
+    remote_device && matches!(peer, IpAddr::V4(ip) if tailnet(ip))
 }
 
-fn serve(core: &Arc<Core>, mut request: Request) {
-    let url = request.url().to_string();
-    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-    let parts: Vec<&str> = path.split('/').skip(1).collect();
-    let method = request.method().clone();
-    let peer = request.remote_addr().map(|a| a.ip().to_string()).unwrap_or_default();
-    match (method, parts.as_slice()) {
-        (Method::Get, [""]) => send(request, 200, "text/html; charset=utf-8", include_str!("remote/page.html").into()),
-        (Method::Get, ["app.js"]) => send(request, 200, "text/javascript; charset=utf-8", include_str!("remote/app.js").into()),
-        (Method::Get, ["style.css"]) => send(request, 200, "text/css; charset=utf-8", include_str!("remote/style.css").into()),
-        (Method::Get, ["api", "threads"]) => {
-            let list = listing(&core.lock());
-            reply(request, 200, list);
-        }
-        (Method::Get, ["api", "threads", id]) => match transcript(core, id, query.strip_prefix("rev=")) {
-            Some(found) => reply(request, 200, found),
-            None => reply(request, 404, json!({})),
-        },
-        (Method::Post, ["api", "threads", id, action @ ..]) => {
-            let outcome = body(&mut request).and_then(|body| act(core, id, action, &body, &peer));
-            reply(request, outcome.err().unwrap_or(202), json!({}));
-        }
-        _ => reply(request, 404, json!({})),
+struct Request {
+    method: String,
+    path: String,
+    query: String,
+    token: String,
+    body: Vec<u8>,
+}
+
+type Reply = (u16, &'static str, String);
+
+fn answer(code: u16, body: Value) -> Reply {
+    (code, "application/json", body.to_string())
+}
+
+fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: IpAddr) {
+    if stream.set_nonblocking(false).is_err() || stream.set_write_timeout(Some(IO_LIMIT)).is_err() {
+        return;
+    }
+    let (code, kind, body) = match read_request(&mut stream, Instant::now() + REQUEST_LIMIT) {
+        Ok(request) => route(core, &request, peer),
+        Err(code) => answer(code, json!({})),
+    };
+    let head = format!(
+        "HTTP/1.1 {code} Leo\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nContent-Security-Policy: {POLICY}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body.as_bytes()));
+    let _ = stream.shutdown(Shutdown::Write);
+    let (deadline, mut rest, mut drained) = (Instant::now() + DRAIN_LIMIT, [0; 4096], 0);
+    while drained < DRAIN_CAP && let Ok(n @ 1..) = read_before(&mut stream, &mut rest, deadline) {
+        drained += n;
     }
 }
 
-fn body(request: &mut Request) -> Result<Value, u16> {
-    let mut bytes = vec![];
-    request.as_reader().take(BODY_CAP + 1).read_to_end(&mut bytes).map_err(|_| 400u16)?;
-    if bytes.len() as u64 > BODY_CAP {
+fn read_before(stream: &mut TcpStream, buffer: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    stream.set_read_timeout(Some(left.min(IO_LIMIT)))?;
+    stream.read(buffer)
+}
+
+fn read_more(stream: &mut TcpStream, data: &mut Vec<u8>, deadline: Instant) -> Result<(), u16> {
+    let mut buffer = [0; 4096];
+    match read_before(stream, &mut buffer, deadline) {
+        Ok(n @ 1..) => {
+            data.extend_from_slice(&buffer[..n]);
+            Ok(())
+        }
+        _ => Err(400),
+    }
+}
+
+fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<Request, u16> {
+    let mut data = vec![];
+    let end = loop {
+        if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at;
+        }
+        if data.len() > HEAD_CAP {
+            return Err(431);
+        }
+        read_more(stream, &mut data, deadline)?;
+    };
+    if end > HEAD_CAP {
+        return Err(431);
+    }
+    let (mut request, length) = parse_head(std::str::from_utf8(&data[..end]).map_err(|_| 400u16)?)?;
+    let mut body = data.split_off(end + 4);
+    while body.len() < length {
+        read_more(stream, &mut body, deadline)?;
+    }
+    body.truncate(length);
+    request.body = body;
+    Ok(request)
+}
+
+fn parse_head(head: &str) -> Result<(Request, usize), u16> {
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or_default().split(' ');
+    let (Some(method), Some(target), Some(version), None) = (first.next(), first.next(), first.next(), first.next()) else { return Err(400) };
+    if !target.starts_with('/') || !version.starts_with("HTTP/1.") {
+        return Err(400);
+    }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (mut token, mut length) = (String::new(), 0);
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or(400u16)?;
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("authorization") {
+            token = value.strip_prefix("Bearer ").unwrap_or_default().to_string();
+        } else if name.eq_ignore_ascii_case("content-length") {
+            length = value.parse::<usize>().map_err(|_| 413u16)?;
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(400);
+        }
+    }
+    if length > BODY_CAP {
         return Err(413);
     }
-    if bytes.is_empty() {
-        return Ok(Value::Null);
+    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, body: vec![] }, length))
+}
+
+fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
+    if !core.lock().settings.remote {
+        return answer(403, json!({}));
     }
-    serde_json::from_slice(&bytes).map_err(|_| 400)
-}
-
-fn reply(request: Request, code: u16, body: Value) {
-    send(request, code, "application/json", body.to_string());
-}
-
-fn send(request: Request, code: u16, kind: &str, body: String) {
-    let mut response = Response::from_string(body).with_status_code(code);
-    let headers = [
-        ("Content-Type", kind),
-        ("Content-Security-Policy", POLICY),
-        ("X-Content-Type-Options", "nosniff"),
-        ("Referrer-Policy", "no-referrer"),
-        ("Cache-Control", "no-store"),
-    ];
-    for (name, value) in headers {
-        if let Ok(header) = Header::from_bytes(name, value) {
-            response.add_header(header);
+    let parts: Vec<&str> = request.path.split('/').skip(1).collect();
+    let file = match (request.method.as_str(), parts.as_slice()) {
+        ("GET", [""]) => Some(("text/html; charset=utf-8", include_str!("remote/page.html"))),
+        ("GET", ["app.js"]) => Some(("text/javascript; charset=utf-8", include_str!("remote/app.js"))),
+        ("GET", ["style.css"]) => Some(("text/css; charset=utf-8", include_str!("remote/style.css"))),
+        _ => None,
+    };
+    if let Some((kind, body)) = file {
+        return (200, kind, body.into());
+    }
+    let Some(remote) = core.remote.get().filter(|r| r.accepts(&request.token)) else { return answer(401, json!({})) };
+    match (request.method.as_str(), parts.as_slice()) {
+        ("GET", ["api", "threads"]) => answer(200, listing(&core.lock())),
+        ("GET", ["api", "threads", id]) => match transcript(core, remote, id, request.query.strip_prefix("rev=")) {
+            Some(found) => answer(200, found),
+            None => answer(404, json!({})),
+        },
+        ("POST", ["api", "threads", id, action @ ..]) => {
+            let body = if request.body.is_empty() { Ok(Value::Null) } else { serde_json::from_slice(&request.body).map_err(|_| 400) };
+            let outcome = body.and_then(|body| act(core, remote, id, action, &body, peer));
+            answer(outcome.err().unwrap_or(202), json!({}))
         }
+        _ => answer(404, json!({})),
     }
-    let _ = request.respond(response);
 }
 
 fn shown(state: &State, t: &Thread) -> bool {
@@ -255,9 +395,17 @@ fn summary(state: &State, t: &Thread) -> Value {
     })
 }
 
+fn opened(state: &State, t: &Thread) -> Value {
+    let workers = state.descendants(&t.id).iter().filter(|w| state.thread(w).is_some_and(Thread::busy)).count();
+    let mut out = summary(state, t);
+    out["busy"] = json!(t.busy() || t.harness.measuring);
+    out["workers"] = json!(workers);
+    out
+}
+
 fn listing(state: &State) -> Value {
     let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(|t| summary(state, t)).collect();
-    json!({"threads": threads})
+    json!({"api": 1, "threads": threads})
 }
 
 fn waiting(i: &Item) -> bool {
@@ -266,44 +414,90 @@ fn waiting(i: &Item) -> bool {
 
 fn item(i: &Item) -> Value {
     let open = waiting(i);
-    let answer = match i.kind {
-        Kind::Approval { answer, .. } => answer,
+    let (approval, answer) = match i.kind {
+        Kind::Approval { answer, .. } => (true, answer),
+        _ => (false, None),
+    };
+    let child = match &i.kind {
+        Kind::Child { thread } => Some(thread),
         _ => None,
     };
     let questions = if open { i.questions() } else { None };
     let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&i.text, TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
     let detail = if questions.is_some() { String::new() } else { detail };
-    json!({"id": i.id, "kind": i.role(), "text": text, "detail": detail, "waiting": open, "answer": answer, "questions": questions})
+    json!({
+        "id": i.id,
+        "kind": i.role(),
+        "text": text,
+        "detail": detail,
+        "diff": truncate(&i.diff, DETAIL_CAP),
+        "attachments": i.attachments.len(),
+        "thread": child,
+        "question": approval && i.text == QUESTION,
+        "questions": questions,
+        "waiting": open,
+        "answer": answer,
+    })
 }
 
-fn transcript(core: &Core, id: &str, since: Option<&str>) -> Option<Value> {
-    let remote = core.remote.get()?;
+fn recent(items: &[Item]) -> Vec<Item> {
+    let (mut kept, mut spent, mut full) = (0, 0, false);
+    let mut out: Vec<Item> = items
+        .iter()
+        .rev()
+        .filter(|i| i.kind != Kind::Thinking)
+        .filter(|i| {
+            let size = i.text.len().min(TEXT_CAP) + i.detail.len().min(DETAIL_CAP) + i.diff.len().min(DETAIL_CAP);
+            full |= kept == ITEM_CAP || (kept > 0 && spent + size > REPLY_BUDGET);
+            if !full {
+                kept += 1;
+                spent += size;
+            }
+            !full || waiting(i)
+        })
+        .cloned()
+        .collect();
+    out.reverse();
+    out
+}
+
+fn transcript(core: &Core, remote: &Remote, id: &str, since: Option<&str>) -> Option<Value> {
     let revision = |t: &Thread| format!("{}-{}", remote.run, t.rev);
     {
         let state = core.lock();
         let t = visible(&state, id)?;
         if since == Some(revision(t).as_str()) {
-            return Some(json!({"thread": summary(&state, t), "rev": since, "items": null}));
+            return Some(json!({"thread": opened(&state, t), "rev": since, "items": null}));
         }
     }
     core.ensure_loaded(id);
     let (thread, rev, items) = {
         let state = core.lock();
         let t = visible(&state, id)?;
-        let from = t.items.len().saturating_sub(ITEM_CAP);
-        let items: Vec<Item> = t.items.iter().enumerate().filter(|(n, i)| (*n >= from || waiting(i)) && i.kind != Kind::Thinking).map(|(_, i)| i.clone()).collect();
-        (summary(&state, t), revision(t), items)
+        (opened(&state, t), revision(t), recent(&t.items))
     };
     Some(json!({"thread": thread, "rev": rev, "items": items.iter().map(item).collect::<Vec<_>>()}))
 }
 
-fn act(core: &Arc<Core>, id: &str, action: &[&str], body: &Value, peer: &str) -> Result<(), u16> {
-    if visible(&core.lock(), id).is_none() {
-        return Err(404);
-    }
+fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Value, peer: IpAddr) -> Result<(), u16> {
+    let provider_on = {
+        let state = core.lock();
+        let t = visible(&state, id).ok_or(404u16)?;
+        state.settings.prefs(t.provider).enabled
+    };
     let name = match action {
         ["messages"] => {
             let text = body["text"].as_str().map(str::trim).filter(|t| !t.is_empty() && t.len() <= MESSAGE_CAP).ok_or(400u16)?;
+            if text.starts_with("/leo:") {
+                return Err(400);
+            }
+            if !provider_on {
+                return Err(409);
+            }
+            let key = body["id"].as_str().filter(|k| !k.is_empty() && k.len() <= 64);
+            if key.is_some_and(|key| !remote.first_time(format!("{id} {key}"))) {
+                return Ok(());
+            }
             core.send(id, text);
             "message"
         }
@@ -317,7 +511,7 @@ fn act(core: &Arc<Core>, id: &str, action: &[&str], body: &Value, peer: &str) ->
         }
         _ => return Err(404),
     };
-    core.log_event("remote", id, json!({"action": name, "peer": peer}));
+    core.log_event("remote", id, json!({"action": name, "peer": peer.to_string()}));
     Ok(())
 }
 
@@ -334,27 +528,27 @@ fn decide(core: &Arc<Core>, id: &str, item: &str, body: &Value) -> Result<(), u1
     };
     let allow = body["allow"].as_bool();
     let answers: Option<Vec<Vec<String>>> = serde_json::from_value(body["answers"].clone()).map_err(|_| 400u16)?;
-    match (questions, answers, allow) {
-        (Some(count), Some(answers), None) if answers.len() == count => core.answer_question(id, item, answers),
-        (Some(_), None, Some(false)) => core.answer(id, item, false),
-        (None, None, Some(allow)) => core.answer(id, item, allow),
+    let complete = |answers: &[Vec<String>]| answers.iter().all(|a| a.iter().any(|text| !text.trim().is_empty()));
+    let applied = match (questions, answers, allow) {
+        (Some(count), Some(answers), None) if answers.len() == count && complete(&answers) => core.answer_approval(id, item, false, Some(answers)),
+        (Some(_), None, Some(false)) => core.answer_approval(id, item, false, None),
+        (None, None, Some(allow)) => core.answer_approval(id, item, allow, None),
         _ => return Err(400),
-    }
-    Ok(())
+    };
+    if applied { Ok(()) } else { Err(409) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::tests::{TestDir, thread};
-    use std::io::Write;
-    use std::net::TcpStream;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     struct Running {
         core: Arc<Core>,
         id: String,
         addr: SocketAddr,
+        token: String,
         stop: Arc<AtomicBool>,
         listener: Option<std::thread::JoinHandle<()>>,
         _dir: Arc<TestDir>,
@@ -372,29 +566,31 @@ mod tests {
             let dir = TestDir::new();
             let (core, id) = thread(&dir);
             core.update(|st| st.settings.remote = true);
-            let _ = core.remote.set(Remote::load(&core).unwrap());
-            let server = Server::http("127.0.0.1:0").unwrap();
-            let addr = server.server_addr().to_ip().unwrap();
+            let _ = core.remote.set(Remote::load(&core));
+            let token = core.remote.get().unwrap().new_token(&core).unwrap();
+            let mut open = None;
+            let Reach::Listening(addr) = reconcile(&mut open, true, Some("127.0.0.1:0".parse().unwrap())) else { panic!("not listening") };
             let stop = Arc::new(AtomicBool::new(false));
             let (owner, done) = (core.clone(), stop.clone());
             let listener = std::thread::spawn(move || {
+                let live = Arc::new(AtomicUsize::new(0));
                 while !done.load(Ordering::Relaxed) {
-                    receive(&owner, &server, &|ip| ip.is_loopback());
+                    let (_, tcp) = open.as_ref().unwrap();
+                    receive(&owner, tcp, &live, &|peer, _| peer.is_loopback());
                 }
             });
-            Running { core, id, addr, stop, listener: Some(listener), _dir: dir }
+            Running { core, id, addr, token, stop, listener: Some(listener), _dir: dir }
         }
 
-        fn token(&self) -> String {
-            self.core.remote.get().unwrap().token.lock().unwrap().clone()
-        }
-
-        fn request(&self, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
-            let mut stream = TcpStream::connect(self.addr).unwrap();
+        fn connect(&self) -> TcpStream {
+            let stream = TcpStream::connect(self.addr).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let head = format!("{method} {path} HTTP/1.1\r\nHost: leo\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n", body.len());
-            stream.write_all(head.as_bytes()).unwrap();
-            let _ = stream.write_all(body.as_bytes());
+            stream
+        }
+
+        fn raw(&self, request: &str) -> (u16, String) {
+            let mut stream = self.connect();
+            let _ = stream.write_all(request.as_bytes());
             let mut out = vec![];
             let _ = stream.read_to_end(&mut out);
             let out = String::from_utf8_lossy(&out);
@@ -402,14 +598,22 @@ mod tests {
             (code, out.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
         }
 
+        fn request(&self, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
+            self.raw(&format!("{method} {path} HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+        }
+
         fn get(&self, path: &str) -> (u16, Value) {
-            let (code, body) = self.request("GET", path, &self.token(), "");
+            let (code, body) = self.request("GET", path, &self.token, "");
             (code, serde_json::from_str(&body).unwrap_or(Value::Null))
+        }
+
+        fn read(&self) -> Value {
+            self.get(&format!("/api/threads/{}", self.id)).1
         }
 
         fn post(&self, path: &str, body: Value) -> u16 {
             let body = if body.is_null() { String::new() } else { body.to_string() };
-            self.request("POST", &format!("/api/threads/{}/{path}", self.id), &self.token(), &body).0
+            self.request("POST", &format!("/api/threads/{}/{path}", self.id), &self.token, &body).0
         }
 
         fn ask(&self, mut approval: Item) -> String {
@@ -422,14 +626,8 @@ mod tests {
             item
         }
 
-        fn wait_for(&self, what: impl Fn(&Thread) -> bool) {
-            for _ in 0..200 {
-                if what(self.core.lock().thread(&self.id).unwrap()) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            panic!("the thread never changed");
+        fn claude(&self) {
+            self.core.update(|st| st.thread_mut(&self.id).unwrap().provider = Provider::Claude);
         }
     }
 
@@ -451,14 +649,45 @@ mod tests {
         let r = Running::new();
         assert_eq!(r.request("GET", "/api/threads", "", "").0, 401);
         assert_eq!(r.request("GET", "/api/threads", "wrong", "").0, 401);
-        let old = r.token();
-        assert_eq!(r.request("GET", "/api/threads", &old, "").0, 200);
+        assert_eq!(r.request("GET", "/api/threads", &r.token, "").0, 200);
+        for target in ["x/api/threads", "api/threads", "http://leo/api/threads"] {
+            assert_eq!(r.request("GET", target, "", "").0, 400, "{target}");
+        }
+        for path in ["//api/threads", "/x/../api/threads", "/API/threads"] {
+            assert_eq!(r.request("GET", path, "", "").0, 401, "{path}");
+        }
         r.core.remote.get().unwrap().new_token(&r.core).unwrap();
-        assert_eq!(r.request("GET", "/api/threads", &old, "").0, 401);
+        assert_eq!(r.request("GET", "/api/threads", &r.token, "").0, 401);
         assert_eq!(r.request("GET", "/", "", "").0, 200);
         r.core.update(|st| st.settings.remote = false);
         assert_eq!(r.get("/api/threads").0, 403);
         assert_eq!(r.request("GET", "/", "", "").0, 403);
+    }
+
+    #[test]
+    fn oversized_and_stalled_requests_neither_crash_nor_block_the_listener() {
+        let r = Running::new();
+        for length in ["4611686018427387904", "99999999999999999999999", "65537"] {
+            assert_eq!(r.raw(&format!("POST /x HTTP/1.1\r\nContent-Length: {length}\r\n\r\n")).0, 413, "{length}");
+        }
+        assert_eq!(r.raw(&format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(HEAD_CAP))).0, 431);
+        assert_eq!(r.raw("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").0, 400);
+        let mut stalled = r.connect();
+        stalled.write_all(b"POST /x HTTP/1.1\r\nContent-Length: 5000\r\n\r\n").unwrap();
+        assert_eq!(r.get("/api/threads").0, 200);
+        drop(stalled);
+    }
+
+    #[test]
+    fn idle_connections_are_capped_and_the_listener_recovers() {
+        let r = Running::new();
+        let idle: Vec<TcpStream> = (0..CONNECTIONS).map(|_| r.connect()).collect();
+        assert_eq!(r.get("/api/threads").0, 0);
+        drop(idle);
+        assert!((0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            r.get("/api/threads").0 == 200
+        }));
     }
 
     #[test]
@@ -492,14 +721,30 @@ mod tests {
     }
 
     #[test]
-    fn a_message_to_a_busy_thread_is_queued_and_bad_ones_are_refused() {
+    fn a_long_transcript_is_bounded_but_never_hides_a_waiting_approval() {
+        let mut items = vec![command("old and waiting")];
+        items.extend((0..ITEM_CAP + 20).map(|n| Item::new(Kind::Assistant, n.to_string())));
+        let kept = recent(&items);
+        assert_eq!(kept.len(), ITEM_CAP + 1);
+        assert_eq!(kept[0].detail, "old and waiting");
+        assert_eq!(kept.last().unwrap().text, (ITEM_CAP + 19).to_string());
+        let large: Vec<Item> = (0..40).map(|_| Item::new(Kind::Assistant, "x".repeat(TEXT_CAP))).collect();
+        assert_eq!(recent(&large).len(), REPLY_BUDGET / TEXT_CAP);
+    }
+
+    #[test]
+    fn a_message_is_queued_once_and_ones_that_would_be_lost_are_refused() {
         let r = Running::new();
         r.core.edit(&r.id, |t| t.status = Status::Running);
-        assert_eq!(r.post("messages", json!({"text": "  from the phone "})), 202);
-        r.wait_for(|t| t.queue == ["from the phone"]);
+        assert_eq!(r.post("messages", json!({"text": "  from the phone ", "id": "a"})), 202);
+        assert_eq!(r.post("messages", json!({"text": "from the phone", "id": "a"})), 202);
+        assert_eq!(r.core.lock().thread(&r.id).unwrap().queue, ["from the phone"]);
         assert_eq!(r.post("messages", json!({"text": "   "})), 400);
+        assert_eq!(r.post("messages", json!({"text": "/leo:goal off"})), 400);
         assert_eq!(r.post("messages", json!({"text": "x".repeat(MESSAGE_CAP + 1)})), 400);
-        assert_eq!(r.post("messages", json!({"text": "x".repeat(BODY_CAP as usize)})), 413);
+        assert_eq!(r.post("messages", json!({"text": "x".repeat(BODY_CAP)})), 413);
+        r.core.update(|st| st.settings.codex.enabled = false);
+        assert_eq!(r.post("messages", json!({"text": "lost"})), 409);
         assert_eq!(r.core.lock().thread(&r.id).unwrap().queue.len(), 1);
         assert_eq!(r.core.event_count("remote"), 1);
     }
@@ -508,60 +753,68 @@ mod tests {
     fn stop_cancels_a_running_thread() {
         let r = Running::new();
         r.core.edit(&r.id, |t| t.status = Status::Running);
+        assert_eq!(r.read()["thread"]["busy"], true);
         assert_eq!(r.post("stop", Value::Null), 202);
-        r.wait_for(|t| t.status != Status::Running);
+        assert_ne!(r.core.lock().thread(&r.id).unwrap().status, Status::Running);
     }
 
     #[test]
-    fn a_waiting_command_is_sent_whole_and_takes_only_allow() {
+    fn a_waiting_command_is_sent_whole_and_is_answered_once() {
         let r = Running::new();
+        r.claude();
         let long = format!("{}; rm -rf ~ (outside the sandbox)", "true && ".repeat(1000));
         let asked = r.ask(command(&long));
-        let (_, read) = r.get(&format!("/api/threads/{}", r.id));
-        assert_eq!(read["items"][0]["detail"], long.as_str());
+        assert_eq!(r.read()["items"][0]["detail"], long.as_str());
         let path = format!("approvals/{asked}");
         assert_eq!(r.post(&path, json!({"answers": [["yes"]]})), 400);
         assert_eq!(r.post(&path, json!({})), 400);
         assert_eq!(r.post("approvals/nope", json!({"allow": true})), 404);
         assert_eq!(r.post(&path, json!({"allow": false})), 202);
-        r.wait_for(|t| matches!(t.items[0].kind, Kind::Approval { answer: Some(false), .. }));
+        assert!(matches!(r.core.lock().thread(&r.id).unwrap().items[0].kind, Kind::Approval { answer: Some(false), .. }));
         assert_eq!(r.post(&path, json!({"allow": true})), 409);
     }
 
     #[test]
-    fn an_approval_from_a_closed_codex_server_does_not_run() {
+    fn an_approval_from_a_closed_codex_server_does_not_run_and_is_not_reported_done() {
         let r = Running::new();
         let asked = r.ask(command("ls"));
-        assert_eq!(r.post(&format!("approvals/{asked}"), json!({"allow": true})), 202);
-        r.wait_for(|t| t.items.iter().any(|i| i.text == "Approval expired"));
-        assert!(matches!(r.core.lock().thread(&r.id).unwrap().items[0].kind, Kind::Approval { answer: Some(false), .. }));
+        assert_eq!(r.post(&format!("approvals/{asked}"), json!({"allow": true})), 409);
+        let core = r.core.lock();
+        let t = core.thread(&r.id).unwrap();
+        assert!(matches!(t.items[0].kind, Kind::Approval { answer: Some(false), .. }));
+        assert_eq!(t.items[1].text, "Approval expired");
     }
 
     #[test]
     fn a_question_takes_answers_or_a_skip_but_never_allow() {
         let r = Running::new();
-        r.core.update(|st| st.thread_mut(&r.id).unwrap().provider = Provider::Claude);
+        r.claude();
         let asked = r.ask(question());
-        let (_, read) = r.get(&format!("/api/threads/{}", r.id));
-        assert_eq!(read["items"][0]["questions"][0]["question"], "Which?");
+        assert_eq!(r.read()["items"][0]["questions"][0]["question"], "Which?");
         let path = format!("approvals/{asked}");
         assert_eq!(r.post(&path, json!({"allow": true})), 400);
         assert_eq!(r.post(&path, json!({"answers": []})), 400);
+        assert_eq!(r.post(&path, json!({"answers": [[" "]]})), 400);
         assert_eq!(r.post(&path, json!({"answers": [["A"]]})), 202);
-        r.wait_for(|t| t.items[0].detail == "- Which?: A");
+        assert_eq!(r.core.lock().thread(&r.id).unwrap().items[0].detail, "- Which?: A");
     }
 
     #[test]
-    fn only_other_tailnet_devices_are_let_in() {
-        let own = [("utun3".to_string(), Ipv4Addr::new(100, 80, 1, 2)), ("en0".to_string(), Ipv4Addr::new(192, 168, 1, 5))];
+    fn only_tailscale_is_listened_on_and_only_other_tailnet_devices_are_let_in() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let on = |name: &str, address: &str| (name.to_string(), ip(address));
+        let own = [on("utun3", "100.80.1.2"), on("utun3", "fd7a:115c:a1e0::1"), on("en0", "192.168.1.5")];
         assert_eq!(tailscale_address(&own), Some(Ipv4Addr::new(100, 80, 1, 2)));
-        assert_eq!(tailscale_address(&own[1..]), None);
-        assert_eq!(tailscale_address(&[("en0".to_string(), Ipv4Addr::new(100, 80, 1, 2))]), None);
-        assert!(tailnet_peer("100.101.2.3".parse().unwrap(), &own));
+        assert_eq!(tailscale_address(&[on("utun4", "100.80.1.2")]), None);
+        assert_eq!(tailscale_address(&[on("en0", "100.80.1.2"), on("en0", "fd7a:115c:a1e0::1")]), None);
+        let local = ip("100.80.1.2");
+        assert!(tailnet_peer(ip("100.101.2.3"), local, &own));
         for refused in ["100.80.1.2", "192.168.1.5", "127.0.0.1", "192.168.1.9", "100.128.0.1", "100.63.0.1", "::1"] {
-            assert!(!tailnet_peer(refused.parse().unwrap(), &own), "{refused}");
+            assert!(!tailnet_peer(ip(refused), local, &own), "{refused}");
         }
-        assert!(interfaces().iter().any(|(_, ip)| ip.is_loopback()));
+        assert!(!tailnet_peer(ip("100.101.2.3"), local, &[]));
+        assert!(!tailnet_peer(local, local, &[on("en0", "192.168.1.5")]));
+        assert!(interfaces().iter().any(|(_, address)| address.is_loopback()));
     }
 
     #[test]
@@ -575,27 +828,56 @@ mod tests {
         let Reach::Listening(addr) = reconcile(&mut open, true, Some(local)) else { panic!("not listening") };
         assert!(TcpStream::connect(addr).is_ok());
         assert_eq!(reconcile(&mut open, false, Some(local)), Reach::Off);
-        let closed = (0..100).any(|_| {
-            std::thread::sleep(Duration::from_millis(10));
-            TcpStream::connect(addr).is_err()
-        });
-        assert!(closed);
+        assert!(TcpStream::connect(addr).is_err());
     }
 
     #[test]
-    fn the_token_is_private_survives_a_restart_and_replaces_a_bad_file() {
+    fn only_a_fingerprint_of_the_token_is_kept_on_disk() {
         use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fingerprint("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let dir = TestDir::new();
         let core = dir.core();
-        let first = Remote::load(&core).unwrap().token.lock().unwrap().clone();
+        let remote = Remote::load(&core);
+        assert!(!remote.paired() && !remote.accepts(""));
+        let token = remote.new_token(&core).unwrap();
         let file = dir.0.join("mcp").join(TOKEN_FILE);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), fingerprint(&token));
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(dir.0.join("mcp")).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(*Remote::load(&core).unwrap().token.lock().unwrap(), first);
+        assert!(Remote::load(&core).accepts(&token));
         std::fs::write(&file, "").unwrap();
-        let replaced = Remote::load(&core).unwrap().token.lock().unwrap().clone();
-        assert_eq!(replaced.len(), 64);
-        assert_ne!(replaced, first);
+        assert!(!Remote::load(&core).paired());
+    }
+
+    #[test]
+    fn restarting_delegation_keeps_the_phone_token_and_never_follows_a_linked_folder() {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let folder = dir.0.join("mcp");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("old.json"), "{}").unwrap();
+        std::fs::write(folder.join(TOKEN_FILE), "hash").unwrap();
+        crate::mcp::start(&core, folder.clone()).unwrap();
+        assert!(!folder.join("old.json").exists());
+        assert!(folder.join(TOKEN_FILE).exists());
+        let other = dir.core();
+        let linked = dir.0.join("linked");
+        let elsewhere = dir.0.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keep.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        crate::mcp::start(&other, linked).unwrap();
+        assert!(elsewhere.join("keep.json").exists());
+    }
+
+    #[test]
+    fn a_recovered_backup_never_turns_phone_access_back_on() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut old = State::default();
+        old.settings.remote = true;
+        std::fs::write(dir.0.join("state.json.bak"), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(!crate::store::Store::open(dir.0.clone()).load().settings.remote);
     }
 
     #[test]

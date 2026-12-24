@@ -657,38 +657,38 @@ impl App {
         let saved = self.core.lock().settings.clone();
         let mut next = saved.clone();
         let reach = self.core.remote.get().map(|r| r.reach());
+        let paired = self.core.remote.get().is_some_and(|r| r.paired());
         let status = match &reach {
-            None => "Phone access could not start. See Diagnostics under About.".to_string(),
+            None => "Phone access is not running. Restart Leo Code.".to_string(),
             Some(Reach::Off) => "Off".into(),
             Some(Reach::NoTailscale) => "Tailscale not found. Start Tailscale on this Mac.".into(),
-            Some(Reach::Listening(addr)) => format!("Listening on {addr}"),
+            Some(Reach::Listening(addr)) if paired => format!("Listening on {addr}"),
+            Some(Reach::Listening(addr)) => format!("Listening on {addr}. No phone paired yet."),
             Some(Reach::Failed(why)) => why.clone(),
         };
-        let link = self.core.remote.get().and_then(|r| r.link());
-        let (mut copy, mut renew) = (false, false);
+        let ready = matches!(reach, Some(Reach::Listening(_)));
+        let mut pair = false;
         section(ui, "Phone access", |ui| {
             setting(ui, true, |ui| label_with_note(ui, "Let your phone connect over Tailscale", "Anyone on your tailnet with the pairing link can read your chats, send messages and approve commands"), |ui| {
                 switch(ui, "Let your phone connect over Tailscale", &mut next.remote);
             });
             setting(ui, false, |ui| label_with_note(ui, "Status", &status), |ui| {
-                let copying = ui.add_enabled(link.is_some(), egui::Button::new("Copy pairing link"));
-                self.hot.insert("phone-copy", copying.rect);
-                copy = copying.clicked();
-                renew = ui.add_enabled(self.core.remote.get().is_some(), egui::Button::new("New link")).on_hover_text("Signs out every phone paired so far").clicked();
+                let button = ui.add_enabled(ready, egui::Button::new("Copy new pairing link")).on_hover_text("Signs out every phone paired so far");
+                self.hot.insert("phone-copy", button.rect);
+                pair = button.clicked();
             });
         });
         if saved.autonomous {
             ui.add_space(8.0);
             ui.add(egui::Label::new(RichText::new("Command approvals are set to Run freely, so agents rarely stop to ask. To approve from your phone, choose Ask first under Agents.").size(12.0).color(p().faint)).wrap());
         }
-        if copy && let Some(link) = link {
-            ui.ctx().copy_text(link);
-            self.toast("Copied. Open it on your phone.");
-        }
-        if renew && let Some(remote) = self.core.remote.get() {
-            match remote.new_token(&self.core) {
-                Ok(()) => self.toast("New link ready. Pair your phone again."),
-                Err(why) => self.toast(format!("Could not make a new link: {why}")),
+        if pair && let Some(remote) = self.core.remote.get() {
+            match remote.new_link(&self.core) {
+                Ok(link) => {
+                    ui.ctx().copy_text(link);
+                    self.toast("Copied. Open it on your phone.");
+                }
+                Err(why) => self.toast(format!("Could not make a link: {why}")),
             }
         }
         if next != saved {

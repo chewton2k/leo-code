@@ -104,9 +104,7 @@ fn main() -> eframe::Result {
             if let Err(e) = mcp::start(&core, dir.join("mcp")) {
                 eprintln!("leo: {e}");
             }
-            if let Err(e) = remote::start(&core) {
-                eprintln!("leo: {e}");
-            }
+            remote::start(&core);
             Ok(Box::new(ui::App::new(core, lock, restart.clone())))
         }),
     )?;

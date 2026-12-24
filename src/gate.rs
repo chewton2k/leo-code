@@ -196,6 +196,9 @@ fn protected(word: &str) -> Verdict {
             git = is(".git");
             config = is(".config");
         }
+        if home && path.contains("support/leo-code/mcp") {
+            verdict = verdict.max(Verdict::Block("touches Leo's phone access or agent tokens"));
+        }
         let rc = path.strip_prefix("~/.").is_some_and(|name| name.ends_with("rc") && !name.contains('/'));
         if (hit && home) || rc {
             verdict = verdict.max(Verdict::Block("touches your SSH keys, shell or agent config"));
@@ -1156,6 +1159,8 @@ mod tests {
             (":(){ :|:& };:", "block"),
             ("gh repo delete me/repo --yes", "block"),
             ("cat ~/.ssh/id_ed25519", "block"),
+            ("cat \"$HOME/Library/Application Support/leo-code/mcp/phone-token-hash\"", "block"),
+            ("echo x > ~/Library/Application\\ Support/leo-code/mcp/phone-token-hash", "block"),
             ("echo 'alias x=y' >> ~/.zshrc", "block"),
             ("sh -c 'sudo rm -rf /'", "block"),
             ("\\sudo make install", "block"),

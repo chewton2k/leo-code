@@ -6,7 +6,7 @@ Leo keeps its data in `~/Library/Application Support/leo-code`, or in `LEO_DATA_
 - `threads/<id>.jsonl` — one transcript per thread
 - `memory/<project>.json` — bounded per-project memory, swarm blackboard entries and worker routing trajectories (secret-filtered; clearable in Settings → Agents)
 - `logs/leo-YYYYMMDD.jsonl` — event log
-- `mcp/remote-token` — the phone pairing token (readable only by you)
+- `mcp/phone-token-hash` — a SHA-256 fingerprint of the phone pairing token, not the token itself
 - `editor-drafts.json` — code edits that were not on disk when you quit; removed once nothing is unsaved
 - `threads/<id>.damaged-*.jsonl` — the original of a transcript that could not be fully read; deleted with its thread
 

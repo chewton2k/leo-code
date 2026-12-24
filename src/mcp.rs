@@ -120,6 +120,9 @@ fn claude_mcp_json(leo: Value) -> Value {
 pub fn start(core: &Arc<Core>, dir: std::path::PathBuf) -> Result<(), String> {
     let server = tiny_http::Server::http("127.0.0.1:0").map_err(|e| format!("Delegation is off: could not open a local port ({e})"))?;
     let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("Delegation is off: no local port")?;
+    if dir.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        let _ = std::fs::remove_file(&dir);
+    }
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         if entry.path().extension().is_some_and(|kind| kind == "json") {
             let _ = std::fs::remove_file(entry.path());

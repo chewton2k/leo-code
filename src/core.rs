@@ -2627,7 +2627,7 @@ impl Core {
         std::thread::spawn(move || core.answer_approval(&thread, &item, false, Some(answers)));
     }
 
-    fn answer_approval(&self, thread: &str, item: &str, allow: bool, reply: Option<Vec<Vec<String>>>) {
+    pub(crate) fn answer_approval(&self, thread: &str, item: &str, allow: bool, reply: Option<Vec<Vec<String>>>) -> bool {
         let provider = self.lock().thread(thread).map(|t| t.provider);
         let server = if provider == Some(Provider::Codex) { self.codex.lock().unwrap().clone() } else { None };
         let mut target = None;
@@ -2667,6 +2667,7 @@ impl Core {
         if let Some((how, rule)) = logged {
             self.log_event("approval", thread, json!({"how": how, "rule": rule}));
         }
+        let applied = target.is_some();
         match (target, asked) {
             (Some((Provider::Claude, turn, req)), Some((qs, answers))) => claude::answer_question(self, thread, turn, &req, &qs, &answers),
             (Some((Provider::Codex, _, req)), Some((qs, answers))) => codex::answer_question(&server.unwrap(), &req, &qs, &answers),
@@ -2676,6 +2677,7 @@ impl Core {
             (Some((Provider::Agy, turn, req)), None) => crate::agy::answer(self, thread, turn, &req, allow),
             (None, _) => {}
         }
+        applied
     }
 
     /// Save one thread's transcript and the metadata now, so a crash mid-turn loses little.
