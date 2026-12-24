@@ -291,8 +291,8 @@ const WORKER_CONTROL_API: &str = r#"  status(id: string): Result;
   cancel(id: string): void;
 "#;
 
-const REPORT_API: &str = r#"  /** Tell your lead something to act on before you finish (a finding, a blocker, a wrong assumption in the task).
-   *  A lead waiting on you wakes. At most 5 reports of 500 characters; your final message still has to say everything. */
+const REPORT_API: &str = r#"  /** Tell your lead something to act on before you finish: a finding, blocker or wrong assumption.
+   *  A waiting lead wakes. At most 5 reports of 500 characters; your final message still has to say everything. */
   report(text: string): void;
 "#;
 
