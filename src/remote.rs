@@ -143,7 +143,7 @@ fn supervise(core: &Weak<Core>) {
         let reach = if enabled && fallback && address.is_none() {
             open = None;
             let device = device_name(&crate::machine::name());
-            builtin.reach(program.as_deref(), &core.store.dir().join("tailnet"), &device)
+            builtin.reach(program.as_deref(), &core.store.dir().join("mcp").join("tailnet"), &device)
         } else {
             builtin = Builtin::default();
             reconcile(&mut open, enabled, address.map(|ip| SocketAddr::from((ip, PORT))))
@@ -170,6 +170,7 @@ fn supervise(core: &Weak<Core>) {
 
 struct Helper {
     child: Child,
+    reader: Option<std::thread::JoinHandle<()>>,
     listener: TcpListener,
     secret: String,
     said: Arc<Mutex<Reach>>,
@@ -191,7 +192,6 @@ impl Helper {
         let mut child = Command::new(program)
             .arg(state)
             .args([device, &PORT.to_string(), &listener.local_addr()?.to_string()])
-            .env("LEO_RELAY_SECRET", &secret)
             .env("TS_NO_LOGS_NO_SUPPORT", "true")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -199,14 +199,18 @@ impl Helper {
             .spawn()?;
         let said = Arc::new(Mutex::new(Reach::Starting("Connecting to your tailnet".into())));
         let (output, latest) = (child.stdout.take(), said.clone());
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             for line in output.into_iter().flat_map(|out| BufReader::new(out).lines().map_while(Result::ok)) {
                 if let Some(reach) = heard(&line) {
                     *latest.lock().unwrap() = reach;
                 }
             }
         });
-        Ok(Helper { child, listener, secret, said })
+        let mut helper = Helper { child, reader: Some(reader), listener, secret, said };
+        if let Some(input) = &mut helper.child.stdin {
+            writeln!(input, "{}", helper.secret)?;
+        }
+        Ok(helper)
     }
 }
 
@@ -220,6 +224,9 @@ impl Builtin {
     fn reach(&mut self, program: Option<&Path>, state: &Path, device: &str) -> Reach {
         if let Some(helper) = &mut self.helper {
             let running = matches!(helper.child.try_wait(), Ok(None));
+            if !running && let Some(reader) = helper.reader.take() {
+                let _ = reader.join();
+            }
             let said = helper.said.lock().unwrap().clone();
             if running {
                 return said;

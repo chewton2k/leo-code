@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	"tailscale.com/ipn/ipnstate"
@@ -19,9 +21,12 @@ func main() {
 		os.Exit(2)
 	}
 	state, name, port, leo := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
-	secret := os.Getenv("LEO_RELAY_SECRET")
+	input := bufio.NewReader(os.Stdin)
+	line, err := input.ReadString('\n')
+	check(err)
+	secret := strings.TrimSpace(line)
 	go func() {
-		_, _ = io.Copy(io.Discard, os.Stdin)
+		_, _ = io.Copy(io.Discard, input)
 		os.Exit(0)
 	}()
 	quiet := func(string, ...any) {}
@@ -30,7 +35,10 @@ func main() {
 	check(err)
 	client, err := server.LocalClient()
 	check(err)
-	go watch(func() (*ipnstate.Status, error) { return client.StatusWithoutPeers(context.Background()) })
+	go watch(
+		func() (*ipnstate.Status, error) { return client.StatusWithoutPeers(context.Background()) },
+		func() { _ = client.StartLoginInteractive(context.Background()) },
+	)
 	for {
 		phone, err := listener.Accept()
 		check(err)
@@ -49,12 +57,17 @@ func check(err error) {
 	}
 }
 
-func watch(status func() (*ipnstate.Status, error)) {
+func watch(status func() (*ipnstate.Status, error), login func()) {
 	last := ""
+	asked := time.Now()
 	for ; ; time.Sleep(time.Second) {
 		current, err := status()
 		if err != nil {
 			continue
+		}
+		if current.BackendState == "NeedsLogin" && current.AuthURL == "" && time.Since(asked) > 30*time.Second {
+			asked = time.Now()
+			login()
 		}
 		if key, value := describe(current); key+value != last {
 			say(key, value)

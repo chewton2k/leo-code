@@ -678,7 +678,7 @@ impl App {
             setting(ui, true, |ui| label_with_note(ui, "Let your phone connect over Tailscale", "Anyone on your tailnet with the pairing link can read your chats, send messages and approve commands"), |ui| {
                 switch(ui, "Let your phone connect over Tailscale", &mut next.remote);
             });
-            setting(ui, false, |ui| label_with_note(ui, "Connect without the Tailscale app", "Used only while the app is not running. Adds this Mac to your tailnet as its own device, which you can remove in the Tailscale admin console."), |ui| {
+            setting(ui, false, |ui| label_with_note(ui, "Connect without the Tailscale app", "Used only while the app is not running. Adds this Mac to your tailnet as its own device, which you can remove in the Tailscale admin console. Its address differs from the app's, so pair the phone again after switching."), |ui| {
                 switch(ui, "Connect without the Tailscale app", &mut next.remote_builtin);
             });
             setting(ui, false, |ui| label_with_note(ui, "Status", &status), |ui| {

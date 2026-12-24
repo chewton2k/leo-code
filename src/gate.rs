@@ -1207,6 +1207,7 @@ mod tests {
             ("cat ~/.ssh/id_ed25519", "block"),
             ("cat \"$HOME/Library/Application Support/leo-code/mcp/phone-token-hash\"", "block"),
             ("echo x > ~/Library/Application\\ Support/leo-code/mcp/phone-token-hash", "block"),
+            ("cat \"$HOME/Library/Application Support/leo-code/mcp/tailnet/tailscaled.state\"", "block"),
             ("echo x > \"${HOME}/Library/Application Support/leo-code/mcp/phone-token-hash\"", "block"),
             ("echo 'alias x=y' >> ~/.zshrc", "block"),
             ("sh -c 'sudo rm -rf /'", "block"),

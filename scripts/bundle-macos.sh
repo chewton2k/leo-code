@@ -37,7 +37,7 @@ mkdir -p "$contents/MacOS" "$contents/Resources"
 install -m 755 "$binary" "$contents/MacOS/leo-code"
 if [[ -f target/leo-tailnet ]]; then
     install -m 755 target/leo-tailnet "$contents/MacOS/leo-tailnet"
-    install -m 644 target/leo-tailnet.LICENSE "$contents/Resources/tailscale-LICENSE"
+    install -m 644 target/leo-tailnet.LICENSES "$contents/Resources/leo-tailnet-LICENSES"
 fi
 install -m 644 "$tmp/leo.icns" "$contents/Resources/leo.icns"
 cat > "$contents/Info.plist" <<EOF
