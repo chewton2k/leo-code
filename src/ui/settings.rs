@@ -1348,9 +1348,10 @@ impl App {
                         true,
                         |ui| label_with_note(ui, "Model and effort", "Each thread keeps its own; this is where new ones start"),
                         |ui| {
-                            // The controls cell lays out right to left, so the effort chip goes first to land on the right.
-                            self.effort_chip(ui);
-                            self.model_chip(ui);
+                            self.model_picker(ui);
+                            if let Some(&chip) = self.hot.get("model-chip") {
+                                self.hot.insert("settings-model-chip", chip);
+                            }
                         },
                     );
                 });
@@ -1358,7 +1359,8 @@ impl App {
                 self.provider = draft.0;
                 if picked.1 != saved.model || picked.2 != saved.effort {
                     (self.provider, self.model, self.effort) = picked.clone();
-                    self.core.save_settings(crate::state::Settings { model: picked.1, effort: picked.2, ..saved.clone() });
+                    let current = self.core.lock().settings.clone();
+                    self.core.save_settings(crate::state::Settings { model: picked.1, effort: picked.2, ..current });
                 }
 
                 section(ui, "Replies", |ui| {
