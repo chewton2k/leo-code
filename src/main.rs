@@ -14,6 +14,7 @@ mod mac;
 mod machine;
 mod mcp;
 mod memory;
+mod remote;
 mod gate;
 mod graph;
 mod skills;
@@ -103,6 +104,7 @@ fn main() -> eframe::Result {
             if let Err(e) = mcp::start(&core, dir.join("mcp")) {
                 eprintln!("leo: {e}");
             }
+            remote::start(&core);
             Ok(Box::new(ui::App::new(core, lock, restart.clone())))
         }),
     )?;

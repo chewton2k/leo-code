@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Leo Code</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="top">
+<header>
+<button id="back" type="button" hidden>Back</button>
+<h1 id="title">Leo Code</h1>
+<button id="stop" type="button" hidden>Stop</button>
+</header>
+<p id="note" role="status" hidden></p>
+</div>
+<main id="content"></main>
+<form id="composer" hidden>
+<textarea id="message" rows="2" placeholder="Message this agent" aria-label="Message"></textarea>
+<button type="submit">Send</button>
+</form>
+<script src="/app.js"></script>
+</body>
+</html>

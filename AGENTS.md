@@ -1,6 +1,6 @@
 # leo-code
 
-Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Claude Code and Codex agents. One process, one binary: the UI and the agent core share memory, so there is no daemon, socket or "lost connection" state. No standalone CLI.
+Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Claude Code and Codex agents. One process, one binary: the UI and the agent core share memory, so there is no daemon or "lost connection" state. No standalone CLI. The only sockets are the loopback MCP endpoint and the opt-in Tailscale listener.
 
 ## Commands
 
@@ -16,6 +16,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 |---|---|
 | `src/main.rs` | window options, startup |
 | `src/update.rs` | verifies and installs signed macOS app updates |
+| `src/remote.rs` | opt-in phone access over Tailscale: listener, pairing token, JSON API and the page in `src/remote/` |
 | `src/state.rs` | `State`, `Thread`, `Item`, `Kind` — the UI/core contract |
 | `src/core.rs` | `Core`: state mutex + condvar, send/stop/cancel/answer, process spawn and sweep |
 | `src/compact.rs` | built-in Bash output compaction and the hidden hook modes that run it |
