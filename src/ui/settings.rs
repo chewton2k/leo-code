@@ -1455,7 +1455,7 @@ impl App {
                     setting(ui, true, |ui| label_with_note(ui, "Choose models by task", "Workers use this thread’s model and effort by default. Enable to allow other models and plans, including retries after usage limits."), |ui| {
                         switch(ui, "Choose models by task", &mut next.task_routing);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Agents running at once", "Across all projects and threads"), |ui| {
+                    setting(ui, false, |ui| label_with_note(ui, "Agents running at once", "Delegated work and automatic resumes wait past this; your own messages always start"), |ui| {
                         choice(ui, &mut next.max_procs, &[(4, "4"), (10, "10"), (20, "20")]);
                     });
                 });

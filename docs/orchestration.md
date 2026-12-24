@@ -28,7 +28,7 @@ Workers see only their task. They start without your MCP servers or personal Cla
 
 ## Limits
 
-Before starting a worker, Leo counts busy agents across all projects. At the limit (4, 10 or 20 in Settings → Agents), the lead can retry once an agent finishes. Claude runs one process per active thread and closes it after 5, 10 or 30 idle minutes; the next message resumes it. All Codex threads share one `codex app-server`.
+Before starting a worker, Leo counts busy agents across all projects. At the limit (4, 10 or 20 in Settings → Agents), a new worker or a message to a finished one waits for a slot, and automatic resumes stay due. A lead with nothing running may always start one. Claude runs one process per active thread and closes it after 5, 10 or 30 idle minutes; the next message resumes it. All Codex threads share one `codex app-server`.
 
 ## Project memory and swarm blackboard
 
