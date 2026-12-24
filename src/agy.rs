@@ -2,7 +2,7 @@
 //! process per active thread, mirroring `claude.rs` with `--resume`, `--model`, `--effort`, and live
 //! model/quota discovery via `agy models` and `agy usage`.
 
-use crate::core::{Core, TurnEnd, kill_group, kill_group_and_wait, process_start_time};
+use crate::core::{Core, TurnEnd, kill_group, kill_group_and_wait};
 use crate::state::{Item, Kind, Question, Settings, Status, Thread, thread_dir, truncate};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -19,7 +19,7 @@ pub struct AgyProc {
     stdin: Arc<Mutex<ChildStdin>>,
     last_used: Arc<Mutex<Instant>>,
     turn: Arc<Mutex<u64>>,
-    streaming: Arc<Mutex<Option<String>>>,
+    streaming: Arc<Mutex<Option<(String, String)>>>,
 }
 
 impl AgyProc {
@@ -307,31 +307,11 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
         let Some(t) = st.thread(id) else { return Ok(None) };
         (t.clone(), st.settings.clone(), thread_dir(&st, t))
     };
-    let binary = crate::env::resolve("agy", &settings.agy.path)
-        .ok_or_else(|| "Antigravity CLI (`agy`) is not installed or not on PATH".to_string())?;
-    let argv = args(&thread, &settings, None);
-    let mut cmd = Command::new(&binary);
-    cmd.args(&argv)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if !cwd.is_empty() && Path::new(&cwd).is_dir() {
-        cmd.current_dir(&cwd);
-    }
-    let mut child = {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        cmd.spawn().map_err(|e| format!("could not start agy: {e}"))?
-    };
+    let dir = if Path::new(&cwd).is_dir() { cwd } else { std::env::var("HOME").unwrap_or_else(|_| "/".into()) };
+    let (mut child, stderr) = crate::core::spawn(core, "agy", &args(&thread, &settings, None), &dir, &[])?;
     let pid = child.id();
-    let started = process_start_time(pid);
-    core.update(|st| st.procs.push((pid, started)));
     let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("agy stdin missing")?));
     let stdout = child.stdout.take().ok_or("agy stdout missing")?;
-    let stderr = child.stderr.take();
     let proc = Arc::new(AgyProc {
         pid,
         stdin,
@@ -345,7 +325,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     let tid = id.to_string();
     let proc_out = proc.clone();
     std::thread::spawn(move || {
-        let mut saw_result = false;
+        let mut answered = 0;
         let reader = BufReader::new(stdout);
         for line in reader.lines() {
             let Ok(line) = line else { break };
@@ -361,8 +341,14 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                     AgyEv::Session(sid) => {
                         core_out.edit_turn(&tid, cur_turn, |t| t.session = Some(sid));
                     }
-                    AgyEv::TextDelta { id: item_id, text } => {
-                        *proc_out.streaming.lock().unwrap_or_else(|e| e.into_inner()) = Some(item_id.clone());
+                    AgyEv::TextDelta { id: block, text } => {
+                        let item_id = {
+                            let mut current = proc_out.streaming.lock().unwrap_or_else(|e| e.into_inner());
+                            if current.as_ref().is_none_or(|(at, _)| *at != block) {
+                                *current = Some((block, uuid::Uuid::new_v4().to_string()));
+                            }
+                            current.as_ref().map(|(_, item)| item.clone()).unwrap_or_default()
+                        };
                         core_out.edit_turn(&tid, cur_turn, |t| match t.item_mut(&item_id) {
                             Some(i) => i.text.push_str(&text),
                             None => {
@@ -375,7 +361,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                     }
                     AgyEv::Text(full) => {
                         let streamed = proc_out.streaming.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        core_out.edit_turn(&tid, cur_turn, |t| match streamed.and_then(|s| t.item_mut(&s).map(|i| i.id.clone())) {
+                        core_out.edit_turn(&tid, cur_turn, |t| match streamed.and_then(|(_, s)| t.item_mut(&s).map(|i| i.id.clone())) {
                             Some(sid) => {
                                 if let Some(i) = t.item_mut(&sid) {
                                     i.text = full;
@@ -438,7 +424,8 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                         });
                     }
                     AgyEv::Result { ok, text } => {
-                        saw_result = true;
+                        answered = cur_turn;
+                        proc_out.streaming.lock().unwrap_or_else(|e| e.into_inner()).take();
                         let end = if ok {
                             TurnEnd::Completed((!text.is_empty()).then_some(text))
                         } else {
@@ -452,20 +439,6 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                 }
             }
         }
-        let err_tail = stderr
-            .map(|se| {
-                let mut buf = String::new();
-                BufReader::new(se).lines().take(20).for_each(|l| {
-                    if let Ok(line) = l {
-                        if !buf.is_empty() {
-                            buf.push('\n');
-                        }
-                        buf.push_str(&line);
-                    }
-                });
-                buf
-            })
-            .unwrap_or_default();
         {
             let mut procs = core_out.agy.lock().unwrap_or_else(|e| e.into_inner());
             if procs.get(&tid).is_some_and(|p| Arc::ptr_eq(p, &proc_out)) {
@@ -474,17 +447,10 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
         }
         kill_group_and_wait(&mut child);
         core_out.update(|st| st.procs.retain(|(p, _)| *p != pid));
-        if !saw_result {
-            let cur_turn = *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner());
-            let still_busy = core_out.lock().thread(&tid).is_some_and(|t| t.active_turn(cur_turn));
-            if still_busy {
-                let msg = if err_tail.trim().is_empty() {
-                    "Antigravity exited unexpectedly".to_string()
-                } else {
-                    truncate(err_tail.trim(), 1024)
-                };
-                core_out.end_turn(&tid, cur_turn, TurnEnd::Failed(msg));
-            }
+        let cur_turn = *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner());
+        if answered != cur_turn && core_out.lock().thread(&tid).is_some_and(|t| t.active_turn(cur_turn)) {
+            let msg = crate::core::with_stderr("Antigravity exited unexpectedly", &stderr);
+            core_out.end_turn(&tid, cur_turn, TurnEnd::Failed(msg));
         }
     });
     Ok(Some(proc))
@@ -529,9 +495,9 @@ pub fn start_reaper(core: &Arc<Core>) {
             std::thread::sleep(Duration::from_secs(30));
             let Some(core) = weak.upgrade() else { break };
             let limit = Duration::from_secs(core.lock().settings.idle_minutes.max(1) * 60);
-            let stale: Vec<AgyProc> = {
-                let mut procs = core.agy.lock().unwrap_or_else(|e| e.into_inner());
+            let stale: Vec<u32> = {
                 let st = core.lock();
+                let mut procs = core.agy.lock().unwrap_or_else(|e| e.into_inner());
                 let ids: Vec<String> = procs
                     .iter()
                     .filter(|(id, p)| {
@@ -540,17 +506,9 @@ pub fn start_reaper(core: &Arc<Core>) {
                     })
                     .map(|(id, _)| id.clone())
                     .collect();
-                ids.into_iter().filter_map(|id| procs.remove(&id)).map(|arc| AgyProc {
-                    pid: arc.pid,
-                    stdin: arc.stdin.clone(),
-                    last_used: arc.last_used.clone(),
-                    turn: arc.turn.clone(),
-                    streaming: arc.streaming.clone(),
-                }).collect()
+                ids.into_iter().filter_map(|id| procs.remove(&id)).map(|p| p.pid).collect()
             };
-            for p in stale {
-                kill_group(p.pid);
-            }
+            stale.into_iter().for_each(kill_group);
             if refreshed.elapsed() >= Duration::from_secs(MODEL_REFRESH_SECS) {
                 refreshed = Instant::now();
                 if core.lock().settings.agy.enabled {
@@ -680,5 +638,70 @@ mod tests {
         core.rewind(&id, &item).unwrap();
         assert!(core.agy.lock().unwrap().is_empty(), "the next send must start a fresh agent");
         child.wait().unwrap();
+    }
+
+    fn fake_agy(core: &Arc<Core>, dir: &crate::core::tests::TestDir, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.0.join("agy");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(|st| (st.settings.agy.enabled, st.settings.agy.path) = (true, script.to_string_lossy().into_owned()));
+        let project = core.open_project("/tmp");
+        core.new_thread(&project, Provider::Agy, "default", None)
+    }
+
+    fn wait_until_idle(core: &Core, id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while core.lock().thread(id).is_some_and(Thread::busy) {
+            assert!(Instant::now() < deadline, "the turn never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_later_turn_fails_when_antigravity_exits_and_a_noisy_one_does_not_hang() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let id = fake_agy(&core, &dir, r#"read line
+head -c 300000 /dev/zero | tr '\0' x >&2
+echo >&2
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"one"}}}'
+echo '{"type":"result","result":"one"}'
+read line
+echo 'fatal: out of luck' >&2
+"#);
+        core.send(&id, "first");
+        wait_until_idle(&core, &id);
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Idle);
+        core.send(&id, "second");
+        wait_until_idle(&core, &id);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.status, Status::Failed);
+        assert!(t.items.iter().any(|i| i.kind == Kind::Notice && i.text.contains("out of luck")), "{:?}", t.items.last());
+    }
+
+    #[test]
+    fn a_second_streamed_reply_leaves_the_first_alone() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let id = fake_agy(&core, &dir, r#"for word in one two; do
+read line
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"'$word'"}}}'
+echo '{"type":"result","result":""}'
+done
+read line
+"#);
+        for word in ["first", "second"] {
+            core.send(&id, word);
+            wait_until_idle(&core, &id);
+        }
+        let st = core.lock();
+        let replies: Vec<&str> = st.thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Assistant).map(|i| i.text.as_str()).collect();
+        assert_eq!(replies, ["one", "two"]);
+        drop(st);
+        core.set_model(&id, Provider::Agy, "another", None);
+        assert!(core.agy.lock().unwrap().is_empty(), "a new model needs a new process");
     }
 }
