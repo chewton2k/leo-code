@@ -55,6 +55,14 @@ pub(super) fn expand_pastes(text: &str, pastes: &HashMap<String, String>) -> Str
     result
 }
 
+/// One question's picked options and typed text.
+type Answer = (Vec<String>, String);
+
+fn pending_question(t: &Thread) -> Option<(&Item, Vec<Question>)> {
+    let open = t.items.iter().rev().filter(|i| matches!(i.kind, Kind::Approval { answer: None, .. }));
+    open.filter_map(|i| i.questions().filter(|asked| !asked.is_empty()).map(|asked| (i, asked))).next()
+}
+
 pub(super) fn draft_id() -> egui::Id {
     egui::Id::new("composer-draft")
 }
@@ -486,6 +494,11 @@ impl App {
                 self.queued_messages(ui, t, queue_height);
             }
         }
+        if let Some(t) = t.filter(|t| t.status == Status::WaitingApproval)
+            && let Some((item, asked)) = pending_question(t)
+        {
+            return self.question_composer(ui, t, item, &asked, stop_shortcut);
+        }
         if let Some(t) = t {
             self.continue_chip(ui, t);
             self.plan_row(ui, t);
@@ -639,6 +652,123 @@ impl App {
                 self.splice(ui.ctx(), edit_id, m.start, m.end, &m.rows[i].insert);
             }
         }
+    }
+
+    /// Takes the composer's place while the agent waits for an answer; the draft is left as it was.
+    fn question_composer(&mut self, ui: &mut Ui, t: &Thread, item: &Item, asked: &[Question], stop_shortcut: bool) {
+        let key = egui::Id::new(("answers", &item.id));
+        let (mut step, mut chosen): (usize, Vec<Answer>) = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| (0, vec![Default::default(); asked.len()]));
+        step = step.min(asked.len() - 1);
+        let q = &asked[step];
+        let last = step + 1 == asked.len();
+        let terminal_focused = self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
+        let idle = !terminal_focused && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none());
+        let mut pick = None;
+        let mut forward = false;
+        if idle {
+            const DIGITS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+            ui.input_mut(|i| {
+                pick = DIGITS.iter().take(q.options.len()).position(|digit| i.consume_key(egui::Modifiers::NONE, *digit));
+                forward = i.consume_key(egui::Modifiers::NONE, Key::Enter);
+            });
+        }
+        let (mut back, mut skip) = (false, false);
+        Frame::new().fill(p().raised).shadow(lift()).corner_radius(14).inner_margin(Margin::same(14)).outer_margin(Margin { bottom: 16, ..Default::default() }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            if asked.len() > 1 {
+                ui.label(tag(&format!("Question {} of {}", step + 1, asked.len())));
+            }
+            ui.add(egui::Label::new(RichText::new(&q.question).font(writing(15.0)).color(p().text)).wrap());
+            if q.multi {
+                ui.label(RichText::new("Pick any that apply").size(12.0).color(p().faint));
+            }
+            let height = (ui.available_height() * 0.5).max(96.0);
+            egui::ScrollArea::vertical().id_salt(("options", step)).max_height(height).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (n, (label, note)) in q.options.iter().enumerate() {
+                    let on = chosen[step].0.contains(label);
+                    let back = ui.painter().add(egui::Shape::Noop);
+                    let row = Frame::new().inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            keycap(ui, &(n + 1).to_string());
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.add(egui::Label::new(RichText::new(label).font(medium(13.5)).color(p().text)).wrap().selectable(false));
+                                if !note.is_empty() {
+                                    ui.add(egui::Label::new(RichText::new(note).size(12.5).color(p().muted)).wrap().selectable(false));
+                                }
+                            });
+                        });
+                    });
+                    let response = ui.interact(row.response.rect, key.with((step, n)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, label.as_str()));
+                    let fill = row_fill(ui, &response, on);
+                    ui.painter().set(back, egui::Shape::rect_filled(response.rect, 8, fill));
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(response.rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                    }
+                    if n == 0 {
+                        self.hot.insert("question-first", response.rect);
+                    }
+                    if response.clicked() {
+                        pick = Some(n);
+                    }
+                }
+            });
+            if let Some((label, _)) = pick.and_then(|n| q.options.get(n)) {
+                let (picked, typed) = &mut chosen[step];
+                match (picked.contains(label), q.multi) {
+                    (true, _) => picked.retain(|l| l != label),
+                    (false, true) => picked.push(label.clone()),
+                    (false, false) => {
+                        *picked = vec![label.clone()];
+                        typed.clear();
+                    }
+                }
+            }
+            let (picked, typed) = &mut chosen[step];
+            let field = ui.add(text_field(egui::TextEdit::singleline(typed)).id(key.with(("typed", step))).hint_text("Or type your own answer").desired_width(f32::INFINITY));
+            if field.changed() && !q.multi && !typed.is_empty() {
+                picked.clear();
+            }
+            forward |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let ready = !picked.is_empty() || !typed.trim().is_empty();
+            ui.horizontal(|ui| {
+                ui.set_min_height(32.0);
+                let stopping = t.status == Status::Stopping;
+                let stop = icon_button(ui, icon::STOP, "Stop", false, !stopping).on_hover_text("Stop (esc)");
+                self.stop_prompt(t, &stop, !stopping && stop_shortcut);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let send = ui.add_enabled(ready, primary_button(if last { "Send answer" } else { "Next" }));
+                    self.hot.insert("question-send", send.rect);
+                    forward |= send.clicked();
+                    skip = ui.button("Skip").on_hover_text("Tell the agent to decide").clicked();
+                    back = step > 0 && ui.button("Back").clicked();
+                });
+            });
+        });
+        let answered = |(picked, typed): &Answer| !picked.is_empty() || !typed.trim().is_empty();
+        if skip {
+            self.core.answer(&t.id, &item.id, false);
+        } else if back {
+            step -= 1;
+        } else if forward && answered(&chosen[step]) {
+            if !last {
+                step += 1;
+            } else if chosen.iter().all(answered) {
+                let join = |(picked, typed): &Answer| {
+                    picked.iter().cloned().chain((!typed.trim().is_empty()).then(|| typed.trim().to_string())).collect::<Vec<_>>()
+                };
+                self.core.answer_question(&t.id, &item.id, chosen.iter().map(join).collect());
+            }
+        }
+        if pick.is_some() || forward || back {
+            ui.ctx().request_repaint();
+        }
+        ui.data_mut(|d| d.insert_temp(key, (step, chosen)));
     }
 
     fn footer_actions(&mut self, ui: &mut Ui, t: Option<&Thread>, stop_shortcut: bool) {
@@ -1170,5 +1300,47 @@ mod tests {
         assert_eq!(file_reference("src/main.rs"), "@src/main.rs ");
         assert_eq!(file_reference("notes/current draft.md"), "\"notes/current draft.md\" ");
         assert_eq!(file_reference("dir/quoted \"name\".md"), "\"dir/quoted \\\"name\\\".md\" ");
+    }
+
+    #[test]
+    fn a_question_is_answered_from_the_composer_and_keeps_the_draft() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = Core::new(store, || {});
+        core.update(|st| st.settings.claude.enabled = false);
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let id = core.new_thread(&project, Provider::Claude, "default", None);
+        let asked = [("a", "Which db?"), ("b", "Which extras?")].map(|(qid, question)| Question {
+            id: qid.into(),
+            question: question.into(),
+            options: vec![("sqlite".into(), "embedded".into()), ("postgres".into(), String::new())],
+            multi: qid == "b",
+        });
+        let mut item = Item::new(Kind::Approval { request: "q".into(), answer: None }, QUESTION);
+        item.detail = serde_json::to_string(&asked).unwrap();
+        core.edit(&id, |t| {
+            t.items.push(item);
+            t.status = Status::WaitingApproval;
+        });
+        let mut app = App::new(core, lock, Default::default());
+        app.thread = Some(id.clone());
+        app.draft = "half typed".into();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for key in [None, Some(Key::Num2), Some(Key::Enter), Some(Key::Num1), Some(Key::Num2), Some(Key::Enter)] {
+            let events = key.map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            let thread = app.core.lock().thread(&id).unwrap().clone();
+            let _ = ctx.run_ui(egui::RawInput { events: events.into_iter().collect(), ..Default::default() }, |ui| {
+                app.composer(ui, Some(&thread), false);
+            });
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.core.lock().thread(&id).unwrap().status == Status::WaitingApproval && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let st = app.core.lock();
+        assert_eq!(st.thread(&id).unwrap().items.last().unwrap().detail, "- Which db?: postgres\n- Which extras?: sqlite, postgres");
+        assert_eq!(app.draft, "half typed");
     }
 }

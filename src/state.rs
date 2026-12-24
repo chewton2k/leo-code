@@ -837,6 +837,11 @@ pub fn thread_dir(st: &State, t: &Thread) -> String {
 }
 
 impl State {
+    /// Workers that run freely never stop to ask; the person's own threads always may.
+    pub fn may_ask(&self, thread: &str) -> bool {
+        !self.settings.autonomous || self.thread(thread).is_some_and(|t| t.parent.is_none())
+    }
+
     /// A thread's usage plus every worker below it.
     pub fn usage_with_workers(&self, thread: &str) -> Usage {
         let mut sum = Usage::default();
@@ -1026,6 +1031,18 @@ pub fn truncate(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workers_running_freely_never_stop_to_ask_but_your_own_threads_do() {
+        let thread = |id: &str, parent: Option<&str>| {
+            serde_json::from_value::<super::Thread>(serde_json::json!({"id": id, "project": "p", "title": id, "provider": "codex", "model": "default", "status": "Idle", "parent": parent})).unwrap()
+        };
+        let mut st = super::State { threads: vec![thread("lead", None), thread("worker", Some("lead"))], ..Default::default() };
+        st.settings.autonomous = true;
+        assert!(st.may_ask("lead") && !st.may_ask("worker") && !st.may_ask("gone"));
+        st.settings.autonomous = false;
+        assert!(st.may_ask("worker"));
+    }
+
     use super::*;
 
     fn long_thread(n: usize) -> Thread {
