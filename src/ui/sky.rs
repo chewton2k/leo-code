@@ -1,21 +1,22 @@
 use crate::theme::p;
 use eframe::egui::{self, Color32, ColorImage, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 
-pub(super) const SCENES: [(&str, &str); 4] = [("none", "Off"), ("constellation", "Constellation"), ("galaxy", "Galaxy"), ("moonrise", "Moonrise")];
+pub(super) const SCENES: [(&str, &str); 3] = [("constellation", "Constellation"), ("galaxy", "Galaxy"), ("moonrise", "Moonrise")];
 
 const CELL: f32 = 2.0;
 const SCALE: f64 = 1.5;
 const STEP: usize = 32;
 const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
-pub(super) fn active(scene: &str) -> bool {
-    SCENES.iter().skip(1).any(|(id, _)| *id == scene)
+pub(super) fn scene(saved: &str) -> &'static str {
+    SCENES.iter().find(|(id, _)| *id == saved).unwrap_or(&SCENES[0]).0
 }
 
 pub(super) fn paint(ui: &mut Ui, rect: Rect, scene: &str, veil: Option<(f32, f32)>) {
-    if !p().is_dark() || !active(scene) || rect.width() < 1.0 || rect.height() < 1.0 {
+    if rect.width() < 1.0 || rect.height() < 1.0 {
         return;
     }
+    let scene = self::scene(scene);
     let cells = |length: f32| (length / CELL / STEP as f32).ceil() as usize * STEP;
     let size = [cells(rect.width()), cells(rect.height())];
     let id = egui::Id::new("sky");
@@ -31,24 +32,21 @@ pub(super) fn paint(ui: &mut Ui, rect: Rect, scene: &str, veil: Option<(f32, f32
     let painter = ui.painter().with_clip_rect(rect);
     let image = vec2(size[0] as f32, size[1] as f32) * CELL;
     let target = Rect::from_min_size(pos2(rect.left(), rect.bottom() - image.y), image);
-    painter.image(texture.id(), target, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    painter.image(texture.id(), target, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), p().sky);
     if let Some((centre, width)) = veil {
         paint_veil(&painter, rect, centre, width);
     }
 }
 
 pub(super) fn thumbnail(ui: &mut Ui, rect: Rect, scene: &str) {
-    ui.painter().rect_filled(rect, 8, crate::theme::palette(false, active(scene)).page);
-    if !active(scene) {
-        return;
-    }
+    ui.painter().rect_filled(rect, 8, p().page);
     let id = egui::Id::new(("sky-thumbnail", scene));
     let texture = ui.data(|d| d.get_temp::<TextureHandle>(id)).unwrap_or_else(|| {
         let texture = ui.ctx().load_texture("sky-thumbnail", render(scene, [224, 128]), TextureOptions::LINEAR);
         ui.data_mut(|d| d.insert_temp(id, texture.clone()));
         texture
     });
-    ui.painter().image(texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    ui.painter().image(texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), p().sky);
 }
 
 fn paint_veil(painter: &egui::Painter, rect: Rect, centre: f32, width: f32) {
@@ -161,7 +159,7 @@ fn render(scene: &str, [width, height]: [usize; 2]) -> ColorImage {
         "moonrise" => moonrise(&mut canvas, w, h),
         _ => constellation(&mut canvas, w, h),
     }
-    let pixels = canvas.alpha.iter().map(|&a| Color32::from_rgba_unmultiplied(176, 192, 228, a)).collect();
+    let pixels = canvas.alpha.iter().map(|&a| Color32::from_white_alpha(a)).collect();
     ColorImage::new([width, height], pixels)
 }
 
@@ -244,12 +242,12 @@ mod tests {
 
     #[test]
     fn every_sky_draws_something_distinct_and_leaves_most_of_the_page_clear() {
-        let skies: Vec<ColorImage> = SCENES.iter().skip(1).map(|(id, _)| render(id, [320, 256])).collect();
+        let skies: Vec<ColorImage> = SCENES.iter().map(|(id, _)| render(id, [320, 256])).collect();
         for sky in &skies {
             let lit = sky.pixels.iter().filter(|c| c.a() > 0).count();
             assert!(lit > 300 && lit < sky.pixels.len() / 2, "{lit} lit cells");
         }
         assert!(skies[0] != skies[1] && skies[1] != skies[2] && skies[0] != skies[2]);
-        assert!(!active("none") && !active("aurora") && active("galaxy"));
+        assert_eq!([scene("none"), scene("aurora"), scene("galaxy")], ["constellation", "constellation", "galaxy"]);
     }
 }

@@ -45,34 +45,37 @@ pub struct Palette {
     pub warn: Color32,
     pub shadow: Color32,
     dark: bool,
+    pub sky: Color32,
 }
 
-const DARK: Palette = Palette {
-    ground: Color32::from_rgb(0x18, 0x17, 0x15),
-    page: Color32::from_rgb(0x1d, 0x1c, 0x1a),
-    raised: Color32::from_rgb(0x2b, 0x2a, 0x27),
-    tint: Color32::from_rgb(0x25, 0x24, 0x21),
-    wash: Color32::from_rgba_unmultiplied_const(233, 231, 226, 15),
-    code_bg: Color32::from_rgb(0x26, 0x25, 0x22),
-    terminal_bg: Color32::from_rgb(0x14, 0x13, 0x11),
-    text: Color32::from_rgb(0xe9, 0xe7, 0xe2),
-    muted: Color32::from_rgb(0xbd, 0xb9, 0xb1),
-    faint: Color32::from_rgb(0xa5, 0xa1, 0x99),
-    line: Color32::from_rgb(0x34, 0x32, 0x2f),
+const NIGHT: Palette = Palette {
+    sky: Color32::from_rgb(176, 192, 228),
+    ground: Color32::from_rgb(0x08, 0x09, 0x0d),
+    page: Color32::from_rgb(0x0b, 0x0c, 0x11),
+    raised: Color32::from_rgb(0x17, 0x1a, 0x23),
+    tint: Color32::from_rgb(0x1e, 0x21, 0x2b),
+    wash: Color32::from_rgba_unmultiplied_const(238, 240, 246, 17),
+    code_bg: Color32::from_rgb(0x14, 0x17, 0x20),
+    terminal_bg: Color32::from_rgb(0x08, 0x09, 0x0d),
+    text: Color32::from_rgb(0xee, 0xf0, 0xf6),
+    muted: Color32::from_rgb(0xb7, 0xbc, 0xcb),
+    faint: Color32::from_rgb(0x99, 0x9f, 0xb0),
+    line: Color32::from_rgb(0x25, 0x29, 0x36),
     agent: Color32::from_rgb(0x79, 0xc0, 0xff),
-    accent: Color32::from_rgb(0xdf, 0xcf, 0xba),
-    prompt: Color32::from_rgb(0x34, 0x30, 0x2a),
+    accent: Color32::from_rgb(0xe6, 0xe8, 0xf0),
+    prompt: Color32::from_rgb(0x1e, 0x21, 0x2b),
     good: Color32::from_rgb(0x3f, 0xb9, 0x50),
     bad: Color32::from_rgb(0xf8, 0x51, 0x49),
     danger: Color32::from_rgb(0xff, 0x6b, 0x61),
     link: Color32::from_rgb(0x58, 0xa6, 0xff),
     merged: Color32::from_rgb(0xb0, 0x83, 0xff),
     warn: Color32::from_rgb(0xe3, 0xb3, 0x41),
-    shadow: Color32::from_black_alpha(110),
+    shadow: Color32::from_black_alpha(150),
     dark: true,
 };
 
 const LIGHT: Palette = Palette {
+    sky: Color32::from_rgb(79, 63, 27),
     ground: Color32::from_rgb(0xf0, 0xee, 0xe8),
     page: Color32::from_rgb(0xfa, 0xf9, 0xf6),
     raised: Color32::from_rgb(0xff, 0xff, 0xff),
@@ -98,47 +101,18 @@ const LIGHT: Palette = Palette {
     dark: false,
 };
 
-const NIGHT: Palette = Palette {
-    ground: Color32::from_rgb(0x08, 0x09, 0x0d),
-    page: Color32::from_rgb(0x0b, 0x0c, 0x11),
-    raised: Color32::from_rgb(0x17, 0x1a, 0x23),
-    tint: Color32::from_rgb(0x1e, 0x21, 0x2b),
-    wash: Color32::from_rgba_unmultiplied_const(238, 240, 246, 17),
-    code_bg: Color32::from_rgb(0x14, 0x17, 0x20),
-    terminal_bg: Color32::from_rgb(0x08, 0x09, 0x0d),
-    text: Color32::from_rgb(0xee, 0xf0, 0xf6),
-    muted: Color32::from_rgb(0xb7, 0xbc, 0xcb),
-    faint: Color32::from_rgb(0x99, 0x9f, 0xb0),
-    line: Color32::from_rgb(0x25, 0x29, 0x36),
-    accent: Color32::from_rgb(0xe6, 0xe8, 0xf0),
-    prompt: Color32::from_rgb(0x1e, 0x21, 0x2b),
-    shadow: Color32::from_black_alpha(150),
-    ..DARK
-};
-
 static IS_LIGHT: AtomicBool = AtomicBool::new(false);
-static IS_NIGHT: AtomicBool = AtomicBool::new(false);
 
 /// The palette for the current appearance.
 pub fn p() -> &'static Palette {
-    palette(IS_LIGHT.load(Ordering::Relaxed), IS_NIGHT.load(Ordering::Relaxed))
+    palette(IS_LIGHT.load(Ordering::Relaxed))
 }
 
-pub fn palette(light: bool, night: bool) -> &'static Palette {
-    if light {
-        &LIGHT
-    } else if night {
-        &NIGHT
-    } else {
-        &DARK
-    }
+pub fn palette(light: bool) -> &'static Palette {
+    if light { &LIGHT } else { &NIGHT }
 }
 
 impl Palette {
-    pub fn is_dark(&self) -> bool {
-        self.dark
-    }
-
     /// Ink at a low alpha, for pressed and selected fills.
     pub fn soft(&self) -> Color32 {
         let c = self.accent;
@@ -277,15 +251,14 @@ pub fn install(ctx: &egui::Context) {
 }
 
 /// Switch palettes when the system appearance changes; cheap to call every frame.
-pub fn follow_system(ctx: &egui::Context, choice: &str, sky: bool, reduce_motion: bool) {
+pub fn follow_system(ctx: &egui::Context, choice: &str, reduce_motion: bool) {
     let env = std::env::var("LEO_THEME").ok();
     let light = match env.as_deref().unwrap_or(choice) {
         "light" => true,
         "dark" => false,
         _ => ctx.system_theme() == Some(egui::Theme::Light),
     };
-    let night_changed = IS_NIGHT.swap(sky, Ordering::Relaxed) != sky;
-    if light != IS_LIGHT.load(Ordering::Relaxed) || night_changed {
+    if light != IS_LIGHT.load(Ordering::Relaxed) {
         apply(ctx, light);
     }
     let duration = if reduce_motion { 0.0 } else { 0.15 };
