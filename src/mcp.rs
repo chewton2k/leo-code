@@ -196,10 +196,11 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
             let t = st.thread(thread);
             let mut tool = tool_definition(&st.settings, t.is_some_and(Thread::is_worker));
             let captain_api = t.and_then(|t| if is_chief(t) { Some(CHIEF_API) } else { is_home(t).then_some(HOME_API) });
-            if let Some(extra) = captain_api
-                && let Some(api) = tool["description"].as_str()
-            {
-                tool["description"] = format!("{api}\n\n{extra}").into();
+            let journal_api = t.filter(|t| State::is_captain_lead(t)).map(|_| JOURNAL_API);
+            for extra in captain_api.into_iter().chain(journal_api) {
+                if let Some(api) = tool["description"].as_str() {
+                    tool["description"] = format!("{api}\n\n{extra}").into();
+                }
             }
             Ok(json!({"tools": [tool]}))
         }
@@ -312,6 +313,17 @@ leo.captains: {
   send(id: "me", task: string, project: string): string;
   /** Block until that task is idle, needs the user, or `seconds` pass. */
   wait(id: "me", seconds: number, project: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
+};"#;
+
+const JOURNAL_API: &str = r#"As a captain you also keep a running memory in leo.memory, apart from project memory: {
+  /** Remember one line, at most 280 characters. */
+  note(text: string): { saved: number; summarize: { span: string; lines: string[] } | null };
+  /** Write the one-line summary of a span that note or log asked for; writing it again replaces it. */
+  summarize(span: string, text: string): { summarize: { span: string; lines: string[] } | null };
+  /** Notes containing every word, newest last. */
+  recall(words: string): string[];
+  zoom(span: string): string[];
+  log(): { memory: string[]; summarize: { span: string; lines: string[] } | null };
 };"#;
 
 const CHIEF_SENDS: usize = 8;
@@ -1454,6 +1466,14 @@ fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Resu
 
 /// One leo.memory call: persistent project memory and per-lead swarm blackboard.
 fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
+    let op = v["op"].as_str().unwrap_or_default();
+    if matches!(op, "note" | "summarize" | "zoom" | "recall" | "log") {
+        if !core.lock().thread(thread).is_some_and(State::is_captain_lead) {
+            return Err("only a captain keeps this memory; use leo.memory.put and search".into());
+        }
+        let [text, span] = ["text", "span"].map(|key| v[key].as_str().unwrap_or_default());
+        return core.memory.journal(&core.store, thread, op, text, span);
+    }
     let (project, scope, limited) = {
         let st = core.lock();
         let t = st.thread(thread).ok_or("thread is gone")?;
@@ -1464,7 +1484,6 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
     if project.is_empty() {
         return Err("this thread has no project".into());
     }
-    let op = v["op"].as_str().unwrap_or_default();
     let ns = v["namespace"].as_str();
     match op {
         "put" => {
@@ -1804,6 +1823,11 @@ const leo = Object.freeze({
     list: (namespace, limit) => __call(__memory, { op: 'list', namespace, limit }),
     delete: (key, namespace) => __call(__memory, { op: 'delete', key, namespace }),
     stats: () => __call(__memory, { op: 'stats' }),
+    note: (text) => __call(__memory, { op: 'note', text }),
+    summarize: (span, text) => __call(__memory, { op: 'summarize', span, text }),
+    recall: (text) => __call(__memory, { op: 'recall', text }),
+    zoom: (span) => __call(__memory, { op: 'zoom', span }),
+    log: () => __call(__memory, { op: 'log' }),
   }),
   computer: Object.freeze({
     screenshot: () => __call(__computer, { action: 'screenshot' }),
@@ -2844,6 +2868,40 @@ mod tests {
         let walls = st.walls(st.thread(&t).unwrap(), c.store.dir());
         assert!(open("code/inner/.git", &walls) && open("code/inner/.leo/worktrees/x", &walls), "{walls:?}");
         assert!(!open("code/other", &walls) && !open("code/.git", &walls), "{walls:?}");
+    }
+
+    #[test]
+    fn a_captain_keeps_a_tree_of_memory_that_stays_short() {
+        let (c, d) = core();
+        let captain = c.new_captain("", Provider::Claude, "default", None, Captain { name: "Pinch".into(), ..Default::default() });
+        let out = run(&c, &captain, "let due; for (let i = 1; i <= 64; i++) due = leo.memory.note('note ' + i + (i == 3 ? ' ship on friday' : '')).summarize; return due.span").unwrap();
+        assert_eq!(out, "1-8", "the oldest smallest span is asked for first");
+        assert!(run(&c, &captain, "return leo.memory.summarize('1-16', 'too soon')").is_ok());
+        let out = run(&c, &captain, "let due = leo.memory.log().summarize; const asked = []; while (due) { asked.push(due.span); due = leo.memory.summarize(due.span, 'about ' + due.span).summarize; } return asked.join(' ')").unwrap();
+        assert_eq!(out, "1-8 9-16 17-24 25-32 33-40 41-48 49-56 57-64 17-32 33-48 49-64 1-32 33-64 1-64");
+        let view = c.memory.journal_view(&c.store, &captain).unwrap();
+        let lines: Vec<&str> = view.lines().collect();
+        assert_eq!(&lines[..2], ["#1-32: about 1-32", "#33-48: about 33-48"]);
+        assert_eq!((lines.len(), lines[2], lines[17]), (18, "#49 note 49", "#64 note 64"), "{view}");
+        assert_eq!(run(&c, &captain, "return leo.memory.recall('FRIDAY ship')").unwrap(), r##"["#3 note 3 ship on friday"]"##);
+        assert_eq!(run(&c, &captain, "return leo.memory.zoom('1-64')").unwrap(), r##"["#1-32: about 1-32","#33-64: about 33-64"]"##);
+        assert!(run(&c, &captain, "return leo.memory.zoom('1-8')").unwrap().contains("#3 note 3 ship on friday"));
+        for bad in ["leo.memory.note('x'.repeat(281))", "leo.memory.note('  ')", "leo.memory.note('key ghp_1234567890abcdefghij')", "leo.memory.zoom('2-9')", "leo.memory.summarize('65-72', 'x')"] {
+            assert!(run(&c, &captain, &format!("return {bad}")).is_err(), "{bad}");
+        }
+        assert!(c.with_journal(&captain, "hi".into()).starts_with("hi\n\n[leo] Your memory") && c.with_journal(&captain, "/compact".into()) == "/compact");
+        c.edit(&captain, |t| t.session = Some("live".into()));
+        assert_eq!(c.with_journal(&captain, "hi".into()), "hi", "a running session already has it");
+        let worker = c.new_thread("", Provider::Claude, "default", Some(&captain));
+        assert!(run(&c, &worker, "return leo.memory.log()").unwrap_err().contains("only a captain"));
+        let file = d.0.join(format!("memory/journal-{captain}.json"));
+        c.store.flush();
+        assert!(file.exists());
+        let reloaded = crate::memory::Memory::default();
+        assert_eq!(reloaded.journal_view(&c.store, &captain).unwrap(), view);
+        c.delete_anyway(&captain);
+        c.store.flush();
+        assert!(!file.exists() && c.memory.journal_view(&c.store, &captain).is_none());
     }
 
     #[test]

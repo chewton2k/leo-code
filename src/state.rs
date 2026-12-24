@@ -914,6 +914,9 @@ impl State {
     pub fn children(&self, id: &str) -> impl Iterator<Item = &Thread> {
         self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id))
     }
+    pub fn is_captain_lead(t: &Thread) -> bool {
+        !t.is_worker() && t.captain.as_ref().is_some_and(|c| c.home.is_none())
+    }
     pub fn crew<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Thread> {
         self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id) || t.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(id)))
     }
