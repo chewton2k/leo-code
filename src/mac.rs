@@ -1,7 +1,8 @@
 #[cfg(target_os = "macos")]
 mod imp {
     use objc2_app_kit::NSApplication;
-    use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+    use objc2_web_kit::WKNavigationDelegate;
 
     pub fn process_info(pid: u32) -> Option<libc::proc_taskallinfo> {
         let mut info = std::mem::MaybeUninit::<libc::proc_taskallinfo>::zeroed();
@@ -175,9 +176,9 @@ mod imp {
 
         impl DeclaredClass for PreviewGuard {}
 
-        unsafe impl objc2_foundation::NSObjectProtocol for PreviewGuard {}
+        unsafe impl NSObjectProtocol for PreviewGuard {}
 
-        unsafe impl objc2_web_kit::WKNavigationDelegate for PreviewGuard {
+        unsafe impl WKNavigationDelegate for PreviewGuard {
             #[method(webView:decidePolicyForNavigationAction:decisionHandler:)]
             unsafe fn decide(
                 &self,
