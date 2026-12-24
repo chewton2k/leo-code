@@ -27,7 +27,7 @@ Press **⌘K** for commands or **⌘/** for shortcuts. Closing the window keeps 
 
 ## From your phone
 
-With [Tailscale](https://tailscale.com) on the Mac and the phone, turn on **Settings → Phone**, press **Copy new pairing link** and open the link on the phone. You can read your agents, send them messages, stop them, and approve or deny commands. Approvals need **Command approvals** set to **Ask first**.
+With [Tailscale](https://tailscale.com) on the Mac and the phone, turn on **Settings → Phone**, press **Pair a phone** and scan the code with the phone's camera (the link is also copied). Opening the address without that link shows nothing. You can read your agents, send them messages, stop them, and approve or deny commands. Approvals need **Command approvals** set to **Ask first**.
 
 Without the Tailscale app on the Mac, also turn on **Connect without the Tailscale app**. A bundled helper then joins your tailnet as a separate device named `leo-<computer name>`; press **Sign in to Tailscale** once, and remove the device in the Tailscale admin console when you no longer want it.
 
@@ -38,7 +38,7 @@ The Mac must be awake. macOS may ask you to allow incoming connections.
 ### Who gets in
 
 - Only another device on your tailnet. Anything else, this Mac included, is disconnected without a reply.
-- Every `/api/` request needs `Authorization: Bearer <token>`. The pairing link carries the token after `#`. **Copy new pairing link** signs out every phone paired so far.
+- Every `/api/` request needs `Authorization: Bearer <token>`. The pairing link carries the token after `#`. **Pair a phone** signs out every phone paired so far.
 - Leo keeps only a fingerprint of the token on disk. It blocks commands naming the folder that holds it when the agent has to ask Leo first. Codex runs commands inside its sandbox without asking, and the check reads command text, so it is not a sandbox of its own.
 - The link stays on the clipboard until you copy something else, where any program on the Mac can read it.
 - The page speaks plain HTTP, so it cannot tell Leo apart from another program that takes port 47433 while Leo is closed. Make a new pairing link if that happens.

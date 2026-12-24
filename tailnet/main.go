@@ -39,10 +39,19 @@ func main() {
 		func() (*ipnstate.Status, error) { return client.StatusWithoutPeers(context.Background()) },
 		func() { _ = client.StartLoginInteractive(context.Background()) },
 	)
+	slots := make(chan struct{}, 32)
 	for {
 		phone, err := listener.Accept()
 		check(err)
-		go relay(phone, leo, secret)
+		select {
+		case slots <- struct{}{}:
+			go func() {
+				relay(phone, leo, secret)
+				<-slots
+			}()
+		default:
+			_ = phone.Close()
+		}
 	}
 }
 
@@ -95,6 +104,7 @@ func describe(status *ipnstate.Status) (string, string) {
 
 func relay(phone net.Conn, leo, secret string) {
 	defer phone.Close()
+	_ = phone.SetDeadline(time.Now().Add(time.Minute))
 	peer, _, err := net.SplitHostPort(phone.RemoteAddr().String())
 	if err != nil {
 		return

@@ -194,6 +194,7 @@ pub struct App {
     diag: Diag,
     keys: Keys,
     recording: Option<Action>,
+    pairing: Option<qrcode::QrCode>,
     rebind_refused: Option<String>,
 }
 
@@ -278,6 +279,7 @@ impl App {
         let mut app = App {
             keys: Keys::new(&settings.shortcuts),
             recording: None,
+            pairing: None,
             rebind_refused: None,
             core,
             _lock: lock,
@@ -563,7 +565,7 @@ impl App {
     fn shortcuts(&mut self, ui: &Ui) -> bool {
         use egui::{KeyboardShortcut as K, Modifiers as M};
         let ctx = ui.ctx();
-        if let Some(action) = self.recording.filter(|_| self.show_settings) {
+        if let Some(action) = self.recording.filter(|_| self.records_shortcuts()) {
             self.record_shortcut(ctx, action);
             return false;
         }

@@ -104,6 +104,9 @@ const LIGHT: Palette = Palette {
 static IS_LIGHT: AtomicBool = AtomicBool::new(false);
 
 /// The palette for the current appearance.
+pub const QR_LIGHT: Color32 = Color32::WHITE;
+pub const QR_DARK: Color32 = Color32::BLACK;
+
 pub fn p() -> &'static Palette {
     palette(IS_LIGHT.load(Ordering::Relaxed))
 }
