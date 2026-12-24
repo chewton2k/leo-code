@@ -1,3 +1,4 @@
+use super::composer::{Choice, shown_choice};
 use super::sprites::{HANDS, PICKS, Pose, sprite};
 use super::*;
 use crate::state::Captain;
@@ -31,11 +32,12 @@ pub(super) struct Form {
     skills: String,
     notes: String,
     proposal: Option<(String, String)>,
+    choice: Choice,
 }
 
 impl Form {
     fn new(has_chief: bool) -> Self {
-        let mut form = Form { editing: None, captain: Captain { crew_limit: 4, resume: true, ..Default::default() }, skills: String::new(), notes: String::new(), proposal: None };
+        let mut form = Form { editing: None, captain: Captain { crew_limit: 4, resume: true, ..Default::default() }, skills: String::new(), notes: String::new(), proposal: None, choice: (Provider::Claude, String::new(), String::new()) };
         form.apply(&ROLES[usize::from(has_chief)]);
         form
     }
@@ -96,10 +98,13 @@ impl App {
     fn edit_captain(&mut self, thread: &Thread) {
         let Some(captain) = thread.captain.clone() else { return };
         let (skills, notes) = (captain.skills.join(", "), captain.notes.join("\n"));
-        self.show_captain_form(Form { editing: Some(thread.id.clone()), captain, skills, notes, proposal: None });
+        self.show_captain_form(Form { editing: Some(thread.id.clone()), captain, skills, notes, proposal: None, choice: shown_choice(thread) });
     }
 
-    fn show_captain_form(&mut self, form: Form) {
+    fn show_captain_form(&mut self, mut form: Form) {
+        if form.editing.is_none() {
+            form.choice = (self.provider, self.model.clone(), self.effort.clone());
+        }
         self.show_agents = false;
         self.show_settings = false;
         self.compare = None;
@@ -112,7 +117,8 @@ impl App {
         let Some(mut form) = self.captain_form.take() else { return };
         let (mut save, mut cancel) = (false, false);
         let has_chief = self.has_chief();
-        let cannot_lead = form.editing.is_none() && self.provider == Provider::Agy;
+        let cannot_lead = form.choice.0 == Provider::Agy;
+        let busy = form.editing.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(Thread::busy));
         egui::ScrollArea::vertical().id_salt("captain-form").auto_shrink(false).show(ui, |ui| {
             column(ui, |ui| {
                 ui.add_space(64.0);
@@ -143,6 +149,9 @@ impl App {
                 field(ui, "Name", |ui| {
                     let name = ui.add(text_field(egui::TextEdit::singleline(&mut form.captain.name)).desired_width(240.0));
                     self.hot.insert("captain-name", name.rect);
+                });
+                field(ui, "Model, for this captain and its jobs", |ui| {
+                    ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut form.choice)).response.on_disabled_hover_text("Change the model after this turn");
                 });
                 field(ui, "Character", |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -187,7 +196,7 @@ impl App {
                 }
                 ui.add_space(16.0);
                 if cannot_lead {
-                    ui.label(RichText::new("A captain needs Claude or Codex. Pick one of them in the composer first.").color(p().warn));
+                    ui.label(RichText::new("A captain needs a Claude or Codex model.").color(p().warn));
                 }
                 ui.horizontal(|ui| {
                     let missing = form.captain.name.trim().is_empty().then_some("Give the captain a name");
@@ -209,15 +218,20 @@ impl App {
             let (project, id) = match form.editing {
                 Some(id) => {
                     self.core.set_captain(&id, captain);
-                    let project = self.core.lock().thread(&id).map(|t| t.project.clone()).unwrap_or_default();
+                    let thread = self.core.lock().thread(&id).map(Thread::list_entry);
+                    if let Some(thread) = &thread {
+                        self.apply_choice(thread, &form.choice);
+                    }
+                    let project = thread.map(|t| t.project).unwrap_or_default();
                     (project, id)
                 }
                 None => {
-                    let effort = (!self.effort.is_empty()).then(|| self.effort.clone());
+                    let (provider, model, effort) = form.choice;
+                    let effort = (!effort.is_empty()).then_some(effort);
                     if let Some((project, name)) = &form.proposal {
                         self.core.update(|st| st.proposals.retain(|(p, c)| !(p == project && c.name == *name)));
                     }
-                    (String::new(), self.core.new_captain("", self.provider, &self.model, effort, captain))
+                    (String::new(), self.core.new_captain("", provider, &model, effort, captain))
                 }
             };
             self.open_thread(project, id);
@@ -290,7 +304,7 @@ impl App {
         if response.clicked() {
             let (skills, notes) = (captain.skills.join(", "), String::new());
             let proposal = Some((project.to_string(), captain.name.clone()));
-            self.show_captain_form(Form { editing: None, captain: captain.clone(), skills, notes, proposal });
+            self.show_captain_form(Form { editing: None, captain: captain.clone(), skills, notes, proposal, choice: (Provider::Claude, String::new(), String::new()) });
         }
         response.context_menu(|ui| {
             menu_rows(ui);

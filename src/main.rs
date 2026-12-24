@@ -105,7 +105,9 @@ fn main() -> eframe::Result {
                 eprintln!("leo: {e}");
             }
             remote::start(&core);
-            Ok(Box::new(ui::App::new(core, lock, restart.clone())))
+            let mut app = ui::App::new(core, lock, restart.clone());
+            app.check_providers(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )?;
     // The old instance must release the data directory lock before the new one starts.

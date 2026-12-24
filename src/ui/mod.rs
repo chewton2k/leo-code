@@ -148,6 +148,7 @@ pub struct App {
     keeping: Option<compare::Keeping>,
     uncommitted: compare::Uncommitted,
     providers: Option<ProviderChecks>,
+    signed_in: [bool; 3],
     terminal_cmd: Option<String>,
     focus_composer: bool,
     escape_text_edit: Option<egui::Id>,
@@ -327,6 +328,7 @@ impl App {
             keeping: None,
             uncommitted: Default::default(),
             providers: Default::default(),
+            signed_in: [false; 3],
             terminal_cmd: None,
             focus_composer: true,
             escape_text_edit: None,
@@ -623,6 +625,15 @@ impl App {
             }
         }
         if !self.show_settings && !self.page_open() {
+            let next = self.thread.as_ref().and_then(|id| {
+                let st = self.core.lock();
+                st.thread(id).and_then(|t| t.queue.first().map(|text| (id.clone(), text.clone())))
+            });
+            if let Some((id, text)) = next
+                && self.keys.consume(ctx, Action::SendQueued)
+            {
+                self.core.send_queued_now(&id, 0, &text);
+            }
             for (action, back) in [(Action::PrevPrompt, true), (Action::NextPrompt, false)] {
                 if self.keys.consume(ctx, action) {
                     self.prompt_step = Some(back);
@@ -1086,6 +1097,7 @@ impl eframe::App for App {
         let changes_bottom = ui.available_rect_before_wrap().bottom();
         egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| {
             if editor_workspace {
+                self.side.card = false;
                 self.expanded_editor_workspace(ui);
             } else {
                 let full = ui.max_rect();
@@ -1413,6 +1425,27 @@ mod tests {
         let closing: Vec<f32> = (0..10).map(|_| taken(false)).collect();
         assert!(closing.iter().any(|&w| w > 0.0 && w < full), "{closing:?}");
         assert_eq!(closing[9], 0.0, "{closing:?}");
+    }
+
+    #[test]
+    fn control_return_sends_the_next_queued_message() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = Core::new(store, || {});
+        core.update(|st| st.settings.claude.enabled = false);
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let id = core.new_thread(&project, Provider::Claude, "default", None);
+        core.edit(&id, |t| t.queue_insert(0, "next".into(), vec![]));
+        let mut app = App::new(core, lock, Default::default());
+        app.thread = Some(id.clone());
+        let ctx = egui::Context::default();
+        let event = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL };
+        let _ = ctx.run_ui(egui::RawInput { events: vec![event], ..Default::default() }, |ui| {
+            app.shortcuts(ui);
+        });
+        let st = app.core.lock();
+        assert_eq!(st.thread(&id).unwrap().items.last().unwrap().text, "Claude is turned off in Settings");
     }
 
     #[test]

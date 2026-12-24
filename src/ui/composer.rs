@@ -238,6 +238,20 @@ pub(super) fn file_reference(path: &str) -> String {
     }
 }
 
+pub(super) type Choice = (Provider, String, String);
+
+pub(super) fn shown_choice(t: &Thread) -> Choice {
+    let effort = t.effort.clone().filter(|e| t.provider.efforts().contains(&e.as_str())).unwrap_or_else(|| "high".into());
+    (t.provider, t.model.clone(), effort)
+}
+
+fn dashed_outline(ui: &Ui, rect: egui::Rect) {
+    let mut points = Vec::new();
+    egui::epaint::tessellator::path::rounded_rectangle(&mut points, rect, egui::CornerRadius::same(14).into());
+    points.extend(points.first().copied());
+    ui.painter().extend(egui::Shape::dashed_line(&points, Stroke::new(1.0, p().faint), 4.0, 4.0));
+}
+
 impl App {
     /// Directory and provider the menus read for this thread, or for the new thread being drafted.
     pub(super) fn menu_scope(&self, t: Option<&Thread>) -> (String, Provider) {
@@ -468,7 +482,8 @@ impl App {
             self.restore_stopped_queue(t);
             self.failure_banner(ui, t, rows_height);
             if !t.queue.is_empty() {
-                self.queued_messages(ui, t, rows_height);
+                let queue_height = (ui.available_height() * 0.3).clamp(0.0, 176.0);
+                self.queued_messages(ui, t, queue_height);
             }
         }
         if let Some(t) = t {
@@ -681,18 +696,9 @@ impl App {
 
     fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         if let Some(t) = t {
-            // The picker edits the draft's choice, so it borrows those fields for this thread and gives them back.
-            let effort = t.effort.clone().filter(|e| t.provider.efforts().contains(&e.as_str())).unwrap_or_else(|| "high".into());
-            let draft = (self.provider, std::mem::replace(&mut self.model, t.model.clone()), std::mem::replace(&mut self.effort, effort.clone()));
-            self.provider = t.provider;
-            ui.add_enabled_ui(!t.busy(), |ui| self.model_picker(ui)).response.on_disabled_hover_text("Change the model after this turn");
-            let picked = (self.provider, std::mem::replace(&mut self.model, draft.1), std::mem::replace(&mut self.effort, draft.2));
-            self.provider = draft.0;
-            if (picked.0, picked.1.as_str(), picked.2.as_str()) != (t.provider, t.model.as_str(), effort.as_str()) {
-                // An untouched effort stays the provider's default rather than becoming the "high" shown for it.
-                let keep = t.effort.is_none() && picked.2 == effort;
-                self.core.set_model(&t.id, picked.0, &picked.1, (!keep).then_some(picked.2.as_str()));
-            }
+            let mut choice = shown_choice(t);
+            ui.add_enabled_ui(!t.busy(), |ui| self.pick_for(ui, &mut choice)).response.on_disabled_hover_text("Change the model after this turn");
+            self.apply_choice(t, &choice);
             if ui.available_width() >= 48.0 && let Some(branch) = t.cwd.as_deref().and_then(|c| c.split("/.leo/worktrees/").nth(1)) {
                 ui.label(ico(icon::GIT_BRANCH).color(p().faint)).on_hover_text("This thread works in its own git worktree");
                 ui.add(egui::Label::new(tag(&format!("leo/{branch}"))).truncate());
@@ -716,6 +722,27 @@ impl App {
             if toggle.clicked() {
                 self.second = (!both).then(|| self.default_second());
             }
+        }
+    }
+
+    /// The picker edits the draft's choice, so it borrows those fields and gives them back.
+    pub(super) fn pick_for(&mut self, ui: &mut Ui, choice: &mut Choice) {
+        let swap = |app: &mut Self, choice: &mut Choice| {
+            std::mem::swap(&mut app.provider, &mut choice.0);
+            std::mem::swap(&mut app.model, &mut choice.1);
+            std::mem::swap(&mut app.effort, &mut choice.2);
+        };
+        swap(self, choice);
+        self.model_picker(ui);
+        swap(self, choice);
+    }
+
+    pub(super) fn apply_choice(&self, t: &Thread, choice: &Choice) {
+        let shown = shown_choice(t);
+        if *choice != shown {
+            // An untouched effort stays the provider's default rather than becoming the "high" shown for it.
+            let keep = t.effort.is_none() && choice.2 == shown.2;
+            self.core.set_model(&t.id, choice.0, &choice.1, (!keep).then_some(choice.2.as_str()));
         }
     }
 
@@ -902,64 +929,64 @@ impl App {
         egui::ScrollArea::vertical().id_salt(("queued", &t.id)).max_height(height).min_scrolled_height(0.0).show(ui, |ui| {
             for (index, text) in t.queue.iter().enumerate() {
                 ui.push_id((t.turn, index), |ui| {
-                    card(p().tint).show(ui, |ui| {
-                        ui.set_max_width(ui.available_width().min(420.0));
-                        ui.spacing_mut().interact_size.y = 20.0;
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let images = t.queue_images.get(index).map_or(&[][..], Vec::as_slice);
-                                let blocked = if !images.is_empty() {
-                                    Some("Messages with images wait for the next turn")
-                                } else if t.busy() && text.starts_with('/') {
-                                    Some("Commands wait for their own turn")
-                                } else if t.status == Status::Stopping || t.worktree_pending {
-                                    Some("The turn can't take a message right now")
-                                } else {
-                                    None
-                                };
-                                let button = |ui: &mut Ui, glyph: &str, tip: &'static str, blocked: Option<&str>| {
-                                    let enabled = blocked.is_none();
-                                    let response = ui
-                                        .add_enabled(enabled, egui::Button::new(ico(glyph)).small().frame_when_inactive(false))
-                                        .on_hover_text(tip)
-                                        .on_disabled_hover_text(blocked.unwrap_or_default());
-                                    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tip));
-                                    response.clicked()
-                                };
-                                if button(ui, icon::TRASH, "Delete", None) {
-                                    self.core.unqueue(&t.id, index, text, images);
-                                }
-                                if button(ui, icon::PENCIL_SIMPLE, "Edit in the composer", None)
-                                    && let Some((text, images)) = self.core.unqueue(&t.id, index, text, images)
-                                {
-                                    self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
-                                    for path in images.into_iter().map(PathBuf::from) {
-                                        add_image(&t.id, path);
-                                    }
-                                    self.focus_composer = true;
-                                }
-                                if button(ui, icon::ARROW_UP, "Move up", (index == 0).then_some("Already next")) {
-                                    self.core.queue_up(&t.id, index, text, images);
-                                }
-                                if button(ui, icon::LIGHTNING, "Send now", blocked) {
-                                    self.core.send_queued_now(&t.id, index, text);
-                                }
-                                let line: String = text.chars().take_while(|c| !matches!(c, '\n' | '\r')).take(48).collect();
-                                let suffix = if line.len() < text.len() { "…" } else { "" };
+                    let images = t.queue_images.get(index).map_or(&[][..], Vec::as_slice);
+                    let blocked = if !images.is_empty() {
+                        Some("Messages with images wait for the next turn")
+                    } else if t.busy() && text.starts_with('/') {
+                        Some("Commands wait for their own turn")
+                    } else if t.status == Status::Stopping || t.worktree_pending {
+                        Some("The turn can't take a message right now")
+                    } else {
+                        None
+                    };
+                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                        let width = (ui.available_width() - 24.0).min(460.0);
+                        let bubble = Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                            ui.set_max_width(width);
+                            if !text.is_empty() {
+                                let mut job = egui::text::LayoutJob::simple(text.chars().take(600).collect(), writing(14.0), p().muted, width);
+                                job.wrap.max_rows = 3;
+                                ui.add(egui::Label::new(job).halign(Align::LEFT));
+                            }
+                            if !images.is_empty() {
                                 let count = images.len();
-                                let label = if text.is_empty() {
-                                    format!("Queued: {count} image{}", if count == 1 { "" } else { "s" })
-                                } else {
-                                    format!("Queued: {line}{suffix}")
-                                };
-                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                    let label = egui::Label::new(RichText::new(label).color(p().muted)).truncate().show_tooltip_when_elided(false);
-                                    let response = ui.add(label);
-                                    if !text.is_empty() {
-                                        response.on_hover_text(text.chars().take(600).collect::<String>());
-                                    }
-                                });
-                            });
+                                ui.label(RichText::new(format!("{count} image{}", if count == 1 { "" } else { "s" })).size(12.0).color(p().faint));
+                            }
+                        });
+                        dashed_outline(ui, bubble.response.rect);
+                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center), |ui| {
+                            let button = |ui: &mut Ui, content: egui::Button<'_>, name: &'static str, blocked: Option<&str>| {
+                                let enabled = blocked.is_none();
+                                let response = ui
+                                    .add_enabled(enabled, content.small().frame_when_inactive(false))
+                                    .on_hover_text(name)
+                                    .on_disabled_hover_text(blocked.unwrap_or_default());
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+                                response.clicked()
+                            };
+                            let glyph = |g: &str| egui::Button::new(ico(g).color(p().muted));
+                            if button(ui, glyph(icon::X), "Remove from the queue", None) {
+                                self.core.unqueue(&t.id, index, text, images);
+                            }
+                            if button(ui, glyph(icon::PENCIL_SIMPLE), "Edit in the composer", None)
+                                && let Some((text, images)) = self.core.unqueue(&t.id, index, text, images)
+                            {
+                                self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
+                                for path in images.into_iter().map(PathBuf::from) {
+                                    add_image(&t.id, path);
+                                }
+                                self.focus_composer = true;
+                            }
+                            if index == 0 {
+                                keycap(ui, &self.keys.label(Action::SendQueued));
+                            }
+                            let send = egui::Button::new((ico(icon::ARROW_UP).color(p().muted), RichText::new("Send now").color(p().muted)));
+                            if button(ui, send, "Send now", blocked) {
+                                self.core.send_queued_now(&t.id, index, text);
+                            }
+                            if index > 0 && button(ui, glyph(icon::ARROW_LINE_UP), "Move up", None) {
+                                self.core.queue_up(&t.id, index, text, images);
+                            }
                         });
                     });
                 });

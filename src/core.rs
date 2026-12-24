@@ -1763,7 +1763,9 @@ impl Core {
         self.update(|st| {
             let Some(t) = st.thread_mut_if(thread, |t| !t.busy()) else { return };
             (t.model, t.effort, t.context_window) = (model.into(), effort.map(str::to_string), 0);
-            t.items.push(Item::new(Kind::Notice, format!("Next turn uses {model} · {}", effort.unwrap_or("default effort"))));
+            if t.turn > 0 || !t.items.is_empty() {
+                t.items.push(Item::new(Kind::Notice, format!("Next turn uses {model} · {}", effort.unwrap_or("default effort"))));
+            }
             self.kill_agent(thread);
             self.save_thread(t);
             self.store.save_meta(st);
@@ -1782,12 +1784,15 @@ impl Core {
                 return None;
             }
             let resend = (t.status == Status::Failed).then(|| last_request(&t.items).map(|i| (i.text.clone(), i.attachments.clone()))).flatten();
-            t.handoff = Some(handoff(t, resend.as_ref().map(|(text, _)| text.as_str())));
+            let started = t.turn > 0 || !t.items.is_empty();
+            t.handoff = started.then(|| handoff(t, resend.as_ref().map(|(text, _)| text.as_str())));
             t.reset_context();
             t.context_window = 0;
             (t.resume_at, t.resume_text) = (None, None);
             (t.provider, t.model, t.effort, t.session) = (provider, model.into(), effort.map(str::to_string), None);
-            t.items.push(Item::new(Kind::Notice, format!("Continuing with {name}")));
+            if started {
+                t.items.push(Item::new(Kind::Notice, format!("Continuing with {name}")));
+            }
             self.kill_agent(thread);
             self.save_thread(t);
             self.store.save_meta(st);
@@ -5347,7 +5352,12 @@ pub(crate) mod tests {
     fn set_model_keeps_the_session_within_a_provider_and_hands_off_across() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
-        core.edit(&id, |t| t.session = Some("s".into()));
+        core.set_model(&id, Provider::Codex, "gpt-w", None);
+        assert!(core.lock().thread(&id).unwrap().items.is_empty(), "an unused thread keeps its welcome page");
+        core.edit(&id, |t| {
+            t.session = Some("s".into());
+            t.items.push(Item::new(Kind::User, "hello"));
+        });
         core.set_model(&id, Provider::Codex, "gpt-x", Some("low"));
         {
             let st = core.lock();
