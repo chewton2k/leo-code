@@ -778,7 +778,7 @@ impl Memory {
     }
 
     /// Raw (unnormalized) relevance search for internal `context_hints()` filtering.
-    fn search_raw(&self, store: &Store, project: &str, query: &str, namespaces: &[&str], limit: usize) -> Vec<(f32, Entry)> {
+    fn search_raw(&self, store: &Store, project: &str, query: &str, namespaces: &[&str], scope: &str, limit: usize) -> Vec<(f32, Entry)> {
         let q = query.trim();
         if q.is_empty() {
             return vec![];
@@ -794,7 +794,7 @@ impl Memory {
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| namespaces.contains(&e.namespace.as_str()))
+                .filter(|(_, e)| namespaces.contains(&e.namespace.as_str()) && scope_visible(e, None, scope))
                 .map(|(i, e)| {
                     let mut toks = tokenize(&e.key);
                     for t in &e.tags {
@@ -932,11 +932,10 @@ impl Memory {
             return String::new();
         }
         let mut out = String::new();
-        let shared = self.search(store, project, task, Some("swarm"), scope, 3).unwrap_or_default();
-        let lasting = self.search_raw(store, project, task, &["patterns", "decisions", "failures"], 3);
-        let found = shared.iter().map(|h| (h.namespace.as_str(), h.key.as_str(), h.value.as_str()));
-        for (namespace, key, value) in found.chain(lasting.iter().map(|(_, e)| (e.namespace.as_str(), e.key.as_str(), e.value.as_str()))) {
-            let line = format!("- [{namespace}] {key}: {}\n", clip_chars(&value.replace('\n', " "), 180));
+        let lasting = self.search_raw(store, project, task, &["patterns", "decisions", "failures"], scope, 3);
+        let shared = self.search_raw(store, project, task, &["swarm"], scope, 2);
+        for (_, e) in lasting.iter().chain(&shared) {
+            let line = format!("- [{}] {}: {}\n", e.namespace, e.key, clip_chars(&e.value.replace('\n', " "), 180));
             if out.len() + line.len() > budget_chars {
                 break;
             }

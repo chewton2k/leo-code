@@ -282,7 +282,7 @@ const WORKER_CONTROL_API: &str = r#"  status(id: string): Result;
    *  The default is 600 seconds, limited by the remaining tool deadline.
    *  With {format: "json"}, json holds the worker's final text parsed as JSON when it parses. */
   wait(id: string, seconds?: number, o?: { format?: "json" }): Result;
-  /** Same as wait, returning every worker's status on completion, approval, or timeout. */
+  /** Same as wait, returning every worker's status on completion, report, approval, or timeout. reports arrive once, so return them. */
   waitAll(ids: string[], seconds?: number, o?: { format?: "json" }): Result[];
   /** Steer a worker's running turn with extra instructions (it reads them after its current tool calls);
    *  an idle worker gets them as a new message. Only your own workers. */
@@ -605,7 +605,7 @@ pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
              and return the ids, then wait in a later call. Filter and merge results in JavaScript. Check each result's overlaps \
              before merging workers that edited files. Once you have verified a lasting decision or failure, save it with leo.memory.put. ",
             "\n\nExample:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({ task: `List TODOs in ${f} as file:line. Read only that file. The lead will compare the list to rg -n TODO.` }));\n\
-             const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${r.id}: ${r.status}`).join(\"\\n\");",
+             const rs = leo.waitAll(ids);\nreturn rs.map(r => [r.status === \"done\" ? r.final : `${r.id}: ${r.status}`, ...(r.reports ?? [])].join(\"\\n\")).join(\"\\n\");",
         )
     };
     json!({
