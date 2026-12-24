@@ -366,7 +366,7 @@ impl App {
         if let Some(winner) = compare.asking.clone()
             && let Some(a) = attempts.iter().find(|a| a.id == winner)
         {
-            let modal = egui::Modal::new(egui::Id::new("keep-attempt")).show(ui.ctx(), |ui| {
+            let modal = dialog(ui.ctx(), egui::Id::new("keep-attempt")).show(ui.ctx(), |ui| {
                 ui.set_max_width(360.0);
                 ui.label(RichText::new(format!("Keep {}'s changes?", a.model)).font(medium(15.0)).color(p().text));
                 ui.label("They are added to your folder as uncommitted changes. You review and commit them as usual.");
@@ -383,7 +383,7 @@ impl App {
             }
         }
         if let Some((winner, files)) = compare.conflicts.clone() {
-            let modal = egui::Modal::new(egui::Id::new("keep-conflicts")).show(ui.ctx(), |ui| {
+            let modal = dialog(ui.ctx(), egui::Id::new("keep-conflicts")).show(ui.ctx(), |ui| {
                 ui.set_max_width(360.0);
                 let count = if files.len() == 1 { "1 file conflicts".to_string() } else { format!("{} files conflict", files.len()) };
                 ui.label(RichText::new(format!("{count} with your edits")).font(medium(15.0)).color(p().text));

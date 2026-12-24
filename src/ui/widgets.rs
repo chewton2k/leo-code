@@ -179,6 +179,10 @@ pub(super) fn clock(secs: i64) -> String {
 
 pub(super) const REVIEW_PROMPT: &str = "Review the uncommitted changes in this repository (run `git diff HEAD` and `git status`). List concrete bugs, risky changes and missing tests, most severe first, with file:line. Do not edit files.";
 
+pub(super) fn dialog(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
+    egui::Modal::new(id).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(24))
+}
+
 pub(super) fn tag(s: &str) -> RichText {
     RichText::new(s).font(medium(12.5)).color(p().muted)
 }
