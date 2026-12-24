@@ -63,6 +63,7 @@ pub(crate) const STEER_DETAIL: &str = "steer";
 pub(crate) const AUTO_DETAIL: &str = "auto";
 /// Start of the notice an undo leaves; the last such notice carries the Redo button.
 pub(crate) const UNDONE: &str = "Files restored to before this message";
+const STILL_REMEMBERS: &str = " The agent still remembers later turns.";
 pub(crate) const REWOUND: &str = "Rewound: the agent starts again from here. Files are unchanged.";
 
 pub(crate) const CHIEF_PREFIX: &str = "[leo] From your chief captain";
@@ -1170,6 +1171,7 @@ impl Core {
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
+                inherited: None,
                 recall: None,
                 pair: None,
                 harness: Default::default(),
@@ -2153,7 +2155,7 @@ impl Core {
             Ok((n, root, saved)) => {
                 let _ = crate::git::forget_brought(&root, thread);
                 let rewound = self.lock().thread(thread).is_some_and(|t| t.items.iter().any(|i| i.id == item && i.text == REWOUND));
-                let remembers = if rewound { "" } else { " The agent still remembers later turns." };
+                let remembers = if rewound { "" } else { STILL_REMEMBERS };
                 let mut notice = Item::new(Kind::Notice, format!(
                     "{UNDONE} ({n} files).{remembers} To recover the previous files: git -C \"{root}\" restore --source={saved} -- ."
                 ));
@@ -2239,12 +2241,13 @@ impl Core {
                 // Later messages and edits are not part of the conversation up to here.
                 (before.queue, before.touched_paths) = (vec![], vec![]);
             }
-            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), handoff(&before, None))
+            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), handoff_body(&before, None))
         };
         let id = self.new_thread(&project, provider, &model, None);
         self.update(|st| {
             if let Some(t) = st.thread_mut(&id) {
-                (t.effort, t.cwd, t.handoff) = (effort, cwd, Some(carried));
+                (t.effort, t.cwd, t.handoff) = (effort, cwd, Some(wrap_handoff(provider, &carried)));
+                t.inherited = (!carried.is_empty()).then_some(carried);
                 setup(t);
             }
             self.store.save_meta(st);
@@ -2265,20 +2268,34 @@ impl Core {
             }
             let t = st.thread_mut_if(thread, |t| t.loaded && !t.busy() && !t.worktree_pending && t.parent.is_none())?;
             let at = t.items.iter().position(|i| i.id == item && i.kind == Kind::User)?;
-            let removed = t.items.split_off(at).swap_remove(0);
+            let mut removed = t.items.split_off(at);
+            let snapshot = removed.iter().filter(|i| i.kind == Kind::User).find_map(|i| i.snapshot.clone());
+            let undone = removed.iter().rposition(|i| i.kind == Kind::Notice && i.text.starts_with(UNDONE)).map(|n| removed.swap_remove(n));
+            let removed = removed.swap_remove(0);
             self.cancel_measure(t);
-            (t.harness.goal, t.harness.pokes) = (None, 0);
+            t.harness = Harness::default();
             let said = t.items.iter().any(|i| matches!(i.kind, Kind::User | Kind::Assistant));
-            t.handoff = said.then(|| handoff(t, None));
-            (t.session, t.resume_at, t.resume_text) = (None, None, None);
+            t.handoff = (said || t.inherited.is_some()).then(|| handoff(t, None));
+            if !t.items.iter().any(|i| i.kind == Kind::Assistant) {
+                t.recall = None;
+            }
+            (t.session, t.resume_at, t.resume_text, t.final_text) = (None, None, None, None);
             (t.status, t.last_turn_stopped) = (Status::Idle, false);
             t.reset_context();
             let mut notice = Item::new(Kind::Notice, REWOUND);
-            notice.snapshot = removed.snapshot;
+            notice.snapshot = snapshot;
             t.items.push(notice);
+            t.items.extend(undone.map(|mut undo| {
+                undo.text = undo.text.replace(STILL_REMEMBERS, "");
+                undo
+            }));
             if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
                 kill_group(proc.pid);
             }
+            if let Some(proc) = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(thread) {
+                kill_group(proc.pid);
+            }
+            self.store.touch_attachments(&removed.attachments);
             self.save_thread(t);
             self.store.save_meta(st);
             Some((removed.text, removed.attachments))
@@ -3551,7 +3568,18 @@ const HANDOFF_CAP: usize = 12_000;
 /// What a new session needs from the old one, built locally: the user's requests, the agent's last
 /// replies, edited files and queued messages, within `HANDOFF_CAP`.
 fn handoff(t: &Thread, resend: Option<&str>) -> String {
-    let name = if t.provider == Provider::Claude { "Claude" } else { "Codex" };
+    wrap_handoff(t.provider, &handoff_body(t, resend))
+}
+
+fn wrap_handoff(provider: Provider, body: &str) -> String {
+    let name = if provider == Provider::Claude { "Claude" } else { "Codex" };
+    let header = format!("[Earlier in this thread, with {name}. Carried over by leo; the new request follows after the line.]\n");
+    let suffix = "\n---";
+    let body: String = body.chars().take(HANDOFF_CAP - header.len() - suffix.len()).collect();
+    format!("{header}{body}{suffix}")
+}
+
+fn handoff_body(t: &Thread, resend: Option<&str>) -> String {
     let kind = |k: Kind| t.items.iter().filter(move |i| i.kind == k).map(|i| i.text.trim());
     let list = |label: &str, rows: Vec<String>| if rows.is_empty() { String::new() } else { format!("{label}\n{}\n", rows.join("\n")) };
     let clip = |s: &str, n: usize| -> String { s.chars().take(n).collect() };
@@ -3562,17 +3590,15 @@ fn handoff(t: &Thread, resend: Option<&str>) -> String {
     let replies = kind(Kind::Assistant).skip(m.saturating_sub(3)).map(|s| format!("- {}", clip(s, 2000))).collect();
     let files = t.touched_paths.iter().take(50).map(|p| format!("- {p}")).collect();
     let queued = t.queue.iter().take(10).map(|q| format!("- {}", clip(q, 300))).collect();
+    let inherited = t.inherited.as_deref().map(|s| format!("{}\n", clip(s, HANDOFF_CAP / 3))).unwrap_or_default();
     let body = format!(
-        "{}{}{}{}",
+        "{inherited}{}{}{}{}",
         list("Requests so far (oldest first):", requests),
         list("The agent's last replies:", replies),
         list("Files it edited:", files),
         list("Messages still queued:", queued),
     );
-    let header = format!("[Earlier in this thread, with {name}. Carried over by leo; the new request follows after the line.]\n");
-    let suffix = "\n---";
-    let body = clip(body.trim_end(), HANDOFF_CAP - header.len() - suffix.len());
-    format!("{header}{body}{suffix}")
+    clip(body.trim_end(), HANDOFF_CAP)
 }
 
 /// Local `h:mm` of a unix time.
@@ -5895,6 +5921,36 @@ pub(crate) mod tests {
         assert_eq!(core.store.read_items(&id).len(), 3, "the shorter transcript is on disk");
         core.rewind(&id, &ids[0]).unwrap();
         assert_eq!(core.lock().thread(&id).unwrap().handoff, None, "nothing is left to carry");
+    }
+
+    #[test]
+    fn a_rewind_keeps_what_a_fork_inherited_and_drops_the_removed_plan_but_not_its_undo() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.items.extend([Item::new(Kind::User, "parent ask"), Item::new(Kind::Assistant, "parent answer")]));
+        let reply = core.lock().thread(&id).unwrap().items[1].id.clone();
+        let fork = core.fork(&id, &reply).unwrap();
+        core.edit(&fork, |t| {
+            t.handoff = None;
+            t.items.extend([Item::new(Kind::User, "removed ask"), Item::new(Kind::Assistant, "removed answer")]);
+            let mut undo = Item::new(Kind::Notice, format!("{UNDONE} (1 files).{STILL_REMEMBERS} To recover"));
+            undo.detail = "tree".into();
+            t.items.push(undo);
+            t.harness.plan = vec![Step { text: "removed step".into(), status: StepStatus::Pending }];
+            t.harness.awaiting = vec!["worker".into()];
+            (t.final_text, t.recall) = (Some("removed answer".into()), Some("hint".into()));
+        });
+        let ask = core.lock().thread(&fork).unwrap().items.iter().find(|i| i.text == "removed ask").unwrap().id.clone();
+        core.rewind(&fork, &ask).unwrap();
+        let st = core.lock();
+        let t = st.thread(&fork).unwrap();
+        let carried = t.handoff.as_ref().unwrap();
+        assert!(carried.contains("parent ask") && carried.contains("parent answer") && !carried.contains("removed"), "{carried}");
+        assert!(t.harness.plan.is_empty() && t.harness.awaiting.is_empty());
+        assert_eq!((t.final_text.as_ref(), t.recall.as_ref()), (None, None));
+        let last = t.items.last().unwrap();
+        assert_eq!(last.text, format!("{UNDONE} (1 files). To recover"), "redo only acts on the newest item");
+        assert_eq!(last.detail, "tree");
     }
 
     #[test]

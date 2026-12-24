@@ -1155,13 +1155,22 @@ impl App {
             self.hot.insert(if rewinding.is_some() { "confirm-rewind" } else { "rewind" }, rewind.rect);
         }
         if rewind.clicked() {
-            if rewinding.is_none() {
-                ui.data_mut(|d| d.insert_temp(rewind_id, now));
-            } else if let Some((text, images)) = self.core.rewind(&t.id, &item.id) {
-                ui.data_mut(|d| d.remove_temp::<f64>(rewind_id));
-                self.recall(&text);
-                for path in images {
-                    composer::add_image(&t.id, PathBuf::from(path));
+            match rewinding {
+                None => {
+                    ui.data_mut(|d| d.insert_temp(rewind_id, now));
+                }
+                Some(armed) if now - armed < 0.5 => {}
+                Some(_) => {
+                    ui.data_mut(|d| d.remove_temp::<f64>(rewind_id));
+                    match self.core.rewind(&t.id, &item.id) {
+                        Some((text, images)) => {
+                            self.recall(&text);
+                            for path in images {
+                                composer::add_image(&t.id, PathBuf::from(path));
+                            }
+                        }
+                        None => self.core.notice(&t.id, "Wait until this thread's workers finish before rewinding"),
+                    }
                 }
             }
         }
@@ -1202,7 +1211,9 @@ impl App {
     }
 
     fn recall(&mut self, text: &str) {
-        self.draft = if self.draft.trim().is_empty() { text.to_string() } else { format!("{text}\n\n{}", self.draft) };
+        if !self.draft.starts_with(text) {
+            self.draft = if self.draft.trim().is_empty() { text.to_string() } else { format!("{text}\n\n{}", self.draft) };
+        }
         self.focus_composer = true;
     }
 
@@ -2617,6 +2628,9 @@ mod tests {
             }
             let pos = app.hot.get(spot).unwrap_or_else(|| panic!("no {spot} for {message}")).center();
             frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            for _ in 0..if spot == "confirm-rewind" { 6 } else { 0 } {
+                frame(&mut app, vec![]);
+            }
             frame(&mut app, vec![click(pos, true)]);
             frame(&mut app, vec![click(pos, false)]);
             frame(&mut app, vec![]);

@@ -487,6 +487,15 @@ impl Store {
         self.tx.send(if keep.is_some() { Job::Splice(path, offset, out) } else { Job::Write(path, out) });
     }
 
+    pub fn touch_attachments(&self, paths: &[String]) {
+        let dir = self.dir.join("attachments");
+        for path in paths.iter().map(Path::new).filter(|p| p.starts_with(&dir)) {
+            if let Ok(file) = fs::File::options().append(true).open(path) {
+                let _ = file.set_modified(SystemTime::now());
+            }
+        }
+    }
+
     /// The next save of this thread rewrites its file (its transcript was dropped from memory and reloaded).
     pub fn forget(&self, thread: &str) {
         self.disk.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.thread_path(thread));
@@ -1110,6 +1119,7 @@ mod tests {
             resume_at: None,
             resume_text: None,
             handoff: None,
+            inherited: None,
             recall: None,
             pair: None,
             harness: Default::default(),
