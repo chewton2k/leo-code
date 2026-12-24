@@ -358,9 +358,16 @@ impl App {
                 ui.data_mut(|data| data.insert_temp(filter_id, filter));
                 let collapsed_id = egui::Id::new(COLLAPSED);
                 let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
+                let signed_in = self.signed_in();
                 let limits: Vec<_> = {
                     let st = self.core.lock();
-                    Provider::ALL.into_iter().flat_map(|pr| plan_limits(&st, pr).into_iter().map(move |l| (pr, l))).collect()
+                    Provider::ALL.into_iter().zip(signed_in).filter(|(pr, _)| st.settings.prefs(*pr).enabled).flat_map(|(pr, signed_in)| {
+                        let mut rows: Vec<_> = plan_limits(&st, pr).into_iter().map(|l| (pr, Some(l))).collect();
+                        if rows.is_empty() && signed_in {
+                            rows.push((pr, None));
+                        }
+                        rows
+                    }).collect()
                 };
                 let footer = limits.len() as f32 * 24.0 + if limits.is_empty() { 0.0 } else { 4.0 } + 52.0;
                 egui::ScrollArea::vertical().id_salt("projects").max_height((ui.available_height() - footer).max(0.0))
@@ -398,10 +405,15 @@ impl App {
                 if !limits.is_empty() {
                     ui.add_space(4.0);
                 }
-                for (provider, (window, remaining, reset)) in &limits {
+                for (provider, limit) in &limits {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
                     let y = rect.center().y;
                     provider_logo(*provider, 12.0).paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, y), egui::vec2(12.0, 12.0)));
+                    let Some((window, remaining, reset)) = limit else {
+                        ui.painter().text(egui::pos2(rect.left() + 26.0, y), egui::Align2::LEFT_CENTER, "no usage yet", mono(11.0), p().faint);
+                        resp.on_hover_text(format!("{} is signed in; its limits show after it has run", provider.name()));
+                        continue;
+                    };
                     ui.painter().text(egui::pos2(rect.left() + 26.0, y), egui::Align2::LEFT_CENTER, window, mono(11.0), p().faint);
                     let pct = format!("{remaining:.0}% left");
                     ui.painter().text(egui::pos2(rect.right() - 8.0, y), egui::Align2::RIGHT_CENTER, &pct, mono(11.0), if *remaining <= LOW_PLAN_PERCENT { p().bad } else { p().faint });

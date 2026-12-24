@@ -22,6 +22,7 @@ pub enum Action {
     NextPrompt,
     Shortcuts,
     Details,
+    SendQueued,
 }
 
 pub enum Bound {
@@ -36,6 +37,7 @@ pub const SHORTCUTS: &[(Bound, &str)] = &[
     (Bound::Set(Action::NewThread, M::COMMAND, Key::N), "New thread"),
     (Bound::Set(Action::OpenProject, M::COMMAND, Key::O), "Open project"),
     (Bound::Fixed("⌘↵"), "Send, or send now while the agent works"),
+    (Bound::Set(Action::SendQueued, M::CTRL, Key::Enter), "Send the next queued message now"),
     (Bound::Fixed("esc"), "Close overlay or settings, or stop the running turn"),
     (Bound::Set(Action::Waiting, M::COMMAND, Key::J), "Next agent waiting for you"),
     (Bound::Set(Action::Changes, M::COMMAND, Key::D), "Changes"),

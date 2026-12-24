@@ -419,6 +419,19 @@ fn auth_command(binary: &Path, args: &str) -> String {
 }
 
 impl App {
+    /// Also run once at launch, so the sidebar knows who is signed in.
+    pub fn check_providers(&mut self, ctx: &egui::Context) {
+        self.provider_checks(ctx);
+    }
+
+    /// Who was signed in at the last finished check; a running recheck keeps the previous answer.
+    pub(super) fn signed_in(&mut self) -> [bool; 3] {
+        if let Some(info) = self.providers.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|i| i.each_ref().map(|i| i.signed_in))) {
+            self.signed_in = info;
+        }
+        self.signed_in
+    }
+
     fn provider_checks(&mut self, ctx: &egui::Context) -> ProviderChecks {
         self.providers.get_or_insert_with(|| {
             let slot = Arc::default();

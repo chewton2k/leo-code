@@ -430,7 +430,9 @@ impl App {
                         let width = ui.available_width();
                         let gap = ui.spacing().item_spacing.x;
                         let tag_width = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), mono(12.0), p().faint).size().x;
-                        let model = t.map(|t| {
+                        // The Overview card shows the model and context itself.
+                        let in_header = t.filter(|_| !self.side.card);
+                        let model = in_header.map(|t| {
                             let model = model_label(&self.core.lock(), &t.model);
                             match t.effort.as_deref() {
                                 None | Some("" | "default") => model,
@@ -438,7 +440,7 @@ impl App {
                             }
                         });
                         let branch = self.poll_branch(ui.ctx()).map(str::to_string);
-                        let context = t.map(|t| 100.0 * t.context_tokens as f64 / t.effective_context_window() as f64);
+                        let context = in_header.map(|t| 100.0 * t.context_tokens as f64 / t.effective_context_window() as f64);
                         let percent = context.map(|pct| format!("{pct:.0}%"));
                         let swarm = t
                             .and_then(|t| self.core.workers_settled(&t.id))

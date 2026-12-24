@@ -603,12 +603,12 @@ pub struct State {
     pub codex_models: Vec<(String, String)>,
     #[serde(default)]
     pub agy_models: Vec<(String, String)>,
-    /// Latest Codex plan window, from `account/rateLimits/updated`. Not persisted.
-    #[serde(skip)]
+    /// Latest Codex plan window, from `account/rateLimits/updated`.
+    #[serde(default)]
     pub codex_limits: Option<Limits>,
-    #[serde(skip)]
+    #[serde(default)]
     pub claude_limits: Vec<(String, f64, Option<i64>)>,
-    #[serde(skip)]
+    #[serde(default)]
     pub agy_limits: Vec<(String, f64, Option<i64>)>,
     /// One-time message for the user, e.g. that saved state had to be recovered.
     #[serde(skip)]
@@ -809,7 +809,7 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
     pub used_percent: f64,
     pub window_mins: Option<i64>,
