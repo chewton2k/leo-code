@@ -1,9 +1,9 @@
-//! Antigravity (`agy`) CLI adapter: one `agy -p --input-format stream-json --output-format stream-json`
+//! Antigravity (`agy`) CLI adapter: one `agy --input-format stream-json --output-format stream-json`
 //! process per active thread, mirroring `claude.rs` with `--resume`, `--model`, `--effort`, and live
 //! model/quota discovery via `agy models` and `agy usage`.
 
 use crate::core::{Core, TurnEnd, kill_group, kill_group_and_wait};
-use crate::state::{Item, Kind, Question, Settings, Status, Thread, thread_dir, truncate};
+use crate::state::{Item, Kind, Question, Settings, Thread, thread_dir, truncate};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -31,18 +31,14 @@ impl AgyProc {
 }
 
 /// CLI arguments for an Antigravity headless stream-json session.
-pub fn args(t: &Thread, settings: &Settings, leo: Option<(&Path, &Value)>) -> Vec<String> {
-    let mut out = vec![
-        "-p".into(),
-        "--input-format".into(),
-        "stream-json".into(),
-        "--output-format".into(),
-        "stream-json".into(),
-    ];
+pub fn args(t: &Thread, settings: &Settings, leo: Option<&Path>, rules: &Value) -> Vec<String> {
+    let mut out: Vec<String> = ["--input-format", "stream-json", "--output-format", "stream-json"].map(String::from).into();
+    let effort = t.effort.as_deref().filter(|e| !e.is_empty() && *e != "default");
     if !t.model.is_empty() && t.model != "default" {
-        out.extend(["--model".into(), t.model.clone()]);
+        let model = if effort.is_some() { family(&t.model) } else { &t.model };
+        out.extend(["--model".into(), model.to_string()]);
     }
-    if let Some(effort) = t.effort.as_deref().filter(|e| !e.is_empty() && *e != "default") {
+    if let Some(effort) = effort {
         out.extend(["--effort".into(), effort.to_string()]);
     }
     if t.scout {
@@ -55,18 +51,49 @@ pub fn args(t: &Thread, settings: &Settings, leo: Option<(&Path, &Value)>) -> Ve
     if let Some(session) = t.session.as_deref().filter(|s| !s.is_empty()) {
         out.extend(["--resume".into(), session.to_string()]);
     }
-    if let Some((folder, rules)) = leo {
-        out.extend(["--add-dir".into(), folder.display().to_string(), "--settings".into(), rules.to_string()]);
+    if let Some(folder) = leo {
+        out.extend(["--add-dir".into(), folder.display().to_string()]);
     }
+    out.extend(["--settings".into(), rules.to_string()]);
     out
 }
 
-fn allowing_leo(saved: Option<&str>) -> Value {
+pub(crate) fn family(model: &str) -> &str {
+    ["-none", "-low", "-medium", "-high", "-xhigh", "-max"].iter().find_map(|level| model.strip_suffix(level)).unwrap_or(model)
+}
+
+pub(crate) fn model_for(tier: &str, listed: &[(String, String)]) -> String {
+    let wanted: &[&str] = match tier {
+        "small" => &["hydrogen"],
+        "large" => &["helium"],
+        _ => &["carbon", "helium"],
+    };
+    let found = wanted.iter().find_map(|name| listed.iter().find(|(id, _)| id.contains(name)));
+    match found.or_else(|| listed.first()) {
+        Some((id, _)) => family(id).to_string(),
+        None if tier == "small" => "gemini-4-hydrogen".into(),
+        None => "gemini-helium".into(),
+    }
+}
+
+fn session_rules(saved: Option<&str>, t: &Thread) -> Value {
     let saved = saved.and_then(|text| serde_json::from_str::<Value>(text).ok());
     let mut rules = saved.map(|v| v["permissions"].clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
-    let mut allow = rules["allow"].as_array().cloned().unwrap_or_default();
-    allow.push("mcp(leo/leo_run)".into());
-    rules["allow"] = allow.into();
+    let denied: &[&str] = if t.scout {
+        &["write_file(*)", "command(*)"]
+    } else if t.ask_push {
+        &["command(git push)", "command(gh pr)"]
+    } else {
+        &[]
+    };
+    for (list, added) in [("allow", &["mcp(leo/leo_run)"][..]), ("deny", denied)] {
+        if added.is_empty() {
+            continue;
+        }
+        let mut all = rules[list].as_array().cloned().unwrap_or_default();
+        all.extend(added.iter().map(|rule| json!(rule)));
+        rules[list] = all.into();
+    }
     json!({"permissions": rules})
 }
 
@@ -77,7 +104,7 @@ fn with_images(text: &str, folder: Option<&Path>, images: &[String]) -> String {
     let shared = folder.map(|folder| folder.join("images"));
     let paths: Vec<String> = images.iter().map(|path| {
         let copy = shared.as_ref().zip(Path::new(path).file_name()).and_then(|(dir, name)| {
-            let to = dir.join(name);
+            let to = dir.join(format!("{}-{}", uuid::Uuid::new_v4().simple(), name.to_string_lossy()));
             (std::fs::create_dir_all(dir).is_ok() && std::fs::copy(path, &to).is_ok()).then_some(to)
         });
         copy.map_or_else(|| path.clone(), |to| to.display().to_string())
@@ -90,119 +117,73 @@ fn with_images(text: &str, folder: Option<&Path>, images: &[String]) -> String {
 pub enum AgyEv {
     Session(String),
     TextDelta { id: String, text: String },
-    Text(String),
-    ThinkingDelta(String),
-    Thinking(String),
+    TextDone { id: String },
     ToolUse { id: String, name: String, input: Value },
     ToolResult { id: String, output: String, error: bool },
-    Usage { input: u64, cached: u64, output: u64, context: Option<u64> },
+    Context(u64),
+    Usage { input: u64, cached: u64, output: u64 },
     Result { ok: bool, text: String },
-    Error(String),
 }
 
 pub fn events(v: &Value) -> Vec<AgyEv> {
     let mut out = Vec::new();
-    if let Some(sid) = v["session_id"].as_str().or_else(|| v["conversation_id"].as_str()).filter(|s| !s.is_empty()) {
-        out.push(AgyEv::Session(sid.to_string()));
+    let kind = v["event"].as_str().unwrap_or("");
+    let body = &v[kind];
+    let session = v["conversation_id"].as_str().or_else(|| body["conversation_id"].as_str()).filter(|s| !s.is_empty());
+    if let Some(session) = session {
+        out.push(AgyEv::Session(session.to_string()));
     }
-    let kind = v["type"].as_str().unwrap_or("");
     match kind {
-        "system" | "init" => {}
-        "stream_event" => {
-            let ev = &v["event"];
-            if ev["type"] == "content_block_delta" {
-                let d = &ev["delta"];
-                match d["type"].as_str() {
-                    Some("text_delta") => {
-                        if let Some(t) = d["text"].as_str() {
-                            let id = format!("agy-{}", ev["index"].as_u64().unwrap_or(0));
-                            out.push(AgyEv::TextDelta { id, text: t.to_string() });
-                        }
+        "step_update" => {
+            let id = format!("agy-{}-{}", session.unwrap_or_default(), body["step_index"].as_u64().unwrap_or(0));
+            let done = body["state"] == "DONE";
+            match body["step_type"].as_str() {
+                Some("agent_response") => {
+                    if let Some(text) = body["text_delta"].as_str() {
+                        out.push(AgyEv::TextDelta { id: id.clone(), text: text.to_string() });
                     }
-                    Some("thinking_delta") => {
-                        if let Some(t) = d["thinking"].as_str() {
-                            out.push(AgyEv::ThinkingDelta(t.to_string()));
-                        }
+                    if done {
+                        out.push(AgyEv::TextDone { id });
                     }
-                    _ => {}
-                }
-            }
-        }
-        "assistant" => {
-            if let Some(content) = v["message"]["content"].as_array() {
-                for block in content {
-                    match block["type"].as_str() {
-                        Some("text") => {
-                            if let Some(t) = block["text"].as_str() {
-                                out.push(AgyEv::Text(t.to_string()));
-                            }
-                        }
-                        Some("thinking") => {
-                            if let Some(t) = block["thinking"].as_str() {
-                                out.push(AgyEv::Thinking(t.to_string()));
-                            }
-                        }
-                        Some("tool_use") => {
-                            let id = block["id"].as_str().unwrap_or("").to_string();
-                            let name = block["name"].as_str().unwrap_or("tool").to_string();
-                            out.push(AgyEv::ToolUse { id, name, input: block["input"].clone() });
-                        }
-                        _ => {}
+                    let (input, cached, _) = tokens(&body["usage"]);
+                    if input.saturating_add(cached) > 0 {
+                        out.push(AgyEv::Context(input.saturating_add(cached)));
                     }
                 }
-            } else if let Some(t) = v["text"].as_str().or_else(|| v["message"]["text"].as_str()) {
-                out.push(AgyEv::Text(t.to_string()));
-            }
-            if let Some(u) = v["message"]["usage"].as_object() {
-                let input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let cached = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let ctx = Some(input.saturating_add(cached));
-                if input > 0 || cached > 0 || output > 0 {
-                    out.push(AgyEv::Usage { input, cached, output, context: ctx });
+                Some("tool") => {
+                    let info = &body["tool_info"];
+                    let name = body["tool_name"].as_str().or_else(|| info["name"].as_str()).unwrap_or("tool");
+                    out.push(AgyEv::ToolUse { id: id.clone(), name: name.to_string(), input: info["parameters"].clone() });
+                    if done {
+                        let error = !info["error"].is_null();
+                        let output = match if error { &info["error"]["message"] } else { &info["output"] } {
+                            Value::String(text) => text.clone(),
+                            Value::Null => String::new(),
+                            other => other.to_string(),
+                        };
+                        out.push(AgyEv::ToolResult { id, output, error });
+                    }
                 }
-            }
-        }
-        "user" => {
-            if let Some(content) = v["message"]["content"].as_array() {
-                for block in content.iter().filter(|b| b["type"] == "tool_result") {
-                    let id = block["tool_use_id"].as_str().unwrap_or("").to_string();
-                    let error = block["is_error"] == true;
-                    let output = match &block["content"] {
-                        Value::String(s) => s.clone(),
-                        Value::Array(arr) => arr.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
-                        other if !other.is_null() => other.to_string(),
-                        _ => String::new(),
-                    };
-                    out.push(AgyEv::ToolResult { id, output, error });
-                }
+                _ => {}
             }
         }
         "result" => {
-            let is_err = v["is_error"] == true || v["subtype"] == "error";
-            let text = v["result"]
-                .as_str()
-                .or_else(|| v["error"].as_str())
-                .or_else(|| v["message"].as_str())
-                .unwrap_or("")
-                .to_string();
-            if let Some(u) = v["usage"].as_object() {
-                let input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let cached = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                if input > 0 || cached > 0 || output > 0 {
-                    out.push(AgyEv::Usage { input, cached, output, context: Some(input.saturating_add(cached)) });
-                }
+            let (input, cached, output) = tokens(&body["usage"]);
+            if input > 0 || cached > 0 || output > 0 {
+                out.push(AgyEv::Usage { input, cached, output });
             }
-            out.push(AgyEv::Result { ok: !is_err, text });
-        }
-        "error" => {
-            let msg = v["error"].as_str().or_else(|| v["message"].as_str()).unwrap_or("Antigravity error");
-            out.push(AgyEv::Error(msg.to_string()));
+            let ok = body["status"] == "SUCCESS";
+            let text = body[if ok { "response" } else { "error" }].as_str().unwrap_or("").to_string();
+            out.push(AgyEv::Result { ok, text });
         }
         _ => {}
     }
     out
+}
+
+fn tokens(usage: &Value) -> (u64, u64, u64) {
+    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+    (count("input_tokens"), count("cache_read_tokens"), count("output_tokens"))
 }
 
 /// Parse `agy models` stdout into `(id, display_name)` pairs.
@@ -285,7 +266,27 @@ pub fn parse_usage(text: &str) -> Vec<(String, f64, Option<i64>)> {
 
 /// Best-effort reset timestamp extraction from an AGY quota error message.
 pub(crate) fn reset_at(why: &str, now: i64) -> Option<i64> {
-    crate::claude::reset_at(why, now)
+    let low = why.to_lowercase();
+    let wait = low.split_once("resets in ").and_then(|(_, rest)| {
+        let span = rest.split(|c: char| !c.is_ascii_alphanumeric()).next()?;
+        let (mut total, mut number) = (0i64, 0i64);
+        for c in span.chars() {
+            if let Some(digit) = c.to_digit(10) {
+                number = number.saturating_mul(10).saturating_add(digit.into());
+                continue;
+            }
+            let unit = match c {
+                'h' => 3600,
+                'm' => 60,
+                's' => 1,
+                _ => return None,
+            };
+            total = total.saturating_add(number.saturating_mul(unit));
+            number = 0;
+        }
+        (total > 0).then_some(total)
+    });
+    wait.map(|wait| now.saturating_add(wait)).or_else(|| crate::claude::reset_at(why, now))
 }
 
 /// Fetch live models and quota off the UI thread; leaves fallback table intact when signed out.
@@ -332,11 +333,10 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
         (t.clone(), st.settings.clone(), thread_dir(&st, t))
     };
     let dir = if Path::new(&cwd).is_dir() { cwd } else { std::env::var("HOME").unwrap_or_else(|_| "/".into()) };
-    let folder = core.mcp.get().map(|endpoint| endpoint.agy_config(id)).transpose()?;
+    let (folder, token) = core.mcp.get().map(|endpoint| endpoint.agy_config(id)).transpose()?.unzip();
     let saved = std::env::var_os("HOME").and_then(|home| std::fs::read_to_string(Path::new(&home).join(".gemini/antigravity-cli/settings.json")).ok());
-    let rules = allowing_leo(saved.as_deref());
-    let leo = folder.as_deref().map(|folder| (folder, &rules));
-    let (mut child, stderr) = crate::core::spawn(core, "agy", &args(&thread, &settings, leo), &dir, &[])?;
+    let rules = session_rules(saved.as_deref(), &thread);
+    let (mut child, stderr) = crate::core::spawn(core, "agy", &args(&thread, &settings, folder.as_deref(), &rules), &dir, &[])?;
     let pid = child.id();
     let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("agy stdin missing")?));
     let stdout = child.stdout.take().ok_or("agy stdout missing")?;
@@ -354,6 +354,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     let proc_out = proc.clone();
     std::thread::spawn(move || {
         let mut answered = 0;
+        let mut counted = (0, 0, 0);
         let reader = BufReader::new(stdout);
         for line in reader.lines() {
             let Ok(line) = line else { break };
@@ -387,43 +388,24 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                             }
                         });
                     }
-                    AgyEv::Text(full) => {
-                        let streamed = proc_out.streaming.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        core_out.edit_turn(&tid, cur_turn, |t| match streamed.and_then(|(_, s)| t.item_mut(&s).map(|i| i.id.clone())) {
-                            Some(sid) => {
-                                if let Some(i) = t.item_mut(&sid) {
-                                    i.text = full;
+                    AgyEv::TextDone { id: block } => {
+                        let done = proc_out.streaming.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(at, _)| *at == block);
+                        if let Some((_, item_id)) = done {
+                            core_out.edit_turn(&tid, cur_turn, |t| {
+                                if let Some(i) = t.item_mut(&item_id) {
                                     i.done = true;
                                 }
-                            }
-                            None => t.items.push(Item::new(Kind::Assistant, full)),
-                        });
-                    }
-                    AgyEv::ThinkingDelta(d) => {
-                        core_out.edit_turn(&tid, cur_turn, |t| match t.items.last_mut().filter(|i| i.kind == Kind::Thinking && !i.done) {
-                            Some(i) => i.text.push_str(&d),
-                            None => {
-                                let mut i = Item::new(Kind::Thinking, d);
-                                i.done = false;
-                                t.items.push(i);
-                            }
-                        });
-                    }
-                    AgyEv::Thinking(text) => {
-                        core_out.edit_turn(&tid, cur_turn, |t| match t.items.iter_mut().find(|i| i.kind == Kind::Thinking && !i.done) {
-                            Some(i) => {
-                                i.text = text;
-                                i.done = true;
-                            }
-                            None => t.items.push(Item::new(Kind::Thinking, text)),
-                        });
+                            });
+                        }
                     }
                     AgyEv::ToolUse { id: tool_id, name, input } => {
                         let mut i = Item::new(Kind::Tool, crate::claude::tool_summary(&name, &input));
                         i.id = tool_id.clone();
+                        let bare = input.is_null();
                         i.detail = truncate(&serde_json::to_string_pretty(&input).unwrap_or_default(), 8192);
                         i.done = false;
                         core_out.edit_turn(&tid, cur_turn, |t| match t.item_mut(&tool_id) {
+                            Some(_) if bare => {}
                             Some(old) => *old = i,
                             None => t.items.push(i),
                         });
@@ -441,14 +423,15 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                             }
                         });
                     }
-                    AgyEv::Usage { input, cached, output, context } => {
+                    AgyEv::Context(size) => {
+                        core_out.edit_turn(&tid, cur_turn, |t| t.context_tokens = size);
+                    }
+                    AgyEv::Usage { input, cached, output } => {
+                        let (was_input, was_cached, was_output) = std::mem::replace(&mut counted, (input, cached, output));
                         core_out.edit_turn(&tid, cur_turn, |t| {
-                            t.usage.input = t.usage.input.saturating_add(input);
-                            t.usage.cached = t.usage.cached.saturating_add(cached);
-                            t.usage.output = t.usage.output.saturating_add(output);
-                            if let Some(c) = context.filter(|c| *c > 0) {
-                                t.context_tokens = c;
-                            }
+                            t.usage.input = t.usage.input.saturating_add(input.saturating_sub(was_input));
+                            t.usage.cached = t.usage.cached.saturating_add(cached.saturating_sub(was_cached));
+                            t.usage.output = t.usage.output.saturating_add(output.saturating_sub(was_output));
                         });
                     }
                     AgyEv::Result { ok, text } => {
@@ -461,9 +444,6 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                         };
                         core_out.end_turn(&tid, cur_turn, end);
                     }
-                    AgyEv::Error(msg) => {
-                        core_out.edit_turn(&tid, cur_turn, |t| t.items.push(Item::new(Kind::Notice, msg)));
-                    }
                 }
             }
         }
@@ -475,6 +455,9 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
         }
         kill_group_and_wait(&mut child);
         core_out.update(|st| st.procs.retain(|(p, _)| *p != pid));
+        if let Some((endpoint, token)) = core_out.mcp.get().zip(token.as_deref()) {
+            endpoint.forget(token);
+        }
         let cur_turn = *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner());
         if answered != cur_turn && core_out.lock().thread(&tid).is_some_and(|t| t.active_turn(cur_turn)) {
             let msg = crate::core::with_stderr("Antigravity exited unexpectedly", &stderr);
@@ -495,15 +478,15 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
     *p.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     let folder = core.mcp.get().map(|endpoint| endpoint.agy_folder(id));
     let text = with_images(text, folder.as_deref(), images);
-    p.write(&json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}))
+    p.write(&user_line(&text))
 }
 
-pub fn steer(core: &Core, id: &str, turn: u64, text: &str) -> Result<(), String> {
-    let p = core.agy.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned().ok_or("Antigravity is not running this turn")?;
-    if !core.lock().thread(id).is_some_and(|t| t.active_turn(turn) && t.status != Status::Stopping) {
-        return Err("Antigravity is not accepting input for this turn".into());
-    }
-    p.write(&json!({"type": "user", "message": {"role": "user", "content": text}}))
+fn user_line(text: &str) -> Value {
+    json!({"event": "user", "message": {"content": [{"type": "text", "text": text}]}})
+}
+
+pub fn steer(_core: &Core, _id: &str, _turn: u64, _text: &str) -> Result<(), String> {
+    Err("Antigravity reads new messages when the turn ends".into())
 }
 
 pub fn interrupt(core: &Core, id: &str, turn: u64) {
@@ -556,7 +539,7 @@ pub fn start_reaper(core: &Arc<Core>) {
 mod tests {
     use super::*;
 
-    use crate::state::Provider;
+    use crate::state::{Provider, Status};
     #[test]
     fn args_include_model_effort_mode_and_resume() {
         let mut t = Thread {
@@ -606,60 +589,86 @@ mod tests {
             touched: None,
         };
         let s = Settings { autonomous: true, ..Settings::default() };
-        let a = args(&t, &s, None);
-        assert!(a.contains(&"-p".to_string()));
+        let a = args(&t, &s, None, &session_rules(None, &t));
+        assert!(!a.contains(&"-p".to_string()), "agy takes -p as a prompt flag with a value");
         assert!(a.windows(2).any(|w| w == ["--input-format", "stream-json"]));
         assert!(a.windows(2).any(|w| w == ["--output-format", "stream-json"]));
         assert!(a.windows(2).any(|w| w == ["--model", "gemini-helium"]));
         assert!(a.windows(2).any(|w| w == ["--effort", "high"]));
         assert!(a.windows(2).any(|w| w == ["--mode", "auto"]));
         assert!(a.windows(2).any(|w| w == ["--resume", "conv-42"]));
-        t.scout = true;
-        assert!(args(&t, &s, None).windows(2).any(|w| w == ["--mode", "plan"]));
-        assert!(!args(&t, &s, None).iter().any(|a| a == "--add-dir" || a == "--settings"));
-        let rules = allowing_leo(None);
-        let with_leo = args(&t, &s, Some((Path::new("/leo/t.agy"), &rules)));
+        assert!(!a.iter().any(|a| a == "--add-dir"));
+        t.model = "gemini-helium-low".into();
+        assert!(args(&t, &s, None, &json!({})).windows(2).any(|w| w == ["--model", "gemini-helium"]), "an effort replaces the one in the model id");
+        t.effort = None;
+        assert!(args(&t, &s, None, &json!({})).windows(2).any(|w| w == ["--model", "gemini-helium-low"]));
+        let rules = session_rules(None, &t);
+        let with_leo = args(&t, &s, Some(Path::new("/leo/t.agy")), &rules);
         assert!(with_leo.windows(2).any(|w| w == ["--add-dir", "/leo/t.agy"]));
         assert!(with_leo.windows(2).any(|w| w[0] == "--settings" && w[1] == r#"{"permissions":{"allow":["mcp(leo/leo_run)"]}}"#));
+        t.ask_push = true;
+        assert_eq!(session_rules(None, &t)["permissions"]["deny"], json!(["command(git push)", "command(gh pr)"]));
+        t.scout = true;
+        assert!(args(&t, &s, None, &rules).windows(2).any(|w| w == ["--mode", "plan"]));
+        assert_eq!(session_rules(None, &t)["permissions"]["deny"], json!(["write_file(*)", "command(*)"]));
+    }
+
+    #[test]
+    fn delegated_models_come_from_the_listed_families() {
+        let listed: Vec<(String, String)> = ["gemini-helium-high", "gemini-helium-low", "gemini-4-hydrogen-high"].map(|id| (id.to_string(), id.to_string())).into();
+        for (tier, model) in [("small", "gemini-4-hydrogen"), ("medium", "gemini-helium"), ("large", "gemini-helium")] {
+            assert_eq!(model_for(tier, &listed), model);
+        }
+        assert_eq!(model_for("small", &[]), "gemini-4-hydrogen");
+        assert_eq!(model_for("large", &[]), "gemini-helium");
     }
 
     #[test]
     fn leo_adds_its_rule_to_the_saved_ones_and_shares_attached_images() {
         let saved = r#"{"model":"x","permissions":{"deny":["command(rm)"],"allow":["command(ls)"]}}"#;
-        assert_eq!(allowing_leo(Some(saved)), json!({"permissions": {"deny": ["command(rm)"], "allow": ["command(ls)", "mcp(leo/leo_run)"]}}));
-        assert_eq!(allowing_leo(Some("not json")), allowing_leo(None));
         let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project("/tmp");
+        let id = core.new_thread(&project, Provider::Agy, "default", None);
+        let t = core.lock().thread(&id).unwrap().clone();
+        assert_eq!(session_rules(Some(saved), &t), json!({"permissions": {"deny": ["command(rm)"], "allow": ["command(ls)", "mcp(leo/leo_run)"]}}));
+        assert_eq!(session_rules(Some("not json"), &t), session_rules(None, &t));
         let image = dir.file("shot.png", b"png");
         let folder = dir.0.join("t.agy");
-        let text = with_images("look", Some(&folder), std::slice::from_ref(&image));
-        let copy = folder.join("images/shot.png");
-        assert!(text.starts_with("look\n\n") && text.ends_with(&copy.display().to_string()), "{text}");
-        assert_eq!(std::fs::read(copy).unwrap(), b"png");
+        let text = with_images("look", Some(&folder), &[image.clone(), image.clone()]);
+        let copies: Vec<&str> = text.lines().rev().take(2).collect();
+        assert!(text.starts_with("look\n\n") && copies[0] != copies[1], "{text}");
+        for copy in copies {
+            assert!(copy.starts_with(&folder.join("images").display().to_string()) && copy.ends_with("-shot.png"), "{copy}");
+            assert_eq!(std::fs::read(copy).unwrap(), b"png");
+        }
         assert_eq!(with_images("look", Some(&folder), &[]), "look");
     }
 
     #[test]
     fn parses_stream_json_events_models_and_usage() {
-        let line = json!({
-            "type": "assistant",
-            "session_id": "s-1",
-            "message": {
-                "content": [
-                    {"type": "thinking", "thinking": "checking"},
-                    {"type": "text", "text": "hello world"},
-                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "src/main.rs"}}
-                ],
-                "usage": {"input_tokens": 120, "cache_read_input_tokens": 40, "output_tokens": 25}
-            }
-        });
-        let evs = events(&line);
-        assert_eq!(evs[0], AgyEv::Session("s-1".into()));
-        assert!(evs.contains(&AgyEv::Thinking("checking".into())));
-        assert!(evs.contains(&AgyEv::Text("hello world".into())));
-        assert!(evs.contains(&AgyEv::Usage { input: 120, cached: 40, output: 25, context: Some(160) }));
+        let step = |step_type: &str, extra: Value| {
+            let mut body = json!({"conversation_id": "s-1", "step_index": 2, "state": "DONE", "step_type": step_type});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            events(&json!({"event": "step_update", "step_update": body}))
+        };
+        let reply = step("agent_response", json!({"text_delta": "hello", "usage": {"input_tokens": 120, "cache_read_tokens": 40}}));
+        assert_eq!(reply, vec![
+            AgyEv::Session("s-1".into()),
+            AgyEv::TextDelta { id: "agy-s-1-2".into(), text: "hello".into() },
+            AgyEv::TextDone { id: "agy-s-1-2".into() },
+            AgyEv::Context(160),
+        ]);
+        let tool = step("tool", json!({"tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "ls"}, "error": {"message": "denied"}}}));
+        assert!(tool.contains(&AgyEv::ToolUse { id: "agy-s-1-2".into(), name: "run_command".into(), input: json!({"CommandLine": "ls"}) }));
+        assert!(tool.contains(&AgyEv::ToolResult { id: "agy-s-1-2".into(), output: "denied".into(), error: true }));
 
-        let res = json!({"type": "result", "is_error": false, "result": "done"});
-        assert!(events(&res).contains(&AgyEv::Result { ok: true, text: "done".into() }));
+        let done = json!({"event": "result", "result": {"status": "SUCCESS", "response": "done", "usage": {"input_tokens": 5, "output_tokens": 2}}});
+        assert_eq!(events(&done), vec![AgyEv::Usage { input: 5, cached: 0, output: 2 }, AgyEv::Result { ok: true, text: "done".into() }]);
+
+        let captured: Vec<AgyEv> = include_str!("../tests/fixtures/agy_quota.jsonl").lines().flat_map(|line| events(&serde_json::from_str(line).unwrap())).collect();
+        let Some(AgyEv::Result { ok: false, text }) = captured.last() else { panic!("{captured:?}") };
+        assert_eq!(reset_at(text, 1000), Some(1000 + 63 * 3600 + 28 * 60 + 28));
 
         let parsed = parse_models("Fetching available models...\n- gemini-helium\tGemini Helium\n- gemini-carbon  Gemini Carbon\n");
         assert_eq!(parsed, vec![("gemini-helium".into(), "Gemini Helium".into()), ("gemini-carbon".into(), "Gemini Carbon".into())]);
@@ -731,8 +740,8 @@ mod tests {
         let id = fake_agy(&core, &dir, r#"read line
 head -c 300000 /dev/zero | tr '\0' x >&2
 echo >&2
-echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"one"}}}'
-echo '{"type":"result","result":"one"}'
+echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"one"}}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":"one"}}'
 read line
 echo 'fatal: out of luck' >&2
 "#);
@@ -753,8 +762,9 @@ echo 'fatal: out of luck' >&2
         let core = dir.core();
         let id = fake_agy(&core, &dir, r#"for word in one two; do
 read line
-echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"'$word'"}}}'
-echo '{"type":"result","result":""}'
+echo '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"'$word'"}}'
+echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response"}}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":""}}'
 done
 read line
 "#);

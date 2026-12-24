@@ -30,6 +30,8 @@ Workers see only their task. They start without your MCP servers or personal Cla
 
 Before starting a worker, Leo counts busy agents across all projects. At the limit (4, 10 or 20 in Settings → Agents), the lead can retry once an agent finishes. Claude runs one process per active thread and closes it after 5, 10 or 30 idle minutes; the next message resumes it. All Codex threads share one `codex app-server`.
 
+Antigravity runs one process per active thread. It still loads your own Antigravity MCP servers, and Leo's command gate does not see its tool calls: a read-only worker is denied writes and commands, and a worker that must ask before pushing is denied `git push` and `gh pr`.
+
 ## Project memory and swarm blackboard
 
 `leo.memory` gives leads and workers persistent per-project memory (`patterns`, `decisions`, `failures`, `tasks`) and an ephemeral 24-hour `swarm` blackboard scoped to each lead thread and its workers. Workers and read-only chats (`/leo:btw`) can read it but write only to `swarm`; the lead saves what should last. It runs natively in Rust with zero external dependencies: hybrid IDF-weighted token and trigram search, bounded storage, and secret filtering that refuses keys and credentials. Relevant entries and recent failure warnings are folded automatically into worker context packs and into the first message of a new chat.
