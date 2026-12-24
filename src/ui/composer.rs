@@ -637,8 +637,8 @@ impl App {
                 ui.add_enabled(false, primary_button("Send")).on_disabled_hover_text("Loading this thread…");
             } else {
                 let label = if t.is_none() && self.second.is_some() { "Send to both" } else { "Send" };
-                if t.is_none() && self.second.is_some() && self.uncommitted.blocked() {
-                    ui.add_enabled(false, primary_button(label)).on_disabled_hover_text("Try two can't run in this folder");
+                if t.is_none() && self.second.is_some() && self.project_path().is_none_or(|path| self.uncommitted.blocked(&path)) {
+                    ui.add_enabled(false, primary_button(label)).on_disabled_hover_text("Try two isn't ready in this folder");
                 } else if !has_draft {
                     ui.add_enabled(false, primary_button(label)).on_disabled_hover_text("Write a message to send");
                 } else if ui.add(primary_button(label)).clicked() {

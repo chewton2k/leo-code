@@ -711,13 +711,14 @@ fn delegate(
         }
     }
     let check = check_line(task);
+    let tree = core.lock().thread(parent).and_then(|p| p.cwd.clone()).filter(|_| !isolate).unwrap_or_else(|| repo.clone());
     route(&asked, provider, "default")?;
     let key = key.map(|key| (parent.to_string(), key.to_string()));
-    let found = if pack && !repo.is_empty() { graph::relevant(&repo, task, 8) } else { vec![] };
+    let found = if pack && !repo.is_empty() { graph::relevant(&tree, task, 8) } else { vec![] };
     let mem_hints = if pack && !project_id.is_empty() { core.memory.context_hints(&core.store, &project_id, task, 700) } else { String::new() };
-    let stat = if found.is_empty() || isolate { String::new() } else { diff_stat(&repo, &[]) };
-    let hints = if found.is_empty() && mem_hints.is_empty() { String::new() } else { context_pack(&repo, task, &found, &stat, &mem_hints) };
-    let named = if isolate || found.is_empty() { vec![] } else { graph::named_files(&repo, task) };
+    let stat = if found.is_empty() || isolate { String::new() } else { diff_stat(&tree, &[]) };
+    let hints = if found.is_empty() && mem_hints.is_empty() { String::new() } else { context_pack(&tree, task, &found, &stat, &mem_hints) };
+    let named = if isolate || found.is_empty() { vec![] } else { graph::named_files(&tree, task) };
     let mut worktree = None;
     let result: Result<_, HostError> = (|| loop {
         let mut keys = coordination.keys.lock().unwrap();

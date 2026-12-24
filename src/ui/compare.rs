@@ -45,8 +45,8 @@ pub(super) struct Uncommitted {
 }
 
 impl Uncommitted {
-    pub(super) fn blocked(&self) -> bool {
-        matches!(self.count, Some(Err(_)))
+    pub(super) fn blocked(&self, project: &str) -> bool {
+        self.project != project || !matches!(self.count, Some(Ok(_)))
     }
 
     pub(super) fn warning(&mut self, ctx: &egui::Context, project: &str) -> Option<String> {
@@ -134,7 +134,10 @@ fn attempts(st: &State, pair: &str) -> Vec<Attempt> {
             title: t.title.clone(),
             turn: t.turn,
             provider: t.provider,
-            model: model_label(st, &t.model),
+            model: match &t.effort {
+                Some(effort) => format!("{} · {}", model_label(st, &t.model), effort_label(effort)),
+                None => model_label(st, &t.model),
+            },
             busy: t.busy(),
             output: t.usage.output,
             say,

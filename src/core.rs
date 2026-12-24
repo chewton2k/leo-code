@@ -975,6 +975,11 @@ impl Core {
         if matches!(brought, crate::git::Brought::Conflicts(_)) {
             return Ok((brought, None));
         }
+        let pids = {
+            let mut ids = self.lock().descendants(&loser);
+            ids.push(loser.clone());
+            self.agent_pids(&ids)
+        };
         self.stop(&loser);
         let stopped = self.wait_until(STOP_LIMIT, |st| {
             st.descendants(&loser).iter().chain([&loser]).all(|id| !st.thread(id).is_some_and(Thread::busy))
@@ -990,11 +995,11 @@ impl Core {
             self.store.save_meta(st);
         });
         self.set_archived(&loser, true);
-        let kept_folder = if stopped { self.shelve_worktree(&loser).err() } else { Some("its agent did not stop in time".into()) };
+        let kept_folder = if stopped { self.shelve_worktree(&loser, pids).err() } else { Some("its agent did not stop in time".into()) };
         Ok((brought, kept_folder))
     }
 
-    fn shelve_worktree(&self, thread: &str) -> Result<(), String> {
+    fn shelve_worktree(&self, thread: &str, pids: Vec<u32>) -> Result<(), String> {
         let _cleanup = self.worktree_cleanup.lock().unwrap();
         let (repo, path, own) = {
             let st = self.lock();
@@ -1005,12 +1010,15 @@ impl Core {
             if st.threads.iter().any(|o| o.cwd.as_ref() == Some(&path) && !own.contains(&o.id) && (!o.archived || o.busy())) {
                 return Err("another thread is using it".into());
             }
+            if own.iter().any(|id| st.thread(id).is_some_and(Thread::busy)) {
+                return Err("its agent is still running".into());
+            }
             (st.project(&t.project).ok_or("The project is gone")?.path.clone(), path, own)
         };
         if !Path::new(&path).exists() {
             return Ok(());
         }
-        self.end_processes(&own)?;
+        self.end_processes(&own, pids)?;
         let head = crate::git::commit_worktree(&repo, &path)?;
         {
             let mut st = self.lock();
@@ -1023,12 +1031,18 @@ impl Core {
         crate::git::remove_saved_worktree(&repo, &path)
     }
 
-    fn end_processes(&self, threads: &[String]) -> Result<(), String> {
-        let pids: Vec<u32> = threads.iter().flat_map(|id| {
+    fn agent_pids(&self, threads: &[String]) -> Vec<u32> {
+        let claude = self.claude.lock().unwrap();
+        let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner());
+        threads.iter().flat_map(|id| claude.get(id).map(|p| p.pid).into_iter().chain(agy.get(id).map(|p| p.pid))).collect()
+    }
+
+    fn end_processes(&self, threads: &[String], mut pids: Vec<u32>) -> Result<(), String> {
+        pids.extend(threads.iter().flat_map(|id| {
             let claude = self.claude.lock().unwrap().remove(id).map(|p| p.pid);
             let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(id).map(|p| p.pid);
             claude.into_iter().chain(agy)
-        }).collect();
+        }));
         pids.iter().for_each(|&pid| kill_group(pid));
         let deadline = Instant::now() + STOP_LIMIT;
         while pids.iter().any(|&pid| group_alive(pid)) {
@@ -4040,6 +4054,9 @@ pub(crate) mod tests {
     fn keeping_leaves_a_folder_another_thread_still_uses() {
         let dir = TestDir::new();
         let (core, _, [winner, loser], [_, other]) = two_attempts(&dir);
+        core.edit(&loser, |t| t.status = Status::Running);
+        assert_eq!(core.shelve_worktree(&loser, vec![]), Err("its agent is still running".into()));
+        core.edit(&loser, |t| t.status = Status::Idle);
         core.side_thread(&loser, "why?").unwrap();
         assert_eq!(core.keep(&winner), Ok((crate::git::Brought::Files(1), Some("another thread is using it".into()))));
         assert_eq!(std::fs::read_to_string(Path::new(&other).join("work")).unwrap(), "loser");

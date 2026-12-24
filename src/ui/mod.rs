@@ -472,9 +472,15 @@ impl App {
         if !self.provider_enabled() {
             return;
         }
-        if self.thread.is_none() && self.second.is_some() && self.uncommitted.blocked() {
-            self.toast("Try two can't run in this folder. Turn it off to send.");
-            return;
+        if let Some(second) = self.second.as_ref().filter(|_| self.thread.is_none()) {
+            if self.project_path().is_none_or(|path| self.uncommitted.blocked(&path)) {
+                self.toast("Try two isn't ready in this folder. See the note under the models, or turn it off.");
+                return;
+            }
+            if (self.provider == Provider::Agy || second.0 == Provider::Agy) && composer::has_images(self.draft_key()) {
+                self.toast("Antigravity can't read images. Remove them or pick another model.");
+                return;
+            }
         }
         let images = composer::take_images(self.draft_key());
         if let Some(second) = self.second.clone().filter(|_| self.thread.is_none()) {
