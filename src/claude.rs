@@ -1362,6 +1362,7 @@ mod tests {
             resume_text: None,
             handoff: None,
             recall: None,
+            pair: None,
             harness: Default::default(),
             rev: 0,
             items: vec![],

@@ -37,6 +37,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/sidebar.rs` | project and thread list |
 | `src/ui/thread.rs` | header, transcript, approvals, child cards |
 | `src/ui/composer.rs` | composer, model and effort picker |
+| `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
 | `src/ui/changes.rs` | Changes panel, terminal drawer |
 | `src/ui/settings.rs` | settings tabs, provider checks |
 | `src/ui/widgets.rs` | shared widgets: blot, row, keycap, switch, choice, column |

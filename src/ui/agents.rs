@@ -12,7 +12,7 @@ struct AgentRow {
     unread: bool,
 }
 
-fn activity(t: &Thread) -> String {
+pub(super) fn activity(t: &Thread) -> String {
     if t.worktree_pending {
         return if t.busy() { "Preparing worktree" } else { "Worktree unavailable" }.into();
     }

@@ -419,6 +419,8 @@ pub struct Thread {
     pub handoff: Option<String>,
     #[serde(default)]
     pub recall: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<String>,
     /// leo's own loop state: the agent's plan, a measured goal, a deadline and worker checks.
     #[serde(default)]
     pub harness: Harness,
@@ -531,6 +533,7 @@ impl Thread {
             resume_text: None,
             handoff: None,
             recall: None,
+            pair: self.pair.clone(),
             harness: self.harness.clone(),
             rev: self.rev,
             items: Vec::new(),
@@ -784,6 +787,14 @@ impl State {
     pub fn thread(&self, id: &str) -> Option<&Thread> {
         self.threads.iter().find(|t| t.id == id)
     }
+    pub fn own_worktree<'a>(&self, t: &'a Thread) -> Option<&'a str> {
+        let parent = t.parent.as_deref().and_then(|id| self.thread(id));
+        t.cwd.as_deref().filter(|cwd| parent.is_none_or(|p| p.cwd.as_deref() != Some(*cwd)))
+    }
+    pub fn partner(&self, thread: &str) -> Option<&Thread> {
+        let pair = self.thread(thread)?.pair.as_deref()?;
+        self.threads.iter().find(|t| t.id != thread && t.pair.as_deref() == Some(pair))
+    }
     pub fn thread_mut(&mut self, id: &str) -> Option<&mut Thread> {
         self.thread_mut_if(id, |_| true)
     }
@@ -962,6 +973,7 @@ mod tests {
                 resume_text: None,
                 handoff: None,
                 recall: None,
+                pair: None,
                 harness: Default::default(),
                 rev: 0,
                 items: vec![],
@@ -1011,6 +1023,7 @@ mod tests {
                 resume_text: None,
                 handoff: None,
                 recall: None,
+                pair: None,
                 harness: Default::default(),
                 rev: 0,
                 items: vec![],

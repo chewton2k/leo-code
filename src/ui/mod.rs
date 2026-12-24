@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 mod agents;
 mod changes;
+mod compare;
 mod composer;
 mod palette;
 mod settings;
@@ -146,6 +147,10 @@ pub struct App {
     git_job: Option<GitJob>,
     bringing: bool,
     conflicts: Conflicts,
+    second: Option<(Provider, String, String)>,
+    compare: Option<compare::Compare>,
+    keeping: Option<compare::Keeping>,
+    uncommitted: compare::Uncommitted,
     providers: Option<ProviderChecks>,
     terminal_cmd: Option<String>,
     focus_composer: bool,
@@ -295,6 +300,10 @@ impl App {
             git_job: None,
             bringing: false,
             conflicts: Default::default(),
+            second: None,
+            compare: None,
+            keeping: None,
+            uncommitted: Default::default(),
             providers: Default::default(),
             terminal_cmd: None,
             focus_composer: true,
@@ -357,6 +366,7 @@ impl App {
         }
         self.show_agents = false;
         self.show_settings = false;
+        self.compare = None;
         self.project = Some(id);
         self.thread = None;
         self.composing = false;
@@ -411,11 +421,16 @@ impl App {
         self.pastes.clear();
     }
 
+    fn page_open(&self) -> bool {
+        self.show_agents || self.compare.is_some()
+    }
+
     fn provider_enabled(&mut self) -> bool {
         let enabled = {
             let st = self.core.lock();
             let provider = self.thread.as_deref().and_then(|id| st.thread(id)).map_or(self.provider, |t| t.provider);
-            st.settings.prefs(provider).enabled
+            let second = self.thread.is_none().then_some(self.second.as_ref()).flatten();
+            st.settings.prefs(provider).enabled && second.is_none_or(|(p, _, _)| st.settings.prefs(*p).enabled)
         };
         if !enabled {
             self.toast("Enable the provider in Settings before sending.");
@@ -457,7 +472,21 @@ impl App {
         if !self.provider_enabled() {
             return;
         }
+        if let Some(second) = self.second.as_ref().filter(|_| self.thread.is_none()) {
+            if self.project_path().is_none_or(|path| self.uncommitted.blocked(&path)) {
+                self.toast("Try two isn't ready in this folder. See the note under the models, or turn it off.");
+                return;
+            }
+            if (self.provider == Provider::Agy || second.0 == Provider::Agy) && composer::has_images(self.draft_key()) {
+                self.toast("Antigravity can't read images. Remove them or pick another model.");
+                return;
+            }
+        }
         let images = composer::take_images(self.draft_key());
+        if let Some(second) = self.second.clone().filter(|_| self.thread.is_none()) {
+            self.send_both(&project, second, &text, images);
+            return;
+        }
         let id = match &self.thread {
             Some(t) => t.clone(),
             None => {
@@ -561,11 +590,11 @@ impl App {
             self.sidebar_hidden = !self.sidebar_hidden;
         }
         // Before ⌘F, which also matches while Shift is held.
-        if !self.show_settings && !self.show_agents && self.thread.is_some() && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::F))) {
+        if !self.show_settings && !self.page_open() && self.thread.is_some() && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND | M::SHIFT, Key::F))) {
             self.find.get_or_insert_with(Default::default).focused = false;
         }
         if !self.show_settings && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::F))) {
-            if self.show_changes && !self.show_agents && self.editor.tab == changes::RightTab::Code && self.editor.open_path.is_some() {
+            if self.show_changes && !self.page_open() && self.editor.tab == changes::RightTab::Code && self.editor.open_path.is_some() {
                 self.editor.open_find();
             } else {
                 self.sidebar_hidden = false;
@@ -577,7 +606,7 @@ impl App {
         } else if ctx.input_mut(|i| i.consume_key(M::CTRL, Key::Tab)) {
             self.cycle_thread(ui, false);
         }
-        let terminal_focused = (!self.show_agents || self.show_settings) && self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
+        let terminal_focused = (!self.page_open() || self.show_settings) && self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused);
         let settings = ctx.input_mut(|i| i.consume_shortcut(&K::new(M::COMMAND, Key::Comma)));
         if settings {
             self.toggle_settings();
@@ -588,7 +617,8 @@ impl App {
             || self.cancel_lineage_popover(ctx)
             || composer::menu_open(ctx)
             || (!self.show_settings && !self.sidebar_hidden && self.sidebar_wants_escape(ctx))
-            || (!self.show_agents && self.find.is_some())
+            || (!self.page_open() && self.find.is_some())
+            || self.compare.as_ref().is_some_and(compare::Compare::dialog_open)
             || self.escape_text_edit.is_some();
         let (n, o, d, j, tick, enter, esc) = ctx.input_mut(|i| {
             (
@@ -621,7 +651,7 @@ impl App {
         if !terminal_focused && ctx.input_mut(|i| i.consume_shortcut(&K::new(M::CTRL, Key::O))) {
             self.details = !self.details;
         }
-        if enter && !self.show_agents && !self.show_settings && !terminal_focused
+        if enter && !self.page_open() && !self.show_settings && !terminal_focused
             && ctx.memory(|m| m.focused()).is_none_or(|id| self.draft_key().is_some_and(|key| id == composer::draft_id().with(key)))
         {
             let busy = self.thread.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(|t| t.busy()));
@@ -635,8 +665,10 @@ impl App {
             self.show_settings = false;
             return false;
         }
-        if esc && self.show_agents {
-            self.show_agents = false;
+        if esc && self.page_open() {
+            if !std::mem::take(&mut self.show_agents) {
+                self.compare = None;
+            }
             return false;
         }
         if esc && self.show_changes && ctx.viewport_rect().width() < 900.0 {
@@ -783,8 +815,9 @@ impl App {
     }
 
     fn toggle_changes(&mut self) {
-        let was_hidden = self.show_agents || self.show_settings;
+        let was_hidden = self.page_open() || self.show_settings;
         self.show_agents = false;
+        self.compare = None;
         self.show_settings = false;
         self.show_changes = was_hidden || !self.show_changes;
         if self.show_changes && self.changes_job.is_none() {
@@ -936,6 +969,10 @@ impl eframe::App for App {
             (st.settings.theme.clone(), st.settings.reduce_motion)
         };
         crate::theme::follow_system(&ctx, &theme, reduce_motion);
+        if self.thread.is_some() || self.composing {
+            self.compare = None;
+        }
+        self.poll_keep();
         self.sync_draft();
         let was_settings = self.show_settings;
         let stop_shortcut = self.shortcuts(ui);
@@ -964,14 +1001,14 @@ impl eframe::App for App {
         }
         self.update_git(&ctx);
         self.tick_editor(&ctx);
-        let editor_workspace = self.editor.expanded && self.show_changes && !self.show_settings && !self.show_agents;
+        let editor_workspace = self.editor.expanded && self.show_changes && !self.show_settings && !self.page_open();
         let overlay = ctx.viewport_rect().width() < 900.0;
         let was_changes = self.show_changes;
-        if !editor_workspace && self.show_changes && !self.show_settings && !self.show_agents && !overlay {
+        if !editor_workspace && self.show_changes && !self.show_settings && !self.page_open() && !overlay {
             self.changes_panel(ui);
         }
         let was_terminal = self.show_terminal;
-        if self.show_terminal && (!self.show_agents || self.show_settings) {
+        if self.show_terminal && (!self.page_open() || self.show_settings) {
             self.terminal_drawer(ui);
         }
         let changes_bottom = ui.available_rect_before_wrap().bottom();
@@ -982,7 +1019,7 @@ impl eframe::App for App {
                 self.main(ui, stop_shortcut);
             }
         });
-        if !editor_workspace && self.show_changes && !self.show_settings && !self.show_agents && overlay {
+        if !editor_workspace && self.show_changes && !self.show_settings && !self.page_open() && overlay {
             self.changes_overlay(&ctx, changes_bottom);
         }
         if self.show_shortcuts {
