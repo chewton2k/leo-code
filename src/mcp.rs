@@ -22,6 +22,8 @@ const MIN_TASK: usize = 80;
 const TOUCHED_CAP: usize = 30;
 const RUN_LIMIT: Duration = Duration::from_secs(1500);
 const WAIT_RESERVE: Duration = Duration::from_secs(30);
+const REPORT_CHARS: usize = 500;
+const REPORTS_MAX: usize = 5;
 const PACK_CAP: usize = 6000;
 const GIT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -41,8 +43,15 @@ struct Coordination {
     packs: Mutex<HashMap<String, Vec<String>>>,
     /// Dispatch-time fields (pack_files, tier_source, predicted_overlap) merged into a worker's Result.
     meta: Mutex<HashMap<String, Value>>,
+    reports: Mutex<HashMap<String, Reports>>,
     /// `diff_stat` and the bloat fields per (worker, turn), so a finished worker's git diff runs once.
     digests: Mutex<HashMap<(String, u64), Value>>,
+}
+
+#[derive(Default)]
+struct Reports {
+    sent: usize,
+    unread: Vec<String>,
 }
 
 pub struct Endpoint {
@@ -220,7 +229,7 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
 }
 
 const API: &str = r#"declare const leo: {
-{CONTEXT}{WORKER_CONTROL}  /** Project memory; ns: patterns|decisions|failures|tasks|swarm (lead-scoped, 24h; workers write only here). */
+{CONTEXT}{REPORT}{WORKER_CONTROL}  /** Project memory; ns: patterns|decisions|failures|tasks|swarm (lead-scoped, 24h; workers write only here). */
   memory: { put(k: string, v: string, o?: { namespace?: string; tags?: string[]; pin?: boolean }): any; get(k: string, ns?: string): any; search(q: string, o?: { namespace?: string; limit?: number }): any[]; list(ns?: string, limit?: number): any[]; delete(k: string, ns?: string): boolean; stats(): any };
   /** Measured goal (/leo:goal) of this thread or a worker id; null if none. */
   goal(id?: string): { cmd: string; max: boolean; target: number | null; objective: string; history: number[] } | null;
@@ -269,11 +278,11 @@ const WORKER_CONTROL_API: &str = r#"  status(id: string): Result;
    *  profile: "name" applies a preset from Settings > Agents.
    *  {provider_hint} */
   delegate(o: { task: string;{tier_option} key?: string; isolate?: boolean; scout?: boolean; pack?: boolean; profile?: string{provider_option} }): string;
-  /** Block until the worker finishes, needs a newly reported approval, or `seconds` pass.
+  /** Block until the worker finishes, reports (see reports on its Result; wait again for the rest), needs a newly reported approval, or `seconds` pass.
    *  The default is 600 seconds, limited by the remaining tool deadline.
    *  With {format: "json"}, json holds the worker's final text parsed as JSON when it parses. */
   wait(id: string, seconds?: number, o?: { format?: "json" }): Result;
-  /** Same as wait, returning every worker's status on completion, approval, or timeout. */
+  /** Same as wait, returning every worker's status on completion, report, approval, or timeout. reports arrive once, so return them. */
   waitAll(ids: string[], seconds?: number, o?: { format?: "json" }): Result[];
   /** Steer a worker's running turn with extra instructions (it reads them after its current tool calls);
    *  an idle worker gets them as a new message. Only your own workers. */
@@ -282,11 +291,16 @@ const WORKER_CONTROL_API: &str = r#"  status(id: string): Result;
   cancel(id: string): void;
 "#;
 
+const REPORT_API: &str = r#"  /** Tell your lead something to act on before you finish: a finding, blocker or wrong assumption.
+   *  A waiting lead wakes. At most 5 reports of 500 characters; your final message still has to say everything. */
+  report(text: string): void;
+"#;
+
 const COMPUTER_API: &str = r#"  /** Use this Mac (Settings > Agents > Let agents use this Mac). screenshot() saves a PNG of the main display; look at it with your image tool (Read or view_image).
    *  x, y are screen points from the top-left: screenshot pixels / scale. scroll is in lines, positive dy scrolls down. key takes "cmd+shift+t", "return", "escape", "tab", "up", "a". */
   computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };"#;
 
-const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated" | "learned"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
+const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; reports?: string[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated" | "learned"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
 // confidence and spike: the worker's `confidence: N` trail and whether it jumped without a check; a first value under 60 adds "verify" to suggestion.
 // plan (workers that keep a todo plan): steps done of total; a finished worker with open steps may have quit early.
 // dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
@@ -576,6 +590,7 @@ pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
     };
     let api = API
         .replace("{CONTEXT}", context)
+        .replace("{REPORT}", if worker { REPORT_API } else { "" })
         .replace("{WORKER_CONTROL}", if worker { "" } else { WORKER_CONTROL_API })
         .replace("{WORKER_RESULT}", if worker { "" } else { WORKER_RESULT_API })
         .replace("{COMPUTER}", if settings.computer_use { COMPUTER_API } else { "" })
@@ -591,7 +606,7 @@ pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
              and return the ids, then wait in a later call. Filter and merge results in JavaScript. Check each result's overlaps \
              before merging workers that edited files. Once you have verified a lasting decision or failure, save it with leo.memory.put. ",
             "\n\nExample:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({ task: `List TODOs in ${f} as file:line. Read only that file. The lead will compare the list to rg -n TODO.` }));\n\
-             const rs = leo.waitAll(ids);\nreturn rs.map(r => r.status === \"done\" ? r.final : `${r.id}: ${r.status}`).join(\"\\n\");",
+             const rs = leo.waitAll(ids);\nreturn rs.map(r => [r.status === \"done\" ? r.final : `${r.id}: ${r.status}`, ...(r.reports ?? [])].join(\"\\n\")).join(\"\\n\");",
         )
     };
     json!({
@@ -1017,7 +1032,7 @@ fn delegate(
     route(&asked, provider, "default")?;
     let key = key.map(|key| (parent.to_string(), key.to_string()));
     let found = if pack && !repo.is_empty() { graph::relevant(&tree, task, 8) } else { vec![] };
-    let mem_hints = if pack && !project_id.is_empty() { core.memory.context_hints(&core.store, &project_id, task, 700) } else { String::new() };
+    let mem_hints = if pack && !project_id.is_empty() { core.memory.context_hints(&core.store, &project_id, task, parent, 700) } else { String::new() };
     let stat = if found.is_empty() || isolate { String::new() } else { diff_stat(&tree, &[]) };
     let hints = if found.is_empty() && mem_hints.is_empty() { String::new() } else { context_pack(&tree, task, &found, &stat, &mem_hints) };
     let named = if isolate || found.is_empty() { vec![] } else { graph::named_files(&tree, task) };
@@ -1036,6 +1051,7 @@ fn delegate(
             keys.retain(|_, id| st.thread(id).is_some_and(Thread::busy));
             coordination.packs.lock().unwrap().retain(|id, _| st.thread(id).is_some_and(Thread::busy));
             coordination.meta.lock().unwrap().retain(|id, _| st.thread(id).is_some());
+            coordination.reports.lock().unwrap().retain(|id, _| st.thread(id).is_some());
             if let Some(c) = &p.captain {
                 let asked = p.items.iter().rposition(|i| i.kind == Kind::User && i.detail.is_empty()).unwrap_or(0);
                 let used = p.items[asked..].iter().filter(|i| matches!(i.kind, Kind::Child { .. })).count();
@@ -1289,6 +1305,34 @@ fn wait_timeout(seconds: f64, remaining: Duration) -> Duration {
     Duration::from_secs_f64(requested.min(remaining.saturating_sub(WAIT_RESERVE).as_secs_f64()))
 }
 
+fn report(core: &Core, coordination: &Coordination, thread: &str, text: &str) -> Result<(), String> {
+    let (project, lead, name) = {
+        let st = core.lock();
+        let t = st.thread(thread).ok_or("thread is gone")?;
+        (t.project.clone(), t.parent.clone().ok_or("only a worker has a lead to report to")?, t.name.clone())
+    };
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > REPORT_CHARS {
+        return Err(format!("a report is 1 to {REPORT_CHARS} characters"));
+    }
+    let sent = {
+        let mut reports = coordination.reports.lock().unwrap();
+        let entry = reports.entry(thread.to_string()).or_default();
+        if entry.sent == REPORTS_MAX {
+            return Err(format!("you have sent {REPORTS_MAX} reports; put the rest in your final message"));
+        }
+        entry.sent += 1;
+        entry.unread.push(text.to_string());
+        entry.sent
+    };
+    if !project.is_empty() {
+        let _ = core.memory.put(&core.store, &project, Some("swarm"), &format!("{name}-report-{sent}"), text, vec![], &lead, false);
+    }
+    core.log_event("report", thread, json!({"lead": lead}));
+    core.update(|_| {});
+    Ok(())
+}
+
 fn new_approval(st: &State, coordination: &Coordination, ids: &[String]) -> bool {
     let mut reported = coordination.approvals.lock().unwrap();
     reported.retain(|id, _| st.thread(id).is_some_and(|t| t.status == Status::WaitingApproval));
@@ -1327,7 +1371,8 @@ fn wait_ids(
     let results = |st: &State| -> Vec<Value> { ids.iter().map(|id| result_of(st, id, cap, json)).collect() };
     let mut ready = None;
     core.wait_until(wait_timeout(seconds, deadline.saturating_duration_since(Instant::now())), |st| {
-        if ready.is_none() && (ids.iter().all(|id| st.thread(id).is_none_or(|t| !t.busy())) || new_approval(st, coordination, ids)) {
+        let reported = || coordination.reports.lock().unwrap().iter().any(|(id, r)| !r.unread.is_empty() && ids.contains(id));
+        if ready.is_none() && (ids.iter().all(|id| st.thread(id).is_none_or(|t| !t.busy())) || new_approval(st, coordination, ids) || reported()) {
             ready = Some(results(st));
         }
         ready.is_some()
@@ -1348,6 +1393,10 @@ fn decorate(core: &Core, coordination: &Coordination, results: &mut [Value]) {
         let Some(id) = r["id"].as_str().map(str::to_string) else { continue };
         if let Some(Value::Object(extra)) = coordination.meta.lock().unwrap().get(&id) {
             r.as_object_mut().expect("result is an object").extend(extra.clone());
+        }
+        let unread = coordination.reports.lock().unwrap().get_mut(&id).map(|entry| std::mem::take(&mut entry.unread));
+        if let Some(unread) = unread.filter(|unread| !unread.is_empty()) {
+            r["reports"] = json!(unread);
         }
         if r["confidence"][0].as_u64().is_some_and(|c| c < 60) {
             add_suggestion(r, "verify");
@@ -1637,6 +1686,9 @@ fn run_with(
         let (c, t, start_captain) = (core.clone(), thread.to_string(), launch.clone());
         g.set("__captains", host(Box::new(move |v| Ok(captains_call(&c, &t, &v, deadline, &*start_captain)?))))?;
         let (c, t) = (core.clone(), thread.to_string());
+        let reports = coordination.clone();
+        g.set("__report", host(Box::new(move |v| Ok(report(&c, &reports, &t, v.as_str().unwrap_or_default()).map(|()| Value::Null)?))))?;
+        let (c, t) = (core.clone(), thread.to_string());
         let shared = coordination.clone();
         let l = logs.clone();
         g.set(
@@ -1857,6 +1909,7 @@ const leo = Object.freeze({
   wait: (id, seconds, o) => __call(__wait, { ids: [id], ...__opts(seconds, o) })[0],
   waitAll: (ids, seconds, o) => __call(__wait, { ids, ...__opts(seconds, o) }),
   status: (id) => __call(__status, id),
+  report: (text) => { __call(__report, text); },
   send: (id, text) => { __call(__send, { id, text }); },
   cancel: (id) => { __call(__cancel, id); },
   goal: (id) => __call(__goal, id),
@@ -3007,6 +3060,25 @@ mod tests {
         });
         let e = run(&c, &t, "return leo.delegate({task: T})").unwrap_err();
         assert!(e.contains("crew limit is 1"), "{e}");
+    }
+
+    #[test]
+    fn a_worker_report_wakes_its_waiting_lead_once() {
+        let (c, dir) = core();
+        let lead = parent(&c, 0);
+        let project = c.lock().thread(&lead).unwrap().project.clone();
+        let worker = c.new_thread(&project, Provider::Claude, "default", Some(&lead));
+        c.edit(&worker, |t| t.status = Status::Running);
+        assert!(c.mcp.set(Endpoint { port: 0, tokens: Mutex::default(), coordination: Arc::default(), dir: dir.0.join("mcp") }).is_ok());
+        assert!(run(&c, &lead, "leo.report('up')").unwrap_err().contains("only a worker"));
+        run(&c, &worker, "leo.report('The bug is in src/a.rs')").unwrap();
+        let started = Instant::now();
+        let first = run(&c, &lead, &format!("const r = leo.wait('{worker}', 60); return [r.status, r.reports]")).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(serde_json::from_str::<Value>(&first).unwrap(), json!(["running", ["The bug is in src/a.rs"]]));
+        assert_eq!(run(&c, &lead, &format!("return leo.status('{worker}').reports === undefined")).unwrap(), "true");
+        run(&c, &worker, "for (let i = 0; i < 4; i++) leo.report('more ' + i)").unwrap();
+        assert!(run(&c, &worker, "leo.report('too many')").unwrap_err().contains("you have sent 5 reports"));
     }
 
     #[test]

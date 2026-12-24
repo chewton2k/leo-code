@@ -778,7 +778,7 @@ impl Memory {
     }
 
     /// Raw (unnormalized) relevance search for internal `context_hints()` filtering.
-    fn search_raw(&self, store: &Store, project: &str, query: &str, namespaces: &[&str], limit: usize) -> Vec<(f32, Entry)> {
+    fn search_raw(&self, store: &Store, project: &str, query: &str, namespaces: &[&str], scope: &str, limit: usize) -> Vec<(f32, Entry)> {
         let q = query.trim();
         if q.is_empty() {
             return vec![];
@@ -794,7 +794,7 @@ impl Memory {
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| namespaces.contains(&e.namespace.as_str()))
+                .filter(|(_, e)| namespaces.contains(&e.namespace.as_str()) && scope_visible(e, None, scope))
                 .map(|(i, e)| {
                     let mut toks = tokenize(&e.key);
                     for t in &e.tags {
@@ -927,15 +927,15 @@ impl Memory {
     }
 
     /// Compact project memory snippet for worker context packs, bounded to `budget_chars`.
-    pub fn context_hints(&self, store: &Store, project: &str, task: &str, budget_chars: usize) -> String {
+    pub fn context_hints(&self, store: &Store, project: &str, task: &str, scope: &str, budget_chars: usize) -> String {
         if project.is_empty() || task.trim().is_empty() || budget_chars == 0 {
             return String::new();
         }
         let mut out = String::new();
-        // Exclude ephemeral `swarm` namespace here; workers query `swarm` explicitly as needed.
-        let hits = self.search_raw(store, project, task, &["patterns", "decisions", "failures"], 3);
-        for (_, h) in hits {
-            let line = format!("- [{}] {}: {}\n", h.namespace, h.key, clip_chars(&h.value.replace('\n', " "), 180));
+        let lasting = self.search_raw(store, project, task, &["patterns", "decisions", "failures"], scope, 3);
+        let shared = self.search_raw(store, project, task, &["swarm"], scope, 2);
+        for (_, e) in lasting.iter().chain(&shared) {
+            let line = format!("- [{}] {}: {}\n", e.namespace, e.key, clip_chars(&e.value.replace('\n', " "), 180));
             if out.len() + line.len() > budget_chars {
                 break;
             }
@@ -1073,7 +1073,8 @@ mod tests {
         assert!(mem.get(&s, "p", Some("swarm"), "finding-1", "lead-b").unwrap().is_none());
         assert_eq!(mem.search(&s, "p", "auth token", Some("swarm"), "lead-a", 5).unwrap().len(), 1);
         assert!(mem.search(&s, "p", "auth token", Some("swarm"), "lead-b", 5).unwrap().is_empty());
-        assert!(mem.context_hints(&s, "p", "auth token", 500).is_empty());
+        assert!(mem.context_hints(&s, "p", "auth token", "lead-b", 500).is_empty());
+        assert!(mem.context_hints(&s, "p", "auth token", "lead-a", 500).contains("- [swarm] finding-1: Auth token parsing"));
     }
 
     #[test]
@@ -1113,7 +1114,7 @@ mod tests {
         let up = mem.advise_tier(&s, "p", "Refactor codex rpc handshake timeout logic", "medium").unwrap();
         assert_eq!(up.tier, "large");
         assert_eq!(up.direction, "up");
-        let hints = mem.context_hints(&s, "p", "codex rpc handshake timeout", 400);
+        let hints = mem.context_hints(&s, "p", "codex rpc handshake timeout", "", 400);
         assert!(hints.contains("deadlock on shutdown"));
 
         // Separate task with clean small runs recommends stepping down from medium -> small.
