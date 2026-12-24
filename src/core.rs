@@ -3774,17 +3774,7 @@ pub(crate) fn next_local(now: i64, hour: i32, min: i32) -> i64 {
 }
 
 fn agy_for_tier(tier: &str, prefs: &crate::state::ProviderPrefs, listed: &[(String, String)]) -> (String, String) {
-    let model = if !prefs.model.is_empty() {
-        prefs.model.clone()
-    } else if let Some((id, _)) = listed.first() {
-        id.clone()
-    } else {
-        match tier {
-            "small" => "gemini-hydrogen".into(),
-            "large" => "gemini-helium".into(),
-            _ => "gemini-carbon".into(),
-        }
-    };
+    let model = if prefs.model.is_empty() { crate::agy::model_for(tier, listed) } else { prefs.model.clone() };
     let effort = if !prefs.effort.is_empty() {
         prefs.effort.clone()
     } else {

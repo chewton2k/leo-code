@@ -65,6 +65,9 @@ pub struct Endpoint {
 impl Endpoint {
     pub fn revoke(&self, thread: &str, workers: &[String]) {
         self.tokens.lock().unwrap().retain(|_, id| id != thread && !workers.contains(id));
+        for id in workers {
+            let _ = std::fs::remove_dir_all(self.agy_folder(id));
+        }
     }
 
     /// Folder holding the Claude MCP config files, which carry bearer tokens; agents are denied reads here.
@@ -88,28 +91,31 @@ impl Endpoint {
 
     /// Write this thread's Claude MCP config (leo) to a 0600 file and return its path.
     pub fn claude_config_file(&self, thread: &str) -> Result<std::path::PathBuf, String> {
-        use std::io::Write;
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        let leo = json!({"type": "http", "url": self.url(), "headers": self.fresh_headers(thread)});
+        let path = self.dir.join(format!("{thread}.json"));
+        write_private(&self.dir, &path, &claude_mcp_json(leo))?;
+        Ok(path)
+    }
+
+    pub fn agy_folder(&self, thread: &str) -> std::path::PathBuf {
+        self.dir.join(format!("{thread}.agy"))
+    }
+
+    pub fn agy_config(&self, thread: &str) -> Result<(std::path::PathBuf, String), String> {
+        let folder = self.agy_folder(thread);
+        let leo = json!({"url": self.url(), "headers": self.fresh_headers(thread), "timeoutSeconds": 1800});
+        write_private(&self.dir, &folder.join(".agents/mcp_config.json"), &claude_mcp_json(leo))?;
+        Ok((folder, self.token_for(thread)))
+    }
+
+    pub fn forget(&self, token: &str) {
+        self.tokens.lock().unwrap().remove(token);
+    }
+
+    fn fresh_headers(&self, thread: &str) -> Value {
         // A fresh token per spawn, so one read during an earlier spawn's short file lifetime is useless now.
         self.tokens.lock().unwrap().retain(|_, id| id != thread);
-        let leo = json!({"type": "http", "url": self.url(), "headers": {"Authorization": format!("Bearer {}", self.token_for(thread))}});
-        let cfg = claude_mcp_json(leo);
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
-            .map_err(|e| format!("Could not prepare delegation: {e}"))?;
-        let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
-        let path = self.dir.join(format!("{thread}.json"));
-        let _ = std::fs::remove_file(&path);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .and_then(|mut f| f.write_all(cfg.to_string().as_bytes()))
-            .map_err(|e| format!("Could not prepare delegation: {e}"))?;
-        Ok(path)
+        json!({"Authorization": format!("Bearer {}", self.token_for(thread))})
     }
 
     pub fn codex_config(&self, thread: &str) -> Value {
@@ -120,6 +126,23 @@ impl Endpoint {
         let tok = auth?.strip_prefix("Bearer ")?;
         self.tokens.lock().unwrap().get(tok).cloned()
     }
+}
+
+fn write_private(root: &std::path::Path, path: &std::path::Path, value: &Value) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    let failed = |e: std::io::Error| format!("Could not prepare delegation: {e}");
+    let folder = path.parent().unwrap_or(root);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder).map_err(failed)?;
+    let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::remove_file(path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| f.write_all(value.to_string().as_bytes()))
+        .map_err(failed)
 }
 
 fn claude_mcp_json(leo: Value) -> Value {
@@ -135,6 +158,8 @@ pub fn start(core: &Arc<Core>, dir: std::path::PathBuf) -> Result<(), String> {
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         if entry.path().extension().is_some_and(|kind| kind == "json") {
             let _ = std::fs::remove_file(entry.path());
+        } else if entry.path().extension().is_some_and(|kind| kind == "agy") {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
     let _ = core.mcp.set(Endpoint { port, tokens: Mutex::new(HashMap::new()), coordination: Arc::default(), dir });
@@ -564,12 +589,16 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
 
 /// `worker` threads cannot delegate, so their text leaves out the API from `delegate` through `cancel`.
 pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
-    let (option, hint) = match (settings.claude.enabled, settings.codex.enabled) {
-        (true, true) if !settings.task_routing => ("", ""),
-        (true, true) => ("; provider?: \"claude\" | \"codex\"", "Workers may retry on the other enabled provider after a usage limit."),
-        (true, false) => ("; provider?: \"claude\"", ""),
-        (false, true) => ("; provider?: \"codex\"", ""),
-        (false, false) => ("", "Delegation is disabled in settings."),
+    let names: Vec<String> = [("claude", &settings.claude), ("codex", &settings.codex), ("agy", &settings.agy)]
+        .iter()
+        .filter(|(_, prefs)| prefs.enabled)
+        .map(|(name, _)| format!("\"{name}\""))
+        .collect();
+    let (option, hint) = match names.len() {
+        0 => (String::new(), "Delegation is disabled in settings."),
+        1 => (format!("; provider?: {}", names[0]), ""),
+        _ if !settings.task_routing => (String::new(), ""),
+        _ => (format!("; provider?: {}", names.join(" | ")), "Workers may retry on another enabled provider after a usage limit."),
     };
     let (routing, tier_option) = if settings.task_routing {
         (r#"Use small only for checkable mechanical work (searches, renames, test runs).
@@ -594,7 +623,7 @@ pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
         .replace("{WORKER_CONTROL}", if worker { "" } else { WORKER_CONTROL_API })
         .replace("{WORKER_RESULT}", if worker { "" } else { WORKER_RESULT_API })
         .replace("{COMPUTER}", if settings.computer_use { COMPUTER_API } else { "" })
-        .replace("{provider_option}", option)
+        .replace("{provider_option}", &option)
         .replace("{provider_hint}", hint)
         .replace("{routing}", routing)
         .replace("{tier_option}", tier_option);
@@ -629,8 +658,8 @@ pub(crate) fn route<'a>(tier: &str, provider: Option<Provider>, codex_model: &'a
         ("large", None | Some(Provider::Claude)) => (Provider::Claude, "claude-opus-5-6", "high"),
         ("small", Some(Provider::Claude)) => (Provider::Claude, "claude-haiku-5-5", "medium"),
         ("medium", None | Some(Provider::Claude)) => (Provider::Claude, "claude-sonnet-5-6", "medium"),
-        ("small", Some(Provider::Agy)) => (Provider::Agy, "gemini-hydrogen", "low"),
-        ("medium", Some(Provider::Agy)) => (Provider::Agy, "gemini-carbon", "medium"),
+        ("small", Some(Provider::Agy)) => (Provider::Agy, "gemini-4-hydrogen", "low"),
+        ("medium", Some(Provider::Agy)) => (Provider::Agy, "gemini-helium", "medium"),
         ("large", Some(Provider::Agy)) => (Provider::Agy, "gemini-helium", "high"),
         (t, _) => return Err(format!("unknown tier {t:?}; use small, medium or large")),
     })
@@ -666,14 +695,24 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, walled: boo
         }
     };
     let (routed, _, _) = route(tier, forced, "default")?;
-    let redirect = provider
-        .filter(|p| !st.settings.prefs(*p).enabled)
-        .map(|p| format!("{} is disabled. Routed this worker to {}.", p.name(), routed.name()));
-    let agy_custom = (routed == Provider::Agy && !st.settings.agy.model.is_empty()).then(|| st.settings.agy.model.clone());
+    let redirect = provider.and_then(|p| {
+        let why = if !st.settings.prefs(p).enabled {
+            "is disabled"
+        } else if walled && p == Provider::Agy {
+            "cannot stay inside a captain's project"
+        } else {
+            return None;
+        };
+        Some(format!("{} {why}. Routed this worker to {}.", p.name(), routed.name()))
+    });
+    let agy_model = (routed == Provider::Agy).then(|| match st.settings.agy.model.as_str() {
+        "" => crate::agy::model_for(tier, &st.agy_models),
+        model => model.to_string(),
+    });
     drop(st);
     let picked = if routed == Provider::Codex { codex_tier_model(core, tier) } else { "default".into() };
     let (_, model, effort) = route(tier, Some(routed), &picked)?;
-    Ok((routed, agy_custom.unwrap_or_else(|| model.into()), effort, redirect))
+    Ok((routed, agy_model.unwrap_or_else(|| model.into()), effort, redirect))
 }
 
 /// Output of `git args` in `dir` (empty on failure), killed after GIT_TIMEOUT. Output past 64 KB is dropped.
@@ -923,7 +962,13 @@ fn pick_tier(explicit: Option<&str>, task: &str) -> (String, &'static str) {
 
 /// The provider a profile points at: named outright, else implied by its model id.
 fn profile_provider(p: &Profile) -> Option<Provider> {
-    p.provider.or_else(|| p.model.as_deref().map(|m| if m.starts_with("claude") { Provider::Claude } else { Provider::Codex }))
+    p.provider.or_else(|| {
+        p.model.as_deref().map(|m| match m {
+            m if m.starts_with("claude") => Provider::Claude,
+            m if m.starts_with("gemini") || m.starts_with("agy") => Provider::Agy,
+            _ => Provider::Codex,
+        })
+    })
 }
 
 /// Explicit delegate options win over the profile's provider and read-only flag.
@@ -1697,6 +1742,7 @@ fn run_with(
                 let provider = match v["provider"].as_str() {
                     Some("claude") => Some(Provider::Claude),
                     Some("codex") => Some(Provider::Codex),
+                    Some("agy") => Some(Provider::Agy),
                     None => None,
                     Some(p) => return Err(format!("unknown provider {p:?}").into()),
                 };
@@ -3060,6 +3106,28 @@ mod tests {
         });
         let e = run(&c, &t, "return leo.delegate({task: T})").unwrap_err();
         assert!(e.contains("crew limit is 1"), "{e}");
+    }
+
+    #[test]
+    fn antigravity_gets_leos_tools_and_can_be_delegated_to() {
+        let (c, dir) = core();
+        let lead = parent(&c, 0);
+        c.update(|st| (st.settings.task_routing, st.settings.agy.enabled) = (true, true));
+        assert!(c.mcp.set(Endpoint { port: 4, tokens: Mutex::default(), coordination: Arc::default(), dir: dir.0.join("mcp") }).is_ok());
+        let endpoint = c.mcp.get().unwrap();
+        let (folder, token) = endpoint.agy_config(&lead).unwrap();
+        assert_eq!(folder, endpoint.agy_folder(&lead));
+        let file = folder.join(".agents/mcp_config.json");
+        let config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let auth = config["mcpServers"]["leo"]["headers"]["Authorization"].as_str().unwrap();
+        assert_eq!(endpoint.thread_for(Some(auth)).as_deref(), Some(lead.as_str()));
+        assert_eq!(config["mcpServers"]["leo"]["timeoutSeconds"], 1800);
+        assert_eq!(auth, format!("Bearer {token}"));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        let code = format!("return leo.delegate({{task: '{TASK}', provider: 'agy', pack: false}})");
+        let child = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
+        assert_eq!(c.lock().thread(&child).unwrap().provider, Provider::Agy);
     }
 
     #[test]

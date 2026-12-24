@@ -46,8 +46,7 @@ impl Provider {
 /// Default Antigravity model aliases shown before `agy models` returns live entries.
 pub const AGY_MODELS: &[(&str, &str)] = &[
     ("gemini-helium", "Gemini Helium"),
-    ("gemini-carbon", "Gemini Carbon"),
-    ("gemini-hydrogen", "Gemini Hydrogen"),
+    ("gemini-4-hydrogen", "Gemini Hydrogen"),
 ];
 
 /// Claude Code models by id, with the name people know them by.
