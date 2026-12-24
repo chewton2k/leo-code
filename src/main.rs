@@ -14,6 +14,7 @@ mod mac;
 mod machine;
 mod mcp;
 mod memory;
+mod remote;
 mod gate;
 mod graph;
 mod skills;
@@ -101,6 +102,9 @@ fn main() -> eframe::Result {
             let cleanup = core.clone();
             std::thread::spawn(move || cleanup.reconcile_storage(started));
             if let Err(e) = mcp::start(&core, dir.join("mcp")) {
+                eprintln!("leo: {e}");
+            }
+            if let Err(e) = remote::start(&core) {
                 eprintln!("leo: {e}");
             }
             Ok(Box::new(ui::App::new(core, lock, restart.clone())))

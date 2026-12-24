@@ -3,7 +3,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const SETTINGS_TABS: [(&str, &str, &str, &str); 7] = [
+const SETTINGS_TABS: [(&str, &str, &str, &str); 8] = [
     (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch"),
     (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
@@ -11,9 +11,10 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 7] = [
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky reduce motion color"),
     (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone"),
+    (icon::DEVICE_MOBILE, "Phone", "tab-phone", "tailscale remote access phone pairing link token connect"),
 ];
 
-const SETTINGS_NAV: [(&str, &[usize]); 4] = [("", &[0, 5]), ("Agents", &[1, 2]), ("Code", &[6]), ("Leo Code", &[3, 4])];
+const SETTINGS_NAV: [(&str, &[usize]); 4] = [("", &[0, 5]), ("Agents", &[1, 2]), ("Code", &[6]), ("Leo Code", &[3, 7, 4])];
 
 const AGENTS_TAB: usize = 2;
 const RENAMED: &str = "renamed-profile";
@@ -648,6 +649,50 @@ impl App {
             } else if self.terminal.as_ref().is_some_and(|t| t.failed_to_start()) {
                 self.terminal = None;
             }
+        }
+    }
+
+    fn phone_page(&mut self, ui: &mut Ui) {
+        use crate::remote::Reach;
+        let saved = self.core.lock().settings.clone();
+        let mut next = saved.clone();
+        let reach = self.core.remote.get().map(|r| r.reach());
+        let status = match &reach {
+            None => "Phone access could not start. See Diagnostics under About.".to_string(),
+            Some(Reach::Off) => "Off".into(),
+            Some(Reach::NoTailscale) => "Tailscale not found. Start Tailscale on this Mac.".into(),
+            Some(Reach::Listening(addr)) => format!("Listening on {addr}"),
+            Some(Reach::Failed(why)) => why.clone(),
+        };
+        let link = self.core.remote.get().and_then(|r| r.link());
+        let (mut copy, mut renew) = (false, false);
+        section(ui, "Phone access", |ui| {
+            setting(ui, true, |ui| label_with_note(ui, "Let your phone connect over Tailscale", "Anyone on your tailnet with the pairing link can read your chats, send messages and approve commands"), |ui| {
+                switch(ui, "Let your phone connect over Tailscale", &mut next.remote);
+            });
+            setting(ui, false, |ui| label_with_note(ui, "Status", &status), |ui| {
+                let copying = ui.add_enabled(link.is_some(), egui::Button::new("Copy pairing link"));
+                self.hot.insert("phone-copy", copying.rect);
+                copy = copying.clicked();
+                renew = ui.add_enabled(self.core.remote.get().is_some(), egui::Button::new("New link")).on_hover_text("Signs out every phone paired so far").clicked();
+            });
+        });
+        if saved.autonomous {
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(RichText::new("Command approvals are set to Run freely, so agents rarely stop to ask. To approve from your phone, choose Ask first under Agents.").size(12.0).color(p().faint)).wrap());
+        }
+        if copy && let Some(link) = link {
+            ui.ctx().copy_text(link);
+            self.toast("Copied. Open it on your phone.");
+        }
+        if renew && let Some(remote) = self.core.remote.get() {
+            match remote.new_token(&self.core) {
+                Ok(()) => self.toast("New link ready. Pair your phone again."),
+                Err(why) => self.toast(format!("Could not make a new link: {why}")),
+            }
+        }
+        if next != saved {
+            self.core.save_settings(next);
         }
     }
 
@@ -1474,6 +1519,7 @@ impl App {
                         3 => self.shortcuts_page(ui),
                         5 => self.appearance_page(ui),
                         6 => self.projects_page(ui),
+                        7 => self.phone_page(ui),
                         _ => {
                 section(ui, "About", |ui| {
                     let result = match self.updates.as_ref().map(|watch| &watch.state) {
@@ -1583,6 +1629,7 @@ mod tests {
         let found = |query| (0..SETTINGS_TABS.len()).filter(|&i| tab_matches(i, query)).collect::<Vec<_>>();
         assert_eq!(found(" Theme "), [5]);
         assert_eq!(found("codex"), [1]);
+        assert_eq!(found("tailscale"), [7]);
         assert_eq!(found("").len(), SETTINGS_TABS.len());
         assert!(found("zzz").is_empty());
     }

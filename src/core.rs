@@ -501,6 +501,7 @@ pub struct Core {
     pub(crate) codex: Mutex<Option<Arc<codex::Server>>>,
     pub(crate) codex_starting: Mutex<()>,
     pub mcp: OnceLock<crate::mcp::Endpoint>,
+    pub remote: OnceLock<crate::remote::Remote>,
     focus: Mutex<Option<String>>,
     /// Thread -> the turn that is a manual compaction. Locked innermost, after `state`.
     compacting: Mutex<HashMap<String, u64>>,
@@ -596,6 +597,7 @@ impl Core {
             codex: Mutex::new(None),
             codex_starting: Mutex::new(()),
             mcp: OnceLock::new(),
+            remote: OnceLock::new(),
             focus: Mutex::new(None),
             compacting: Mutex::new(HashMap::new()),
             setting_up: Mutex::new(HashSet::new()),

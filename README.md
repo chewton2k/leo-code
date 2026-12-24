@@ -24,6 +24,36 @@ The installer checks the download and installs **Leo Code.app** in your Applicat
 
 Press **⌘K** for commands or **⌘/** for shortcuts. Closing the window keeps agents running. **⌘Q** stops them.
 
+## From your phone
+
+With [Tailscale](https://tailscale.com) on the Mac and the phone, turn on **Settings → Phone**, press **Copy pairing link** and open the link on the phone. You can read your agents, send them messages, stop them, and approve or deny commands. Approvals need **Command approvals** set to **Ask first**.
+
+It is off by default. When on, Leo listens on this Mac's Tailscale address, port 47433, and serves that page and the JSON API below. Tailscale encrypts the connection; the listener itself speaks plain HTTP.
+
+The Mac must be awake. macOS may ask you to allow incoming connections.
+
+### Who gets in
+
+- Only another device on your tailnet. Requests from this Mac are refused, so an agent running here cannot use the API.
+- Every `/api/` request needs `Authorization: Bearer <token>`. The pairing link carries the token after `#`. **New link** replaces it at once.
+- Anyone holding the link on your tailnet can read your chats, send messages and approve commands.
+
+### API
+
+| Request | Body | Result |
+| --- | --- | --- |
+| `GET /api/threads` | | `{threads: [{id, parent, project, title, provider, status}]}` |
+| `GET /api/threads/{id}?rev=…` | | `{thread, rev, items}`; `items` is null when `rev` has not changed |
+| `POST /api/threads/{id}/messages` | `{"text": "…"}` | 202; queued if the agent is busy |
+| `POST /api/threads/{id}/stop` | | 202; stops the agent and its workers |
+| `POST /api/threads/{id}/approvals/{item}` | `{"allow": true}` or `{"answers": [["…"]]}` | 202; `{"allow": false}` skips a question |
+
+An item is `{id, kind, text, detail, waiting, answer, questions}`. A waiting approval is sent whole; long text elsewhere is cut. Only the last 200 items are sent, plus anything still waiting.
+
+Errors: 400 wrong body, 401 bad token, 403 off or not a tailnet device, 404 no such thread or item, 409 already answered, 413 body over 64 KB.
+
+There is no way to create threads or projects, open a terminal or read files through this API.
+
 ## Benchmarks
 
 ### One task with one worker

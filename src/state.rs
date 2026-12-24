@@ -621,6 +621,7 @@ pub struct Settings {
     pub details_card: bool,
     pub panel_order: Vec<String>,
     pub reduce_motion: bool,
+    pub remote: bool,
     /// System notification when an agent finishes or needs you while leo is in the background.
     pub notify: bool,
     /// Keep the Mac awake while any agent works.
@@ -700,6 +701,7 @@ impl Default for Settings {
             details_card: true,
             panel_order: vec![],
             reduce_motion: false,
+            remote: false,
             notify: true,
             keep_awake: true,
             auto_update: true,

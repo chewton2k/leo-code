@@ -280,6 +280,23 @@ impl Store {
         (0..days).rev().filter_map(|d| fs::read_to_string(log_path(&self.dir, now - d * 86_400_000)).ok()).collect()
     }
 
+    pub fn read_secret(&self, name: &str) -> Option<String> {
+        fs::read_to_string(self.dir.join("mcp").join(name)).ok()
+    }
+
+    pub fn save_secret(&self, name: &str, value: &str) -> Result<(), String> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        let folder = self.dir.join("mcp");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder).map_err(|e| e.to_string())?;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        atomic_stage(&folder.join(name), |tmp| {
+            let mut staged = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp)?;
+            staged.write_all(value.as_bytes())?;
+            Ok(staged)
+        })
+        .map_err(|e| e.to_string())
+    }
+
     /// Wait until every queued write is on disk.
     pub fn flush(&self) {
         let (done, wait) = mpsc::channel();
