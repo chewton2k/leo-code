@@ -1089,6 +1089,12 @@ impl Core {
         crate::git::remove_saved_worktree(&repo, &path)
     }
 
+    fn kill_agent(&self, thread: &str) {
+        let claude = self.claude.lock().unwrap().remove(thread).map(|p| p.pid);
+        let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(thread).map(|p| p.pid);
+        claude.into_iter().chain(agy).for_each(kill_group);
+    }
+
     fn agent_pids(&self, threads: &[String]) -> Vec<u32> {
         let claude = self.claude.lock().unwrap();
         let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner());
@@ -1759,9 +1765,7 @@ impl Core {
             let Some(t) = st.thread_mut_if(thread, |t| !t.busy()) else { return };
             (t.model, t.effort, t.context_window) = (model.into(), effort.map(str::to_string), 0);
             t.items.push(Item::new(Kind::Notice, format!("Next turn uses {model} · {}", effort.unwrap_or("default effort"))));
-            if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
-                kill_group(proc.pid);
-            }
+            self.kill_agent(thread);
             self.save_thread(t);
             self.store.save_meta(st);
         });
@@ -1785,9 +1789,7 @@ impl Core {
             (t.resume_at, t.resume_text) = (None, None);
             (t.provider, t.model, t.effort, t.session) = (provider, model.into(), effort.map(str::to_string), None);
             t.items.push(Item::new(Kind::Notice, format!("Continuing with {name}")));
-            if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
-                kill_group(proc.pid);
-            }
+            self.kill_agent(thread);
             self.save_thread(t);
             self.store.save_meta(st);
             resend
@@ -2289,12 +2291,7 @@ impl Core {
                 undo.text = undo.text.replace(STILL_REMEMBERS, "");
                 undo
             }));
-            if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
-                kill_group(proc.pid);
-            }
-            if let Some(proc) = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(thread) {
-                kill_group(proc.pid);
-            }
+            self.kill_agent(thread);
             self.store.touch_attachments(&removed.attachments);
             self.save_thread(t);
             self.store.save_meta(st);
@@ -2906,9 +2903,7 @@ impl Core {
             // The failed attempt's steps and approvals are over; the retry starts its own.
             finish_thread(t);
             t.status = Status::Running;
-            if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
-                kill_group(proc.pid);
-            }
+            self.kill_agent(thread);
             let delay = RETRY_DELAYS[tries];
             let name = t.provider.short_label();
             let short = truncate(why.lines().next().unwrap_or_default(), 160).replace(". Send again to continue", "");
@@ -3067,18 +3062,13 @@ impl Core {
             self.saved.lock().unwrap().remove(thread);
             let asking = t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. }));
             finish_thread(t);
-            if t.provider == Provider::Claude
-                && matches!(end, TurnEnd::Failed(_) | TurnEnd::SendFailed(_) | TurnEnd::StopTimedOut)
-                && let Some(proc) = self.claude.lock().unwrap().remove(thread)
-            {
-                kill_group(proc.pid);
+            if matches!(end, TurnEnd::Failed(_) | TurnEnd::SendFailed(_) | TurnEnd::StopTimedOut) {
+                self.kill_agent(thread);
             }
             let rebuilding = std::mem::take(&mut t.context.rebuilding);
             let start = match end {
                 TurnEnd::Stopped(_) | TurnEnd::StopTimedOut if rebuilding > 0 && t.status == Status::Stopping => {
-                    if let Some(proc) = self.claude.lock().unwrap().remove(thread) {
-                        kill_group(proc.pid);
-                    }
+                    self.kill_agent(thread);
                     t.handoff = Some(rebuilt_context(t));
                     t.session = None;
                     t.context_tokens = 0;
@@ -3727,6 +3717,7 @@ pub fn spawn(
         match program {
             "claude" => st.settings.claude.path.clone(),
             "codex" => st.settings.codex.path.clone(),
+            "agy" => st.settings.agy.path.clone(),
             _ => String::new(),
         }
     };
@@ -3888,10 +3879,6 @@ fn finish_thread(t: &mut Thread) {
 
 pub(crate) fn unix_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
-}
-
-pub(crate) fn process_start_time(pid: u32) -> String {
-    start_time(pid)
 }
 
 fn start_time(pid: u32) -> String {
