@@ -92,6 +92,7 @@ enum Cmd {
     Details,
     Waiting,
     Agents,
+    History,
     Prompt(bool),
 }
 
@@ -116,6 +117,7 @@ impl App {
             (Cmd::Search(Mode::Files), "Add file to draft", "⌘P"),
             (Cmd::Search(Mode::Symbols), "Add symbol to draft", "⇧⌘O"),
             (Cmd::Agents, "Agents overview", "⇧⌘A"),
+            (Cmd::History, "Thread history", ""),
             (Cmd::Waiting, "Jump to thread that needs you", "⌘J"),
             (Cmd::Changes, "Toggle Changes and checkpoints", "⌘D"),
             (Cmd::CodeEditor, "Open Code editor", ""),
@@ -191,6 +193,7 @@ impl App {
             Cmd::Terminal => self.toggle_terminal(),
             Cmd::Waiting => self.jump_waiting(),
             Cmd::Agents => self.toggle_agents(),
+            Cmd::History => self.toggle_overview(true),
         }
     }
 

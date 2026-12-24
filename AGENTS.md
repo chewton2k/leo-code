@@ -37,6 +37,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/terminal.rs` | egui_term drawer |
 | `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |
 | `src/ui/sidebar.rs` | project and thread list |
+| `src/ui/history.rs` | settled and archived threads, searchable |
 | `src/ui/avatar.rs` | a project's own icon from its folder, or a lettered tile |
 | `src/ui/thread.rs` | header, transcript, approvals, child cards |
 | `src/ui/composer.rs` | composer |

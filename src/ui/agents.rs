@@ -82,7 +82,12 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
 
 impl App {
     pub(super) fn toggle_agents(&mut self) {
-        self.show_agents = !self.show_agents || self.show_settings;
+        self.toggle_overview(false);
+    }
+
+    pub(super) fn toggle_overview(&mut self, history: bool) {
+        self.show_agents = !self.show_agents || self.show_settings || self.history != history;
+        self.history = history;
         self.show_settings = false;
         if self.show_agents {
             self.core.set_focus(None);
@@ -91,6 +96,10 @@ impl App {
     }
 
     pub(super) fn agents_page(&mut self, ui: &mut Ui) {
+        if self.history {
+            self.history_page(ui);
+            return;
+        }
         let sections = agent_sections(&self.core.lock(), &self.seen_turn);
         Frame::new().inner_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
             ui.set_height(52.0);
