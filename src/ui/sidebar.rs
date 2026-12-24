@@ -6,6 +6,7 @@ const DELETE: &str = "sidebar-delete";
 const COLLAPSED: &str = "sidebar-collapsed";
 const PROJECT_RENAME: &str = "sidebar-project-rename";
 const REMOVE: &str = "sidebar-remove-project";
+const SETUP: &str = "sidebar-project-setup";
 pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
 
 type Slot = Arc<Mutex<Option<Result<(), String>>>>;
@@ -90,6 +91,30 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, text: &str, verb: &str, run:
 }
 
 impl App {
+    fn setup_modal(&mut self, ctx: &egui::Context) {
+        let id = egui::Id::new(SETUP);
+        let Some((project, mut command)) = ctx.data(|data| data.get_temp::<(String, String)>(id)) else { return };
+        let modal = egui::Modal::new(id).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label("New worktrees get your .env files, then run this command:");
+            let edit = ui.add(egui::TextEdit::singleline(&mut command).font(mono(12.5)).hint_text("npm install").desired_width(f32::INFINITY));
+            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.memory(|memory| memory.focused().is_none()) {
+                edit.request_focus();
+            }
+            ui.horizontal(|ui| (ui.button("Cancel").clicked(), ui.add(primary_button("Save")).clicked() || entered)).inner
+        });
+        let (cancel, save) = modal.inner;
+        if save {
+            self.core.set_project_setup(&project, &command);
+        }
+        if save || cancel || modal.should_close() {
+            ctx.data_mut(|data| data.remove::<(String, String)>(id));
+        } else {
+            ctx.data_mut(|data| data.insert_temp(id, (project, command)));
+        }
+    }
+
     /// Drop a selection that a delete just removed.
     fn forget(&mut self, project: Option<&str>) {
         if self.thread.as_ref().is_some_and(|selected| self.core.lock().thread(selected).is_none()) {
@@ -136,6 +161,7 @@ impl App {
                 || data.get_temp::<String>(egui::Id::new(REMOVE)).is_some()
                 || data.get_temp::<(String, String)>(egui::Id::new(RENAME)).is_some()
                 || data.get_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
+                || data.get_temp::<(String, String)>(egui::Id::new(SETUP)).is_some()
                 || data.get_temp::<String>(egui::Id::new(FILTER)).is_some_and(|filter| !filter.is_empty())
         }) || ctx.memory(|memory| memory.has_focus(egui::Id::new(FILTER_EDIT)))
     }
@@ -257,6 +283,7 @@ impl App {
                         || ui.data_mut(|data| {
                             data.remove_temp::<(String, String)>(rename_id).is_some()
                                 || data.remove_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
+                                || data.remove_temp::<(String, String)>(egui::Id::new(SETUP)).is_some()
                         });
                     if !handled {
                         filter.clear();
@@ -344,6 +371,7 @@ impl App {
                         self.forget(None);
                     }
                 }
+                self.setup_modal(ui.ctx());
                 let remove_id = egui::Id::new(REMOVE);
                 if let Some(id) = ui.data(|data| data.get_temp::<String>(remove_id)) {
                     if let Some(proj) = projects.iter().find(|proj| proj.id == id) {
@@ -482,6 +510,10 @@ impl App {
                 menu_rows(ui);
                 if ui.button("Rename").clicked() {
                     rename = true;
+                    ui.close();
+                }
+                if ui.button("Worktree setup…").clicked() {
+                    ui.data_mut(|data| data.insert_temp(egui::Id::new(SETUP), (proj.id.clone(), proj.setup.clone())));
                     ui.close();
                 }
                 if ui.button(if proj.archived { "Reopen project" } else { "Close project" }).clicked() {
@@ -821,7 +853,7 @@ mod tests {
         ];
         let threads = threads.each_ref();
         assert_eq!(matching_threads(&threads, &[], "bUiLd"), HashSet::from(["root", "worker", "nested"]));
-        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false };
+        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new() };
         assert_eq!(matching_threads(&threads, &[project], "acm").len(), 4);
     }
 }

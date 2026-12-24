@@ -350,6 +350,53 @@ pub fn add_worktree(repo: &str, name: &str) -> Result<(String, String), String> 
     Ok((path, branch))
 }
 
+/// Marks, inside a worktree's Git folder, that it has its local files and setup.
+pub(crate) const SET_UP: &str = "leo-setup";
+
+/// Copy the local files a fresh worktree lacks: ignored `.env` files, or the ignored files `.worktreeinclude` lists.
+pub(crate) fn copy_ignored(repo: &str, worktree: &str) -> Result<(), String> {
+    let list = |cwd: &Path, args: &[&str]| -> Result<Vec<String>, String> {
+        let cwd = cwd.to_str().ok_or("folder name is not UTF-8")?;
+        let out = git_timed(cwd, &[&["ls-files", "--others", "-z"][..], args].concat(), READ_TIMEOUT)?;
+        Ok(out.split_terminator('\0').map(str::to_string).collect())
+    };
+    let source = Path::new(repo);
+    let ignored = list(source, &["--ignored", "--exclude-standard", "--directory"])?;
+    let wanted: Vec<String> = if source.join(".worktreeinclude").is_file() {
+        list(source, &["--ignored", "--exclude-from=.worktreeinclude"])?
+            .into_iter()
+            .filter(|path| ignored.iter().any(|i| path == i || (i.ends_with('/') && path.starts_with(i.as_str()))))
+            .collect()
+    } else {
+        ignored.into_iter().filter(|path| path.rsplit('/').next().is_some_and(|name| name == ".env" || name.starts_with(".env."))).collect()
+    };
+    let root = Path::new(worktree).canonicalize().map_err(|e| format!("worktree path: {e}"))?;
+    let prefix = git(repo, &["rev-parse", "--show-prefix"])?;
+    let target = root.join(prefix.trim_end_matches('\n'));
+    let (mut copied, mut failed) = (Vec::new(), None);
+    for path in wanted.iter().filter(|path| !path.starts_with(".leo/")) {
+        let (from, to) = (source.join(path), target.join(path));
+        // A symlinked folder in the worktree must not lead the copy outside it.
+        let inside = to.ancestors().skip(1).find(|a| a.symlink_metadata().is_ok())
+            .is_some_and(|a| a.canonicalize().is_ok_and(|a| a.starts_with(&root)));
+        if !inside || !from.is_file() || to.symlink_metadata().is_ok() {
+            continue;
+        }
+        match to.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::copy(&from, &to)) {
+            Ok(_) => copied.push(path.clone()),
+            Err(e) => failed = Some(format!("{path}: {e}")),
+        }
+    }
+    // The worktree's own commit may not ignore a file the project folder does; Git must never pick one up.
+    if !copied.is_empty() {
+        let seen = list(&target, &["--exclude-standard"]).unwrap_or_else(|_| copied.clone());
+        for path in copied.iter().filter(|path| seen.contains(path)) {
+            let _ = std::fs::remove_file(target.join(path));
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
 pub fn remove_worktree(repo: &str, path: &str) -> Result<(), String> {
     git(repo, &["worktree", "remove", "--force", "--", path]).map(drop)
 }
@@ -436,8 +483,10 @@ pub(crate) fn clear_build_files(repo: &str, path: &str) {
             && read(&["check-ignore", "--", &format!("{name}/")]).is_ok()
             && contains_git_dir(&folder).is_ok_and(|found| !found)
             && read(&["ls-files", "--cached", "--others", "--exclude-standard", "--", name]).is_ok_and(|out| out.is_empty())
+            && std::fs::remove_dir_all(folder).is_ok()
         {
-            let _ = std::fs::remove_dir_all(folder);
+            // Setup may have installed what was just removed, so the next turn runs it again.
+            let _ = std::fs::remove_file(dir.join(SET_UP));
         }
     }
 }
@@ -1071,6 +1120,44 @@ mod tests {
         git(Path::new(&tree).join("nested").to_str().unwrap(), &["init", "-q", "--template="]).unwrap();
         std::fs::write(Path::new(&tree).join("nested/f"), "x").unwrap();
         assert!(commit_worktree(root, &tree).unwrap_err().contains("another repository"));
+    }
+
+    #[test]
+    fn a_new_worktree_gets_ignored_env_files_or_what_worktreeinclude_lists() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let root = dir.to_str().unwrap();
+        let write = |name: &str, text: &str| {
+            std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(name), text).unwrap();
+        };
+        write(".gitignore", ".env*\n!.env.example\nlocal/\nnode_modules/\n");
+        write(".env.example", "tracked");
+        write("app/main.txt", "x");
+        git(root, &["add", "."]).unwrap();
+        git(root, &["commit", "-qm", "init"]).unwrap();
+        write(".env", "secret");
+        write("app/.env.local", "nested");
+        write("local/dev.json", "{}");
+        write("node_modules/pkg/.env", "dependency");
+
+        let (tree, _) = add_worktree(root, "fox-1").unwrap();
+        let read = |tree: &str, name: &str| std::fs::read_to_string(Path::new(tree).join(name)).ok();
+        std::fs::write(Path::new(&tree).join(".env"), "kept").unwrap();
+        copy_ignored(root, &tree).unwrap();
+        assert_eq!(read(&tree, ".env").as_deref(), Some("kept"));
+        assert_eq!(read(&tree, "app/.env.local").as_deref(), Some("nested"));
+        assert_eq!(read(&tree, "local/dev.json"), None);
+        assert_eq!(read(&tree, "node_modules/pkg/.env"), None);
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 0)));
+
+        write(".worktreeinclude", "local/\napp/main.txt\n");
+        let (listed, _) = add_worktree(root, "owl-2").unwrap();
+        copy_ignored(root, &listed).unwrap();
+        assert_eq!(read(&listed, "local/dev.json").as_deref(), Some("{}"));
+        assert_eq!(read(&listed, ".env"), None);
+        assert_eq!(read(&listed, "app/main.txt").as_deref(), Some("x"));
+        assert_eq!(worktree_counts(root, &listed), Ok((0, 0)));
     }
 
     #[test]
