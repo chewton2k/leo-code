@@ -1714,10 +1714,11 @@ impl App {
             let branch = branch.map(|name| format!("leo/{}", name.to_string_lossy()));
             let (added, removed) = (files.iter().map(|f| f.added).sum::<usize>(), files.iter().map(|f| f.removed).sum::<usize>());
             let count = files.len();
-            let counts = format!("{count} file{} · +{added} −{removed}", if count == 1 { "" } else { "s" });
+            let counts = format!("{count} file{} ·", if count == 1 { "" } else { "s" });
             Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(tag(&counts));
+                    ui.label(line_counts(added, removed));
                     if let Some(name) = &branch {
                         ui.add(egui::Label::new(tag(name)).truncate());
                     }
@@ -1806,10 +1807,10 @@ impl App {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if f.removed > 0 {
-                                ui.label(tag(&format!("−{}", f.removed)));
+                                ui.label(tag(&format!("−{}", f.removed)).color(p().bad));
                             }
                             if f.added > 0 {
-                                ui.label(tag(&format!("+{}", f.added)));
+                                ui.label(tag(&format!("+{}", f.added)).color(p().good));
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 let color = match f.status {

@@ -397,11 +397,11 @@ impl App {
                     }
                     let counts = match &self.changes {
                         Some(Ok(c)) if self.show_changes && !c.files.is_empty() => {
-                            format!("+{} −{}", c.files.iter().map(|f| f.added).sum::<usize>(), c.files.iter().map(|f| f.removed).sum::<usize>())
+                            line_counts(c.files.iter().map(|f| f.added).sum(), c.files.iter().map(|f| f.removed).sum()).into()
                         }
-                        _ => String::new(),
+                        _ => egui::WidgetText::default(),
                     };
-                    if toggle_button(ui, icon::GIT_DIFF, "Changes", &counts, self.show_changes && self.editor.tab == super::changes::RightTab::Changes).clicked() {
+                    if toggle_button(ui, icon::GIT_DIFF, "Changes", counts, self.show_changes && self.editor.tab == super::changes::RightTab::Changes).clicked() {
                         self.toggle_changes();
                     }
                     if let Some(t) = t.filter(|t| t.loaded) {
@@ -568,7 +568,7 @@ impl App {
         let attention = agents.iter().skip(1).any(|a| a.status == Status::WaitingApproval);
         let count = agents.len() - 1;
         let label = format!("Agents {count}");
-        let mut btn = toggle_button(ui, icon::ROBOT, &label, &count.to_string(), open);
+        let mut btn = toggle_button(ui, icon::ROBOT, &label, count.to_string(), open);
         if attention && !open {
             btn = btn.on_hover_text("An agent needs your approval");
         }
