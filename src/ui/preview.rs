@@ -184,7 +184,7 @@ fn covered(ctx: &egui::Context, spot: egui::Rect) -> bool {
 
 impl App {
     pub(super) fn preview_content(&mut self, ui: &mut Ui) {
-        let folder = self.focused.as_ref().and_then(|(_, thread)| thread.cwd.as_deref()).map(PathBuf::from);
+        let folder = self.git_dir().map(PathBuf::from);
         self.preview.content(ui, folder.as_deref());
     }
 

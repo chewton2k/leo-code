@@ -3,7 +3,7 @@
 //! model/quota discovery via `agy models` and `agy usage`.
 
 use crate::core::{Core, TurnEnd, kill_group, kill_group_and_wait};
-use crate::state::{Item, Kind, Question, Settings, Thread, thread_dir, truncate};
+use crate::state::{Item, Kind, Provider, Question, Settings, Status, Thread, thread_dir, truncate};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -20,6 +20,7 @@ pub struct AgyProc {
     last_used: Arc<Mutex<Instant>>,
     turn: Arc<Mutex<u64>>,
     streaming: Arc<Mutex<Option<(String, String)>>>,
+    launched: Vec<String>,
 }
 
 impl AgyProc {
@@ -56,6 +57,12 @@ pub fn args(t: &Thread, settings: &Settings, leo: Option<&Path>, rules: &Value) 
     }
     out.extend(["--settings".into(), rules.to_string()]);
     out
+}
+
+fn launch_key(t: &Thread, settings: &Settings, rules: &Value, dir: &str) -> Vec<String> {
+    let mut key = args(&Thread { session: None, ..t.summary() }, settings, None, rules);
+    key.push(dir.into());
+    key
 }
 
 pub(crate) fn family(model: &str) -> &str {
@@ -323,19 +330,25 @@ pub fn load_models(core: &Arc<Core>) {
 }
 
 fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>, String> {
-    if let Some(p) = core.agy.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned() {
-        *p.turn.lock().unwrap_or_else(|e| e.into_inner()) = turn;
-        return Ok(Some(p));
-    }
     let (thread, settings, cwd) = {
         let st = core.lock();
-        let Some(t) = st.thread(id) else { return Ok(None) };
-        (t.clone(), st.settings.clone(), thread_dir(&st, t))
+        let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
+        (t.summary(), st.settings.clone(), thread_dir(&st, t))
     };
     let dir = if Path::new(&cwd).is_dir() { cwd } else { std::env::var("HOME").unwrap_or_else(|_| "/".into()) };
-    let (folder, token) = core.mcp.get().map(|endpoint| endpoint.agy_config(id)).transpose()?.unzip();
     let saved = std::env::var_os("HOME").and_then(|home| std::fs::read_to_string(Path::new(&home).join(".gemini/antigravity-cli/settings.json")).ok());
     let rules = session_rules(saved.as_deref(), &thread);
+    let launched = launch_key(&thread, &settings, &rules, &dir);
+    let running = core.agy.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
+    if let Some(p) = running {
+        if p.launched == launched {
+            *p.turn.lock().unwrap_or_else(|e| e.into_inner()) = turn;
+            return Ok(Some(p));
+        }
+        core.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        kill_group(p.pid);
+    }
+    let (folder, token) = core.mcp.get().map(|endpoint| endpoint.agy_config(id)).transpose()?.unzip();
     let (mut child, stderr) = crate::core::spawn(core, "agy", &args(&thread, &settings, folder.as_deref(), &rules), &dir, &[])?;
     let pid = child.id();
     let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("agy stdin missing")?));
@@ -346,6 +359,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
         last_used: Arc::new(Mutex::new(Instant::now())),
         turn: Arc::new(Mutex::new(turn)),
         streaming: Arc::new(Mutex::new(None)),
+        launched,
     });
     core.agy.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), proc.clone());
 
@@ -455,7 +469,8 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
         }
         kill_group_and_wait(&mut child);
         core_out.update(|st| st.procs.retain(|(p, _)| *p != pid));
-        if let Some((endpoint, token)) = core_out.mcp.get().zip(token.as_deref()) {
+        let still_agy = core_out.lock().thread(&tid).is_none_or(|t| t.provider == Provider::Agy);
+        if still_agy && let Some((endpoint, token)) = core_out.mcp.get().zip(token.as_deref()) {
             endpoint.forget(token);
         }
         let cur_turn = *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner());
@@ -478,7 +493,14 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
     *p.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     let folder = core.mcp.get().map(|endpoint| endpoint.agy_folder(id));
     let text = with_images(text, folder.as_deref(), images);
-    p.write(&user_line(&text))
+    let stopped = || core.lock().thread(id).is_none_or(|t| t.turn == turn && matches!(t.status, Status::Stopping | Status::Cancelled));
+    if !stopped() {
+        p.write(&user_line(&text))?;
+    }
+    if stopped() {
+        interrupt(core, id, turn);
+    }
+    Ok(())
 }
 
 fn user_line(text: &str) -> Value {
@@ -540,6 +562,51 @@ mod tests {
     use super::*;
 
     use crate::state::{Provider, Status};
+    #[test]
+    fn a_turn_stopped_before_its_message_is_sent_never_reaches_agy() {
+        use std::os::unix::process::CommandExt;
+        let dir = crate::core::tests::TestDir::new();
+        let (core, id) = crate::core::tests::thread(&dir);
+        core.update(|st| {
+            let t = st.thread_mut(&id).unwrap();
+            (t.provider, t.status, t.turn) = (Provider::Agy, Status::Stopping, 1);
+        });
+        let launched = {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            let saved = std::env::var_os("HOME").and_then(|home| std::fs::read_to_string(Path::new(&home).join(".gemini/antigravity-cli/settings.json")).ok());
+            launch_key(t, &st.settings, &session_rules(saved.as_deref(), t), &thread_dir(&st, t))
+        };
+        let mut child = Command::new("cat").process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let proc = AgyProc {
+            pid: child.id(),
+            stdin: Arc::new(Mutex::new(child.stdin.take().unwrap())),
+            last_used: Arc::new(Mutex::new(Instant::now())),
+            turn: Arc::new(Mutex::new(1)),
+            streaming: Arc::new(Mutex::new(None)),
+            launched,
+        };
+        core.agy.lock().unwrap().insert(id.clone(), Arc::new(proc));
+        send(&core, &id, 1, "edit everything", &[]).unwrap();
+        assert!(core.agy.lock().unwrap().is_empty());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+
+    #[test]
+    fn a_change_of_permissions_needs_a_new_process_but_a_new_session_does_not() {
+        let dir = crate::core::tests::TestDir::new();
+        let (core, id) = crate::core::tests::thread(&dir);
+        let mut t = core.lock().thread(&id).unwrap().summary();
+        let settings = Settings { autonomous: true, ..Settings::default() };
+        let key = |t: &Thread| launch_key(t, &settings, &session_rules(None, t), "/tmp");
+        let before = key(&t);
+        t.session = Some("conv-1".into());
+        assert_eq!(key(&t), before);
+        t.ask_push = true;
+        assert_ne!(key(&t), before);
+    }
+
     #[test]
     fn args_include_model_effort_mode_and_resume() {
         let mut t = Thread {
@@ -696,6 +763,7 @@ mod tests {
             last_used: Arc::new(Mutex::new(Instant::now())),
             turn: Default::default(),
             streaming: Default::default(),
+            launched: vec![],
         };
         core.agy.lock().unwrap().insert(id.clone(), Arc::new(proc));
         core.rewind(&id, &item).unwrap();
