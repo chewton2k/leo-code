@@ -665,6 +665,7 @@ mod tests {
         let core = dir.core();
         let id = fake_agy(&core, &dir, r#"read line
 head -c 300000 /dev/zero | tr '\0' x >&2
+echo >&2
 echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"one"}}}'
 echo '{"type":"result","result":"one"}'
 read line
