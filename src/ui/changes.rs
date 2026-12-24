@@ -1628,6 +1628,10 @@ impl App {
     }
 
     fn launcher(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical().id_salt("launcher").auto_shrink([false, true]).show(ui, |ui| self.launcher_rows(ui));
+    }
+
+    fn launcher_rows(&mut self, ui: &mut Ui) {
         ui.add_space((ui.available_height() * 0.25).max(24.0));
         ui.vertical_centered(|ui| ui.label(RichText::new("Open a view").font(medium(14.0)).color(p().text)));
         ui.add_space(12.0);

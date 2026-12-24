@@ -223,6 +223,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         (t.summary(), cwd, st.settings.clone(), walls)
     };
     core.kill_agent(id);
+    core.edit(id, Thread::stop_helpers);
     // Every thread gets leo's tools: workers for leo.context, leads also to delegate.
     let cfg = match core.mcp.get() {
         Some(m) => Some(m.claude_config_file(id)?),
@@ -944,7 +945,7 @@ fn helper_events(v: &Value) -> Option<Ev> {
                 let helper = Helper {
                     id: format!("{task}/{}", a["index"].as_u64()?),
                     parent: Some(task.into()),
-                    name: text(&a["label"]),
+                    name: a["label"].as_str().filter(|l| !l.is_empty()).unwrap_or("Agent").into(),
                     model: text(&a["model"]),
                     tokens: a["tokens"].as_u64().unwrap_or_default(),
                     millis: a["durationMs"].as_u64().unwrap_or_default(),
@@ -970,7 +971,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
     let mut evs: Vec<Ev> = helper_events(v).into_iter().chain(turn_events(v)).collect();
     // A sub-agent's words and context size are its own, not this thread's.
     if v["parent_tool_use_id"].is_string() {
-        evs.retain(|ev| matches!(ev, Ev::Preparing { .. } | Ev::ToolUse { .. } | Ev::ToolResult { .. } | Ev::Permission { .. }));
+        evs.retain(|ev| !matches!(ev, Ev::Text(_) | Ev::TextDelta(_) | Ev::Thinking(_) | Ev::ThinkingDelta(_) | Ev::ContextTokens(_) | Ev::Plan(_) | Ev::PlanAdd(_) | Ev::PlanSet(..)));
     }
     evs
 }

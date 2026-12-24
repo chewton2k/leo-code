@@ -471,7 +471,7 @@ pub struct Thread {
     pub touched: Option<std::time::Instant>,
 }
 
-const HELPERS_KEPT: usize = 100;
+const HELPERS_KEPT: usize = 200;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HelperStatus {
@@ -501,10 +501,18 @@ pub struct Helper {
 }
 
 impl Thread {
-    pub fn see_helper(&mut self, mut seen: Helper, status: Option<HelperStatus>) {
-        seen.name = seen.name.lines().next().unwrap_or_default().chars().take(120).collect();
+    /// Returns whether an agent just ended, which is when it is worth saving.
+    pub fn see_helper(&mut self, mut seen: Helper, mut status: Option<HelperStatus>) -> bool {
+        use HelperStatus::{Running, Stopped};
+        seen.name = seen.name.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().chars().take(120).collect();
         seen.report = seen.report.chars().take(600).collect();
         let id = seen.id.clone();
+        let parent_ended = seen.parent.as_ref().and_then(|p| self.helpers.iter().find(|h| h.id == *p)).map(|h| h.status).filter(|s| *s != Running);
+        // A workflow that ended still lists the agents it never finished.
+        if status == Some(Running) && parent_ended.is_some() {
+            status = parent_ended;
+        }
+        let ended;
         if let Some(helper) = self.helpers.iter_mut().find(|h| h.id == id) {
             if !seen.name.is_empty() {
                 helper.name = seen.name;
@@ -517,20 +525,35 @@ impl Thread {
             }
             helper.tokens = helper.tokens.max(seen.tokens);
             helper.millis = helper.millis.max(seen.millis);
-            helper.status = status.unwrap_or(helper.status);
+            // Closing an agent that already finished keeps how it finished.
+            let next = match status {
+                Some(Stopped) if helper.status != Running => helper.status,
+                other => other.unwrap_or(helper.status),
+            };
+            ended = helper.status == Running && next != Running;
+            helper.status = next;
         } else if !seen.name.is_empty() {
             if self.helpers.len() >= HELPERS_KEPT {
-                let oldest = self.helpers.iter().position(|h| h.status != HelperStatus::Running).unwrap_or(0);
-                self.helpers.remove(oldest);
+                let done = self.helpers.iter().find(|h| h.parent.is_none() && h.status != Running && Some(&h.id) != seen.parent.as_ref());
+                let Some(old) = done.map(|h| h.id.clone()) else { return false };
+                self.helpers.retain(|h| h.id != old && h.parent.as_ref() != Some(&old));
             }
             seen.status = status.unwrap_or_default();
+            ended = seen.status != Running;
             self.helpers.push(seen);
+        } else {
+            return false;
         }
-        if let Some(ended) = status.filter(|s| *s != HelperStatus::Running) {
-            for child in self.helpers.iter_mut().filter(|h| h.parent.as_deref() == Some(id.as_str()) && h.status == HelperStatus::Running) {
-                child.status = ended;
+        if let Some(end) = status.filter(|s| *s != Running) {
+            for child in self.helpers.iter_mut().filter(|h| h.parent.as_deref() == Some(id.as_str()) && h.status == Running) {
+                child.status = end;
             }
         }
+        ended
+    }
+
+    pub fn has_running_helpers(&self) -> bool {
+        self.helpers.iter().any(|h| h.status == HelperStatus::Running)
     }
 
     pub fn stop_helpers(&mut self) {
@@ -644,7 +667,7 @@ impl Thread {
             recall: None,
             pair: self.pair.clone(),
             harness: self.harness.clone(),
-            helpers: self.helpers.clone(),
+            helpers: Vec::new(),
             rev: self.rev,
             items: Vec::new(),
             loaded: self.loaded,
@@ -1112,6 +1135,14 @@ mod tests {
         t.stop_helpers();
         let seen: Vec<_> = t.helpers.iter().map(|h| (h.name.as_str(), h.status)).collect();
         assert_eq!(seen, [("review", HelperStatus::Failed), ("first", HelperStatus::Failed), ("second", HelperStatus::Stopped)]);
+        t.see_helper(helper("flow/2", "late", Some("flow")), Some(HelperStatus::Running));
+        t.see_helper(helper("flow/1", "", Some("flow")), Some(HelperStatus::Stopped));
+        assert_eq!((t.helpers[3].status, t.helpers[1].status), (HelperStatus::Failed, HelperStatus::Failed));
+        for n in 0..super::HELPERS_KEPT {
+            t.see_helper(helper(&format!("n{n}"), "more", None), Some(HelperStatus::Running));
+        }
+        assert_eq!(t.helpers.len(), super::HELPERS_KEPT);
+        assert!(t.helpers.iter().all(|h| h.status == HelperStatus::Running), "finished groups make room first");
     }
 
     #[test]

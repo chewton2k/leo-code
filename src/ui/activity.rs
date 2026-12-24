@@ -4,10 +4,7 @@ use crate::state::{Helper, HelperStatus};
 const ENTRY: f32 = 42.0;
 
 #[derive(Default)]
-pub(super) struct Pulls {
-    seen: Vec<(String, u64, bool)>,
-    links: Vec<String>,
-}
+pub(super) struct Pulls(HashMap<String, (u64, Vec<String>)>);
 
 fn pr_links(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split("https://github.com/").skip(1).filter_map(|rest| {
@@ -19,12 +16,13 @@ fn pr_links(text: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-fn thread_links(threads: &[&[Item]]) -> Vec<String> {
+fn thread_links(items: &[Item]) -> Vec<String> {
     let mut links: Vec<String> = vec![];
-    for item in threads.iter().flat_map(|items| items.iter()) {
+    for item in items {
         let text = match item.kind {
             Kind::Assistant | Kind::User => &item.text,
-            Kind::Tool if item.text.contains("gh pr create") => &item.detail,
+            // The row shows only a command's first line; the detail holds all of it.
+            Kind::Tool if item.text.contains("gh pr create") || item.detail.contains("gh pr create") => &item.detail,
             _ => continue,
         };
         for link in pr_links(text) {
@@ -111,7 +109,7 @@ impl App {
         }
         let mut ids = st.descendants(&root);
         ids.insert(0, root);
-        ids.iter().filter_map(|id| st.thread(id)).map(Thread::list_entry).collect()
+        ids.iter().filter_map(|id| st.thread(id)).map(|t| Thread { helpers: t.helpers.clone(), ..t.list_entry() }).collect()
     }
 
     pub(super) fn agents_content(&mut self, ui: &mut Ui) {
@@ -161,21 +159,27 @@ impl App {
         let ctx = ui.ctx().clone();
         self.poll_side(&ctx);
         let family = self.family();
+        let mut links: Vec<String> = vec![];
+        let mut loading = false;
         for t in &family {
-            self.load_transcript(&ctx, &t.id);
-        }
-        {
-            let st = self.core.lock();
-            let threads: Vec<&Thread> = family.iter().filter_map(|t| st.thread(&t.id)).collect();
-            let seen: Vec<_> = threads.iter().map(|t| (t.id.clone(), t.rev, t.loaded)).collect();
-            if self.pulls.seen != seen {
-                self.pulls.links = thread_links(&threads.iter().map(|t| t.items.as_slice()).collect::<Vec<_>>());
-                self.pulls.seen = seen;
+            let scanned = self.pulls.0.get(&t.id).map(|found| found.0);
+            if let Some(t) = self.core.lock().thread(&t.id).filter(|t| t.loaded && scanned != Some(t.rev)) {
+                self.pulls.0.insert(t.id.clone(), (t.rev, thread_links(&t.items)));
+            }
+            match self.pulls.0.get(&t.id) {
+                Some((_, found)) => {
+                    let new: Vec<String> = found.iter().filter(|l| !links.contains(l)).cloned().collect();
+                    links.extend(new);
+                }
+                None => {
+                    loading = true;
+                    self.load_transcript(&ctx, &t.id);
+                }
             }
         }
         let branch = self.branch_pr();
-        let links: Vec<String> = self.pulls.links.iter().filter(|l| branch.as_ref().is_none_or(|pr| pr.url != **l)).cloned().collect();
-        if branch.is_none() && links.is_empty() {
+        links.retain(|l| branch.as_ref().is_none_or(|pr| pr.url != *l));
+        if branch.is_none() && links.is_empty() && !loading {
             return empty(ui, "No pull requests yet", "Ones opened or mentioned in this thread show here.");
         }
         egui::ScrollArea::vertical().id_salt("pulls-panel").auto_shrink([false, true]).show(ui, |ui| {
@@ -219,16 +223,21 @@ impl App {
             if !others.is_empty() {
                 heading(ui, "Other agents in this task");
                 for t in &others {
-                    super::thread::usage_row(ui, &t.title.chars().take(24).collect::<String>(), &compact(total(&t.usage)));
+                    let mut title: String = t.title.chars().take(24).collect();
+                    if title.len() < t.title.len() {
+                        title.push('…');
+                    }
+                    super::thread::usage_row(ui, &title, &compact(total(&t.usage)));
                 }
             }
             let helpers: u64 = family.iter().flat_map(|t| &t.helpers).filter(|h| h.parent.is_none()).map(|h| h.tokens).sum();
-            if helpers > 0 {
+            if family.iter().any(|t| !t.helpers.is_empty()) {
                 heading(ui, "Sub-agents");
-                super::thread::usage_row(ui, "Tokens", &compact(helpers));
+                let value = if helpers > 0 { compact(helpers) } else { "not reported".into() };
+                super::thread::usage_row(ui, "Tokens", &value);
             }
             if !others.is_empty() {
-                heading(ui, "All threads together");
+                heading(ui, "All threads, without sub-agents");
                 super::thread::usage_row(ui, "Tokens", &compact(family.iter().map(|t| total(&t.usage)).sum()));
             }
         });
@@ -247,7 +256,7 @@ mod tests {
             item
         };
         let items = [
-            item(Kind::Tool, "$ gh pr create --fill", "https://github.com/o/r/pull/1\nexit 0"),
+            item(Kind::Tool, "Bash git push", "git push\ngh pr create --fill\nhttps://github.com/o/r/pull/1"),
             item(Kind::Tool, "$ cat notes", "https://github.com/o/r/pull/9"),
             item(Kind::User, "see https://github.com/o/r/pull/8", ""),
             item(Kind::Notice, "https://github.com/o/r/pull/7", ""),
@@ -255,7 +264,7 @@ mod tests {
             item(Kind::Assistant, "Merged https://github.com/o/r/pull/1.", ""),
         ];
         let expected: Vec<String> = [1, 2, 8].map(|n| format!("https://github.com/o/r/pull/{n}")).into();
-        assert_eq!(thread_links(&[&items]), expected);
+        assert_eq!(thread_links(&items), expected);
     }
 
     #[test]

@@ -121,7 +121,7 @@ impl Core {
             let unattended = thread.is_some_and(|t| {
                 t.is_worker() && t.session.is_some() && t.status == Status::Idle && focus.as_deref() != Some(id.as_str())
             });
-            if proc.can_reap(limit, unattended, thread.is_some_and(Thread::busy)) {
+            if !thread.is_some_and(Thread::has_running_helpers) && proc.can_reap(limit, unattended, thread.is_some_and(Thread::busy)) {
                 kill_group(proc.pid);
                 return false;
             }

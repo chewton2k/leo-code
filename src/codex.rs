@@ -990,12 +990,13 @@ fn helpers(item: &Value) -> Vec<Ev> {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
     let seen: Vec<(Helper, Option<HelperStatus>)> = if item["type"] == "subAgentActivity" {
         let status = match item["kind"].as_str() {
-            Some("completed") => HelperStatus::Done,
-            Some("interrupted") => HelperStatus::Stopped,
-            _ => HelperStatus::Running,
+            Some("started") => Some(HelperStatus::Running),
+            Some("completed") => Some(HelperStatus::Done),
+            Some("interrupted") => Some(HelperStatus::Stopped),
+            _ => None,
         };
         let helper = item["agentThreadId"].as_str().map(|id| Helper { id: id.into(), name: text(&item["agentPath"]), model: text(&item["model"]), ..Default::default() });
-        helper.map(|h| (h, Some(status))).into_iter().collect()
+        helper.map(|h| (h, status)).into_iter().collect()
     } else {
         let spawned = item["tool"] == "spawnAgent";
         let states = item["agentsStates"].as_object();
@@ -1009,13 +1010,13 @@ fn helpers(item: &Value) -> Vec<Ev> {
                 let status = match state.and_then(|s| s["status"].as_str()) {
                     Some("pendingInit" | "running") => Some(HelperStatus::Running),
                     Some("completed") => Some(HelperStatus::Done),
-                    Some("errored" | "notFound") => Some(HelperStatus::Failed),
-                    Some("interrupted") => Some(HelperStatus::Stopped),
+                    Some("errored") => Some(HelperStatus::Failed),
+                    Some("interrupted" | "shutdown" | "notFound") => Some(HelperStatus::Stopped),
                     _ => None,
                 };
                 let helper = Helper {
                     id: id.into(),
-                    name: if spawned { text(&item["prompt"]) } else { String::new() },
+                    name: if spawned { item["prompt"].as_str().filter(|p| !p.trim().is_empty()).unwrap_or("Agent").into() } else { String::new() },
                     model: if spawned { text(&item["model"]) } else { String::new() },
                     report: state.map(|s| text(&s["message"])).unwrap_or_default(),
                     ..Default::default()
@@ -1295,11 +1296,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             return;
         }
         Ev::TurnDone { status, error, final_text } => {
-            core.edit_turn(id, number, |t| {
-                t.usage.turns = t.usage.turns.saturating_add(1);
-                // Updates from collaborators are only routed while the turn runs.
-                t.stop_helpers();
-            });
+            core.edit_turn(id, number, |t| t.usage.turns = t.usage.turns.saturating_add(1));
             let (owner, thread) = (core.clone(), id.to_string());
             std::thread::spawn(move || refresh_shells(&owner, &thread));
             let end = match status.as_str() {

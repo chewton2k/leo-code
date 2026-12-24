@@ -694,10 +694,15 @@ impl Core {
     }
 
     pub(crate) fn see_helpers(&self, thread: &str, seen: Vec<(Helper, Option<HelperStatus>)>) {
-        let ended = seen.iter().any(|(_, status)| status.is_some_and(|s| s != HelperStatus::Running));
+        // Background shells end with the same event; skip those so nothing is redrawn or saved.
+        let known = self.lock().thread(thread).is_some_and(|t| seen.iter().any(|(new, _)| !new.name.is_empty() || t.helpers.iter().any(|h| h.id == new.id)));
+        if !known {
+            return;
+        }
+        let mut ended = false;
         self.edit(thread, |t| {
             for (helper, status) in seen {
-                t.see_helper(helper, status);
+                ended |= t.see_helper(helper, status);
             }
         });
         if ended {

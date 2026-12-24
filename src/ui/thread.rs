@@ -70,6 +70,9 @@ impl App {
     }
 
     pub(super) fn load_transcript(&mut self, ctx: &egui::Context, id: &str) {
+        if self.transcript_loads.get(id).is_some_and(|slot| slot.lock().unwrap().is_some()) {
+            self.transcript_loads.remove(id);
+        }
         if self.transcript_unloaded(id) && !self.transcript_loads.contains_key(id) {
             let core = self.core.clone();
             let thread = id.to_owned();
