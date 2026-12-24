@@ -28,6 +28,8 @@ Press **⌘K** for commands or **⌘/** for shortcuts. Closing the window keeps 
 
 With [Tailscale](https://tailscale.com) on the Mac and the phone, turn on **Settings → Phone**, press **Copy new pairing link** and open the link on the phone. You can read your agents, send them messages, stop them, and approve or deny commands. Approvals need **Command approvals** set to **Ask first**.
 
+Without the Tailscale app on the Mac, also turn on **Connect without the Tailscale app**. A bundled helper then joins your tailnet as a separate device named `leo-<computer name>`; press **Sign in to Tailscale** once, and remove the device in the Tailscale admin console when you no longer want it.
+
 It is off by default. When on, Leo listens on this Mac's Tailscale address, port 47433, and serves that page and the JSON API below. Tailscale encrypts the connection; the listener itself speaks plain HTTP. It needs Tailscale's usual IPv4 and IPv6 addresses.
 
 The Mac must be awake. macOS may ask you to allow incoming connections.

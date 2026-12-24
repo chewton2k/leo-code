@@ -20,6 +20,12 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tailnet/go.mod
+          cache-dependency-path: tailnet/go.sum
+      - run: go vet ./... && go test ./...
+        working-directory: tailnet
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked -- --test-threads=2
       - name: Verify thread switching, checkpoint recovery and workspace navigation
@@ -43,8 +49,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: pr-app
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tailnet/go.mod
+          cache-dependency-path: tailnet/go.sum
       - run: |
           cargo build --release --locked
+          scripts/build-tailnet.sh
           scripts/bundle-macos.sh target/release/leo-code
           codesign --force --deep --sign - "target/Leo Code.app"
           python3 scripts/smoke-macos.py "target/Leo Code.app"
