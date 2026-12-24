@@ -910,7 +910,17 @@ impl App {
                         ui.set_max_width(width);
                         // The agents speak in the serif, as Felix does in leo notes.
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(15.5));
-                        markdown(ui, &mut self.md, &item.id, &item.text, ink, hovered);
+                        for (n, part) in super::media::parts(&item.text).into_iter().enumerate() {
+                            match part {
+                                super::media::Part::Text(text) => {
+                                    ui.scope(|ui| markdown(ui, &mut self.md, &format!("{}:{n}", item.id), text, ink, hovered));
+                                }
+                                super::media::Part::File { name, target } => {
+                                    let cwd = crate::state::thread_dir(&self.core.lock(), t);
+                                    self.file_card(ui, &item.id, name, &super::media::resolve(target, &cwd));
+                                }
+                            }
+                        }
                     });
                     ui.data_mut(|d| d.insert_temp(rect_id, message.response.rect));
                     let mut quote = false;
@@ -2175,7 +2185,7 @@ fn is_markdown(text: &str) -> bool {
         })
 }
 
-fn code_fence(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
+pub(super) fn code_fence(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
     let trimmed = line.trim_start_matches(' ');
     let indent = line.len() - trimmed.len();
     let marker = trimmed.as_bytes().first().copied().unwrap_or_default();

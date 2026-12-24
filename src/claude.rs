@@ -155,8 +155,8 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if let Some(effort) = &t.effort {
         a.extend(["--effort".into(), effort.clone()]);
     }
-    if prefs.terse_replies {
-        a.extend(["--append-system-prompt".into(), TERSE_REPLIES.into()]);
+    if let Some(hints) = system_hints(prefs.terse_replies, t.is_worker()) {
+        a.extend(["--append-system-prompt".into(), hints]);
     }
     if t.is_worker() {
         // Lean worker: none of the user's MCP servers or personal settings in its context.
@@ -1410,6 +1410,8 @@ mod tests {
         assert!(on.windows(2).any(|w| w == ["--append-system-prompt", TERSE_REPLIES]));
         let off = args(&worker(), &Settings { terse_replies: false, ..Settings::default() }, None, None, false);
         assert!(!off.contains(&"--append-system-prompt".to_string()));
+        assert_eq!(system_hints(false, false).as_deref(), Some(SHOW_FILES));
+        assert_eq!(system_hints(true, false), Some(format!("{TERSE_REPLIES}\n{SHOW_FILES}")));
     }
 
     #[test]
