@@ -18,6 +18,7 @@ mod compare;
 mod composer;
 mod details;
 mod palette;
+mod sections;
 mod settings;
 mod sidebar;
 mod sky;

@@ -9,6 +9,7 @@ const GIT_EVERY: Duration = Duration::from_secs(30);
 const LOAD_EVERY: Duration = crate::machine::EVERY;
 const TEXT: f32 = 13.0;
 const SMALL: f32 = 12.0;
+const ROW: f32 = 28.0;
 const EDITORS: [&str; 5] = ["Visual Studio Code", "Cursor", "Zed", "Xcode", "Sublime Text"];
 
 #[derive(Default)]
@@ -21,6 +22,7 @@ pub(super) struct Side {
     load: Option<Load>,
     load_at: Option<Instant>,
     chart: super::usage::Chart,
+    pub(super) order: Option<Vec<super::sections::Section>>,
     merge_job: Option<(u64, Job<Result<(), String>>)>,
     confirm_merge: Option<(u64, String)>,
     checks_open: bool,
@@ -65,14 +67,14 @@ fn gigabytes(bytes: u64) -> f64 {
 }
 
 fn line(ui: &mut Ui, label: &str, glyph: &str, color: Color32, content: impl FnOnce(&mut Ui)) -> egui::Response {
-    row(ui, label, false, 0.0, |ui| {
+    row_of(ui, ROW, label, false, 0.0, |ui| {
         ui.label(ico(glyph).color(color));
         content(ui);
     })
 }
 
 fn with_trailing(ui: &mut Ui, trailing: impl FnOnce(&mut Ui), content: impl FnOnce(&mut Ui)) {
-    let size = egui::vec2(ui.available_width(), 32.0);
+    let size = egui::vec2(ui.available_width(), ROW);
     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
         trailing(ui);
         content(ui);
@@ -146,13 +148,7 @@ impl App {
 
     pub(super) fn overview_card(&mut self, ui: &mut Ui) {
         egui::Panel::right("overview-card").frame(Frame::NONE).show_separator_line(false).resizable(false).exact_size(CARD_WIDTH).show(ui, |ui| {
-            Frame::new()
-                .fill(p().raised)
-                .shadow(lift())
-                .corner_radius(14)
-                .inner_margin(Margin::same(6))
-                .outer_margin(Margin { left: 0, right: 16, top: 12, bottom: 12 })
-                .show(ui, |ui| self.overview_content(ui));
+            Frame::new().outer_margin(Margin { left: 0, right: 12, top: 8, bottom: 8 }).show(ui, |ui| self.overview_content(ui));
         });
     }
 
@@ -163,20 +159,17 @@ impl App {
             self.side.editors = Some(installed_editors());
         }
         egui::ScrollArea::vertical().id_salt("overview-panel").auto_shrink([false, true]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
             for (style, font) in &mut ui.style_mut().text_styles {
                 font.size = if *style == egui::TextStyle::Small { SMALL } else { TEXT };
             }
-            self.folder_rows(ui);
-            ui.separator();
-            self.git_rows(ui);
-            self.agent_rows(ui);
-            ui.separator();
-            padded(ui, |ui| self.machine_rows(ui));
+            Frame::new().inner_margin(Margin::symmetric(4, 0)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                self.panel_sections(ui);
+            });
         });
     }
 
-    fn folder_rows(&mut self, ui: &mut Ui) {
+    pub(super) fn folder_rows(&mut self, ui: &mut Ui) {
         line(ui, "This Mac", icon::DESKTOP, p().muted, |ui| name(ui, &crate::machine::name()));
         let Some(dir) = self.side.dir.clone() else { return };
         let home = std::env::var("HOME").unwrap_or_default();
@@ -273,7 +266,7 @@ impl App {
         }
     }
 
-    fn git_rows(&mut self, ui: &mut Ui) {
+    pub(super) fn git_rows(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let branch = self.poll_branch(&ctx).map(str::to_string);
         if let Some(branch) = branch {
@@ -329,7 +322,7 @@ impl App {
             ui,
             |ui| {
                 if pr.can_merge() && !merging {
-                    if ui.add(egui::Button::new(RichText::new("Merge").color(p().good)).fill(p().tint)).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("Merge").color(p().text)).fill(p().tint)).clicked() {
                         self.side.confirm_merge = Some((pr.number, pr.head.clone()));
                     }
                 } else {
@@ -396,17 +389,16 @@ impl App {
         }
     }
 
-    fn agent_rows(&mut self, ui: &mut Ui) {
+    pub(super) fn agent_rows(&mut self, ui: &mut Ui) {
         let Some(thread) = self.focused.as_ref().map(|(_, t)| t.clone()) else { return };
         let mut open_agent = None;
         if let Some(agents) = self.lineage_agents(&thread) {
-            ui.separator();
             let id = egui::Id::new(("overview-prev", &agents[0].id));
             let mut show_previous = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
             let (finished, active): (Vec<_>, Vec<_>) = agents.iter().skip(1).partition(|a| !a.busy() && a.status != Status::Failed);
             let failed = active.iter().filter(|a| a.status == Status::Failed).count();
             let mut draw_agent = |ui: &mut Ui, agent: &Thread| {
-                let r = row(ui, &agent.title, agent.id == thread.id, 0.0, |ui| {
+                let r = row_of(ui, ROW, &agent.title, agent.id == thread.id, 0.0, |ui| {
                     dot(ui, status_color(agent));
                     name(ui, &agent.title);
                 });
@@ -439,8 +431,8 @@ impl App {
                     }
                 }
             }
+            ui.separator();
         }
-        ui.separator();
         padded(ui, |ui| self.provider_rows(ui, &thread));
         if let Some((project, id)) = open_agent {
             self.open_thread(project, id);
@@ -483,6 +475,10 @@ impl App {
         usage_bar(ui, bar, used);
     }
 
+    pub(super) fn resource_rows(&mut self, ui: &mut Ui) {
+        padded(ui, |ui| self.machine_rows(ui));
+    }
+
     fn machine_rows(&mut self, ui: &mut Ui) {
         let Some(load) = self.side.load else {
             ui.label(small("Reading machine load…"));
@@ -499,6 +495,7 @@ impl App {
             (Metric::Memory, share(load.memory), short(load.memory), long("Memory", load.memory)),
             (Metric::Disk, share(load.disk), short(load.disk), long("Disk", load.disk)),
         ];
+        let mut opened = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let width = ui.available_width() / 3.0;
@@ -507,11 +504,15 @@ impl App {
                 self.hot.insert(metric.title(), response.rect);
                 if response.clicked() {
                     self.side.chart.toggle(*metric);
+                    opened = self.side.chart.open.is_some();
                 }
             }
         });
         if self.side.chart.open.is_some() {
             graph(ui, &mut self.side.chart, &crate::machine::history(), crate::core::unix_now());
+            if opened {
+                ui.scroll_to_cursor(Some(Align::Max));
+            }
         }
     }
 }

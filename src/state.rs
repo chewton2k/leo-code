@@ -616,6 +616,7 @@ pub struct Settings {
     pub theme: String,
     pub background: String,
     pub details_card: bool,
+    pub panel_order: Vec<String>,
     pub reduce_motion: bool,
     /// System notification when an agent finishes or needs you while leo is in the background.
     pub notify: bool,
@@ -694,6 +695,7 @@ impl Default for Settings {
             theme: "system".into(),
             background: "constellation".into(),
             details_card: true,
+            panel_order: vec![],
             reduce_motion: false,
             notify: true,
             keep_awake: true,

@@ -90,7 +90,7 @@ impl App {
                         ui.label(ico(icon::WARNING).color(p().muted));
                         ui.add(egui::Label::new(RichText::new(&text).color(p().text)).wrap());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Dismiss").clicked() {
+                            if icon_button(ui, icon::X, "Dismiss", false, true).on_hover_text("Dismiss").clicked() {
                                 self.core.update(|st| st.notice = None);
                             }
                         });
@@ -387,24 +387,22 @@ impl App {
                 if self.sidebar_hidden && !self.show_settings {
                     self.sidebar_toggle(ui);
                 }
-                let compact_actions = ui.available_width() < 460.0;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", self.show_terminal, compact_actions).clicked() {
+                    if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", "", self.show_terminal).clicked() {
                         self.toggle_terminal();
                     }
                     let counts = match &self.changes {
                         Some(Ok(c)) if self.show_changes && !c.files.is_empty() => {
-                            format!("  +{} −{}", c.files.iter().map(|f| f.added).sum::<usize>(), c.files.iter().map(|f| f.removed).sum::<usize>())
+                            format!("+{} −{}", c.files.iter().map(|f| f.added).sum::<usize>(), c.files.iter().map(|f| f.removed).sum::<usize>())
                         }
                         _ => String::new(),
                     };
-                    let changes = format!("Changes{counts}");
-                    if toggle_button(ui, icon::GIT_DIFF, &changes, self.show_changes, compact_actions).clicked() {
+                    if toggle_button(ui, icon::GIT_DIFF, "Changes", &counts, self.show_changes).clicked() {
                         self.toggle_changes();
                     }
                     if let Some(t) = t.filter(|t| t.loaded) {
-                        self.lineage_header_button(ui, t, compact_actions);
-                        self.overview_button(ui, compact_actions);
+                        self.lineage_header_button(ui, t);
+                        self.overview_button(ui);
                     }
                     if self.details {
                         ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text("⌃O to turn off");
@@ -539,11 +537,11 @@ impl App {
         Some(ids.iter().filter_map(|id| st.thread(id)).map(Thread::list_entry).collect())
     }
 
-    fn overview_button(&mut self, ui: &mut Ui, compact: bool) {
+    fn overview_button(&mut self, ui: &mut Ui) {
         let settings = self.core.lock().settings.clone();
         let docked = self.show_changes && self.editor.tab == super::changes::RightTab::Overview;
         let on = if self.side.fits { settings.details_card && !self.show_changes } else { docked };
-        if !toggle_button(ui, icon::SIDEBAR_SIMPLE, "Overview", on, compact).clicked() {
+        if !toggle_button(ui, icon::SIDEBAR_SIMPLE, "Overview", "", on).clicked() {
             return;
         }
         if !self.side.fits {
@@ -557,14 +555,14 @@ impl App {
         self.core.save_settings(crate::state::Settings { details_card: !on, ..settings });
     }
 
-    fn lineage_header_button(&mut self, ui: &mut Ui, t: &Thread, compact: bool) {
+    fn lineage_header_button(&mut self, ui: &mut Ui, t: &Thread) {
         let Some(agents) = self.lineage_agents(t) else { return };
         let id = egui::Id::new(("lineage", &agents[0].id));
         let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
         let attention = agents.iter().skip(1).any(|a| a.status == Status::WaitingApproval);
         let count = agents.len() - 1;
         let label = format!("Agents {count}");
-        let mut btn = toggle_button(ui, icon::ROBOT, &label, open, compact);
+        let mut btn = toggle_button(ui, icon::ROBOT, &label, &count.to_string(), open);
         if attention && !open {
             btn = btn.on_hover_text("An agent needs your approval");
         }
@@ -1319,7 +1317,7 @@ impl App {
             }
             let ready = chosen.iter().all(|(picked, typed)| !picked.is_empty() || !typed.trim().is_empty());
             ui.horizontal(|ui| {
-                if ui.add_enabled(ready, primary_button("Send")).clicked() {
+                if icon_button(ui, icon::ARROW_UP, "Send", true, ready).on_hover_text("Send your answer").on_disabled_hover_text("Answer every question to send").clicked() {
                     let join = |(picked, typed): &(Vec<String>, String)| {
                         picked.iter().cloned().chain((!typed.trim().is_empty()).then(|| typed.trim().to_string())).collect::<Vec<_>>()
                     };
@@ -1354,7 +1352,7 @@ impl App {
                 egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                     for task in shells {
                         ui.horizontal(|ui| {
-                            if task.can_stop && ui.small_button("Stop").clicked() {
+                            if task.can_stop && icon_button(ui, icon::STOP, "Stop", false, true).on_hover_text("Stop this task").clicked() {
                                 let (core, thread, process) = (self.core.clone(), t.id.clone(), task.id.clone());
                                 std::thread::spawn(move || if codex {
                                     crate::codex::stop_shell(&core, &thread, &process);
@@ -2265,10 +2263,10 @@ mod tests {
         assert!((locate(&wide, "Build").y - locate(&wide, "Plan").y).abs() < 1.0);
         frame(380.0, vec![]);
         let narrow = frame(380.0, vec![]);
-        assert!(locate(&narrow, "Build").y < locate(&narrow, "Send").y);
+        assert!(locate(&narrow, "Build").y < locate(&narrow, icon::ARROW_UP).y);
         assert!(locate(&narrow, "Plan").x < locate(&narrow, "Default").x);
         for (width, button, expected) in [
-            (1340.0, "Agents 1", "Previous agents"),
+            (1340.0, icon::ROBOT, "Previous agents"),
             (1340.0, "Previous agents", "Check rendering"),
             (1340.0, icon::EYE, "Preview task"),
             (1340.0, icon::PENCIL_SIMPLE, "- [x] Preview task"),
@@ -2282,9 +2280,8 @@ mod tests {
             frame(width, vec![]);
             locate(&frame(width, vec![]), expected);
         }
-        // Narrow header shows the robot icon and still opens the popover on click.
         frame(640.0, vec![]);
-        let pos = locate(&frame(640.0, vec![]), "Agents 1");
+        let pos = locate(&frame(640.0, vec![]), icon::ROBOT);
         frame(640.0, vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             frame(640.0, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);

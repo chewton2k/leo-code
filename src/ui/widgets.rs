@@ -196,8 +196,12 @@ pub(super) fn row_fill(ui: &Ui, resp: &egui::Response, selected: bool) -> Color3
 
 /// A full-width 32px row; returns the click response.
 pub(super) fn row(ui: &mut Ui, label: &str, selected: bool, indent: f32, content: impl FnOnce(&mut Ui)) -> egui::Response {
+    row_of(ui, 32.0, label, selected, indent, content)
+}
+
+pub(super) fn row_of(ui: &mut Ui, height: f32, label: &str, selected: bool, indent: f32, content: impl FnOnce(&mut Ui)) -> egui::Response {
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, height), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, resp.enabled(), selected, label));
     let bg = row_fill(ui, &resp, selected);
     ui.painter().rect_filled(rect, 8, bg);
@@ -453,18 +457,26 @@ pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
         .min_size(egui::vec2(0.0, 28.0))
 }
 
-pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, on: bool, compact: bool) -> egui::Response {
+pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, badge: &str, on: bool) -> egui::Response {
     let icon = ico(glyph).color(p().muted);
-    let b = if compact { egui::Button::new(icon) } else { egui::Button::new((icon, RichText::new(text).color(p().text))) };
+    let b = if badge.is_empty() { egui::Button::new(icon) } else { egui::Button::new((icon, RichText::new(badge).color(p().text))) };
     let b = b
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(8))
-        .min_size(egui::vec2(0.0, 28.0))
+        .min_size(egui::vec2(28.0, 28.0))
         .frame_when_inactive(on);
     // A fill override would also hide hover and press, so only the on state sets one.
     let response = ui.add(if on { b.fill(p().soft()) } else { b });
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), on, text));
     response.on_hover_text(text)
+}
+
+pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, enabled: bool) -> egui::Response {
+    let button = egui::Button::new(ico(glyph).color(if primary { p().page } else { p().muted }));
+    let button = if primary { button.fill(p().accent) } else { button };
+    let response = ui.add_enabled(enabled, button.corner_radius(CornerRadius::same(8)).min_size(egui::vec2(28.0, 28.0)));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response
 }
 
 #[cfg(test)]

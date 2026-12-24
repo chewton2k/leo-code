@@ -1288,7 +1288,7 @@ impl App {
                     if ui.add(egui::Button::new((ico(icon::ARROWS_IN_SIMPLE).color(p().muted), "Back to thread")).frame(false)).clicked() {
                         self.editor.expanded = false;
                     }
-                    if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", self.show_terminal, false).clicked() {
+                    if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", "", self.show_terminal).clicked() {
                         self.toggle_terminal();
                     }
                 });
