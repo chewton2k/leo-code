@@ -1,4 +1,5 @@
 use super::*;
+use egui::collapsing_header::CollapsingState;
 
 pub(super) const FILTER: &str = "sidebar-filter";
 const RENAME: &str = "sidebar-rename";
@@ -326,7 +327,7 @@ impl App {
                         (b + 1, w + usize::from(t.status == Status::WaitingApproval))
                     })
                 };
-                let on_agents = self.show_agents && !self.history;
+                let on_agents = self.show_agents && !self.history && !self.schedules;
                 let agents = row(ui, "Agents", on_agents, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(if live_agents > 0 { p().agent } else { p().faint })));
                     ui.label(RichText::new("Agents").color(if on_agents { p().text } else { p().muted }));
@@ -349,6 +350,23 @@ impl App {
                 self.hot.insert("history", history.rect);
                 if history.clicked() {
                     self.toggle_overview(true);
+                }
+                let (approvals, missed) = schedules::attention(&self.core.lock());
+                let on_schedules = self.show_agents && self.schedules;
+                let scheduled = row(ui, "Schedules", on_schedules, 0.0, |ui| {
+                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::CALENDAR_BLANK).color(p().faint)));
+                    ui.label(RichText::new("Schedules").color(if on_schedules { p().text } else { p().muted }));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if approvals > 0 {
+                            ui.label(RichText::new(format!("{approvals}!")).font(medium(11.5)).color(p().agent));
+                        } else if missed > 0 {
+                            ui.label(RichText::new(missed.to_string()).font(medium(11.5)).color(p().warn));
+                        }
+                    });
+                });
+                self.hot.insert("schedules", scheduled.rect);
+                if scheduled.clicked() {
+                    self.toggle_schedules();
                 }
                 ui.add_space(4.0);
                 let filter_id = egui::Id::new(FILTER);
@@ -531,14 +549,19 @@ impl App {
             .map(|(_, name)| name);
         let here = selected_project && self.thread.is_none() && !self.page_open() && !self.show_settings;
         let mut header = None;
+        let fold_id = egui::Id::new(("project-fold", &proj.id));
+        let mut fold = CollapsingState::load_with_default_open(ui.ctx(), fold_id, !folded);
+        fold.set_open(!folded);
+        let openness = fold.openness(ui.ctx());
         let row = row_of(ui, 30.0, &proj.name, here, 0.0, |ui| {
             ui.spacing_mut().interact_size.y = 20.0;
             ui.spacing_mut().item_spacing.x = 4.0;
-            let caret = ui.add_sized(
-                [20.0, 24.0],
-                egui::Label::new(ico(if folded { icon::CARET_RIGHT } else { icon::CARET_DOWN }).size(12.0).color(p().faint))
-                    .sense(Sense::click()),
-            );
+            let (space, caret) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::click());
+            let glyph = ui.painter().layout_no_wrap(icon::CARET_RIGHT.to_string(), crate::theme::icon_font(12.0), p().faint);
+            let turned = egui::epaint::TextShape::new(space.center() - glyph.size() / 2.0, glyph, p().faint)
+                .with_angle_and_anchor(openness * std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER);
+            ui.painter().add(turned);
+            self.hot.entry("project-fold").or_insert(space);
             caret.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if folded { "Expand project" } else { "Collapse project" }));
             let badge = self.project_icon(ui, proj, 18.0);
             ui.add_space(4.0);
@@ -646,54 +669,54 @@ impl App {
             ui.data_mut(|data| data.insert_temp(project_rename_id, (proj.id.clone(), proj.name.clone())));
             ui.memory_mut(|memory| memory.request_focus(project_edit_id));
         }
-        if folded {
-            return;
-        }
-        let archived_leads = all.iter().filter(|t| t.project == proj.id && t.parent.is_none() && t.archived).count();
-        let leads = project_threads.into_iter().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).rev().collect();
-        let sort = self.core.lock().settings.sidebar_sort;
-        let leads = arrange(leads, sort, |t| agent_counts(&t.id, all).1 > 0, |t| self.thread_unread(t));
-        if leads.is_empty() {
-            let empty_msg = if archived_leads > 0 && !filtering {
-                format!("No active threads · {archived_leads} in History")
-            } else {
-                "No threads yet".to_string()
-            };
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
-                ui.add_space(8.0);
-                ui.add(egui::Label::new(RichText::new(empty_msg).color(p().faint)).truncate());
-            });
-        }
-        let now = crate::core::unix_now();
-        let stale = |t: &Thread| {
-            !filtering && is_older(t, now) && self.thread.as_deref() != Some(t.id.as_str()) && !self.thread_unread(t) && agent_counts(&t.id, all) == (0, 0)
-        };
-        let (pinned, leads): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| t.pinned);
-        let (older, recent): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| {
-            stale(t) && all.iter().filter(|x| x.id != t.id && t.pair.is_some() && x.pair == t.pair).all(&stale)
-        });
-        if !pinned.is_empty() {
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.0), Layout::left_to_right(Align::Center), |ui| {
-                ui.add_space(8.0);
-                ui.label(ico(icon::PUSH_PIN).size(12.0).color(p().faint));
-                ui.label(RichText::new("Pinned").size(11.5).color(p().faint));
-            });
-            self.thread_rows(ui, &pinned, all);
-            if !recent.is_empty() {
-                let (gap, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::hover());
-                ui.painter().hline(gap.shrink2(egui::vec2(8.0, 0.0)).x_range(), gap.center().y, Stroke::new(1.0, p().line));
+        fold.set_open(filtering || !collapsed.contains(&proj.id));
+        fold.show_body_unindented(ui, |ui| {
+            let archived_leads = all.iter().filter(|t| t.project == proj.id && t.parent.is_none() && t.archived).count();
+            let leads = project_threads.into_iter().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).rev().collect();
+            let sort = self.core.lock().settings.sidebar_sort;
+            let leads = arrange(leads, sort, |t| agent_counts(&t.id, all).1 > 0, |t| self.thread_unread(t));
+            if leads.is_empty() {
+                let empty_msg = if archived_leads > 0 && !filtering {
+                    format!("No active threads · {archived_leads} in History")
+                } else {
+                    "No threads yet".to_string()
+                };
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(RichText::new(empty_msg).color(p().faint)).truncate());
+                });
             }
-        }
-        self.thread_rows(ui, &recent, all);
-        if !older.is_empty() {
-            egui::CollapsingHeader::new(RichText::new(format!("Show {} older", older.len())).size(12.0).color(p().muted))
-                .id_salt((&proj.id, "older-threads"))
-                .icon(|ui, openness, response| {
-                    let glyph = if openness > 0.5 { icon::CARET_DOWN } else { icon::CARET_RIGHT };
-                    ui.painter().text(response.rect.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(12.0), p().faint);
-                })
-                .show(ui, |ui| self.thread_rows(ui, &older, all));
-        }
+            let now = crate::core::unix_now();
+            let stale = |t: &Thread| {
+                !filtering && is_older(t, now) && self.thread.as_deref() != Some(t.id.as_str()) && !self.thread_unread(t) && agent_counts(&t.id, all) == (0, 0)
+            };
+            let (pinned, leads): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| t.pinned);
+            let (older, recent): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| {
+                stale(t) && all.iter().filter(|x| x.id != t.id && t.pair.is_some() && x.pair == t.pair).all(&stale)
+            });
+            if !pinned.is_empty() {
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.label(ico(icon::PUSH_PIN).size(12.0).color(p().faint));
+                    ui.label(RichText::new("Pinned").size(11.5).color(p().faint));
+                });
+                self.thread_rows(ui, &pinned, all);
+                if !recent.is_empty() {
+                    let (gap, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::hover());
+                    ui.painter().hline(gap.shrink2(egui::vec2(8.0, 0.0)).x_range(), gap.center().y, Stroke::new(1.0, p().line));
+                }
+            }
+            self.thread_rows(ui, &recent, all);
+            if !older.is_empty() {
+                egui::CollapsingHeader::new(RichText::new(format!("Show {} older", older.len())).size(12.0).color(p().muted))
+                    .id_salt((&proj.id, "older-threads"))
+                    .icon(|ui, openness, response| {
+                        let glyph = if openness > 0.5 { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+                        ui.painter().text(response.rect.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(12.0), p().faint);
+                    })
+                    .show(ui, |ui| self.thread_rows(ui, &older, all));
+            }
+        });
     }
 
     fn thread_rows(&mut self, ui: &mut Ui, list: &[&Thread], all: &[Thread]) {

@@ -20,6 +20,7 @@ mod compare;
 mod composer;
 mod details;
 mod history;
+mod schedules;
 mod keys;
 mod import;
 mod media;
@@ -127,6 +128,8 @@ pub struct App {
     effort: String,
     show_agents: bool,
     history: bool,
+    schedules: bool,
+    schedules_page_state: schedules::Page,
     show_settings: bool,
     settings_tab: usize,
     settings_search: String,
@@ -319,6 +322,8 @@ impl App {
             effort: settings.effort.clone(),
             show_agents: false,
             history: false,
+            schedules: false,
+            schedules_page_state: Default::default(),
             show_settings: false,
             settings_tab: 0,
             settings_search: String::new(),
@@ -1169,7 +1174,7 @@ impl eframe::App for App {
         self.import_ui(&ctx);
         self.sidebar(ui);
         self.sync_draft();
-        let bare = (self.show_agents && self.history) || self.compare.is_some() || self.captain_form.is_some();
+        let bare = (self.show_agents && (self.history || self.schedules)) || self.compare.is_some() || self.captain_form.is_some();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let sidebar_shown = ctx.animate_bool_responsive(egui::Id::new("sidebar").with("animation"), !self.sidebar_hidden);
         if bare && sidebar_shown < 1.0 && !full && cfg!(target_os = "macos") {

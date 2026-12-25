@@ -1691,37 +1691,45 @@ impl App {
         ui.set_row_height(32.0);
         let mut close = None;
         for surface in self.editor.opened.clone() {
-            let (name, _, hot) = surface.describe();
+            let (name, glyph, hot) = surface.describe();
             let selected = self.editor.tab == surface;
             let attention = surface == RightTab::Code && self.editor.has_attention();
             let label = if attention { format!("{name} •") } else { name.to_string() };
             let text = RichText::new(label).font(medium(13.0)).color(if attention { p().danger } else if selected { p().text } else { p().muted });
-            let pill = Frame::new()
-                .fill(if selected { p().soft() } else { Color32::TRANSPARENT })
-                .corner_radius(8)
-                .inner_margin(Margin { left: 10, right: if selected { 4 } else { 10 }, top: 2, bottom: 2 });
-            pill.show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let chip = ui.add(egui::Button::new(text).frame(false).min_size(egui::vec2(0.0, 24.0)));
-                chip.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
-                let chip = if attention { chip.on_hover_text("A file has a save error or disk conflict") } else { chip };
-                self.hot.insert(hot, chip.rect);
-                if chip.clicked() {
-                    self.editor.tab = surface;
-                    self.shells.grab = surface == RightTab::Terminal;
+            let text = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+            let (rect, chip) = ui.allocate_exact_size(egui::vec2(text.size().x + 46.0, 30.0), Sense::click());
+            chip.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
+            let slot = egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), egui::Vec2::splat(20.0));
+            // The close button takes the icon's place on hover, so tabs never change width under the pointer.
+            let x = ui.interact(slot, chip.id.with("close"), Sense::click());
+            x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {name}")));
+            let hovered = ui.rect_contains_pointer(rect) || x.has_focus();
+            let hover = ui.ctx().animate_bool(chip.id, hovered);
+            let painter = ui.painter();
+            painter.rect_filled(rect, 10, if selected { p().soft() } else { p().wash.gamma_multiply(hover) });
+            if hovered {
+                if x.hovered() {
+                    painter.rect_filled(slot, 6, p().soft());
                 }
-                if chip.middle_clicked() {
-                    close = Some(surface);
-                }
-                if selected {
-                    let x = ui.add(egui::Button::new(ico(icon::X).size(11.0).color(p().faint)).frame_when_inactive(false).corner_radius(6).min_size(egui::vec2(20.0, 20.0)));
-                    x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {name}")));
-                    self.hot.insert("tab-close", x.rect);
-                    if x.clicked() {
-                        close = Some(surface);
-                    }
-                }
-            });
+                let color = if x.hovered() { p().text } else { p().muted };
+                painter.text(slot.center(), egui::Align2::CENTER_CENTER, icon::X, crate::theme::icon_font(12.0), color);
+            } else {
+                let color = if selected { p().text } else { p().muted };
+                painter.text(slot.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(14.0), color);
+            }
+            painter.galley(egui::pos2(rect.left() + 34.0, rect.center().y - text.size().y / 2.0), text, p().text);
+            self.hot.insert(hot, chip.rect);
+            if selected {
+                self.hot.insert("tab-close", x.rect);
+            }
+            let chip = if attention { chip.on_hover_text("A file has a save error or disk conflict") } else { chip };
+            if chip.clicked() {
+                self.editor.tab = surface;
+                self.shells.grab = surface == RightTab::Terminal;
+            }
+            if x.clicked() || chip.middle_clicked() || x.middle_clicked() {
+                close = Some(surface);
+            }
         }
         if self.editor.tab != RightTab::Launcher {
             let add = ui.add(egui::Button::new(ico(icon::PLUS).color(p().muted)).frame(false));

@@ -739,6 +739,43 @@ impl Thread {
     }
 }
 
+pub const WEEK: u8 = 0b111_1111;
+pub const WEEKDAYS: u8 = 0b011_1110;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cadence {
+    At { days: u8, hour: u8, min: u8 },
+    Hours(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Schedule {
+    pub id: String,
+    pub name: String,
+    pub project: String,
+    pub prompt: String,
+    pub enabled: bool,
+    pub cadence: Cadence,
+    pub provider: Provider,
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub next_at: Option<i64>,
+    #[serde(default)]
+    pub last_slot: Option<i64>,
+    #[serde(default)]
+    pub last_run_at: Option<i64>,
+    #[serde(default)]
+    pub last_thread_id: Option<String>,
+    #[serde(default)]
+    pub missed_at: Option<i64>,
+    #[serde(default)]
+    pub note: String,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
     /// Schema version of `state.json`.
@@ -755,6 +792,8 @@ pub struct State {
     pub worktree_branches: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub settings: Settings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedules: Vec<Schedule>,
     /// Codex models as (id, display name), from the app-server's `model/list`; kept so the
     /// picker can show them without starting Codex.
     #[serde(default)]
