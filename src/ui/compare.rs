@@ -358,7 +358,7 @@ impl App {
                     if file.lines.is_empty() {
                         ui.label(RichText::new("No text diff to show: the file is binary, empty or the diff is too large.").color(p().muted));
                     } else {
-                        changes::file_diff(ui, file, egui::Id::new(("compare-diff", id)), false);
+                        diff::file_diff(ui, file, egui::Id::new(("compare-diff", id)), false);
                     }
                 }
             });

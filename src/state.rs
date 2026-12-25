@@ -773,6 +773,7 @@ pub struct Settings {
     pub profiles: Vec<Profile>,
     pub favorite_models: Vec<String>,
     pub shortcuts: std::collections::BTreeMap<String, String>,
+    pub diff_split: bool,
 }
 
 /// A reusable worker: unset fields leave the delegation's own choice.
@@ -841,6 +842,7 @@ impl Default for Settings {
             autonomous: true,
             favorite_models: Vec::new(),
             shortcuts: Default::default(),
+            diff_split: false,
             profiles: vec![],
         }
     }
