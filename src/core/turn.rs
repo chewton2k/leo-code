@@ -161,7 +161,7 @@ impl Core {
                 return None;
             }
             let asked = t.items.iter().rposition(|i| i.kind == Kind::User && i.detail != STEER_DETAIL)?;
-            let produced = t.session.is_some() && t.items[asked..].iter().any(|i| matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Thinking));
+            let produced = t.harness.self_started || t.session.is_some() && t.items[asked..].iter().any(|i| matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Thinking));
             let (text, images) = if produced {
                 ("Continue where you left off.".to_string(), vec![])
             } else {
@@ -363,13 +363,15 @@ impl Core {
                     // A worker's answer outlives the compaction turn that follows it.
                     t.final_text = if compacted && text.is_none() { t.final_text.take() } else { text.map(|s| truncate(&s, FINAL_CAP)) };
                     if t.queue.is_empty() {
-                        if !asks(&t.items) {
+                        if asks(&t.items) {
+                            t.harness.awaiting.clear();
+                        } else {
                             t.harness.awaiting.retain(|id| !busy_workers.contains(id));
                             t.harness.awaiting.extend(busy_workers);
                         }
                         // A compaction that just finished still owes the turn before it its follow-up.
                         let next = if asking || rebuilding > 0 { FollowUp::None } else { follow_up(t, children_busy, auto_continue, unix_now()) };
-                        let start = if !unheard.is_empty() && !children_busy && !asking && auto_continue && t.harness.pokes < MAX_POKES {
+                        let start = if !unheard.is_empty() && !children_busy && !asking && !asks(&t.items) && auto_continue && t.harness.pokes < MAX_POKES {
                             Some(self.auto_turn(t, format!("{WORKERS_DONE}{unheard}")))
                         } else {
                             self.follow(t, next)

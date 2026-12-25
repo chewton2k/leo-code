@@ -507,7 +507,16 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
         };
         let current = core.claude.lock().unwrap().get(id).is_some_and(|p| std::ptr::eq(p.as_ref(), proc));
         if current && let Some(turn) = ended {
-            core.follow_up_turn(id, Provider::Claude, turn, |number| *proc.turn.lock().unwrap() = ProcTurn { number, ready: true, ..ProcTurn::default() });
+            let shown = core.follow_up_turn(id, Provider::Claude, turn, |number| *proc.turn.lock().unwrap() = ProcTurn { number, ready: true, ..ProcTurn::default() });
+            // A turn leo will not show must not keep running tools or waiting on an approval nobody sees.
+            let idle = !core.lock().thread(id).is_some_and(Thread::busy);
+            if shown.is_none() && idle && proc.turn.lock().unwrap().number == turn {
+                let hidden = core.claude.lock().unwrap().remove(id);
+                if let Some(hidden) = hidden {
+                    crate::core::kill_group(hidden.pid);
+                }
+                return;
+            }
         }
     }
     let (turn, ready) = {

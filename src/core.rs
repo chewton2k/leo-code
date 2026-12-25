@@ -3687,6 +3687,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_self_started_turn_that_asks_something_is_not_talked_over_by_worker_results() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.threads.push(peer("scout-worker", Some(&id), Status::Idle, &[])));
+        core.edit(&id, |t| (t.turn, t.harness.awaiting) = (1, vec!["scout-worker".into()]));
+        assert_eq!(core.follow_up_turn(&id, Provider::Codex, 1, |_| {}), Some(2));
+        core.edit(&id, |t| t.items.push(Item::new(Kind::Assistant, "Which one should I keep?")));
+        assert!(core.finish_turn(&id, 2, TurnEnd::Completed(None)).is_none());
+        assert!(core.lock().thread(&id).unwrap().harness.awaiting.is_empty());
+    }
+
+    #[test]
     fn a_name_saved_with_an_emoji_loads_as_the_animal_alone() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);

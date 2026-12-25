@@ -831,7 +831,7 @@ fn follow_up(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
             if let Some(turn) = srv.turns.lock().unwrap().values_mut().find(|t| t.request == request) {
                 turn.number = number;
             }
-            bind_turn(&core, &srv, request, Ok(&remote));
+            drain_held(&core, &srv, request, &remote);
         });
         if started.is_none() {
             srv.turns.lock().unwrap().retain(|_, t| t.request != request);
@@ -839,6 +839,40 @@ fn follow_up(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
             let _ = srv.write(&stop);
         }
     });
+}
+
+/// `remote_id` stays unset until the held events are applied, so the reader queues new ones behind them.
+fn drain_held(core: &Arc<Core>, srv: &Arc<Server>, request: u64, remote: &str) {
+    loop {
+        let (id, number, held) = {
+            let mut turns = srv.turns.lock().unwrap();
+            let Some(turn) = turns.values_mut().find(|t| t.request == request) else { return };
+            let held = std::mem::take(&mut turn.early);
+            if held.is_empty() {
+                turn.remote_id = Some(remote.to_string());
+            }
+            (turn.leo_id.clone(), turn.number, held)
+        };
+        if held.is_empty() {
+            interrupt_if_stopping(core, srv, &id, number);
+            return;
+        }
+        for v in held {
+            if remote_turn_id(&v) != Some(remote) && v["method"] != "serverRequest/resolved" {
+                reject_request(srv, &v);
+                continue;
+            }
+            note_files(srv, &id, number, &v);
+            for ev in events(&v) {
+                apply(core, srv, &id, number, ev);
+            }
+            if v["method"] == "turn/completed" {
+                srv.turns.lock().unwrap().retain(|_, t| t.request != request);
+                return;
+            }
+        }
+        interrupt_if_stopping(core, srv, &id, number);
+    }
 }
 
 /// Remember the paths a fileChange item edits, so its approval request can be judged by path.
