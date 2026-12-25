@@ -10,6 +10,7 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+<img id="sky" alt="" aria-hidden="true" hidden>
 <header>
 <button id="back" class="icon" type="button" aria-label="Back" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
 <svg id="mark" viewBox="0 0 100 100" aria-hidden="true"><path d="M50 17.4C55.4 17.3 61.1 21.3 66.6 24.2C72.1 27.1 80.7 30 82.9 35C85 40 80.6 47.9 79.5 54.2C78.4 60.6 79.7 68.3 76.4 72.9C73 77.4 65.1 80.8 59.3 81.7C53.5 82.6 47.6 79.9 41.7 78.4C35.7 76.9 27.3 76.7 23.9 72.6C20.4 68.6 21.7 60.3 20.9 54.2C20.1 48.1 17.1 40.8 19.3 36C21.5 31.1 28.8 28 33.9 25C39 21.9 44.6 17.6 50 17.4Z"/><circle cx="80" cy="84" r="4"/><circle cx="88" cy="74" r="2.4"/></svg>
@@ -20,14 +21,40 @@
 </div>
 <button id="stop" type="button" hidden>Stop</button>
 </header>
-<p id="note" role="status" hidden></p>
+<div id="note" role="status" aria-live="polite" hidden>
+<span id="note-text"></span>
+<button id="note-close" type="button" aria-label="Dismiss notice"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+</div>
 <main id="content"></main>
 <form id="composer" hidden>
+<div class="composer-inner">
+<div id="pending-files" hidden></div>
 <div class="box">
-<textarea id="message" rows="2" placeholder="Message this agent" aria-label="Message"></textarea>
-<button type="submit" aria-label="Send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+<textarea id="message" rows="1" placeholder="Message" aria-label="Message"></textarea>
+<div class="composer-bar">
+<button id="attach-btn" class="tool-btn" type="button" aria-label="Attach images or files"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
+<input id="attach-input" type="file" multiple hidden>
+<button id="model-chip" type="button" aria-haspopup="dialog" aria-expanded="false"></button>
+<span id="composer-hint"></span>
+<button id="send-btn" type="submit" aria-label="Send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+</div>
+</div>
 </div>
 </form>
+<div id="picker-backdrop" aria-hidden="true"></div>
+<div id="picker" class="picker" role="dialog" aria-modal="true" aria-label="Choose model" aria-hidden="true">
+<div class="sheet-handle" aria-hidden="true"></div>
+<div class="picker-head">
+<div id="picker-tabs" class="picker-tabs" role="tablist"></div>
+<button id="picker-close" class="picker-close" type="button" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+</div>
+<input id="picker-search" type="search" placeholder="Search models" autocomplete="off" autocapitalize="none" aria-label="Search models">
+<div id="picker-models" class="picker-models"></div>
+<div class="picker-effort-wrap">
+<span class="picker-label">Reasoning</span>
+<div id="picker-efforts" class="picker-efforts"></div>
+</div>
+</div>
 <script src="/app.js"></script>
 </body>
 </html>

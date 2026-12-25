@@ -1,7 +1,7 @@
 use crate::core::Core;
 use crate::state::*;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -16,6 +16,13 @@ const PORT: u16 = 47433;
 const TOKEN_FILE: &str = "phone-token-hash";
 const HEAD_CAP: usize = 8 * 1024;
 const BODY_CAP: usize = 64 * 1024;
+const ATTACHMENT_FILE_CAP: usize = 5 * 1024 * 1024;
+const ATTACHMENT_COUNT_CAP: usize = 4;
+const ATTACHMENT_TOTAL_CAP: usize = 10 * 1024 * 1024;
+const UPLOAD_CACHE_CAP: usize = 64;
+const ICON_CACHE_CAP: usize = 128;
+const ICON_TTL: Duration = Duration::from_secs(60);
+const FILE_NAME_CAP: usize = 80;
 const DRAIN_CAP: usize = 256 * 1024;
 const MESSAGE_CAP: usize = 32_000;
 const ITEM_CAP: usize = 100;
@@ -26,6 +33,7 @@ const CONNECTIONS: usize = 16;
 const REMEMBERED: usize = 64;
 const IO_LIMIT: Duration = Duration::from_secs(5);
 const REQUEST_LIMIT: Duration = Duration::from_secs(10);
+const UPLOAD_LIMIT: Duration = Duration::from_secs(30);
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 const WAIT: Duration = Duration::from_millis(500);
 const HELPER: &str = "leo-tailnet";
@@ -33,7 +41,12 @@ const PREFACE_CAP: usize = 128;
 const FOLDER_CAP: usize = 500;
 const NAME_CAP: usize = 100;
 const RESTART_AFTER: Duration = Duration::from_secs(30);
-const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'";
+const SKY_SIZE: [usize; 2] = [224, 384];
+const TEXT_EXTS: &[&str] = &[
+    "txt", "md", "markdown", "json", "csv", "tsv", "log", "yaml", "yml", "toml", "xml",
+    "rs", "js", "ts", "jsx", "tsx", "py", "go", "sh", "css", "html", "sql", "diff", "patch",
+];
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reach {
@@ -44,12 +57,25 @@ pub enum Reach {
     Failed(String),
 }
 
+#[derive(Clone)]
+struct UploadedFile {
+    path: PathBuf,
+    image: bool,
+    size: usize,
+}
+
+type Icons = HashMap<String, (Instant, Option<Arc<Vec<u8>>>)>;
+type Skies = HashMap<(&'static str, bool), Arc<Vec<u8>>>;
+
 pub struct Remote {
     reach: Mutex<Reach>,
     token_hash: Mutex<Option<String>>,
     run: String,
     home: PathBuf,
     sent: Mutex<VecDeque<String>>,
+    uploads: Mutex<VecDeque<(String, UploadedFile)>>,
+    icons: Mutex<Icons>,
+    skies: Mutex<Skies>,
     seen: Mutex<Option<Instant>>,
 }
 
@@ -62,6 +88,9 @@ impl Remote {
             run: uuid::Uuid::new_v4().simple().to_string(),
             home: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
             sent: Mutex::default(),
+            uploads: Mutex::default(),
+            icons: Mutex::default(),
+            skies: Mutex::default(),
             seen: Mutex::default(),
         }
     }
@@ -356,28 +385,67 @@ struct Request {
     path: String,
     query: String,
     token: String,
+    file_name: String,
     body: Vec<u8>,
 }
 
-type Reply = (u16, &'static str, String);
+type Reply = (u16, &'static str, Vec<u8>);
 
 fn answer(code: u16, body: Value) -> Reply {
-    (code, "application/json", body.to_string())
+    (code, "application/json", body.to_string().into_bytes())
+}
+
+fn is_upload(request: &Request) -> bool {
+    request.method == "POST" && request.path == "/api/attachments"
 }
 
 fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: IpAddr) {
     if stream.set_nonblocking(false).is_err() || stream.set_write_timeout(Some(IO_LIMIT)).is_err() {
         return;
     }
-    let (code, kind, body) = match read_request(&mut stream, Instant::now() + REQUEST_LIMIT) {
-        Ok(request) => route(core, &request, peer),
+    let deadline = Instant::now() + REQUEST_LIMIT;
+    let reply = match read_head(&mut stream, deadline) {
+        Ok((mut request, mut body, length)) => {
+            if !core.lock().settings.remote {
+                answer(403, json!({}))
+            } else if is_upload(&request) {
+                // Authenticate before reading a larger upload body from an untrusted peer.
+                let allowed = core.remote.get().is_some_and(|r| r.accepts(&request.token));
+                if !allowed {
+                    answer(401, json!({}))
+                } else if length == 0 {
+                    answer(400, json!({}))
+                } else if length > ATTACHMENT_FILE_CAP {
+                    answer(413, json!({}))
+                } else {
+                    match read_body(&mut stream, &mut body, length, Instant::now() + UPLOAD_LIMIT) {
+                        Ok(()) => {
+                            request.body = body;
+                            route(core, &request, peer)
+                        }
+                        Err(code) => answer(code, json!({})),
+                    }
+                }
+            } else if length > BODY_CAP {
+                answer(413, json!({}))
+            } else {
+                match read_body(&mut stream, &mut body, length, deadline) {
+                    Ok(()) => {
+                        request.body = body;
+                        route(core, &request, peer)
+                    }
+                    Err(code) => answer(code, json!({})),
+                }
+            }
+        }
         Err(code) => answer(code, json!({})),
     };
+    let (code, kind, body) = reply;
     let head = format!(
         "HTTP/1.1 {code} Leo\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nContent-Security-Policy: {POLICY}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body.as_bytes()));
+    let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(&body));
     let _ = stream.shutdown(Shutdown::Write);
     let (deadline, mut rest, mut drained) = (Instant::now() + DRAIN_LIMIT, [0; 4096], 0);
     while drained < DRAIN_CAP && let Ok(n @ 1..) = read_before(&mut stream, &mut rest, deadline) {
@@ -395,7 +463,7 @@ fn read_before(stream: &mut TcpStream, buffer: &mut [u8], deadline: Instant) -> 
 }
 
 fn read_more(stream: &mut TcpStream, data: &mut Vec<u8>, deadline: Instant) -> Result<(), u16> {
-    let mut buffer = [0; 4096];
+    let mut buffer = [0; 16384];
     match read_before(stream, &mut buffer, deadline) {
         Ok(n @ 1..) => {
             data.extend_from_slice(&buffer[..n]);
@@ -405,7 +473,7 @@ fn read_more(stream: &mut TcpStream, data: &mut Vec<u8>, deadline: Instant) -> R
     }
 }
 
-fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<Request, u16> {
+fn read_head(stream: &mut TcpStream, deadline: Instant) -> Result<(Request, Vec<u8>, usize), u16> {
     let mut data = vec![];
     let end = loop {
         if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -419,14 +487,17 @@ fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<Request, u1
     if end > HEAD_CAP {
         return Err(431);
     }
-    let (mut request, length) = parse_head(std::str::from_utf8(&data[..end]).map_err(|_| 400u16)?)?;
-    let mut body = data.split_off(end + 4);
+    let (request, length) = parse_head(std::str::from_utf8(&data[..end]).map_err(|_| 400u16)?)?;
+    let body = data.split_off(end + 4);
+    Ok((request, body, length))
+}
+
+fn read_body(stream: &mut TcpStream, body: &mut Vec<u8>, length: usize, deadline: Instant) -> Result<(), u16> {
     while body.len() < length {
-        read_more(stream, &mut body, deadline)?;
+        read_more(stream, body, deadline)?;
     }
     body.truncate(length);
-    request.body = body;
-    Ok(request)
+    Ok(())
 }
 
 fn parse_head(head: &str) -> Result<(Request, usize), u16> {
@@ -437,22 +508,21 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
         return Err(400);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let (mut token, mut length) = (String::new(), 0);
+    let (mut token, mut file_name, mut length) = (String::new(), String::new(), 0);
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
         let value = value.trim();
         if name.eq_ignore_ascii_case("authorization") {
             token = value.strip_prefix("Bearer ").unwrap_or_default().to_string();
+        } else if name.eq_ignore_ascii_case("x-file-name") {
+            file_name = value.chars().take(256).collect();
         } else if name.eq_ignore_ascii_case("content-length") {
             length = value.parse::<usize>().map_err(|_| 413u16)?;
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(400);
         }
     }
-    if length > BODY_CAP {
-        return Err(413);
-    }
-    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, body: vec![] }, length))
+    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, file_name, body: vec![] }, length))
 }
 
 fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
@@ -470,7 +540,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         _ => None,
     };
     if let Some((kind, body)) = file {
-        return (200, kind, body.into());
+        return (200, kind, body.as_bytes().to_vec());
     }
     if request.method == "GET" && parts == ["art.json"] {
         return answer(200, crate::ui::web_art());
@@ -485,6 +555,18 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         ("GET", ["api", "threads", id]) => match transcript(core, remote, id, request.query.strip_prefix("rev=")) {
             Some(found) => answer(200, found),
             None => answer(404, json!({})),
+        },
+        ("GET", ["api", "projects", id, "icon"]) => match project_icon_png(core, remote, id) {
+            Ok(bytes) => (200, "image/png", bytes),
+            Err(code) => answer(code, json!({})),
+        },
+        ("GET", ["api", "sky", scene]) => match sky_png(remote, scene, &request.query) {
+            Ok(bytes) => (200, "image/png", bytes),
+            Err(code) => answer(code, json!({})),
+        },
+        ("POST", ["api", "attachments"]) => match upload_attachment(core, remote, request, peer) {
+            Ok(made) => answer(200, made),
+            Err(code) => answer(code, json!({})),
         },
         ("POST", ["api", rest @ ..]) => {
             let body = if request.body.is_empty() { Ok(Value::Null) } else { serde_json::from_slice(&request.body).map_err(|_| 400) };
@@ -502,6 +584,183 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
     }
 }
 
+fn encode_rgba_png(raw: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let image = image::RgbaImage::from_raw(width, height, raw.to_vec())?;
+    let mut out = Vec::new();
+    image.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
+    Some(out)
+}
+
+fn png_of(pixels: &eframe::egui::ColorImage) -> Option<Vec<u8>> {
+    let [width, height] = pixels.size;
+    let mut raw = Vec::with_capacity(pixels.pixels.len() * 4);
+    for color in &pixels.pixels {
+        raw.extend_from_slice(&color.to_srgba_unmultiplied());
+    }
+    encode_rgba_png(&raw, width as u32, height as u32)
+}
+
+fn project_icon_png(core: &Core, remote: &Remote, project_id: &str) -> Result<Vec<u8>, u16> {
+    let path = {
+        let state = core.lock();
+        state.project(project_id).filter(|p| !p.archived).ok_or(404u16)?.path.clone()
+    };
+    if let Some((at, cached)) = remote.icons.lock().unwrap().get(&path)
+        && at.elapsed() < ICON_TTL
+    {
+        return cached.as_deref().cloned().ok_or(404);
+    }
+    let found = crate::ui::project_icon(Path::new(&path)).and_then(|img| png_of(&img)).map(Arc::new);
+    {
+        let mut cache = remote.icons.lock().unwrap();
+        if cache.len() >= ICON_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(path, (Instant::now(), found.clone()));
+    }
+    found.as_deref().cloned().ok_or(404)
+}
+
+fn sky_png(remote: &Remote, scene: &str, query: &str) -> Result<Vec<u8>, u16> {
+    let scene = match scene {
+        "constellation" => "constellation",
+        "galaxy" => "galaxy",
+        "moonrise" => "moonrise",
+        _ => return Err(404),
+    };
+    let light = query.split('&').any(|part| part == "tone=light");
+    if let Some(cached) = remote.skies.lock().unwrap().get(&(scene, light)) {
+        return Ok((**cached).clone());
+    }
+    let pixels = crate::ui::sky_render(scene, SKY_SIZE);
+    let tint = crate::theme::palette(light).sky;
+    let mut raw = Vec::with_capacity(pixels.pixels.len() * 4);
+    for color in &pixels.pixels {
+        raw.extend_from_slice(&[tint.r(), tint.g(), tint.b(), color.a()]);
+    }
+    let png = Arc::new(encode_rgba_png(&raw, SKY_SIZE[0] as u32, SKY_SIZE[1] as u32).ok_or(500u16)?);
+    remote.skies.lock().unwrap().insert((scene, light), png.clone());
+    Ok((*png).clone())
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn clean_file_name(raw: &str, fallback_ext: &str) -> String {
+    let decoded = percent_decode(raw);
+    let base = decoded.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base.chars().filter(|c| !c.is_control()).take(FILE_NAME_CAP).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() { format!("attachment.{fallback_ext}") } else { trimmed.to_string() }
+}
+
+fn detect_attachment(bytes: &[u8], raw_name: &str) -> Option<(&'static str, bool)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(("png", true));
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some(("jpg", true));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(("gif", true));
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("webp", true));
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return Some(("pdf", false));
+    }
+    let decoded = percent_decode(raw_name);
+    let ext = decoded.rsplit(['/', '\\']).next().unwrap_or("").rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    if let Some(ext) = ext.as_deref()
+        && let Some(&allowed) = TEXT_EXTS.iter().find(|&&item| item == ext)
+    {
+        return Some((allowed, false));
+    }
+    std::str::from_utf8(bytes).ok().map(|_| ("txt", false))
+}
+
+fn upload_attachment(core: &Core, remote: &Remote, request: &Request, peer: IpAddr) -> Result<Value, u16> {
+    if request.body.is_empty() {
+        return Err(400);
+    }
+    if request.body.len() > ATTACHMENT_FILE_CAP {
+        return Err(413);
+    }
+    let (ext, image) = detect_attachment(&request.body, &request.file_name).ok_or(400u16)?;
+    let name = clean_file_name(&request.file_name, ext);
+    let path = crate::store::Store::save_attachment_as(core.store.dir(), &request.body, ext).map_err(|_| 500u16)?;
+    let id = path.file_name().and_then(|n| n.to_str()).ok_or(500u16)?.to_string();
+    let entry = UploadedFile { path, image, size: request.body.len() };
+    {
+        let mut uploads = remote.uploads.lock().unwrap();
+        if uploads.len() >= UPLOAD_CACHE_CAP {
+            uploads.pop_front();
+        }
+        uploads.push_back((id.clone(), entry));
+    }
+    core.log_event("remote", "", json!({"action": "upload", "image": image, "size": request.body.len(), "peer": peer.to_string()}));
+    Ok(json!({"id": id, "name": name, "image": image, "size": request.body.len()}))
+}
+
+fn file_ref(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if text.chars().any(char::is_whitespace) {
+        Value::String(text.into_owned()).to_string()
+    } else {
+        format!("@{text}")
+    }
+}
+
+fn resolve_attachments(core: &Core, remote: &Remote, body: &Value) -> Result<(Vec<PathBuf>, Vec<String>), u16> {
+    let Some(list) = body.get("attachments").filter(|v| !v.is_null()) else { return Ok((vec![], vec![])) };
+    let list = list.as_array().ok_or(400u16)?;
+    if list.len() > ATTACHMENT_COUNT_CAP {
+        return Err(400);
+    }
+    if list.is_empty() {
+        return Ok((vec![], vec![]));
+    }
+    let root = core.store.dir().join("attachments").canonicalize().map_err(|_| 400u16)?;
+    let uploads = remote.uploads.lock().unwrap();
+    let (mut images, mut refs, mut total) = (vec![], vec![], 0usize);
+    for entry in list {
+        let id = entry.as_str().ok_or(400u16)?;
+        let Some((_, file)) = uploads.iter().find(|(saved, _)| saved == id) else { return Err(400) };
+        let real = file.path.canonicalize().map_err(|_| 400u16)?;
+        if !real.starts_with(&root) || !real.is_file() {
+            return Err(400);
+        }
+        total = total.checked_add(file.size).ok_or(413u16)?;
+        if total > ATTACHMENT_TOTAL_CAP {
+            return Err(413);
+        }
+        if file.image {
+            images.push(real);
+        } else {
+            refs.push(file_ref(&real));
+        }
+    }
+    Ok((images, refs))
+}
+
 fn shown(state: &State, t: &Thread) -> bool {
     !t.archived && state.place(t).is_some_and(|(_, closed)| !closed)
 }
@@ -510,7 +769,79 @@ fn visible<'a>(state: &'a State, id: &str) -> Option<&'a Thread> {
     state.thread(id).filter(|t| shown(state, t))
 }
 
-fn summary(t: &Thread) -> Value {
+fn valid_models(state: &State, provider: Provider) -> Vec<(String, String)> {
+    match provider {
+        Provider::Claude => CLAUDE_MODELS.iter().map(|(id, name)| ((*id).into(), (*name).into())).collect(),
+        Provider::Codex => state.codex_models.clone(),
+        Provider::Agy if state.agy_models.is_empty() => AGY_MODELS.iter().map(|(id, name)| ((*id).into(), (*name).into())).collect(),
+        Provider::Agy => state.agy_models.clone(),
+    }
+}
+
+fn default_model_for(state: &State, provider: Provider, models: &[(String, String)]) -> String {
+    let prefs = state.settings.prefs(provider);
+    if provider == state.settings.model_provider() {
+        state.settings.model.clone()
+    } else if prefs.model.is_empty() {
+        models.first().map(|(id, _)| id.clone()).unwrap_or_else(|| "default".into())
+    } else {
+        prefs.model.clone()
+    }
+}
+
+fn default_effort_for(state: &State, provider: Provider) -> Option<String> {
+    let prefs = state.settings.prefs(provider);
+    if provider == state.settings.model_provider() {
+        Some(state.settings.effort.clone()).filter(|e| provider.efforts().contains(&e.as_str()))
+    } else {
+        (!prefs.effort.is_empty()).then(|| prefs.effort.clone()).filter(|e| provider.efforts().contains(&e.as_str()))
+    }
+}
+
+fn providers_json(state: &State) -> Vec<Value> {
+    Provider::ALL
+        .into_iter()
+        .filter(|&p| state.settings.prefs(p).enabled)
+        .map(|p| {
+            let models = valid_models(state, p);
+            let default_model = default_model_for(state, p, &models);
+            let default_effort = default_effort_for(state, p);
+            let model_rows: Vec<Value> = models.iter().map(|(id, label)| json!({"id": id, "label": label})).collect();
+            let effort_rows: Vec<Value> = p.efforts().iter().map(|&e| json!({"id": e, "label": effort_label(e)})).collect();
+            json!({
+                "id": p.name(),
+                "label": p.label(),
+                "short": p.short_label(),
+                "models": model_rows,
+                "efforts": effort_rows,
+                "defaultModel": default_model,
+                "defaultEffort": default_effort,
+            })
+        })
+        .collect()
+}
+
+fn validate_choice(state: &State, provider: Provider, model: Option<&str>, effort: Option<&Value>, require_model: bool) -> Result<(String, Option<String>), u16> {
+    if !state.settings.prefs(provider).enabled {
+        return Err(409);
+    }
+    let models = valid_models(state, provider);
+    let chosen_model = match model {
+        Some(m) if models.iter().any(|(id, _)| id == m) => m.to_string(),
+        Some("default") if provider == Provider::Codex && models.is_empty() => "default".into(),
+        Some(_) => return Err(400),
+        None if require_model => return Err(400),
+        None => default_model_for(state, provider, &models),
+    };
+    let chosen_effort = match effort {
+        None | Some(Value::Null) => default_effort_for(state, provider),
+        Some(Value::String(e)) if provider.efforts().contains(&e.as_str()) => Some(e.clone()),
+        Some(_) => return Err(400),
+    };
+    Ok((chosen_model, chosen_effort))
+}
+
+fn summary(state: &State, t: &Thread) -> Value {
     let captain = t.captain.as_ref();
     let (art, who) = captain.map_or_else(|| (t.name.clone(), call_sign(&t.name)), |c| (c.sprite.clone(), c.name.clone()));
     json!({
@@ -521,6 +852,11 @@ fn summary(t: &Thread) -> Value {
         "title": if t.title.is_empty() { &t.name } else { &t.title },
         "provider": t.provider.short_label(),
         "engine": t.provider.name(),
+        "model": t.model,
+        "modelLabel": model_label(state, &t.model),
+        "effort": t.effort,
+        "effortLabel": t.effort.as_deref().map(effort_label),
+        "walled": t.walled,
         "status": t.status,
         "art": art.split(' ').next(),
         "who": who,
@@ -530,26 +866,51 @@ fn summary(t: &Thread) -> Value {
 
 fn opened(state: &State, t: &Thread) -> Value {
     let workers = state.descendants(&t.id).iter().filter(|w| state.thread(w).is_some_and(Thread::busy)).count();
-    let mut out = summary(t);
+    let mut out = summary(state, t);
     out["busy"] = json!(t.busy() || t.harness.measuring);
     out["workers"] = json!(workers);
     out["queue"] = json!(t.queue);
-    out["crew"] = state.crew(&t.id).filter(|c| shown(state, c)).map(summary).collect();
+    out["crew"] = state.crew(&t.id).filter(|c| shown(state, c)).map(|c| summary(state, c)).collect();
     out
 }
 
 fn listing(state: &State) -> Value {
-    let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(summary).collect();
+    let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(|t| summary(state, t)).collect();
     let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": p.name})).collect();
-    let providers: Vec<Value> = Provider::ALL.into_iter().filter(|p| state.settings.prefs(*p).enabled).map(|p| json!({"id": p.name(), "label": p.label()})).collect();
-    json!({"api": 1, "threads": threads, "projects": projects, "providers": providers, "provider": state.settings.provider().name()})
+    json!({
+        "api": 1,
+        "threads": threads,
+        "projects": projects,
+        "providers": providers_json(state),
+        "favorites": state.settings.favorite_models,
+        "provider": state.settings.provider().name(),
+        "defaultModel": state.settings.model,
+        "defaultEffort": state.settings.effort,
+        "background": crate::ui::sky_scene(&state.settings.background),
+    })
 }
 
 fn waiting(i: &Item) -> bool {
     matches!(i.kind, Kind::Approval { answer: None, .. })
 }
 
-fn item(i: &Item) -> Value {
+fn tool_failed(provider: Provider, item: &Item) -> bool {
+    if !item.done {
+        return false;
+    }
+    match provider {
+        Provider::Claude | Provider::Agy => item.detail.starts_with("[tool failed]\n"),
+        Provider::Codex => item.text.starts_with("$ ") && item
+            .detail
+            .lines()
+            .next_back()
+            .and_then(|line| line.strip_prefix("exit "))
+            .and_then(|code| code.parse::<i64>().ok())
+            .is_some_and(|code| code != 0),
+    }
+}
+
+fn item(provider: Provider, i: &Item) -> Value {
     let open = waiting(i);
     let (approval, answer) = match i.kind {
         Kind::Approval { answer, .. } => (true, answer),
@@ -569,6 +930,7 @@ fn item(i: &Item) -> Value {
         "detail": detail,
         "diff": truncate(&i.diff, DETAIL_CAP),
         "attachments": i.attachments.len(),
+        "failed": i.kind == Kind::Tool && tool_failed(provider, i),
         "thread": child,
         "question": approval && i.text == QUESTION,
         "questions": questions,
@@ -604,16 +966,32 @@ fn transcript(core: &Core, remote: &Remote, id: &str, since: Option<&str>) -> Op
         let state = core.lock();
         let t = visible(&state, id)?;
         if since == Some(revision(t).as_str()) {
-            return Some(json!({"thread": opened(&state, t), "rev": since, "items": null}));
+            return Some(json!({
+                "thread": opened(&state, t),
+                "rev": since,
+                "items": null,
+                "background": crate::ui::sky_scene(&state.settings.background),
+            }));
         }
     }
     core.ensure_loaded(id);
-    let (thread, rev, items) = {
+    let (thread, provider, background, rev, items) = {
         let state = core.lock();
         let t = visible(&state, id)?;
-        (opened(&state, t), revision(t), recent(&t.items))
+        (
+            opened(&state, t),
+            t.provider,
+            crate::ui::sky_scene(&state.settings.background),
+            revision(t),
+            recent(&t.items),
+        )
     };
-    Some(json!({"thread": thread, "rev": rev, "items": items.iter().map(item).collect::<Vec<_>>()}))
+    Some(json!({
+        "thread": thread,
+        "rev": rev,
+        "items": items.iter().map(|i| item(provider, i)).collect::<Vec<_>>(),
+        "background": background,
+    }))
 }
 
 fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Value, peer: IpAddr) -> Result<(), u16> {
@@ -624,15 +1002,35 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
     };
     let name = match action {
         ["messages"] => {
-            let text = message_text(body)?;
+            let (images, refs) = resolve_attachments(core, remote, body)?;
+            let text = compose_message(body, &refs, !images.is_empty())?;
             if !provider_on {
                 return Err(409);
             }
             if remote.repeated(id, body) {
                 return Ok(());
             }
-            core.send(id, text);
+            core.send_with(id, &text, images);
             "message"
+        }
+        ["model"] => {
+            let (provider, model, effort) = {
+                let state = core.lock();
+                let t = visible(&state, id).ok_or(404u16)?;
+                if t.busy() {
+                    return Err(409);
+                }
+                let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
+                if t.walled && provider == Provider::Agy {
+                    return Err(403);
+                }
+                let model = body["model"].as_str().ok_or(400u16)?;
+                let (model, effort) = validate_choice(&state, provider, Some(model), body.get("effort"), true)?;
+                (provider, model, effort)
+            };
+            core.set_model(id, provider, &model, effort.as_deref());
+            core.log_event("remote", id, json!({"action": "model", "provider": provider.name(), "model": model, "effort": effort, "peer": peer.to_string()}));
+            return Ok(());
         }
         ["stop"] => {
             core.stop(id);
@@ -671,36 +1069,50 @@ fn decide(core: &Arc<Core>, id: &str, item: &str, body: &Value) -> Result<(), u1
     if applied { Ok(()) } else { Err(409) }
 }
 
-fn message_text(body: &Value) -> Result<&str, u16> {
-    let text = body["text"].as_str().map(str::trim);
-    text.filter(|t| !t.is_empty() && t.len() <= MESSAGE_CAP && !t.starts_with("/leo:")).ok_or(400)
+fn compose_message(body: &Value, file_refs: &[String], has_images: bool) -> Result<String, u16> {
+    let raw = match body.get("text") {
+        None | Some(Value::Null) if has_images || !file_refs.is_empty() => "",
+        Some(Value::String(s)) => s.as_str(),
+        _ => return Err(400),
+    };
+    let text = raw.trim();
+    if text.len() > MESSAGE_CAP || text.starts_with("/leo:") {
+        return Err(400);
+    }
+    if text.is_empty() && !has_images && file_refs.is_empty() {
+        return Err(400);
+    }
+    if file_refs.is_empty() {
+        return Ok(text.to_string());
+    }
+    if text.is_empty() {
+        Ok(file_refs.join("\n"))
+    } else {
+        Ok(format!("{text}\n{}", file_refs.join("\n")))
+    }
 }
 
 fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: IpAddr) -> Result<Value, u16> {
-    let (provider, model, effort, text) = {
+    let (images, refs) = resolve_attachments(core, remote, body)?;
+    let text = compose_message(body, &refs, !images.is_empty())?;
+    let (provider, model, effort) = {
         let state = core.lock();
         state.project(project).filter(|p| !p.archived).ok_or(404u16)?;
         let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
-        let text = message_text(body)?;
-        let settings = &state.settings;
-        let prefs = settings.prefs(provider);
-        if !prefs.enabled {
-            return Err(409);
-        }
-        let (model, effort) = if provider == settings.model_provider() {
-            (settings.model.clone(), Some(settings.effort.clone()))
-        } else {
-            let model = if prefs.model.is_empty() { "default".into() } else { prefs.model.clone() };
-            (model, (!prefs.effort.is_empty()).then(|| prefs.effort.clone()))
+        let model_opt = match body.get("model") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Err(400),
         };
-        (provider, model, effort, text)
+        let (model, effort) = validate_choice(&state, provider, model_opt, body.get("effort"), false)?;
+        (provider, model, effort)
     };
     if remote.repeated(&format!("new {project}"), body) {
         return Ok(json!({}));
     }
     let id = core.new_thread(project, provider, &model, None);
     core.edit(&id, |t| t.effort = effort);
-    core.send(&id, text);
+    core.send_with(&id, &text, images);
     core.log_event("remote", &id, json!({"action": "new thread", "peer": peer.to_string()}));
     Ok(json!({"thread": id}))
 }
@@ -1256,6 +1668,162 @@ mod tests {
         assert!(home.join("code/fresh/.git").is_dir());
         let listed = r.get("/api/threads").1;
         assert!(listed["projects"].as_array().unwrap().iter().any(|p| p["id"] == made["project"] && p["name"] == "fresh"));
+    }
+
+    #[test]
+    fn model_catalog_validation_and_walled_threads() {
+        let r = Running::new();
+        r.core.update(|st| {
+            st.settings.claude.path = "/usr/bin/false".into();
+            st.settings.codex.path = "/usr/bin/false".into();
+            st.settings.agy.enabled = true;
+            st.settings.agy.path = "/usr/bin/false".into();
+            st.codex_models = vec![("gpt-test".into(), "GPT Test".into())];
+        });
+        let (code, listed) = r.get("/api/threads");
+        assert_eq!(code, 200);
+        let providers = listed["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 3);
+        assert!(providers.iter().any(|p| p["id"] == "claude" && p["models"].as_array().unwrap().iter().any(|m| m["id"] == "claude-sonnet-5-6")));
+        assert!(providers.iter().any(|p| p["id"] == "codex" && p["models"][0]["id"] == "gpt-test"));
+        assert!(providers.iter().any(|p| p["id"] == "agy" && p["efforts"].as_array().unwrap().iter().any(|e| e["id"] == "medium")));
+
+        assert_eq!(r.request("POST", &format!("/api/threads/{}/model", r.id), "", "{}").0, 401);
+        assert_eq!(r.post("model", json!({"provider": "claude", "model": "not-a-model", "effort": "high"})), 400);
+        assert_eq!(r.post("model", json!({"provider": "agy", "model": "gemini-helium", "effort": "ultra"})), 400);
+        assert_eq!(r.post("model", json!({"provider": "claude", "model": "claude-sonnet-5-6", "effort": "high"})), 202);
+        {
+            let st = r.core.lock();
+            let t = st.thread(&r.id).unwrap();
+            assert_eq!((t.provider, t.model.as_str(), t.effort.as_deref()), (Provider::Claude, "claude-sonnet-5-6", Some("high")));
+        }
+
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let (code, made) = r.send(&format!("/api/projects/{project}/threads"), json!({"provider": "codex", "model": "nope", "text": "hi"}));
+        assert_eq!((code, made), (400, json!({})));
+        assert_eq!(r.send(&format!("/api/projects/{project}/threads"), json!({"provider": "agy", "model": "gemini-helium", "effort": "max", "text": "hi"})).0, 400);
+        let (code, made) = r.send(&format!("/api/projects/{project}/threads"), json!({"provider": "codex", "model": "gpt-test", "effort": "low", "text": "hi"}));
+        assert_eq!(code, 200);
+        let created = made["thread"].as_str().unwrap().to_string();
+        {
+            let st = r.core.lock();
+            let t = st.thread(&created).unwrap();
+            assert_eq!((t.provider, t.model.as_str(), t.effort.as_deref()), (Provider::Codex, "gpt-test", Some("low")));
+        }
+        r.core.cancel(&created);
+
+        r.core.edit(&r.id, |t| t.walled = true);
+        assert_eq!(r.post("model", json!({"provider": "agy", "model": "gemini-helium", "effort": "medium"})), 403);
+        assert_eq!(r.core.lock().thread(&r.id).unwrap().provider, Provider::Claude);
+        r.core.edit(&r.id, |t| t.status = Status::Running);
+        assert_eq!(r.post("model", json!({"provider": "claude", "model": "claude-opus-5-6", "effort": "high"})), 409);
+    }
+
+    #[test]
+    fn attachments_require_token_enforce_caps_and_attach_on_send() {
+        let r = Running::new();
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let upload = |tok: &str, name: &str, bytes: &[u8]| {
+            let mut stream = r.connect();
+            let head = format!(
+                "POST /api/attachments HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {tok}\r\nX-File-Name: {name}\r\nContent-Length: {}\r\n\r\n",
+                bytes.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(bytes);
+            let mut out = vec![];
+            let _ = stream.read_to_end(&mut out);
+            let out = String::from_utf8_lossy(&out);
+            let code = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+            let body = out.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str::<Value>(b).ok()).unwrap_or(Value::Null);
+            (code, body)
+        };
+
+        assert_eq!(upload("", "a.png", &png).0, 401);
+        assert_eq!(
+            r.raw(&format!("POST /api/attachments HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer \r\nContent-Length: {}\r\n\r\n", ATTACHMENT_FILE_CAP + 1)).0,
+            401
+        );
+        assert_eq!(
+            r.raw(&format!("POST /api/attachments HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n", r.token, ATTACHMENT_FILE_CAP + 1)).0,
+            413
+        );
+        assert_eq!(upload(&r.token, "empty.png", b"").0, 400);
+        assert_eq!(upload(&r.token, "blob.bin", &[0xff, 0xfe, 0x00, 0x01]).0, 400);
+
+        let (code, img_up) = upload(&r.token, "..%2F..%2Fshot.png", &png);
+        assert_eq!(code, 200);
+        let img_id = img_up["id"].as_str().unwrap().to_string();
+        assert_eq!(img_up["image"], true);
+        assert_eq!(img_up["name"], "shot.png");
+        assert!(img_id.ends_with(".png") && !img_id.contains('/'));
+
+        let (code, txt_up) = upload(&r.token, "notes.md", b"hello notes");
+        assert_eq!(code, 200);
+        let txt_id = txt_up["id"].as_str().unwrap().to_string();
+        assert_eq!(txt_up["image"], false);
+        assert!(txt_id.ends_with(".md"));
+
+        assert!(upload(&r.token, "evil.svg", b"<svg></svg>").1["id"].as_str().unwrap().ends_with(".txt"));
+
+        r.core.edit(&r.id, |t| t.status = Status::Running);
+        assert_eq!(r.post("messages", json!({"text": "x", "attachments": ["../evil.png"]})), 400);
+        assert_eq!(r.post("messages", json!({"text": "x", "attachments": [img_id, img_id, img_id, img_id, img_id]})), 400);
+        assert_eq!(r.post("messages", json!({"text": "", "attachments": [img_id, txt_id]})), 202);
+        {
+            let st = r.core.lock();
+            let t = st.thread(&r.id).unwrap();
+            assert_eq!(t.queue.len(), 1);
+            assert!(t.queue[0].contains(&txt_id));
+            assert_eq!(t.queue_images[0].len(), 1);
+            assert!(t.queue_images[0][0].ends_with(&img_id));
+        }
+    }
+
+    #[test]
+    fn project_icons_and_sky_require_token_and_respect_archive() {
+        let r = Running::new();
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let path = PathBuf::from(r.core.lock().project(&project).unwrap().path.clone());
+        assert_eq!(r.request("GET", &format!("/api/projects/{project}/icon"), "", "").0, 401);
+        assert_eq!(r.request("GET", &format!("/api/projects/{project}/icon"), &r.token, "").0, 404);
+        std::fs::create_dir_all(path.join("assets")).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 80, 160, 255])).save(path.join("assets/icon.png")).unwrap();
+        r.core.remote.get().unwrap().icons.lock().unwrap().clear();
+        let (code, icon) = r.request("GET", &format!("/api/projects/{project}/icon"), &r.token, "");
+        assert_eq!(code, 200);
+        assert!(!icon.is_empty());
+
+        assert_eq!(r.request("GET", "/api/sky/constellation", "", "").0, 401);
+        assert_eq!(r.request("GET", "/api/sky/unknown", &r.token, "").0, 404);
+        assert_eq!(r.request("GET", "/api/sky/galaxy?tone=dark", &r.token, "").0, 200);
+        assert_eq!(r.request("GET", "/api/sky/moonrise?tone=light", &r.token, "").0, 200);
+        r.core.update(|st| st.settings.background = "galaxy".into());
+        assert_eq!(r.get("/api/threads").1["background"], "galaxy");
+        assert_eq!(r.read()["background"], "galaxy");
+
+        r.core.set_project_archived(&project, true);
+        assert_eq!(r.request("GET", &format!("/api/projects/{project}/icon"), &r.token, "").0, 404);
+    }
+
+    #[test]
+    fn tool_failed_flag_matches_desktop_rules() {
+        let mut claude_fail = Item::new(Kind::Tool, "$ git pull");
+        claude_fail.done = true;
+        claude_fail.detail = "[tool failed]\nconflict".into();
+        assert_eq!(item(Provider::Claude, &claude_fail)["failed"], true);
+        let mut codex_fail = Item::new(Kind::Tool, "$ git pull");
+        codex_fail.done = true;
+        codex_fail.detail = "error\nexit 1".into();
+        assert_eq!(item(Provider::Codex, &codex_fail)["failed"], true);
+        let mut codex_ok = Item::new(Kind::Tool, "$ git pull");
+        codex_ok.done = true;
+        codex_ok.detail = "ok\nexit 0".into();
+        assert_eq!(item(Provider::Codex, &codex_ok)["failed"], false);
     }
 
     #[test]

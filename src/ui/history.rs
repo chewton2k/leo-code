@@ -17,6 +17,9 @@ struct Past {
     project: String,
     title: String,
     detail: String,
+    face: (String, String),
+    provider: Provider,
+    color: Color32,
     archived: bool,
     last_active: i64,
 }
@@ -94,6 +97,9 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
                 project: t.project.clone(),
                 title: t.title.clone(),
                 detail,
+                face: face(t),
+                provider: t.provider,
+                color: status_color(t),
                 archived: t.archived,
                 last_active: t.last_active,
             })
@@ -186,10 +192,24 @@ impl App {
         if response.has_focus() {
             ui.painter().rect_stroke(body, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
         }
-        let mut content = ui.new_child(egui::UiBuilder::new().id_salt(&past.id).max_rect(body.shrink2(egui::vec2(12.0, 7.0))));
-        content.spacing_mut().item_spacing.y = 2.0;
-        content.add(egui::Label::new(RichText::new(&past.title).font(medium(13.5)).color(p().text)).truncate().selectable(false));
-        content.add(egui::Label::new(RichText::new(&detail).size(12.0).color(p().faint)).truncate().selectable(false));
+        let mut content = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(&past.id)
+                .max_rect(body.shrink2(egui::vec2(12.0, 6.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        content.spacing_mut().item_spacing.x = 8.0;
+        content.scope(|ui| {
+            if past.archived {
+                ui.multiply_opacity(0.5);
+            }
+            agent_mark(ui, &past.face, past.provider, Some(past.color));
+        });
+        content.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add(egui::Label::new(RichText::new(&past.title).font(medium(13.5)).color(p().text)).truncate().selectable(false));
+            ui.add(egui::Label::new(RichText::new(&detail).size(12.0).color(p().faint)).truncate().selectable(false));
+        });
         if first {
             self.hot.insert("history-first", response.rect);
         }

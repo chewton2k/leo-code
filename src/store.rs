@@ -375,9 +375,16 @@ impl Store {
     }
 
     pub fn save_attachment(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+        Self::save_attachment_as(dir, bytes, "png")
+    }
+
+    pub fn save_attachment_as(dir: &Path, bytes: &[u8], ext: &str) -> Result<PathBuf, String> {
+        if ext.is_empty() || ext.len() > 10 || !ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+            return Err("invalid attachment extension".into());
+        }
         let dir = dir.join("attachments");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let path = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
+        let path = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
         atomic_write(&path, bytes)?;
         Ok(path)
     }

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 mod agents;
 mod avatar;
+pub(crate) use avatar::find as project_icon;
 mod captains;
 mod changes;
 mod compare;
@@ -31,6 +32,7 @@ mod sections;
 mod settings;
 mod sidebar;
 mod sky;
+pub(crate) use sky::{render as sky_render, scene as sky_scene};
 mod sprites;
 pub(crate) use sprites::web_art;
 mod syntax;

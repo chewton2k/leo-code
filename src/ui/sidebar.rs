@@ -704,7 +704,13 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if hovered && draft.is_none() {
                     let label = if t.archived { "Unarchive" } else { "Archive" };
-                    let button = ui.add_sized([20.0, 20.0], egui::Button::new(ico(icon::ARCHIVE).color(p().muted)).frame(false));
+                    // small() skips Button's interact_size.y (28pt) clamp that shifted the icon 4pt below center.
+                    let button = ui.add(
+                        egui::Button::new(ico(icon::ARCHIVE).color(p().muted))
+                            .frame(false)
+                            .small()
+                            .min_size(egui::vec2(20.0, 20.0)),
+                    );
                     button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
                     archive = button.on_hover_text(label).clicked();
                 }

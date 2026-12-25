@@ -31,7 +31,7 @@ pub(super) enum ProjectIcon {
     Missing,
 }
 
-fn find(root: &Path) -> Option<egui::ColorImage> {
+pub(crate) fn find(root: &Path) -> Option<egui::ColorImage> {
     FILES.iter().find_map(|name| load(&root.join(name)))
 }
 

@@ -8,7 +8,7 @@ const SCALE: f64 = 1.5;
 const STEP: usize = 32;
 const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
-pub(super) fn scene(saved: &str) -> &'static str {
+pub(crate) fn scene(saved: &str) -> &'static str {
     SCENES.iter().find(|(id, _)| *id == saved).unwrap_or(&SCENES[0]).0
 }
 
@@ -151,7 +151,7 @@ impl Canvas {
     }
 }
 
-fn render(scene: &str, [width, height]: [usize; 2]) -> ColorImage {
+pub(crate) fn render(scene: &str, [width, height]: [usize; 2]) -> ColorImage {
     let mut canvas = Canvas { width, height, alpha: vec![0; width * height] };
     let (w, h) = (width as f64 / SCALE, height as f64 / SCALE);
     match scene {

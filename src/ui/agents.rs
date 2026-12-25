@@ -1,5 +1,88 @@
 use super::*;
 
+/// Where a row's title starts, past the portrait, so the line under it lines up.
+const TITLE_INSET: f32 = 36.0;
+const ROW_HEIGHT: f32 = 52.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentGroup {
+    NeedsAttention,
+    Working,
+    Failed,
+    Stopping,
+    Finished,
+    Cancelled,
+    Idle,
+}
+
+impl AgentGroup {
+    const ALL: [AgentGroup; 7] = [
+        AgentGroup::NeedsAttention,
+        AgentGroup::Working,
+        AgentGroup::Failed,
+        AgentGroup::Stopping,
+        AgentGroup::Finished,
+        AgentGroup::Cancelled,
+        AgentGroup::Idle,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn heading(self) -> &'static str {
+        match self {
+            AgentGroup::NeedsAttention => "Needs your attention",
+            AgentGroup::Working => "Working",
+            AgentGroup::Failed => "Failed",
+            AgentGroup::Stopping => "Stopping",
+            AgentGroup::Finished => "Finished",
+            AgentGroup::Cancelled => "Cancelled",
+            AgentGroup::Idle => "Idle",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            AgentGroup::NeedsAttention => icon::WARNING,
+            AgentGroup::Working => icon::CIRCLE_NOTCH,
+            AgentGroup::Failed => icon::X_CIRCLE,
+            AgentGroup::Stopping => icon::STOP_CIRCLE,
+            AgentGroup::Finished => icon::CHECK_CIRCLE,
+            AgentGroup::Cancelled => icon::STOP,
+            AgentGroup::Idle => icon::CIRCLE,
+        }
+    }
+
+    fn color(self) -> Color32 {
+        match self {
+            AgentGroup::NeedsAttention | AgentGroup::Working => p().agent,
+            AgentGroup::Failed => p().bad,
+            AgentGroup::Stopping | AgentGroup::Cancelled => p().warn,
+            AgentGroup::Finished => p().good,
+            AgentGroup::Idle => p().faint,
+        }
+    }
+
+    fn muted_title(self) -> bool {
+        matches!(self, AgentGroup::Finished | AgentGroup::Cancelled | AgentGroup::Idle)
+    }
+}
+
+fn classify(t: &Thread) -> (AgentGroup, &'static str) {
+    match t.status {
+        Status::WaitingApproval => (AgentGroup::NeedsAttention, "Approval needed"),
+        Status::Running => (AgentGroup::Working, "Working"),
+        Status::Idle if t.harness.measuring => (AgentGroup::Working, "Checking goal"),
+        Status::Failed => (AgentGroup::Failed, "Failed"),
+        Status::Stopping => (AgentGroup::Stopping, "Stopping"),
+        Status::Idle if t.last_turn_stopped => (AgentGroup::Cancelled, "Stopped"),
+        Status::Idle if t.final_text.is_some() => (AgentGroup::Finished, "Result ready"),
+        Status::Cancelled => (AgentGroup::Cancelled, "Cancelled"),
+        Status::Idle => (AgentGroup::Idle, "Idle"),
+    }
+}
+
 struct AgentRow {
     id: String,
     title: String,
@@ -29,21 +112,11 @@ pub(super) fn activity(t: &Thread) -> String {
     summary.unwrap_or(&t.harness.task).chars().take(160).take_while(|&c| !matches!(c, '\n' | '\r')).collect()
 }
 
-fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow>; 3] {
-    let mut sections = [vec![], vec![], vec![]];
+fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow>; AgentGroup::ALL.len()] {
+    let mut sections: [Vec<AgentRow>; AgentGroup::ALL.len()] = std::array::from_fn(|_| Vec::new());
     for t in st.threads.iter().filter(|t| !t.archived) {
         let Some((project_name, false)) = st.place(t) else { continue };
-        let (section, label) = match t.status {
-            Status::WaitingApproval => (0, "Approval needed"),
-            Status::Failed => (0, "Failed"),
-            Status::Running => (1, "Working"),
-            Status::Stopping => (1, "Stopping"),
-            Status::Idle if t.harness.measuring => (1, "Checking goal"),
-            Status::Cancelled => (2, "Cancelled"),
-            Status::Idle if t.last_turn_stopped => (2, "Stopped"),
-            Status::Idle if t.final_text.is_some() => (2, "Result ready"),
-            Status::Idle => continue,
-        };
+        let (group, label) = classify(t);
         let provider = match t.provider {
             Provider::Claude => "Claude",
             Provider::Codex => "Codex",
@@ -62,8 +135,8 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
         if t.context_tokens > 0 {
             detail.push_str(&format!(" · {}% context", t.context_percent()));
         }
-        let unread = section == 2 && t.final_text.is_some() && t.turn > seen_turn.get(&t.id).copied().unwrap_or_default();
-        sections[section].push(AgentRow {
+        let unread = group == AgentGroup::Finished && t.final_text.is_some() && t.turn > seen_turn.get(&t.id).copied().unwrap_or_default();
+        sections[group.index()].push(AgentRow {
             id: t.id.clone(),
             title: t.title.clone(),
             project: t.project.clone(),
@@ -71,7 +144,7 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
             activity: activity(t),
             face: face(t),
             provider: t.provider,
-            color: status_color(t),
+            color: group.color(),
             label,
             last_active: t.last_active,
             unread,
@@ -110,8 +183,8 @@ impl App {
                 ui.label(RichText::new("Agents").font(medium(14.0)).color(p().text));
             });
         });
-        Frame::new().inner_margin(Margin::symmetric(24, 8)).show(ui, |ui| {
-            if sections.iter().all(Vec::is_empty) {
+        if sections.iter().all(Vec::is_empty) {
+            Frame::new().inner_margin(Margin::symmetric(24, 8)).show(ui, |ui| {
                 ui.add_space((ui.available_height() * 0.28).max(32.0));
                 ui.vertical_centered(|ui| {
                     blot(ui, 36.0, p().muted);
@@ -120,72 +193,108 @@ impl App {
                     ui.add_space(4.0);
                     ui.label(RichText::new("Agent activity across your projects will appear here.").color(p().muted));
                 });
-                return;
-            }
-            let key = ui.make_persistent_id("agent-section");
-            let mut filter = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or_default();
-            let names = ["Needs you", "Working", "Finished"];
-            if filter > 0 && sections[filter - 1].is_empty() {
-                filter = 0;
-            }
-            if sections.iter().filter(|rows| !rows.is_empty()).count() > 1 {
+            });
+            return;
+        }
+        let key = ui.make_persistent_id("agent-section");
+        let mut filter = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or_default();
+        if filter > AgentGroup::ALL.len() || (filter > 0 && sections[filter - 1].is_empty()) {
+            filter = 0;
+        }
+        let non_empty = sections.iter().filter(|rows| !rows.is_empty()).count();
+        if non_empty > 1 {
+            column(ui, |ui| {
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut filter, 0, "All");
-                    for (i, rows) in sections.iter().enumerate().filter(|(_, rows)| !rows.is_empty()) {
-                        ui.selectable_value(&mut filter, i + 1, format!("{}  {}", names[i], rows.len()));
+                    for group in AgentGroup::ALL {
+                        let count = sections[group.index()].len();
+                        if count > 0 {
+                            ui.selectable_value(&mut filter, group.index() + 1, format!("{}  {count}", group.heading()));
+                        }
                     }
                 });
                 ui.add_space(8.0);
-            } else {
-                filter = 0;
-            }
-            ui.data_mut(|d| d.insert_temp(key, filter));
-            egui::ScrollArea::vertical().id_salt(("agents-overview", filter)).auto_shrink(false).show(ui, |ui| {
-                for (i, rows) in sections.into_iter().enumerate() {
-                    if rows.is_empty() || (filter > 0 && filter != i + 1) {
+            });
+        } else {
+            filter = 0;
+        }
+        ui.data_mut(|d| d.insert_temp(key, filter));
+        egui::ScrollArea::vertical().id_salt(("agents-overview", filter)).auto_shrink(false).show(ui, |ui| {
+            column(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(4.0);
+                let mut first_group = true;
+                for (group, rows) in AgentGroup::ALL.into_iter().zip(sections) {
+                    if rows.is_empty() || (filter > 0 && filter != group.index() + 1) {
                         continue;
                     }
                     if filter == 0 {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(names[i]).font(medium(14.0)).color(p().text));
+                        if !first_group {
+                            ui.add_space(12.0);
+                        }
+                        first_group = false;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(ico(group.icon()).size(13.0).color(group.color()));
+                            ui.label(RichText::new(group.heading()).font(medium(13.0)).color(group.color()));
+                            ui.label(RichText::new(rows.len().to_string()).size(12.0).color(p().faint));
+                        });
+                        ui.add_space(4.0);
                     }
-                    for agent in rows {
-                        let height = if agent.activity.is_empty() { 52.0 } else { 72.0 };
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
-                        if !ui.is_rect_visible(rect) {
-                            continue;
-                        }
-                        let response = ui.interact(rect, ui.id().with(("open-agent", &agent.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let label = format!("{}{}, {}, {}, {}", agent.title, if agent.unread { ", unread" } else { "" }, agent.label, agent.detail, agent.activity);
-                        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_str()));
-                        ui.painter().rect_filled(rect, 8, row_fill(ui, &response, false));
-                        if response.has_focus() {
-                            ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                        }
-                        let mut content = ui.new_child(egui::UiBuilder::new().id_salt(&agent.id).max_rect(rect.shrink2(egui::vec2(8.0, 5.0))));
-                        content.spacing_mut().item_spacing.y = 2.0;
-                        content.horizontal(|ui| {
-                            agent_mark(ui, &agent.face, agent.provider, Some(agent.color));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let status = RichText::new(agent.label);
-                                ui.label(if agent.unread { status.font(medium(12.0)).color(p().text) } else { status.size(12.0).color(p().muted) });
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    let title = RichText::new(&agent.title).color(if i == 2 && !agent.unread { p().muted } else { p().text });
-                                    let title = if agent.unread { title.font(medium(14.0)) } else { title };
-                                    ui.add(egui::Label::new(title).truncate());
+                    let color = group.color();
+                    let small = egui::TextStyle::Small.resolve(ui.style());
+                    Frame::new().fill(p().ground).stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(4).show(ui, |ui| {
+                        for agent in rows {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
+                            if !ui.is_rect_visible(rect) {
+                                continue;
+                            }
+                            let response = ui.interact(rect, ui.id().with(("open-agent", &agent.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let label = if agent.activity.is_empty() {
+                                format!("{}{}, {}, {}", agent.title, if agent.unread { ", unread" } else { "" }, agent.label, agent.detail)
+                            } else {
+                                format!("{}{}, {}, {}, {}", agent.title, if agent.unread { ", unread" } else { "" }, agent.label, agent.detail, agent.activity)
+                            };
+                            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_str()));
+                            ui.painter().rect_filled(rect, 8, row_fill(ui, &response, false));
+                            if response.has_focus() {
+                                ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                            }
+                            let mut content = ui.new_child(egui::UiBuilder::new().id_salt(&agent.id).max_rect(rect.shrink2(egui::vec2(12.0, 7.0))));
+                            content.spacing_mut().item_spacing.y = 2.0;
+                            // Match interact_size.y to agent_mark height so horizontal() doesn't push line 2 past the row.
+                            content.spacing_mut().interact_size.y = 20.0;
+                            content.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                agent_mark(ui, &agent.face, agent.provider, Some(agent.color));
+                                ui.add_space(2.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let status = RichText::new(agent.label).color(color);
+                                    ui.label(if agent.unread || !group.muted_title() { status.font(medium(12.0)) } else { status.size(12.0) });
+                                    ui.label(ico(group.icon()).size(12.0).color(color));
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        let title = RichText::new(&agent.title)
+                                            .font(medium(13.5))
+                                            .color(if group.muted_title() && !agent.unread { p().muted } else { p().text });
+                                        ui.add(egui::Label::new(title).truncate());
+                                    });
                                 });
                             });
-                        });
-                        if !agent.activity.is_empty() {
-                            content.add(egui::Label::new(RichText::new(&agent.activity).size(13.0).color(p().text)).truncate());
+                            let mut line = egui::text::LayoutJob::default();
+                            line.append(&agent.detail, TITLE_INSET, egui::TextFormat::simple(small.clone(), p().faint));
+                            if !agent.activity.is_empty() {
+                                line.append(&format!(" · {}", agent.activity), 0.0, egui::TextFormat::simple(small.clone(), p().muted));
+                            }
+                            content.add(egui::Label::new(line).truncate());
+                            self.hot.entry("agent-first").or_insert(response.rect);
+                            if response.on_hover_text(label).clicked() {
+                                self.open_thread(agent.project, agent.id);
+                            }
                         }
-                        content.add(egui::Label::new(RichText::new(&agent.detail).size(12.0).color(p().muted)).truncate());
-                        self.hot.entry("agent-first").or_insert(response.rect);
-                        if response.on_hover_text(label).clicked() {
-                            self.open_thread(agent.project, agent.id);
-                        }
-                    }
+                    });
                 }
+                ui.add_space(16.0);
             });
         });
     }
@@ -196,11 +305,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_overview_groups_projects_status_and_unread_results() {
-        let thread = |id: &str, project: &str, status: &str| {
+    fn agent_overview_groups_every_status_with_attention_first_then_working() {
+        let thread = |id: &str, project: &str, status: &str, final_text: Option<&str>| {
             serde_json::from_value::<Thread>(serde_json::json!({
                 "id": id, "project": project, "title": id, "provider": "codex", "model": "default", "status": status,
-                "turn": 1, "final_text": "result",
+                "turn": 1, "final_text": final_text,
             })).unwrap()
         };
         let projects = [("one", false), ("two", false), ("archive", true)].into_iter().map(|(name, archived)| Project {
@@ -209,12 +318,17 @@ mod tests {
         let mut st = State {
             projects,
             threads: vec![
-                thread("approval", "two", "WaitingApproval"),
-                thread("running", "one", "Running"),
-                thread("stopped", "two", "Idle"),
-                thread("done", "one", "Idle"),
-                thread("hidden project", "archive", "Failed"),
-                thread("hidden thread", "one", "Running"),
+                thread("approval", "two", "WaitingApproval", Some("result")),
+                thread("running", "one", "Running", Some("result")),
+                thread("measuring", "one", "Idle", None),
+                thread("failed", "two", "Failed", None),
+                thread("stopping", "one", "Stopping", None),
+                thread("done", "one", "Idle", Some("result")),
+                thread("stopped", "two", "Idle", Some("result")),
+                thread("cancelled", "one", "Cancelled", None),
+                thread("idle", "one", "Idle", None),
+                thread("hidden project", "archive", "Failed", None),
+                thread("hidden thread", "one", "Running", None),
             ],
             ..State::default()
         };
@@ -225,18 +339,32 @@ mod tests {
         st.threads[1].queue.push("Follow up".into());
         st.threads[1].context_window = 100;
         st.threads[1].context_tokens = 65;
-        st.threads[2].last_turn_stopped = true;
-        st.threads[5].archived = true;
-        let [needs, working, finished] = agent_sections(&st, &HashMap::from([("stopped".into(), 1)]));
-        assert_eq!(needs.iter().map(|r| (r.id.as_str(), r.project.as_str())).collect::<Vec<_>>(), [("approval", "two")]);
-        assert_eq!(working.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["running"]);
+        st.threads[2].harness.measuring = true;
+        st.threads[6].last_turn_stopped = true;
+        st.threads[10].archived = true;
+        let sections = agent_sections(&st, &HashMap::from([("stopped".into(), 1)]));
+        let [needs, working, failed, stopping, finished, cancelled, idle] = sections;
+        assert_eq!(AgentGroup::ALL[..2], [AgentGroup::NeedsAttention, AgentGroup::Working]);
+        assert_eq!(needs.iter().map(|r| (r.id.as_str(), r.label, r.project.as_str())).collect::<Vec<_>>(), [("approval", "Approval needed", "two")]);
+        assert_eq!(working.iter().map(|r| (r.id.as_str(), r.label)).collect::<Vec<_>>(), [("running", "Working"), ("measuring", "Checking goal")]);
         assert_eq!(working[0].activity, "Build");
         assert_eq!(working[0].detail, "one · Codex · 1/2 steps · 1 queued · 65% context");
+        assert_eq!(failed.iter().map(|r| (r.id.as_str(), r.label)).collect::<Vec<_>>(), [("failed", "Failed")]);
+        assert_eq!(stopping.iter().map(|r| (r.id.as_str(), r.label)).collect::<Vec<_>>(), [("stopping", "Stopping")]);
+        assert_eq!(finished.iter().map(|r| (r.id.as_str(), r.label, r.unread)).collect::<Vec<_>>(), [("done", "Result ready", true)]);
         assert_eq!(finished[0].activity, "result");
+        assert_eq!(cancelled.iter().map(|r| (r.id.as_str(), r.label, r.unread)).collect::<Vec<_>>(), [("stopped", "Stopped", false), ("cancelled", "Cancelled", false)]);
+        assert_eq!(idle.iter().map(|r| (r.id.as_str(), r.label)).collect::<Vec<_>>(), [("idle", "Idle")]);
+        assert_eq!(needs[0].color, p().agent);
+        assert_eq!(working[0].color, p().agent);
+        assert_eq!(failed[0].color, p().bad);
+        assert_eq!(stopping[0].color, p().warn);
+        assert_eq!(finished[0].color, p().good);
+        assert_eq!(cancelled[0].color, p().warn);
+        assert_eq!(idle[0].color, p().faint);
         st.threads[1].worktree_pending = true;
         assert_eq!(activity(&st.threads[1]), "Preparing worktree");
         st.threads[1].status = Status::Failed;
         assert_eq!(activity(&st.threads[1]), "Worktree unavailable");
-        assert_eq!(finished.iter().map(|r| (r.label, r.unread)).collect::<Vec<_>>(), [("Result ready", true), ("Stopped", false)]);
     }
 }
