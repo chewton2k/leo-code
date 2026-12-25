@@ -383,8 +383,8 @@ main.chat {
 }
 
 main.sub {
-  padding-top: calc(76px + var(--note-h, 0px) + env(safe-area-inset-top));
-  padding-bottom: calc(36px + env(safe-area-inset-bottom));
+  padding-top: calc(74px + var(--note-h, 0px) + env(safe-area-inset-top));
+  padding-bottom: calc(40px + env(safe-area-inset-bottom));
 }
 
 main > * {
@@ -3294,7 +3294,15 @@ pre {
 }
 
 .s-block:first-child > .s-heading {
-  margin-top: 8px;
+  margin-top: 6px;
+}
+
+.s-block {
+  min-width: 0;
+}
+
+.s-group {
+  min-width: 0;
 }
 
 .s-foot {
@@ -3580,8 +3588,9 @@ button.s-row:disabled {
   width: 15px;
   height: 15px;
   fill: none;
-  stroke: currentColor;
+  stroke: transparent;
   stroke-width: 2.6;
+  transition: stroke 150ms ease;
 }
 
 [aria-checked="true"] > .s-tick,
@@ -3589,6 +3598,43 @@ button.s-row:disabled {
   background: var(--accent);
   box-shadow: none;
   color: var(--on-accent);
+}
+
+[aria-checked="true"] > .s-tick svg,
+[aria-checked="true"] .s-cap .s-tick svg {
+  stroke: var(--on-accent);
+}
+
+header[data-mode="sub"] {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
+  align-items: center;
+}
+
+header[data-mode="sub"] #heading {
+  text-align: center;
+}
+
+header[data-mode="sub"] h1 {
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+header[data-mode="sub"] #subtitle:empty {
+  display: none;
+}
+
+header[data-mode="sub"] #header-actions {
+  justify-self: end;
+}
+
+main.sub {
+  padding-bottom: calc(40px + env(safe-area-inset-bottom));
+}
+
+.s-group .s-val {
+  flex: none;
 }
 
 .s-grid3 {

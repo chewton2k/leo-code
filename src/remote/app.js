@@ -4566,7 +4566,7 @@ function parse(hash) {
 }
 
 function syncTabs(name) {
-  const show = (isTabView(name) || name === "setting") && Boolean(token);
+  const show = isTabView(name) && Boolean(token);
   setTabbarVisible(show);
   if (!show) return;
   const idx = TAB_INDEX[name] ?? 0;
@@ -4616,7 +4616,7 @@ function route() {
   headerEl.classList.remove("is-scrolled");
   content.classList.toggle("chat", chatView);
   content.classList.toggle("sub", view.name === "add" || view.name === "setting");
-  content.classList.toggle("tabbed", view.name === "setting");
+  content.classList.remove("tabbed");
   applyNavAnimation(navDir);
   navDir = "";
 
