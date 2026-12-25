@@ -200,14 +200,14 @@ impl App {
                 }
             }
         } else if focused && !composing {
-            if !form.skill_input.trim().is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+            if !form.skill_input.trim().is_empty() && ui.input_mut(|i| consume_bare(i, Key::Enter)) {
                 let raw = std::mem::take(&mut form.skill_input);
                 push_skills(&mut form.skills, &raw);
                 ui.data_mut(|d| d.remove_temp::<String>(dismissed_id));
                 ui.memory_mut(|m| m.request_focus(input_id));
             } else if form.skill_input.is_empty()
                 && !form.skills.is_empty()
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Backspace))
+                && ui.input_mut(|i| consume_bare(i, Key::Backspace))
             {
                 form.skills.pop();
             }

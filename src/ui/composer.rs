@@ -524,7 +524,7 @@ impl App {
                 return None;
             }
             let menu_key = format!("plain\0{start}\0{end}");
-            let sel = ui.data(|d| d.get_temp::<(String, usize)>(egui::Id::new("composer-menu-sel"))).filter(|s| s.0 == menu_key).map_or(0, |s| s.1);
+            let sel = ui.data(|d| d.get_temp::<(String, usize)>(edit_id.with("composer-menu-sel"))).filter(|s| s.0 == menu_key).map_or(0, |s| s.1);
             return Some(Menu { key: menu_key, start, end, sel: sel.min(rows.len() - 1), is_trigger: false, rows });
         };
         if ui.data(|d| d.get_temp::<usize>(dismissed)) == Some(start) {
@@ -554,7 +554,7 @@ impl App {
             return None;
         }
         let key = format!("{trigger}{q}");
-        let sel = ui.data(|d| d.get_temp::<(String, usize)>(egui::Id::new("composer-menu-sel"))).filter(|s| s.0 == key).map_or(0, |s| s.1);
+        let sel = ui.data(|d| d.get_temp::<(String, usize)>(edit_id.with("composer-menu-sel"))).filter(|s| s.0 == key).map_or(0, |s| s.1);
         Some(Menu { key, start, end, sel: sel.min(rows.len() - 1), is_trigger: true, rows })
     }
 
@@ -592,7 +592,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
                     ui.spacing_mut().button_padding = egui::vec2(11.0, 5.0);
-                    ui.label(RichText::new(format!("\"/{raw}\" is not an installed skill.")).size(13.0).color(p().warn));
+                    ui.label(RichText::new(format!("\"/{raw}\" is not a known command.")).size(13.0).color(p().warn));
                     let btn = egui::Button::new(RichText::new(format!("Use /{fix}")).size(13.0).color(p().text))
                         .fill(p().tint)
                         .corner_radius(8)
@@ -603,7 +603,8 @@ impl App {
                 });
             });
         if apply {
-            self.splice(ui.ctx(), edit_id, start, word_end, &format!("/{fix} "));
+            let gap = if self.draft.chars().nth(word_end).is_some_and(char::is_whitespace) { "" } else { " " };
+            self.splice(ui.ctx(), edit_id, start, word_end, &format!("/{fix}{gap}"));
         }
     }
 
@@ -866,7 +867,7 @@ impl App {
                     });
                     let sel = if down { (m.sel + 1).min(m.rows.len() - 1) } else if up { m.sel.saturating_sub(1) } else { m.sel };
                     if sel != m.sel {
-                        ui.data_mut(|d| d.insert_temp(egui::Id::new("composer-menu-sel"), (m.key.clone(), sel)));
+                        ui.data_mut(|d| d.insert_temp(edit_id.with("composer-menu-sel"), (m.key.clone(), sel)));
                     }
                     if esc {
                         ui.data_mut(|d| d.insert_temp(dismissed_id(edit_id), m.start));
@@ -950,6 +951,10 @@ impl App {
                 self.dropped(ui, t, edit_id);
                 self.pasted(ui, t, edit_id);
                 shown = focused.then(|| self.menu(ui, &root, provider, edit_id)).flatten();
+                if shown.is_some() {
+                    let keep_tab = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+                    ui.memory_mut(|m| m.set_focus_lock_filter(edit_id, keep_tab));
+                }
                 if plain_enter_sends {
                     if busy && enter_sends && steer_mid_turn && !self.draft.trim_start().starts_with('/') {
                         self.steer();
@@ -1924,7 +1929,6 @@ mod tests {
         d.typed("use zzpr");
         d.key(Key::Tab);
         assert_eq!(d.app.draft, "use /zzprobe-alpha ");
-        d.frame(vec![]);
         assert!(d.focused());
     }
 
