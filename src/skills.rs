@@ -36,6 +36,15 @@ impl<T: Send + Sync + 'static> Slots<T> {
     }
 
     pub fn get(&'static self, key: &str, load: impl FnOnce() -> Vec<T> + Send + 'static, wake: impl FnOnce() + Send + 'static) -> Arc<Vec<T>> {
+        self.get_status(key, load, wake).0
+    }
+
+    pub fn get_status(
+        &'static self,
+        key: &str,
+        load: impl FnOnce() -> Vec<T> + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> (Arc<Vec<T>>, bool) {
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let e = m.entry(key.to_string()).or_insert_with(|| (None, Arc::new(Vec::new()), false));
         if !e.2 && e.0.is_none_or(|t| t.elapsed() > FRESH) {
@@ -47,23 +56,27 @@ impl<T: Send + Sync + 'static> Slots<T> {
                 wake();
             });
         }
-        e.1.clone()
+        (e.1.clone(), e.0.is_some())
     }
 }
 
 static SLOTS: Slots<Skill> = Slots::new();
 
 pub fn known(project_dir: &str, provider: Provider, wake: impl FnOnce() + Send + 'static) -> Arc<Vec<Skill>> {
+    known_status(project_dir, provider, wake).0
+}
+
+pub fn known_status(project_dir: &str, provider: Provider, wake: impl FnOnce() + Send + 'static) -> (Arc<Vec<Skill>>, bool) {
     let key = format!("{}\0{project_dir}", provider.name());
     if let Some(list) = SLOTS.peek(&key) {
-        return list;
+        return (list, true);
     }
     let local = format!("local\0{key}");
     if let Some(list) = SLOTS.peek(&local) {
-        return list;
+        return (list, true);
     }
     let dir = project_dir.to_owned();
-    SLOTS.get(&local, move || {
+    SLOTS.get_status(&local, move || {
         load(Path::new(&dir), std::env::var_os("HOME").map(PathBuf::from).as_deref(), provider, None)
     }, wake)
 }
@@ -75,6 +88,140 @@ pub fn cached(core: Arc<Core>, project_dir: &str, provider: Provider, wake: impl
         let codex = (provider == Provider::Codex).then(|| crate::codex::list_skills(&core, &dir)).flatten();
         load(Path::new(&dir), std::env::var_os("HOME").map(PathBuf::from).as_deref(), provider, codex)
     }, wake)
+}
+
+pub fn is_installed(skill: &Skill) -> bool {
+    !matches!(skill.source, "built-in" | "leo")
+}
+
+pub fn distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().flat_map(char::to_lowercase).collect();
+    let b: Vec<char> = b.chars().flat_map(char::to_lowercase).collect();
+    let (n, m) = (a.len(), b.len());
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut prev2 = vec![0usize; m + 1];
+    let mut prev: Vec<usize> = (0..=m).collect();
+    let mut cur = vec![0usize; m + 1];
+    for i in 1..=n {
+        cur[0] = i;
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(prev2[j - 2] + 1);
+            }
+            cur[j] = best;
+        }
+        std::mem::swap(&mut prev2, &mut prev);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[m]
+}
+
+pub fn closest<'a>(list: &'a [Skill], word: &str, installed_only: bool) -> Option<&'a str> {
+    let q = word.to_lowercase();
+    let q_len = q.chars().count();
+    let mut best: Option<(usize, &str)> = None;
+    for s in list {
+        if installed_only && !is_installed(s) {
+            continue;
+        }
+        if s.name.chars().count().abs_diff(q_len) > 3 {
+            continue;
+        }
+        let d = distance(&q, &s.name);
+        if d > 0 && d <= 2 && best.is_none_or(|(bd, bn)| (d, s.name.len(), s.name.as_str()) < (bd, bn.len(), bn)) {
+            best = Some((d, s.name.as_str()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+fn after_use_chars(chars: &[char]) -> bool {
+    let mut i = chars.len();
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    if i == chars.len() || i < 3 {
+        return false;
+    }
+    matches!((chars[i - 3], chars[i - 2], chars[i - 1]), ('u' | 'U', 's' | 'S', 'e' | 'E'))
+        && (i == 3 || (!chars[i - 4].is_alphanumeric() && chars[i - 4] != '_'))
+}
+
+pub fn plain_word_candidate(draft: &str, cursor: usize) -> Option<(usize, usize)> {
+    let chars: Vec<char> = draft.chars().collect();
+    let end = cursor.min(chars.len());
+    let start = chars[..end].iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i + 1);
+    if end - start < 4 {
+        return None;
+    }
+    let word = &chars[start..end];
+    if word[0] == '/' || word[0] == '@' || !word.iter().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':')) {
+        return None;
+    }
+    Some((start, end))
+}
+
+pub fn plain_word_suggestions<'a>(list: &'a [Skill], draft: &str, cursor: usize, limit: usize) -> Option<(usize, usize, Vec<&'a Skill>)> {
+    let chars: Vec<char> = draft.chars().collect();
+    let end = cursor.min(chars.len());
+    let start = chars[..end].iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i + 1);
+    if end - start < 4 {
+        return None;
+    }
+    let word = &chars[start..end];
+    if word[0] == '/' || word[0] == '@' || !word.iter().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':')) {
+        return None;
+    }
+    let q: String = word.iter().flat_map(|c| c.to_lowercase()).collect();
+    let after_use = after_use_chars(&chars[..start]);
+    let mut rows: Vec<&Skill> = list
+        .iter()
+        .filter(|s| {
+            if !is_installed(s) || !(s.name.contains('-') || after_use) {
+                return false;
+            }
+            let name = s.name.to_lowercase();
+            name.starts_with(&q) && name != q
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by_key(|s| (s.name.len(), s.name.as_str()));
+    rows.truncate(limit);
+    Some((start, end, rows))
+}
+
+pub fn slash_typo<'a>(list: &'a [Skill], draft: &str, cursor: usize) -> Option<(usize, usize, String, &'a str)> {
+    let chars: Vec<char> = draft.chars().collect();
+    let end = cursor.min(chars.len());
+    let start = chars[..end].iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i + 1);
+    let word_end = chars[end..].iter().position(|c| c.is_whitespace()).map_or(chars.len(), |i| end + i);
+    if chars.get(start) != Some(&'/') || word_end <= start + 1 {
+        return None;
+    }
+    let name_chars = &chars[start + 1..word_end];
+    if name_chars.len() <= 2 || !name_chars.iter().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':')) {
+        return None;
+    }
+    let raw: String = name_chars.iter().collect();
+    let q = raw.to_lowercase();
+    if list.iter().any(|s| s.name.to_lowercase() == q) {
+        return None;
+    }
+    let query_at_cursor: String = chars[start + 1..end].iter().flat_map(|c| c.to_lowercase()).collect();
+    if list.iter().any(|s| rank(&s.name, &query_at_cursor).is_some()) {
+        return None;
+    }
+    let fix = closest(list, &q, false)?;
+    Some((start, word_end, raw, fix))
 }
 
 /// Case-insensitive match quality, lower is better: prefix, substring, then subsequence. `q` must be lowercase.
@@ -104,13 +251,16 @@ fn built_in(name: &str, description: &str) -> Skill {
 
 fn load(project: &Path, home: Option<&Path>, provider: Provider, codex: Option<Vec<Skill>>) -> Vec<Skill> {
     let mut out = Vec::new();
+    let has_project = !project.as_os_str().is_empty();
     match provider {
         Provider::Claude => {
             out.push(built_in("compact", "Summarize the conversation to free up context"));
             out.push(built_in("clear", "Start over with an empty conversation"));
-            let c = project.join(".claude");
-            skills_in(&c.join("skills"), "project", "", &mut out);
-            commands_in(&c.join("commands"), "project", "", &mut out);
+            if has_project {
+                let c = project.join(".claude");
+                skills_in(&c.join("skills"), "project", "", &mut out);
+                commands_in(&c.join("commands"), "project", "", &mut out);
+            }
             if let Some(h) = home {
                 let c = h.join(".claude");
                 skills_in(&c.join("skills"), "user", "", &mut out);
@@ -134,8 +284,10 @@ fn load(project: &Path, home: Option<&Path>, provider: Provider, codex: Option<V
             if let Some(skills) = codex {
                 out.extend(skills);
             } else {
-                for d in [".codex", ".agents"] {
-                    skills_in(&project.join(d).join("skills"), "project", "", &mut out);
+                if has_project {
+                    for d in [".codex", ".agents"] {
+                        skills_in(&project.join(d).join("skills"), "project", "", &mut out);
+                    }
                 }
                 if let Some(h) = home {
                     for d in [h.join(".codex/skills"), h.join(".codex/skills/.system"), h.join(".agents/skills")] {
@@ -155,7 +307,12 @@ fn load(project: &Path, home: Option<&Path>, provider: Provider, codex: Option<V
 fn plugins(project: &Path, home: &Path) -> Vec<(String, PathBuf)> {
     let json = |p: PathBuf| fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     let mut enabled: BTreeMap<String, bool> = BTreeMap::new();
-    for f in [home.join(".claude/settings.json"), project.join(".claude/settings.json"), project.join(".claude/settings.local.json")] {
+    let mut files = vec![home.join(".claude/settings.json")];
+    if !project.as_os_str().is_empty() {
+        files.push(project.join(".claude/settings.json"));
+        files.push(project.join(".claude/settings.local.json"));
+    }
+    for f in files {
         if let Some(m) = json(f).and_then(|v| v.get("enabledPlugins")?.as_object().cloned()) {
             enabled.extend(m.into_iter().filter_map(|(k, v)| Some((k, v.as_bool()?))));
         }
@@ -323,5 +480,110 @@ mod tests {
     #[test]
     fn rank_orders_prefix_substring_subsequence() {
         assert_eq!((rank("compact", "co"), rank("recompact", "co"), rank("commit", "cmt"), rank("clear", "co")), (Some(0), Some(1), Some(2), None));
+    }
+
+    fn sample_skills() -> Vec<Skill> {
+        vec![
+            built_in("compact", "Summarize"),
+            built_in("clear", "Clear"),
+            Skill { name: "deep-review".into(), description: "Review diff".into(), source: "user" },
+            Skill { name: "deep-research".into(), description: "Research".into(), source: "user" },
+            Skill { name: "diagnosing-bugs".into(), description: "Debug".into(), source: "user" },
+            Skill { name: "study".into(), description: "Learn".into(), source: "user" },
+            Skill { name: "prototype".into(), description: "Experiment".into(), source: "user" },
+            Skill { name: "technical-workflow".into(), description: "Build".into(), source: "user" },
+            Skill { name: "leo:review".into(), description: "Leo review".into(), source: "leo" },
+            Skill { name: "fancy:code-review".into(), description: "Plugin".into(), source: "plugin" },
+        ]
+    }
+
+    fn suggested(list: &[Skill], draft: &str) -> Vec<String> {
+        plain_word_suggestions(list, draft, draft.chars().count(), 4)
+            .map(|(_, _, rows)| rows.into_iter().map(|s| s.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn distance_and_closest_handle_typos_and_transpositions() {
+        let list = sample_skills();
+        assert_eq!(distance("deep-reveiw", "deep-review"), 1);
+        assert_eq!(distance("deep-reviXX", "deep-review"), 2);
+        assert_eq!(distance("deep-review", "deep-review"), 0);
+        assert_eq!(distance("DEEP-REVEIW", "deep-review"), 1);
+        assert_eq!(distance("café", "cafe"), 1);
+        assert_eq!(closest(&list, "deep-reveiw", true), Some("deep-review"));
+        assert_eq!(closest(&list, "comapct", true), None);
+        assert_eq!(closest(&list, "comapct", false), Some("compact"));
+        assert_eq!(closest(&list, "leo:revwie", false), Some("leo:review"));
+        assert_eq!(closest(&list, "completely-unknown", false), None);
+        assert_eq!(closest(&list, "deep-review", false), None);
+    }
+
+    #[test]
+    fn plain_word_suggestions_match_hyphenated_or_after_use_only() {
+        let list = sample_skills();
+        assert_eq!(suggested(&list, "Before you merge, use deep-rev"), vec!["deep-review"]);
+        assert_eq!(suggested(&list, "deep-rev"), vec!["deep-review"]);
+        assert_eq!(suggested(&list, "deep"), vec!["deep-review", "deep-research"]);
+        assert_eq!(suggested(&list, "tech"), vec!["technical-workflow"]);
+        assert_eq!(suggested(&list, "use stud"), vec!["study"]);
+        assert_eq!(suggested(&list, "Use  prot"), vec!["prototype"]);
+        assert_eq!(suggested(&list, "(use stud"), vec!["study"]);
+        assert_eq!(suggested(&list, "use\nstud"), vec!["study"]);
+    }
+
+    #[test]
+    fn plain_word_suggestions_stay_quiet_for_ordinary_and_disallowed_words() {
+        let list = sample_skills();
+        for draft in [
+            "stud",
+            "study",
+            "prot",
+            "prototype",
+            "please stud",
+            "reuse stud",
+            "because prot",
+            "use stu",
+            "dee",
+            "revi",
+            "deep-review",
+            "use deep-review",
+            "use comp",
+            "use leo:",
+            "/deep-rev",
+            "@deep-rev",
+            "src/deep-rev",
+            "hello world",
+            "check the code",
+            "deep-rev.",
+        ] {
+            assert!(suggested(&list, draft).is_empty(), "expected no suggestion for {draft:?}");
+        }
+        assert!(plain_word_candidate("stud", 4).is_some());
+        assert!(plain_word_candidate("stu", 3).is_none());
+        assert!(plain_word_candidate("/deep-rev", 9).is_none());
+        assert!(plain_word_candidate("src/deep-rev", 12).is_none());
+    }
+
+    #[test]
+    fn slash_typo_warns_only_for_close_unknown_commands() {
+        let list = sample_skills();
+        let typo = slash_typo(&list, "/deep-reveiw", 12);
+        assert_eq!(typo, Some((0, 12, "deep-reveiw".into(), "deep-review")));
+        let mid = slash_typo(&list, "run /comapct now", 12);
+        assert_eq!(mid, Some((4, 12, "comapct".into(), "compact")));
+        let inner = slash_typo(&list, "/deep-reveiw", 11);
+        assert_eq!(inner, Some((0, 12, "deep-reveiw".into(), "deep-review")));
+        assert_eq!(slash_typo(&list, "/deep-reveiw", 10), None);
+        for draft in ["/deep-review", "/deep-rev", "/model", "/unknowncommand", "/ab", "/usr/bin", "deep-reveiw", "/deep-reveiw "] {
+            assert_eq!(slash_typo(&list, draft, draft.chars().count()), None, "expected quiet for {draft:?}");
+        }
+        assert_eq!(slash_typo(&list, "/deep-reveiw", 3), None);
+    }
+
+    #[test]
+    fn empty_project_dir_does_not_read_cwd_skills() {
+        let v = load(Path::new(""), None, Provider::Claude, None);
+        assert_eq!(v.len(), 2 + LEO_COMMANDS.len());
     }
 }

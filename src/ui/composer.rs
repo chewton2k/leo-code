@@ -189,6 +189,10 @@ pub(super) fn menu_open(ctx: &egui::Context) -> bool {
     ctx.cumulative_frame_nr() <= MENU_FRAME.load(Relaxed)
 }
 
+pub(super) fn mark_menu_open(ctx: &egui::Context) {
+    MENU_FRAME.store(ctx.cumulative_frame_nr() + 1, Relaxed);
+}
+
 fn is_image(path: &Path) -> bool {
     path.extension().is_some_and(|e| IMAGE_EXT.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
@@ -236,6 +240,7 @@ struct Menu {
     start: usize,
     end: usize,
     sel: usize,
+    is_trigger: bool,
     rows: Vec<Hit>,
 }
 
@@ -423,13 +428,56 @@ impl App {
         egui::TextEdit::load_state(ctx, edit_id).and_then(|s| s.cursor.char_range()).map_or(self.draft.chars().count(), |r| r.primary.index.into())
     }
 
-    /// The popup for the `/` or `@` word at the cursor, unless it was dismissed or nothing matches.
+    fn draft_hash(&self, end: usize, root: &str, provider: Provider, list_ptr: usize) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.draft.hash(&mut h);
+        end.hash(&mut h);
+        root.hash(&mut h);
+        provider.name().hash(&mut h);
+        list_ptr.hash(&mut h);
+        h.finish()
+    }
+
     fn menu(&self, ui: &Ui, root: &str, provider: Provider, edit_id: egui::Id) -> Option<Menu> {
         let dismissed = egui::Id::new("composer-menu-dismissed");
         let end = self.cursor(ui.ctx(), edit_id);
         let Some((trigger, start, query)) = token(&self.draft, end) else {
-            ui.data_mut(|d| d.remove_temp::<usize>(dismissed));
-            return None;
+            let Some((start, _)) = skills::plain_word_candidate(&self.draft, end) else {
+                ui.data_mut(|d| d.remove_temp::<usize>(dismissed));
+                return None;
+            };
+            if ui.data(|d| d.get_temp::<usize>(dismissed)) == Some(start) {
+                return None;
+            }
+            let ctx = ui.ctx().clone();
+            let (list, loaded) = skills::known_status(root, provider, move || ctx.request_repaint());
+            if !loaded {
+                return None;
+            }
+            let key = self.draft_hash(end, root, provider, Arc::as_ptr(&list) as usize);
+            let memo = egui::Id::new("composer-plain-memo");
+            let rows = match ui.data(|d| d.get_temp::<(u64, Vec<Hit>)>(memo)).filter(|m| m.0 == key) {
+                Some(m) => m.1,
+                None => {
+                    let rows: Vec<Hit> = skills::plain_word_suggestions(&list, &self.draft, end, 4)
+                        .map(|(_, _, found)| {
+                            found
+                                .into_iter()
+                                .map(|s| Hit { name: format!("/{}", s.name), hint: s.description.clone(), tag: s.source, insert: format!("/{} ", s.name) })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    ui.data_mut(|d| d.insert_temp(memo, (key, rows.clone())));
+                    rows
+                }
+            };
+            if rows.is_empty() {
+                return None;
+            }
+            let menu_key = format!("plain\0{start}\0{end}");
+            let sel = ui.data(|d| d.get_temp::<(String, usize)>(egui::Id::new("composer-menu-sel"))).filter(|s| s.0 == menu_key).map_or(0, |s| s.1);
+            return Some(Menu { key: menu_key, start, end, sel: sel.min(rows.len() - 1), is_trigger: false, rows });
         };
         if ui.data(|d| d.get_temp::<usize>(dismissed)) == Some(start) {
             return None;
@@ -459,7 +507,56 @@ impl App {
         }
         let key = format!("{trigger}{q}");
         let sel = ui.data(|d| d.get_temp::<(String, usize)>(egui::Id::new("composer-menu-sel"))).filter(|s| s.0 == key).map_or(0, |s| s.1);
-        Some(Menu { key, start, end, sel: sel.min(rows.len() - 1), rows })
+        Some(Menu { key, start, end, sel: sel.min(rows.len() - 1), is_trigger: true, rows })
+    }
+
+    fn skill_typo_note(&mut self, ui: &mut Ui, root: &str, provider: Provider, edit_id: egui::Id) {
+        if !self.draft.contains('/') {
+            return;
+        }
+        let end = self.cursor(ui.ctx(), edit_id);
+        let ctx = ui.ctx().clone();
+        let (list, loaded) = skills::known_status(root, provider, move || ctx.request_repaint());
+        if !loaded {
+            return;
+        }
+        let key = self.draft_hash(end, root, provider, Arc::as_ptr(&list) as usize);
+        let memo = egui::Id::new("composer-typo-memo");
+        let hit = match ui.data(|d| d.get_temp::<(u64, Option<(usize, usize, String, String)>)>(memo)).filter(|m| m.0 == key) {
+            Some(m) => m.1,
+            None => {
+                let found = skills::slash_typo(&list, &self.draft, end).map(|(s, e, raw, fix)| (s, e, raw, fix.to_owned()));
+                ui.data_mut(|d| d.insert_temp(memo, (key, found.clone())));
+                found
+            }
+        };
+        let Some((start, word_end, raw, fix)) = hit else { return };
+        let mut apply = false;
+        Frame::new()
+            .fill(p().raised)
+            .stroke(Stroke::new(1.0, p().line))
+            .shadow(lift())
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(12, 8))
+            .outer_margin(Margin { bottom: 8, ..Default::default() })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
+                    ui.spacing_mut().button_padding = egui::vec2(11.0, 5.0);
+                    ui.label(RichText::new(format!("\"/{raw}\" is not an installed skill.")).size(13.0).color(p().warn));
+                    let btn = egui::Button::new(RichText::new(format!("Use /{fix}")).size(13.0).color(p().text))
+                        .fill(p().tint)
+                        .corner_radius(8)
+                        .min_size(egui::vec2(0.0, 28.0));
+                    let resp = ui.add(btn);
+                    self.hot.insert("skill-fix", resp.rect);
+                    apply = resp.clicked();
+                });
+            });
+        if apply {
+            self.splice(ui.ctx(), edit_id, start, word_end, &format!("/{fix} "));
+        }
     }
 
     /// Replace chars `start..end` of the draft and put the cursor after the new text.
@@ -679,7 +776,12 @@ impl App {
             self.continue_chip(ui, t);
             self.plan_row(ui, t);
         }
-        let mut edit_id = egui::Id::NULL;
+        let mut edit_id = draft_id();
+        if let Some(owner) = self.draft_key() {
+            edit_id = draft_id().with(owner);
+        }
+        let (root, provider) = self.menu_scope(t);
+        self.skill_typo_note(ui, &root, provider, edit_id);
         let mut shown = None;
         let frame = Frame::new()
             .fill(p().raised)
@@ -689,10 +791,6 @@ impl App {
             .outer_margin(Margin { bottom: 16, ..Default::default() })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                edit_id = draft_id();
-                if let Some(owner) = self.draft_key() {
-                    edit_id = draft_id().with(owner);
-                }
                 // Ordinary typing can return to an unfocused draft without taking Escape from the app.
                 let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
                 let terminal_focused = self.terminal_focused();
@@ -709,13 +807,17 @@ impl App {
                     ui.data_mut(|d| d.insert_temp(draft_id(), owner.to_owned()));
                 }
                 let had_text_escape = self.escape_text_edit == Some(edit_id);
-                let (root, provider) = self.menu_scope(t);
                 if let Some(m) = (focused || had_text_escape).then(|| self.menu(ui, &root, provider, edit_id)).flatten() {
                     let (up, down, pick, esc) = ui.input_mut(|i| {
+                        let pick = if m.is_trigger {
+                            i.consume_key(egui::Modifiers::NONE, Key::Enter) | i.consume_key(egui::Modifiers::NONE, Key::Tab)
+                        } else {
+                            i.consume_key(egui::Modifiers::NONE, Key::Tab)
+                        };
                         (
                             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
                             i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
-                            i.consume_key(egui::Modifiers::NONE, Key::Enter) | i.consume_key(egui::Modifiers::NONE, Key::Tab),
+                            pick,
                             i.consume_key(egui::Modifiers::NONE, Key::Escape),
                         )
                     });
@@ -842,7 +944,7 @@ impl App {
             ui.painter().rect_stroke(rect.with_max_y(rect.max.y - 16.0), 14, Stroke::new(1.5, p().muted), egui::StrokeKind::Inside);
         }
         if let Some(m) = shown {
-            MENU_FRAME.store(ui.ctx().cumulative_frame_nr() + 1, Relaxed);
+            mark_menu_open(ui.ctx());
             if let Some(i) = self.menu_popup(ui.ctx(), &m, rect) {
                 self.splice(ui.ctx(), edit_id, m.start, m.end, &m.rows[i].insert);
             }

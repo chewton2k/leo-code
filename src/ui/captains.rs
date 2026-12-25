@@ -1,6 +1,7 @@
-use super::composer::{Choice, shown_choice};
+use super::composer::{Choice, mark_menu_open, shown_choice};
 use super::sprites::{HANDS, PICKS, Pose, sprite};
 use super::*;
+use crate::skills;
 use crate::state::Captain;
 
 struct Role {
@@ -26,10 +27,40 @@ const BLOCK_HEIGHT: f32 = 70.0;
 const GAP: f32 = 4.0;
 const ART: f32 = 28.0;
 
+fn push_skill(skills: &mut Vec<String>, raw: &str) {
+    let name = raw.trim();
+    if !name.is_empty() && !skills.iter().any(|s| s == name) {
+        skills.push(name.to_owned());
+    }
+}
+
+fn push_skills(skills: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        push_skill(skills, part);
+    }
+}
+
+fn skill_suggestions<'a>(list: &'a [skills::Skill], chosen: &[String], q: &str) -> Vec<&'a skills::Skill> {
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut v: Vec<(u8, &skills::Skill)> = list
+        .iter()
+        .filter(|s| skills::is_installed(s) && !chosen.iter().any(|c| c == &s.name))
+        .filter_map(|s| {
+            let r = skills::rank(&s.name, q)?;
+            (r <= 1).then_some((r, s))
+        })
+        .collect();
+    v.sort_by_key(|(r, s)| (*r, s.name.len(), s.name.as_str()));
+    v.into_iter().take(4).map(|(_, s)| s).collect()
+}
+
 pub(super) struct Form {
     editing: Option<String>,
     captain: Captain,
-    skills: String,
+    skills: Vec<String>,
+    skill_input: String,
     notes: String,
     proposal: Option<(String, String)>,
     choice: Choice,
@@ -37,7 +68,7 @@ pub(super) struct Form {
 
 impl Form {
     fn new(has_chief: bool) -> Self {
-        let mut form = Form { editing: None, captain: Captain { crew_limit: 4, resume: true, ..Default::default() }, skills: String::new(), notes: String::new(), proposal: None, choice: (Provider::Claude, String::new(), String::new()) };
+        let mut form = Form { editing: None, captain: Captain { crew_limit: 4, resume: true, ..Default::default() }, skills: Vec::new(), skill_input: String::new(), notes: String::new(), proposal: None, choice: (Provider::Claude, String::new(), String::new()) };
         form.apply(&ROLES[usize::from(has_chief)]);
         form
     }
@@ -48,12 +79,16 @@ impl Form {
         self.captain.name = role.captain.into();
         self.captain.sprite = role.sprite.into();
         self.captain.job = role.job.into();
-        self.skills = role.skills.into();
+        self.skills.clear();
+        push_skills(&mut self.skills, role.skills);
+        self.skill_input.clear();
     }
 
     fn finished(&self) -> Captain {
-        let list = |text: &str, sep: char| text.split(sep).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
-        Captain { name: self.captain.name.trim().into(), skills: list(&self.skills, ','), notes: list(&self.notes, '\n'), ..self.captain.clone() }
+        let mut skills = self.skills.clone();
+        push_skills(&mut skills, &self.skill_input);
+        let notes = self.notes.split('\n').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        Captain { name: self.captain.name.trim().into(), skills, notes, ..self.captain.clone() }
     }
 }
 
@@ -97,8 +132,8 @@ impl App {
 
     fn edit_captain(&mut self, thread: &Thread) {
         let Some(captain) = thread.captain.clone() else { return };
-        let (skills, notes) = (captain.skills.join(", "), captain.notes.join("\n"));
-        self.show_captain_form(Form { editing: Some(thread.id.clone()), captain, skills, notes, proposal: None, choice: shown_choice(thread) });
+        let (skills, notes) = (captain.skills.clone(), captain.notes.join("\n"));
+        self.show_captain_form(Form { editing: Some(thread.id.clone()), captain, skills, skill_input: String::new(), notes, proposal: None, choice: shown_choice(thread) });
     }
 
     fn show_captain_form(&mut self, mut form: Form) {
@@ -111,6 +146,240 @@ impl App {
         self.thread = None;
         self.composing = false;
         self.captain_form = Some(form);
+    }
+
+    fn skills_field(&mut self, ui: &mut Ui, form: &mut Form) {
+        let ctx = ui.ctx().clone();
+        let (list, loaded) = skills::known_status("", form.choice.0, move || ctx.request_repaint());
+        let installed: HashSet<&str> = list.iter().filter(|s| skills::is_installed(s)).map(|s| s.name.as_str()).collect();
+        let input_id = ui.make_persistent_id("captain-skill-input");
+        let dismissed_id = ui.make_persistent_id("captain-skill-dismissed");
+        let sel_id = ui.make_persistent_id("captain-skill-sel");
+        let focused = ui.memory(|m| m.has_focus(input_id));
+        let had_text_escape = self.escape_text_edit == Some(input_id);
+        let q = form.skill_input.trim().to_lowercase();
+        let dismissed = ui.data(|d| d.get_temp::<String>(dismissed_id));
+        let rows = if loaded && !q.is_empty() && dismissed.as_deref() != Some(q.as_str()) {
+            skill_suggestions(&list, &form.skills, &q)
+        } else {
+            Vec::new()
+        };
+        let mut sel = ui.data(|d| d.get_temp::<(String, usize)>(sel_id)).filter(|s| s.0 == q).map_or(0, |s| s.1);
+        if !rows.is_empty() {
+            sel = sel.min(rows.len() - 1);
+            if focused || had_text_escape {
+                mark_menu_open(ui.ctx());
+                let (up, down, pick, esc) = ui.input_mut(|i| {
+                    (
+                        i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                        i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                        i.consume_key(egui::Modifiers::NONE, Key::Enter) | i.consume_key(egui::Modifiers::NONE, Key::Tab),
+                        i.consume_key(egui::Modifiers::NONE, Key::Escape),
+                    )
+                });
+                let next_sel = if down { (sel + 1).min(rows.len() - 1) } else if up { sel.saturating_sub(1) } else { sel };
+                if next_sel != sel {
+                    sel = next_sel;
+                    ui.data_mut(|d| d.insert_temp(sel_id, (q.clone(), sel)));
+                }
+                if esc {
+                    ui.data_mut(|d| d.insert_temp(dismissed_id, q.clone()));
+                    ui.memory_mut(|m| m.request_focus(input_id));
+                } else if pick {
+                    push_skill(&mut form.skills, &rows[sel].name);
+                    form.skill_input.clear();
+                    ui.data_mut(|d| {
+                        d.remove_temp::<String>(dismissed_id);
+                        d.remove_temp::<(String, usize)>(sel_id);
+                    });
+                    ui.memory_mut(|m| m.request_focus(input_id));
+                }
+            }
+        } else if focused {
+            if !form.skill_input.trim().is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+                let raw = std::mem::take(&mut form.skill_input);
+                push_skills(&mut form.skills, &raw);
+                ui.data_mut(|d| d.remove_temp::<String>(dismissed_id));
+                ui.memory_mut(|m| m.request_focus(input_id));
+            } else if form.skill_input.is_empty()
+                && !form.skills.is_empty()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Backspace))
+            {
+                form.skills.pop();
+            }
+        }
+        let pasted_comma = focused && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(s) if s.contains(','))));
+        let stroke = if focused { Stroke::new(1.0, p().muted.gamma_multiply(0.6)) } else { Stroke::NONE };
+        let mut remove_idx = None;
+        let mut edit_rect = egui::Rect::NOTHING;
+        let mut edit_changed = false;
+        let box_frame = Frame::new()
+            .fill(p().tint)
+            .stroke(stroke)
+            .corner_radius(12)
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    for (i, name) in form.skills.iter().enumerate() {
+                        let unknown = loaded && !installed.contains(name.as_str());
+                        let chip_stroke = if unknown { Stroke::new(1.0, p().warn.gamma_multiply(0.5)) } else { Stroke::new(1.0, p().line) };
+                        let chip_color = if unknown { p().warn } else { p().text };
+                        Frame::new()
+                            .fill(p().raised)
+                            .stroke(chip_stroke)
+                            .corner_radius(9)
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(RichText::new(name).size(13.0).color(chip_color));
+                                    let x = ui.add(
+                                        egui::Button::new(RichText::new("\u{00d7}").size(13.0).color(p().faint))
+                                            .frame(false)
+                                            .min_size(egui::vec2(16.0, 16.0)),
+                                    );
+                                    x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Remove {name}")));
+                                    if x.on_hover_text(format!("Remove {name}")).clicked() {
+                                        remove_idx = Some(i);
+                                    }
+                                });
+                            });
+                    }
+                    let remaining = (ui.max_rect().right() - ui.cursor().left() - 4.0).max(0.0);
+                    let edit_width = if remaining >= 140.0 { remaining } else { (ui.max_rect().width() - 4.0).max(140.0) };
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut form.skill_input)
+                            .id(input_id)
+                            .frame(egui::Frame::NONE)
+                            .margin(Margin::symmetric(4, 6))
+                            .hint_text(RichText::new("Add a skill").color(p().faint))
+                            .desired_width(edit_width),
+                    );
+                    edit_rect = edit.rect;
+                    edit_changed = edit.changed();
+                });
+            });
+        self.hot.insert("captain-skill-input", edit_rect);
+        self.hot.insert("captain-skills-box", box_frame.response.rect);
+        if edit_changed {
+            ui.data_mut(|d| {
+                d.remove_temp::<String>(dismissed_id);
+                d.remove_temp::<(String, usize)>(sel_id);
+            });
+        }
+        if form.skill_input.contains(',') {
+            if pasted_comma {
+                let raw = std::mem::take(&mut form.skill_input);
+                push_skills(&mut form.skills, &raw);
+            } else {
+                let mut parts = form.skill_input.split(',');
+                if let Some(last) = parts.next_back() {
+                    let last = last.trim_start().to_owned();
+                    for part in parts {
+                        push_skill(&mut form.skills, part);
+                    }
+                    form.skill_input = last;
+                }
+            }
+            ui.data_mut(|d| {
+                d.remove_temp::<String>(dismissed_id);
+                d.remove_temp::<(String, usize)>(sel_id);
+            });
+        }
+        if let Some(i) = remove_idx {
+            form.skills.remove(i);
+            ui.memory_mut(|m| m.request_focus(input_id));
+        }
+        let bad = loaded.then(|| form.skills.iter().find(|n| !installed.contains(n.as_str())).cloned()).flatten();
+        if let Some(bad) = bad {
+            let memo = ui.make_persistent_id("captain-skill-fix-memo");
+            let key = (bad.clone(), form.choice.0.name().to_owned(), Arc::as_ptr(&list) as usize);
+            let fix = match ui.data(|d| d.get_temp::<((String, String, usize), Option<String>)>(memo)).filter(|m| m.0 == key) {
+                Some(m) => m.1,
+                None => {
+                    let found = skills::closest(&list, &bad, true).map(str::to_owned);
+                    ui.data_mut(|d| d.insert_temp(memo, (key, found.clone())));
+                    found
+                }
+            };
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
+                ui.spacing_mut().button_padding = egui::vec2(11.0, 5.0);
+                ui.label(RichText::new(format!("\"{bad}\" is not an installed skill.")).size(13.0).color(p().warn));
+                if let Some(fix) = fix {
+                    let btn = egui::Button::new(RichText::new(format!("Use {fix}")).size(13.0).color(p().text))
+                        .fill(p().tint)
+                        .corner_radius(8)
+                        .min_size(egui::vec2(0.0, 28.0));
+                    let resp = ui.add(btn);
+                    self.hot.insert("captain-skill-fix", resp.rect);
+                    if resp.clicked() {
+                        if let Some(idx) = form.skills.iter().position(|n| n == &bad) {
+                            if form.skills.iter().any(|n| n == &fix) {
+                                form.skills.remove(idx);
+                            } else {
+                                form.skills[idx] = fix;
+                            }
+                        }
+                        ui.memory_mut(|m| m.request_focus(input_id));
+                    }
+                }
+            });
+        }
+        let q_now = form.skill_input.trim().to_lowercase();
+        let dismissed_now = ui.data(|d| d.get_temp::<String>(dismissed_id));
+        let shown = if loaded && focused && !q_now.is_empty() && dismissed_now.as_deref() != Some(q_now.as_str()) {
+            skill_suggestions(&list, &form.skills, &q_now)
+        } else {
+            Vec::new()
+        };
+        if !shown.is_empty() {
+            ui.add_space(6.0);
+            let sel_now = ui.data(|d| d.get_temp::<(String, usize)>(sel_id)).filter(|s| s.0 == q_now).map_or(0, |s| s.1).min(shown.len() - 1);
+            let mut picked = None;
+            Frame::new()
+                .fill(p().raised)
+                .stroke(Stroke::new(1.0, p().line))
+                .shadow(pop())
+                .corner_radius(10)
+                .inner_margin(4)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (i, s) in shown.iter().enumerate() {
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::click());
+                        if i == 0 {
+                            self.hot.insert("captain-skill-option", rect);
+                        }
+                        let bg = if i == sel_now { p().soft() } else if resp.hovered() { p().wash } else { Color32::TRANSPARENT };
+                        ui.painter().rect_filled(rect, 8, bg);
+                        let mut row = ui.new_child(
+                            egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(10.0, 0.0))).layout(Layout::right_to_left(Align::Center)),
+                        );
+                        row.add(egui::Label::new(RichText::new("skill").size(12.0).color(p().faint)));
+                        row.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add(egui::Label::new(RichText::new(&s.name).color(p().text)).truncate());
+                            ui.add(egui::Label::new(RichText::new(&s.description).size(12.0).color(p().faint)).truncate());
+                        });
+                        if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+                            picked = Some(s.name.clone());
+                        }
+                    }
+                });
+            if let Some(name) = picked {
+                push_skill(&mut form.skills, &name);
+                form.skill_input.clear();
+                ui.data_mut(|d| {
+                    d.remove_temp::<String>(dismissed_id);
+                    d.remove_temp::<(String, usize)>(sel_id);
+                });
+                ui.memory_mut(|m| m.request_focus(input_id));
+            }
+        }
     }
 
     pub(super) fn captain_page(&mut self, ui: &mut Ui) {
@@ -169,8 +438,8 @@ impl App {
                 field(ui, "Job", |ui| {
                     ui.add(text_field(egui::TextEdit::multiline(&mut form.captain.job)).desired_rows(2).desired_width(f32::INFINITY).hint_text("What this captain is for"));
                 });
-                field(ui, "Skills, separated by commas", |ui| {
-                    ui.add(text_field(egui::TextEdit::singleline(&mut form.skills)).desired_width(f32::INFINITY).hint_text("tdd, deep-review"));
+                field(ui, "Skills", |ui| {
+                    self.skills_field(ui, &mut form);
                 });
                 field(ui, "Standing notes, one per line", |ui| {
                     ui.add(text_field(egui::TextEdit::multiline(&mut form.notes)).desired_rows(3).desired_width(f32::INFINITY).hint_text("Run only the tests for the files you changed."));
@@ -310,9 +579,9 @@ impl App {
     fn proposal_block(&mut self, ui: &mut Ui, width: f32, project: &str, captain: &Captain) {
         let response = self.block(ui, width, &captain.name, &captain.sprite, "suggested", p().link, Pose::Still, false);
         if response.clicked() {
-            let (skills, notes) = (captain.skills.join(", "), String::new());
+            let (skills, notes) = (captain.skills.clone(), String::new());
             let proposal = Some((project.to_string(), captain.name.clone()));
-            self.show_captain_form(Form { editing: None, captain: captain.clone(), skills, notes, proposal, choice: (Provider::Claude, String::new(), String::new()) });
+            self.show_captain_form(Form { editing: None, captain: captain.clone(), skills, skill_input: String::new(), notes, proposal, choice: (Provider::Claude, String::new(), String::new()) });
         }
         response.context_menu(|ui| {
             menu_rows(ui);
@@ -381,5 +650,30 @@ mod tests {
         assert!(heights.iter().all(|h| (0.0..=6.0).contains(h)), "{heights:?}");
         assert!(heights[15] > 5.9 && heights[45] > 5.9 && heights[30] < 0.1, "{heights:?}");
         assert!(heights[60..].iter().all(|h| *h == 0.0), "{heights:?}");
+    }
+
+    #[test]
+    fn form_keeps_uncommitted_and_comma_separated_skills_on_save() {
+        let mut form = Form::new(false);
+        form.skills = vec!["tdd".into()];
+        form.skill_input = "deep-review, humanizer, tdd".into();
+        let saved = form.finished();
+        assert_eq!(saved.skills, vec!["tdd", "deep-review", "humanizer"]);
+    }
+
+    #[test]
+    fn skill_suggestions_exclude_chosen_and_non_installed_entries() {
+        let list = vec![
+            skills::Skill { name: "compact".into(), description: "".into(), source: "built-in" },
+            skills::Skill { name: "leo:review".into(), description: "".into(), source: "leo" },
+            skills::Skill { name: "deep-review".into(), description: "".into(), source: "user" },
+            skills::Skill { name: "deep-research".into(), description: "".into(), source: "user" },
+        ];
+        let chosen = vec!["deep-review".to_owned()];
+        let names: Vec<&str> = skill_suggestions(&list, &chosen, "deep").into_iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["deep-research"]);
+        assert!(skill_suggestions(&list, &[], "comp").is_empty());
+        assert!(skill_suggestions(&list, &[], "leo:").is_empty());
+        assert!(skill_suggestions(&list, &[], "").is_empty());
     }
 }
