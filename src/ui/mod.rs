@@ -923,7 +923,6 @@ impl App {
         (self.compare, self.captain_form) = (None, None);
         self.show_settings = false;
         self.show_changes = open;
-        self.editor.expanded &= open;
         if self.show_changes && self.changes_job.is_none() {
             self.changes_at = None;
         }
@@ -1087,10 +1086,10 @@ impl eframe::App for App {
         self.import_ui(&ctx);
         self.sidebar(ui);
         self.sync_draft();
-        // Without the sidebar the header would sit under the macOS traffic lights.
+        let bare = (self.show_agents && self.history) || self.compare.is_some() || self.captain_form.is_some();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let sidebar_shown = ctx.animate_bool_responsive(egui::Id::new("sidebar").with("animation"), !self.sidebar_hidden);
-        if sidebar_shown < 1.0 && !full && cfg!(target_os = "macos") {
+        if bare && sidebar_shown < 1.0 && !full && cfg!(target_os = "macos") {
             egui::Panel::left("traffic-spacer")
                 .show_separator_line(false)
                 .exact_size(60.0 * (1.0 - sidebar_shown))
@@ -1116,9 +1115,11 @@ impl eframe::App for App {
         let editor_workspace = self.editor.expanded && self.show_changes && !self.page_open();
         let overlay = ctx.viewport_rect().width() < changes::OVERLAY_BELOW;
         let was_changes = self.show_changes;
-        // The full view has no slide of its own; without this, closing it first snaps to a narrow panel.
+        // The full view has no slide of its own; snap the panel closed before clearing expanded.
         if self.editor.expanded && !self.show_changes {
             ctx.animate_bool_with_time(egui::Id::new("changes").with("animation"), false, 0.0);
+            ctx.animate_bool_with_time(egui::Id::new("changes-overlay").with("animation"), false, 0.0);
+            self.editor.expanded = false;
         }
         let room = ui.available_width();
         if !editor_workspace && !self.page_open() && !overlay {
@@ -1157,8 +1158,12 @@ impl eframe::App for App {
                 self.main(ui, stop_shortcut);
             }
         });
-        if !editor_workspace && self.show_changes && !self.page_open() && overlay {
-            self.changes_overlay(&ctx, changes_bottom);
+        let overlay_slide = ctx.animate_bool_responsive(
+            egui::Id::new("changes-overlay").with("animation"),
+            self.show_changes && overlay && !editor_workspace && !self.page_open(),
+        );
+        if !editor_workspace && overlay && !self.page_open() && overlay_slide > 0.0 {
+            self.changes_overlay(&ctx, changes_bottom, overlay_slide);
         }
         if !self.page_open() && self.project.is_some() {
             self.window_toggles(&ctx);

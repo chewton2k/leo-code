@@ -20,17 +20,17 @@
 </div>
 <div id="header-actions" class="header-pill" hidden>
 <button id="add-project-btn" class="pill-btn" type="button" aria-label="Add project" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10.5v5M9.5 13h5"/></svg></button>
-<button id="stop" class="pill-btn stop-btn" type="button" aria-label="Stop" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg><span class="stop-label">Stop</span></button>
+<button id="stop" class="pill-btn stop-btn" type="button" aria-label="Stop" title="Stop" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
 <span id="pill-divider" class="pill-divider" aria-hidden="true" hidden></span>
 <button id="chat-new-btn" class="pill-btn" type="button" aria-label="New thread" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
 </div>
 </header>
-<div id="note" role="status" aria-live="polite" hidden>
+<div id="note" role="status" aria-live="polite" aria-hidden="true">
 <span id="note-text"></span>
 <button id="note-close" type="button" aria-label="Dismiss notice"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
 </div>
 <main id="content"></main>
-<nav id="tabbar" class="tabbar" aria-label="Navigation" hidden>
+<nav id="tabbar" class="tabbar" aria-label="Navigation" aria-hidden="true">
 <div class="tab-pill" role="tablist">
 <span id="tab-indicator" aria-hidden="true"></span>
 <button class="tab-btn" type="button" role="tab" data-tab="home" aria-selected="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z"/></svg><span>Threads</span></button>
@@ -39,7 +39,8 @@
 </div>
 <button id="compose-fab" class="compose-fab" type="button" aria-label="New thread"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/><path d="M18.5 2.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg></button>
 </nav>
-<form id="composer" hidden>
+<button id="jump-latest" class="jump-latest" type="button" aria-label="Jump to latest" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg><span>Latest</span></button>
+<form id="composer" aria-hidden="true">
 <div class="composer-inner">
 <p id="composer-hint" hidden></p>
 <div id="pending-files" hidden></div>

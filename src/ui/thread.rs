@@ -395,17 +395,24 @@ impl App {
     /// Drawn at the window's top right by whichever bar is there, so they never move when toggled.
     /// Drawn once, anchored to the window's top right, so they stay still while panels slide.
     pub(super) fn window_toggles(&mut self, ctx: &egui::Context) {
-        egui::Area::new(toggles_id()).anchor(egui::Align2::RIGHT_TOP, egui::vec2(-20.0, 10.0)).show(ctx, |ui| {
-            ui.allocate_ui_with_layout(egui::vec2(80.0, 32.0), Layout::left_to_right(Align::Center), |ui| {
-                if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", "", self.show_terminal).clicked() {
-                    self.toggle_terminal();
-                }
-                let panel = toggle_button(ui, icon::SQUARE_HALF, "Side panel", "", self.show_changes);
-                self.hot.insert("panel-toggle", panel.rect);
-                if panel.clicked() {
-                    self.set_panel(!self.panel_showing());
-                }
-            });
+        egui::Area::new(toggles_id()).anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 8.0)).show(ctx, |ui| {
+            Frame::new()
+                .fill(p().page)
+                .stroke(Stroke::new(1.0, p().line))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(4, 2))
+                .show(ui, |ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(72.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
+                        if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", "", self.show_terminal).clicked() {
+                            self.toggle_terminal();
+                        }
+                        let panel = toggle_button(ui, icon::SQUARE_HALF, "Side panel", "", self.show_changes);
+                        self.hot.insert("panel-toggle", panel.rect);
+                        if panel.clicked() {
+                            self.set_panel(!self.panel_showing());
+                        }
+                    });
+                });
         });
     }
 
@@ -453,8 +460,10 @@ impl App {
                         let width = ui.available_width();
                         let gap = ui.spacing().item_spacing.x;
                         let tag_width = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), mono(12.0), p().faint).size().x;
-                        // The Overview card shows the model and context itself.
-                        let in_header = t.filter(|_| !self.side.card);
+                        // The Overview card shows the model and context itself; fade the header copies with its slide.
+                        let overview_shown = ui.ctx().animate_bool_responsive(egui::Id::new("overview-card").with("animation"), self.side.card);
+                        let header_fade = (1.0 - overview_shown).clamp(0.0, 1.0);
+                        let in_header = t.filter(|_| header_fade > 0.01);
                         let model = in_header.map(|t| {
                             let model = model_label(&self.core.lock(), &t.model);
                             match t.effort.as_deref() {
@@ -494,20 +503,25 @@ impl App {
                         .min(width);
                         ui.allocate_ui(egui::vec2(title_width, ui.spacing().interact_size.y), |ui| {
                             ui.set_width(title_width);
+                            let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
                             if let Some(c) = t.and_then(|t| t.captain.as_ref()) {
                                 sprites::sprite(ui, &c.sprite, 22.0, if t.is_some_and(Thread::busy) { sprites::Pose::Working } else { sprites::Pose::Still });
                             } else if let Some(t) = t.filter(|t| !t.name.is_empty()) {
                                 agent_mark(ui, &face(t), t.provider, None);
-                                if title_width >= 320.0 {
-                                    ui.label(RichText::new(call_sign(&t.name)).font(medium(15.0)).color(p().muted));
+                                let medium_width = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), medium(15.0), p().text).size().x;
+                                let call = call_sign(&t.name);
+                                if title_width >= 22.0 + gap + medium_width(&call) + gap + medium_width(title) {
+                                    ui.label(RichText::new(call).font(medium(15.0)).color(p().muted));
                                 }
                             }
-                            let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
                             ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate()).on_hover_text(title);
                         });
                         if let (Some(t), Some(model)) = (t, model.filter(|_| show_model)) {
-                            ui.add(provider_logo(t.provider, 13.0)).on_hover_text(t.provider.name());
-                            ui.add(egui::Label::new(tag(&model)).truncate());
+                            ui.scope(|ui| {
+                                ui.multiply_opacity(header_fade);
+                                ui.add(provider_logo(t.provider, 13.0)).on_hover_text(t.provider.name());
+                                ui.add(egui::Label::new(tag(&model)).truncate());
+                            });
                             if show_branch && let Some(branch) = &branch {
                                 let chip = ui
                                     .scope(|ui| {
@@ -533,7 +547,10 @@ impl App {
                                 ui.add(egui::Label::new(tag(&overlap).color(p().bad)).truncate()).on_hover_text(pairs.join("\n"));
                             }
                             if show_usage && let (Some(pct), Some(label)) = (context, percent) {
-                                self.usage_popover(ui, t, pct, label);
+                                ui.scope(|ui| {
+                                    ui.multiply_opacity(header_fade);
+                                    self.usage_popover(ui, t, pct, label);
+                                });
                             }
                         }
                     });

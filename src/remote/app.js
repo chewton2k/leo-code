@@ -12,6 +12,7 @@ const addProjectBtn = byId("add-project-btn");
 const stopBtn = byId("stop");
 const pillDivider = byId("pill-divider");
 const chatNewBtn = byId("chat-new-btn");
+const jumpLatestBtn = byId("jump-latest");
 const composer = byId("composer");
 const composerBox = byId("composer-box");
 const message = byId("message");
@@ -40,16 +41,22 @@ const skyEl = byId("sky");
 const picked = new Map();
 const typed = new Map();
 const unfolded = new Set();
+const promotedGroups = new Set();
 const sending = new Set();
 const unsent = new Map();
 const built = new Map();
 const scrolled = new Map();
 const pendingFiles = new Map();
+const pendingChipNodes = new Map();
 const newChoices = new Map();
 const projectIcons = new Map();
 const seenItemIds = new Set();
 const pendingModelQueue = new Map();
 const optimisticModels = new Map();
+const viewCache = new Map();
+const rowPreview = new Map();
+const pendingOutbound = new Map();
+const usageResetEls = new Map();
 
 const STATUS_LABELS = {
   Idle: "Idle",
@@ -96,6 +103,8 @@ const LEO_ONLY = "Commands starting with /leo: only work on your Mac.";
 const OFF = "That provider is turned off in Settings on your Mac.";
 const WALLED_FILE = "Walled threads cannot read non-image attachments.";
 const darkMedia = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+const motionMedia = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+const reducedMotion = () => Boolean(motionMedia?.matches);
 const measureCanvas = document.createElement("canvas");
 const measureCtx = measureCanvas.getContext("2d");
 
@@ -123,10 +132,19 @@ let pickerOpen = false;
 let projectSheetOpen = false;
 let pickerTab = "";
 let pickerQuery = "";
+let lastPickerSig = "";
 let catalogLoaded = false;
 let seededThread = "";
-let pendingSig = "";
+let pendingKey = "";
 let usageCache = null;
+let navDir = "";
+let lastDepth = history.state?.depth || 0;
+let pinnedToBottom = true;
+let hasUnseenReply = false;
+let workingNode = null;
+let lastFocusedBeforeSheet = null;
+let noteClearTimer = 0;
+let boxAnimTimer = 0;
 
 function stored() {
   try {
@@ -143,6 +161,10 @@ function keep(value) {
 }
 
 const tooLong = (text) => new TextEncoder().encode(text).length > 32000;
+
+function viewKey(v) {
+  return v.name === "thread" ? "thread:" + v.arg : v.name === "add" ? "add:" + v.arg : v.name;
+}
 
 function draftKey() {
   if (current) return current;
@@ -209,6 +231,7 @@ function stateIcon(name) {
 }
 
 function animateOnce(node, cls) {
+  if (reducedMotion()) return;
   node.classList.add(cls);
   node.addEventListener("animationend", () => node.classList.remove(cls), { once: true });
 }
@@ -270,6 +293,52 @@ function summary(threads) {
 function syncAgentsDot(threads) {
   const active = threads.some((t) => t.status === "Running" || t.status === "WaitingApproval" || t.group === "working" || t.group === "needs");
   agentsDot.hidden = !active;
+}
+
+function setComposerVisible(show) {
+  composer.classList.toggle("is-visible", show);
+  composer.setAttribute("aria-hidden", String(!show));
+  composer.inert = !show;
+  if (!show) {
+    document.documentElement.style.setProperty("--composer-h", "0px");
+    setJumpVisible(false);
+  } else {
+    syncComposerInset();
+  }
+}
+
+function setTabbarVisible(show) {
+  tabbar.classList.toggle("is-visible", show);
+  tabbar.setAttribute("aria-hidden", String(!show));
+  tabbar.inert = !show;
+}
+
+function setJumpVisible(show) {
+  const active = Boolean(show && current && !pinnedToBottom);
+  jumpLatestBtn.classList.toggle("is-visible", active);
+  jumpLatestBtn.setAttribute("aria-hidden", String(!active));
+  jumpLatestBtn.inert = !active;
+  if (!active) hasUnseenReply = false;
+}
+
+function syncComposerInset() {
+  if (!composer.classList.contains("is-visible")) return;
+  const h = Math.ceil(composer.offsetHeight);
+  document.documentElement.style.setProperty("--composer-h", `${Math.max(72, h)}px`);
+  if (pinnedToBottom && current) {
+    content.scrollTop = content.scrollHeight;
+  }
+}
+
+function syncNoteInset() {
+  const visible = noteEl.classList.contains("is-visible");
+  const h = visible ? Math.ceil(noteEl.offsetHeight + 10) : 0;
+  document.documentElement.style.setProperty("--note-h", `${h}px`);
+}
+
+if (typeof ResizeObserver === "function") {
+  new ResizeObserver(() => syncComposerInset()).observe(composer);
+  new ResizeObserver(() => syncNoteInset()).observe(noteEl);
 }
 
 function tile(name) {
@@ -373,6 +442,11 @@ function storeCatalog(data) {
   if (Array.isArray(data.projects)) projectsCache = data.projects;
 }
 
+function rememberThreads(threads) {
+  if (!Array.isArray(threads)) return;
+  for (const t of threads) rowPreview.set(t.id, t);
+}
+
 function providerInfo(id) {
   return catalog.providers.find((p) => p.id === id) || null;
 }
@@ -446,7 +520,13 @@ function shouldExpandComposer() {
   return text.length > Math.floor(avail / 9);
 }
 
-function syncComposerLayout() {
+function syncComposerLayout(animate) {
+  const wasVisible = composer.classList.contains("is-visible");
+  const canAnimate = Boolean(animate && wasVisible && !reducedMotion());
+  const prevH = canAnimate ? composerBox.getBoundingClientRect().height : 0;
+  clearTimeout(boxAnimTimer);
+  composerBox.style.height = "";
+
   const expanded = shouldExpandComposer();
   composerBox.classList.toggle("is-expanded", expanded);
   composerBox.classList.toggle("is-pill", !expanded);
@@ -456,37 +536,54 @@ function syncComposerLayout() {
   } else {
     message.style.height = "";
   }
+
+  if (canAnimate && prevH > 0) {
+    const nextH = composerBox.getBoundingClientRect().height;
+    if (Math.abs(nextH - prevH) > 1) {
+      composerBox.style.height = prevH + "px";
+      void composerBox.offsetHeight;
+      composerBox.style.height = nextH + "px";
+      boxAnimTimer = setTimeout(() => {
+        composerBox.style.height = "";
+      }, 220);
+    }
+  }
+  syncComposerInset();
 }
 
-function updateComposerControls() {
+function updateComposerControls(animateLayout) {
   const key = draftKey();
   const visible = Boolean(key);
-  composer.hidden = !visible;
+  setComposerVisible(visible);
   if (!visible) return;
   const busy = Boolean(activeThread?.busy);
   const choice = currentChoice();
   const prov = providerInfo(choice.provider);
   const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
   const effortText = labelForEffort(choice.provider, choice.effort, choice.effortLabel);
-  modelChip.replaceChildren();
-  if (choice.provider) modelChip.append(logo(choice.provider));
-  modelChip.append(el("span", "chip-model", modelText));
-  if (effortText && choice.provider) modelChip.append(el("span", "chip-effort", effortText));
-  modelChip.append(el("span", "caret"));
-  modelChip.disabled = (Boolean(current) && busy) || (!catalogLoaded && !choice.provider);
-  modelChip.setAttribute("aria-label", `Model: ${prov?.short || choice.provider} ${modelText} ${effortText}`.trim());
-  modelChip.setAttribute("aria-expanded", String(pickerOpen));
+  const chipLabel = `Model: ${prov?.short || choice.provider} ${modelText} ${effortText}`.trim();
+  const chipSig = `${choice.provider}|${modelText}|${effortText}|${Boolean(current && busy)}|${pickerOpen}`;
+  if (modelChip.dataset.sig !== chipSig) {
+    modelChip.dataset.sig = chipSig;
+    modelChip.replaceChildren();
+    if (choice.provider) modelChip.append(logo(choice.provider));
+    modelChip.append(el("span", "chip-model", modelText));
+    if (effortText && choice.provider) modelChip.append(el("span", "chip-effort", effortText));
+    modelChip.append(el("span", "caret"));
+    modelChip.disabled = (Boolean(current) && busy) || (!catalogLoaded && !choice.provider);
+    modelChip.setAttribute("aria-label", chipLabel);
+    modelChip.setAttribute("aria-expanded", String(pickerOpen));
+  }
   const list = pendingFiles.get(key) || [];
   const uploading = list.some((f) => f.uploading);
-  const isSending = sending.has("send" + key);
-  const hint = current && busy ? "Change model after this turn" : uploading ? "Uploading attachment…" : isSending ? "Sending…" : "";
+  const hint = current && busy ? "Change model after this turn" : uploading ? "Uploading attachment…" : "";
   composerHint.textContent = hint;
   composerHint.hidden = !hint;
-  sendBtn.classList.toggle("is-sending", isSending);
-  sendBtn.disabled = uploading || isSending;
+  sendBtn.classList.remove("is-sending");
+  sendBtn.disabled = uploading;
   attachBtn.disabled = list.length >= MAX_FILES;
   renderPendingFiles(key);
-  syncComposerLayout();
+  syncComposerLayout(Boolean(animateLayout));
 }
 
 function formatBytes(bytes) {
@@ -495,44 +592,103 @@ function formatBytes(bytes) {
   return bytes + " B";
 }
 
+function createChipNode(key, file) {
+  const chip = el("div", `pending-chip ${file.image ? "is-image" : "is-file"}`);
+  chip.dataset.localId = file.localId;
+  if (file.image && file.previewUrl) {
+    const img = el("img");
+    img.src = file.previewUrl;
+    img.alt = file.name;
+    chip.append(img);
+  } else {
+    chip.append(el("span", "pending-name", file.name), el("span", "pending-size", ""));
+  }
+  const remove = button("×", "pending-remove", () => removePendingFile(key, file.localId));
+  remove.setAttribute("aria-label", "Remove " + file.name);
+  chip.append(remove);
+  updateChipNode(chip, file);
+  return chip;
+}
+
+function updateChipNode(chip, file) {
+  chip.classList.toggle("uploading", Boolean(file.uploading));
+  if (file.image) {
+    const img = chip.querySelector("img");
+    if (img) {
+      if (file.previewUrl && img.getAttribute("src") !== file.previewUrl) img.src = file.previewUrl;
+      img.alt = file.name;
+    }
+  } else {
+    const nameEl = chip.querySelector(".pending-name");
+    const sizeEl = chip.querySelector(".pending-size");
+    if (nameEl && nameEl.textContent !== file.name) nameEl.textContent = file.name;
+    const nextSize = file.uploading ? "Uploading" : formatBytes(file.size);
+    if (sizeEl && sizeEl.textContent !== nextSize) sizeEl.textContent = nextSize;
+  }
+  const remove = chip.querySelector(".pending-remove");
+  if (remove) remove.setAttribute("aria-label", "Remove " + file.name);
+}
+
 function renderPendingFiles(key) {
   const list = pendingFiles.get(key) || [];
-  const sig = key + "\0" + list.map((f) => `${f.localId}:${f.uploading}:${f.name}:${f.size}:${f.image}`).join("|");
-  if (sig === pendingSig) return;
-  pendingSig = sig;
-  pendingEl.hidden = !list.length;
-  pendingEl.replaceChildren(
-    ...list.map((file) => {
-      const chip = el("div", `pending-chip ${file.image ? "is-image" : "is-file"}${file.uploading ? " uploading" : ""}`);
-      if (file.image && file.previewUrl) {
-        const img = el("img");
-        img.src = file.previewUrl;
-        img.alt = file.name;
-        chip.append(img);
-      } else {
-        chip.append(el("span", "pending-name", file.name), el("span", "pending-size", file.uploading ? "Uploading" : formatBytes(file.size)));
-      }
-      const remove = button("×", "pending-remove", () => removePendingFile(key, file.localId));
-      remove.setAttribute("aria-label", "Remove " + file.name);
-      chip.append(remove);
-      return chip;
-    }),
-  );
+  if (pendingKey !== key) {
+    pendingKey = key;
+    pendingEl.replaceChildren();
+    pendingChipNodes.clear();
+  }
+  const activeIds = new Set(list.map((f) => f.localId));
+  for (const [id, node] of [...pendingChipNodes.entries()]) {
+    if (!activeIds.has(id) && !node.classList.contains("is-removing")) {
+      node.remove();
+      pendingChipNodes.delete(id);
+    }
+  }
+  for (const file of list) {
+    let chip = pendingChipNodes.get(file.localId);
+    if (chip) {
+      updateChipNode(chip, file);
+    } else {
+      chip = createChipNode(key, file);
+      pendingChipNodes.set(file.localId, chip);
+      pendingEl.append(chip);
+      animateOnce(chip, "is-entering");
+    }
+  }
+  pendingEl.hidden = pendingEl.children.length === 0;
 }
 
 function removePendingFile(key, localId) {
   const list = pendingFiles.get(key) || [];
-  const kept = [];
-  for (const file of list) {
-    if (file.localId === localId) {
-      if (file.previewUrl) URL.revokeObjectURL(file.previewUrl);
-    } else {
-      kept.push(file);
-    }
-  }
+  const removed = list.find((f) => f.localId === localId);
+  const kept = list.filter((f) => f.localId !== localId);
   if (kept.length) pendingFiles.set(key, kept);
   else pendingFiles.delete(key);
-  updateComposerControls();
+
+  const node = pendingChipNodes.get(localId);
+  const finalize = () => {
+    if (removed?.previewUrl) URL.revokeObjectURL(removed.previewUrl);
+    if (node) {
+      node.remove();
+      pendingChipNodes.delete(localId);
+    }
+    pendingEl.hidden = pendingEl.children.length === 0;
+    syncComposerLayout(true);
+  };
+  if (node && !reducedMotion()) {
+    node.classList.add("is-removing");
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      finalize();
+    };
+    node.addEventListener("animationend", finish, { once: true });
+    setTimeout(finish, 200);
+    updateComposerControls(false);
+  } else {
+    finalize();
+    updateComposerControls(true);
+  }
 }
 
 function clearSentFiles(key, sentLocalIds) {
@@ -541,6 +697,11 @@ function clearSentFiles(key, sentLocalIds) {
   for (const file of list) {
     if (sentLocalIds.has(file.localId)) {
       if (file.previewUrl) URL.revokeObjectURL(file.previewUrl);
+      const node = pendingChipNodes.get(file.localId);
+      if (node) {
+        node.remove();
+        pendingChipNodes.delete(file.localId);
+      }
     } else {
       kept.push(file);
     }
@@ -553,6 +714,11 @@ function clearAllPendingFiles(key) {
   const list = pendingFiles.get(key) || [];
   for (const file of list) {
     if (file.previewUrl) URL.revokeObjectURL(file.previewUrl);
+    const node = pendingChipNodes.get(file.localId);
+    if (node) {
+      node.remove();
+      pendingChipNodes.delete(file.localId);
+    }
   }
   pendingFiles.delete(key);
 }
@@ -601,7 +767,7 @@ async function uploadSelectedFiles(files) {
     };
     list.push(entry);
     pendingFiles.set(key, list);
-    updateComposerControls();
+    updateComposerControls(true);
     try {
       const headers = {
         Authorization: "Bearer " + token,
@@ -630,46 +796,76 @@ async function uploadSelectedFiles(files) {
       else note(`Could not upload ${entry.name}. Try again.`, "error");
       continue;
     }
-    updateComposerControls();
+    updateComposerControls(false);
   }
+}
+
+function setBackgroundInert(active) {
+  for (const node of [headerEl, content, tabbar, composer, noteEl, jumpLatestBtn]) {
+    if (active) node.inert = true;
+    else if (node === composer) node.inert = !composer.classList.contains("is-visible");
+    else if (node === tabbar) node.inert = !tabbar.classList.contains("is-visible");
+    else if (node === jumpLatestBtn) node.inert = !jumpLatestBtn.classList.contains("is-visible");
+    else node.inert = false;
+  }
+}
+
+function focusInsideSheet(sheetEl) {
+  const target = sheetEl.querySelector(".picker-model-pick, .chooser-row, .sheet-close, button");
+  if (target) target.focus({ preventScroll: true });
 }
 
 function closePicker(returnFocus) {
   if (!pickerOpen) return;
   pickerOpen = false;
+  lastPickerSig = "";
   pickerEl.style.transform = "";
+  pickerBackdrop.style.opacity = "";
   pickerEl.classList.remove("is-open", "is-dragging");
   pickerBackdrop.classList.remove("is-open");
   pickerEl.setAttribute("aria-hidden", "true");
   pickerBackdrop.setAttribute("aria-hidden", "true");
   modelChip.setAttribute("aria-expanded", "false");
-  if (returnFocus) modelChip.focus();
+  setBackgroundInert(projectSheetOpen);
+  if (returnFocus) {
+    const target = lastFocusedBeforeSheet?.isConnected ? lastFocusedBeforeSheet : modelChip;
+    target.focus({ preventScroll: true });
+  }
+  lastFocusedBeforeSheet = null;
 }
 
-function closeProjectSheet() {
+function closeProjectSheet(returnFocus = true) {
   if (!projectSheetOpen) return;
   projectSheetOpen = false;
   projectSheet.style.transform = "";
+  projectBackdrop.style.opacity = "";
   projectSheet.classList.remove("is-open", "is-dragging");
   projectBackdrop.classList.remove("is-open");
   projectSheet.setAttribute("aria-hidden", "true");
   projectBackdrop.setAttribute("aria-hidden", "true");
+  setBackgroundInert(pickerOpen);
+  if (returnFocus) {
+    const target = lastFocusedBeforeSheet?.isConnected ? lastFocusedBeforeSheet : composeFab;
+    target.focus({ preventScroll: true });
+  }
+  lastFocusedBeforeSheet = null;
 }
 
 function openProjectSheet() {
   if (!projectsCache.length) return go("add", 1);
   if (projectsCache.length === 1) return go("new=" + projectsCache[0].id);
+  lastFocusedBeforeSheet = document.activeElement;
   const card = el("div", "group");
   for (const project of projectsCache) {
     const row = button("", "row chooser-row", () => {
-      closeProjectSheet();
+      closeProjectSheet(false);
       go("new=" + project.id);
     });
     row.append(projectMark(project), el("span", "name", project.name), icon("chevron", "row-chevron"));
     card.append(row);
   }
   const addRow = button("", "row chooser-row", () => {
-    closeProjectSheet();
+    closeProjectSheet(false);
     go("add", 1);
   });
   addRow.append(icon("folderPlus", "glyph"), el("span", "name", "Add project"), icon("chevron", "row-chevron"));
@@ -680,39 +876,64 @@ function openProjectSheet() {
   projectBackdrop.setAttribute("aria-hidden", "false");
   projectSheet.classList.add("is-open");
   projectBackdrop.classList.add("is-open");
+  setBackgroundInert(true);
+  focusInsideSheet(projectSheet);
 }
 
-function bindSheetDrag(sheetEl, closeFn) {
-  const grab = sheetEl.querySelector(".sheet-grab");
-  if (!grab) return;
+function bindSheetDrag(sheetEl, backdropEl, closeFn) {
+  const handles = sheetEl.querySelectorAll(".sheet-grab, .sheet-head, .picker-head");
   let startY = 0;
   let delta = 0;
+  let lastY = 0;
+  let lastT = 0;
+  let velocity = 0;
   let dragging = false;
-  grab.addEventListener("pointerdown", (e) => {
+  let activeHandle = null;
+
+  const onDown = (e) => {
+    if (e.target.closest("button, input, select, a")) return;
+    activeHandle = e.currentTarget;
     startY = e.clientY;
+    lastY = e.clientY;
+    lastT = performance.now();
     delta = 0;
+    velocity = 0;
     dragging = true;
     sheetEl.classList.add("is-dragging");
-    grab.setPointerCapture(e.pointerId);
-  });
-  grab.addEventListener("pointermove", (e) => {
+    activeHandle.setPointerCapture?.(e.pointerId);
+  };
+  const onMove = (e) => {
     if (!dragging) return;
+    const now = performance.now();
+    const dt = now - lastT;
+    if (dt > 0) velocity = (e.clientY - lastY) / dt;
+    lastY = e.clientY;
+    lastT = now;
     delta = Math.max(0, e.clientY - startY);
     sheetEl.style.transform = `translateY(${delta}px)`;
-  });
-  const end = () => {
+    const span = Math.max(240, sheetEl.offsetHeight || 360);
+    backdropEl.style.opacity = String(Math.max(0, 1 - delta / span));
+  };
+  const onEnd = () => {
     if (!dragging) return;
     dragging = false;
     sheetEl.classList.remove("is-dragging");
     sheetEl.style.transform = "";
-    if (delta > 84) closeFn();
+    backdropEl.style.opacity = "";
+    activeHandle = null;
+    if (delta > 84 || (velocity > 0.55 && delta > 24)) closeFn();
   };
-  grab.addEventListener("pointerup", end);
-  grab.addEventListener("pointercancel", end);
+
+  for (const h of handles) {
+    h.addEventListener("pointerdown", onDown);
+    h.addEventListener("pointermove", onMove);
+    h.addEventListener("pointerup", onEnd);
+    h.addEventListener("pointercancel", onEnd);
+  }
 }
 
-bindSheetDrag(pickerEl, () => closePicker(true));
-bindSheetDrag(projectSheet, closeProjectSheet);
+bindSheetDrag(pickerEl, pickerBackdrop, () => closePicker(true));
+bindSheetDrag(projectSheet, projectBackdrop, () => closeProjectSheet(true));
 
 async function openPicker() {
   if (current && activeThread?.busy) return;
@@ -726,17 +947,21 @@ async function openPicker() {
   }
   const providers = allowedProviders();
   if (!providers.length) return note(OFF, "error");
+  lastFocusedBeforeSheet = document.activeElement;
   const choice = currentChoice();
   pickerQuery = "";
   pickerSearch.value = "";
   pickerTab = providers.some((p) => p.id === choice.provider) ? choice.provider : providers[0].id;
+  lastPickerSig = "";
   pickerOpen = true;
   pickerEl.setAttribute("aria-hidden", "false");
   pickerBackdrop.setAttribute("aria-hidden", "false");
   pickerEl.classList.add("is-open");
   pickerBackdrop.classList.add("is-open");
   modelChip.setAttribute("aria-expanded", "true");
+  setBackgroundInert(true);
   renderPicker();
+  focusInsideSheet(pickerEl);
   if (token) {
     api("/api/threads").then((data) => {
       if (data) {
@@ -766,7 +991,7 @@ async function flushModelQueue(threadId) {
   }
   optimisticModels.delete(threadId);
   if (!done && current === threadId) {
-    updateComposerControls();
+    updateComposerControls(false);
     if (pickerOpen) renderPicker();
   }
 }
@@ -783,7 +1008,7 @@ function applyModelChoice(providerId, modelId, effortId) {
         : prov.efforts[0]?.id || "";
   if (view.name === "new") {
     newChoices.set(view.arg, { provider: providerId, model: modelId, effort });
-    updateComposerControls();
+    updateComposerControls(false);
     renderPicker();
     return;
   }
@@ -791,7 +1016,7 @@ function applyModelChoice(providerId, modelId, effortId) {
   const threadId = current;
   optimisticModels.set(threadId, { provider: providerId, model: modelId, effort });
   pendingModelQueue.set(threadId, { provider: providerId, model: modelId, effort });
-  updateComposerControls();
+  updateComposerControls(false);
   renderPicker();
   flushModelQueue(threadId);
 }
@@ -821,6 +1046,9 @@ function renderPicker() {
   const choice = currentChoice();
   const searching = pickerQuery.trim().length > 0;
   const query = pickerQuery.trim().toLowerCase();
+  const sig = JSON.stringify([providers, choice.provider, choice.model, choice.effort, catalog.favorites, pickerTab, pickerQuery]);
+  if (sig === lastPickerSig) return;
+  lastPickerSig = sig;
 
   const railButtons = [];
   const favBtn = button("", "rail-btn fav-rail", () => {
@@ -933,18 +1161,81 @@ function renderPicker() {
   pickerEffort.value = activeEffort;
 }
 
+function safeHref(raw) {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : "";
+  } catch {
+    return "";
+  }
+}
+
+const INLINE_RE = /(`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+\*\*|(?<!\*)\*[^*\n*]+\*(?!\*)|(?<![\w_])_[^_\n_]+_(?![\w_]))/g;
+
 function inline(node, text) {
-  text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/).forEach((part, at) => {
-    if (!part) return;
-    if (at % 2 === 0) node.append(part);
-    else if (part[0] === "`") node.append(el("code", "", part.slice(1, -1)));
-    else node.append(el("strong", "", part.slice(2, -2)));
-  });
+  let at = 0;
+  for (const match of text.matchAll(INLINE_RE)) {
+    if (match.index > at) node.append(text.slice(at, match.index));
+    const token = match[0];
+    if (token[0] === "`") {
+      node.append(el("code", "", token.slice(1, -1)));
+    } else if (token[0] === "[") {
+      const cut = token.indexOf("](");
+      const label = token.slice(1, cut);
+      const href = safeHref(token.slice(cut + 2, -1));
+      if (href) {
+        const a = el("a");
+        a.href = href;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        inline(a, label);
+        node.append(a);
+      } else {
+        node.append(token);
+      }
+    } else if (token.startsWith("**")) {
+      const strong = el("strong");
+      inline(strong, token.slice(2, -2));
+      node.append(strong);
+    } else {
+      const em = el("em");
+      inline(em, token.slice(1, -1));
+      node.append(em);
+    }
+    at = match.index + token.length;
+  }
+  if (at < text.length) node.append(text.slice(at));
   return node;
+}
+
+const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+
+function splitTableRow(line) {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map((cell) => cell.trim());
+}
+
+function renderTable(lines) {
+  const wrap = el("div", "table-wrap");
+  const table = el("table");
+  const thead = el("thead");
+  const headRow = el("tr");
+  for (const cell of splitTableRow(lines[0])) headRow.append(inline(el("th"), cell));
+  thead.append(headRow);
+  const tbody = el("tbody");
+  for (const line of lines.slice(2)) {
+    const tr = el("tr");
+    for (const cell of splitTableRow(line)) tr.append(inline(el("td"), cell));
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  wrap.append(table);
+  return wrap;
 }
 
 function markdown(text) {
   const root = el("div", "assistant");
+  const lines = text.split("\n");
   let list = null;
   let paragraph = [];
   let fence = null;
@@ -953,7 +1244,8 @@ function markdown(text) {
     paragraph = [];
     list = null;
   };
-  for (const line of text.split("\n")) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     if (line.trimStart().startsWith("```")) {
       if (fence) {
         fence = null;
@@ -968,6 +1260,18 @@ function markdown(text) {
     }
     if (fence) {
       fence.append(line + "\n");
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1])) {
+      flush();
+      const tableLines = [line, lines[i + 1]];
+      let j = i + 2;
+      while (j < lines.length && lines[j].includes("|") && lines[j].trim()) {
+        tableLines.push(lines[j]);
+        j += 1;
+      }
+      root.append(renderTable(tableLines));
+      i = j - 1;
       continue;
     }
     const heading = line.match(/^#{1,6}\s+(.*)/);
@@ -995,10 +1299,22 @@ function markdown(text) {
 }
 
 function note(text, tone) {
-  noteText.textContent = text;
-  if (tone) noteEl.dataset.tone = tone;
-  else delete noteEl.dataset.tone;
-  noteEl.hidden = !text;
+  clearTimeout(noteClearTimer);
+  if (text) {
+    noteText.textContent = text;
+    if (tone) noteEl.dataset.tone = tone;
+    else delete noteEl.dataset.tone;
+    noteEl.setAttribute("aria-hidden", "false");
+    noteEl.classList.add("is-visible");
+    syncNoteInset();
+  } else {
+    noteEl.classList.remove("is-visible");
+    noteEl.setAttribute("aria-hidden", "true");
+    syncNoteInset();
+    noteClearTimer = setTimeout(() => {
+      if (!noteEl.classList.contains("is-visible")) noteText.textContent = "";
+    }, 240);
+  }
 }
 
 async function api(path, body) {
@@ -1015,7 +1331,7 @@ async function api(path, body) {
 async function act(thread, action, body, key, refused) {
   if (sending.has(key)) return false;
   sending.add(key);
-  updateComposerControls();
+  updateComposerControls(false);
   shown = current;
   rev = "";
   let done = true;
@@ -1031,7 +1347,7 @@ async function act(thread, action, body, key, refused) {
   }
   sending.delete(key);
   built.delete(key);
-  updateComposerControls();
+  updateComposerControls(false);
   shown = current;
   rev = "";
   poll();
@@ -1082,17 +1398,20 @@ function captainStatus(lead, threads) {
   return lead.status === "Failed" ? "Failed" : "Idle";
 }
 
-function draw(data, nodes) {
-  const key = JSON.stringify(data);
-  if (key === shown) return;
+function draw(data, nodes, customKey) {
+  const key = customKey !== undefined ? customKey : JSON.stringify(data);
+  if (key === shown) return false;
   const fresh = !shown;
   shown = key;
   content.replaceChildren(...nodes());
   if (fresh) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
+  return true;
 }
 
 function showHome(data) {
+  viewCache.set("home", data);
   storeCatalog(data);
+  rememberThreads(data.threads);
   syncAgentsDot(data.threads);
   if (data.background) syncSky(data.background);
   subtitle(summary(data.threads));
@@ -1158,7 +1477,9 @@ function showHome(data) {
 }
 
 function showAgents(data) {
+  viewCache.set("agents", data);
   storeCatalog(data);
+  rememberThreads(data.threads);
   syncAgentsDot(data.threads);
   if (data.background) syncSky(data.background);
   const { threads, projects } = data;
@@ -1218,13 +1539,30 @@ function paceText(remaining, paceLeft) {
   return "On pace";
 }
 
+function usageResetCopy(win, now) {
+  const rem = Math.max(0, Math.min(100, Number(win.remaining) || 0));
+  const used = Math.max(0, Math.round(100 - rem));
+  const resetAt = typeof win.resetsAt === "number" ? win.resetsAt : null;
+  if (resetAt === null) return "";
+  const dur = formatDuration(resetAt - now);
+  return dur === "soon" ? "Resets soon" : used > 0 ? `+${used}% in ${dur}` : `Resets in ${dur}`;
+}
+
 function showUsage(data) {
   usageCache = data;
+  viewCache.set("usage", data);
   const providers = Array.isArray(data?.providers) ? data.providers : [];
   const hasAny = providers.some((p) => Array.isArray(p.limits) && p.limits.length > 0);
   const now = typeof data?.now === "number" ? data.now : Math.floor(Date.now() / 1000);
   subtitle("Plan limits");
-  draw(data, () => {
+  const drawKey = "usage:" + JSON.stringify(
+    providers.map((p) => [
+      p.id,
+      (p.limits || []).map((w) => [w.window, w.label, Math.round(Number(w.remaining) || 0), w.resetsAt]),
+    ]),
+  );
+  const rebuilt = draw(data, () => {
+    usageResetEls.clear();
     if (!hasAny) {
       const pills = providers.length ? el("div", "provider-pills") : null;
       if (pills) {
@@ -1250,7 +1588,6 @@ function showUsage(data) {
       }
       for (const win of prov.limits) {
         const rem = Math.max(0, Math.min(100, Number(win.remaining) || 0));
-        const used = Math.max(0, Math.round(100 - rem));
         const low = rem <= LOW_PLAN_PERCENT;
         const wrap = el("div", "usage-window");
         const top = el("div", "usage-row");
@@ -1262,34 +1599,61 @@ function showUsage(data) {
         const fill = el("div", `usage-fill ${prov.id}${low ? " is-low" : ""}`);
         fill.style.width = `${rem}%`;
         track.append(fill);
+        let markEl = null;
         if (typeof win.paceLeft === "number") {
-          const markEl = el("span", "usage-pace-mark");
+          markEl = el("span", "usage-pace-mark");
           markEl.style.left = `${Math.max(0, Math.min(100, win.paceLeft))}%`;
           track.append(markEl);
         }
         wrap.append(top, track);
-        const resetAt = typeof win.resetsAt === "number" ? win.resetsAt : null;
+        const resetCopy = usageResetCopy(win, now);
         const pace = paceText(rem, win.paceLeft);
-        if (resetAt !== null || pace) {
+        let paceEl = null;
+        if (resetCopy || pace) {
           const meta = el("div", "usage-meta");
-          if (resetAt !== null) {
-            const left = resetAt - now;
-            const dur = formatDuration(left);
-            const resetCopy = dur === "soon" ? "Resets soon" : used > 0 ? `+${used}% in ${dur}` : `Resets in ${dur}`;
+          let textEl = null;
+          if (resetCopy) {
             const resetEl = el("span", "usage-reset");
-            resetEl.append(icon("refresh", ""), el("span", "", resetCopy));
+            textEl = el("span", "", resetCopy);
+            resetEl.append(icon("refresh", ""), textEl);
             meta.append(resetEl);
           } else {
             meta.append(el("span"));
           }
-          if (pace) meta.append(el("span", "usage-pace", pace));
+          if (pace) {
+            paceEl = el("span", "usage-pace", pace);
+            meta.append(paceEl);
+          }
+          usageResetEls.set(`${prov.id}:${win.window || win.label}`, { textEl, markEl, paceEl, rem, win });
           wrap.append(meta);
+        } else if (markEl) {
+          usageResetEls.set(`${prov.id}:${win.window || win.label}`, { textEl: null, markEl, paceEl: null, rem, win });
         }
         card.append(wrap);
       }
       return card;
     });
-  });
+  }, drawKey);
+  if (!rebuilt) {
+    for (const prov of providers) {
+      for (const win of prov.limits || []) {
+        const slot = usageResetEls.get(`${prov.id}:${win.window || win.label}`);
+        if (!slot) continue;
+        if (slot.textEl) {
+          const next = usageResetCopy(win, now);
+          if (next && slot.textEl.textContent !== next) slot.textEl.textContent = next;
+        }
+        if (slot.markEl && typeof win.paceLeft === "number") {
+          const left = `${Math.max(0, Math.min(100, win.paceLeft))}%`;
+          if (slot.markEl.style.left !== left) slot.markEl.style.left = left;
+        }
+        if (slot.paceEl) {
+          const pText = paceText(slot.rem, win.paceLeft);
+          if (pText && slot.paceEl.textContent !== pText) slot.paceEl.textContent = pText;
+        }
+      }
+    }
+  }
 }
 
 async function submit(key, control, path, body, refused, done) {
@@ -1326,7 +1690,7 @@ function showNew(data) {
   subtitle(project.name);
   byId("agent").replaceChildren(projectMark(project));
   byId("agent").hidden = false;
-  updateComposerControls();
+  updateComposerControls(false);
   draw([project.id, project.name, data.providers.length], () => {
     if (!data.providers.length) {
       return [stateCard("No providers available", "Turn on Claude Code, Codex, or Antigravity in Settings on your Mac.")];
@@ -1344,6 +1708,7 @@ function added(made, here) {
 }
 
 function showAdd(found) {
+  viewCache.set("add:" + found.path, found);
   subtitle(found.path ? "~/" + found.path : "Home folder");
   draw(found, () => {
     const nodes = [];
@@ -1490,26 +1855,60 @@ function toolSummary(run) {
   return line ? line[0].toUpperCase() + line.slice(1) : "Ran tool";
 }
 
+function bindDisclosure(fold, head, key, body, startOpen, onCloseExtra) {
+  fold.open = startOpen;
+  fold.dataset.open = startOpen ? "true" : "false";
+  head.setAttribute("aria-expanded", String(startOpen));
+  let closeTimer = 0;
+  head.addEventListener("click", (event) => {
+    event.preventDefault();
+    clearTimeout(closeTimer);
+    const opening = fold.dataset.open !== "true";
+    if (opening) {
+      unfolded.add(key);
+      fold.open = true;
+      head.setAttribute("aria-expanded", "true");
+      if (reducedMotion()) {
+        fold.dataset.open = "true";
+      } else {
+        fold.dataset.open = "false";
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (unfolded.has(key)) fold.dataset.open = "true";
+          });
+        });
+      }
+    } else {
+      unfolded.delete(key);
+      if (onCloseExtra) onCloseExtra();
+      fold.dataset.open = "false";
+      head.setAttribute("aria-expanded", "false");
+      if (reducedMotion()) {
+        fold.open = false;
+      } else {
+        const done = () => {
+          if (fold.dataset.open === "false") fold.open = false;
+        };
+        body.addEventListener("transitionend", done, { once: true });
+        closeTimer = setTimeout(done, 280);
+      }
+    }
+  });
+}
+
 function toolNode(item, insideGroup) {
   const firstLine = (item.text || "").split("\n")[0];
   if (item.detail || item.diff) {
     const fold = el("details", item.failed ? "tool-item failed" : "tool-item");
-    const pre = el("pre", "", item.diff || item.detail);
-    fold.open = unfolded.has(item.id);
-    let wasOpen = fold.open;
-    fold.addEventListener("toggle", () => {
-      if (fold.open && !wasOpen) {
-        unfolded.add(item.id);
-        animateOnce(pre, "tool-opening");
-      } else if (!fold.open) {
-        unfolded.delete(item.id);
-      }
-      wasOpen = fold.open;
-    });
     const head = el("summary");
     if (!insideGroup) head.append(icon("wrench", "tool-ico"));
     head.append(el("span", "tool-label", firstLine), icon("chevronDown", "tool-chevron"));
-    fold.append(head, pre);
+    const body = el("div", "tool-collapse");
+    const inner = el("div", "tool-collapse-inner");
+    inner.append(el("pre", "", item.diff || item.detail));
+    body.append(inner);
+    bindDisclosure(fold, head, item.id, body, unfolded.has(item.id));
+    fold.append(head, body);
     return fold;
   }
   return el("div", item.failed ? "tool-line failed" : "tool-line", firstLine);
@@ -1517,30 +1916,28 @@ function toolNode(item, insideGroup) {
 
 function toolGroup(run) {
   const groupKey = "group:" + run[0].id;
+  if (!promotedGroups.has(groupKey) && run.some((i) => unfolded.has(i.id))) {
+    promotedGroups.add(groupKey);
+    unfolded.add(groupKey);
+  }
   const hasFailed = run.some((i) => i.failed);
   const fold = el("details", hasFailed ? "tool-group has-failed" : "tool-group");
-  const list = el("div", "tool-list");
-  for (const item of run) list.append(toolNode(item, true));
-  fold.open = unfolded.has(groupKey);
-  let wasOpen = fold.open;
-  fold.addEventListener("toggle", () => {
-    if (fold.open && !wasOpen) {
-      unfolded.add(groupKey);
-      animateOnce(list, "tool-opening");
-    } else if (!fold.open) {
-      unfolded.delete(groupKey);
-    }
-    wasOpen = fold.open;
-  });
   const head = el("summary");
   head.append(icon("wrench", "tool-ico"), el("span", "tool-summary-text", toolSummary(run)), icon("chevronDown", "tool-chevron"));
-  fold.append(head, list);
+  const body = el("div", "tool-collapse");
+  const inner = el("div", "tool-collapse-inner");
+  const list = el("div", "tool-list");
+  for (const item of run) list.append(toolNode(item, true));
+  inner.append(list);
+  body.append(inner);
+  bindDisclosure(fold, head, groupKey, body, unfolded.has(groupKey));
+  fold.append(head, body);
   return fold;
 }
 
 function entry(item) {
   if (item.kind === "approval") return approval(item);
-  if (item.kind === "tool") return toolNode(item);
+  if (item.kind === "tool") return toolNode(item, false);
   if (item.kind === "child") {
     const child = button("", "child", () => go("t=" + item.thread));
     const agent = item.agent;
@@ -1554,11 +1951,17 @@ function entry(item) {
   return el("div", item.kind, item.text + pictures);
 }
 
+const ATTACHMENT_REF_RE = /@"([^"\n]*\/attachments\/[^"\n]*)"|@([^\s"]*\/attachments\/\S+)|"([^"\n]*\/attachments\/[^"\n]*)"/g;
+
+function stripAttachmentRefs(raw) {
+  return raw.replace(ATTACHMENT_REF_RE, "").trim();
+}
+
 // Attached files reach the agent as @"path" or @path (or legacy bare "path"); render chips instead of Mac paths.
 function userBubble(item) {
   const files = [];
   const text = item.text
-    .replace(/@"([^"\n]*\/attachments\/[^"\n]*)"|@([^\s"]*\/attachments\/\S+)|"([^"\n]*\/attachments\/[^"\n]*)"/g, (_, q, bare, legacy) => {
+    .replace(ATTACHMENT_REF_RE, (_, q, bare, legacy) => {
       const path = q || bare || legacy || "";
       const ext = path.replace(/[",.;:)]+$/, "").split(".").pop();
       files.push((ext || "FILE").toUpperCase() + " file");
@@ -1571,6 +1974,17 @@ function userBubble(item) {
   if (files.length) {
     const chips = el("div", "sent-files");
     chips.append(...files.map((name) => el("span", "sent-file", name)));
+    bubble.append(chips);
+  }
+  return bubble;
+}
+
+function pendingBubble(entry) {
+  const bubble = el("div", "user is-sending");
+  if (entry.text) bubble.append(el("div", "", entry.text));
+  if (entry.files?.length) {
+    const chips = el("div", "sent-files");
+    chips.append(...entry.files.map((name) => el("span", "sent-file", name)));
     bubble.append(chips);
   }
   return bubble;
@@ -1594,19 +2008,26 @@ function place(nodes) {
   });
 }
 
-function showThread(data) {
-  const thread = data.thread;
-  activeThread = thread;
-  if (data.background) syncSky(data.background);
-  byId("title").textContent = thread.captain?.name || thread.title;
+function headerFromThread(thread) {
+  byId("title").textContent = thread.captain?.name || thread.title || "";
   const projName = projectsCache.find((p) => p.id === thread.project)?.name;
-  subtitle([projName, thread.provider, thread.statusLabel || STATUS_LABELS[thread.status] || thread.status].filter(Boolean).join(" · "));
+  const statusText = thread.statusLabel || STATUS_LABELS[thread.status] || thread.status || "";
+  subtitle([statusText, projName, thread.provider].filter(Boolean).join(" · "));
   const face = JSON.stringify([current, thread.art, thread.engine, thread.status]);
   if (byId("agent").dataset.face !== face) {
     byId("agent").dataset.face = face;
     byId("agent").replaceChildren(mark(thread, thread.status));
   }
   byId("agent").hidden = false;
+}
+
+function showThread(data) {
+  viewCache.set("thread:" + current, data);
+  const thread = data.thread;
+  activeThread = thread;
+  rowPreview.set(thread.id, thread);
+  if (data.background) syncSky(data.background);
+  headerFromThread(thread);
   workers = thread.workers;
   const showStop = Boolean(thread.busy || workers);
   stopBtn.hidden = !showStop;
@@ -1614,52 +2035,80 @@ function showThread(data) {
   pillDivider.hidden = !showStop;
   chatNewBtn.hidden = false;
   headerActions.hidden = false;
-  updateComposerControls();
+  updateComposerControls(false);
   if (pickerOpen) renderPicker();
   if (data.items) {
     items = data.items;
     rev = data.rev;
   }
-  const key = current + JSON.stringify([items, thread.status, thread.queue, thread.crew, thread.model, thread.effort]);
+  const outbound = pendingOutbound.get(current) || [];
+  const key = current + JSON.stringify([items, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound]);
   if (key === shown) return;
   const isInitial = seededThread !== current;
-  const atEnd = !shown || content.scrollHeight - content.scrollTop - content.clientHeight < 96;
+  const atEnd = isInitial || pinnedToBottom;
   shown = key;
   const crew = new Map(thread.crew.map((agent) => [agent.id, agent]));
   const nodes = [];
+  let arrivedNew = false;
   for (let i = 0; i < items.length; ) {
     if (items[i].kind === "tool") {
       let j = i;
       while (j < items.length && items[j].kind === "tool") j += 1;
       const run = items.slice(i, j);
       const groupId = "group:" + run[0].id;
-      const isNew = !isInitial && !seenItemIds.has(groupId);
+      const isNew = !isInitial && !run.some((step) => seenItemIds.has(step.id));
+      if (isNew) arrivedNew = true;
       seenItemIds.add(groupId);
       for (const step of run) seenItemIds.add(step.id);
       if (run.length >= 2) nodes.push(cached(groupId, run, () => toolGroup(run), isNew));
-      else nodes.push(cached(run[0].id, run[0], () => toolNode(run[0]), isNew));
+      else nodes.push(cached(run[0].id, run[0], () => toolNode(run[0], false), isNew));
       i = j;
       continue;
     }
     const item = items[i];
     const isNew = !isInitial && !seenItemIds.has(item.id);
+    if (isNew) arrivedNew = true;
     seenItemIds.add(item.id);
     const enriched = item.kind === "child" ? { ...item, agent: crew.get(item.thread) } : item;
     nodes.push(cached(item.id, enriched, () => entry(enriched), isNew));
     i += 1;
   }
   seededThread = current;
-  for (const text of thread.queue) nodes.push(el("div", "user queued", "Queued: " + text));
+  const serverUsers = items.filter((i) => i.kind === "user");
+  const matchedServerText = new Set(
+    serverUsers.map((i) => stripAttachmentRefs(i.text)).concat((thread.queue || []).map((q) => stripAttachmentRefs(q))),
+  );
+  const serverCount = serverUsers.length + (thread.queue || []).length;
+  const keptOutbound = outbound.filter((o) => {
+    if (!o.confirmed) return true;
+    if (o.text) return !matchedServerText.has(o.text);
+    return serverCount <= (o.baseCount ?? -1);
+  });
+  if (keptOutbound.length !== outbound.length) {
+    if (keptOutbound.length) pendingOutbound.set(current, keptOutbound);
+    else pendingOutbound.delete(current);
+  }
+  for (const text of thread.queue) nodes.push(cached("queue:" + text, text, () => el("div", "user queued", "Queued: " + text), false));
+  for (const out of keptOutbound) nodes.push(cached("out:" + out.id, out, () => pendingBubble(out), true));
   if (thread.status === "Running") {
-    const working = el("div", "working");
-    working.append(el("span", "pulse"), "Working…");
-    nodes.push(working);
+    if (!workingNode) {
+      workingNode = el("div", "working");
+      workingNode.append(el("span", "pulse"), "Working…");
+    }
+    nodes.push(workingNode);
   }
   if (!nodes.length) {
     nodes.push(stateCard("No messages yet", "Send a message or attach a file below."));
   }
   place(nodes);
-  if (atEnd) content.scrollTop = content.scrollHeight;
+  if (atEnd) {
+    content.scrollTop = content.scrollHeight;
+    pinnedToBottom = true;
+    setJumpVisible(false);
+  } else if (arrivedNew) {
+    hasUnseenReply = true;
+    setJumpVisible(true);
+  }
 }
 
 const screens = {
@@ -1688,9 +2137,10 @@ async function poll() {
       api("/api/threads").then((list) => {
         if (list) {
           storeCatalog(list);
+          rememberThreads(list.threads);
           syncAgentsDot(list.threads || []);
           if (list.background) syncSky(list.background);
-          updateComposerControls();
+          updateComposerControls(false);
         }
       }).catch(() => {});
     }
@@ -1742,7 +2192,7 @@ function signedOut() {
   round += 1;
   token = "";
   closePicker(false);
-  closeProjectSheet();
+  closeProjectSheet(false);
   revokeAllMedia();
   content.replaceChildren(
     stateCard(
@@ -1752,8 +2202,8 @@ function signedOut() {
   );
   shown = "";
   activeThread = null;
-  composer.hidden = true;
-  tabbar.hidden = true;
+  setComposerVisible(false);
+  setTabbarVisible(false);
   headerActions.hidden = true;
   note("");
 }
@@ -1769,7 +2219,7 @@ function parse(hash) {
 
 function syncTabs(name) {
   const show = isTabView(name) && Boolean(token);
-  tabbar.hidden = !show;
+  setTabbarVisible(show);
   if (!show) return;
   const idx = TAB_INDEX[name] ?? 0;
   tabIndicator.style.setProperty("--tab-index", String(idx));
@@ -1777,6 +2227,13 @@ function syncTabs(name) {
   for (const btn of tabbar.querySelectorAll(".tab-btn")) {
     btn.setAttribute("aria-selected", String(btn.dataset.tab === name));
   }
+}
+
+function applyNavAnimation(dir) {
+  content.classList.remove("nav-forward", "nav-back", "nav-tab-next", "nav-tab-prev");
+  if (!dir || reducedMotion()) return;
+  void content.offsetWidth;
+  content.classList.add("nav-" + dir);
 }
 
 function route() {
@@ -1787,8 +2244,9 @@ function route() {
     history.replaceState(null, "", "/");
   }
   closePicker(false);
-  closeProjectSheet();
+  closeProjectSheet(false);
   if (shown && view.name !== "thread") scrolled.set(view.name + view.arg, content.scrollTop);
+  const prevView = view;
   view = parse(new URLSearchParams(location.hash.slice(1)));
   current = view.name === "thread" ? view.arg : "";
   activeThread = null;
@@ -1798,6 +2256,9 @@ function route() {
   shown = "";
   items = [];
   built.clear();
+  workingNode = null;
+  hasUnseenReply = false;
+  pinnedToBottom = true;
   failures = 0;
   const tabView = isTabView(view.name);
   const chatView = view.name === "thread" || view.name === "new";
@@ -1805,22 +2266,9 @@ function route() {
   headerEl.classList.remove("is-scrolled");
   content.classList.toggle("chat", chatView);
   content.classList.toggle("sub", view.name === "add");
-  content.classList.remove("screen-enter");
-  void content.offsetWidth;
-  content.classList.add("screen-enter");
-  if (token) {
-    if (view.name === "usage" && usageCache) showUsage(usageCache);
-    else content.replaceChildren(loadingSkeleton());
-    note("");
-  } else {
-    content.replaceChildren(
-      stateCard(
-        "Pair this phone",
-        "On your Mac, open Settings, Phone, choose Pair a phone, then scan the code with this phone's camera.",
-      ),
-    );
-    note("");
-  }
+  applyNavAnimation(navDir);
+  navDir = "";
+
   const key = draftKey();
   message.value = unsent.get(key) || "";
   byId("back").hidden = tabView;
@@ -1840,6 +2288,7 @@ function route() {
     new: "New thread",
     add: "Add project",
   }[view.name];
+
   if (view.name === "new") {
     const project = projectsCache.find((p) => p.id === view.arg);
     if (project) {
@@ -1847,31 +2296,74 @@ function route() {
       byId("agent").replaceChildren(projectMark(project));
       byId("agent").hidden = false;
     }
+  } else if (view.name === "thread") {
+    const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get(viewKey(view))?.thread;
+    if (preview) headerFromThread(preview);
+  }
+
+  if (token) {
+    note("");
+    const cachedData = viewCache.get(viewKey(view));
+    if (view.name === "usage" && (cachedData || usageCache)) {
+      showUsage(cachedData || usageCache);
+    } else if (cachedData && screens[view.name]) {
+      screens[view.name](cachedData);
+    } else {
+      content.replaceChildren(loadingSkeleton());
+    }
+    if (prevView.name !== view.name || prevView.arg !== view.arg) {
+      if (!chatView) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
+    }
+  } else {
+    content.replaceChildren(
+      stateCard(
+        "Pair this phone",
+        "On your Mac, open Settings, Phone, choose Pair a phone, then scan the code with this phone's camera.",
+      ),
+    );
+    note("");
   }
   syncTabs(view.name);
-  updateComposerControls();
+  setJumpVisible(false);
+  updateComposerControls(false);
   if (token) poll();
 }
 
 function go(hash, add) {
-  history.pushState({ depth: (history.state?.depth || 0) + 1, add }, "", "#" + hash);
+  const depth = (history.state?.depth || 0) + 1;
+  lastDepth = depth;
+  navDir = "forward";
+  history.pushState({ depth, add }, "", "#" + hash);
   route();
 }
 
-function replace(hash) {
+function replace(hash, dir) {
+  navDir = dir || "";
   history.replaceState(history.state, "", hash ? "#" + hash : "/");
   route();
 }
 
 content.addEventListener("scroll", () => {
   headerEl.classList.toggle("is-scrolled", content.scrollTop > 8);
+  if (current) {
+    pinnedToBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 96;
+    if (pinnedToBottom) setJumpVisible(false);
+  }
 }, { passive: true });
+
+jumpLatestBtn.addEventListener("click", () => {
+  pinnedToBottom = true;
+  setJumpVisible(false);
+  content.scrollTo({ top: content.scrollHeight, behavior: reducedMotion() ? "auto" : "smooth" });
+});
 
 for (const btn of tabbar.querySelectorAll(".tab-btn")) {
   btn.addEventListener("click", () => {
     const target = btn.dataset.tab;
     if (!target || view.name === target) return;
-    replace(target === "home" ? "" : "tab=" + target);
+    const fromIdx = TAB_INDEX[view.name] ?? 0;
+    const toIdx = TAB_INDEX[target] ?? 0;
+    replace(target === "home" ? "" : "tab=" + target, toIdx >= fromIdx ? "tab-next" : "tab-prev");
   });
 }
 
@@ -1890,16 +2382,17 @@ for (const name of ["pointerup", "pointercancel", "blur"]) {
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if (pickerOpen) closePicker(true);
-    else if (projectSheetOpen) closeProjectSheet();
+    else if (projectSheetOpen) closeProjectSheet(true);
   }
 });
 window.addEventListener("resize", () => {
-  if (!composer.hidden) syncComposerLayout();
+  if (composer.classList.contains("is-visible")) syncComposerLayout(false);
 });
 noteClose.addEventListener("click", () => note(""));
 byId("back").addEventListener("click", () => {
+  navDir = "back";
   if (history.state?.depth > 0) history.back();
-  else replace("");
+  else replace("", "back");
 });
 stopBtn.addEventListener("click", () => {
   if (workers && !confirm(`Stop this agent and its ${workers} working agent${workers > 1 ? "s" : ""}?`)) return;
@@ -1914,8 +2407,8 @@ attachInput.addEventListener("change", () => {
 modelChip.addEventListener("click", () => (pickerOpen ? closePicker(true) : openPicker()));
 byId("picker-close").addEventListener("click", () => closePicker(true));
 pickerBackdrop.addEventListener("click", () => closePicker(true));
-byId("project-close").addEventListener("click", closeProjectSheet);
-projectBackdrop.addEventListener("click", closeProjectSheet);
+byId("project-close").addEventListener("click", () => closeProjectSheet(true));
+projectBackdrop.addEventListener("click", () => closeProjectSheet(true));
 pickerSearch.addEventListener("input", () => {
   pickerQuery = pickerSearch.value;
   renderPicker();
@@ -1938,6 +2431,7 @@ composer.addEventListener("submit", async (event) => {
   const files = pendingFiles.get(key) || [];
   if (files.some((f) => f.uploading)) return;
   const sentLocalIds = new Set(files.map((f) => f.localId));
+  const sentLabels = files.map((f) => (f.image ? "Image" : f.name));
   const attachments = files.map((f) => f.id).filter(Boolean);
   if (!text && !attachments.length) return;
   if (tooLong(text)) return note("That message is too long to send from here.", "error");
@@ -1950,7 +2444,7 @@ composer.addEventListener("submit", async (event) => {
     if (choice.effort) body.effort = choice.effort;
     if (attachments.length) body.attachments = attachments;
     sending.add("send" + key);
-    updateComposerControls();
+    updateComposerControls(false);
     try {
       const made = await api(`/api/projects/${encodeURIComponent(projectId)}/threads`, body);
       draft = null;
@@ -1959,13 +2453,13 @@ composer.addEventListener("submit", async (event) => {
       sending.delete("send" + key);
       if (view.name === "new" && view.arg === projectId) {
         message.value = "";
-        syncComposerLayout();
-        replace(made.thread ? "t=" + made.thread : "");
+        syncComposerLayout(false);
+        replace(made.thread ? "t=" + made.thread : "", "forward");
       }
       return;
     } catch (error) {
       sending.delete("send" + key);
-      updateComposerControls();
+      updateComposerControls(false);
       if (error === 401) return signedOut();
       if (error === 404) return note("That project is no longer open on your Mac.", "error");
       if (error === 409) return note(OFF, "error");
@@ -1975,36 +2469,73 @@ composer.addEventListener("submit", async (event) => {
   }
 
   const thread = current;
-  const body = { text, id: draftId(thread, text, attachments) };
+  const reqId = draftId(thread, text, attachments);
+  const body = { text, id: reqId };
   if (attachments.length) body.attachments = attachments;
-  sendBtn.disabled = true;
-  const sent = await act(thread, "messages", body, "send" + thread, {
+  const savedDraftText = message.value;
+  const outItem = {
+    id: reqId,
+    text,
+    files: sentLabels,
+    confirmed: false,
+    baseCount: items.filter((i) => i.kind === "user").length + (activeThread?.queue?.length || 0),
+  };
+  const list = pendingOutbound.get(thread) || [];
+  list.push(outItem);
+  pendingOutbound.set(thread, list);
+
+  draft = null;
+  unsent.delete(thread);
+  clearSentFiles(thread, sentLocalIds);
+  if (current === thread) {
+    message.value = "";
+    pinnedToBottom = true;
+    setJumpVisible(false);
+    updateComposerControls(true);
+    if (activeThread) {
+      shown = "";
+      showThread({ thread: activeThread, items, rev });
+    }
+  }
+
+  const sent = await act(thread, "messages", body, "send" + reqId, {
     400: LEO_ONLY,
     403: WALLED_FILE,
     409: OFF,
     413: "Attachments exceed the size limit.",
   });
-  updateComposerControls();
-  if (!sent) return;
-  draft = null;
-  clearSentFiles(thread, sentLocalIds);
-  const kept = current === thread ? message.value : unsent.get(thread) || "";
-  if (kept.trim() === text) {
-    unsent.delete(thread);
-    if (current === thread) {
-      message.value = "";
-      syncComposerLayout();
+  if (sent) {
+    outItem.confirmed = true;
+    return;
+  }
+  const curOut = pendingOutbound.get(thread) || [];
+  const nextOut = curOut.filter((o) => o.id !== reqId);
+  if (nextOut.length) pendingOutbound.set(thread, nextOut);
+  else pendingOutbound.delete(thread);
+  if (!unsent.get(thread)) {
+    unsent.set(thread, savedDraftText);
+    if (current === thread && !message.value) {
+      message.value = savedDraftText;
+      updateComposerControls(true);
     }
   }
-  updateComposerControls();
+  if (current === thread && activeThread) {
+    shown = "";
+    showThread({ thread: activeThread, items, rev });
+  }
 });
 message.addEventListener("input", () => {
   const key = draftKey();
   if (key) unsent.set(key, message.value);
   if (!message.value) draft = null;
-  syncComposerLayout();
+  syncComposerLayout(true);
 });
-window.addEventListener("popstate", route);
+window.addEventListener("popstate", () => {
+  const depth = history.state?.depth || 0;
+  navDir = depth < lastDepth ? "back" : "forward";
+  lastDepth = depth;
+  route();
+});
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && token) {
     failures = 0;

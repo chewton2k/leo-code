@@ -189,9 +189,14 @@ impl App {
             return;
         }
         let sections = agent_sections(&self.core.lock(), &self.seen_turn);
-        Frame::new().inner_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
+        column(ui, |ui| {
             ui.set_height(52.0);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                if self.sidebar_hidden {
+                    ui.add_space((sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0));
+                    self.sidebar_toggle(ui);
+                    ui.add_space(6.0);
+                }
                 ui.label(RichText::new("Agents").font(medium(14.0)).color(p().text));
             });
         });
