@@ -1277,6 +1277,7 @@ mod tests {
             inherited: None,
             recall: None,
             pair: None,
+            side_of: None,
             harness: Default::default(),
             helpers: Default::default(),
             cwd: None,

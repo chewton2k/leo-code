@@ -126,7 +126,7 @@ pub(crate) fn activity(t: &Thread) -> String {
 
 fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow>; AgentGroup::ALL.len()] {
     let mut sections: [Vec<AgentRow>; AgentGroup::ALL.len()] = std::array::from_fn(|_| Vec::new());
-    for t in st.threads.iter().filter(|t| !t.archived) {
+    for t in st.threads.iter().filter(|t| !t.archived && !t.is_side_chat()) {
         let Some((project_name, false)) = st.place(t) else { continue };
         let (group, label) = classify(t);
         let provider = match t.provider {

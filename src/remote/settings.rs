@@ -189,11 +189,11 @@ fn groups(state: &State, facts: &Facts) -> Value {
     let about = vec![
         info("Version", "", env!("CARGO_PKG_VERSION")),
         info("Updates", state.update_status.clone(), if settings.auto_update { "Automatic" } else { "Manual" }),
-        info("Threads", "", state.threads.iter().filter(|t| !t.archived).count().to_string()),
+        info("Threads", "", state.threads.iter().filter(|t| !t.archived && !state.in_side_chat(t)).count().to_string()),
         info("Agent processes", "", state.procs.len().to_string()),
     ];
 
-    let shelved: Vec<&Thread> = state.threads.iter().rev().filter(|t| t.archived && t.parent.is_none()).collect();
+    let shelved: Vec<&Thread> = state.threads.iter().rev().filter(|t| t.archived && t.parent.is_none() && !t.is_side_chat()).collect();
     let archived: Vec<Value> = shelved
         .iter()
         .take(ARCHIVED_CAP)
