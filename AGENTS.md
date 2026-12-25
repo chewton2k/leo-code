@@ -30,6 +30,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/mcp.rs` | loopback MCP endpoint with one Code Mode tool `leo_run` (QuickJS sandbox), tier routing, delegation limits |
 | `src/memory.rs` | bounded per-project memory, per-lead swarm blackboard, each captain's note log and summary tree, secret filter, outcome-based routing trajectories |
 | `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow |
+| `src/git_log.rs` | the Git history tab's data: commits, refs, each commit's state, and the lane layout |
 | `src/graph.rs` | built-in repository index, symbol queries, relevance ranking, repo maps |
 | `src/machine.rs` | this computer's name, CPU, memory and disk |
 | `src/env.rs` | login-shell PATH and executable resolution |
@@ -66,6 +67,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/sky.rs` | pixel-art backgrounds behind threads, dark mode only |
 | `src/ui/changes.rs` | the side panel (launcher, Changes, Files editor, full view), terminal drawer |
 | `src/ui/shells.rs` | the side panel's terminals: tabs, splits, trash |
+| `src/ui/git_history.rs` | the side panel's Git history: commit graph, search, folding, commit details and diffs |
 | `src/ui/activity.rs` | the side panel's Agents, Pull requests and Usage views |
 | `src/ui/settings.rs` | settings tabs, provider checks |
 | `src/ui/widgets.rs` | shared widgets: blot, row, keycap, switch, choice, column |

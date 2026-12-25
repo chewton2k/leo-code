@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 const DIFF_CAP: usize = 1 << 20;
 const READ_CAP: usize = 16 << 20;
 const PREVIEW_CAP: u64 = 64 * 1024;
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 const CUT_NOTE: &str = "Diff too large to show in full. Whole-file actions include the changes not shown";
 
@@ -90,8 +90,38 @@ pub fn can_auto_stage_or_commit(cwd: &str) -> bool {
     }
 }
 
+/// Comparing files with the index runs `filter.*` commands. An agent can write the repository's own config, so a
+/// read uses only what the person's config says, which keeps a global Git LFS working.
+pub(crate) fn personal_filters(command: &mut Command, cwd: &str, git_dir: Option<&Path>, limit: Duration) -> Result<(), String> {
+    const KEYS: &str = r"^(filter\..+\.(clean|process|required)|lfs\.extension\..+\.clean)$";
+    let found = match git_timed_at(cwd, &["config", "--show-scope", "-z", "--get-regexp", KEYS], limit, git_dir, None) {
+        Err(e) if e.is_empty() => return Ok(()),
+        found => found?,
+    };
+    if found.contains(char::REPLACEMENT_CHARACTER) {
+        return Err("This repository's git config names a filter that is not UTF-8".into());
+    }
+    let mut filters: HashMap<&str, (bool, Option<&str>)> = HashMap::new();
+    for [scope, entry] in found.split('\0').collect::<Vec<_>>().as_chunks::<2>().0 {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+        let filter = filters.entry(key).or_default();
+        if matches!(*scope, "local" | "worktree") {
+            filter.0 = true;
+        } else {
+            filter.1 = Some(value);
+        }
+    }
+    for (n, (key, (_, personal))) in filters.into_iter().filter(|(_, (own, _))| *own).enumerate() {
+        // Git LFS fails on an extension without a command.
+        let off = if key.starts_with("lfs.") { "cat" } else { "" };
+        // Unlike `-c`, this takes a filter name that contains `=`.
+        command.arg(format!("--config-env={key}=LEO_FILTER_{n}")).env(format!("LEO_FILTER_{n}"), personal.unwrap_or(off));
+    }
+    Ok(())
+}
+
 /// Run Git with a deadline.
-fn git_timed(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String> {
+pub(crate) fn git_timed(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String> {
     git_timed_at(cwd, args, limit, None, None)
 }
 
@@ -118,6 +148,9 @@ fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path
     }
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
+    }
+    if matches!(subcommand, "status" | "diff") {
+        personal_filters(&mut command, cwd, git_dir, limit)?;
     }
     command.arg(subcommand);
     if subcommand == "diff" {
@@ -341,8 +374,9 @@ pub fn commit(cwd: &str, message: &str, paths: &[String]) -> Result<String, Stri
     git(cwd, &["log", "-1", "--format=%h %s"]).map(|s| s.trim().to_string())
 }
 
-fn diff_bytes(root: &str, from: &[&str], paths: &[&str], limit: Duration) -> Result<(Vec<u8>, bool), String> {
+pub(crate) fn diff_bytes(root: &str, from: &[&str], paths: &[&str], limit: Duration) -> Result<(Vec<u8>, bool), String> {
     let mut command = Command::new("git");
+    personal_filters(&mut command, root, None, limit)?;
     command
         .args(["--no-optional-locks", "--literal-pathspecs", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false"])
         .args(["-c", "core.hooksPath=/dev/null", "-c", "diff.suppressBlankEmpty=false", "diff", "--no-ext-diff", "--no-textconv"])
@@ -1259,6 +1293,43 @@ pub fn gh(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
+/// A pull request as `gh pr list` reports it. `head` is its last commit and `merge` the commit that landed it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pull {
+    pub number: u64,
+    pub url: String,
+    pub state: String,
+    pub branch: String,
+    pub base: String,
+    pub head: String,
+    pub merge: Option<String>,
+    pub draft: bool,
+}
+
+pub fn parse_pulls(json: &str) -> Result<Vec<Pull>, String> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(json).map_err(|e| format!("gh pr list: {e}"))?;
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    let pull = |v: &serde_json::Value| {
+        Some(Pull {
+            number: v["number"].as_u64()?,
+            url: text(&v["url"]),
+            state: text(&v["state"]),
+            branch: text(&v["headRefName"]),
+            base: text(&v["baseRefName"]),
+            head: text(&v["headRefOid"]),
+            merge: v["mergeCommit"]["oid"].as_str().map(str::to_owned),
+            draft: v["isDraft"].as_bool().unwrap_or(false),
+        })
+    };
+    Ok(list.iter().filter_map(pull).collect())
+}
+
+/// The newest 300 pull requests in any state.
+pub fn pulls(cwd: &str) -> Result<Vec<Pull>, String> {
+    let fields = "number,url,state,headRefName,baseRefName,headRefOid,mergeCommit,isDraft";
+    parse_pulls(&gh(cwd, &["pr", "list", "--state", "all", "--limit", "300", "--json", fields], Duration::from_secs(20))?)
+}
+
 /// Pull request `number`, or the current branch's one.
 pub fn pr_status(cwd: &str, number: Option<u64>) -> Result<Option<Pr>, String> {
     const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,headRefOid,headRefName,baseRefName,isCrossRepository,reviewDecision";
@@ -2111,6 +2182,35 @@ mod tests {
             git(cwd, &["config", "--local", key, value]).unwrap();
         }
         path
+    }
+
+    #[test]
+    fn reading_changes_runs_the_persons_filters_but_not_the_repositorys() {
+        let dir = TestDir::new();
+        let path = repo(&dir);
+        let cwd = path.to_str().unwrap();
+        committed(&path, &[(".gitattributes", b"*.x filter=a=b\n*.y filter=mine\n"), ("f.x", b"old\n"), ("f.y", b"old\n")]);
+        let ran = |name: &str| dir.0.join(name).exists();
+        let clean = |name: &str| format!("touch '{}'; cat", dir.0.join(name).display());
+        for (key, value) in [("filter.a=b.clean", clean("theirs")), ("filter.a=b.required", "true".into()), ("filter.mine.clean", clean("swapped")), ("lfs.extension.e.clean", clean("theirs"))] {
+            git(cwd, &["config", "--local", key, &value]).unwrap();
+        }
+        let personal = dir.file("personal", b"");
+        git(cwd, &["config", "--file", &personal, "filter.mine.clean", &clean("mine")]).unwrap();
+        for name in ["f.x", "f.y"] {
+            std::fs::write(path.join(name), "new\n").unwrap();
+        }
+        let mut read = Command::new("git");
+        read.env("GIT_CONFIG_GLOBAL", &personal);
+        personal_filters(&mut read, cwd, None, READ_TIMEOUT).unwrap();
+        assert!(read.get_envs().any(|(_, value)| value == Some("cat".as_ref())), "the Git LFS extension is switched off");
+        assert!(read.args(["diff"]).current_dir(cwd).output().unwrap().status.success());
+        assert!(!ran("theirs") && !ran("swapped"), "the repository's filter ran");
+
+        assert_eq!(changes(cwd).unwrap().len(), 2);
+        assert_eq!(crate::git_log::uncommitted(cwd), Some(2));
+        diff_bytes(cwd, &["HEAD"], &[], READ_TIMEOUT).unwrap();
+        assert!(!ran("theirs") && !ran("swapped"), "the repository's filter ran");
     }
 
     fn initial_commit(cwd: &str) {

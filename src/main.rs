@@ -11,6 +11,7 @@ mod driver;
 mod e2e;
 mod env;
 mod git;
+mod git_log;
 mod github;
 mod mac;
 mod machine;

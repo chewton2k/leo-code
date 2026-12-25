@@ -51,7 +51,7 @@ struct GitInfo {
     loaded: bool,
 }
 
-fn take<T>(job: &Job<T>) -> Option<T> {
+pub(super) fn take<T>(job: &Job<T>) -> Option<T> {
     job.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 

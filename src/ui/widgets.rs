@@ -540,6 +540,55 @@ pub(crate) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, O
     }
 }
 
+pub(super) fn search_bar(ui: &mut Ui, search_id: egui::Id, query: &mut String, hint: &'static str) {
+    let search_focused = ui.memory(|m| m.has_focus(search_id));
+    let border = if search_focused { Stroke::new(1.5, p().text) } else { Stroke::new(1.0, p().line) };
+    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), Sense::hover());
+    let bar_resp = ui.interact(bar, search_id.with("bg"), Sense::click());
+    ui.painter().rect_filled(bar, 10, p().tint);
+    ui.painter().rect_stroke(bar, 10, border, egui::StrokeKind::Inside);
+    let mag_color = if search_focused { p().text } else { p().faint };
+    let mag = ui.painter().layout_no_wrap(icon::MAGNIFYING_GLASS.into(), icon_font(14.0), mag_color);
+    ui.painter().galley(
+        egui::pos2(bar.left() + 19.0 - mag.size().x / 2.0, bar.center().y - mag.mesh_bounds.center().y),
+        mag,
+        mag_color,
+    );
+    let mut text_right = bar.right() - 12.0;
+    if !query.is_empty() {
+        let clear_rect = egui::Rect::from_center_size(egui::pos2(bar.right() - 18.0, bar.center().y), egui::Vec2::splat(24.0));
+        let clear = ui.interact(clear_rect, search_id.with("clear"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        clear.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Clear search"));
+        if clear.hovered() {
+            ui.painter().circle_filled(clear_rect.center(), 11.0, p().wash);
+        }
+        let x_color = if clear.hovered() { p().text } else { p().faint };
+        let x_galley = ui.painter().layout_no_wrap(icon::X.into(), icon_font(13.0), x_color);
+        ui.painter().galley(
+            egui::pos2(clear_rect.center().x - x_galley.size().x / 2.0, clear_rect.center().y - x_galley.mesh_bounds.center().y),
+            x_galley,
+            x_color,
+        );
+        if clear.on_hover_text("Clear search").clicked() {
+            query.clear();
+        }
+        text_right = clear_rect.left() - 6.0;
+    }
+    let edit_rect = egui::Rect::from_min_max(egui::pos2(bar.left() + 34.0, bar.top()), egui::pos2(text_right.max(bar.left() + 34.0), bar.bottom()));
+    let mut edit_ui = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect).layout(Layout::left_to_right(Align::Center)));
+    edit_ui.add(
+        egui::TextEdit::singleline(query)
+            .id(search_id)
+            .frame(Frame::NONE)
+            .hint_text(hint)
+            .vertical_align(Align::Center)
+            .desired_width(edit_rect.width()),
+    );
+    if bar_resp.clicked() {
+        ui.memory_mut(|m| m.request_focus(search_id));
+    }
+}
+
 pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).color(p().page))
         .fill(p().accent)
