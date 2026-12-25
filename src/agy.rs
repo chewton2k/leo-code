@@ -110,9 +110,11 @@ pub(crate) fn fold_saved_models(st: &mut State) {
         fold(&mut settings.model, &mut settings.effort);
     }
     for profile in &mut settings.profiles {
-        if let Some(model) = profile.model.as_mut().filter(|m| gemini(m)) {
+        if profile.provider == Some(Provider::Agy) || profile.model.as_deref().is_some_and(gemini) {
+            let mut model = profile.model.take().unwrap_or_default();
             let mut effort = profile.effort.take().unwrap_or_default();
-            fold(model, &mut effort);
+            fold(&mut model, &mut effort);
+            profile.model = Some(model).filter(|m| !m.is_empty());
             profile.effort = Some(effort).filter(|e| !e.is_empty());
         }
     }
@@ -996,12 +998,14 @@ read line
             (st.settings.agy.model, st.settings.agy.effort) = ("gemini-4-hydrogen-medium".into(), String::new());
             st.settings.favorite_models = ["gemini-helium-high", "gemini-helium-low", "gpt-x-high"].map(String::from).into();
             st.agy_models = vec![("gemini-helium-high".into(), "Gemini Helium (High)".into())];
+            st.settings.profiles = vec![crate::state::Profile { provider: Some(Provider::Agy), effort: Some("max".into()), ..Default::default() }];
             fold_saved_models(st);
             let saved: Vec<_> = st.threads.iter().map(|t| (t.model.as_str(), t.effort.as_deref())).collect();
             assert_eq!(saved, [("gemini-helium", Some("low")), ("gemini-helium", Some("xhigh")), ("gpt-x-high", Some("max"))]);
             assert_eq!((st.settings.agy.model.as_str(), st.settings.agy.effort.as_str()), ("gemini-4-hydrogen", "medium"));
             assert_eq!(st.settings.favorite_models, ["gemini-helium", "gpt-x-high"]);
             assert_eq!(st.agy_models, [("gemini-helium".to_string(), "Gemini Helium".to_string())]);
+            assert_eq!((st.settings.profiles[0].model.as_deref(), st.settings.profiles[0].effort.as_deref()), (None, Some("xhigh")));
         });
     }
 
