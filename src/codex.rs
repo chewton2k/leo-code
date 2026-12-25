@@ -383,7 +383,10 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     }
     let walls = core.lock().walls(&t, core.store.dir());
     let live = t.session.as_ref().and_then(|sid| srv.loaded.lock().unwrap().get(sid).map(|seen| (sid.clone(), *seen == walls)));
-    if let Some((sid, true)) = &live {
+    let borrowed = t.on_borrowed_session();
+    if let Some((sid, true)) = &live
+        && !borrowed
+    {
         core.checkpoint(id);
         return Ok(Some((srv, t, sid.clone())));
     }
@@ -398,11 +401,16 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     let codex_id = match &t.session {
         Some(sid) => {
             params["threadId"] = json!(sid);
-            let method = if live.is_some() { "thread/fork" } else { "thread/resume" };
+            let fork = live.is_some() || borrowed;
+            let method = if fork { "thread/fork" } else { "thread/resume" };
             match request_thread(core, &srv, method, params.clone()) {
-                Ok(r) if live.is_some() => {
+                Ok(r) if fork => {
                     srv.loaded.lock().unwrap().remove(sid);
-                    r["thread"]["id"].as_str().map(str::to_string).ok_or("Codex did not return a thread id")?
+                    let new = r["thread"]["id"].as_str().map(str::to_string).ok_or("Codex did not return a thread id")?;
+                    if borrowed && new == *sid {
+                        return Err("Codex did not copy the terminal chat, so nothing was sent".into());
+                    }
+                    new
                 }
                 Ok(_) => sid.clone(),
                 Err(e) if live.is_some() || thread_missing(&e) => {
@@ -2058,6 +2066,7 @@ mod tests {
             tier: None,
             status: Status::Idle,
             session: None,
+            imported: None,
             depth: 1,
             final_text: None,
             last_turn_stopped: false,
@@ -2514,5 +2523,45 @@ mod tests {
             steer_params("thr", "turn-1", "use the cache"),
             json!({"threadId": "thr", "expectedTurnId": "turn-1", "input": [{"type": "text", "text": "use the cache"}]})
         );
+    }
+
+    fn open_borrowed(loaded: bool, answer: &'static str) -> (Result<String, String>, Vec<String>) {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, reader) = fake_server();
+        srv.models.get_or_init(HashMap::new);
+        if loaded {
+            srv.loaded.lock().unwrap().insert("original".into(), vec![]);
+        }
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        core.edit(&id, |t| {
+            (t.session, t.imported) = (Some("original".into()), Some("original".into()));
+            (t.turn, t.status) = (1, Status::Running);
+        });
+        let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+        let server = std::thread::spawn(move || {
+            let mut asked = vec![];
+            for line in BufReader::new(reader).lines() {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                asked.push(request["method"].as_str().unwrap().to_owned());
+                dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"thread": {"id": answer}}}));
+            }
+            asked
+        });
+        let opened = open(&core, &id, 1).map(|opened| opened.unwrap().2);
+        core.codex.lock().unwrap().take();
+        drop(srv);
+        (opened, server.join().unwrap())
+    }
+
+    #[test]
+    fn a_terminal_chat_is_forked_even_when_codex_already_holds_it() {
+        assert_eq!(open_borrowed(true, "copy"), (Ok("copy".into()), vec!["thread/fork".to_string()]));
+    }
+
+    #[test]
+    fn a_fork_that_names_the_terminal_chat_itself_is_refused() {
+        let (opened, _) = open_borrowed(false, "original");
+        assert!(opened.is_err(), "{opened:?}");
     }
 }
