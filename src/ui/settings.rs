@@ -1129,7 +1129,7 @@ impl App {
                 |ui| {
                     let shown = over_model.clone().unwrap_or_else(|| global.clone());
                     let mut choice = shown.clone();
-                    self.pick_for(ui, &mut choice);
+                    self.pick_for(ui, &mut choice, false);
                     if let Some(&chip) = self.hot.get("model-chip") {
                         self.hot.insert("project-model-chip", chip);
                     }
