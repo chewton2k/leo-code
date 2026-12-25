@@ -2308,4 +2308,35 @@ mod tests {
         assert!(cli(Path::new("/bin/sleep"), &["10"], Duration::from_millis(100)).is_none());
         assert_eq!(cli(Path::new("/bin/echo"), &["ready"], Duration::from_secs(2)), Some((true, "ready".into())));
     }
+
+    #[test]
+    fn a_settings_window_that_is_leaving_lets_escape_through() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.03;
+            let mut escape = false;
+            let input = egui::RawInput { time: Some(time), predicted_dt: 0.03, events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.settings_modal(ui.ctx());
+                escape |= ui.input(|i| i.key_pressed(Key::Escape));
+            });
+            out.textures_delta.clear();
+            escape
+        };
+        app.show_settings = true;
+        for _ in 0..8 {
+            frame(&mut app, vec![]);
+        }
+        app.show_settings = false;
+        frame(&mut app, vec![]);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(RESET_CONFIRM), "p".to_string()));
+        let key = egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        assert!(frame(&mut app, vec![key]));
+    }
 }

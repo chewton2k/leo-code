@@ -784,4 +784,25 @@ mod label_tests {
         assert!(moving[6..].iter().any(|&shown| shown > 0.0 && shown < 1.0), "{moving:?}");
         assert!(fade(0.0).iter().all(|&shown| shown == 0.0 || shown == 1.0));
     }
+
+    #[test]
+    fn a_setting_centres_its_label_and_its_control() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for height in [22.0, 28.0, 32.0] {
+            let (mut label, mut control) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_width(700.0);
+                    ui.push_id(height as i32, |ui| {
+                        setting(ui, true, |ui| label = ui.label("Label").rect, |ui| {
+                            control = ui.allocate_exact_size(egui::vec2(60.0, height), Sense::hover()).0;
+                        });
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            assert!((label.center().y - control.center().y).abs() <= 0.5, "{height}: {label:?} {control:?}");
+        }
+    }
 }

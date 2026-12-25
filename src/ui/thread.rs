@@ -3246,4 +3246,24 @@ mod tests {
         assert_eq!(split_reason(&detail), (Some("Needs approval because it deletes files"), "rm -rf a\nrm -rf b"));
         assert_eq!(split_reason("echo one\necho two"), (None, "echo one\necho two"));
     }
+
+    #[test]
+    fn the_loading_line_is_whole_at_once_with_reduced_motion() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        for (now, since) in [(1.0, 1.0), (1.5, 1.0)] {
+            let input = egui::RawInput { time: Some(now), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.data_mut(|d| d.insert_temp(egui::Id::new("arrive-open"), since));
+                loading_line(ui);
+            });
+            out.textures_delta.clear();
+            let ink = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.sections[0].format.color),
+                _ => None,
+            });
+            assert_eq!(ink, Some(p().muted), "{now} {since}");
+        }
+    }
 }
