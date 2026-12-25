@@ -120,7 +120,8 @@ fn usage_line(ui: &mut Ui, limits: &[PlanLimit]) {
         .collect();
     let width = |galley: &egui::Galley| galley.size().x + 17.0;
     let mut used = parts.iter().map(|(.., galley)| width(galley)).sum::<f32>();
-    while used + 10.0 * parts.len().saturating_sub(1) as f32 > row.width()
+    while parts.len() > 1
+        && used + 10.0 * (parts.len() - 1) as f32 > row.width()
         && let Some(fullest) = (0..parts.len()).max_by(|a, b| parts[*a].1.1.total_cmp(&parts[*b].1.1))
     {
         used -= width(&parts.remove(fullest).2);
@@ -338,7 +339,7 @@ impl App {
                 head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
                 let short = ui.max_rect().height() < SHORT_WINDOW;
                 let signed_in = self.signed_in();
-                let limits: Vec<_> = {
+                let mut limits: Vec<_> = {
                     let st = self.core.lock();
                     Provider::ALL.into_iter().zip(signed_in).filter(|(pr, _)| st.settings.prefs(*pr).enabled).flat_map(|(pr, signed_in)| {
                         let mut rows: Vec<_> = plan_limits(&st, pr).into_iter().map(|l| (pr, Some(l))).collect();
@@ -348,6 +349,9 @@ impl App {
                         rows
                     }).collect()
                 };
+                if short {
+                    limits.retain(|(_, limit)| limit.is_some());
+                }
                 let usage = match limits.len() {
                     0 => 0.0,
                     _ if short => 28.0,
@@ -1166,5 +1170,18 @@ mod tests {
         assert_eq!(matching_threads(&threads, &[], "bUiLd"), HashSet::from(["root", "worker", "nested"]));
         let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], muted: false, overrides: Default::default() };
         assert_eq!(matching_threads(&threads, &[project], "acm").len(), 4);
+    }
+
+    #[test]
+    fn the_usage_line_never_drops_its_only_limit() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let limits = [(Provider::Claude, Some(("seven day overage included".to_string(), 40.0, None)))];
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.set_max_width(184.0);
+            usage_line(ui, &limits);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("40%"))));
     }
 }
