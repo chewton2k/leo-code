@@ -572,7 +572,7 @@ impl App {
         let attention = agents.iter().skip(1).any(|a| a.status == Status::WaitingApproval);
         let count = agents.len() - 1;
         let label = format!("Agents {count}");
-        let mut btn = toggle_button(ui, icon::ROBOT, &label, count.to_string(), open);
+        let mut btn = helpers_button(ui, &label, count.to_string(), open);
         if attention && !open {
             btn = btn.on_hover_text("An agent needs your approval");
         }
@@ -2381,7 +2381,7 @@ mod tests {
         let narrow = frame(380.0, vec![]);
         assert!(locate(&narrow, "Default").x < locate(&narrow, icon::ARROW_UP).x);
         for (width, button, expected) in [
-            (1340.0, icon::ROBOT, "Previous agents"),
+            (1340.0, "1", "Previous agents"),
             (1340.0, "Previous agents", "Check rendering"),
             (1340.0, icon::EYE, "Preview task"),
             (1340.0, icon::PENCIL_SIMPLE, "- [x] Preview task"),
@@ -2396,7 +2396,7 @@ mod tests {
             locate(&frame(width, vec![]), expected);
         }
         frame(640.0, vec![]);
-        let pos = locate(&frame(640.0, vec![]), icon::ROBOT);
+        let pos = locate(&frame(640.0, vec![]), "1");
         frame(640.0, vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             frame(640.0, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);

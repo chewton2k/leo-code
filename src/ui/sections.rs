@@ -96,6 +96,7 @@ impl App {
                     let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
                     ui.painter().text(header.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, section.title(), medium(12.0), p().faint);
                     grip = egui::Rect::from_center_size(header.right_center() - egui::vec2(16.0, 0.0), egui::vec2(24.0, 18.0));
+                    ui.add_space(6.0);
                     match section {
                         Section::Workspace => self.folder_rows(ui),
                         Section::Git => self.git_rows(ui),

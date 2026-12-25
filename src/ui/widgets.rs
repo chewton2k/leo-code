@@ -516,8 +516,19 @@ pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
 }
 
 pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, badge: impl Into<egui::WidgetText>, on: bool) -> egui::Response {
-    let badge = badge.into();
-    let icon = ico(glyph).color(p().muted);
+    toggle(ui, ico(glyph).color(p().muted).into(), text, badge.into(), on).response
+}
+
+pub(super) fn helpers_button(ui: &mut Ui, text: &str, badge: String, on: bool) -> egui::Response {
+    let id = egui::Id::new("helpers-chick");
+    let button = toggle(ui, egui::Atom::custom(id, egui::Vec2::splat(18.0)), text, badge.into(), on);
+    if let Some(rect) = button.rect(id) {
+        super::sprites::paint(ui, rect, "chick", super::sprites::Pose::Still);
+    }
+    button.response
+}
+
+fn toggle(ui: &mut Ui, icon: egui::Atom<'static>, text: &str, badge: egui::WidgetText, on: bool) -> egui::AtomLayoutResponse {
     let b = if badge.is_empty() { egui::Button::new(icon) } else { egui::Button::new((icon, badge)) };
     let b = b
         .stroke(Stroke::NONE)
@@ -525,9 +536,10 @@ pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, badge: impl In
         .min_size(egui::vec2(28.0, 28.0))
         .frame_when_inactive(on);
     // A fill override would also hide hover and press, so only the on state sets one.
-    let response = ui.add(if on { b.fill(p().soft()) } else { b });
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), on, text));
-    response.on_hover_text(text)
+    let mut button = if on { b.fill(p().soft()) } else { b }.atom_ui(ui);
+    button.response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, button.response.enabled(), on, text));
+    button.response = button.response.on_hover_text(text);
+    button
 }
 
 pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, enabled: bool) -> egui::Response {

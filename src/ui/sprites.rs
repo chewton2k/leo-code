@@ -11,7 +11,7 @@ pub(super) struct Sprite {
     pub(super) rows: &'static [&'static str],
 }
 
-const SPRITES: [Sprite; 13] = [
+const SPRITES: [Sprite; 14] = [
     Sprite {
         name: "leo",
         eye_socket: 'Y',
@@ -89,6 +89,12 @@ const SPRITES: [Sprite; 13] = [
         eye_socket: 'S',
         colors: &[('H', 0x8db898), ('S', 0xe9c49a), ('E', 0x1c1712), ('B', 0x5a8566), ('W', 0xf6f2e9)],
         rows: &["..HHHH..", ".HHHHHH.", "..SSSS..", ".SESSES.", "..SSSS..", ".BBBBBB.", ".BWBBWB.", "..B..B.."],
+    },
+    Sprite {
+        name: "chick",
+        eye_socket: 'Y',
+        colors: &[('Y', 0xf5d35e), ('O', 0xe8893a), ('P', 0xf2a6a0), ('E', 0x1c1712)],
+        rows: &["............", ".....Y......", "....YYYY....", "...YYYYYY...", "..YYYYYYYY..", "..YEYYYYEY..", "..PYYOOYYP..", ".YYYYYYYYYY.", "..YYYYYYYY..", "...YYYYYY...", "....O..O....", "...OO..OO..."],
     },
 ];
 
