@@ -1026,6 +1026,8 @@ fn has_room(st: &State, caller: &str) -> bool {
     st.threads.iter().filter(|t| t.busy()).count() < st.settings.max_procs || !running()
 }
 
+const DELEGATE_OPTIONS: [&str; 8] = ["task", "tier", "provider", "key", "isolate", "scout", "pack", "profile"];
+
 const STOPPED: &str = "this thread was stopped";
 
 /// Whether the turn running on `thread` now has since ended or is being stopped. Never true for an idle thread.
@@ -1821,6 +1823,9 @@ fn run_with(
         g.set(
             "__delegate",
             host(Box::new(move |v| {
+                if let Some(unknown) = v.as_object().and_then(|o| o.keys().find(|k| !DELEGATE_OPTIONS.contains(&k.as_str()))) {
+                    return Err(format!("unknown delegate option {unknown:?}; options: {}", DELEGATE_OPTIONS.join(", ")).into());
+                }
                 let provider = match v["provider"].as_str() {
                     Some("claude") => Some(Provider::Claude),
                     Some("codex") => Some(Provider::Codex),
@@ -3425,6 +3430,15 @@ mod tests {
             t.items.push(Item::new(Kind::Notice, "You've hit your limit · resets 3pm"));
         });
         assert_eq!(run(&c, &t, &format!("return leo.status('{worker}').retryable")).unwrap(), "true");
+    }
+
+    #[test]
+    fn a_misspelled_delegate_option_starts_no_worker() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let why = run_briefly(&c, &lead, "leo.delegate({ task: T, tierr: 'large' })").unwrap_err();
+        assert!(why.contains("unknown delegate option \"tierr\""), "{why}");
+        assert_eq!(c.lock().threads.len(), 1);
     }
 
     #[test]
