@@ -352,6 +352,30 @@ pub(super) fn ime_composing_for(ui: &Ui, id: egui::Id) -> bool {
     was || composed
 }
 
+pub(super) fn consume_bare(input: &mut egui::InputState, key: Key) -> bool {
+    let mut hit = false;
+    input.events.retain(|event| {
+        let bare = matches!(event, egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && modifiers.is_none());
+        hit |= bare;
+        !bare
+    });
+    hit
+}
+
+fn dismissed_id(edit_id: egui::Id) -> egui::Id {
+    edit_id.with("composer-menu-dismissed")
+}
+
+fn past_prompt(t: &Thread, back: usize) -> Option<&str> {
+    t.items.iter().rev().filter(|i| i.kind == Kind::User && i.detail != crate::core::AUTO_DETAIL).nth(back - 1).map(|i| i.text.as_str())
+}
+
+fn recall(ui: &Ui, t: &Thread, draft: &str) -> (egui::Id, usize) {
+    let at = ui.make_persistent_id(("prompt-history", &t.id));
+    let stored = ui.data(|d| d.get_temp::<usize>(at)).unwrap_or(0);
+    (at, if stored > 0 && past_prompt(t, stored) == Some(draft) { stored } else { 0 })
+}
+
 fn ime_composing(ui: &Ui) -> bool {
     ime_composing_for(ui, egui::Id::new("composer-ime"))
 }
@@ -448,7 +472,7 @@ impl App {
     }
 
     fn menu(&self, ui: &Ui, root: &str, provider: Provider, edit_id: egui::Id) -> Option<Menu> {
-        let dismissed = egui::Id::new("composer-menu-dismissed");
+        let dismissed = dismissed_id(edit_id);
         let end = self.cursor(ui.ctx(), edit_id);
         let Some((trigger, start, query)) = token(&self.draft, end) else {
             let Some((start, _)) = skills::plain_word_candidate(&self.draft, end) else {
@@ -815,26 +839,22 @@ impl App {
                     ui.data_mut(|d| d.insert_temp(draft_id(), owner.to_owned()));
                 }
                 let had_text_escape = self.escape_text_edit == Some(edit_id);
-                if let Some(m) = (focused || had_text_escape).then(|| self.menu(ui, &root, provider, edit_id)).flatten() {
+                let composing = ime_composing(ui);
+                if let Some(m) = (!composing && (focused || had_text_escape)).then(|| self.menu(ui, &root, provider, edit_id)).flatten() {
+                    let arrows = m.is_trigger
+                        || (m.rows.len() > 1 && m.end == self.draft.chars().count() && t.is_none_or(|t| recall(ui, t, &self.draft).1 == 0));
                     let (up, down, pick, esc) = ui.input_mut(|i| {
-                        let pick = if m.is_trigger {
-                            i.consume_key(egui::Modifiers::NONE, Key::Enter) | i.consume_key(egui::Modifiers::NONE, Key::Tab)
-                        } else {
-                            i.consume_key(egui::Modifiers::NONE, Key::Tab)
-                        };
-                        (
-                            i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
-                            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
-                            pick,
-                            i.consume_key(egui::Modifiers::NONE, Key::Escape),
-                        )
+                        let mut take = |key| if m.is_trigger { i.consume_key(egui::Modifiers::NONE, key) } else { consume_bare(i, key) };
+                        let pick = if m.is_trigger { take(Key::Enter) | take(Key::Tab) } else { take(Key::Tab) };
+                        (arrows && take(Key::ArrowUp), arrows && take(Key::ArrowDown), pick, take(Key::Escape))
                     });
                     let sel = if down { (m.sel + 1).min(m.rows.len() - 1) } else if up { m.sel.saturating_sub(1) } else { m.sel };
                     if sel != m.sel {
                         ui.data_mut(|d| d.insert_temp(egui::Id::new("composer-menu-sel"), (m.key.clone(), sel)));
                     }
                     if esc {
-                        ui.data_mut(|d| d.insert_temp(egui::Id::new("composer-menu-dismissed"), m.start));
+                        ui.data_mut(|d| d.insert_temp(dismissed_id(edit_id), m.start));
+                        ui.memory_mut(|memory| memory.request_focus(edit_id));
                     } else if pick {
                         let insert = m.rows[sel].insert.clone();
                         self.splice(ui.ctx(), edit_id, m.start, m.end, &insert);
@@ -844,7 +864,6 @@ impl App {
                     let st = self.core.lock();
                     (st.settings.send_on_enter, st.settings.steer_mid_turn)
                 };
-                let composing = ime_composing(ui);
                 let plain_enter_sends = (busy || enter_sends)
                     && !composing
                     && ui.memory(|m| m.has_focus(edit_id))
@@ -1407,10 +1426,7 @@ impl App {
 
     /// Up in an empty composer recalls earlier prompts of this thread, Down goes forward.
     fn prompt_history(&mut self, ui: &mut Ui, t: &Thread, edit_id: egui::Id) {
-        let at = ui.make_persistent_id(("prompt-history", &t.id));
-        let prompt = |back: usize| t.items.iter().rev().filter(|i| i.kind == Kind::User && i.detail != crate::core::AUTO_DETAIL).nth(back - 1).map(|i| i.text.clone());
-        let stored = ui.data(|d| d.get_temp::<usize>(at)).unwrap_or(0);
-        let back = if stored > 0 && prompt(stored).is_some_and(|text| text == self.draft) { stored } else { 0 };
+        let (at, back) = recall(ui, t, &self.draft);
         let press = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         let next = if (back > 0 || self.draft.is_empty()) && press(Key::ArrowUp) {
             back + 1
@@ -1419,7 +1435,7 @@ impl App {
         } else {
             return;
         };
-        let text = if next == 0 { Some(String::new()) } else { prompt(next) };
+        let text = if next == 0 { Some(String::new()) } else { past_prompt(t, next).map(str::to_owned) };
         let Some(text) = text else { return };
         self.draft = text;
         ui.data_mut(|d| d.insert_temp(at, next));
@@ -1800,5 +1816,166 @@ mod tests {
         assert_eq!(unmarked("2 * 3 and a_b and `__init__`"), "2 * 3 and a_b and __init__");
         let long = cite_chip("Push whatever is left in the buffer after the loop ends", &pastes);
         assert_eq!(long, format!("{} Push whatever is left in the buffer…", icon::QUOTES));
+    }
+
+    struct Draft {
+        app: App,
+        ctx: egui::Context,
+        threads: Vec<String>,
+        _dir: std::sync::Arc<crate::core::tests::TestDir>,
+    }
+
+    impl Draft {
+        fn new(skills: &[&str]) -> Self {
+            let dir = crate::core::tests::TestDir::new();
+            let store = crate::store::Store::open(dir.0.clone());
+            let lock = store.lock().unwrap();
+            let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+            let root = dir.0.to_string_lossy().into_owned();
+            skills::seed(&root, Provider::Claude, skills);
+            let project = app.core.open_project(&root);
+            let threads: Vec<String> = (0..2).map(|_| app.core.new_thread(&project, Provider::Claude, "default", None)).collect();
+            for id in &threads {
+                app.core.edit(id, |t| t.status = Status::Running);
+            }
+            app.open_thread(project, threads[0].clone());
+            app.sync_draft();
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            Self { app, ctx, threads, _dir: dir }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+            let mut input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
+            let id = self.app.thread.clone().unwrap();
+            let thread = self.app.core.lock().thread(&id).cloned();
+            let app = &mut self.app;
+            let _ = self.ctx.run_ui(input, |ui| {
+                app.sync_draft();
+                let stop = app.shortcuts(ui);
+                app.composer(ui, thread.as_ref(), stop);
+            });
+        }
+
+        fn press(&mut self, key: Key, modifiers: egui::Modifiers) {
+            self.frame(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+        }
+
+        fn key(&mut self, key: Key) {
+            self.press(key, egui::Modifiers::NONE);
+        }
+
+        fn edit_id(&self) -> egui::Id {
+            draft_id().with(self.app.draft_key().unwrap())
+        }
+
+        fn write(&mut self, text: &str, cursor: usize) {
+            self.app.draft = text.into();
+            self.app.focus_composer = true;
+            self.frame(vec![]);
+            let id = self.edit_id();
+            let mut state = egui::TextEdit::load_state(&self.ctx, id).unwrap();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(cursor))));
+            state.store(&self.ctx, id);
+            self.frame(vec![]);
+        }
+
+        fn typed(&mut self, text: &str) {
+            self.write(text, text.chars().count());
+        }
+
+        fn cursor(&self) -> usize {
+            self.app.cursor(&self.ctx, self.edit_id())
+        }
+
+        fn focused(&self) -> bool {
+            self.ctx.memory(|m| m.has_focus(self.edit_id()))
+        }
+
+        fn queue(&self) -> Vec<String> {
+            self.app.core.lock().thread(&self.threads[0]).unwrap().queue.clone()
+        }
+    }
+
+    #[test]
+    fn tab_accepts_a_plain_word_suggestion_and_shift_tab_does_not() {
+        let mut d = Draft::new(&["zzprobe-alpha"]);
+        d.typed("use zzpr");
+        d.press(Key::Tab, egui::Modifiers::SHIFT);
+        assert_eq!(d.app.draft, "use zzpr");
+        d.typed("use zzpr");
+        d.key(Key::Tab);
+        assert_eq!(d.app.draft, "use /zzprobe-alpha ");
+        d.frame(vec![]);
+        assert!(d.focused());
+    }
+
+    #[test]
+    fn enter_still_sends_after_escape_dismisses_suggestions() {
+        let mut d = Draft::new(&["zzprobe-alpha"]);
+        d.typed("use zzpr");
+        d.key(Key::Escape);
+        d.frame(vec![]);
+        assert!(d.focused());
+        d.key(Key::Enter);
+        assert_eq!(d.queue(), ["use zzpr"]);
+    }
+
+    #[test]
+    fn a_plain_word_popup_takes_arrows_only_when_there_is_a_choice_to_make() {
+        let mut d = Draft::new(&["zzprobe-alpha", "zzprobe-betas", "zzsolo-one"]);
+        d.typed("use zzpr");
+        d.key(Key::ArrowDown);
+        d.key(Key::Tab);
+        assert_eq!(d.app.draft, "use /zzprobe-betas ");
+
+        d.typed("first line\nuse zzso");
+        d.key(Key::ArrowUp);
+        assert!(d.cursor() < 11, "one row leaves Up to the text: {}", d.cursor());
+
+        d.typed("first line\nuse zzpr");
+        d.press(Key::ArrowUp, egui::Modifiers::SHIFT);
+        assert!(d.cursor() < 11, "Shift+Up selects: {}", d.cursor());
+
+        d.write("use zzpr\nsecond line", 8);
+        d.key(Key::ArrowDown);
+        assert!(d.cursor() > 8, "mid-draft Down moves: {}", d.cursor());
+    }
+
+    #[test]
+    fn a_recalled_prompt_keeps_walking_history_past_a_suggestion() {
+        let mut d = Draft::new(&["zzprobe-alpha", "zzprobe-betas"]);
+        let id = d.threads[0].clone();
+        d.app.core.edit(&id, |t| t.items = vec![Item::new(Kind::User, "older"), Item::new(Kind::User, "use zzpr")]);
+        d.typed("");
+        d.key(Key::ArrowUp);
+        assert_eq!(d.app.draft, "use zzpr");
+        d.frame(vec![]);
+        d.key(Key::ArrowUp);
+        assert_eq!(d.app.draft, "older");
+    }
+
+    #[test]
+    fn a_dismissal_stays_with_its_own_thread() {
+        let mut d = Draft::new(&["zzprobe-alpha"]);
+        d.typed("zzprobe-a");
+        d.key(Key::Escape);
+        let (project, other) = (d.app.project.clone().unwrap(), d.threads[1].clone());
+        d.app.open_thread(project, other);
+        d.app.sync_draft();
+        d.typed("zzprobe-a");
+        d.key(Key::Tab);
+        assert_eq!(d.app.draft, "/zzprobe-alpha ");
+    }
+
+    #[test]
+    fn an_input_method_keeps_tab_while_composing() {
+        let mut d = Draft::new(&["zzprobe-alpha"]);
+        d.typed("use ");
+        d.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "zzpr".into(), active_range_chars: None })]);
+        d.key(Key::Tab);
+        assert!(!d.app.draft.contains('/'), "{}", d.app.draft);
     }
 }

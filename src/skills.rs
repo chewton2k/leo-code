@@ -62,6 +62,13 @@ impl<T: Send + Sync + 'static> Slots<T> {
 
 static SLOTS: Slots<Skill> = Slots::new();
 
+#[cfg(test)]
+pub(crate) fn seed(project_dir: &str, provider: Provider, names: &[&str]) {
+    let list = names.iter().map(|name| Skill { name: name.to_string(), description: String::new(), source: "user" }).collect();
+    let key = format!("{}\0{project_dir}", provider.name());
+    SLOTS.0.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Some(Instant::now()), Arc::new(list), false));
+}
+
 pub fn known(project_dir: &str, provider: Provider, wake: impl FnOnce() + Send + 'static) -> Arc<Vec<Skill>> {
     known_status(project_dir, provider, wake).0
 }
@@ -71,12 +78,8 @@ pub fn known_status(project_dir: &str, provider: Provider, wake: impl FnOnce() +
     if let Some(list) = SLOTS.peek(&key) {
         return (list, true);
     }
-    let local = format!("local\0{key}");
-    if let Some(list) = SLOTS.peek(&local) {
-        return (list, true);
-    }
     let dir = project_dir.to_owned();
-    SLOTS.get_status(&local, move || {
+    SLOTS.get_status(&format!("local\0{key}"), move || {
         load(Path::new(&dir), std::env::var_os("HOME").map(PathBuf::from).as_deref(), provider, None)
     }, wake)
 }
@@ -126,6 +129,7 @@ pub fn distance(a: &str, b: &str) -> usize {
 pub fn closest<'a>(list: &'a [Skill], word: &str, installed_only: bool) -> Option<&'a str> {
     let q = word.to_lowercase();
     let q_len = q.chars().count();
+    let most = if q_len <= 4 { 1 } else { 2 };
     let mut best: Option<(usize, &str)> = None;
     for s in list {
         if installed_only && !is_installed(s) {
@@ -135,7 +139,7 @@ pub fn closest<'a>(list: &'a [Skill], word: &str, installed_only: bool) -> Optio
             continue;
         }
         let d = distance(&q, &s.name);
-        if d > 0 && d <= 2 && best.is_none_or(|(bd, bn)| (d, s.name.len(), s.name.as_str()) < (bd, bn.len(), bn)) {
+        if s.name != word && d <= most && best.is_none_or(|(bd, bn)| (d, s.name.len(), s.name.as_str()) < (bd, bn.len(), bn)) {
             best = Some((d, s.name.as_str()));
         }
     }
@@ -154,32 +158,27 @@ fn after_use_chars(chars: &[char]) -> bool {
         && (i == 3 || (!chars[i - 4].is_alphanumeric() && chars[i - 4] != '_'))
 }
 
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '_' | ':')
+}
+
 pub fn plain_word_candidate(draft: &str, cursor: usize) -> Option<(usize, usize)> {
     let chars: Vec<char> = draft.chars().collect();
     let end = cursor.min(chars.len());
     let start = chars[..end].iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i + 1);
-    if end - start < 4 {
+    if end - start < 4 || chars.get(end).copied().is_some_and(word_char) {
         return None;
     }
-    let word = &chars[start..end];
-    if word[0] == '/' || word[0] == '@' || !word.iter().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':')) {
+    if !chars[start..end].iter().copied().all(word_char) {
         return None;
     }
     Some((start, end))
 }
 
 pub fn plain_word_suggestions<'a>(list: &'a [Skill], draft: &str, cursor: usize, limit: usize) -> Option<(usize, usize, Vec<&'a Skill>)> {
+    let (start, end) = plain_word_candidate(draft, cursor)?;
     let chars: Vec<char> = draft.chars().collect();
-    let end = cursor.min(chars.len());
-    let start = chars[..end].iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i + 1);
-    if end - start < 4 {
-        return None;
-    }
-    let word = &chars[start..end];
-    if word[0] == '/' || word[0] == '@' || !word.iter().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':')) {
-        return None;
-    }
-    let q: String = word.iter().flat_map(|c| c.to_lowercase()).collect();
+    let q: String = chars[start..end].iter().flat_map(|c| c.to_lowercase()).collect();
     let after_use = after_use_chars(&chars[..start]);
     let mut rows: Vec<&Skill> = list
         .iter()
@@ -204,11 +203,11 @@ pub fn slash_typo<'a>(list: &'a [Skill], draft: &str, cursor: usize) -> Option<(
     let end = cursor.min(chars.len());
     let start = chars[..end].iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i + 1);
     let word_end = chars[end..].iter().position(|c| c.is_whitespace()).map_or(chars.len(), |i| end + i);
-    if chars.get(start) != Some(&'/') || word_end <= start + 1 {
+    if chars.get(start) != Some(&'/') || end <= start || word_end <= start + 1 {
         return None;
     }
     let name_chars = &chars[start + 1..word_end];
-    if name_chars.len() <= 2 || !name_chars.iter().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':')) {
+    if name_chars.len() <= 2 || !name_chars.iter().copied().all(word_char) {
         return None;
     }
     let raw: String = name_chars.iter().collect();
@@ -583,7 +582,59 @@ mod tests {
 
     #[test]
     fn empty_project_dir_does_not_read_cwd_skills() {
-        let v = load(Path::new(""), None, Provider::Claude, None);
-        assert_eq!(v.len(), 2 + LEO_COMMANDS.len());
+        if Path::new(".claude/skills/cwd-probe/SKILL.md").exists() {
+            for provider in [Provider::Claude, Provider::Codex] {
+                assert!(load(Path::new(""), None, provider, None).iter().all(|s| s.name != "cwd-probe"), "{provider:?} read the working folder");
+            }
+            return;
+        }
+        let dir = crate::core::tests::TestDir::new();
+        for root in [".claude", ".codex"] {
+            let skill = dir.0.join(root).join("skills/cwd-probe");
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(skill.join("SKILL.md"), "---\nname: cwd-probe\n---\n").unwrap();
+        }
+        let name = "skills::tests::empty_project_dir_does_not_read_cwd_skills";
+        let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).current_dir(&dir.0).output().unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && out.contains("1 passed"), "{out}");
+    }
+
+    #[test]
+    fn slash_typo_is_quiet_with_the_cursor_before_the_word() {
+        let list = sample_skills();
+        assert_eq!(slash_typo(&list, "/comapct", 0), None);
+        assert_eq!(slash_typo(&list, "run /comapct", 4), None);
+    }
+
+    #[test]
+    fn plain_word_suggestions_stay_quiet_inside_a_word() {
+        let list = sample_skills();
+        assert!(plain_word_suggestions(&list, "technically", 4, 4).is_none());
+        assert!(plain_word_suggestions(&list, "deep-review", 6, 4).is_none());
+        assert!(plain_word_candidate("technically", 4).is_none());
+        assert!(plain_word_suggestions(&list, "tech now", 4, 4).is_some());
+    }
+
+    #[test]
+    fn short_names_only_match_one_edit_away() {
+        let list = vec![Skill { name: "tdd".into(), description: String::new(), source: "user" }];
+        assert_eq!(slash_typo(&list, "look in /tmp", 12), None);
+        assert_eq!(closest(&list, "tdb", true), Some("tdd"));
+        assert_eq!(closest(&list, "TDD", true), Some("tdd"));
+    }
+
+    #[test]
+    fn a_stale_local_list_is_loaded_again() {
+        let dir = crate::core::tests::TestDir::new();
+        let root = dir.0.to_string_lossy().into_owned();
+        let old = Instant::now().checked_sub(FRESH * 2).unwrap();
+        SLOTS.0.lock().unwrap().insert(format!("local\0claude\0{root}"), (Some(old), Arc::new(Vec::new()), false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        known_status(&root, Provider::Claude, move || {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("the list was not loaded again");
+        assert!(!known(&root, Provider::Claude, || {}).is_empty());
     }
 }

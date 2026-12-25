@@ -1,4 +1,4 @@
-use super::composer::{Choice, mark_menu_open, shown_choice};
+use super::composer::{Choice, consume_bare, ime_composing_for, mark_menu_open, shown_choice};
 use super::sprites::{HANDS, PICKS, Pose, sprite};
 use super::*;
 use crate::skills;
@@ -156,6 +156,7 @@ impl App {
         let input_id = ui.make_persistent_id("captain-skill-input");
         let dismissed_id = ui.make_persistent_id("captain-skill-dismissed");
         let sel_id = ui.make_persistent_id("captain-skill-sel");
+        let composing = ime_composing_for(ui, input_id);
         let focused = ui.memory(|m| m.has_focus(input_id));
         let had_text_escape = self.escape_text_edit == Some(input_id);
         let q = form.skill_input.trim().to_lowercase();
@@ -170,12 +171,14 @@ impl App {
             sel = sel.min(rows.len() - 1);
             if focused || had_text_escape {
                 mark_menu_open(ui.ctx());
+            }
+            if (focused || had_text_escape) && !composing {
                 let (up, down, pick, esc) = ui.input_mut(|i| {
                     (
-                        i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
-                        i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
-                        i.consume_key(egui::Modifiers::NONE, Key::Enter) | i.consume_key(egui::Modifiers::NONE, Key::Tab),
-                        i.consume_key(egui::Modifiers::NONE, Key::Escape),
+                        consume_bare(i, Key::ArrowUp),
+                        consume_bare(i, Key::ArrowDown),
+                        consume_bare(i, Key::Enter) | consume_bare(i, Key::Tab),
+                        consume_bare(i, Key::Escape),
                     )
                 });
                 let next_sel = if down { (sel + 1).min(rows.len() - 1) } else if up { sel.saturating_sub(1) } else { sel };
@@ -196,7 +199,7 @@ impl App {
                     ui.memory_mut(|m| m.request_focus(input_id));
                 }
             }
-        } else if focused {
+        } else if focused && !composing {
             if !form.skill_input.trim().is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
                 let raw = std::mem::take(&mut form.skill_input);
                 push_skills(&mut form.skills, &raw);
@@ -300,7 +303,7 @@ impl App {
             let fix = match ui.data(|d| d.get_temp::<((String, String, usize), Option<String>)>(memo)).filter(|m| m.0 == key) {
                 Some(m) => m.1,
                 None => {
-                    let found = skills::closest(&list, &bad, true).map(str::to_owned);
+                    let found = skills::closest(&list, &bad, true).filter(|fix| skills::distance(&bad, fix) <= 1).map(str::to_owned);
                     ui.data_mut(|d| d.insert_temp(memo, (key, found.clone())));
                     found
                 }
@@ -309,7 +312,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
                 ui.spacing_mut().button_padding = egui::vec2(11.0, 5.0);
-                ui.label(RichText::new(format!("\"{bad}\" is not an installed skill.")).size(13.0).color(p().warn));
+                ui.label(RichText::new(format!("\"{bad}\" is not one of your global skills.")).size(13.0).color(p().warn));
                 if let Some(fix) = fix {
                     let btn = egui::Button::new(RichText::new(format!("Use {fix}")).size(13.0).color(p().text))
                         .fill(p().tint)
@@ -338,6 +341,8 @@ impl App {
             Vec::new()
         };
         if !shown.is_empty() {
+            let keep_tab = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+            ui.memory_mut(|m| m.set_focus_lock_filter(input_id, keep_tab));
             ui.add_space(6.0);
             let sel_now = ui.data(|d| d.get_temp::<(String, usize)>(sel_id)).filter(|s| s.0 == q_now).map_or(0, |s| s.1).min(shown.len() - 1);
             let mut picked = None;
@@ -676,5 +681,78 @@ mod tests {
         assert!(skill_suggestions(&list, &[], "comp").is_empty());
         assert!(skill_suggestions(&list, &[], "leo:").is_empty());
         assert!(skill_suggestions(&list, &[], "").is_empty());
+    }
+
+    fn skill_form(run: impl FnOnce(&mut App, &mut dyn FnMut(&mut App, Vec<egui::Event>))) {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        skills::seed("", Provider::Claude, &["zzprobe-alpha", "zzprobe-betas"]);
+        app.new_captain_form();
+        app.captain_form.as_mut().unwrap().skills.clear();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut frame = move |app: &mut App, events: Vec<egui::Event>| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 2000.0));
+            let mut input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            eframe::App::raw_input_hook(app, &ctx, &mut input);
+            let _ = ctx.run_ui(input, |ui| {
+                app.shortcuts(ui);
+                app.captain_page(ui);
+            });
+        };
+        frame(&mut app, vec![]);
+        let pos = app.hot["captain-skill-input"].center();
+        for pressed in [true, false] {
+            let click = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, vec![egui::Event::PointerMoved(pos), click]);
+        }
+        frame(&mut app, vec![]);
+        run(&mut app, &mut frame);
+    }
+
+    fn press(key: Key) -> Vec<egui::Event> {
+        vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]
+    }
+
+    fn text(text: &str) -> Vec<egui::Event> {
+        vec![egui::Event::Text(text.into())]
+    }
+
+    fn chosen(app: &App) -> (Vec<String>, String) {
+        let form = app.captain_form.as_ref().unwrap();
+        (form.skills.clone(), form.skill_input.clone())
+    }
+
+    #[test]
+    fn tab_accepts_a_captain_skill_and_keeps_the_box_focused() {
+        skill_form(|app, frame| {
+            frame(app, text("zzpr"));
+            frame(app, press(Key::Tab));
+            frame(app, text("zzpr"));
+            frame(app, press(Key::ArrowDown));
+            frame(app, press(Key::Enter));
+            assert_eq!(chosen(app), (vec!["zzprobe-alpha".into(), "zzprobe-betas".into()], String::new()));
+        });
+    }
+
+    #[test]
+    fn escape_hides_captain_suggestions_and_enter_adds_what_was_typed() {
+        skill_form(|app, frame| {
+            frame(app, text("zzpr"));
+            frame(app, press(Key::Escape));
+            frame(app, press(Key::Enter));
+            assert_eq!(chosen(app), (vec!["zzpr".into()], String::new()));
+        });
+    }
+
+    #[test]
+    fn an_input_method_keeps_enter_in_the_captain_skill_box() {
+        skill_form(|app, frame| {
+            frame(app, vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "zzpr".into(), active_range_chars: None })]);
+            frame(app, press(Key::Enter));
+            assert!(chosen(app).0.is_empty(), "{:?}", chosen(app));
+        });
     }
 }
