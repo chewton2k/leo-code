@@ -229,11 +229,35 @@ fn groups(state: &State, facts: &Facts) -> Value {
     ])
 }
 
+fn provider_details(state: &State) -> Vec<Value> {
+    let settings = &state.settings;
+    settings
+        .normalized_order()
+        .into_iter()
+        .enumerate()
+        .map(|(at, p)| {
+            json!({
+                "id": p.name(),
+                "label": p.label(),
+                "short": p.short_label(),
+                "enabled": settings.prefs(p).enabled,
+                "priority": at + 1,
+                "autoSwitch": settings.auto_switch,
+            })
+        })
+        .collect()
+}
+
 fn model(state: &State, facts: &Facts) -> Value {
     json!({
+        "api": 1,
+        "version": env!("CARGO_PKG_VERSION"),
         "groups": groups(state, facts),
+        "providers": provider_details(state),
         "theme": state.settings.theme,
         "background": super::phone_sky(&state.settings.background),
+        "backgroundStrength": state.settings.background_strength,
+        "accent": crate::theme::accent_id(&state.settings.accent),
         "reduceMotion": state.settings.reduce_motion,
     })
 }

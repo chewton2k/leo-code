@@ -745,7 +745,7 @@ fn project_icon_png(core: &Core, remote: &Remote, project_id: &str) -> Result<Ve
 
 pub(crate) fn phone_sky(saved: &str) -> &'static str {
     match crate::ui::sky_scene(saved) {
-        scene @ ("constellation" | "galaxy" | "moonrise" | "none") => scene,
+        scene @ ("constellation" | "galaxy" | "moonrise" | "bamboo" | "temple" | "none") => scene,
         _ => "constellation",
     }
 }
@@ -755,6 +755,8 @@ fn sky_png(remote: &Remote, scene: &str, query: &str) -> Result<Vec<u8>, u16> {
         "constellation" => "constellation",
         "galaxy" => "galaxy",
         "moonrise" => "moonrise",
+        "bamboo" => "bamboo",
+        "temple" => "temple",
         _ => return Err(404),
     };
     let light = query.split('&').any(|part| part == "tone=light");
@@ -1017,6 +1019,7 @@ fn summary(state: &State, t: &Thread) -> Value {
         "statusLabel": status_label,
         "activity": crate::ui::agent_activity(t),
         "lastActive": t.last_active,
+        "branch": t.cwd.as_deref().filter(|cwd| cwd.contains("/.leo/worktrees/")).map(|cwd| state.branch_of(cwd)),
         "stepsDone": progress.map(|(done, _)| done),
         "stepsTotal": progress.map(|(_, total)| total),
         "queueCount": t.queue.len(),
@@ -1116,6 +1119,8 @@ fn listing(state: &State) -> Value {
         "defaultModel": state.settings.model,
         "defaultEffort": state.settings.effort,
         "background": phone_sky(&state.settings.background),
+        "backgroundStrength": state.settings.background_strength,
+        "accent": crate::theme::accent_id(&state.settings.accent),
         "theme": state.settings.theme,
         "reduceMotion": state.settings.reduce_motion,
     })
@@ -1270,6 +1275,12 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
     };
     let name = match action {
         ["messages"] => {
+            let steer = match body.get("mode") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(m)) if m == "queue" => false,
+                Some(Value::String(m)) if m == "steer" => true,
+                _ => return Err(400),
+            };
             let (images, refs) = resolve_attachments(core, remote, body)?;
             if walled && !refs.is_empty() {
                 return Err(403);
@@ -1282,7 +1293,11 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 return Ok(());
             }
             mark_uploads_sent(remote, body);
-            core.send_with(id, &text, images);
+            if steer && images.is_empty() {
+                core.steer(id, &text).map_err(|_| 409u16)?;
+            } else {
+                core.send_with(id, &text, images);
+            }
             "message"
         }
         ["model"] => {
@@ -1309,6 +1324,10 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
         ["stop"] => {
             core.stop(id);
             "stop"
+        }
+        ["archive"] => {
+            core.set_archived(id, true);
+            "archive"
         }
         ["approvals", item] => {
             decide(core, id, item, body)?;
@@ -1762,6 +1781,12 @@ mod tests {
         assert_eq!(r.post("unarchive", Value::Null), 202);
         assert!(!r.core.lock().thread(&r.id).unwrap().archived);
         assert_eq!(r.post("unarchive", Value::Null), 404);
+        assert_eq!(r.request("POST", &format!("/api/threads/{}/archive", r.id), "wrong", "").0, 401);
+        assert_eq!(r.post("archive", Value::Null), 202);
+        assert!(r.core.lock().thread(&r.id).unwrap().archived);
+        assert_eq!(r.post("archive", Value::Null), 404);
+        assert_eq!(r.post("unarchive", Value::Null), 202);
+        assert!(!r.core.lock().thread(&r.id).unwrap().archived);
         let project = r.core.lock().thread(&r.id).unwrap().project.clone();
         r.core.set_project_archived(&project, true);
         let read = r.read();
@@ -1798,6 +1823,17 @@ mod tests {
         assert_eq!(r.post("messages", json!({"text": "lost"})), 409);
         assert_eq!(r.core.lock().thread(&r.id).unwrap().queue.len(), 1);
         assert_eq!(r.core.event_count("remote"), 1);
+    }
+
+    #[test]
+    fn steer_mode_records_steer_item_and_rejects_bad_mode() {
+        let r = Running::new();
+        r.core.edit(&r.id, |t| t.status = Status::Running);
+        assert_eq!(r.post("messages", json!({"text": "bad", "mode": "turbo"})), 400);
+        assert_eq!(r.post("messages", json!({"text": "steer me", "id": "s1", "mode": "steer"})), 202);
+        assert!(r.core.lock().thread(&r.id).unwrap().items.iter().any(|i| i.text == "steer me" && i.detail == "steer"));
+        assert_eq!(r.post("messages", json!({"text": "steer me", "id": "s1", "mode": "steer"})), 202);
+        assert_eq!(r.core.lock().thread(&r.id).unwrap().items.iter().filter(|i| i.text == "steer me").count(), 1);
     }
 
     #[test]
@@ -2153,6 +2189,8 @@ mod tests {
         assert_eq!(r.request("GET", "/api/sky/unknown", &r.token, "").0, 404);
         assert_eq!(r.request("GET", "/api/sky/galaxy?tone=dark", &r.token, "").0, 200);
         assert_eq!(r.request("GET", "/api/sky/moonrise?tone=light", &r.token, "").0, 200);
+        assert_eq!(r.request("GET", "/api/sky/bamboo?tone=dark", &r.token, "").0, 200);
+        assert_eq!(r.request("GET", "/api/sky/temple?tone=light", &r.token, "").0, 200);
         r.core.update(|st| st.settings.background = "galaxy".into());
         assert_eq!(r.get("/api/threads").1["background"], "galaxy");
         assert_eq!(r.read()["background"], "galaxy");
