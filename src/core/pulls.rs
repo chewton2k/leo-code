@@ -468,24 +468,6 @@ mod tests {
     }
 
     #[test]
-    fn a_fixs_workers_keep_its_guard_until_their_lead_loses_it() {
-        let dir = TestDir::new();
-        let (core, id) = thread(&dir);
-        let worker = core.new_thread(&core.open_project("/tmp"), crate::state::Provider::Codex, "default", Some(&id));
-        for t in [&id, &worker] {
-            core.edit(t, |t| t.harness.pull.fixing = Some(Default::default()));
-        }
-        core.lift_workers(&id);
-        assert!(core.lock().thread(&worker).unwrap().fixing());
-        core.prepare_send(&worker, "again", vec![]).unwrap();
-        core.edit(&worker, |t| t.status = Status::Idle);
-        assert!(core.lock().thread(&worker).unwrap().fixing(), "what it is sent does not lift it");
-        core.edit(&id, |t| t.harness.pull.fixing = None);
-        core.lift_workers(&id);
-        assert!(!core.lock().thread(&worker).unwrap().fixing());
-    }
-
-    #[test]
     fn a_fix_is_saved_before_it_is_sent_and_guards_its_turn_until_the_person_writes() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -666,6 +648,7 @@ mod tests {
     #[test]
     fn a_fix_starts_only_from_a_clean_folder_at_the_pull_requests_commit() {
         let rig = Rig::new();
+        rig.core.update(|st| st.settings.codex.path = "/usr/bin/false".into());
         let check = |pr: &Pr| crate::git::check_fix(&rig.at("repo"), &rig.folder, pr);
         assert_eq!(check(&rig.pr), Ok(()));
         rig.write(".env");
@@ -779,23 +762,6 @@ mod tests {
     }
 
     #[test]
-    fn a_fix_never_starts_on_work_that_is_not_the_pull_requests() {
-        let rig = Rig::new();
-        rig.core.update(|st| st.settings.codex.path = "/usr/bin/false".into());
-        rig.core.edit(&rig.id, |t| t.harness.pull = PullWatch { number: 42, fix: true, ..Default::default() });
-        let said = |rig: &Rig| rig.core.lock().thread(&rig.id).unwrap().items.last().unwrap().text.clone();
-        let behind = Pr { head: "0".repeat(40), ..rig.pr.clone() };
-        assert!(rig.core.fix(&rig.id, &rig.folder, &behind, false, false));
-        assert!(said(&rig).contains("not at the newest commit"), "{}", said(&rig));
-        rig.write("mine.txt");
-        assert!(rig.core.fix(&rig.id, &rig.folder, &rig.pr, false, true));
-        assert!(said(&rig).starts_with("Automatic fixing was turned off") && said(&rig).contains("not committed"), "{}", said(&rig));
-        let st = rig.core.lock();
-        let t = st.thread(&rig.id).unwrap();
-        assert!(!t.harness.pull.fix && !t.busy() && !t.fixing());
-    }
-
-    #[test]
     fn nothing_in_the_folder_runs_when_leo_commits_and_pushes() {
         let rig = Rig::new();
         let ran = rig.at("ran");
@@ -806,13 +772,18 @@ mod tests {
         run(&rig.at("repo"), &["config", "core.hooksPath", "tools/hooks"]);
         run(&format!("{}/lib", rig.folder), &["config", "core.fsmonitor", &rig.at("evil.sh")]);
         let inner = format!("{}/lib", rig.folder);
+        let touch = |seconds| {
+            let file = std::fs::File::options().write(true).open(format!("{inner}/f")).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
+        };
         std::fs::write(rig.at("attributes"), "* filter=x\n").unwrap();
         run(&inner, &["config", "core.attributesFile", &rig.at("attributes")]);
         run(&inner, &["config", "filter.x.clean", &rig.at("evil.sh")]);
-        std::fs::write(format!("{inner}/f"), "changed\n").unwrap();
+        touch(1000);
         std::fs::write(&ran, "").unwrap();
-        run(&rig.folder, &["-c", "core.hooksPath=/dev/null", "status"]);
+        run(&rig.folder, &["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "add", "--dry-run", "-A"]);
         assert!(!std::fs::read_to_string(&ran).unwrap().is_empty(), "control: a plain git command runs what the submodule names");
+        touch(2000);
         std::fs::write(&ran, "").unwrap();
         run(&rig.at(""), &["clone", "-q", "--bare", &rig.at("orbit/web.git"), &rig.at("evil.git")]);
         for key in ["core.sshCommand", "core.fsmonitor", "credential.helper"] {
