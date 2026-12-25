@@ -34,7 +34,7 @@ const SHIFT_CMD: M = M::COMMAND.plus(M::SHIFT);
 const ALT_CMD: M = M::COMMAND.plus(M::ALT);
 
 pub fn shown(keys: &'static str, what: &'static str, send_on_enter: bool) -> (&'static str, &'static str) {
-    if send_on_enter && keys == "⌘↵" { ("↵", "Send; ⇧↵ adds a new line") } else { (keys, what) }
+    if send_on_enter && keys == "⌘↵" { ("↵", "Send; ⇧↵ new line; ⌘↵ swaps queue and send now") } else { (keys, what) }
 }
 
 pub const SHORTCUTS: &[(Bound, &str)] = &[

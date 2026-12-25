@@ -278,6 +278,10 @@ impl App {
         let (word, color, pose) = status(thread, all);
         let selected = self.thread.as_deref() == Some(thread.id.as_str()) && !self.show_agents;
         let response = self.block(ui, width, &captain.name, &captain.sprite, word, color, pose, selected);
+        if thread.muted {
+            let at = response.rect.left_top() + egui::vec2(10.0, 10.0);
+            ui.painter().text(at, egui::Align2::CENTER_CENTER, icon::BELL_SLASH, crate::theme::icon_font(10.0), p().faint);
+        }
         for (i, _) in crew(&thread.id, all).filter(|t| t.busy()).enumerate().take(3) {
             let min = egui::pos2(response.rect.right() - 13.0, response.rect.top() + 6.0 + i as f32 * 12.0);
             let at = egui::Rect::from_min_size(min, egui::Vec2::splat(10.0));
