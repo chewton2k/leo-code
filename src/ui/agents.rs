@@ -147,7 +147,7 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
         if t.context_tokens > 0 {
             detail.push_str(&format!(" · {}% context", t.context_percent()));
         }
-        let unread = group == AgentGroup::Finished && t.final_text.is_some() && t.turn > seen_turn.get(&t.id).copied().unwrap_or_default();
+        let unread = t.unread || (group == AgentGroup::Finished && t.final_text.is_some() && t.turn > seen_turn.get(&t.id).copied().unwrap_or_default());
         sections[group.index()].push(AgentRow {
             id: t.id.clone(),
             title: t.title.clone(),
@@ -332,7 +332,7 @@ mod tests {
             })).unwrap()
         };
         let projects = [("one", false), ("two", false), ("archive", true)].into_iter().map(|(name, archived)| Project {
-            id: name.into(), name: name.into(), path: "/tmp".into(), archived, setup: String::new(), scripts: vec![],
+            id: name.into(), name: name.into(), path: "/tmp".into(), archived, setup: String::new(), muted: false, scripts: vec![],
         }).collect();
         let mut st = State {
             projects,

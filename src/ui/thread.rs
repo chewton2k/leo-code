@@ -166,6 +166,9 @@ impl App {
             self.child_lines.clear();
             self.find = None;
             self.shown = self.thread.clone();
+            if let Some(id) = &self.thread {
+                self.clear_unread(id);
+            }
             // Items already on screen when a thread opens do not fade in.
             let now = ui.input(|i| i.time);
             ui.data_mut(|d| d.insert_temp(egui::Id::new("arrive-open"), now));
