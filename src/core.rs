@@ -5101,6 +5101,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_failed_write_from_the_same_crash_does_not_cancel_the_retry() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.provider = Provider::Agy);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "go".into()));
+        let late = || TurnEnd::SendFailed("could not write to agy: Broken pipe (os error 32)".into());
+        assert!(core.schedule_retry(&id, 1, "Antigravity exited unexpectedly (connection reset)").is_some());
+        core.end_turn(&id, 1, late());
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Running);
+        assert!(core.await_retry(&id, 1, "go".into(), vec![], Duration::ZERO).is_some());
+        core.end_turn(&id, 1, late());
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Failed, "the retry's own send failed");
+    }
+
+    #[test]
     fn a_finished_retry_rewrites_its_countdown() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
