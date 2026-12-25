@@ -90,6 +90,7 @@ pub struct Remote {
 impl Remote {
     fn load(core: &Core) -> Remote {
         let token_hash = core.store.read_secret(TOKEN_FILE).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        let push = push::PushHub::load(&core.store, token_hash.as_deref().unwrap_or_default());
         Remote {
             reach: Mutex::new(Reach::Off),
             https_host: Mutex::new(None),
@@ -102,7 +103,7 @@ impl Remote {
             skies: Mutex::default(),
             seen: Mutex::default(),
             storage: Mutex::default(),
-            push: push::PushHub::load(&core.store),
+            push,
         }
     }
 
@@ -126,9 +127,9 @@ impl Remote {
         self.seen.lock().unwrap().map(|at| at.elapsed())
     }
 
-    pub fn new_link(&self, core: &Core) -> Result<String, String> {
+    pub fn new_link(&self, core: &Core, plain: bool) -> Result<String, String> {
         let Reach::Listening(address) = self.reach() else { return Err("phone access is not listening".into()) };
-        let origin = self.https_host().map_or_else(|| format!("http://{address}"), |host| format!("https://{host}"));
+        let origin = self.https_host().filter(|_| !plain).map_or_else(|| format!("http://{address}"), |host| format!("https://{host}"));
         Ok(format!("{origin}/#token={}", self.new_token(core)?))
     }
 
@@ -136,9 +137,9 @@ impl Remote {
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let hash = fingerprint(&token);
         core.store.save_secret(TOKEN_FILE, &hash)?;
+        self.push.revoke(&core.store, &hash);
         *self.token_hash.lock().unwrap() = Some(hash);
         *self.seen.lock().unwrap() = None;
-        self.push.clear_subs(&core.store);
         Ok(token)
     }
 
@@ -215,10 +216,13 @@ fn supervise(core: &Weak<Core>) {
         let mut changed = remote.set_reach(reach);
         if let Some(helper) = &mut builtin.helper {
             for line in helper.drain_events() {
-                remote.push.handle_helper_line(&line, &core.store);
+                if let Some(problem) = remote.push.handle_helper_line(&line, &core.store) {
+                    eprintln!("leo: {problem}");
+                }
             }
             changed |= remote.set_https_host(helper.https_host());
             remote.push.ensure_vapid();
+            remote.push.dispatch();
             for cmd in remote.push.drain_commands() {
                 if !helper.send_line(&cmd) {
                     break;
@@ -691,7 +695,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
                 ["folders"] => folders(&remote.home, &body).map(|found| (200, found)),
                 ["history"] => past(&core.lock(), &body).map(|found| (200, found)),
                 ["push", "status"] => remote.push.status(&body).map(|out| (200, out)),
-                ["push", "subscribe"] => remote.push.subscribe(&core.store, &body).map(|out| (200, out)),
+                ["push", "subscribe"] => remote.push.subscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)),
                 ["push", "unsubscribe"] => remote.push.unsubscribe(&core.store, &body).map(|out| (200, out)),
                 _ => Err(404),
             });
@@ -2512,13 +2516,17 @@ mod tests {
         assert_eq!((code, prefs["prefs"]["failed"].as_bool()), (200, Some(false)));
 
         assert!(remote.set_reach(Reach::Listening("100.101.2.3:47433".parse().unwrap())));
-        let link = remote.new_link(&r.core).unwrap();
+        let link = remote.new_link(&r.core, false).unwrap();
         assert!(link.starts_with("https://leo-mac.tail1234.ts.net/#token="), "{link}");
         assert_eq!(remote.push.status(&json!({"endpoint": ep})).unwrap()["subscribed"], false);
 
-        assert!(remote.set_https_host(None));
-        let plain_link = remote.new_link(&r.core).unwrap();
-        assert!(plain_link.starts_with("http://100.101.2.3:47433/#token="), "{plain_link}");
+        for https in [true, false] {
+            if !https {
+                assert!(remote.set_https_host(None));
+            }
+            let plain_link = remote.new_link(&r.core, https).unwrap();
+            assert!(plain_link.starts_with("http://100.101.2.3:47433/#token="), "{plain_link}");
+        }
 
         assert_eq!(secure_host(r#"{"ready":"100.101.2.3","https":"leo-mac.tail1234.ts.net"}"#).as_deref(), Some("leo-mac.tail1234.ts.net"));
         assert_eq!(secure_host(r#"{"ready":"100.101.2.3","https":"evil.com/x"}"#), None);

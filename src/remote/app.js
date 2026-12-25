@@ -275,7 +275,7 @@ function readTokenCookie() {
 function setTokenCookie(value) {
   const secure = location.protocol === "https:" ? "; Secure" : "";
   if (value) {
-    document.cookie = `leo_token=${encodeURIComponent(value)}; Path=/; Max-Age=86400; SameSite=Strict${secure}`;
+    document.cookie = `leo_token=${encodeURIComponent(value)}; Path=/; Max-Age=600; SameSite=Strict${secure}`;
   } else {
     document.cookie = `leo_token=; Path=/; Max-Age=0; SameSite=Strict${secure}`;
   }
@@ -310,7 +310,7 @@ function keep(value) {
 
 // iOS copies cookies, and nothing else, into the app made by Add to Home Screen.
 function handToInstalledApp(value) {
-  if (!isStandalone() && location.protocol === "https:") setTokenCookie(value);
+  if (isIOS() && !isStandalone() && location.protocol === "https:") setTokenCookie(value);
 }
 
 function extractToken(raw) {
@@ -383,7 +383,8 @@ function nextBanner() {
 }
 
 function enqueueBanner(alert) {
-  if (!pushPrefs[alert.kind] || threadOpen(alert.thread)) return;
+  const pushed = pushState.subscribed && window.Notification?.permission === "granted";
+  if (pushed || !pushPrefs[alert.kind] || threadOpen(alert.thread)) return;
   bannerQueue = bannerQueue.filter((queued) => queued.thread !== alert.thread).slice(-2);
   bannerQueue.push(alert);
   nextBanner();
@@ -422,6 +423,7 @@ async function refreshPushState() {
   if (!token) return;
   try {
     const info = await api("/api/push");
+    handToInstalledApp(token);
     pushState.httpsHost = info.httpsHost;
     pushState.publicKey = info.publicKey;
     await ensureSW();
@@ -863,8 +865,7 @@ function projectMark(project) {
 async function loadProjectIcon(projectId) {
   projectIcons.set(projectId, { state: "loading", url: "" });
   try {
-    const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/icon`, {
-      headers: { Authorization: "Bearer " + token },
+    const response = await authed(`/api/projects/${encodeURIComponent(projectId)}/icon`, {
       signal: AbortSignal.timeout(10000),
     });
     if (response.status === 401) return signedOut();
@@ -901,8 +902,7 @@ async function syncSky(scene) {
   if (key === currentSky) return;
   currentSky = key;
   try {
-    const response = await fetch(`/api/sky/${encodeURIComponent(chosen)}?tone=${tone}`, {
-      headers: { Authorization: "Bearer " + token },
+    const response = await authed(`/api/sky/${encodeURIComponent(chosen)}?tone=${tone}`, {
       signal: AbortSignal.timeout(10000),
     });
     if (response.status === 401) return signedOut();
@@ -1272,11 +1272,10 @@ async function uploadSelectedFiles(files) {
     updateComposerControls(true);
     try {
       const headers = {
-        Authorization: "Bearer " + token,
         "X-File-Name": encodeURIComponent(entry.name),
       };
       if (current) headers["X-Thread-Id"] = current;
-      const response = await fetch("/api/attachments", {
+      const response = await authed("/api/attachments", {
         method: "POST",
         headers,
         body: file,
@@ -1829,13 +1828,21 @@ function note(text, tone, retry) {
   }
 }
 
+// A 401 for a token this tab has already replaced says nothing about the current one.
+async function authed(path, options) {
+  const used = token;
+  const response = await fetch(path, { ...options, headers: { ...options.headers, Authorization: "Bearer " + used } });
+  if (response.status === 401 && used !== token) throw 0;
+  return response;
+}
+
 async function api(path, body, method) {
-  const options = { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(10000) };
+  const options = { signal: AbortSignal.timeout(10000) };
   if (body) {
     options.method = method || "POST";
     options.body = JSON.stringify(body);
   }
-  const response = await fetch(path, options);
+  const response = await authed(path, options);
   if (!response.ok) throw response.status;
   const data = response.status === 202 ? null : await response.json();
   if (path === "/api/threads") observeAlerts(data);
@@ -3170,6 +3177,19 @@ function revokeAllMedia() {
 }
 
 function signedOut() {
+  let saved = "";
+  try {
+    saved = localStorage.getItem("leo-token") || "";
+  } catch {}
+  pushState.busy = false;
+  if (saved && saved !== token) {
+    token = saved;
+    pushState.loaded = false;
+    pushState.subscribed = false;
+    revokeAllMedia();
+    route();
+    return;
+  }
   clearTimeout(timer);
   round += 1;
   token = "";

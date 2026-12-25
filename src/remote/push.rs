@@ -1,5 +1,5 @@
 use super::fingerprint;
-use crate::core::unix_now;
+use crate::core::{MEASUREMENT_CANCELLED, still_working, unix_now};
 use crate::memory::looks_secret;
 use crate::state::*;
 use crate::store::Store;
@@ -74,6 +74,8 @@ pub(super) struct PushSub {
     pub auth: String,
     #[serde(default)]
     pub prefs: PushPrefs,
+    #[serde(default)]
+    pub token: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,9 +150,23 @@ fn eligible(state: &State, t: &Thread) -> bool {
     !state.in_side_chat(t) && !state.muted(t) && !t.archived && state.place(t).is_some_and(|(_, closed)| !closed)
 }
 
+fn carries_credential(text: &str) -> bool {
+    const MARKS: &[&str] = &[
+        "authorization:", "authorization bearer", "bearer ", "cookie:", "api-key:", "password=", "passwd=", "pwd=", "secret=", "token=", "key=", "--password", "--token", "--secret", "--api-key",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    MARKS.iter().any(|mark| lower.contains(mark))
+        || words.windows(2).any(|pair| matches!(pair[0], "-u" | "--user") && pair[1].contains(':'))
+        || words.iter().any(|word| match word.split_once("://") {
+            Some((_, rest)) => rest.split(['/', '?', '#']).next().is_some_and(|authority| authority.contains('@')),
+            None => word.split_once('@').is_some_and(|(user, _)| user.contains(':')),
+        })
+}
+
 fn clip(raw: &str) -> String {
     let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if looks_secret(raw) || looks_secret(&clean) {
+    if looks_secret(raw) || looks_secret(&clean) || carries_credential(&clean) {
         return String::new();
     }
     clean.chars().take(DETAIL_CHARS).collect()
@@ -203,18 +219,20 @@ impl AlertTracker {
         }
         let mut alerts = Vec::new();
         for t in &state.threads {
-            if self.last.get(&t.id) == Some(&t.status) {
+            let status = if t.status == Status::Idle && still_working(state, t) { Status::Running } else { t.status };
+            if self.last.get(&t.id) == Some(&status) {
                 continue;
             }
-            let was = self.last.insert(t.id.clone(), t.status);
+            let was = self.last.insert(t.id.clone(), status);
             if !self.seeded || !eligible(state, t) {
                 continue;
             }
             let ran = matches!(was, Some(Status::Running | Status::WaitingApproval)) && !t.is_worker();
-            let kind = match t.status {
+            let cancelled = t.items.last().is_some_and(|i| i.kind == Kind::Notice && i.text == MEASUREMENT_CANCELLED);
+            let kind = match status {
                 Status::WaitingApproval => AlertKind::Approval,
                 Status::Failed if ran => AlertKind::Failed,
-                Status::Idle if ran && !t.last_turn_stopped && !t.harness.measuring => AlertKind::Finished,
+                Status::Idle if ran && !t.last_turn_stopped && !cancelled => AlertKind::Finished,
                 _ => continue,
             };
             alerts.push(make_alert(t, kind));
@@ -224,10 +242,17 @@ impl AlertTracker {
     }
 }
 
+#[derive(Default)]
+struct Subs {
+    owner: String,
+    list: Vec<PushSub>,
+}
+
 pub(super) struct PushHub {
     vapid: Mutex<Option<VapidKeys>>,
-    subs: Mutex<Vec<PushSub>>,
+    subs: Mutex<Subs>,
     tracker: Mutex<AlertTracker>,
+    pending: Mutex<Vec<AlertEvent>>,
     recent: Mutex<VecDeque<(Instant, u64, AlertEvent)>>,
     outbox: Mutex<VecDeque<String>>,
     in_flight: Mutex<HashMap<String, String>>,
@@ -235,20 +260,22 @@ pub(super) struct PushHub {
 }
 
 impl PushHub {
-    pub(super) fn load(store: &Store) -> PushHub {
+    pub(super) fn load(store: &Store, owner: &str) -> PushHub {
         let vapid = store.read_secret(VAPID_FILE).and_then(|raw| serde_json::from_str::<VapidKeys>(&raw).ok()).filter(|k| !k.public.is_empty() && !k.private.is_empty());
-        let subs = store
+        let list = store
             .read_secret(SUBS_FILE)
             .and_then(|raw| serde_json::from_str::<Vec<PushSub>>(&raw).ok())
             .unwrap_or_default()
             .into_iter()
+            .filter(|s| s.token == owner)
             .filter(|s| valid_push_endpoint(&s.endpoint) && valid_key(&s.p256dh, P256DH_CAP) && valid_key(&s.auth, AUTH_CAP))
             .take(PUSH_SUB_CAP)
             .collect();
         PushHub {
             vapid: Mutex::new(vapid),
-            subs: Mutex::new(subs),
+            subs: Mutex::new(Subs { owner: owner.to_string(), list }),
             tracker: Mutex::default(),
+            pending: Mutex::default(),
             recent: Mutex::default(),
             outbox: Mutex::default(),
             in_flight: Mutex::default(),
@@ -268,6 +295,7 @@ impl PushHub {
 
     pub(super) fn helper_gone(&self) {
         self.vapid_requested.store(false, Ordering::Relaxed);
+        self.pending.lock().unwrap().clear();
         self.outbox.lock().unwrap().clear();
         self.in_flight.lock().unwrap().clear();
     }
@@ -298,19 +326,25 @@ impl PushHub {
         self.outbox.lock().unwrap().drain(..).collect()
     }
 
+    /// Runs under the core lock, so it only records: nothing here may wait on a lock held across a disk write.
     pub(super) fn observe_state(&self, state: &State) {
         let alerts = self.tracker.lock().unwrap().observe(state);
         for alert in &alerts {
             self.remember(alert);
         }
+        self.pending.lock().unwrap().extend(alerts);
+    }
+
+    pub(super) fn dispatch(&self) {
+        let alerts = std::mem::take(&mut *self.pending.lock().unwrap());
         if alerts.is_empty() {
             return;
         }
         let Some(vapid) = self.vapid.lock().unwrap().clone() else { return };
-        let subs = self.subs.lock().unwrap().clone();
+        let subs = self.subs.lock().unwrap();
         for alert in alerts {
             let payload = alert.payload().to_string();
-            for sub in subs.iter().filter(|sub| sub.prefs.allows(alert.kind)) {
+            for sub in subs.list.iter().filter(|sub| sub.token == subs.owner && sub.prefs.allows(alert.kind)) {
                 let job_id = uuid::Uuid::new_v4().simple().to_string();
                 {
                     let mut flight = self.in_flight.lock().unwrap();
@@ -336,8 +370,9 @@ impl PushHub {
         }
     }
 
-    pub(super) fn handle_helper_line(&self, line: &str, store: &Store) {
-        let Ok(value) = serde_json::from_str::<Value>(line) else { return };
+    /// Returns what to log when the helper reports a push that did not arrive.
+    pub(super) fn handle_helper_line(&self, line: &str, store: &Store) -> Option<String> {
+        let value = serde_json::from_str::<Value>(line).ok()?;
         if let Some(vapid_obj) = value.get("vapid").and_then(Value::as_object)
             && let (Some(public), Some(private)) = (vapid_obj.get("public").and_then(Value::as_str), vapid_obj.get("private").and_then(Value::as_str))
             && valid_key(public, P256DH_CAP)
@@ -357,11 +392,17 @@ impl PushHub {
         {
             let sub_id = self.in_flight.lock().unwrap().remove(job_id);
             if matches!(status, 404 | 410)
-                && let Some(sub_id) = sub_id
+                && let Some(sub_id) = &sub_id
             {
-                self.drop_sub_by_id(&sub_id, store);
+                self.drop_sub_by_id(sub_id, store);
+            }
+            if !(200..300).contains(&status) {
+                let who = sub_id.unwrap_or_else(|| "unknown".into());
+                let why = if status == 0 { "could not be sent".into() } else { format!("was refused with status {status}") };
+                return Some(format!("notification to subscription {who} {why}"));
             }
         }
+        None
     }
 
     fn save_subs(&self, store: &Store, subs: &[PushSub]) -> Result<(), String> {
@@ -369,20 +410,21 @@ impl PushHub {
         store.save_secret(SUBS_FILE, &encoded)
     }
 
-    pub(super) fn clear_subs(&self, store: &Store) {
+    pub(super) fn revoke(&self, store: &Store, owner: &str) {
         let mut subs = self.subs.lock().unwrap();
-        subs.clear();
+        subs.owner = owner.to_string();
+        subs.list.clear();
         self.in_flight.lock().unwrap().clear();
         self.outbox.lock().unwrap().retain(|line| !line.starts_with("{\"push\""));
-        let _ = self.save_subs(store, &subs);
+        let _ = self.save_subs(store, &subs.list);
     }
 
     fn drop_sub_by_id(&self, sub_id: &str, store: &Store) {
         let mut subs = self.subs.lock().unwrap();
-        let before = subs.len();
-        subs.retain(|s| s.id != sub_id);
-        if subs.len() != before {
-            let _ = self.save_subs(store, &subs);
+        let before = subs.list.len();
+        subs.list.retain(|s| s.id != sub_id);
+        if subs.list.len() != before {
+            let _ = self.save_subs(store, &subs.list);
         }
     }
 
@@ -393,13 +435,13 @@ impl PushHub {
         }
         let id = sub_id_for(endpoint);
         let subs = self.subs.lock().unwrap();
-        match subs.iter().find(|s| s.id == id) {
+        match subs.list.iter().find(|s| s.id == id) {
             Some(sub) => Ok(json!({"subscribed": true, "prefs": sub.prefs})),
             None => Ok(json!({"subscribed": false, "prefs": PushPrefs::default()})),
         }
     }
 
-    pub(super) fn subscribe(&self, store: &Store, body: &Value) -> Result<Value, u16> {
+    pub(super) fn subscribe(&self, store: &Store, body: &Value, token: &str) -> Result<Value, u16> {
         let endpoint = body.get("endpoint").and_then(Value::as_str).ok_or(400u16)?;
         if !valid_push_endpoint(endpoint) {
             return Err(400);
@@ -416,7 +458,10 @@ impl PushHub {
         };
         let id = sub_id_for(endpoint);
         let mut subs = self.subs.lock().unwrap();
-        let updated = if let Some(existing) = subs.iter_mut().find(|s| s.id == id) {
+        if subs.owner != token {
+            return Err(401);
+        }
+        let updated = if let Some(existing) = subs.list.iter_mut().find(|s| s.id == id) {
             existing.endpoint = endpoint.to_string();
             existing.p256dh = p256dh.to_string();
             existing.auth = auth.to_string();
@@ -425,13 +470,13 @@ impl PushHub {
             }
             existing.prefs
         } else {
-            if subs.len() >= PUSH_SUB_CAP {
+            if subs.list.len() >= PUSH_SUB_CAP {
                 return Err(409);
             }
-            subs.push(PushSub { id, endpoint: endpoint.to_string(), p256dh: p256dh.to_string(), auth: auth.to_string(), prefs });
+            subs.list.push(PushSub { id, endpoint: endpoint.to_string(), p256dh: p256dh.to_string(), auth: auth.to_string(), prefs, token: token.to_string() });
             prefs
         };
-        self.save_subs(store, &subs).map_err(|_| 500u16)?;
+        self.save_subs(store, &subs.list).map_err(|_| 500u16)?;
         Ok(json!({"subscribed": true, "prefs": updated}))
     }
 
@@ -440,10 +485,10 @@ impl PushHub {
         let patch = body.get("prefs").ok_or(400u16)?;
         let id = sub_id_for(endpoint);
         let mut subs = self.subs.lock().unwrap();
-        let Some(existing) = subs.iter_mut().find(|s| s.id == id) else { return Err(404) };
+        let Some(existing) = subs.list.iter_mut().find(|s| s.id == id) else { return Err(404) };
         let next = existing.prefs.merge(patch)?;
         existing.prefs = next;
-        self.save_subs(store, &subs).map_err(|_| 500u16)?;
+        self.save_subs(store, &subs.list).map_err(|_| 500u16)?;
         Ok(json!({"prefs": next}))
     }
 
@@ -451,10 +496,10 @@ impl PushHub {
         let endpoint = body.get("endpoint").and_then(Value::as_str).ok_or(400u16)?;
         let id = sub_id_for(endpoint);
         let mut subs = self.subs.lock().unwrap();
-        let before = subs.len();
-        subs.retain(|s| s.id != id);
-        if subs.len() != before {
-            self.save_subs(store, &subs).map_err(|_| 500u16)?;
+        let before = subs.list.len();
+        subs.list.retain(|s| s.id != id);
+        if subs.list.len() != before {
+            self.save_subs(store, &subs.list).map_err(|_| 500u16)?;
         }
         Ok(json!({"subscribed": false}))
     }
@@ -527,16 +572,16 @@ mod tests {
     fn subscriptions_enforce_cap_field_sizes_410_drop_and_reset_clear() {
         let dir = TestDir::new();
         let store = Store::open(dir.0.clone());
-        let hub = PushHub::load(&store);
-        assert_eq!(hub.subscribe(&store, &json!({"endpoint": "https://evil.example/x", "keys": {"p256dh": "abc", "auth": "def"}})), Err(400));
-        assert_eq!(hub.subscribe(&store, &json!({"endpoint": "https://fcm.googleapis.com/1", "keys": {"p256dh": "a".repeat(P256DH_CAP + 1), "auth": "def"}})), Err(400));
-        assert_eq!(hub.subscribe(&store, &json!({"endpoint": "https://fcm.googleapis.com/1", "keys": {"p256dh": "abc", "auth": "bad space"}})), Err(400));
+        let hub = PushHub::load(&store, "T");
+        assert_eq!(hub.subscribe(&store, &json!({"endpoint": "https://evil.example/x", "keys": {"p256dh": "abc", "auth": "def"}}), "T"), Err(400));
+        assert_eq!(hub.subscribe(&store, &json!({"endpoint": "https://fcm.googleapis.com/1", "keys": {"p256dh": "a".repeat(P256DH_CAP + 1), "auth": "def"}}), "T"), Err(400));
+        assert_eq!(hub.subscribe(&store, &json!({"endpoint": "https://fcm.googleapis.com/1", "keys": {"p256dh": "abc", "auth": "bad space"}}), "T"), Err(400));
 
         for i in 0..PUSH_SUB_CAP {
             let ep = format!("https://fcm.googleapis.com/fcm/send/{i}");
-            assert_eq!(hub.subscribe(&store, &json!({"endpoint": ep, "keys": {"p256dh": "abc_123", "auth": "xyz-789"}})).unwrap()["subscribed"], true);
+            assert_eq!(hub.subscribe(&store, &json!({"endpoint": ep, "keys": {"p256dh": "abc_123", "auth": "xyz-789"}}), "T").unwrap()["subscribed"], true);
         }
-        assert_eq!(hub.subscribe(&store, &json!({"endpoint": "https://fcm.googleapis.com/fcm/send/extra", "keys": {"p256dh": "abc", "auth": "def"}})), Err(409));
+        assert_eq!(hub.subscribe(&store, &json!({"endpoint": "https://fcm.googleapis.com/fcm/send/extra", "keys": {"p256dh": "abc", "auth": "def"}}), "T"), Err(409));
 
         let first = "https://fcm.googleapis.com/fcm/send/0";
         let updated = hub.update_prefs(&store, &json!({"endpoint": first, "prefs": {"finished": false}})).unwrap();
@@ -544,7 +589,7 @@ mod tests {
         let st = hub.status(&json!({"endpoint": first})).unwrap();
         assert_eq!((st["subscribed"].as_bool(), st["prefs"]["finished"].as_bool()), (Some(true), Some(false)));
 
-        let reloaded = PushHub::load(&store);
+        let reloaded = PushHub::load(&store, "T");
         assert_eq!(reloaded.status(&json!({"endpoint": first})).unwrap()["prefs"]["finished"], false);
 
         let sub_id = sub_id_for(first);
@@ -552,9 +597,108 @@ mod tests {
         reloaded.handle_helper_line(r#"{"push_result":{"id":"job-gone","status":410}}"#, &store);
         assert_eq!(reloaded.status(&json!({"endpoint": first})).unwrap()["subscribed"], false);
 
-        reloaded.clear_subs(&store);
-        assert_eq!(reloaded.subs.lock().unwrap().len(), 0);
-        assert_eq!(PushHub::load(&store).subs.lock().unwrap().len(), 0);
+        reloaded.revoke(&store, "T2");
+        assert_eq!(reloaded.subs.lock().unwrap().list.len(), 0);
+        assert_eq!(PushHub::load(&store, "T2").subs.lock().unwrap().list.len(), 0);
+    }
+
+    #[test]
+    fn a_revoked_token_keeps_no_subscription_and_cannot_add_one() {
+        let dir = TestDir::new();
+        let store = Store::open(dir.0.clone());
+        let hub = PushHub::load(&store, "old");
+        let sub = json!({"endpoint": "https://web.push.apple.com/a", "keys": {"p256dh": "abc", "auth": "def"}});
+        hub.subscribe(&store, &sub, "old").unwrap();
+        let unrevoked = store.read_secret(SUBS_FILE).unwrap();
+        assert!(PushHub::load(&store, "new").subs.lock().unwrap().list.is_empty());
+
+        hub.revoke(&store, "new");
+        assert_eq!(hub.subscribe(&store, &sub, "old"), Err(401));
+        assert!(hub.subs.lock().unwrap().list.is_empty());
+        store.save_secret(SUBS_FILE, &unrevoked).unwrap();
+        assert!(PushHub::load(&store, "new").subs.lock().unwrap().list.is_empty());
+        assert_eq!(PushHub::load(&store, "old").subs.lock().unwrap().list.len(), 1);
+    }
+
+    #[test]
+    fn refused_and_unsent_pushes_are_reported() {
+        let dir = TestDir::new();
+        let store = Store::open(dir.0.clone());
+        let hub = PushHub::load(&store, "T");
+        let report = |status: u16| hub.handle_helper_line(&format!(r#"{{"push_result":{{"id":"j","status":{status}}}}}"#), &store);
+        assert_eq!(report(201), None);
+        assert_eq!(report(403).as_deref(), Some("notification to subscription unknown was refused with status 403"));
+        assert_eq!(report(0).as_deref(), Some("notification to subscription unknown could not be sent"));
+    }
+
+    #[test]
+    fn credentials_are_recognised_without_hiding_ordinary_text() {
+        for secret in [
+            "PGPASSWORD=hunter2 psql -h db",
+            "curl -H 'Authorization: Basic aGk6dGhlcmU=' https://x.test",
+            "curl -H \"X: Bearer abc.def\" https://x.test",
+            "curl -u admin:hunter2 https://x.test",
+            "git clone https://me:hunter2@github.com/a/b",
+            "git clone https://token123@github.com/a/b",
+            "rsync me:hunter2@host:/srv .",
+            "AWS_SECRET_ACCESS_KEY=abc aws s3 ls",
+            "tool --api-key abc123",
+        ] {
+            assert_eq!(clip(secret), "", "{secret}");
+        }
+        for plain in ["cargo test --locked", "ssh git@github.com", "open https://example.com/a@b", "Fix the password reset page", "git push -u origin main"] {
+            assert_eq!(clip(plain), plain);
+        }
+    }
+
+    #[test]
+    fn goals_and_leads_finish_only_when_the_whole_task_does() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.remote = true);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&id));
+        let mut tracker = AlertTracker::default();
+        let mut observe = || tracker.observe(&core.lock()).into_iter().map(|a| (a.kind, a.thread_id)).collect::<Vec<_>>();
+        let finished = vec![(AlertKind::Finished, id.clone())];
+        observe();
+
+        core.edit(&id, |t| t.status = Status::Running);
+        observe();
+        core.edit(&id, |t| (t.status, t.harness.measuring) = (Status::Idle, true));
+        assert!(observe().is_empty());
+        core.edit(&id, |t| t.harness.measuring = false);
+        assert_eq!(observe(), finished);
+
+        core.edit(&id, |t| {
+            (t.status, t.harness.measuring) = (Status::Idle, true);
+            t.items.push(Item::new(Kind::Notice, crate::core::MEASURING));
+        });
+        observe();
+        core.stop(&id);
+        core.update(|_| {});
+        assert!(observe().is_empty());
+
+        core.edit(&id, |t| {
+            t.status = Status::Running;
+            t.items.push(Item::new(Kind::Assistant, "started a worker"));
+        });
+        core.edit(&worker, |t| t.status = Status::Running);
+        observe();
+        core.edit(&id, |t| (t.status, t.harness.awaiting) = (Status::Idle, vec![worker.clone()]));
+        assert!(observe().is_empty());
+        core.update(|st| st.settling.insert(worker.clone()));
+        core.edit(&worker, |t| t.status = Status::Idle);
+        assert!(observe().is_empty());
+        core.update(|st| st.settling.remove(&worker));
+        assert_eq!(observe(), finished);
+
+        core.edit(&id, |t| t.status = Status::Running);
+        observe();
+        core.edit(&id, |t| (t.status, t.harness.awaiting, t.harness.jobs) = (Status::Idle, vec![], vec![worker.clone()]));
+        assert!(observe().is_empty());
+        core.edit(&id, |t| t.harness.jobs.clear());
+        assert_eq!(observe(), finished);
     }
 
     fn ask(core: &crate::core::Core, id: &str, text: &str, detail: String) {
@@ -637,20 +781,23 @@ mod tests {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         core.update(|st| st.settings.remote = true);
-        let hub = PushHub::load(&core.store);
+        let hub = PushHub::load(&core.store, "T");
         hub.handle_helper_line(r#"{"vapid":{"public":"PUB","private":"PRIV"}}"#, &core.store);
-        hub.subscribe(&core.store, &json!({"endpoint": "https://web.push.apple.com/a", "keys": {"p256dh": "abc", "auth": "def"}, "prefs": {"finished": false}})).unwrap();
+        hub.subscribe(&core.store, &json!({"endpoint": "https://web.push.apple.com/a", "keys": {"p256dh": "abc", "auth": "def"}, "prefs": {"finished": false}}), "T").unwrap();
         hub.observe_state(&core.lock());
         core.edit(&id, |t| t.status = Status::Running);
         hub.observe_state(&core.lock());
         core.edit(&id, |t| t.status = Status::Idle);
         hub.observe_state(&core.lock());
+        hub.dispatch();
         assert!(hub.drain_commands().is_empty());
         core.edit(&id, |t| t.status = Status::Failed);
         core.edit(&id, |t| t.status = Status::Running);
         hub.observe_state(&core.lock());
         core.edit(&id, |t| t.status = Status::Failed);
         hub.observe_state(&core.lock());
+        assert!(hub.drain_commands().is_empty());
+        hub.dispatch();
         let sent = hub.drain_commands();
         assert_eq!(sent.len(), 1);
         assert!(sent[0].starts_with("{\"push\"") && sent[0].contains("stopped with an error"), "{}", sent[0]);
@@ -662,11 +809,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = TestDir::new();
         let store = Store::open(dir.0.clone());
-        let hub = PushHub::load(&store);
+        let hub = PushHub::load(&store, "T");
         hub.handle_helper_line(r#"{"vapid":{"public":"PUB_KEY_123","private":"PRIV_KEY_456"}}"#, &store);
         assert_eq!(hub.public_key().as_deref(), Some("PUB_KEY_123"));
         let mode = std::fs::metadata(store.dir().join("mcp").join(VAPID_FILE)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        assert_eq!(PushHub::load(&store).public_key().as_deref(), Some("PUB_KEY_123"));
+        assert_eq!(PushHub::load(&store, "T").public_key().as_deref(), Some("PUB_KEY_123"));
     }
 }

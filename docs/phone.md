@@ -4,20 +4,20 @@ Leo ships with [Tailscale](https://tailscale.com) built in, so the Mac needs not
 
 The Mac joins your tailnet as its own device named `leo-<computer name>`. Remove it in the Tailscale admin console when you no longer want it.
 
-It is off by default. When on, a bundled helper listens on that device, port 47433, and passes each connection to Leo, which serves the page and the JSON API below. Tailscale encrypts the connection; the listener on port 47433 speaks plain HTTP. When your tailnet has MagicDNS and HTTPS Certificates on, the helper also serves HTTPS on port 443 with a Tailscale certificate, and **Pair a phone** gives the `https://` link. Phones paired on the plain address keep working.
+It is off by default. When on, a bundled helper listens on that device, port 47433, and passes each connection to Leo, which serves the page and the JSON API below. Tailscale encrypts the connection; the listener on port 47433 speaks plain HTTP. When your tailnet has MagicDNS and HTTPS Certificates on, the helper also serves HTTPS on port 443 with a Tailscale certificate, and **Pair a phone** gives the `https://` link; **Pair without HTTPS** gives the plain one if that will not open. Phones paired on the plain address keep working until you pair again.
 
 The Mac must be awake. macOS may ask you to allow incoming connections.
 
 ## Notifications
 
-The page shows a banner when another agent needs approval or an answer, finishes or fails. Alerts with the page closed need HTTPS:
+The page shows a banner when another agent needs approval or an answer, finishes or fails, unless this phone has notifications on and so already gets them from the system. Alerts with the page closed need HTTPS:
 
 1. In the Tailscale admin console, open **DNS** and turn on **MagicDNS** and **HTTPS Certificates**. The certificate puts this Mac's Tailscale name, `leo-<computer name>`, in public certificate logs.
 2. On the Mac, **Pair a phone** again and open the `https://` link.
 3. On iPhone (iOS 16.4 or later), tap Share, then **Add to Home Screen**, and open Leo from that icon. It normally arrives already paired; if it asks, paste the pairing link.
 4. On the phone, open **Settings** and tap **Turn on notifications**. Choose among **Needs approval**, **Finished** and **Failed**.
 
-An alert carries the kind, the thread's title and at most 120 characters of detail, such as the command waiting for approval; detail that looks like a key is left out, and walled threads send the title only. It is encrypted for that phone and sent through the browser's push service (Apple, Google, Mozilla or Microsoft), which sees when alerts are sent but not what they say. There are no alerts for side chats or muted threads, and sub-agents alert only when they need approval. The Mac must be awake. **Pair a phone** removes every subscription, so turn notifications on again afterwards.
+An alert carries the kind, the thread's title and at most 120 characters of detail, such as the command waiting for approval. Detail that looks like it holds a key, password, token or `Authorization` header is left out; this is a pattern match, so it can miss one. Walled threads send the title only. It is encrypted for that phone and sent through the browser's push service (Apple, Google, Mozilla or Microsoft), which sees when alerts are sent but not what they say. There are no alerts for side chats or muted threads, and sub-agents alert only when they need approval. A thread with a goal or with workers still out reports **Finished** once, when all of it is done. The Mac must be awake. **Pair a phone** removes every subscription, so turn notifications on again afterwards.
 
 ## Settings
 
@@ -27,7 +27,7 @@ The **Settings** tab changes these on the Mac: reading and layout, notifications
 
 - Only devices on your tailnet can reach it.
 - Every `/api/` request needs `Authorization: Bearer <token>`. The pairing link carries the token after `#`. **Pair a phone** signs out every phone paired so far.
-- In a browser tab on the `https://` address the page also keeps the token in a cookie for a day, because iOS copies only cookies into a Home Screen app. The app removes it once it has it. Leo itself never reads the cookie.
+- On iPhone and iPad, a Safari tab on the `https://` address also keeps the token in a cookie for 10 minutes, renewed when the page loads or its Settings tab opens, because iOS copies only cookies into a Home Screen app. The app removes its copy once it has the token; add Leo after the 10 minutes and it asks for the pairing link. Leo itself never reads the cookie.
 - A subscription is accepted only for the push services of Apple, Google, Mozilla and Microsoft, at most 16 of them, and is dropped when the service says it is gone.
 - Leo keeps only a fingerprint of the token on disk. It blocks commands naming the folder that holds it when the agent has to ask Leo first. Codex runs commands inside its sandbox without asking, and the check reads command text, so it is not a sandbox of its own.
 - The link stays on the clipboard until you copy something else, where any program on the Mac can read it.
