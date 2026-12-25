@@ -2018,7 +2018,7 @@ impl Core {
         });
         if !attached && self.lock().thread(thread).is_none_or(|t| t.cwd.as_deref() != Some(path.as_str())) {
             let _ = crate::git::remove_worktree(&repo, &path);
-            let _ = Command::new("git").args(["-C", &repo, "branch", "-D", "--", &branch]).output();
+            let _ = crate::git::git_timed(&repo, &["branch", "-D", "--", &branch], crate::git::READ_TIMEOUT);
         }
         attached
     }
@@ -6447,6 +6447,44 @@ pub(crate) mod tests {
         assert_eq!(crate::git::current_branch(&path), Some(branch.clone()));
         drop(core);
         assert_eq!(Core::new(Store::open(dir.0.clone()), || {}).lock().branch_of(&path), branch);
+    }
+
+    #[test]
+    fn a_turn_cancelled_during_checkout_drops_its_branch_without_running_repo_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let at = |name: &str| dir.0.join(name);
+        for (hook, body) in [
+            ("post-checkout", format!("touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done", at("waiting").display(), at("go").display())),
+            ("reference-transaction", format!("[ -e '{}' ] && grep -q refs/heads/ && touch '{}'; exit 0", at("go").display(), at("ran").display())),
+        ] {
+            let path = repo.join(".git/hooks").join(hook);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let project = core.open_project(repo.to_str().unwrap());
+        let id = core.new_thread(&project, Provider::Codex, "default", None);
+        core.edit(&id, |t| t.worktree_pending = true);
+        let (_, turn, ..) = core.prepare_send(&id, "implement", vec![]).unwrap();
+        let (preparing, thread) = (core.clone(), id.clone());
+        let preparing = std::thread::spawn(move || preparing.prepare_worktree(&thread, turn));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !at("waiting").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(at("waiting").exists());
+        core.edit(&id, |t| t.turn += 1);
+        std::fs::write(at("go"), "").unwrap();
+        assert!(!preparing.join().unwrap());
+        let branches = Command::new("git").args(["branch", "--list", "leo/*"]).current_dir(&repo).output().unwrap();
+        assert!(branches.stdout.is_empty(), "{}", String::from_utf8_lossy(&branches.stdout));
+        assert!(!at("ran").exists(), "the repository's own hook ran during cleanup");
     }
 
     #[test]
