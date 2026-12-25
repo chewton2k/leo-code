@@ -771,23 +771,26 @@ impl App {
         let saved = self.core.lock().settings.clone();
         let mut next = saved.clone();
         let reach = self.core.remote.get().map(|r| r.reach());
+        let https = self.core.remote.get().and_then(|r| r.https_host());
         let paired = self.core.remote.get().is_some_and(|r| r.paired());
         let seen = self.core.remote.get().and_then(|r| r.seen_ago());
-        let status = match &reach {
-            None => "Phone access is not running. Restart Leo Code.".to_string(),
-            Some(Reach::Off) => "Off".into(),
-            Some(Reach::Starting(why)) => why.clone(),
-            Some(Reach::SignIn(_)) => "Sign in to add this Mac to your tailnet.".into(),
-            Some(Reach::Listening(addr)) if !paired => format!("Listening on {addr}. No phone paired yet."),
-            Some(Reach::Listening(addr)) => format!("Listening on {addr}. {}", connected(seen)),
-            Some(Reach::Failed(why)) => why.clone(),
+        let status = match (&reach, https.as_deref()) {
+            (None, _) => "Phone access is not running. Restart Leo Code.".to_string(),
+            (Some(Reach::Off), _) => "Off".into(),
+            (Some(Reach::Starting(why)), _) => why.clone(),
+            (Some(Reach::SignIn(_)), _) => "Sign in to add this Mac to your tailnet.".into(),
+            (Some(Reach::Listening(addr)), Some(host)) if !paired => format!("Listening on https://{host} ({addr}). No phone paired yet."),
+            (Some(Reach::Listening(addr)), Some(host)) => format!("Listening on https://{host} ({addr}). {}", connected(seen)),
+            (Some(Reach::Listening(addr)), None) if !paired => format!("Listening on {addr}. No phone paired yet."),
+            (Some(Reach::Listening(addr)), None) => format!("Listening on {addr}. {}", connected(seen)),
+            (Some(Reach::Failed(why)), _) => why.clone(),
         };
         let ready = matches!(reach, Some(Reach::Listening(_)));
         let sign_in = match &reach {
             Some(Reach::SignIn(url)) => Some(url.clone()),
             _ => None,
         };
-        let mut pair = false;
+        let mut pair = None;
         section(ui, "Phone access", |ui| {
             setting(ui, true, |ui| label_with_note(ui, "Let your phone connect over Tailscale", "Leo has Tailscale built in; only your phone needs the Tailscale app. Anyone on your tailnet with the pairing link can read your chats, send messages and approve commands"), |ui| {
                 switch(ui, "Let your phone connect over Tailscale", &mut next.remote);
@@ -795,7 +798,12 @@ impl App {
             setting(ui, false, |ui| label_with_note(ui, "Status", &status), |ui| {
                 let button = ui.add_enabled(ready, egui::Button::new("Pair a phone")).on_hover_text("Signs out every phone paired so far");
                 self.hot.insert("phone-copy", button.rect);
-                pair = button.clicked();
+                if button.clicked() {
+                    pair = Some(false);
+                }
+                if https.is_some() && ui.add_enabled(ready, egui::Button::new("Pair without HTTPS")).on_hover_text("Plain http:// link, for when the https:// one will not open. No notifications with the page closed. Signs out every phone paired so far").clicked() {
+                    pair = Some(true);
+                }
                 if let Some(url) = &sign_in
                     && ui.button("Sign in to Tailscale").clicked()
                 {
@@ -828,8 +836,8 @@ impl App {
             ui.add_space(8.0);
             ui.add(egui::Label::new(RichText::new("Command approvals are set to Run freely, so agents rarely stop to ask. To approve from your phone, choose Ask first under Agents.").size(12.0).color(p().faint)).wrap());
         }
-        if pair && let Some(remote) = self.core.remote.get() {
-            match remote.new_link(&self.core) {
+        if let Some(plain) = pair && let Some(remote) = self.core.remote.get() {
+            match remote.new_link(&self.core, plain) {
                 Ok(link) => {
                     self.pairing = qrcode::QrCode::new(&link).ok();
                     ui.ctx().copy_text(link);
