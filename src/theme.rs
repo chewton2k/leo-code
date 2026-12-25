@@ -139,6 +139,11 @@ pub fn palette(light: bool) -> &'static Palette {
 }
 
 impl Palette {
+    /// The chosen option on a `tint` track: lighter than the track in both appearances.
+    pub fn pill(&self) -> Color32 {
+        if self.dark { self.soft() } else { self.raised }
+    }
+
     /// Ink at a low alpha, for pressed and selected fills.
     pub fn soft(&self) -> Color32 {
         let c = self.accent;
@@ -293,6 +298,8 @@ pub fn install(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Name("medium".into()), medium);
     ctx.set_fonts(fonts);
     egui_extras::install_image_loaders(ctx);
+    // A thread opens at its end, and each pass there measures rows the last one could only estimate.
+    ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
     apply(ctx, ctx.system_theme() == Some(egui::Theme::Light));
 }
 

@@ -216,6 +216,7 @@ impl App {
         }
         self.show_agents = false;
         self.show_settings = false;
+        self.opening = None;
         self.project = Some(project);
         self.thread = None;
         self.composing = false;

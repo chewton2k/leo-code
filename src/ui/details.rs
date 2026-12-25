@@ -150,6 +150,7 @@ impl App {
                 dir,
                 editors: self.side.editors.take(),
                 chart: self.side.chart,
+                load: self.side.load.take(),
                 fits: self.side.fits,
                 ..Side::default()
             };

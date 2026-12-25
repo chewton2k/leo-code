@@ -669,6 +669,26 @@ pub(super) struct PrForm {
     base_job: Option<Job<Option<String>>>,
 }
 
+/// Two buttons that fill the width between them: equal halves, unless a label needs more, or one under the other when both do not fit.
+/// Each comes as its label and the width of what stands before it.
+fn button_pair(ui: &mut Ui, buttons: [(&str, f32); 2]) -> [egui::Rect; 2] {
+    const HEIGHT: f32 = 28.0;
+    let gap = ui.spacing().item_spacing;
+    let pad = 2.0 * ui.spacing().button_padding.x;
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let [first, second] = buttons.map(|(label, lead)| ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE).size().x.ceil() + lead + pad);
+    let width = ui.available_width();
+    let half = (width - gap.x) / 2.0;
+    let stacked = first + second + gap.x > width;
+    let (area, _) = ui.allocate_exact_size(egui::vec2(width, if stacked { 2.0 * HEIGHT + gap.y } else { HEIGHT }), Sense::hover());
+    let slot = |x: f32, y: f32, width: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(width, HEIGHT));
+    if stacked {
+        return [slot(0.0, 0.0, width), slot(0.0, HEIGHT + gap.y, width)];
+    }
+    let left = half.max(first).min(width - gap.x - second);
+    [slot(0.0, 0.0, left), slot(left + gap.x, 0.0, width - gap.x - left)]
+}
+
 impl App {
     pub(super) fn save_editor_recovery(&mut self) {
         if let Err(error) = self.editor.persist_recovery(&self.core.store) {
@@ -981,7 +1001,7 @@ impl App {
                     egui::TextEdit::singleline(&mut self.editor.filter)
                         .hint_text("Filter files…")
                         .background_color(p().tint)
-                        .margin(Margin::symmetric(8, pad))
+                        .margin(Margin::symmetric(12, pad))
                         .desired_width((ui.available_width() - 28.0).max(80.0)),
                 );
                 let refresh = ui.add_enabled(self.editor.files_job.is_none(), egui::Button::new(ico(icon::ARROW_CLOCKWISE).color(p().muted)).frame(false));
@@ -1194,7 +1214,7 @@ impl App {
                             .id(find_id)
                             .hint_text("Find in file…")
                             .background_color(p().tint)
-                            .margin(Margin::symmetric(10, 6))
+                            .margin(Margin::symmetric(12, 6))
                             .desired_width((ui.available_width() - 120.0).clamp(80.0, 260.0)),
                     );
                     if self.editor.find_focus {
@@ -1720,62 +1740,74 @@ impl App {
         }
     }
 
+    /// The open views as one row of icons. The open one turns into its close button under the pointer.
     fn surface_bar(&mut self, ui: &mut Ui) {
-        ui.set_row_height(32.0);
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        const GAP: f32 = 2.0;
+        let surfaces = self.editor.opened.clone();
+        let cells = surfaces.len() + 1;
+        let width = ((ui.available_width() + GAP) / cells as f32 - GAP).clamp(24.0, 32.0);
+        let size = egui::vec2(width, 28.0);
+        let picked = egui::Id::new("panel-tab-picked");
         let mut close = None;
-        for surface in self.editor.opened.clone() {
-            let (name, glyph, hot) = surface.describe();
-            let selected = self.editor.tab == surface;
-            let attention = surface == RightTab::Code && self.editor.has_attention();
-            let label = if attention { format!("{name} •") } else { name.to_string() };
-            let text = RichText::new(label).font(medium(13.0)).color(if attention { p().danger } else if selected { p().text } else { p().muted });
-            let text = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
-            let (rect, chip) = ui.allocate_exact_size(egui::vec2(text.size().x + 46.0, 30.0), Sense::click());
-            chip.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
-            let slot = egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), egui::Vec2::splat(20.0));
-            // The close button takes the icon's place on hover, so tabs never change width under the pointer.
-            let x = ui.interact(slot, chip.id.with("close"), Sense::click());
-            x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {name}")));
-            let hovered = ui.rect_contains_pointer(rect) || x.has_focus();
-            let hover = ui.ctx().animate_bool(chip.id, hovered);
-            let painter = ui.painter();
-            painter.rect_filled(rect, 10, if selected { p().soft() } else { p().wash.gamma_multiply(hover) });
-            if hovered {
-                if x.hovered() {
-                    painter.rect_filled(slot, 6, p().soft());
+        egui::ScrollArea::horizontal().id_salt("panel-tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                for surface in surfaces {
+                    let (name, glyph, hot) = surface.describe();
+                    let selected = self.editor.tab == surface;
+                    let attention = surface == RightTab::Code && self.editor.has_attention();
+                    let (rect, tab) = ui.allocate_exact_size(size, Sense::click());
+                    // The click that opens a view leaves the pointer on its icon; a second one must not close it.
+                    let fresh = ui.data(|d| d.get_temp::<RightTab>(picked)) == Some(surface);
+                    if fresh && !tab.hovered() {
+                        ui.data_mut(|d| d.remove::<RightTab>(picked));
+                    }
+                    let closes = selected && !fresh && (tab.hovered() || tab.has_focus());
+                    let label = if closes { format!("Close {name}") } else { name.to_string() };
+                    tab.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &label));
+                    ui.painter().rect_filled(rect, 8, row_fill(ui, &tab, selected));
+                    if tab.has_focus() {
+                        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                    }
+                    let swap = ui.ctx().animate_bool_responsive(tab.id.with("closes"), closes);
+                    let ink = if attention { p().danger } else if selected { p().text } else { p().muted };
+                    for (glyph, size, ink) in [(glyph, 15.0, ink.gamma_multiply(1.0 - swap)), (icon::X, 13.0, p().text.gamma_multiply(swap))] {
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(size), ink);
+                    }
+                    self.hot.insert(hot, rect);
+                    if selected {
+                        self.hot.insert("tab-close", rect);
+                        if ui.data(|d| d.get_temp::<RightTab>(picked.with("shown"))) != Some(surface) {
+                            ui.data_mut(|d| d.insert_temp(picked.with("shown"), surface));
+                            tab.scroll_to_me(None);
+                        }
+                    }
+                    let tab = tab.on_hover_text(if attention { format!("{label}: a file has a save error or disk conflict") } else { label });
+                    if tab.middle_clicked() || tab.clicked() && closes {
+                        close = Some(surface);
+                    } else if tab.clicked() {
+                        ui.data_mut(|d| d.insert_temp(picked, surface));
+                        self.editor.tab = surface;
+                        self.shells.grab = surface == RightTab::Terminal;
+                    }
                 }
-                let color = if x.hovered() { p().text } else { p().muted };
-                painter.text(slot.center(), egui::Align2::CENTER_CENTER, icon::X, crate::theme::icon_font(12.0), color);
-            } else {
-                let color = if selected { p().text } else { p().muted };
-                painter.text(slot.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(14.0), color);
-            }
-            painter.galley(egui::pos2(rect.left() + 34.0, rect.center().y - text.size().y / 2.0), text, p().text);
-            self.hot.insert(hot, chip.rect);
-            if selected {
-                self.hot.insert("tab-close", x.rect);
-            }
-            let chip = if attention { chip.on_hover_text("A file has a save error or disk conflict") } else { chip };
-            if chip.clicked() {
-                self.editor.tab = surface;
-                self.shells.grab = surface == RightTab::Terminal;
-            }
-            if x.clicked() || chip.middle_clicked() || x.middle_clicked() {
-                close = Some(surface);
-            }
-        }
-        if self.editor.tab != RightTab::Launcher {
-            let add = ui.add(egui::Button::new(ico(icon::PLUS).color(p().muted)).frame(false));
-            add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Open another view"));
-            let add = add.on_hover_text("Open another view");
-            self.hot.insert("tab-new", add.rect);
-            if add.clicked() {
-                self.editor.tab = RightTab::Launcher;
-            }
-        }
+                let new = self.editor.tab == RightTab::Launcher;
+                let (rect, add) = ui.allocate_exact_size(size, Sense::click());
+                add.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, new, "Open another view"));
+                ui.painter().rect_filled(rect, 8, row_fill(ui, &add, new));
+                if add.has_focus() {
+                    ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                }
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon::PLUS, crate::theme::icon_font(15.0), if new { p().text } else { p().muted });
+                self.hot.insert("tab-new", rect);
+                if add.on_hover_text("Open another view").clicked() {
+                    self.editor.tab = RightTab::Launcher;
+                }
+            });
+        });
         if let Some(surface) = close {
             self.close_surface(surface);
+            ui.data_mut(|d| d.insert_temp(picked, self.editor.tab));
         }
     }
 
@@ -1828,39 +1860,25 @@ impl App {
         }
         let folders: BTreeSet<&str> = files.iter().chain(staged).map(|f| folder(&f.path)).filter(|dir| !dir.is_empty()).collect();
         Frame::new().inner_margin(Margin { left: 16, right: 20, top: 10, bottom: 10 }).show(ui, |ui| {
-            let stacked = ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
                 if self.editor.expanded && self.sidebar_hidden {
-                    let lead = (sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0);
-                    ui.allocate_ui_with_layout(egui::vec2(lead + 24.0, 32.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.add_space(lead);
-                        self.sidebar_toggle(ui);
-                    });
+                    ui.add_space((sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0));
+                    self.sidebar_toggle(ui);
                 }
                 let covered = super::thread::under_toggles(ui);
-                let covered = if covered > 0.0 { covered + 8.0 } else { 0.0 };
-                let buttons = covered + match self.editor.tab {
-                    RightTab::SideChat => 0.0,
-                    RightTab::Changes => 104.0,
-                    _ => 36.0,
-                };
-                let name = self.editor.tab.describe().0;
-                let pill = ui.painter().layout_no_wrap(name.to_string(), medium(13.0), p().text).size().x + 72.0;
-                let stacked = ui.available_width() - buttons < pill;
-                let width = ui.available_width() - if stacked { covered } else { buttons };
-                let bar = egui::vec2(width.max(80.0), 32.0);
-                ui.allocate_ui_with_layout(bar, Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| self.surface_bar(ui));
-                if !stacked {
-                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if covered > 0.0 {
                         ui.add_space(covered);
-                        self.header_buttons(ui, &folders, store);
-                    });
-                }
-                stacked
-            });
-            if stacked.inner {
-                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center), |ui| {
+                    }
                     self.header_buttons(ui, &folders, store);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let title = if self.editor.tab == RightTab::Launcher { "New view" } else { self.editor.tab.describe().0 };
+                        ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate());
+                    });
                 });
+            });
+            if !self.editor.opened.is_empty() {
+                self.surface_bar(ui);
             }
         });
         if self.editor.tab == RightTab::Changes && matches!(changes, Some(Ok(_))) {
@@ -2532,7 +2550,7 @@ impl App {
                         }
                     }
                 }
-                ui.horizontal_wrapped(|ui| {
+                {
                     let idle = self.git_job.is_none() && !self.review.busy() && !self.review.outdated && self.git_project.is_some();
                     let pending = self.git_job.as_ref().filter(|(_, owner, ..)| *owner == store).map(|(_, _, msg, _)| msg.is_some());
                     let committing = pending == Some(true);
@@ -2544,7 +2562,12 @@ impl App {
                         format!("Commit {} file{}", committable.len(), if committable.len() == 1 { "" } else { "s" })
                     };
                     let nothing = staged == 0 && committable.is_empty();
-                    let commit = ui.add_enabled(idle && !nothing && !self.commit_msg.trim().is_empty(), primary_button(&label))
+                    let create = if pending == Some(false) && !self.bringing { "Creating PR…" } else { "Create PR" };
+                    let [commit_slot, pr_slot] = button_pair(ui, [(&label, 0.0), (create, 15.0 + ui.spacing().icon_spacing)]);
+                    let fill = |ui: &mut Ui, slot: egui::Rect, enabled: bool, button: egui::Button<'_>| {
+                        ui.new_child(egui::UiBuilder::new().max_rect(slot)).add_enabled(enabled, button.truncate().min_size(slot.size()))
+                    };
+                    let commit = fill(ui, commit_slot, idle && !nothing && !self.commit_msg.trim().is_empty(), primary_button(&label))
                         .on_hover_text(if staged > 0 {
                             format!("Commits only what is staged: {staged} file{}", if staged == 1 { "" } else { "s" })
                         } else {
@@ -2562,10 +2585,9 @@ impl App {
                         let index = (staged > 0).then(|| (view.root.clone(), view.index.clone()));
                         self.start_git_action(ui.ctx(), Some(self.commit_msg.clone()), committable.to_vec(), index);
                     }
-                    let label = if pending == Some(false) && !self.bringing { "Creating PR…" } else { "Create PR" };
-                    let pr = egui::Button::new((ico(icon::GITHUB_LOGO).color(p().link), label));
+                    let pr = egui::Button::new((ico(icon::GITHUB_LOGO).color(p().link), create));
                     let open = self.branch_pr().filter(|pr| pr.state == "OPEN");
-                    let pr = ui.add_enabled(idle && open.is_none(), pr);
+                    let pr = fill(ui, pr_slot, idle && open.is_none(), pr);
                     let pr = pr.on_disabled_hover_text(open.map_or("Waiting for Git".into(), |pr| format!("Pull request #{} is open", pr.number)));
                     self.hot.insert("create-pr", pr.rect);
                     if pr.clicked()
@@ -2575,7 +2597,7 @@ impl App {
                         self.pr_forms.insert(store, PrForm { base_job, ..Default::default() });
                         self.start_draft(ui.ctx(), store, None);
                     }
-                });
+                }
                 self.bring_controls(ui, store);
                 let label = format!("Review with {}", other.short_label());
                 let review = ui.add_enabled(
@@ -3306,5 +3328,61 @@ mod tests {
         repaint.recv_timeout(Duration::from_secs(2)).unwrap();
         let worker = slot.lock().unwrap().take().unwrap();
         assert_ne!(worker, std::thread::current().id());
+    }
+
+    #[test]
+    fn commit_and_create_pr_fill_the_column_at_every_width() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            for width in [150.0, 220.0, 292.0, 460.0, 900.0] {
+                for (first, second) in [("Commit", "Create PR"), ("Commit 1,204 files", "Create PR"), ("Stage and commit 3 files", "View PR #1024")] {
+                    ui.allocate_ui_with_layout(egui::vec2(width, 80.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(width);
+                        let column = ui.max_rect().x_range();
+                        let [a, b] = button_pair(ui, [(first, 0.0), (second, 20.0)]);
+                        assert_eq!((a.left(), b.right()), (column.min, column.max), "{width} {first}");
+                        if a.top() == b.top() {
+                            assert_eq!(b.left() - a.right(), ui.spacing().item_spacing.x, "{width} {first}");
+                        } else {
+                            assert_eq!((a.right(), b.left()), (column.max, column.min), "{width} {first}");
+                        }
+                    });
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_double_click_closes_only_one_panel_tab() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.editor.opened = vec![RightTab::Usage, RightTab::Pulls, RightTab::Agents];
+        app.editor.tab = RightTab::Usage;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.03;
+            let input = egui::RawInput { time: Some(time), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.surface_bar(ui));
+            out.textures_delta.clear();
+        };
+        frame(&mut app, vec![]);
+        let at = app.hot["tab-close"].center();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        for _ in 0..2 {
+            frame(&mut app, vec![press(true)]);
+            frame(&mut app, vec![press(false)]);
+        }
+        assert!(app.editor.opened == [RightTab::Pulls, RightTab::Agents] && app.editor.tab == RightTab::Pulls);
+        frame(&mut app, vec![egui::Event::PointerMoved(at + egui::vec2(0.0, 200.0))]);
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, vec![press(true)]);
+        frame(&mut app, vec![press(false)]);
+        assert!(app.editor.opened == [RightTab::Agents], "coming back to it closes it");
     }
 }
