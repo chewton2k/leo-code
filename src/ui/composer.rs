@@ -1612,6 +1612,26 @@ mod tests {
     }
 
     #[test]
+    fn a_new_default_model_does_not_replace_a_project_override() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = Core::new(store, || {});
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let model = Some((Provider::Claude, "claude-haiku-5-5".to_string(), "low".to_string()));
+        core.set_project_overrides(&project, Overrides { model, ..Default::default() });
+        let mut app = App::new(core, lock, Default::default());
+        app.project = Some(project);
+        app.sync_draft();
+        app.core.update(|st| st.settings.model = "claude-sonnet-5-6".into());
+        app.follow_default();
+        app.sync_draft();
+        assert_eq!(app.model, "claude-haiku-5-5");
+        app.unseed();
+        assert_eq!(app.model, "claude-sonnet-5-6");
+    }
+
+    #[test]
     fn a_question_is_answered_from_the_composer_and_keeps_the_draft() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
