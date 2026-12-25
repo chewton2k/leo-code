@@ -484,7 +484,8 @@ impl App {
                     });
                 } else {
                     ui.horizontal_wrapped(|ui| chips(self, ui));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.schedule_actions(ui, found));
+                    let line = egui::vec2(ui.available_width(), 32.0);
+                    ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| self.schedule_actions(ui, found));
                 }
             });
         });
