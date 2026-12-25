@@ -398,9 +398,10 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     let codex_id = match &t.session {
         Some(sid) => {
             params["threadId"] = json!(sid);
-            let method = if live.is_some() { "thread/fork" } else { "thread/resume" };
+            let fork = live.is_some() || t.on_borrowed_session();
+            let method = if fork { "thread/fork" } else { "thread/resume" };
             match request_thread(core, &srv, method, params.clone()) {
-                Ok(r) if live.is_some() => {
+                Ok(r) if fork => {
                     srv.loaded.lock().unwrap().remove(sid);
                     r["thread"]["id"].as_str().map(str::to_string).ok_or("Codex did not return a thread id")?
                 }
@@ -2057,6 +2058,7 @@ mod tests {
             tier: None,
             status: Status::Idle,
             session: None,
+            imported: None,
             depth: 1,
             final_text: None,
             last_turn_stopped: false,

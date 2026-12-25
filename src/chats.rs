@@ -1,0 +1,521 @@
+use crate::state::{Item, Kind, Provider};
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+const LINE: u64 = 4 << 20;
+const HEAD: u64 = 1 << 20;
+const BYTES: u64 = 48 << 20;
+const KEPT: usize = 200;
+const TEXT: usize = 20_000;
+const LISTED: usize = 200;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chat {
+    pub provider: Provider,
+    pub session: String,
+    pub path: PathBuf,
+    pub cwd: String,
+    pub title: String,
+    pub model: String,
+    pub messages: usize,
+    pub partial: bool,
+    pub at: i64,
+}
+
+#[derive(Default)]
+pub struct Found {
+    pub chats: Vec<Chat>,
+    pub unreadable: usize,
+}
+
+pub struct Homes {
+    pub claude: PathBuf,
+    pub codex: PathBuf,
+}
+
+impl Homes {
+    pub fn from_env() -> Self {
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let at = |name: &str, folder: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map_or_else(|| home.join(folder), PathBuf::from);
+        Self { claude: at("CLAUDE_CONFIG_DIR", ".claude"), codex: at("CODEX_HOME", ".codex") }
+    }
+}
+
+#[derive(Default)]
+struct Log {
+    said: VecDeque<(Kind, String)>,
+    count: usize,
+    first: String,
+}
+
+impl Log {
+    fn say(&mut self, kind: Kind, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if self.first.is_empty() && kind == Kind::User {
+            self.first = one_line(text);
+        }
+        self.count += 1;
+        self.said.push_back((kind, text.chars().take(TEXT).collect()));
+        if self.said.len() > KEPT {
+            self.said.pop_front();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Transcript {
+    cwd: String,
+    first_cwd: String,
+    model: String,
+    custom: String,
+    generated: String,
+    log: Log,
+    older: Log,
+    parsed: bool,
+    partial: bool,
+}
+
+impl Transcript {
+    fn claude(&mut self, line: &Value, folder: &str) {
+        let flag = |name: &str| line[name].as_bool() == Some(true);
+        match line["type"].as_str() {
+            Some("custom-title") => self.custom = one_line(line["customTitle"].as_str().unwrap_or_default()),
+            Some("ai-title") => self.generated = one_line(line["aiTitle"].as_str().unwrap_or_default()),
+            Some("summary") => self.generated = one_line(line["summary"].as_str().unwrap_or_default()),
+            Some(role @ ("user" | "assistant")) if !flag("isSidechain") && !flag("isMeta") && !flag("isCompactSummary") => {
+                if self.cwd.is_empty()
+                    && let Some(cwd) = line["cwd"].as_str()
+                {
+                    let slug: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+                    if slug == folder {
+                        self.cwd = cwd.into();
+                    } else if self.first_cwd.is_empty() {
+                        self.first_cwd = cwd.into();
+                    }
+                }
+                let message = &line["message"];
+                let text = text_of(&message["content"], "text");
+                if role == "user" {
+                    const INJECTED: [&str; 6] = ["<command-", "<local-command", "<task-notification", "<bash-", "<system-reminder", "[Request interrupted"];
+                    if !INJECTED.iter().any(|tag| text.starts_with(tag)) {
+                        self.log.say(Kind::User, &text);
+                    }
+                } else if message["model"].as_str() != Some("<synthetic>") {
+                    if let Some(model) = message["model"].as_str() {
+                        self.model = model.into();
+                    }
+                    self.log.say(Kind::Assistant, &text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn codex(&mut self, line: &Value) {
+        let payload = &line["payload"];
+        match (line["type"].as_str(), payload["type"].as_str()) {
+            (Some("turn_context"), _) => {
+                if let Some(model) = payload["model"].as_str() {
+                    self.model = model.into();
+                }
+            }
+            (Some("event_msg"), Some("item_completed")) => {
+                let item = &payload["item"];
+                match item["type"].as_str() {
+                    Some("UserMessage") => self.log.say(Kind::User, &text_of(&item["content"], "text")),
+                    Some("AgentMessage") => self.log.say(Kind::Assistant, &text_of(&item["content"], "Text")),
+                    _ => {}
+                }
+            }
+            (Some("event_msg"), Some("user_message")) => self.older.say(Kind::User, payload["message"].as_str().unwrap_or_default()),
+            (Some("event_msg"), Some("agent_message")) => self.older.say(Kind::Assistant, payload["message"].as_str().unwrap_or_default()),
+            _ => {}
+        }
+    }
+
+    fn said(&mut self) -> &mut Log {
+        if self.log.count == 0 { &mut self.older } else { &mut self.log }
+    }
+}
+
+fn text_of(content: &Value, kind: &str) -> String {
+    match content {
+        Value::String(text) => text.trim().to_owned(),
+        Value::Array(parts) => {
+            let text: Vec<&str> = parts.iter().filter(|part| part["type"] == kind).filter_map(|part| part["text"].as_str()).collect();
+            text.join("\n\n").trim().to_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+fn one_line(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    line.chars().filter(|c| !c.is_control()).take(80).collect()
+}
+
+fn each_line(mut from: impl BufRead, mut budget: u64, mut each: impl FnMut(&[u8]) -> bool) -> std::io::Result<bool> {
+    let mut line = Vec::new();
+    while budget > 0 {
+        line.clear();
+        let read = (&mut from).take(LINE).read_until(b'\n', &mut line)? as u64;
+        if read == 0 {
+            return Ok(true);
+        }
+        budget = budget.saturating_sub(read);
+        if read == LINE && line.last() != Some(&b'\n') {
+            budget = budget.saturating_sub(from.skip_until(b'\n')? as u64);
+        } else if !each(&line) {
+            return Ok(true);
+        }
+    }
+    Ok(from.fill_buf()?.is_empty())
+}
+
+struct Unzip(Child);
+
+impl Drop for Unzip {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn open(path: &Path) -> Option<(Box<dyn BufRead>, Option<Unzip>)> {
+    if !path.metadata().ok()?.is_file() {
+        return None;
+    }
+    if path.extension().is_none_or(|ext| ext != "zst") {
+        return Some((Box::new(BufReader::new(File::open(path).ok()?)), None));
+    }
+    let zstd = crate::env::resolve("zstd", "")?;
+    let mut child = Command::new(zstd).args(["-dcq", "--"]).arg(path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let out = child.stdout.take()?;
+    Some((Box::new(BufReader::new(out)), Some(Unzip(child))))
+}
+
+fn read(path: &Path, provider: Provider) -> Option<Transcript> {
+    let folder = path.parent().and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut found = Transcript::default();
+    let mut take = |line: &[u8]| {
+        if let Ok(value) = serde_json::from_slice::<Value>(line)
+            && value.is_object()
+        {
+            found.parsed = true;
+            match provider {
+                Provider::Claude => found.claude(&value, &folder),
+                _ => found.codex(&value),
+            }
+        }
+        true
+    };
+    let (mut lines, _unzip) = open(path)?;
+    let size = path.metadata().ok()?.len();
+    let whole = if size > BYTES && _unzip.is_none() {
+        each_line(&mut lines, HEAD, &mut take).ok()?;
+        let mut file = File::open(path).ok()?;
+        file.seek(SeekFrom::Start(size - BYTES)).ok()?;
+        let mut tail = BufReader::new(file);
+        tail.skip_until(b'\n').ok()?;
+        each_line(tail, BYTES, &mut take).ok()?;
+        false
+    } else {
+        each_line(&mut lines, BYTES, &mut take).ok()?
+    };
+    found.partial = !whole;
+    if found.cwd.is_empty() {
+        found.cwd = std::mem::take(&mut found.first_cwd);
+    }
+    Some(found)
+}
+
+fn head(path: &Path, mut want: impl FnMut(&Value) -> bool) -> Option<bool> {
+    let (lines, _unzip) = open(path)?;
+    let mut parsed = false;
+    let mut left = 200;
+    each_line(lines, HEAD, |line| {
+        left -= 1;
+        let value = serde_json::from_slice::<Value>(line).ok().filter(Value::is_object);
+        parsed |= value.is_some();
+        !value.is_some_and(|value| want(&value)) && left > 0
+    })
+    .ok()?;
+    Some(parsed)
+}
+
+fn modified(path: &Path) -> i64 {
+    let time = path.metadata().and_then(|meta| meta.modified()).ok();
+    time.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |age| age.as_secs() as i64)
+}
+
+fn entries(dir: &Path) -> impl Iterator<Item = (PathBuf, std::fs::FileType)> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|entry| Some((entry.path(), entry.file_type().ok()?)))
+}
+
+struct Candidate {
+    provider: Provider,
+    session: String,
+    path: PathBuf,
+    cwd: String,
+    at: i64,
+}
+
+fn claude_candidates(home: &Path, unreadable: &mut usize) -> Vec<Candidate> {
+    let mut found = vec![];
+    for (folder, kind) in entries(&home.join("projects")) {
+        if !kind.is_dir() {
+            continue;
+        }
+        for (path, _) in entries(&folder) {
+            let Some(session) = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(".jsonl")) else { continue };
+            if uuid::Uuid::parse_str(session).is_err() {
+                continue;
+            }
+            let session = session.to_owned();
+            let mut terminal = false;
+            let parsed = head(&path, |line| match line["entrypoint"].as_str() {
+                Some(entrypoint) => {
+                    terminal = entrypoint == "cli";
+                    true
+                }
+                None => false,
+            });
+            if terminal {
+                found.push(Candidate { provider: Provider::Claude, session, at: modified(&path), path, cwd: String::new() });
+            } else if parsed != Some(true) && path.metadata().is_ok_and(|meta| meta.len() > 0) {
+                *unreadable += 1;
+            }
+        }
+    }
+    found
+}
+
+fn rollouts(dir: &Path, depth: usize, into: &mut Vec<PathBuf>) {
+    for (path, kind) in entries(dir) {
+        if kind.is_dir() && depth < 4 {
+            rollouts(&path, depth + 1, into);
+        } else if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("rollout-") && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))) {
+            into.push(path);
+        }
+    }
+}
+
+fn codex_candidates(home: &Path, unreadable: &mut usize) -> Vec<Candidate> {
+    let mut paths = vec![];
+    rollouts(&home.join("sessions"), 0, &mut paths);
+    let mut found: HashMap<String, Candidate> = HashMap::new();
+    for path in paths {
+        let mut meta = Value::Null;
+        head(&path, |line| {
+            if line["type"] == "session_meta" {
+                meta = line["payload"].clone();
+            }
+            true
+        });
+        let session = meta["id"].as_str().filter(|id| uuid::Uuid::parse_str(id).is_ok());
+        let (Some(session), Some(cwd)) = (session, meta["cwd"].as_str()) else {
+            *unreadable += 1;
+            continue;
+        };
+        let terminal = matches!(meta["originator"].as_str(), Some("codex-tui" | "codex_cli_rs"))
+            && matches!(meta["thread_source"].as_str(), None | Some("user"))
+            && meta["source"].is_string()
+            && meta["parent_thread_id"].is_null();
+        let plain = path.extension().is_some_and(|ext| ext == "jsonl");
+        if terminal && (plain || !found.contains_key(session)) {
+            found.insert(session.to_owned(), Candidate { provider: Provider::Codex, session: session.to_owned(), at: modified(&path), cwd: cwd.to_owned(), path });
+        }
+    }
+    found.into_values().collect()
+}
+
+fn codex_titles(home: &Path) -> HashMap<String, String> {
+    let mut titles = HashMap::new();
+    if let Some((lines, _)) = open(&home.join("session_index.jsonl")) {
+        let _ = each_line(lines, BYTES, |line| {
+            if let Ok(value) = serde_json::from_slice::<Value>(line)
+                && let (Some(id), Some(name)) = (value["id"].as_str(), value["thread_name"].as_str())
+            {
+                titles.insert(id.to_owned(), one_line(name));
+            }
+            true
+        });
+    }
+    titles
+}
+
+pub fn find(homes: &Homes, skip: &[PathBuf]) -> Found {
+    let mut unreadable = 0;
+    let mut candidates = claude_candidates(&homes.claude, &mut unreadable);
+    candidates.extend(codex_candidates(&homes.codex, &mut unreadable));
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.at));
+    let titles = codex_titles(&homes.codex);
+    let mut chats = vec![];
+    for candidate in candidates {
+        if chats.len() == LISTED {
+            break;
+        }
+        let Some(mut transcript) = read(&candidate.path, candidate.provider).filter(|found| found.parsed) else {
+            unreadable += 1;
+            continue;
+        };
+        let cwd = if candidate.cwd.is_empty() { std::mem::take(&mut transcript.cwd) } else { candidate.cwd };
+        let messages = transcript.said().count;
+        let folder = Path::new(&cwd);
+        if messages == 0 || !folder.is_absolute() || skip.iter().any(|skipped| folder.starts_with(skipped)) {
+            continue;
+        }
+        let first = std::mem::take(&mut transcript.said().first);
+        let title = [transcript.custom, transcript.generated, titles.get(&candidate.session).cloned().unwrap_or_default(), first]
+            .into_iter()
+            .find(|title| !title.is_empty())
+            .unwrap_or_else(|| "Terminal chat".into());
+        let named = !transcript.model.is_empty() && transcript.model.len() <= 80 && transcript.model.chars().all(|c| c.is_ascii_alphanumeric() || "-._[]".contains(c));
+        chats.push(Chat {
+            provider: candidate.provider,
+            session: candidate.session,
+            path: candidate.path,
+            cwd,
+            title,
+            model: if named { transcript.model } else { "default".into() },
+            messages,
+            partial: transcript.partial,
+            at: candidate.at,
+        });
+    }
+    Found { chats, unreadable }
+}
+
+pub fn history(chat: &Chat) -> Option<Vec<Item>> {
+    let mut transcript = read(&chat.path, chat.provider).filter(|found| found.parsed)?;
+    let partial = transcript.partial;
+    let log = transcript.said();
+    let mut items = vec![];
+    if partial || log.count > log.said.len() {
+        items.push(Item::new(Kind::Notice, "Earlier messages of this terminal chat are not shown here. The agent still has them."));
+    }
+    items.extend(std::mem::take(&mut log.said).into_iter().map(|(kind, text)| Item::new(kind, text)));
+    Some(items)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::core::tests::TestDir;
+    use serde_json::json;
+
+    pub(crate) const CLAUDE: &str = "11111111-1111-4111-8111-111111111111";
+    pub(crate) const CODEX: &str = "22222222-2222-4222-8222-222222222222";
+
+    pub(crate) fn write(path: &Path, lines: &[Value]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn slug(path: &str) -> String {
+        path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+    }
+
+    pub(crate) fn homes(dir: &TestDir) -> Homes {
+        Homes { claude: dir.0.join("claude"), codex: dir.0.join("codex") }
+    }
+
+    pub(crate) fn claude_chat(dir: &TestDir, id: &str, cwd: &str, entrypoint: &str) -> PathBuf {
+        let user = |content: Value, extra: Value| {
+            let mut line = json!({"type": "user", "entrypoint": entrypoint, "cwd": cwd, "message": {"role": "user", "content": content}});
+            line.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            line
+        };
+        let path = dir.0.join("claude/projects").join(slug(cwd)).join(format!("{id}.jsonl"));
+        write(&path, &[
+            json!({"type": "custom-title", "customTitle": "Move the made-up billing"}),
+            user(json!("<command-name>/clear</command-name>"), json!({})),
+            user(json!("hidden"), json!({"isMeta": true})),
+            user(json!("Please move billing"), json!({})),
+            json!({"type": "assistant", "cwd": cwd, "message": {"model": "claude-opus-5-6", "content": [{"type": "thinking", "thinking": "private"}]}}),
+            json!({"type": "assistant", "cwd": format!("{cwd}/sub"), "message": {"model": "claude-opus-5-6", "content": [{"type": "text", "text": "Moved."}]}}),
+            user(json!([{"type": "tool_result", "content": "output"}]), json!({})),
+            json!({"type": "assistant", "isSidechain": true, "message": {"content": [{"type": "text", "text": "helper"}]}}),
+        ]);
+        path
+    }
+
+    fn codex_chat(dir: &TestDir, id: &str, cwd: &str, originator: &str, source: Value) -> PathBuf {
+        let path = dir.0.join("codex/sessions/2026/01/02").join(format!("rollout-2026-01-02T00-00-00-{id}.jsonl"));
+        let said = |kind: &str, part: &str, text: &str| json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": kind, "content": [{"type": part, "text": text}]}}});
+        write(&path, &[
+            json!({"type": "session_meta", "payload": {"id": id, "cwd": cwd, "originator": originator, "source": source}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>"}]}}),
+            json!({"type": "turn_context", "payload": {"model": "gpt-made-up"}}),
+            said("UserMessage", "text", "Clean up the flags\nall of them"),
+            said("AgentMessage", "Text", "Done."),
+        ]);
+        path
+    }
+
+    #[test]
+    fn terminal_chats_are_found_with_their_folder_title_and_messages() {
+        let dir = TestDir::new();
+        claude_chat(&dir, CLAUDE, "/work/orbit", "cli");
+        claude_chat(&dir, "33333333-3333-4333-8333-333333333333", "/work/orbit", "sdk-cli");
+        codex_chat(&dir, CODEX, "/work/orbit", "codex-tui", json!("cli"));
+        codex_chat(&dir, "44444444-4444-4444-8444-444444444444", "/work/orbit", "codex_exec", json!("exec"));
+        codex_chat(&dir, "55555555-5555-4555-8555-555555555555", "/work/orbit", "codex-tui", json!({"subagent": {}}));
+
+        let found = find(&homes(&dir), &[]);
+        assert_eq!(found.unreadable, 0);
+        let mut chats = found.chats;
+        chats.sort_by_key(|chat| chat.session.clone());
+        let seen: Vec<_> = chats.iter().map(|c| (c.provider, c.session.as_str(), c.cwd.as_str(), c.title.as_str(), c.model.as_str(), c.messages)).collect();
+        assert_eq!(seen, [
+            (Provider::Claude, CLAUDE, "/work/orbit", "Move the made-up billing", "claude-opus-5-6", 2),
+            (Provider::Codex, CODEX, "/work/orbit", "Clean up the flags", "gpt-made-up", 2),
+        ]);
+        let items = history(&chats[0]).unwrap();
+        let said: Vec<_> = items.iter().map(|item| (item.kind.clone(), item.text.as_str())).collect();
+        assert_eq!(said, [(Kind::User, "Please move billing"), (Kind::Assistant, "Moved.")]);
+        assert!(find(&homes(&dir), &[PathBuf::from("/work")]).chats.is_empty());
+    }
+
+    #[test]
+    fn broken_and_oversized_files_are_counted_or_skipped_and_never_changed() {
+        let dir = TestDir::new();
+        let path = claude_chat(&dir, CLAUDE, "/work/orbit", "cli");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{not json\n\xff\xfe\n");
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"message\":{\"content\":\"");
+        bytes.resize(bytes.len() + LINE as usize, b'a');
+        bytes.extend_from_slice(b"\"}}\n{\"type\":\"user\",\"message\":{\"content\":\"after the huge line\"}}\n{\"type\":");
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(path.with_file_name("66666666-6666-4666-8666-666666666666.jsonl"), b"\0\0\0garbage").unwrap();
+        std::fs::write(path.with_file_name("77777777-7777-4777-8777-777777777777.jsonl"), b"").unwrap();
+
+        let found = find(&homes(&dir), &[]);
+        assert_eq!((found.chats.len(), found.unreadable), (1, 1));
+        assert_eq!(found.chats[0].messages, 3);
+        assert_eq!(history(&found.chats[0]).unwrap().last().unwrap().text, "after the huge line");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_long_chat_keeps_the_latest_messages_and_says_so() {
+        let dir = TestDir::new();
+        let path = dir.0.join("claude/projects/-work").join(format!("{CLAUDE}.jsonl"));
+        let lines: Vec<Value> = (0..KEPT + 5)
+            .map(|n| json!({"type": "user", "entrypoint": "cli", "cwd": "/work", "message": {"content": format!("message {n}")}}))
+            .collect();
+        write(&path, &lines);
+        let found = find(&homes(&dir), &[]);
+        assert_eq!((found.chats[0].messages, found.chats[0].title.as_str()), (KEPT + 5, "message 0"));
+        let items = history(&found.chats[0]).unwrap();
+        assert_eq!((items.len(), items[0].kind.clone(), items[1].text.as_str()), (KEPT + 1, Kind::Notice, "message 5"));
+    }
+}

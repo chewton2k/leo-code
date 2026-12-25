@@ -100,7 +100,7 @@ fn by_day(past: &[Past], today: i64) -> Vec<Entry> {
     entries
 }
 
-fn age(now: i64, then: i64) -> String {
+pub(super) fn age(now: i64, then: i64) -> String {
     let seconds = (now - then).max(0);
     match seconds {
         _ if then <= 0 => String::new(),

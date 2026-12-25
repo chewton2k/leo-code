@@ -143,6 +143,9 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if let Some(s) = &t.session {
         a.extend(["--resume".into(), s.clone()]);
     }
+    if t.on_borrowed_session() {
+        a.push("--fork-session".into());
+    }
     if let Some(path) = mcp_config {
         a.extend(["--mcp-config".into(), path.to_string_lossy().into_owned()]);
     }
@@ -1577,6 +1580,7 @@ mod tests {
             tier: None,
             status: Status::Idle,
             session: Some("s".into()),
+            imported: None,
             depth: 1,
             final_text: None,
             last_turn_stopped: false,
@@ -1621,6 +1625,9 @@ mod tests {
         let a = args(&worker(), &Settings::default(), None, None, &[], true);
         assert!(!a.contains(&"--mcp-config".to_string()));
         assert!(a.windows(2).any(|w| w == ["--resume", "s"]));
+        assert!(!a.contains(&"--fork-session".to_string()));
+        let borrowed = Thread { imported: Some("s".into()), ..worker() };
+        assert!(args(&borrowed, &Settings::default(), None, None, &[], true).contains(&"--fork-session".to_string()));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
         assert!(a.windows(2).any(|w| w == ["--effort", "medium"]));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
