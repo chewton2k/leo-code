@@ -721,6 +721,7 @@ impl App {
     }
 
     fn clear_draft(&mut self) {
+        self.preview.stop_pointing();
         self.draft.clear();
         self.pastes.clear();
     }
