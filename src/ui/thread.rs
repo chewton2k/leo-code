@@ -735,7 +735,7 @@ impl App {
                     }
                     if !history && !finished.is_empty() {
                         let resp = row(ui, "Previous agents", false, 0.0, |ui| {
-                            ui.label(ico(icon::PAW_PRINT).color(p().muted));
+                            ui.label(ico(icon::ROBOT).color(p().muted));
                             ui.label(RichText::new("Previous agents").color(p().text));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(ico(icon::CARET_RIGHT).color(p().muted));

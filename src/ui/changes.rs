@@ -123,7 +123,7 @@ impl RightTab {
             Self::Code => ("Files", icon::FILE_CODE, "tab-code"),
             Self::Terminal => ("Terminal", icon::TERMINAL_WINDOW, "tab-terminal"),
             Self::Preview => ("Preview", icon::GLOBE, "tab-preview"),
-            Self::Agents => ("Agents", icon::PAW_PRINT, "tab-agents"),
+            Self::Agents => ("Agents", icon::ROBOT, "tab-agents"),
             Self::Pulls => ("Pull requests", icon::GIT_PULL_REQUEST, "tab-pulls"),
             Self::Usage => ("Usage", icon::CHART_BAR, "tab-usage"),
             Self::SideChat => ("Side chat", icon::CHAT_CIRCLE_TEXT, "tab-side-chat"),

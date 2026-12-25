@@ -429,7 +429,7 @@ impl App {
                     draw_agent(ui, agent);
                 }
                 if !finished.is_empty() || failed > 0 {
-                    let toggle = line(ui, "Previous agents", icon::PAW_PRINT, p().muted, |ui| {
+                    let toggle = line(ui, "Previous agents", icon::ROBOT, p().muted, |ui| {
                         name(ui, "Previous agents");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             caret(ui, show_previous);
