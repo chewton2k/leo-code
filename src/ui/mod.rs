@@ -21,6 +21,7 @@ mod composer;
 mod details;
 mod diff;
 mod history;
+pub(crate) use history::past_matches;
 mod schedules;
 mod keys;
 mod import;

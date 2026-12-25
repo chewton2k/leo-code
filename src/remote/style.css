@@ -2644,7 +2644,8 @@ pre code {
   pointer-events: none;
 }
 
-#picker-search {
+#picker-search,
+.search-box {
   width: 100%;
   min-height: 46px;
   padding: 10px 14px 10px 42px;
@@ -2654,8 +2655,110 @@ pre code {
   font-size: 16px;
 }
 
-#picker-search:focus {
+#picker-search:focus,
+.search-box:focus {
   border-color: var(--agent);
+}
+
+.view-switch,
+.history-shelves {
+  margin-bottom: 12px;
+}
+
+.view-switch .segment,
+.history-shelves .segment {
+  min-height: 40px;
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.history .picker-search-wrap {
+  margin: 0 0 12px;
+  padding: 0;
+}
+
+.row-trailing.is-stacked {
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+}
+
+.row-trailing.is-stacked .row-status {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.row-outcome {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.row-outcome[data-group="finished"] {
+  color: var(--good);
+}
+
+.row-outcome[data-group="failed"] {
+  color: var(--bad);
+}
+
+.row-outcome[data-group="stopping"],
+.row-outcome[data-group="cancelled"] {
+  color: var(--warn);
+}
+
+.state-card.is-plain {
+  background: none;
+  border: 0;
+  box-shadow: none;
+}
+
+.plain-action {
+  min-height: 44px;
+  margin-top: 6px;
+  padding: 0 20px;
+  background: var(--tint);
+  border-radius: 12px;
+}
+
+.readonly-bar {
+  position: fixed;
+  left: max(16px, env(safe-area-inset-left));
+  right: max(16px, env(safe-area-inset-right));
+  bottom: calc(12px + env(safe-area-inset-bottom));
+  z-index: 15;
+  max-width: 656px;
+  margin: 0 auto;
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 68px;
+  padding: 10px 10px 10px 20px;
+  color: var(--muted);
+  font-size: 15px;
+  background: var(--raised);
+  border: 1px solid var(--card-line);
+  border-radius: 999px;
+  box-shadow: 0 4px 18px var(--shadow);
+}
+
+.readonly-bar.is-visible {
+  display: flex;
+}
+
+.readonly-bar button {
+  flex: none;
+  min-height: 46px;
+  padding: 0 22px;
+  background: var(--agent);
+  color: var(--ground);
+  font-weight: 600;
+  border-radius: 999px;
 }
 
 /* Reduced motion */

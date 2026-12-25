@@ -41,6 +41,7 @@ const WAIT: Duration = Duration::from_millis(500);
 const HELPER: &str = "leo-tailnet";
 const PREFACE_CAP: usize = 128;
 const FOLDER_CAP: usize = 500;
+const HISTORY_CAP: usize = 100;
 const NAME_CAP: usize = 100;
 const RESTART_AFTER: Duration = Duration::from_secs(30);
 const SKY_SIZE: [usize; 2] = [224, 384];
@@ -591,6 +592,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
                 ["projects"] => add_project(core, &remote.home, &body, peer).map(|made| (200, made)),
                 ["favorites"] => set_favorite(core, &body, peer).map(|out| (200, out)),
                 ["folders"] => folders(&remote.home, &body).map(|found| (200, found)),
+                ["history"] => past(&core.lock(), &body).map(|found| (200, found)),
                 _ => Err(404),
             });
             let (code, out) = outcome.unwrap_or_else(|code| (code, json!({})));
@@ -802,6 +804,10 @@ fn visible<'a>(state: &'a State, id: &str) -> Option<&'a Thread> {
     state.thread(id).filter(|t| shown(state, t))
 }
 
+fn readable<'a>(state: &'a State, id: &str) -> Option<&'a Thread> {
+    state.thread(id).filter(|t| !state.in_side_chat(t) && state.place(t).is_some())
+}
+
 fn valid_models(state: &State, provider: Provider) -> Vec<(String, String)> {
     match provider {
         Provider::Claude => CLAUDE_MODELS.iter().map(|(id, name)| ((*id).into(), (*name).into())).collect(),
@@ -892,6 +898,8 @@ fn summary(state: &State, t: &Thread) -> Value {
         "effort": t.effort,
         "effortLabel": t.effort.as_deref().map(effort_label),
         "walled": t.walled,
+        "archived": t.archived,
+        "closed": state.place(t).is_some_and(|(_, closed)| closed),
         "status": t.status,
         "group": group.key(),
         "groupLabel": group.heading(),
@@ -1001,6 +1009,37 @@ fn listing(state: &State) -> Value {
     })
 }
 
+fn past(state: &State, body: &Value) -> Result<Value, u16> {
+    let query = match &body["query"] {
+        Value::Null => "",
+        Value::String(query) => query,
+        _ => return Err(400),
+    };
+    let wanted = match body["shelf"].as_str().unwrap_or("all") {
+        "all" => None,
+        "settled" => Some(false),
+        "archived" => Some(true),
+        _ => return Err(400),
+    };
+    let found = crate::ui::past_matches(state, query);
+    let archived = found.iter().filter(|(t, ..)| t.archived).count();
+    let mut kept = found.iter().filter(|(t, ..)| wanted.is_none_or(|wanted| t.archived == wanted));
+    let threads: Vec<Value> = kept
+        .by_ref()
+        .take(HISTORY_CAP)
+        .map(|(t, place, _)| {
+            let mut row = summary(state, t);
+            row["place"] = json!(place);
+            row
+        })
+        .collect();
+    Ok(json!({
+        "threads": threads,
+        "more": kept.next().is_some(),
+        "counts": {"all": found.len(), "settled": found.len() - archived, "archived": archived},
+    }))
+}
+
 fn waiting(i: &Item) -> bool {
     matches!(i.kind, Kind::Approval { answer: None, .. })
 }
@@ -1075,7 +1114,7 @@ fn transcript(core: &Core, remote: &Remote, id: &str, since: Option<&str>) -> Op
     let revision = |t: &Thread| format!("{}-{}", remote.run, t.rev);
     {
         let state = core.lock();
-        let t = visible(&state, id)?;
+        let t = readable(&state, id)?;
         if since == Some(revision(t).as_str()) {
             return Some(json!({
                 "thread": opened(&state, t),
@@ -1088,7 +1127,7 @@ fn transcript(core: &Core, remote: &Remote, id: &str, since: Option<&str>) -> Op
     core.ensure_loaded(id);
     let (thread, provider, background, rev, items) = {
         let state = core.lock();
-        let t = visible(&state, id)?;
+        let t = readable(&state, id)?;
         (
             opened(&state, t),
             t.provider,
@@ -1106,6 +1145,12 @@ fn transcript(core: &Core, remote: &Remote, id: &str, since: Option<&str>) -> Op
 }
 
 fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Value, peer: IpAddr) -> Result<(), u16> {
+    if action == ["unarchive"] {
+        readable(&core.lock(), id).filter(|t| t.archived).ok_or(404u16)?;
+        core.set_archived(id, false);
+        core.log_event("remote", id, json!({"action": "unarchive", "peer": peer.to_string()}));
+        return Ok(());
+    }
     let (provider_on, walled) = {
         let state = core.lock();
         let t = visible(&state, id).ok_or(404u16)?;
@@ -1313,6 +1358,8 @@ mod tests {
         assert!(visible(&state, &id).is_some());
         assert!(visible(&state, &side).is_none());
         assert!(visible(&state, &worker).is_none());
+        assert!(readable(&state, &side).is_none());
+        assert!(readable(&state, &worker).is_none());
     }
 
     struct Running {
@@ -1528,7 +1575,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_and_reads_threads_and_hides_archived_ones() {
+    fn lists_and_reads_threads_and_keeps_archived_ones_read_only() {
         let r = Running::new();
         r.core.edit(&r.id, |t| {
             t.items.push(Item::new(Kind::User, "hello"));
@@ -1552,9 +1599,38 @@ mod tests {
         assert!(unchanged["items"].is_null());
         assert_eq!(r.get("/api/threads/nope").0, 404);
         r.core.set_archived(&r.id, true);
-        assert_eq!(r.get(&path).0, 404);
+        let (code, read) = r.get(&path);
+        assert_eq!((code, read["thread"]["archived"].as_bool()), (200, Some(true)));
         assert_eq!(r.post("messages", json!({"text": "hi"})), 404);
         assert_eq!(r.get("/api/threads").1["threads"], json!([]));
+    }
+
+    #[test]
+    fn history_lists_searches_and_unarchives() {
+        let r = Running::new();
+        r.core.edit(&r.id, |t| t.title = "Fix the dropped line".into());
+        r.core.set_archived(&r.id, true);
+        let ids = |body: Value| {
+            let (code, found) = r.send("/api/history", body);
+            assert_eq!(code, 200);
+            (found["threads"].as_array().unwrap().len(), found["counts"]["archived"].as_u64().unwrap())
+        };
+        assert_eq!(ids(json!({})), (1, 1));
+        assert_eq!(ids(json!({"query": "DROPPED", "shelf": "archived"})), (1, 1));
+        assert_eq!(ids(json!({"shelf": "settled"})), (0, 1));
+        assert_eq!(ids(json!({"query": "websocket"})), (0, 0));
+        assert_eq!(r.send("/api/history", json!({"shelf": "nope"})).0, 400);
+        assert_eq!(r.send("/api/history", json!({"query": 1})).0, 400);
+        assert_eq!(r.request("POST", "/api/history", "wrong", "{}").0, 401);
+        assert_eq!(r.post("unarchive", Value::Null), 202);
+        assert!(!r.core.lock().thread(&r.id).unwrap().archived);
+        assert_eq!(r.post("unarchive", Value::Null), 404);
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        r.core.set_project_archived(&project, true);
+        let read = r.read();
+        assert_eq!((read["thread"]["closed"].as_bool(), read["thread"]["archived"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(r.post("messages", json!({"text": "hi"})), 404);
+        assert_eq!(ids(json!({})), (1, 0));
     }
 
     #[test]

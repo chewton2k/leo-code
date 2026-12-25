@@ -257,20 +257,28 @@ fn shelf_tab(ui: &mut Ui, current: &mut Shelf, target: Shelf, glyph: &str, label
     resp
 }
 
-fn past_threads(st: &State, query: &str) -> Vec<Past> {
+pub(crate) fn past_matches<'a>(st: &'a State, query: &str) -> Vec<(&'a Thread, &'a str, bool)> {
     let query = query.trim().to_lowercase();
-    let mut past: Vec<Past> = st
+    let mut found: Vec<_> = st
         .threads
         .iter()
         .filter(|t| t.parent.is_none() && !t.is_side_chat() && (t.archived || !(t.busy() || t.status == Status::WaitingApproval)))
         .filter_map(|t| {
             let (place, closed) = st.place(t)?;
             let reply = t.final_text.as_deref().unwrap_or_default();
-            let found = query.is_empty()
+            let matches = query.is_empty()
                 || [t.title.as_str(), t.harness.task.as_str(), reply, place].iter().any(|text| text.to_lowercase().contains(&query));
-            if !found {
-                return None;
-            }
+            matches.then_some((t, place, closed))
+        })
+        .collect();
+    found.sort_by_key(|(t, ..)| std::cmp::Reverse(t.last_active));
+    found
+}
+
+fn past_threads(st: &State, query: &str) -> Vec<Past> {
+    past_matches(st, query)
+        .into_iter()
+        .map(|(t, place, closed)| {
             let mut detail = format!("{place} · {}", t.provider.short_label());
             if closed {
                 detail.push_str(" · Closed project");
@@ -280,7 +288,7 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
             }
             let (group, status_label) = agent_classify(t);
             let model_label = if t.model.is_empty() || t.model == "default" { String::new() } else { model_label(st, &t.model) };
-            Some(Past {
+            Past {
                 id: t.id.clone(),
                 project: t.project.clone(),
                 project_name: place.to_string(),
@@ -295,11 +303,9 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
                 status_label,
                 archived: t.archived,
                 last_active: t.last_active,
-            })
+            }
         })
-        .collect();
-    past.sort_by_key(|p| std::cmp::Reverse(p.last_active));
-    past
+        .collect()
 }
 
 impl App {
