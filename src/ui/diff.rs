@@ -58,6 +58,7 @@ impl Request {
 pub(super) struct Undo {
     pub(super) request: Request,
     discarded: Discarded,
+    tree: Option<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -66,7 +67,7 @@ pub(super) enum Work {
     Undo(Undo),
 }
 
-type Outcome = Result<Option<Discarded>, String>;
+type Outcome = Result<(Option<Discarded>, Option<(String, String)>), String>;
 
 #[derive(Default)]
 pub(super) struct Review {
@@ -127,20 +128,29 @@ impl App {
                 Work::Review(r) => r,
                 Work::Undo(u) => &u.request,
             };
-            let thread = request.thread.as_deref().filter(|_| request.action == Move::Discard);
-            let as_left = thread.and_then(|id| Some((id, unchanged_since_turn(&core, id, &request.target)?)));
+            let thread = request.thread.as_deref();
+            let path = &request.target.path;
             let result = match &run {
-                Work::Review(r) => crate::git::review(&r.target, r.action),
-                Work::Undo(u) => {
-                    let target = &u.request.target;
-                    crate::git::undo_discard(&target.root, &target.path, &u.discarded).map(|()| None)
+                Work::Review(r) => {
+                    let as_left = thread
+                        .filter(|_| r.action == Move::Discard)
+                        .and_then(|id| Some((id, unchanged_since_turn(&core, id, &r.target)?)));
+                    crate::git::review(&r.target, r.action).map(|discarded| {
+                        let tree = as_left.zip(discarded.as_ref()).and_then(|((id, after), discarded)| {
+                            let tree = crate::git::tree_without(&r.target.root, &after, path, discarded).ok()?;
+                            move_tree(&core, id, path, &after, &tree);
+                            Some((after, tree))
+                        });
+                        (discarded, tree)
+                    })
                 }
+                Work::Undo(u) => crate::git::undo_discard(&u.request.target.root, path, &u.discarded).map(|()| {
+                    if let Some((id, (before, after))) = thread.zip(u.tree.as_ref()) {
+                        move_tree(&core, id, path, after, before);
+                    }
+                    (None, None)
+                }),
             };
-            if result.is_ok()
-                && let Some((id, after)) = as_left
-            {
-                follow_discard(&core, id, &request.target, &after);
-            }
             if result.is_ok() && collapse && matches!(&run, Work::Review(r) if r.action == Move::Discard) {
                 std::thread::sleep(COLLAPSE.saturating_sub(started.elapsed()));
             }
@@ -160,10 +170,10 @@ impl App {
         self.changes_at = None;
         self.review.outdated = true;
         match (work, result) {
-            (Work::Review(request), Ok(discarded)) => {
+            (Work::Review(request), Ok((discarded, tree))) => {
                 if let Some(discarded) = discarded {
                     let text = format!("Discarded {}", request.what());
-                    self.toast_with_action(text, "Undo", toast::ToastAction::UndoDiscard(Box::new(Undo { request, discarded })));
+                    self.toast_with_action(text, "Undo", toast::ToastAction::UndoDiscard(Box::new(Undo { request, discarded, tree })));
                 } else {
                     let done = if request.action == Move::Stage { "Staged" } else { "Unstaged" };
                     self.toast_as(toast::Tone::Good, format!("{done} {}", request.what()));
@@ -192,14 +202,13 @@ fn unchanged_since_turn(core: &Core, thread: &str, target: &Target) -> Option<St
     crate::git::reviewed_tree(&target.root, &after, &target.path).is_ok_and(|tree| tree == after).then_some(after)
 }
 
-fn follow_discard(core: &Core, thread: &str, target: &Target, after: &str) {
-    if let Ok(tree) = crate::git::reviewed_tree(&target.root, after, &target.path) {
-        core.edit(thread, |t| {
-            if let Some(trees) = t.change_trees.get_mut(&target.path) {
-                trees.1 = tree;
-            }
-        });
-    }
+fn move_tree(core: &Core, thread: &str, path: &str, from: &str, to: &str) {
+    core.ensure_loaded(thread);
+    core.edit(thread, |t| {
+        if let Some(trees) = t.change_trees.get_mut(path).filter(|trees| trees.1 == from) {
+            trees.1 = to.to_owned();
+        }
+    });
 }
 
 fn changed(old: &str, new: &str) -> Option<(Range<usize>, Range<usize>)> {
@@ -558,7 +567,7 @@ fn question(lines: &[String]) -> String {
 }
 
 fn file_actions(ui: &mut Ui, file: &FileChange, hunks: &mut Hunks) {
-    let untracked = !hunks.staged && file.status == 'A' && file.hunks.is_empty();
+    let untracked = !hunks.staged && file.untracked;
     Frame::new().inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().button_padding = vec2(10.0, 3.0);
