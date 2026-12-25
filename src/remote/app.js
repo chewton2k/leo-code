@@ -394,15 +394,15 @@ function syncAgentsDot(threads) {
   agentsDot.hidden = !active;
 }
 
-function setComposerVisible(show) {
+function setComposerVisible(show, replaced) {
   composer.classList.toggle("is-visible", show);
   composer.setAttribute("aria-hidden", String(!show));
   composer.inert = !show;
-  if (!show) {
+  if (show) {
+    syncComposerInset();
+  } else if (!replaced) {
     document.documentElement.style.setProperty("--composer-h", "0px");
     setJumpVisible(false);
-  } else {
-    syncComposerInset();
   }
 }
 
@@ -654,8 +654,9 @@ function syncComposerLayout(animate) {
 function updateComposerControls(animateLayout) {
   const key = draftKey();
   const opened = current ? activeThread || rowPreview.get(decodeURIComponent(current)) : null;
-  const visible = Boolean(key) && !(opened?.archived || opened?.closed);
-  setComposerVisible(visible);
+  const locked = Boolean(opened?.archived || opened?.closed);
+  const visible = Boolean(key) && !locked;
+  setComposerVisible(visible, locked);
   syncReadonly(opened);
   if (!visible) return;
   const busy = Boolean(activeThread?.busy);
@@ -1671,6 +1672,8 @@ function historyParts() {
   input.setAttribute("aria-label", "Search history");
   input.addEventListener("input", () => {
     historyQuery = input.value;
+    round += 1;
+    clearTimeout(timer);
     clearTimeout(historyTyping);
     historyTyping = setTimeout(() => view.name === "history" && poll(), 250);
   });
@@ -1734,7 +1737,9 @@ function historyNodes({ threads, more }) {
       ? ["No matching threads", `Nothing matched “${query}”. Try a different title, request or reply.`]
       : historyShelf === "archived"
         ? ["No archived threads", "Threads you archive will be kept here."]
-        : ["No history yet", "Finished, stopped and archived threads will appear here."];
+        : historyShelf === "settled"
+          ? ["No settled threads", "Finished and stopped threads will appear here."]
+          : ["No history yet", "Finished, stopped and archived threads will appear here."];
     const clear = query && button("Clear search", "plain-action", () => {
       historyQuery = historyParts().input.value = "";
       poll();
@@ -1773,7 +1778,8 @@ function showHistory(data) {
     const name = SHELVES.find(([value]) => value === node.dataset.value)[1];
     node.textContent = `${name} ${data.counts[node.dataset.value]}`;
   }
-  const key = JSON.stringify([data, historyQuery.trim(), historyShelf]);
+  const minute = Math.floor(Date.now() / 60000);
+  const key = JSON.stringify([data, historyQuery.trim(), historyShelf, minute]);
   if (key === shown) return;
   shown = key;
   list.replaceChildren(...historyNodes(data));
@@ -2299,14 +2305,16 @@ function showAdd(found) {
 
 function approval(item) {
   const card = el("section", item.waiting ? "card approval open" : "card approval");
-  if (item.questions) {
+  if (item.questions && !item.locked) {
     questions(card, item);
     return card;
   }
-  card.append(el("strong", "", item.text));
+  for (const text of item.questions ? item.questions.map((q) => q.question) : [item.text]) card.append(el("strong", "", text));
   if (item.detail) card.append(el("pre", "", item.detail));
   if (item.diff) card.append(el("pre", "", item.diff));
-  if (item.waiting) {
+  if (item.locked) {
+    card.append(el("p", "meta", "Answer this on your Mac"));
+  } else if (item.waiting) {
     const row = el("div", "actions");
     const allow = button("Allow", "primary", () => reply(item, { allow: true }, allow));
     const deny = button("Deny", "", () => reply(item, { allow: false }, deny));
@@ -2545,12 +2553,11 @@ function syncReadonly(thread) {
   readonlyBar.classList.toggle("is-visible", locked);
   readonlyBar.setAttribute("aria-hidden", String(!locked));
   readonlyBar.inert = !locked;
-  if (!locked) return false;
+  if (!locked) return;
   byId("readonly-text").textContent = thread.closed ? "This project is closed on your Mac" : "This thread is archived";
-  unarchiveBtn.hidden = !thread.archived;
+  unarchiveBtn.hidden = !thread.archived || Boolean(thread.parent);
   unarchiveBtn.disabled = sending.has("unarchive" + current);
-  document.documentElement.style.setProperty("--composer-h", `${readonlyBar.offsetHeight}px`);
-  return true;
+  document.documentElement.style.setProperty("--composer-h", `${readonlyBar.offsetHeight + 12}px`);
 }
 
 function headerFromThread(thread) {
@@ -2571,10 +2578,13 @@ function showThread(data) {
   const thread = data.thread;
   activeThread = thread;
   rowPreview.set(thread.id, thread);
+  rememberThreads(thread.crew);
+  const locked = Boolean(thread.archived || thread.closed);
+  if (locked && pickerOpen) closePicker(false);
   if (data.background) syncSky(data.background);
   headerFromThread(thread);
   workers = thread.workers;
-  const showStop = Boolean(thread.busy || workers);
+  const showStop = !locked && Boolean(thread.busy || workers);
   stopBtn.hidden = !showStop;
   stopBtn.disabled = sending.has("stop" + current);
   pillDivider.hidden = !showStop;
@@ -2587,7 +2597,7 @@ function showThread(data) {
     rev = data.rev;
   }
   const outbound = pendingOutbound.get(current) || [];
-  const key = current + JSON.stringify([items, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound]);
+  const key = current + JSON.stringify([locked, items, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound]);
   if (key === shown) return;
   const isInitial = seededThread !== current;
   const atEnd = isInitial || pinnedToBottom;
@@ -2614,7 +2624,9 @@ function showThread(data) {
     const isNew = !isInitial && !seenItemIds.has(item.id);
     if (isNew) arrivedNew = true;
     seenItemIds.add(item.id);
-    const enriched = item.kind === "child" ? { ...item, agent: crew.get(item.thread) } : item;
+    let enriched = item;
+    if (item.kind === "child") enriched = { ...item, agent: crew.get(item.thread) };
+    else if (locked && item.waiting) enriched = { ...item, locked: true };
     nodes.push(cached(item.id, enriched, () => entry(enriched), isNew));
     i += 1;
   }
@@ -2725,7 +2737,8 @@ async function poll() {
       note("Cannot reach your Mac. Retrying…", "error");
     }
   }
-  if (mine === round) timer = setTimeout(poll, held ? 500 : failures < 10 ? 2000 : 30000);
+  const pause = at.name === "history" && !failures ? 10000 : failures < 10 ? 2000 : 30000;
+  if (mine === round) timer = setTimeout(poll, held ? 500 : pause);
 }
 
 function revokeAllMedia() {

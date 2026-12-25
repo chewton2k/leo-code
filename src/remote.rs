@@ -987,7 +987,8 @@ fn opened(state: &State, t: &Thread) -> Value {
     out["busy"] = json!(t.busy() || t.harness.measuring);
     out["workers"] = json!(workers);
     out["queue"] = json!(t.queue);
-    out["crew"] = state.crew(&t.id).filter(|c| shown(state, c)).map(|c| summary(state, c)).collect();
+    let open = shown(state, t);
+    out["crew"] = state.crew(&t.id).filter(|c| if open { shown(state, c) } else { readable(state, &c.id).is_some() }).map(|c| summary(state, c)).collect();
     out
 }
 
@@ -1146,7 +1147,7 @@ fn transcript(core: &Core, remote: &Remote, id: &str, since: Option<&str>) -> Op
 
 fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Value, peer: IpAddr) -> Result<(), u16> {
     if action == ["unarchive"] {
-        readable(&core.lock(), id).filter(|t| t.archived).ok_or(404u16)?;
+        readable(&core.lock(), id).filter(|t| t.archived && t.parent.is_none()).ok_or(404u16)?;
         core.set_archived(id, false);
         core.log_event("remote", id, json!({"action": "unarchive", "peer": peer.to_string()}));
         return Ok(());
@@ -1609,7 +1610,11 @@ mod tests {
     fn history_lists_searches_and_unarchives() {
         let r = Running::new();
         r.core.edit(&r.id, |t| t.title = "Fix the dropped line".into());
+        let owner = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let worker = r.core.new_thread(&owner, Provider::Claude, "default", Some(&r.id));
         r.core.set_archived(&r.id, true);
+        assert_eq!(r.send(&format!("/api/threads/{worker}/unarchive"), Value::Null).0, 404);
+        assert_eq!(r.read()["thread"]["crew"][0]["id"], json!(worker));
         let ids = |body: Value| {
             let (code, found) = r.send("/api/history", body);
             assert_eq!(code, 200);
