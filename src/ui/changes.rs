@@ -1036,7 +1036,7 @@ impl App {
             walk("", 0, &children, &self.editor.collapsed_dirs, &mut rows);
         }
         let mut toggle_dir = None;
-        egui::ScrollArea::vertical().id_salt("code-explorer-tree").min_scrolled_height(0.0).auto_shrink(false).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("code-explorer-tree").min_scrolled_height(0.0).auto_shrink(false).content_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if rows.is_empty() {
                 let msg = if self.editor.root.is_none() {
@@ -1442,7 +1442,7 @@ impl App {
         }
         if self.editor.expanded {
             if !self.editor.tree_hidden {
-                egui::Panel::left("code-explorer-panel")
+                egui::Panel::right("code-explorer-panel")
                     .resizable(true)
                     .default_size(260.0)
                     .size_range(160.0..=380.0)

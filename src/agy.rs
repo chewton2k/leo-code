@@ -3,7 +3,7 @@
 //! model/quota discovery via `agy models` and `agy usage`.
 
 use crate::core::{Core, TurnEnd, kill_group, kill_group_and_wait};
-use crate::state::{Helper, HelperStatus, Item, Kind, Provider, Question, Settings, Status, Step, StepStatus, Thread, thread_dir, truncate};
+use crate::state::{Helper, HelperStatus, Item, Kind, Provider, Question, Settings, State, Status, Step, StepStatus, Thread, thread_dir, truncate};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -67,6 +67,64 @@ fn launch_key(t: &Thread, settings: &Settings, rules: &Value, dir: &str) -> Vec<
 
 pub(crate) fn family(model: &str) -> &str {
     ["-none", "-low", "-medium", "-high", "-xhigh", "-max"].iter().find_map(|level| model.strip_suffix(level)).unwrap_or(model)
+}
+
+/// `agy models` lists each effort level as its own model; leo shows one per family.
+fn families(listed: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (id, label) in listed {
+        let base = family(&id);
+        if out.iter().all(|(known, _)| known != base) {
+            let name = label.rsplit_once(" (").filter(|_| base != id).map_or(label.as_str(), |(name, _)| name);
+            out.push((base.to_string(), name.to_string()));
+        }
+    }
+    out
+}
+
+/// Moves a level saved inside a model id into the effort, and `max`, which agy refuses, to `xhigh`.
+fn fold(model: &mut String, effort: &mut String) {
+    let base = family(model).len();
+    if base < model.len() {
+        if effort.is_empty() || effort == "default" {
+            *effort = model[base + 1..].to_string();
+        }
+        model.truncate(base);
+    }
+    if effort == "max" {
+        *effort = "xhigh".into();
+    }
+}
+
+pub(crate) fn fold_saved_models(st: &mut State) {
+    let gemini = |model: &str| model.starts_with("gemini");
+    st.agy_models = families(std::mem::take(&mut st.agy_models));
+    for t in st.threads.iter_mut().filter(|t| t.provider == Provider::Agy) {
+        let mut effort = t.effort.take().unwrap_or_default();
+        fold(&mut t.model, &mut effort);
+        t.effort = Some(effort).filter(|e| !e.is_empty());
+    }
+    let settings = &mut st.settings;
+    fold(&mut settings.agy.model, &mut settings.agy.effort);
+    if gemini(&settings.model) {
+        fold(&mut settings.model, &mut settings.effort);
+    }
+    for profile in &mut settings.profiles {
+        if profile.provider == Some(Provider::Agy) || profile.model.as_deref().is_some_and(gemini) {
+            let mut model = profile.model.take().unwrap_or_default();
+            let mut effort = profile.effort.take().unwrap_or_default();
+            fold(&mut model, &mut effort);
+            profile.model = Some(model).filter(|m| !m.is_empty());
+            profile.effort = Some(effort).filter(|e| !e.is_empty());
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    settings.favorite_models.retain_mut(|model| {
+        if gemini(model) {
+            model.truncate(family(model).len());
+        }
+        seen.insert(model.clone())
+    });
 }
 
 pub(crate) fn model_for(tier: &str, listed: &[(String, String)]) -> String {
@@ -406,7 +464,7 @@ pub fn load_models(core: &Arc<Core>) {
         ) && out.success()
         {
             let text = String::from_utf8_lossy(&stdout);
-            let parsed = parse_models(&text);
+            let parsed = families(parse_models(&text));
             if !parsed.is_empty() {
                 core.update(|st| st.agy_models = parsed);
             }
@@ -918,6 +976,37 @@ read line
         }
         assert_eq!(model_for("small", &[]), "gemini-4-hydrogen");
         assert_eq!(model_for("large", &[]), "gemini-helium");
+    }
+
+    #[test]
+    fn effort_levels_are_not_listed_or_saved_as_models() {
+        let listed = parse_models("gemini-helium-high\tGemini Helium (High)\ngemini-helium-low\tGemini Helium (Low)\ngemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)\ngemini-carbon\tGemini Carbon (Preview)\n");
+        let pair = |id: &str, name: &str| (id.to_string(), name.to_string());
+        assert_eq!(families(listed), [pair("gemini-helium", "Gemini Helium"), pair("gemini-4-hydrogen", "Gemini Hydrogen"), pair("gemini-carbon", "Gemini Carbon (Preview)")]);
+
+        let dir = crate::core::tests::TestDir::new();
+        let (core, id) = crate::core::tests::thread(&dir);
+        core.update(|st| {
+            let base = st.thread(&id).unwrap().clone();
+            st.threads = [
+                (Provider::Agy, "gemini-helium-low", None),
+                (Provider::Agy, "gemini-helium-high", Some("max")),
+                (Provider::Codex, "gpt-x-high", Some("max")),
+            ]
+            .map(|(provider, model, effort)| Thread { provider, model: model.into(), effort: effort.map(String::from), ..base.clone() })
+            .into();
+            (st.settings.agy.model, st.settings.agy.effort) = ("gemini-4-hydrogen-medium".into(), String::new());
+            st.settings.favorite_models = ["gemini-helium-high", "gemini-helium-low", "gpt-x-high"].map(String::from).into();
+            st.agy_models = vec![("gemini-helium-high".into(), "Gemini Helium (High)".into())];
+            st.settings.profiles = vec![crate::state::Profile { provider: Some(Provider::Agy), effort: Some("max".into()), ..Default::default() }];
+            fold_saved_models(st);
+            let saved: Vec<_> = st.threads.iter().map(|t| (t.model.as_str(), t.effort.as_deref())).collect();
+            assert_eq!(saved, [("gemini-helium", Some("low")), ("gemini-helium", Some("xhigh")), ("gpt-x-high", Some("max"))]);
+            assert_eq!((st.settings.agy.model.as_str(), st.settings.agy.effort.as_str()), ("gemini-4-hydrogen", "medium"));
+            assert_eq!(st.settings.favorite_models, ["gemini-helium", "gpt-x-high"]);
+            assert_eq!(st.agy_models, [("gemini-helium".to_string(), "Gemini Helium".to_string())]);
+            assert_eq!((st.settings.profiles[0].model.as_deref(), st.settings.profiles[0].effort.as_deref()), (None, Some("xhigh")));
+        });
     }
 
     #[test]

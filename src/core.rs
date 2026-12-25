@@ -576,6 +576,7 @@ fn record_steer(t: &mut Thread, text: &str) -> (Provider, u64, String) {
 impl Core {
     pub fn new(store: Store, repaint: impl Fn() + Send + Sync + 'static) -> Arc<Core> {
         let mut st = store.load();
+        crate::agy::fold_saved_models(&mut st);
         st.procs.retain(|(pid, started)| group_alive(*pid) && !started.is_empty() && start_time(*pid) == *started);
         sweep(&st.procs);
         store.sweep_attachments(&st);

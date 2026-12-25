@@ -38,7 +38,7 @@ impl Provider {
         match self {
             Provider::Claude => &["low", "medium", "high", "xhigh", "max"],
             Provider::Codex => &["low", "medium", "high", "xhigh", "max", "ultra"],
-            Provider::Agy => &["low", "medium", "high", "xhigh", "max"],
+            Provider::Agy => &["low", "medium", "high", "xhigh"],
         }
     }
 }
