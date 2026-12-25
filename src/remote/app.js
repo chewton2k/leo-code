@@ -162,6 +162,7 @@ let editableOnly = false;
 let macLook = recall("leo-look-mac");
 let myLook = recall("leo-look");
 const saving = new Map();
+let flushingSettings = false;
 const themeRules = [];
 const motionRules = [];
 const searchField = document.createElement("input");
@@ -1123,6 +1124,9 @@ async function toggleFavorite(prov, model) {
   try {
     const out = await api("/api/favorites", { provider: prov.id, model: model.id, favorite: nextFav });
     if (Array.isArray(out?.favorites)) catalog.favorites = out.favorites;
+    const counted = allScreens().flatMap((screen) => screen.rows).find((row) => row.action === "favorites");
+    if (counted) counted.value = `${catalog.favorites.length} starred`;
+    paintSettings();
   } catch (error) {
     catalog.favorites = prev;
     if (error === 401) return signedOut();
@@ -1776,28 +1780,53 @@ const editable = (row) => Boolean(row.field || row.local !== undefined || row.ac
 const canChange = (screen) => screen.rows.some(editable);
 const settingsRow = (field) => allScreens().flatMap((screen) => screen.rows).find((row) => row.field === field);
 
-async function saveSetting(field, value) {
+const sameValue = (a, b) => (a && typeof a === "object"
+  ? Object.keys({ ...a, ...b }).every((key) => a[key] === b?.[key])
+  : a === b);
+
+function saveSetting(field, value) {
   const row = settingsRow(field);
-  if (!row || offline || saving.has(field)) return;
-  if (JSON.stringify(row.value) === JSON.stringify(value)) return;
+  if (!row || offline || sameValue(saving.has(field) ? saving.get(field) : row.value, value)) return;
   saving.set(field, value);
   round += 1;
   clearTimeout(timer);
   note(`Saving “${row.label}”…`);
   paintSettings();
-  try {
-    settingsData = await api("/api/settings", { field, value, was: row.value }, "PATCH");
-    viewCache.set("settings", settingsData);
+  if (!flushingSettings) flushSettings();
+}
+
+async function flushSettings() {
+  flushingSettings = true;
+  let failed = false;
+  while (saving.size) {
+    const [field, value] = saving.entries().next().value;
+    const row = settingsRow(field);
+    if (!row) {
+      saving.delete(field);
+      continue;
+    }
+    try {
+      settingsData = await api("/api/settings", { field, value, was: row.value }, "PATCH");
+      viewCache.set("settings", settingsData);
+      if (sameValue(saving.get(field), value)) saving.delete(field);
+    } catch (error) {
+      saving.delete(field);
+      if (error === 401) {
+        saving.clear();
+        flushingSettings = false;
+        return signedOut();
+      }
+      failed = true;
+      if (error === 409) note("That changed on your Mac. Showing the latest.");
+      else note("Couldn’t save. Reverted.", "error", () => saveSetting(field, value));
+    }
+    paintSettings();
+  }
+  flushingSettings = false;
+  if (!failed) {
     note("Saved to Leo Code on your Mac", "good");
     noteClearTimer = setTimeout(() => note(""), 1800);
-  } catch (error) {
-    saving.delete(field);
-    if (error === 401) return signedOut();
-    if (error === 409) note("That changed on your Mac. Showing the latest.");
-    else note("Couldn’t save. Reverted.", "error", () => saveSetting(field, value));
   }
-  saving.delete(field);
-  paintSettings();
   poll();
 }
 

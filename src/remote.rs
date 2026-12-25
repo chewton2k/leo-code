@@ -966,6 +966,7 @@ fn set_favorite(core: &Core, body: &Value, peer: IpAddr) -> Result<Value, u16> {
         } else {
             st.settings.favorite_models.retain(|m| m != &model);
         }
+        core.store.save_meta(st);
     });
     let favorites = core.lock().settings.favorite_models.clone();
     core.log_event("remote", "", json!({"action": "favorite", "model": model, "favorite": favorite, "peer": peer.to_string()}));
@@ -2231,6 +2232,9 @@ mod tests {
         }
         assert_eq!(patch(&r, json!({"field": "model", "value": {"provider": "agy", "model": "gemini-helium"}})).0, 409);
         assert_eq!(patch(&r, json!({"field": "notify", "value": false, "was": false})).0, 409);
+        assert_eq!(patch(&r, json!({"field": "autonomous", "value": false, "was": false})).0, 409);
+        let stale = json!({"provider": "claude", "model": "gone", "effort": "low"});
+        assert_eq!(patch(&r, json!({"field": "model", "value": {"provider": "claude", "model": "claude-sonnet-5-6"}, "was": stale})).0, 409);
         assert_eq!(patch(&r, json!({"value": false})).0, 400);
         assert_eq!(r.request("PATCH", "/api/settings", &r.token, "nonsense").0, 400);
         assert_eq!(r.request("POST", "/api/settings", &r.token, r#"{"field":"notify","value":false}"#).0, 404);
@@ -2244,6 +2248,7 @@ mod tests {
         assert_eq!(code, 200);
         assert!(!r.core.lock().settings.autonomous);
         assert!(settings_row(&out, "autonomous").is_null(), "nothing left to change from the phone");
+        assert_eq!(patch(&r, json!({"field": "autonomous", "value": false})).0, 403);
         assert_eq!(patch(&r, json!({"field": "autonomous", "value": true})).0, 403);
         assert!(!r.core.lock().settings.autonomous);
     }

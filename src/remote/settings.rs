@@ -241,13 +241,9 @@ fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn apply(state: &mut State, field: &str, value: &Value, was: Option<&Value>) -> Result<(), u16> {
-    if field == "autonomous" {
-        if value != &Value::Bool(false) {
-            return Err(403);
-        }
-        state.settings.autonomous = false;
-        return Ok(());
+fn apply(state: &mut State, field: &str, value: &Value, was: Option<&Value>) -> Result<Value, u16> {
+    if field == "autonomous" && value != &Value::Bool(false) {
+        return Err(403);
     }
     let listed = groups(state, &Facts::default());
     let row = listed
@@ -267,7 +263,7 @@ fn apply(state: &mut State, field: &str, value: &Value, was: Option<&Value>) -> 
         let (chosen, effort) = validate_choice(state, provider, Some(chosen), value.get("effort"), true)?;
         state.settings.model = chosen;
         state.settings.effort = effort.unwrap_or_default();
-        return Ok(());
+        return Ok(json!({"provider": value["provider"], "model": state.settings.model, "effort": state.settings.effort}));
     }
     let allowed = match row["options"].as_array() {
         Some(options) => options.iter().map(|o| &o[0]).find(|o| same_value(o, value)).ok_or(400u16)?,
@@ -276,16 +272,16 @@ fn apply(state: &mut State, field: &str, value: &Value, was: Option<&Value>) -> 
     let mut all = serde_json::to_value(&state.settings).map_err(|_| 500u16)?;
     all[field] = allowed.clone();
     state.settings = serde_json::from_value(all).map_err(|_| 400u16)?;
-    Ok(())
+    Ok(allowed.clone())
 }
 
 pub(super) fn change(core: &Arc<Core>, remote: &Remote, body: &Value, peer: IpAddr) -> Result<Value, u16> {
     let field = body["field"].as_str().ok_or(400u16)?;
-    core.update(|st| {
-        apply(st, field, &body["value"], body.get("was"))?;
+    let applied = core.update(|st| {
+        let applied = apply(st, field, &body["value"], body.get("was"))?;
         core.store.save_meta(st);
-        Ok::<(), u16>(())
+        Ok::<Value, u16>(applied)
     })?;
-    core.log_event("remote", "", json!({"action": "setting", "field": field, "value": body["value"], "peer": peer.to_string()}));
+    core.log_event("remote", "", json!({"action": "setting", "field": field, "value": applied, "peer": peer.to_string()}));
     Ok(read(core, remote))
 }
