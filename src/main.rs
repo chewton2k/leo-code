@@ -93,6 +93,7 @@ fn main() -> eframe::Result {
             mac::clear_native_quit_shortcut();
             cc.egui_ctx.options_mut(|options| options.quit_shortcuts.clear());
             theme::install(&cc.egui_ctx);
+            ui::watch_notification_clicks(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let dir = store::Store::default_dir();
             let store = store::Store::open(dir.clone());
