@@ -481,6 +481,16 @@ pub(crate) fn usage_spent(why: &str) -> bool {
         || why.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "429")
 }
 
+const SIGNED_OUT: [&str; 7] = ["signed out", "sign in", "log in", "login", "authentication", "unauthorized", "api key"];
+
+/// A failure of this Mac's setup or of the provider's plan, which says nothing about the task or its tier.
+pub(crate) fn setup_failure(why: &str) -> bool {
+    let low = why.to_ascii_lowercase();
+    usage_spent(&low)
+        || SIGNED_OUT.iter().chain(&["not installed", "not found on your path", "could not start"]).any(|k| low.contains(k))
+        || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "401" || word == "403")
+}
+
 /// Whether a failed turn may succeed if sent again soon: overload, a 5xx, a rate limit without a long
 /// reset, a dropped connection or a provider that exited mid-turn. `reset_in`: seconds to a known reset.
 pub(crate) fn transient(why: &str, reset_in: Option<i64>) -> bool {
@@ -500,8 +510,8 @@ pub(crate) fn transient(why: &str, reset_in: Option<i64>) -> bool {
 }
 
 fn fatal(low: &str) -> bool {
-    let keys = ["signed out", "sign in", "log in", "login", "authentication", "unauthorized", "api key", "invalid_request", "invalid request", "starts fresh", "no such file", "not installed"];
-    keys.iter().any(|k| low.contains(k)) || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| ["400", "401", "403", "404"].contains(&x))
+    let keys = ["invalid_request", "invalid request", "starts fresh", "no such file", "not installed"];
+    SIGNED_OUT.iter().chain(&keys).any(|k| low.contains(k)) || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| ["400", "401", "403", "404"].contains(&x))
 }
 
 const OVERLOAD_WAIT: u64 = 30;
