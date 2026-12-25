@@ -55,7 +55,7 @@ impl Core {
         let (core, thread) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            let hidden = off_limits(home.as_deref(), Path::new(&cwd), core.mcp.get().map(|m| m.dir()));
+            let hidden = off_limits(home.as_deref(), Path::new(&cwd), Some(&core.store.dir().join("mcp")));
             let outcome = command(by, &settings, &walls, &hidden, prompt(&files))
                 .and_then(|(program, args)| core.run_reviewer(program, &args, &cwd))
                 .and_then(|(out, err)| reply(by, &out, &err))
@@ -147,7 +147,7 @@ fn command(by: Provider, settings: &Settings, walls: &[PathBuf], hidden: &[PathB
         Provider::Claude => {
             let denied: Vec<String> = walls.iter().chain(hidden).flat_map(|dir| [format!("Read(/{})", dir.display()), format!("Read(/{}/**)", dir.display())]).collect();
             let rules = json!({"permissions": {"deny": denied}}).to_string();
-            add(&["-p", "--output-format", "json", "--tools", "Read,Grep,Glob", "--strict-mcp-config", "--setting-sources", ""]);
+            add(&["-p", "--output-format", "json", "--tools", "Read", "--strict-mcp-config", "--setting-sources", ""]);
             add(&["--no-session-persistence", "--permission-mode", "default", "--disable-slash-commands", "--settings", &rules]);
             if !prefs.model.is_empty() && prefs.model != "default" {
                 add(&["--model", &prefs.model]);
@@ -321,7 +321,7 @@ mod tests {
         let hidden = off_limits(Some(Path::new("/home/me")), cwd, Some(Path::new("/data/mcp")));
         let (_, claude) = command(Provider::Claude, &settings, &["/walled".into()], &hidden, "p".into()).unwrap();
         let after = |flag: &str| claude[claude.iter().position(|a| a == flag).unwrap() + 1].clone();
-        assert_eq!(after("--tools"), "Read,Grep,Glob");
+        assert_eq!(after("--tools"), "Read");
         assert_eq!((after("--setting-sources"), after("--permission-mode")), (String::new(), "default".into()));
         for denied in ["//walled", "//data/mcp", "//home/me/.ssh", "//home/me/.zshrc", "//work/app/.env"] {
             assert!(after("--settings").contains(&format!("Read({denied}/**)")), "{denied}");
