@@ -187,13 +187,15 @@ impl App {
         self.header(ui, thread);
         self.find_bar(ui, thread);
         self.focused = focused;
+        let right = ui.available_rect_before_wrap().right();
         self.overview_card(ui);
         focused = self.focused.take();
         let thread = focused.as_ref().map(|(_, t)| t);
         let available = ui.available_rect_before_wrap();
+        let covered = right - available.right();
         let composer = egui::Panel::bottom("composer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {
             ui.set_max_height(available.height());
-            column(ui, |ui| self.composer(ui, thread, stop_shortcut));
+            column_beside(ui, covered, |ui| self.composer(ui, thread, stop_shortcut));
         });
         if (composer.response.rect.bottom() - available.bottom()).abs() > 0.5 {
             ui.ctx().request_discard("composer height changed");
@@ -203,7 +205,7 @@ impl App {
         let jump = ui.data(|d| d.get_temp::<bool>(jump_id)).unwrap_or(false);
         let area = egui::ScrollArea::vertical().id_salt(("transcript", thread_id)).min_scrolled_height(0.0).auto_shrink(false).stick_to_bottom(true);
         let scroll = area.show(ui, |ui| {
-                column(ui, |ui| {
+                column_beside(ui, covered, |ui| {
                     ui.add_space(24.0);
                     match thread {
                         Some(t) if !t.loaded => { ui.label(RichText::new("Loading transcript…").color(p().muted)); }
@@ -251,7 +253,8 @@ impl App {
         }
         if thread.is_some() && viewport.height() >= 36.0 && scroll.content_size.y - viewport.height() - scroll.state.offset.y > 2.0 {
             let size = egui::vec2(viewport.width().min(126.0), 26.0);
-            let rect = egui::Rect::from_center_size(viewport.center_bottom() - egui::vec2(0.0, 22.0), size);
+            let (min, max) = column_span(viewport.x_range(), covered);
+            let rect = egui::Rect::from_center_size(egui::pos2((min + max) / 2.0, viewport.bottom() - 22.0), size);
             let button = egui::Button::new(RichText::new("Jump to latest").color(p().text))
                 .fill(p().raised)
                 .stroke(Stroke::new(1.0, p().line))
@@ -310,7 +313,7 @@ impl App {
                     (false, n) => format!("{}/{n}", find.at.min(n - 1) + 1),
                 };
                 ui.label(tag(&label));
-                if ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false)).on_hover_text("Close, esc").clicked() {
+                if ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false)).on_hover_text("Close").clicked() {
                     close = true;
                 }
                 // Looked up after the edit, so a changed query is searched this frame.
@@ -414,7 +417,7 @@ impl App {
                         self.overview_button(ui);
                     }
                     if self.details {
-                        ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text(format!("{} to turn off", self.keys.label(Action::Details)));
+                        ui.add(egui::Label::new(tag("Details on")).truncate()).on_hover_text("Thinking and tool output are expanded");
                     }
                     if t.is_some_and(|t| t.scout && t.parent.is_none()) {
                         ui.add(egui::Label::new(tag("Read only")).truncate()).on_hover_text("A side question: this thread cannot change files");
@@ -468,15 +471,13 @@ impl App {
                         .min(width);
                         ui.allocate_ui(egui::vec2(title_width, ui.spacing().interact_size.y), |ui| {
                             ui.set_width(title_width);
-                            if let Some(t) = t
-                                && title_width >= 40.0
-                                && t.captain.is_none()
-                            {
-                                let emoji = t.name.split(' ').next().unwrap_or("");
-                                ui.label(RichText::new(emoji).size(14.0).color(p().muted)).on_hover_text(&t.name);
-                            }
                             if let Some(c) = t.and_then(|t| t.captain.as_ref()) {
                                 sprites::sprite(ui, &c.sprite, 22.0, if t.is_some_and(Thread::busy) { sprites::Pose::Working } else { sprites::Pose::Still });
+                            } else if let Some(t) = t.filter(|t| !t.name.is_empty()) {
+                                agent_mark(ui, &face(t), t.provider, None);
+                                if title_width >= 320.0 {
+                                    ui.label(tag(&call_sign(&t.name)));
+                                }
                             }
                             let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
                             ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate()).on_hover_text(title);
@@ -504,7 +505,7 @@ impl App {
                                 let pairs: Vec<String> = self
                                     .overlaps
                                     .iter()
-                                    .map(|o| format!("{} and {}: {}", short(&o.a.1), short(&o.b.1), o.paths.join(", ")))
+                                    .map(|o| format!("{} and {}: {}", o.a.1, o.b.1, o.paths.join(", ")))
                                     .collect();
                                 ui.add(egui::Label::new(tag(&overlap).color(p().bad)).truncate()).on_hover_text(pairs.join("\n"));
                             }
@@ -571,7 +572,7 @@ impl App {
         let attention = agents.iter().skip(1).any(|a| a.status == Status::WaitingApproval);
         let count = agents.len() - 1;
         let label = format!("Agents {count}");
-        let mut btn = toggle_button(ui, icon::ROBOT, &label, count.to_string(), open);
+        let mut btn = helpers_button(ui, &label, count.to_string(), open);
         if attention && !open {
             btn = btn.on_hover_text("An agent needs your approval");
         }
@@ -639,7 +640,7 @@ impl App {
                     });
                     let mut agent_row = |ui: &mut Ui, agent: &Thread| {
                         let resp = row(ui, &agent.title, agent.id == t.id, 0.0, |ui| {
-                            dot(ui, status_color(agent));
+                            agent_mark(ui, &face(agent), agent.provider, Some(status_color(agent)));
                             if agent.status == Status::WaitingApproval {
                                 ui.label(RichText::new("Needs you").size(12.0).color(p().agent));
                             }
@@ -1499,15 +1500,6 @@ impl App {
                         if ui.button("Deny").clicked() {
                             self.core.answer(&t.id, &item.id, false);
                         }
-                        let several = self.core.lock().threads.iter().filter(|t| t.status == Status::WaitingApproval).count() > 1;
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if several {
-                                ui.label(RichText::new("next waiting").size(12.0).color(p().faint));
-                                keycap(ui, &self.keys.label(Action::Waiting));
-                            } else {
-                                ui.label(RichText::new("Esc stops the turn").size(12.0).color(p().faint));
-                            }
-                        });
                     });
                 }
                 Some(a) => {
@@ -1522,9 +1514,9 @@ impl App {
     }
 
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
-        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, c.name.clone(), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress(), c.last_turn_stopped, c.captain.as_ref().map(|k| (k.sprite.clone(), k.name.clone()))));
+        let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, face(c), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress(), c.last_turn_stopped, c.provider));
         let latest = c.as_ref().map_or_else(String::new, |c| self.cached_child_line(ui.ctx(), child, c.5).to_owned());
-        let shared: Vec<(&str, &[String])> = self.overlaps.iter().filter_map(|o| o.other(child).map(|n| (short(n), o.paths.as_slice()))).collect();
+        let shared: Vec<(&str, &[String])> = self.overlaps.iter().filter_map(|o| o.other(child).map(|n| (n, o.paths.as_slice()))).collect();
         let overlap = shared.first().map(|(name, paths)| {
             let hover: Vec<String> = shared.iter().map(|(n, ps)| format!("{n}: {}", ps.join(", "))).collect();
             (format!("overlaps {name}: {}", paths[0]), hover.join("\n"))
@@ -1549,7 +1541,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 // Status on the right first, so a long task line truncates instead of overlapping it.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some((color, status, _, _, _, _, _, stopped, _)) = &c {
+                    if let Some((_, status, _, _, _, _, _, stopped, _)) = &c {
                         let word = match status {
                             Status::Running => "running",
                             Status::WaitingApproval => "needs you",
@@ -1560,24 +1552,18 @@ impl App {
                             Status::Cancelled => "cancelled",
                         };
                         ui.label(tag(word));
-                        dot(ui, *color);
                     }
                     if let Some((done, total)) = c.as_ref().and_then(|c| c.6) {
                         ui.label(tag(&format!("{done}/{total}")));
                     }
-                    let captain = c.as_ref().and_then(|c| c.8.as_ref());
-                    let (emoji, name) = c.as_ref().map_or(("", ""), |(_, _, name, ..)| name.split_once(' ').unwrap_or(("", name)));
-                    let (emoji, name) = captain.map_or((emoji, name), |(_, captain)| ("", captain.as_str()));
+                    let name = c.as_ref().map_or_else(String::new, |c| c.2.1.clone());
                     ui.add_space(8.0);
-                    ui.label(tag(&if item.detail.is_empty() { name.to_string() } else { format!("{name} · {}", item.detail) }));
+                    ui.label(tag(&if item.detail.is_empty() { name } else { format!("{name} · {}", item.detail) }));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(ico(icon::GIT_FORK).color(p().muted));
-                        if let Some((art, _)) = captain {
-                            sprites::sprite(ui, art, 16.0, sprites::Pose::Still);
-                        }
-                        if !emoji.is_empty() {
-                            ui.label(RichText::new(emoji).color(p().muted));
-                        }
+                        match &c {
+                            Some(c) => agent_mark(ui, &c.2, c.8, Some(c.0)),
+                            None => ui.label(ico(icon::GIT_FORK).color(p().muted)),
+                        };
                         ui.add(egui::Label::new(RichText::new(&item.text).color(p().text)).truncate());
                     });
                 });
@@ -1655,10 +1641,6 @@ impl Overlap {
     }
 }
 
-fn short(name: &str) -> &str {
-    name.split_once(' ').map_or(name, |(_, n)| n)
-}
-
 fn overlaps(st: &State, lead: &str) -> Vec<Overlap> {
     let recent = crate::core::unix_now() - 600;
     let kids: Vec<_> = st.children(lead)
@@ -1670,7 +1652,7 @@ fn overlaps(st: &State, lead: &str) -> Vec<Overlap> {
         for (b, paths_b) in &kids[i + 1..] {
             let paths: Vec<String> = a.touched_paths.iter().filter(|x| paths_b.contains(x.as_str())).cloned().collect();
             if !paths.is_empty() {
-                out.push(Overlap { a: (a.id.clone(), a.name.clone()), b: (b.id.clone(), b.name.clone()), paths });
+                out.push(Overlap { a: (a.id.clone(), call_sign(&a.name)), b: (b.id.clone(), call_sign(&b.name)), paths });
             }
         }
     }
@@ -2399,7 +2381,7 @@ mod tests {
         let narrow = frame(380.0, vec![]);
         assert!(locate(&narrow, "Default").x < locate(&narrow, icon::ARROW_UP).x);
         for (width, button, expected) in [
-            (1340.0, icon::ROBOT, "Previous agents"),
+            (1340.0, "1", "Previous agents"),
             (1340.0, "Previous agents", "Check rendering"),
             (1340.0, icon::EYE, "Preview task"),
             (1340.0, icon::PENCIL_SIMPLE, "- [x] Preview task"),
@@ -2414,7 +2396,7 @@ mod tests {
             locate(&frame(width, vec![]), expected);
         }
         frame(640.0, vec![]);
-        let pos = locate(&frame(640.0, vec![]), icon::ROBOT);
+        let pos = locate(&frame(640.0, vec![]), "1");
         frame(640.0, vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             frame(640.0, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);

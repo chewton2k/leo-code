@@ -112,27 +112,27 @@ impl App {
     /// Actions first, then live threads (newest first, project name faint), filtered by `query`.
     fn palette_items(&self, mode: Mode, query: &str) -> Vec<(Cmd, String, String)> {
         let actions = [
-            (Cmd::Search(Mode::Threads), "Switch thread", Some(Action::Threads)),
-            (Cmd::NewThread, "New thread", Some(Action::NewThread)),
-            (Cmd::Search(Mode::Files), "Add file to draft", Some(Action::Files)),
-            (Cmd::Search(Mode::Symbols), "Add symbol to draft", Some(Action::Symbols)),
-            (Cmd::Agents, "Agents overview", Some(Action::Agents)),
-            (Cmd::History, "Thread history", None),
-            (Cmd::Waiting, "Jump to thread that needs you", Some(Action::Waiting)),
-            (Cmd::Changes, "Toggle Changes and checkpoints", Some(Action::Changes)),
-            (Cmd::CodeEditor, "Open Code editor", None),
-            (Cmd::CodeWorkspace, "Open Code workspace (expanded)", None),
-            (Cmd::Details, "Toggle tool details and thinking", Some(Action::Details)),
-            (Cmd::Prompt(true), "Previous message of yours", Some(Action::PrevPrompt)),
-            (Cmd::Prompt(false), "Next message of yours", Some(Action::NextPrompt)),
-            (Cmd::Terminal, "Toggle Terminal", Some(Action::Terminal)),
-            (Cmd::OpenProject, "Open project", Some(Action::OpenProject)),
-            (Cmd::Settings, "Settings", Some(Action::Settings)),
+            (Cmd::Search(Mode::Threads), "Switch thread"),
+            (Cmd::NewThread, "New thread"),
+            (Cmd::Search(Mode::Files), "Add file to draft"),
+            (Cmd::Search(Mode::Symbols), "Add symbol to draft"),
+            (Cmd::Agents, "Agents overview"),
+            (Cmd::History, "Thread history"),
+            (Cmd::Waiting, "Jump to thread that needs you"),
+            (Cmd::Changes, "Toggle Changes and checkpoints"),
+            (Cmd::CodeEditor, "Open Code editor"),
+            (Cmd::CodeWorkspace, "Open Code workspace (expanded)"),
+            (Cmd::Details, "Toggle tool details and thinking"),
+            (Cmd::Prompt(true), "Previous message of yours"),
+            (Cmd::Prompt(false), "Next message of yours"),
+            (Cmd::Terminal, "Toggle Terminal"),
+            (Cmd::OpenProject, "Open project"),
+            (Cmd::Settings, "Settings"),
         ];
         let st = self.core.lock();
         let matches_draft = mode == Mode::Threads && subsequence("draft", query);
-        actions.into_iter().filter(|(_, label, _)| mode == Mode::Commands && subsequence(label, query))
-            .map(|(cmd, label, action)| (cmd, label.to_string(), action.map_or_else(String::new, |a| self.keys.label(a))))
+        actions.into_iter().filter(|(_, label)| mode == Mode::Commands && subsequence(label, query))
+            .map(|(cmd, label)| (cmd, label.to_string(), String::new()))
             .chain(st.threads.iter().rev().filter(|t| !t.archived).filter_map(|t| {
                 let (place, false) = st.place(t)? else { return None };
                 let matches = subsequence(&t.title, query) || subsequence(place, query);
@@ -239,7 +239,6 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(heading).font(medium(14.0)).color(p().text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            keycap(ui, "esc");
                             close = ui.add(egui::Button::new(tag("Close")).frame_when_inactive(false)).clicked();
                         });
                     });
@@ -259,14 +258,14 @@ impl App {
                     }).inner;
                     ui.memory_mut(|m| m.request_focus(input_id));
                     let reset_scroll = palette.results.is_none() || edit.changed();
-                    let none_yet = format!("No threads yet. Close this panel and press {} to start one.", self.keys.label(Action::NewThread));
+                    let none_yet = "No threads yet.";
                     let empty = if matches!(palette.mode, Mode::Commands | Mode::Threads) {
                         if edit.changed() || palette.results.is_none() {
                             palette.results = Some(self.palette_items(palette.mode, &palette.query));
                             palette.sel = 0;
                         }
                         match (palette.mode, palette.query.trim().is_empty()) {
-                            (Mode::Threads, true) => &none_yet,
+                            (Mode::Threads, true) => none_yet,
                             (Mode::Threads, false) => "No matching threads. Try a project name or “draft”.",
                             _ => "No matching commands or threads.",
                         }
@@ -302,11 +301,7 @@ impl App {
                             let (_, label, project) = &items[i];
                             let r = row(ui, label, i == sel, 0.0, |ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if palette.mode == Mode::Commands && !matches!(items[i].0, Cmd::Thread(..)) {
-                                        if !project.is_empty() {
-                                            keycap(ui, project);
-                                        }
-                                    } else {
+                                    if !project.is_empty() {
                                         ui.add_sized(
                                             [ui.available_width() * 0.34, 18.0],
                                             egui::Label::new(RichText::new(project).size(12.0).color(p().muted)).truncate(),
@@ -323,7 +318,7 @@ impl App {
                             if moved && r.hovered() {
                                 hovered = Some(i);
                             }
-                            if r.on_hover_text(format!("{label}  {project}")).clicked() {
+                            if r.on_hover_text(format!("{label}  {project}").trim_end()).clicked() {
                                 pick = Some(i);
                             }
                         }
@@ -332,21 +327,12 @@ impl App {
                         sel = i;
                         palette.sel = i;
                     }
-                    if !items.is_empty() {
+                    if items.len() > 1 {
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let wide = ui.available_width() >= 310.0;
-                            keycap(ui, "↑↓");
-                            ui.label(tag("Navigate"));
-                            keycap(ui, "↵");
-                            ui.label(tag(if matches!(palette.mode, Mode::Commands | Mode::Threads) { "Select" } else { "Add to draft" }));
-                            if wide && items.len() > 1 {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(tag(&format!("{} of {}", sel + 1, items.len())));
-                                });
-                            }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(tag(&format!("{} of {}", sel + 1, items.len())));
                         });
                     }
                     if let Some(i) = pick.filter(|i| *i < items.len()) {

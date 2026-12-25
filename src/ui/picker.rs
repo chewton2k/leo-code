@@ -214,9 +214,6 @@ impl App {
                         ui.add(Label::new(ico(icon::CHECK).color(p().muted)).selectable(false));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if index < KEYS.len() {
-                            keycap(ui, &format!("⌘{}", index + 1));
-                        }
                         let tip = if favorite { "Remove from favorites" } else { "Add to favorites" };
                         let glyph = ico(icon::STAR).color(if favorite { p().warn } else { p().faint });
                         let button = ui.add(Button::new(glyph).frame(false)).on_hover_text(tip);

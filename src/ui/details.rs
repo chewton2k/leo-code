@@ -10,6 +10,8 @@ const LOAD_EVERY: Duration = crate::machine::EVERY;
 const TEXT: f32 = 13.0;
 const SMALL: f32 = 12.0;
 const ROW: f32 = 28.0;
+// Six and a half rows, so the cut one shows there is more.
+const AGENT_LIST: f32 = 188.0;
 const EDITORS: [&str; 5] = ["Visual Studio Code", "Cursor", "Zed", "Xcode", "Sublime Text"];
 
 #[derive(Default)]
@@ -134,8 +136,8 @@ impl App {
             self.side.merge_job = None;
             self.side.git_at = None;
             match result {
-                Ok(()) => self.toast(format!("Merged #{number}")),
-                Err(e) => self.toast(format!("Could not merge #{number}: {e}")),
+                Ok(()) => self.toast_as(Tone::Good, format!("Merged #{number}")),
+                Err(e) => self.toast_as(Tone::Bad, format!("Could not merge #{number}: {e}")),
             }
         }
         let Some(dir) = self.side.dir.clone() else { return };
@@ -198,7 +200,7 @@ impl App {
         let copy = line(ui, "Copy folder path", glyph, p().muted, |ui| name(ui, &shown));
         if copy.on_hover_text(format!("{dir} (click to copy)")).clicked() {
             ui.ctx().copy_text(dir.clone());
-            self.toast("Copied path");
+            self.toast_as(Tone::Good, "Copied path");
         }
         let editors = self.editors();
         let first = editors.first().copied();
@@ -289,7 +291,7 @@ impl App {
             });
             if r.on_hover_text("Click to copy branch name").clicked() {
                 ui.ctx().copy_text(branch.clone());
-                self.toast(format!("Copied branch “{branch}”"));
+                self.toast_as(Tone::Good, format!("Copied branch “{branch}”"));
             }
         } else {
             line(ui, "No git branch", icon::GIT_BRANCH, p().faint, |ui| name(ui, "No git branch"));
@@ -413,7 +415,7 @@ impl App {
             let failed = active.iter().filter(|a| a.status == Status::Failed).count();
             let mut draw_agent = |ui: &mut Ui, agent: &Thread| {
                 let r = row_of(ui, ROW, &agent.title, agent.id == thread.id, 0.0, |ui| {
-                    dot(ui, status_color(agent));
+                    agent_mark(ui, &face(agent), agent.provider, Some(status_color(agent)));
                     name(ui, &agent.title);
                 });
                 if r.clicked() {
@@ -421,30 +423,33 @@ impl App {
                 }
             };
             draw_agent(ui, &agents[0]);
-            for agent in active {
-                draw_agent(ui, agent);
-            }
-            if !finished.is_empty() || failed > 0 {
-                let toggle = line(ui, "Previous agents", icon::ROBOT, p().muted, |ui| {
-                    name(ui, "Previous agents");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        caret(ui, show_previous);
-                        ui.label(small(&finished.len().to_string()));
-                        if failed > 0 {
-                            ui.label(RichText::new(format!("{failed} failed")).size(SMALL).color(p().bad));
-                        }
-                    });
-                });
-                if toggle.clicked() {
-                    show_previous = !show_previous;
-                    ui.data_mut(|d| d.insert_temp(id, show_previous));
+            // Many agents scroll inside the card instead of pushing the sections below them away.
+            egui::ScrollArea::vertical().id_salt("overview-agents").max_height(AGENT_LIST).auto_shrink([false, true]).show(ui, |ui| {
+                for agent in active {
+                    draw_agent(ui, agent);
                 }
-                if show_previous {
-                    for agent in finished {
-                        draw_agent(ui, agent);
+                if !finished.is_empty() || failed > 0 {
+                    let toggle = line(ui, "Previous agents", icon::ROBOT, p().muted, |ui| {
+                        name(ui, "Previous agents");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            caret(ui, show_previous);
+                            ui.label(small(&finished.len().to_string()));
+                            if failed > 0 {
+                                ui.label(RichText::new(format!("{failed} failed")).size(SMALL).color(p().bad));
+                            }
+                        });
+                    });
+                    if toggle.clicked() {
+                        show_previous = !show_previous;
+                        ui.data_mut(|d| d.insert_temp(id, show_previous));
+                    }
+                    if show_previous {
+                        for agent in finished {
+                            draw_agent(ui, agent);
+                        }
                     }
                 }
-            }
+            });
             ui.separator();
         }
         padded(ui, |ui| self.provider_rows(ui, &thread));

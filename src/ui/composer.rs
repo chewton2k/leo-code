@@ -693,7 +693,6 @@ impl App {
                         ui.set_width(ui.available_width());
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            keycap(ui, &(n + 1).to_string());
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.add(egui::Label::new(RichText::new(label).font(medium(13.5)).color(p().text)).wrap().selectable(false));
@@ -739,7 +738,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
                 let stopping = t.status == Status::Stopping;
-                let stop = icon_button(ui, icon::STOP, "Stop", false, !stopping).on_hover_text("Stop (esc)");
+                let stop = icon_button(ui, icon::STOP, "Stop", false, !stopping).on_hover_text("Stop");
                 self.stop_prompt(t, &stop, !stopping && stop_shortcut);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let send = ui.add_enabled(ready, primary_button(if last { "Send answer" } else { "Next" }));
@@ -777,10 +776,10 @@ impl App {
         if let Some(t) = t.filter(|t| t.busy()) {
             let stopping = t.status == Status::Stopping;
             let label = if stopping { "Stopping…" } else { "Stop" };
-            let stop = icon_button(ui, icon::STOP, label, false, !stopping).on_hover_text("Stop (esc)").on_disabled_hover_text(label);
+            let stop = icon_button(ui, icon::STOP, label, false, !stopping).on_hover_text("Stop").on_disabled_hover_text(label);
             self.stop_prompt(t, &stop, !stopping && stop_shortcut);
             let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, has_draft)
-                .on_hover_text("Queue for after this turn (⌘↵)")
+                .on_hover_text("Queue for after this turn")
                 .on_disabled_hover_text("Write a message to queue");
             if queue.clicked() {
                 self.send();
@@ -796,7 +795,7 @@ impl App {
             let blocked = pair && self.project_path().is_none_or(|path| self.uncommitted.blocked(&path));
             let why = if blocked { "Try two isn't ready in this folder" } else { "Write a message to send" };
             let send = icon_button(ui, icon::ARROW_UP, label, true, has_draft && !blocked)
-                .on_hover_text(format!("{label} (⌘↵)"))
+                .on_hover_text(label)
                 .on_disabled_hover_text(why);
             if send.clicked() {
                 self.send();
@@ -954,21 +953,38 @@ impl App {
     /// An idle lead whose workers all finished after its last word offers to carry on.
     fn continue_chip(&self, ui: &mut Ui, t: &Thread) {
         let dismissed = ui.make_persistent_id(("dismissed-continue", &t.id));
-        let settled = self.core.workers_settled(&t.id).is_some_and(|(done, total)| total > 0 && done == total);
         // shortcut: item order cannot say if a worker finished after the lead's last item, so a trailing Child or Tool row stands in.
         let waiting = matches!(t.items.last().map(|i| &i.kind), Some(Kind::Child { .. } | Kind::Tool));
-        if t.status != Status::Idle || !settled || !waiting || ui.data(|d| d.get_temp::<u64>(dismissed)) == Some(t.turn) {
+        if t.status != Status::Idle || !waiting || ui.data(|d| d.get_temp::<u64>(dismissed)) == Some(t.turn) {
             return;
         }
+        let workers: Vec<_> = self.core.lock().children(&t.id).map(|c| (face(c), c.provider, c.status == Status::Failed, c.busy())).collect();
+        if workers.is_empty() || workers.iter().any(|w| w.3) {
+            return;
+        }
+        let failed = workers.iter().filter(|w| w.2).count();
         card(p().tint).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Workers finished ·").color(p().muted));
-                if ui.add(egui::Button::new(RichText::new("Continue").color(p().text)).frame(false)).clicked() {
-                    self.core.send(&t.id, "Your workers have finished. Check their results with leo.status, then continue the task.");
+                for (face, provider, ..) in workers.iter().take(5) {
+                    agent_mark(ui, face, *provider, None);
                 }
-                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
-                    ui.data_mut(|d| d.insert_temp(dismissed, t.turn));
+                ui.add_space(4.0);
+                let done = if workers.len() == 1 { "Worker finished".to_string() } else { format!("{} workers finished", workers.len()) };
+                ui.label(RichText::new(done).color(p().text));
+                if failed > 0 {
+                    ui.label(RichText::new(format!("{failed} failed")).color(p().bad));
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close = ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false));
+                    close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Dismiss"));
+                    if close.on_hover_text("Dismiss").clicked() {
+                        ui.data_mut(|d| d.insert_temp(dismissed, t.turn));
+                    }
+                    if ui.add(primary_button("Continue")).clicked() {
+                        self.core.send(&t.id, "Your workers have finished. Check their results with leo.status, then continue the task.");
+                    }
+                });
             });
         });
     }
@@ -1107,9 +1123,6 @@ impl App {
                                 }
                                 self.focus_composer = true;
                             }
-                            if index == 0 {
-                                keycap(ui, &self.keys.label(Action::SendQueued));
-                            }
                             let send = egui::Button::new((ico(icon::ARROW_UP).color(p().muted), RichText::new("Send now").color(p().muted)));
                             if button(ui, send, "Send now", blocked) {
                                 self.core.send_queued_now(&t.id, index, text);
@@ -1167,11 +1180,10 @@ impl App {
                     let effort = if effort.is_empty() { fallback_effort } else { Some(effort.as_str()) };
                     self.core.switch_provider(&t.id, provider, model, effort);
                 }
-                if let Some(last) = crate::core::last_request(&t.items)
+                if let Some((text, attached)) = crate::core::unfinished_request(t)
                     && ui.button("Retry").clicked()
                 {
-                    let images = last.attachments.iter().map(|path| PathBuf::from(path.as_str())).collect();
-                    self.core.send_with(&t.id, &last.text, images);
+                    self.core.send_with(&t.id, &text, attached.iter().map(PathBuf::from).collect());
                 }
                 if t.resume_at.is_some() && ui.button("Cancel resume").on_hover_text("Do not send again after the reset").clicked() {
                     self.core.cancel_resume(&t.id);

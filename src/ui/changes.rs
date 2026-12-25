@@ -1091,7 +1091,7 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if ui.add(egui::Button::new(ico(icon::MAGNIFYING_GLASS).color(if self.editor.find_open { p().accent } else { p().muted })).frame(false)).on_hover_text(format!("Find in file ({})", self.keys.label(Action::Filter))).clicked() {
+                    if ui.add(egui::Button::new(ico(icon::MAGNIFYING_GLASS).color(if self.editor.find_open { p().accent } else { p().muted })).frame(false)).on_hover_text("Find in file").clicked() {
                         self.editor.find_open = !self.editor.find_open;
                         self.editor.find_focus = self.editor.find_open;
                     }
@@ -1102,7 +1102,7 @@ impl App {
                     }
                     if toggle_button(ui, icon::COPY, "Copy path", "", false).clicked() {
                         ui.ctx().copy_text(open_path.clone());
-                        self.toast("Copied path");
+                        self.toast_as(Tone::Good, "Copied path");
                     }
                     self.open_file_menu(ui, &open_path);
                     if dirty && !conflict {
@@ -1593,25 +1593,33 @@ impl App {
             let selected = self.editor.tab == surface;
             let attention = surface == RightTab::Code && self.editor.has_attention();
             let label = if attention { format!("{name} •") } else { name.to_string() };
-            let text = RichText::new(label).font(medium(13.0)).color(if attention { p().danger } else { p().text });
-            let chip = ui.selectable_label(selected, text);
-            let chip = if attention { chip.on_hover_text("A file has a save error or disk conflict") } else { chip };
-            self.hot.insert(hot, chip.rect);
-            if chip.clicked() {
-                self.editor.tab = surface;
-                self.shells.grab = surface == RightTab::Terminal;
-            }
-            if chip.middle_clicked() {
-                close = Some(surface);
-            }
-            if selected {
-                let x = ui.add(egui::Button::new(ico(icon::X).size(11.0).color(p().faint)).frame(false));
-                x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {name}")));
-                self.hot.insert("tab-close", x.rect);
-                if x.clicked() {
+            let text = RichText::new(label).font(medium(13.0)).color(if attention { p().danger } else if selected { p().text } else { p().muted });
+            let pill = Frame::new()
+                .fill(if selected { p().soft() } else { Color32::TRANSPARENT })
+                .corner_radius(8)
+                .inner_margin(Margin { left: 10, right: if selected { 4 } else { 10 }, top: 2, bottom: 2 });
+            pill.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let chip = ui.add(egui::Button::new(text).frame(false).min_size(egui::vec2(0.0, 24.0)));
+                chip.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
+                let chip = if attention { chip.on_hover_text("A file has a save error or disk conflict") } else { chip };
+                self.hot.insert(hot, chip.rect);
+                if chip.clicked() {
+                    self.editor.tab = surface;
+                    self.shells.grab = surface == RightTab::Terminal;
+                }
+                if chip.middle_clicked() {
                     close = Some(surface);
                 }
-            }
+                if selected {
+                    let x = ui.add(egui::Button::new(ico(icon::X).size(11.0).color(p().faint)).frame_when_inactive(false).corner_radius(6).min_size(egui::vec2(20.0, 20.0)));
+                    x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {name}")));
+                    self.hot.insert("tab-close", x.rect);
+                    if x.clicked() {
+                        close = Some(surface);
+                    }
+                }
+            });
         }
         if self.editor.tab != RightTab::Launcher {
             let add = ui.add(egui::Button::new(ico(icon::PLUS).color(p().muted)).frame(false));
@@ -2074,7 +2082,7 @@ impl App {
                 return false;
             }
             if self.transcript_unloaded(&id) {
-                self.toast("Wait for the transcript to finish loading");
+                self.toast_as(Tone::Warn, "Wait for the transcript to finish loading");
                 return false;
             }
             self.core.send(&id, text);
@@ -2082,7 +2090,7 @@ impl App {
         }
         let Some(project) = self.project.clone() else { return false };
         if !self.core.lock().settings.prefs(provider).enabled {
-            self.toast("Enable the review provider in Settings first.");
+            self.toast_as(Tone::Warn, "Enable the review provider in Settings first.");
             return false;
         }
         let (model, effort) = {
@@ -2147,9 +2155,9 @@ impl App {
         if close {
             let pending_command = self.terminal_cmd.take().is_some();
             if let Some(error) = terminal.startup_error() {
-                self.toast(error);
+                self.toast_as(Tone::Bad, error);
             } else if pending_command {
-                self.toast("The shell exited before running the command. Try again.");
+                self.toast_as(Tone::Bad, "The shell exited before running the command. Try again.");
             }
             self.show_terminal = false;
             self.focus_composer = true;
@@ -2174,7 +2182,7 @@ impl App {
         }
         let Some(path) = path else {
             if self.terminal_cmd.take().is_some() {
-                self.toast("Select an available project before signing in or out.");
+                self.toast_as(Tone::Warn, "Select an available project before signing in or out.");
             }
             egui::Panel::bottom("terminal").show_collapsible(ui, &mut { self.show_terminal }, |ui| {
                 ui.label(RichText::new("Terminal unavailable until the worktree is ready.").color(p().faint));
@@ -2230,7 +2238,7 @@ impl App {
                     }
                     t.show(ui, self.show_terminal && self.palette.is_none() && !self.show_shortcuts);
                     if command_failed {
-                        self.toast("The shell could not start. Try the command again after reopening Terminal.");
+                        self.toast_as(Tone::Bad, "The shell could not start. Try the command again after reopening Terminal.");
                     }
                 } else {
                     ui.label(RichText::new("Starting shell…").color(p().faint));

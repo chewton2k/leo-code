@@ -2,7 +2,31 @@ use super::*;
 
 const MAX_TOASTS: usize = 3;
 
+#[derive(Default, Clone, Copy)]
+pub(super) enum Tone {
+    #[default]
+    Info,
+    Good,
+    Ask,
+    Warn,
+    Bad,
+}
+
+impl Tone {
+    fn look(self) -> (&'static str, egui::Color32) {
+        match self {
+            Self::Info => (icon::INFO, p().link),
+            Self::Good => (icon::CHECK_CIRCLE, p().good),
+            Self::Ask => (icon::BELL_RINGING, p().agent),
+            Self::Warn => (icon::WARNING, p().warn),
+            Self::Bad => (icon::WARNING_CIRCLE, p().bad),
+        }
+    }
+}
+
 pub(super) struct Toast {
+    pub(super) tone: Tone,
+    provider: Option<Provider>,
     text: String,
     action: Option<(String, ToastAction)>,
     born: Instant,
@@ -23,7 +47,18 @@ impl Toast {
 
 impl App {
     pub(super) fn toast(&mut self, text: impl Into<String>) {
-        self.push_toast(Toast { text: text.into(), action: None, born: Instant::now() });
+        self.toast_as(Tone::Info, text);
+    }
+
+    pub(super) fn toast_as(&mut self, tone: Tone, text: impl Into<String>) {
+        self.push_toast(Toast { tone, provider: None, text: text.into(), action: None, born: Instant::now() });
+    }
+
+    pub(super) fn toast_usage(&mut self, text: String) {
+        let lower = text.to_lowercase();
+        let provider = Provider::ALL.into_iter().find(|p| lower.starts_with(p.name()));
+        let tone = if text.contains(" 0% left") { Tone::Bad } else { Tone::Warn };
+        self.push_toast(Toast { tone, provider, text, action: None, born: Instant::now() });
     }
 
     pub(super) fn toast_quit_shortcut(&mut self) {
@@ -36,16 +71,17 @@ impl App {
         self.toast(hint);
     }
 
-    pub(super) fn toast_with_action(&mut self, text: impl Into<String>, label: impl Into<String>, action: ToastAction) {
-        self.push_toast(Toast { text: text.into(), action: Some((label.into(), action)), born: Instant::now() });
+    pub(super) fn toast_with_action(&mut self, text: impl Into<String>, label: impl Into<String>, action: ToastAction) -> &mut Toast {
+        self.push_toast(Toast { tone: Tone::Info, provider: None, text: text.into(), action: Some((label.into(), action)), born: Instant::now() })
     }
 
-    fn push_toast(&mut self, toast: Toast) {
+    fn push_toast(&mut self, toast: Toast) -> &mut Toast {
         if self.toasts.len() >= MAX_TOASTS {
             let drain = self.toasts.len() + 1 - MAX_TOASTS;
             self.toasts.drain(..drain);
         }
         self.toasts.push(toast);
+        self.toasts.last_mut().expect("just pushed")
     }
 
     pub(super) fn draw_toasts(&mut self, ctx: &egui::Context) {
@@ -76,23 +112,34 @@ impl App {
                     let drop = (6.0 * progress).round() as i8;
                     ui.scope(|ui| {
                         ui.set_opacity(progress);
+                        let (glyph, color) = toast.tone.look();
                         card(p().raised)
-                            .inner_margin(Margin::symmetric(12, 8))
+                            .stroke(Stroke::new(1.0, color.gamma_multiply(0.45)))
+                            .inner_margin(Margin { left: 10, right: 14, top: 9, bottom: 9 })
                             .outer_margin(Margin { top: drop, bottom: (6 - drop).max(0), ..Margin::ZERO })
                             .shadow(pop())
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    badge(ui, toast.provider, glyph, color);
                                     let button = if toast.action.is_some() { 96.0 } else { 0.0 };
-                                    ui.scope(|ui| {
-                                        ui.set_max_width((max_width - 24.0 - button).max(96.0));
-                                        ui.add(egui::Label::new(RichText::new(&toast.text).color(p().text)).truncate())
-                                            .on_hover_text(&toast.text);
-                                    });
-                                    if let Some((label, _)) = &toast.action {
-                                        ui.add_space(6.0);
-                                        if ui.button(RichText::new(label).color(p().text)).clicked() {
-                                            clicked = Some(index);
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width((max_width - 64.0 - button).max(96.0));
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        let (title, detail) = toast.text.split_once(" — ").unwrap_or((&toast.text, ""));
+                                        if detail.is_empty() {
+                                            ui.add_space(5.0);
                                         }
+                                        ui.add(egui::Label::new(RichText::new(title).color(p().text)).truncate()).on_hover_text(&toast.text);
+                                        if let Some(first) = detail.chars().next() {
+                                            let detail = first.to_uppercase().chain(detail.chars().skip(1)).collect::<String>();
+                                            ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(p().faint)).truncate());
+                                        }
+                                    });
+                                    if let Some((label, _)) = &toast.action
+                                        && ui.button(RichText::new(label).color(p().text)).clicked()
+                                    {
+                                        clicked = Some(index);
                                     }
                                 });
                             });
@@ -119,6 +166,19 @@ impl App {
     }
 }
 
+fn badge(ui: &mut Ui, provider: Option<Provider>, glyph: &str, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(30.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 15.0, color.gamma_multiply(0.16));
+    let Some(provider) = provider else {
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, icon_font(17.0), color);
+        return;
+    };
+    provider_logo(provider, 16.0).paint_at(ui, egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(16.0)));
+    let corner = rect.right_bottom() - egui::vec2(4.0, 4.0);
+    ui.painter().circle_filled(corner, 5.5, p().raised);
+    ui.painter().circle_filled(corner, 3.5, color);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,7 +186,7 @@ mod tests {
     #[test]
     fn action_extends_toast_lifetime() {
         let born = Instant::now();
-        let mut toast = Toast { text: String::new(), action: None, born };
+        let mut toast = Toast { tone: Tone::Info, provider: None, text: String::new(), action: None, born };
         assert_eq!(toast.expires() - born, Duration::from_millis(3500));
 
         toast.action = Some(("Open".into(), ToastAction::OpenThread("thread".into())));

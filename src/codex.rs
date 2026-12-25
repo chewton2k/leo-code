@@ -787,6 +787,9 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         return;
     }
     let Some((id, number, bound)) = route else {
+        if v["method"] == "turn/started" {
+            follow_up(core, srv, v);
+        }
         reject_request(srv, v);
         return;
     };
@@ -800,6 +803,74 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
             apply(core, srv, &id, number, ev);
         }
     } else if v["method"] == "turn/started" {
+        interrupt_if_stopping(core, srv, &id, number);
+    }
+}
+
+/// Codex starting a turn leo never asked for, as when a sub-agent reports back after the last one ended.
+/// Its events are held like those of a turn whose start reply is still coming, while the reader goes on.
+fn follow_up(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
+    let (Some(session), Some(remote)) = (v["params"]["threadId"].as_str(), remote_turn_id(v)) else { return };
+    if srv.compacting.lock().unwrap().contains_key(session) {
+        return;
+    }
+    let known = core.lock().threads.iter().find(|t| t.provider == Provider::Codex && t.session.as_deref() == Some(session)).map(|t| (t.id.clone(), t.turn));
+    let Some((id, last)) = known else { return };
+    let request = srv.next.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut turns = srv.turns.lock().unwrap();
+        if turns.contains_key(session) {
+            return;
+        }
+        let held = ActiveTurn { leo_id: id.clone(), number: last + 1, request, announced_id: Some(remote.to_string()), ..ActiveTurn::default() };
+        turns.insert(session.to_string(), held);
+    }
+    let (core, srv, session, remote) = (core.clone(), srv.clone(), session.to_string(), remote.to_string());
+    std::thread::spawn(move || {
+        let started = core.follow_up_turn(&id, Provider::Codex, last, |number| {
+            if let Some(turn) = srv.turns.lock().unwrap().values_mut().find(|t| t.request == request) {
+                turn.number = number;
+            }
+            drain_held(&core, &srv, request, &remote);
+        });
+        if started.is_none() {
+            srv.turns.lock().unwrap().retain(|_, t| t.request != request);
+            let stop = json!({"id": srv.next.fetch_add(1, Ordering::Relaxed), "method": "turn/interrupt", "params": {"threadId": session, "turnId": remote}});
+            let _ = srv.write(&stop);
+        }
+    });
+}
+
+/// `remote_id` stays unset until the held events are applied, so the reader queues new ones behind them.
+fn drain_held(core: &Arc<Core>, srv: &Arc<Server>, request: u64, remote: &str) {
+    loop {
+        let (id, number, held) = {
+            let mut turns = srv.turns.lock().unwrap();
+            let Some(turn) = turns.values_mut().find(|t| t.request == request) else { return };
+            let held = std::mem::take(&mut turn.early);
+            if held.is_empty() {
+                turn.remote_id = Some(remote.to_string());
+            }
+            (turn.leo_id.clone(), turn.number, held)
+        };
+        if held.is_empty() {
+            interrupt_if_stopping(core, srv, &id, number);
+            return;
+        }
+        for v in held {
+            if remote_turn_id(&v) != Some(remote) && v["method"] != "serverRequest/resolved" {
+                reject_request(srv, &v);
+                continue;
+            }
+            note_files(srv, &id, number, &v);
+            for ev in events(&v) {
+                apply(core, srv, &id, number, ev);
+            }
+            if v["method"] == "turn/completed" {
+                srv.turns.lock().unwrap().retain(|_, t| t.request != request);
+                return;
+            }
+        }
         interrupt_if_stopping(core, srv, &id, number);
     }
 }
@@ -1656,6 +1727,27 @@ mod tests {
         let request: Value = serde_json::from_str(&written).unwrap();
         assert_eq!(request["method"], "turn/interrupt");
         assert_eq!(request["params"], json!({"threadId": "session", "turnId": "late"}));
+    }
+
+    #[test]
+    fn a_turn_codex_starts_on_its_own_is_shown_and_finished() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        core.edit(&id, |t| (t.provider, t.turn, t.status, t.session) = (Provider::Codex, 1, Status::Idle, Some("session".into())));
+        let notify = |method, thread| json!({"method": method, "params": {"threadId": thread, "turn": {"id": "own", "status": "completed"}}});
+        dispatch(&core, &srv, &notify("turn/started", "stranger"));
+        assert_eq!(core.lock().thread(&id).unwrap().turn, 1);
+        dispatch(&core, &srv, &notify("turn/started", "session"));
+        for method in ["item/started", "item/completed"] {
+            dispatch(&core, &srv, &json!({"method": method, "params": {"threadId": "session", "turnId": "own", "item": {"id": "m", "type": "agentMessage", "text": "harbor"}}}));
+        }
+        dispatch(&core, &srv, &notify("turn/completed", "session"));
+        assert!(core.wait_until(Duration::from_secs(5), |st| st.thread(&id).is_some_and(|t| t.turn == 2 && !t.busy())));
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.items.iter().any(|i| i.kind == Kind::Assistant && i.text == "harbor"));
+        assert_eq!(t.status, Status::Idle);
     }
 
     #[test]

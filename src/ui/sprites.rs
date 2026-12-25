@@ -1,16 +1,17 @@
+use super::animals::ANIMALS;
 use super::*;
 
 pub(super) const PICKS: [&str; 10] = ["leo", "pinch", "iris", "quill", "mochi", "ribbit", "bolt", "inky", "pip", "boo"];
 pub(super) const HANDS: [&str; 3] = ["hand1", "hand2", "hand3"];
 
-struct Sprite {
-    name: &'static str,
-    eye_socket: char,
-    colors: &'static [(char, u32)],
-    rows: &'static [&'static str],
+pub(super) struct Sprite {
+    pub(super) name: &'static str,
+    pub(super) eye_socket: char,
+    pub(super) colors: &'static [(char, u32)],
+    pub(super) rows: &'static [&'static str],
 }
 
-const SPRITES: [Sprite; 13] = [
+const SPRITES: [Sprite; 14] = [
     Sprite {
         name: "leo",
         eye_socket: 'Y',
@@ -89,6 +90,12 @@ const SPRITES: [Sprite; 13] = [
         colors: &[('H', 0x8db898), ('S', 0xe9c49a), ('E', 0x1c1712), ('B', 0x5a8566), ('W', 0xf6f2e9)],
         rows: &["..HHHH..", ".HHHHHH.", "..SSSS..", ".SESSES.", "..SSSS..", ".BBBBBB.", ".BWBBWB.", "..B..B.."],
     },
+    Sprite {
+        name: "chick",
+        eye_socket: 'Y',
+        colors: &[('Y', 0xf5d35e), ('O', 0xe8893a), ('P', 0xf2a6a0), ('E', 0x1c1712)],
+        rows: &["............", ".....Y......", "....YYYY....", "...YYYYYY...", "..YYYYYYYY..", "..YEYYYYEY..", "..PYYOOYYP..", ".YYYYYYYYYY.", "..YYYYYYYY..", "...YYYYYY...", "....O..O....", "...OO..OO..."],
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -98,8 +105,18 @@ pub(super) enum Pose {
     Asleep,
 }
 
+/// A captain's character or a thread's animal; "bee 2" shares the bee.
+fn lookup(name: &str) -> Option<&'static Sprite> {
+    let name = name.split(' ').next()?;
+    SPRITES.iter().chain(&ANIMALS).find(|s| s.name == name)
+}
+
 fn find(name: &str) -> &'static Sprite {
-    SPRITES.iter().find(|s| s.name == name).unwrap_or(&SPRITES[4])
+    lookup(name).unwrap_or(&SPRITES[4])
+}
+
+pub(super) fn has(name: &str) -> bool {
+    lookup(name).is_some()
 }
 
 fn cell(sprite: &Sprite, ch: char, pose: Pose) -> Option<Color32> {
@@ -111,11 +128,15 @@ fn cell(sprite: &Sprite, ch: char, pose: Pose) -> Option<Color32> {
 
 pub(super) fn sprite(ui: &mut Ui, name: &str, size: f32, pose: Pose) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return response;
+    if ui.is_rect_visible(rect) {
+        paint(ui, rect, name, pose);
     }
+    response
+}
+
+pub(super) fn paint(ui: &Ui, rect: egui::Rect, name: &str, pose: Pose) {
     let art = find(name);
-    let dot = size / art.rows.len() as f32;
+    let dot = rect.width() / art.rows.len() as f32;
     let mut lift = 0.0;
     if pose == Pose::Working && ui.style().animation_time > 0.0 {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
@@ -133,7 +154,6 @@ pub(super) fn sprite(ui: &mut Ui, name: &str, size: f32, pose: Pose) -> egui::Re
         }
     }
     ui.painter().add(egui::Shape::mesh(mesh));
-    response
 }
 
 #[cfg(test)]
@@ -142,13 +162,14 @@ mod tests {
 
     #[test]
     fn every_character_is_a_square_grid_with_a_colour_for_each_mark() {
-        for art in &SPRITES {
+        for art in SPRITES.iter().chain(&ANIMALS) {
             let width = art.rows.len();
             for row in art.rows {
                 assert_eq!(row.chars().count(), width, "{}: {row}", art.name);
                 assert!(row.chars().all(|c| c == '.' || cell(art, c, Pose::Still).is_some()), "{}: {row}", art.name);
             }
         }
-        assert!(PICKS.iter().chain(&HANDS).all(|name| find(name).name == *name));
+        assert!(PICKS.iter().chain(&HANDS).chain(NAMES).all(|name| find(name).name == *name));
+        assert!(has("bee 2") && !has(""));
     }
 }

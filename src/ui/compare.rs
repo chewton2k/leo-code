@@ -264,7 +264,7 @@ impl App {
                     n => format!("Added changes to {n} file{} in your folder, uncommitted", plural(n)),
                 });
                 if let Some(why) = kept_folder {
-                    self.toast(format!("The other attempt's folder was kept: {why}"));
+                    self.toast_as(Tone::Warn, format!("The other attempt's folder was kept: {why}"));
                 }
                 if let Some(project) = project.filter(|_| watching) {
                     self.compare = None;
@@ -273,7 +273,7 @@ impl App {
             }
             Done::Kept(Ok((Brought::Conflicts(files), _))) => match self.compare.as_mut().filter(|_| watching) {
                 Some(compare) => compare.conflicts = Some((winner, files)),
-                None => self.toast(format!("Nothing was changed: {} conflict with your edits", files.join(", "))),
+                None => self.toast_as(Tone::Warn, format!("Nothing was changed: {} conflict with your edits", files.join(", "))),
             },
             Done::Resolved(Ok(true)) => {
                 if let Some(project) = project.filter(|_| watching) {
@@ -281,7 +281,7 @@ impl App {
                 }
             }
             Done::Resolved(Ok(false)) => self.toast("No conflict any more. Choose Keep this one again."),
-            Done::Kept(Err(error)) | Done::Resolved(Err(error)) => self.toast(error),
+            Done::Kept(Err(error)) | Done::Resolved(Err(error)) => self.toast_as(Tone::Bad, error),
         }
     }
 

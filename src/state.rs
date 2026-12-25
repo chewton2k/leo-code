@@ -323,6 +323,9 @@ pub struct Harness {
     pub confidence: Vec<u32>,
     #[serde(default)]
     pub spiked: bool,
+    /// The provider began the current turn on its own, so no request of the person's opens it.
+    #[serde(default)]
+    pub self_started: bool,
     /// The current turn edited a file through a provider's edit tool.
     #[serde(skip)]
     pub edited: bool,
@@ -368,7 +371,7 @@ pub struct Captain {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
-    /// Short animal name with emoji, e.g. "🦊 fox", unique among the project's threads.
+    /// Short animal name, e.g. "octopus", unique among the project's threads.
     #[serde(default)]
     pub name: String,
     pub project: String,
@@ -557,8 +560,12 @@ impl Thread {
     }
 
     pub fn stop_helpers(&mut self) {
+        self.end_helpers(HelperStatus::Stopped);
+    }
+
+    pub fn end_helpers(&mut self, how: HelperStatus) {
         for helper in self.helpers.iter_mut().filter(|h| h.status == HelperStatus::Running) {
-            helper.status = HelperStatus::Stopped;
+            helper.status = how;
         }
     }
 
@@ -1064,38 +1071,43 @@ fn transcript_slug(path: &std::path::Path) -> String {
     path.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-/// Only animals egui's bundled emoji font can draw (it stops at Unicode 6/7).
+/// "Agent Bee" from the stored "bee"; empty stays empty.
+pub fn call_sign(name: &str) -> String {
+    let mut chars = name.chars();
+    chars.next().map_or_else(String::new, |first| format!("Agent {}{}", first.to_uppercase(), chars.as_str()))
+}
+
 pub const NAMES: &[&str] = &[
-    "🐙 octopus",
-    "🐢 turtle",
-    "🐝 bee",
-    "🐋 whale",
-    "🐧 penguin",
-    "🐌 snail",
-    "🐉 dragon",
-    "🐖 pig",
-    "🐇 rabbit",
-    "🐺 wolf",
-    "🐬 dolphin",
-    "🐸 frog",
-    "🐼 panda",
-    "🐨 koala",
-    "🐯 tiger",
-    "🐘 elephant",
-    "🐍 snake",
-    "🐞 ladybug",
-    "🐫 camel",
-    "🐒 monkey",
-    "🐈 cat",
-    "🐕 dog",
-    "🐊 crocodile",
-    "🐠 fish",
-    "🐜 ant",
-    "🐡 blowfish",
-    "🐆 leopard",
-    "🐑 sheep",
-    "🐻 bear",
-    "🐹 hamster",
+    "octopus",
+    "turtle",
+    "bee",
+    "whale",
+    "penguin",
+    "snail",
+    "dragon",
+    "pig",
+    "rabbit",
+    "wolf",
+    "dolphin",
+    "frog",
+    "panda",
+    "koala",
+    "tiger",
+    "elephant",
+    "snake",
+    "ladybug",
+    "camel",
+    "monkey",
+    "cat",
+    "dog",
+    "crocodile",
+    "fish",
+    "ant",
+    "blowfish",
+    "leopard",
+    "sheep",
+    "bear",
+    "hamster",
 ];
 
 /// First animal not yet used in this project; numbered once all are taken.
@@ -1160,7 +1172,7 @@ mod tests {
     use super::*;
 
     fn long_thread(n: usize) -> Thread {
-        let mut t: Thread = serde_json::from_value(serde_json::json!({"id": "t", "name": "🐙 octopus", "project": "p", "parent": null,
+        let mut t: Thread = serde_json::from_value(serde_json::json!({"id": "t", "name": "octopus", "project": "p", "parent": null,
             "title": "Long", "provider": "claude", "model": "default", "effort": null, "status": "Running", "session": null, "depth": 0,
             "final_text": null, "usage": {"input": 0, "cached": 0, "output": 0, "turns": 0}})).unwrap();
         t.items = (0..n).map(|i| Item {

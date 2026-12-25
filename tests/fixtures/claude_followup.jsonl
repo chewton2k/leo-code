@@ -1,0 +1,14 @@
+{"type":"system","subtype":"init","session_id":"session1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sleep 8; echo harbor","run_in_background":true}}]}}
+{"type":"system","subtype":"task_started","task_id":"task1","tool_use_id":"toolu_1","description":"Sleep 8 seconds then echo harbor","task_type":"local_bash"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"Command running in background"}]},"tool_use_result":{"backgroundTaskId":"task1"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"started"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"started","num_turns":2}
+{"type":"system","subtype":"task_updated","task_id":"task1","patch":{"status":"completed","end_time":1798153463410}}
+{"type":"system","subtype":"task_notification","task_id":"task1","tool_use_id":"toolu_1","status":"completed","summary":"Background command \"Sleep 8 seconds then echo harbor\" completed (exit code 0)"}
+{"type":"system","subtype":"background_tasks_changed","tasks":[]}
+{"type":"system","subtype":"init","session_id":"session1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"Read","input":{"file_path":"/tmp/task.output"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"harbor"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"harbor"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"harbor","origin":{"kind":"task-notification","producer":"session-task","runId":"run1"},"num_turns":2}

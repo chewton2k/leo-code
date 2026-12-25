@@ -26,6 +26,7 @@ mod picker;
 mod preview;
 mod shells;
 mod activity;
+mod animals;
 mod sections;
 mod settings;
 mod sidebar;
@@ -39,7 +40,7 @@ mod widgets;
 
 use keys::{Action, Bound, Keys, SHORTCUTS};
 use settings::*;
-use toast::{Toast, ToastAction};
+use toast::{Toast, ToastAction, Tone};
 pub use widgets::*;
 
 type Job<T> = Arc<Mutex<Option<T>>>;
@@ -377,9 +378,9 @@ impl App {
             diag: Default::default(),
         };
         match app.editor.restore_recovery(&app.core.store) {
-            Ok(files) if !files.is_empty() => app.toast(format!("Recovered editor drafts for {}", files.join(", "))),
+            Ok(files) if !files.is_empty() => app.toast_as(Tone::Good, format!("Recovered editor drafts for {}", files.join(", "))),
             Ok(_) => {}
-            Err(error) => app.toast(error),
+            Err(error) => app.toast_as(Tone::Bad, error),
         }
         app
     }
@@ -472,7 +473,7 @@ impl App {
             st.settings.prefs(provider).enabled && second.is_none_or(|(p, _, _)| st.settings.prefs(*p).enabled)
         };
         if !enabled {
-            self.toast("Enable the provider in Settings before sending.");
+            self.toast_as(Tone::Warn, "Enable the provider in Settings before sending.");
         }
         enabled
     }
@@ -494,11 +495,11 @@ impl App {
         let command = text.strip_prefix('/').map(|t| t.split_once(char::is_whitespace).unwrap_or((t, "")));
         if let Some((name, arg)) = command.filter(|(name, _)| crate::skills::LEO_COMMANDS.iter().any(|(n, _)| n == name)) {
             let Some(id) = self.thread.clone() else {
-                self.toast(format!("Start a thread first, then use /{name}"));
+                self.toast_as(Tone::Warn, format!("Start a thread first, then use /{name}"));
                 return;
             };
             if self.core.lock().thread(&id).is_some_and(|t| t.worktree_pending) {
-                self.toast("The worktree must be ready before running this command.");
+                self.toast_as(Tone::Warn, "The worktree must be ready before running this command.");
                 return;
             }
             if matches!(name, "leo:review" | "leo:btw") && !self.provider_enabled() {
@@ -512,7 +513,7 @@ impl App {
             return;
         }
         if self.second.is_some() && self.thread.is_none() && self.project_path().is_none_or(|path| self.uncommitted.blocked(&path)) {
-            self.toast("Try two isn't ready in this folder. See the note under the models, or turn it off.");
+            self.toast_as(Tone::Warn, "Try two isn't ready in this folder. See the note under the models, or turn it off.");
             return;
         }
         let images = composer::take_images(self.draft_key());
@@ -572,7 +573,7 @@ impl App {
                 self.clear_draft();
                 self.focus_composer = true;
             }
-            Err(e) => self.toast(e),
+            Err(e) => self.toast_as(Tone::Bad, e),
         }
     }
 
@@ -842,7 +843,6 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Shortcuts").font(medium(15.0)).color(p().text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            keycap(ui, "esc");
                             if ui.add(egui::Button::new(tag("Close")).frame_when_inactive(false)).clicked() {
                                 close = true;
                             }
@@ -1104,7 +1104,7 @@ impl eframe::App for App {
         self.removal_modal(&ctx);
         if let Some(text) = self.diag.take_copy() {
             ctx.copy_text(text);
-            self.toast("Diagnostics copied");
+            self.toast_as(Tone::Good, "Diagnostics copied");
         }
         self.update_git(&ctx);
         self.tick_editor(&ctx);
@@ -1332,7 +1332,7 @@ impl App {
                     if notify_enabled && !focused {
                         notify("Plan usage", &text);
                     }
-                    self.toast(text);
+                    self.toast_usage(text);
                 }
                 return self.last_pending;
             }
@@ -1350,7 +1350,7 @@ impl App {
                 .chain(just_stopped)
                 .map(|t| {
                     let stopped = t.items.last().is_some_and(|item| matches!(item.kind, Kind::Notice) && item.text == "Stopped");
-                    (t.id.clone(), (t.name.clone(), t.title.clone(), t.status, stopped))
+                    (t.id.clone(), (face(t).1, t.title.clone(), t.status, stopped))
                 })
                 .collect();
             (busy, waiting, stopping, names, (st.settings.notify, st.settings.keep_awake), pending, sig)
@@ -1363,7 +1363,7 @@ impl App {
             if *stopped || self.seen_stopping.contains(id) {
                 self.toast(format!("Stopped “{title}”"));
             } else if !self.thread_view_visible() || self.thread.as_ref() != Some(id) {
-                self.toast_with_action(format!("“{title}” finished"), "Open", ToastAction::OpenThread(id.clone()));
+                self.toast_with_action(format!("“{title}” finished"), "Open", ToastAction::OpenThread(id.clone())).tone = if *status == Status::Failed { Tone::Bad } else { Tone::Good };
             }
         }
         if focused && !self.first_frame {
@@ -1373,7 +1373,7 @@ impl App {
                 .filter_map(|id| names.get(id).map(|(_, title, ..)| (id.clone(), title.clone())))
                 .collect();
             for (id, title) in asks {
-                self.toast_with_action(format!("“{title}” needs you"), "Open", ToastAction::OpenThread(id));
+                self.toast_with_action(format!("“{title}” needs you"), "Open", ToastAction::OpenThread(id)).tone = Tone::Ask;
             }
         }
         if notify_enabled && !focused && !self.first_frame {
@@ -1392,7 +1392,7 @@ impl App {
             if notify_enabled && !focused {
                 notify("Plan usage", &text);
             }
-            self.toast(text);
+            self.toast_usage(text);
         }
         let want_awake = keep_awake && !busy.is_empty();
         if want_awake && self.awake.is_none() {

@@ -202,7 +202,7 @@ impl App {
         ui.put(rect, egui::Label::new(ico(icon::SIDEBAR_SIMPLE).color(color)).selectable(false));
         self.hot.insert("sidebar-toggle", rect);
         let verb = if self.sidebar_hidden { "Show" } else { "Hide" };
-        if r.on_hover_text(format!("{verb} sidebar {}", self.keys.label(Action::Sidebar))).clicked() {
+        if r.on_hover_text(format!("{verb} sidebar")).clicked() {
             self.sidebar_hidden = !self.sidebar_hidden;
         }
     }
@@ -689,28 +689,18 @@ impl App {
                     mark.on_hover_text(word);
                 }
             }
-            if let Some(c) = &t.captain {
-                super::sprites::sprite(ui, &c.sprite, 16.0, super::sprites::Pose::Still);
-            } else {
-                let name = t.name.split(' ').next().unwrap_or("");
-                ui.label(RichText::new(name).size(16.0).color(if t.archived { p().faint } else { p().muted })).on_hover_text(&t.name);
-            }
+            ui.scope(|ui| {
+                if t.archived {
+                    ui.multiply_opacity(0.5);
+                }
+                agent_mark(ui, &face(t), t.provider, None);
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if hovered && draft.is_none() {
                     let label = if t.archived { "Unarchive" } else { "Archive" };
                     let button = ui.add_sized([20.0, 20.0], egui::Button::new(ico(icon::ARCHIVE).color(p().muted)).frame(false));
                     button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
                     archive = button.on_hover_text(label).clicked();
-                } else {
-                    let logo = provider_logo(t.provider, 13.0);
-                    let logo = if t.archived {
-                        logo.tint(p().faint)
-                    } else if t.provider == Provider::Codex {
-                        logo.tint(if selected { p().muted } else { p().faint })
-                    } else {
-                        logo
-                    };
-                    ui.add(logo).on_hover_text(t.provider.name());
                 }
                 if t.archived {
                     ui.label(RichText::new("archived").size(12.0).color(p().faint));

@@ -161,7 +161,7 @@ impl Core {
                 return None;
             }
             let asked = t.items.iter().rposition(|i| i.kind == Kind::User && i.detail != STEER_DETAIL)?;
-            let produced = t.session.is_some() && t.items[asked..].iter().any(|i| matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Thinking));
+            let produced = t.harness.self_started || t.session.is_some() && t.items[asked..].iter().any(|i| matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Thinking));
             let (text, images) = if produced {
                 ("Continue where you left off.".to_string(), vec![])
             } else {
@@ -241,6 +241,9 @@ impl Core {
             let mut codex_spent = false;
             let busy_workers: Vec<String> = st.children(thread).filter(|c| c.busy()).map(|c| c.id.clone()).collect();
             let (children_busy, auto_continue) = (!busy_workers.is_empty(), settings.auto_continue);
+            // Workers a self-started turn's lead was still waiting on that have finished since.
+            let waited = st.thread(thread).map(|t| t.harness.awaiting.clone()).unwrap_or_default();
+            let unheard: String = st.children(thread).filter(|c| !c.busy() && waited.contains(&c.id)).map(worker_report).collect();
             let t = st.thread_mut(thread).unwrap();
             // A provider may report completion while the MCP response is still being written.
             // Its stop acknowledgement or the existing stop timeout finishes the rebuild after the reply.
@@ -360,12 +363,19 @@ impl Core {
                     // A worker's answer outlives the compaction turn that follows it.
                     t.final_text = if compacted && text.is_none() { t.final_text.take() } else { text.map(|s| truncate(&s, FINAL_CAP)) };
                     if t.queue.is_empty() {
-                        if !asks(&t.items) {
-                            t.harness.awaiting = busy_workers;
+                        if asks(&t.items) {
+                            t.harness.awaiting.clear();
+                        } else {
+                            t.harness.awaiting.retain(|id| !busy_workers.contains(id));
+                            t.harness.awaiting.extend(busy_workers);
                         }
                         // A compaction that just finished still owes the turn before it its follow-up.
                         let next = if asking || rebuilding > 0 { FollowUp::None } else { follow_up(t, children_busy, auto_continue, unix_now()) };
-                        let start = self.follow(t, next);
+                        let start = if !unheard.is_empty() && !children_busy && !asking && !asks(&t.items) && auto_continue && t.harness.pokes < MAX_POKES {
+                            Some(self.auto_turn(t, format!("{WORKERS_DONE}{unheard}")))
+                        } else {
+                            self.follow(t, next)
+                        };
                         // A worker nobody is watching frees its process; the next send resumes it.
                         if start.is_none()
                             && !t.has_running_helpers()
@@ -408,7 +418,7 @@ impl Core {
                     let tier = t.tier.as_deref().unwrap_or(crate::mcp::DEFAULT_TIER);
                     let listed = provider::Listed { codex_live: &live, codex: &listed, agy: &agy_listed };
                     let (model, effort) = provider::fallback_model(next, task_routing || t.is_worker(), tier, &settings, listed);
-                    let (task, images) = last_request(&t.items).map(|i| (i.text.clone(), i.attachments.clone())).unwrap_or_default();
+                    let (task, images) = unfinished_request(t).unwrap_or_default();
                     t.handoff = Some(handoff(t, Some(&task)));
                     t.reset_context();
                     t.context_window = 0;
@@ -431,7 +441,7 @@ impl Core {
                         && !t.is_worker()
                         && !t.archived
                         && t.captain.as_ref().is_none_or(|c| c.resume)
-                        && let Some(task) = last_request(&t.items).map(|i| i.text.clone())
+                        && let Some((task, _)) = unfinished_request(t)
                     {
                         (t.resume_at, t.resume_text) = (Some(at), Some(task));
                         t.items.push(Item::new(Kind::Notice, format!("Resumes at {}", reset_label(at))));

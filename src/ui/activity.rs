@@ -64,10 +64,10 @@ fn empty(ui: &mut Ui, title: &str, body: &str) {
     });
 }
 
-fn entry(ui: &mut Ui, color: Color32, title: &str, meta: &str, selected: bool, indent: f32) -> egui::Response {
+fn entry(ui: &mut Ui, (face, provider, color): (&(String, String), Provider, Color32), title: &str, meta: &str, selected: bool, indent: f32) -> egui::Response {
     row_of(ui, ENTRY, title, selected, indent, |ui| {
         ui.style_mut().interaction.selectable_labels = false;
-        dot(ui, color);
+        agent_mark(ui, face, provider, Some(color));
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(3.0);
@@ -118,16 +118,22 @@ impl App {
             return empty(ui, "No agents yet", "Workers and sub-agents this thread starts show here.");
         }
         let mut open = None;
+        // With more than one list, each scrolls on its own so a long one cannot push the rest out of sight.
+        let lists = usize::from(family.len() > 1) + family.iter().filter(|t| !t.helpers.is_empty()).count();
+        let tallest = if lists > 1 { (ui.available_height() * 0.45).max(160.0) } else { f32::INFINITY };
+        let list = |salt: egui::Id| egui::ScrollArea::vertical().id_salt(salt).max_height(tallest).auto_shrink([false, true]);
         egui::ScrollArea::vertical().id_salt("agents-panel").auto_shrink([false, true]).show(ui, |ui| {
             if family.len() > 1 {
                 heading(ui, "Threads");
-                for t in &family {
-                    let model = model_label(&self.core.lock(), &t.model);
-                    let meta = format!("{model} · {} tokens", compact(total(&t.usage)));
-                    if entry(ui, status_color(t), &t.title, &meta, self.thread.as_ref() == Some(&t.id), 0.0).clicked() {
-                        open = Some((t.project.clone(), t.id.clone()));
+                list(egui::Id::new("agent-threads")).show(ui, |ui| {
+                    for t in &family {
+                        let model = model_label(&self.core.lock(), &t.model);
+                        let meta = format!("{model} · {} tokens", compact(total(&t.usage)));
+                        if entry(ui, (&face(t), t.provider, status_color(t)), &t.title, &meta, self.thread.as_ref() == Some(&t.id), 0.0).clicked() {
+                            open = Some((t.project.clone(), t.id.clone()));
+                        }
                     }
-                }
+                });
             }
             for t in family.iter().filter(|t| !t.helpers.is_empty()) {
                 if family.len() > 1 {
@@ -135,19 +141,21 @@ impl App {
                 } else {
                     heading(ui, "Sub-agents");
                 }
-                for (helper, child) in ordered(&t.helpers) {
-                    let color = match helper.status {
-                        HelperStatus::Running => p().agent,
-                        HelperStatus::Done => p().good,
-                        HelperStatus::Failed => p().bad,
-                        HelperStatus::Stopped => p().faint,
-                    };
-                    let model = model_label(&self.core.lock(), &helper.model);
-                    let response = entry(ui, color, &helper.name, &helper_meta(helper, model), false, if child { 16.0 } else { 0.0 });
-                    if !helper.report.is_empty() {
-                        response.on_hover_text(&helper.report);
+                list(egui::Id::new(("helpers", &t.id))).show(ui, |ui| {
+                    for (helper, child) in ordered(&t.helpers) {
+                        let color = match helper.status {
+                            HelperStatus::Running => p().agent,
+                            HelperStatus::Done => p().good,
+                            HelperStatus::Failed => p().bad,
+                            HelperStatus::Stopped => p().faint,
+                        };
+                        let model = model_label(&self.core.lock(), &helper.model);
+                        let response = entry(ui, (&Default::default(), t.provider, color), &helper.name, &helper_meta(helper, model), false, if child { 16.0 } else { 0.0 });
+                        if !helper.report.is_empty() {
+                            response.on_hover_text(&helper.report);
+                        }
                     }
-                }
+                });
             }
         });
         if let Some((project, id)) = open {

@@ -127,6 +127,35 @@ pub(super) fn dot(ui: &mut Ui, color: Color32) -> egui::Response {
     resp
 }
 
+/// A thread's portrait and what to call it: its captain's, else its animal.
+pub(super) fn face(t: &Thread) -> (String, String) {
+    t.captain.as_ref().map_or_else(|| (t.name.clone(), call_sign(&t.name)), |c| (c.sprite.clone(), c.name.clone()))
+}
+
+/// A thread's portrait with its provider in a small badge, or the provider's logo when there is none.
+/// The status dot takes the top corner under a badge, else the bottom one.
+pub(super) fn agent_mark(ui: &mut Ui, (art, who): &(String, String), provider: Provider, status: Option<Color32>) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(28.0, 20.0), Sense::hover());
+    let main = egui::Rect::from_min_size(r.left_top() + egui::vec2(0.0, 1.0), egui::Vec2::splat(18.0));
+    let portrait = sprites::has(art);
+    let corner = if portrait {
+        sprites::paint(ui, main, art, sprites::Pose::Still);
+        let badge = main.right_bottom() + egui::vec2(3.0, -4.0);
+        ui.painter().circle(badge, 5.5, p().raised, Stroke::new(1.0, p().line));
+        provider_logo(provider, 8.0).paint_at(ui, egui::Rect::from_center_size(badge, egui::Vec2::splat(8.0)));
+        main.right_top() + egui::vec2(3.0, 3.0)
+    } else {
+        let logo = main.shrink(2.0);
+        provider_logo(provider, 14.0).paint_at(ui, logo);
+        logo.right_bottom() - egui::vec2(1.0, 2.0)
+    };
+    if let Some(status) = status {
+        ui.painter().circle_filled(corner, 4.0, p().raised);
+        ui.painter().circle_filled(corner, 2.8, status);
+    }
+    resp.on_hover_text(if portrait { format!("{who} · {}", provider.name()) } else { provider.name().to_string() })
+}
+
 pub(super) fn status_color(t: &Thread) -> Color32 {
     match t.status {
         Status::Running | Status::WaitingApproval => p().agent,
@@ -382,17 +411,29 @@ pub(super) fn label_with_note(ui: &mut Ui, label: &str, note: &str) {
 
 /// Centered transcript column, max 760 wide with 20px gutters.
 pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
+    column_beside(ui, 0.0, f);
+}
+
+/// The column centered in the whole chat, moving left only as far as `covered` points on its right need.
+pub(super) fn column_beside(ui: &mut Ui, covered: f32, f: impl FnOnce(&mut Ui)) {
     let rect = ui.available_rect_before_wrap();
     let clip = ui.clip_rect();
     let left = rect.left().max(clip.left());
     let rect = rect.with_min_x(left).with_max_x(rect.right().min(clip.right()).max(left));
-    let w = (rect.width() - 40.0).clamp(0.0, 760.0);
-    let rect = rect.with_min_x(rect.center().x - w / 2.0).with_max_x(rect.center().x + w / 2.0);
+    let (min, max) = column_span(rect.x_range(), covered);
+    let rect = rect.with_min_x(min).with_max_x(max);
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        ui.set_width(w);
+        ui.set_width(rect.width());
         ui.set_clip_rect(rect.with_min_y(clip.top()).with_max_y(clip.bottom()).intersect(clip));
         f(ui);
     });
+}
+
+pub(super) fn column_span(free: egui::Rangef, covered: f32) -> (f32, f32) {
+    let width = (free.span() - 40.0).clamp(0.0, 760.0);
+    let centered = (free.min + free.max + covered - width) / 2.0;
+    let left = centered.min(free.max - 20.0 - width).max(free.min);
+    (left, left + width)
 }
 
 /// A 4px meter: hairline track, muted fill, the bad colour from 90%.
@@ -475,8 +516,19 @@ pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
 }
 
 pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, badge: impl Into<egui::WidgetText>, on: bool) -> egui::Response {
-    let badge = badge.into();
-    let icon = ico(glyph).color(p().muted);
+    toggle(ui, ico(glyph).color(p().muted).into(), text, badge.into(), on).response
+}
+
+pub(super) fn helpers_button(ui: &mut Ui, text: &str, badge: String, on: bool) -> egui::Response {
+    let id = egui::Id::new("helpers-chick");
+    let button = toggle(ui, egui::Atom::custom(id, egui::Vec2::splat(18.0)), text, badge.into(), on);
+    if let Some(rect) = button.rect(id) {
+        super::sprites::paint(ui, rect, "chick", super::sprites::Pose::Still);
+    }
+    button.response
+}
+
+fn toggle(ui: &mut Ui, icon: egui::Atom<'static>, text: &str, badge: egui::WidgetText, on: bool) -> egui::AtomLayoutResponse {
     let b = if badge.is_empty() { egui::Button::new(icon) } else { egui::Button::new((icon, badge)) };
     let b = b
         .stroke(Stroke::NONE)
@@ -484,9 +536,10 @@ pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, badge: impl In
         .min_size(egui::vec2(28.0, 28.0))
         .frame_when_inactive(on);
     // A fill override would also hide hover and press, so only the on state sets one.
-    let response = ui.add(if on { b.fill(p().soft()) } else { b });
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), on, text));
-    response.on_hover_text(text)
+    let mut button = if on { b.fill(p().soft()) } else { b }.atom_ui(ui);
+    button.response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, button.response.enabled(), on, text));
+    button.response = button.response.on_hover_text(text);
+    button
 }
 
 pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, enabled: bool) -> egui::Response {
@@ -500,6 +553,15 @@ pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_column_centers_in_the_whole_chat_until_the_card_is_in_the_way() {
+        let free = |right: f32| egui::Rangef::new(0.0, right);
+        assert_eq!(column_span(free(1000.0), 0.0), (120.0, 880.0));
+        assert_eq!(column_span(free(1400.0), 300.0), (470.0, 1230.0));
+        assert_eq!(column_span(free(900.0), 300.0), (120.0, 880.0));
+        assert_eq!(column_span(free(500.0), 300.0), (20.0, 480.0));
+    }
 
     #[test]
     fn wide_choices_do_not_cover_the_setting_description() {

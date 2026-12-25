@@ -734,9 +734,9 @@ impl App {
                 Ok(link) => {
                     self.pairing = qrcode::QrCode::new(&link).ok();
                     ui.ctx().copy_text(link);
-                    self.toast("Pairing link copied");
+                    self.toast_as(Tone::Good, "Pairing link copied");
                 }
-                Err(why) => self.toast(format!("Could not make a link: {why}")),
+                Err(why) => self.toast_as(Tone::Bad, format!("Could not make a link: {why}")),
             }
         }
         if next != saved {
@@ -1417,7 +1417,7 @@ impl App {
                 ui.label(RichText::new("Settings  /").font(medium(15.0)).color(p().faint));
                 ui.label(RichText::new(SETTINGS_TABS[tab].1).font(medium(15.0)).color(p().text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let close = icon_button(ui, icon::X, "Close settings (esc)", false, true);
+                    let close = icon_button(ui, icon::X, "Close settings", false, true);
                     self.hot.insert("settings-close", close.rect);
                     if close.clicked() {
                         self.show_settings = false;
