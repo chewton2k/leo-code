@@ -356,18 +356,20 @@ impl Notes {
             }
             Frame::new().fill(p().raised).corner_radius(8).outer_margin(Margin::symmetric(8, 2)).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
                 ui.set_width(width - 40.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let delete = ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false).min_size(vec2(24.0, 24.0)));
-                    let remove_label = if c.by.is_some() { "Drop this comment" } else { "Remove comment" };
-                    delete.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, remove_label));
-                    if delete.on_hover_text(remove_label).clicked() {
-                        remove = Some(i);
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        if let Some((by, _)) = &c.by {
-                            ui.add(provider_logo(*by, 13.0));
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let delete = ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false).min_size(vec2(24.0, 24.0)));
+                        let remove_label = if c.by.is_some() { "Drop this comment" } else { "Remove comment" };
+                        delete.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, remove_label));
+                        if delete.on_hover_text(remove_label).clicked() {
+                            remove = Some(i);
                         }
-                        ui.add(egui::Label::new(RichText::new(&c.note).size(12.0).color(p().text)).wrap());
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            if let Some((by, _)) = &c.by {
+                                ui.add(provider_logo(*by, 13.0));
+                            }
+                            ui.add(egui::Label::new(RichText::new(&c.note).size(12.0).color(p().text)).wrap());
+                        });
                     });
                 });
             });

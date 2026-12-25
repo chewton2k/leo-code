@@ -1979,7 +1979,12 @@ impl App {
                     _ if self.git_thread.is_some() => ("No changes in this thread", p().faint),
                     _ => ("No changes", p().faint),
                 };
-                Frame::new().inner_margin(16).show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).color(color)).wrap()));
+                Frame::new().inner_margin(16).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+                    if matches!(changes, Some(Ok(_))) && text == "No changes in this thread" {
+                        ui.add(egui::Label::new(RichText::new("There is nothing to review yet.").size(12.0).color(p().faint)).wrap());
+                    }
+                });
             }
             Frame::new().inner_margin(Margin::symmetric(8, 0)).show(ui, |ui| self.changes_list(ui, view, store, None, &mut open_editor_path, &mut asked));
         });
@@ -3104,6 +3109,69 @@ mod tests {
         }
         assert_eq!(app.thread, Some(id));
         assert!(!app.show_agents && app.draft.is_empty());
+    }
+
+    #[test]
+    fn a_reviewers_comments_stay_one_row_each_in_the_diff_and_can_be_dropped() {
+        let dir = crate::core::tests::TestDir::new();
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let cwd = repo.to_str().unwrap();
+        assert!(std::process::Command::new("git").current_dir(&repo).args(["init", "-q", "--template="]).status().unwrap().success());
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        let before = crate::git::snapshot(cwd, Duration::from_secs(10)).unwrap();
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        let after = crate::git::snapshot(cwd, Duration::from_secs(10)).unwrap();
+
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(cwd);
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let found = ["First problem.", "Second problem."]
+            .map(|note| crate::core::Finding { path: "a.txt".into(), line: 1, new_side: true, text: "two".into(), note: note.into() });
+        let mut card = Item::new(Kind::Review { by: Provider::Codex, state: Reviewed::Found(2) }, "Review the changes");
+        card.detail = serde_json::to_string(&found).unwrap();
+        app.core.edit(&id, |t| {
+            t.change_trees.insert("a.txt".into(), (before, after));
+            t.touched_paths.push("a.txt".into());
+            t.items.push(card);
+        });
+        app.open_thread(project, id.clone());
+        app.show_changes = true;
+        app.editor.tab = RightTab::Changes;
+        app.editor.expanded = true;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let frame = |app: &mut App, events| {
+            app.hot.clear();
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                app.update_git(&ctx);
+                app.changes_content(ui);
+            });
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            nodes.iter().filter(|(_, n)| n.label() == Some("Drop this comment")).filter_map(|(_, n)| n.bounds()).collect::<Vec<_>>()
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        while frame(&mut app, vec![]).len() < 2 {
+            assert!(Instant::now() < until, "the comments never showed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        frame(&mut app, vec![]);
+        let drops = frame(&mut app, vec![]);
+        assert!(drops[1].y0 - drops[0].y0 < 60.0, "{drops:?}");
+
+        let pos = egui::pos2((drops[0].x0 + drops[0].x1) as f32 / 2.0, (drops[0].y0 + drops[0].y1) as f32 / 2.0);
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, vec![egui::Event::PointerMoved(pos), button]);
+        }
+        assert_eq!(frame(&mut app, vec![]).len(), 1);
+        let kept: Vec<String> = app.core.lock().thread(&id).unwrap().items.iter().flat_map(|i| i.findings()).map(|f| f.note).collect();
+        assert_eq!(kept, ["Second problem."]);
     }
 
     #[test]
