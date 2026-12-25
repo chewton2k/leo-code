@@ -25,6 +25,7 @@ const (
 	maxCommandBytes = 64 * 1024
 	pushWorkers     = 8
 	pushTimeout     = 15 * time.Second
+	pushContact     = "leo-push@example.com"
 )
 
 var (
@@ -50,7 +51,6 @@ type pushJob struct {
 	Payload      string `json:"payload"`
 	VapidPublic  string `json:"vapidPublic"`
 	VapidPrivate string `json:"vapidPrivate"`
-	Subscriber   string `json:"subscriber"`
 	Urgency      string `json:"urgency"`
 	TTL          int    `json:"ttl"`
 }
@@ -58,7 +58,6 @@ type pushJob struct {
 type pushResult struct {
 	ID     string `json:"id"`
 	Status int    `json:"status"`
-	Error  string `json:"error,omitempty"`
 }
 
 func main() {
@@ -79,43 +78,31 @@ func main() {
 	client, err := server.LocalClient()
 	check(err)
 	slots := make(chan struct{}, 32)
-	var tlsMu sync.Mutex
-	tlsStarted := false
-	tlsRetryAt := time.Time{}
-	startTLS := func() {
-		tlsMu.Lock()
-		if tlsStarted || time.Now().Before(tlsRetryAt) {
-			tlsMu.Unlock()
-			return
+	secured := false
+	secure := func() bool {
+		if !secured {
+			encrypted, err := server.ListenTLS("tcp", ":443")
+			if err != nil {
+				return false
+			}
+			secured = true
+			go func() { _ = serve(encrypted, leo, secret, slots) }()
 		}
-		tlsRetryAt = time.Now().Add(30 * time.Second)
-		tlsMu.Unlock()
-		raw, err := server.Listen("tcp", ":443")
-		if err != nil {
-			return
-		}
-		tlsMu.Lock()
-		tlsStarted = true
-		tlsMu.Unlock()
-		wrapped := tls.NewListener(raw, &tls.Config{GetCertificate: client.GetCertificate})
-		go serve(wrapped, leo, secret, slots, false)
+		return true
 	}
 	go watch(
 		func() (*ipnstate.Status, error) { return client.StatusWithoutPeers(context.Background()) },
 		func() { _ = client.StartLoginInteractive(context.Background()) },
-		startTLS,
+		secure,
 	)
-	serve(listener, leo, secret, slots, true)
+	check(serve(listener, leo, secret, slots))
 }
 
-func serve(listener net.Listener, leo, secret string, slots chan struct{}, fatal bool) {
+func serve(listener net.Listener, leo, secret string, slots chan struct{}) error {
 	for {
 		phone, err := listener.Accept()
 		if err != nil {
-			if fatal {
-				check(err)
-			}
-			return
+			return err
 		}
 		select {
 		case slots <- struct{}{}:
@@ -146,79 +133,49 @@ func check(err error) {
 	}
 }
 
-func readCommands(input *bufio.Reader, httpClient webpush.HTTPClient) {
+func readCommands(input io.Reader, client webpush.HTTPClient) {
 	scanner := bufio.NewScanner(input)
 	scanner.Buffer(make([]byte, 4096), maxCommandBytes)
 	workers := make(chan struct{}, pushWorkers)
 	for scanner.Scan() {
-		raw := strings.TrimSpace(scanner.Text())
-		if raw == "" {
-			continue
-		}
 		var cmd command
-		if err := json.Unmarshal([]byte(raw), &cmd); err != nil {
+		if json.Unmarshal(scanner.Bytes(), &cmd) != nil {
 			continue
 		}
 		if cmd.VapidGen {
-			priv, pub, err := webpush.GenerateVAPIDKeys()
-			if err != nil {
-				emit(map[string]any{"vapid_error": err.Error()})
-			} else {
-				emit(map[string]any{"vapid": map[string]string{"public": pub, "private": priv}})
+			if private, public, err := webpush.GenerateVAPIDKeys(); err == nil {
+				emit(map[string]any{"vapid": map[string]string{"public": public, "private": private}})
 			}
 		}
-		if cmd.Push != nil {
-			job := *cmd.Push
-			select {
-			case workers <- struct{}{}:
-				go func() {
-					defer func() { <-workers }()
-					res := sendPush(job, httpClient, true)
-					emit(map[string]any{"push_result": res})
-				}()
-			default:
-				emit(map[string]any{"push_result": pushResult{ID: job.ID, Status: 0, Error: "push queue full"}})
-			}
+		if job := cmd.Push; job != nil {
+			go func() {
+				workers <- struct{}{}
+				defer func() { <-workers }()
+				emit(map[string]any{"push_result": sendPush(*job, client)})
+			}()
 		}
 	}
 	os.Exit(0)
 }
 
-func sendPush(job pushJob, httpClient webpush.HTTPClient, checkHost bool) pushResult {
-	if checkHost && !validPushEndpoint(job.Endpoint) {
-		return pushResult{ID: job.ID, Status: 0, Error: "disallowed push endpoint"}
-	}
-	sub := &webpush.Subscription{
-		Endpoint: job.Endpoint,
-		Keys: webpush.Keys{
-			P256dh: job.P256dh,
-			Auth:   job.Auth,
-		},
-	}
-	subscriber := strings.TrimSpace(job.Subscriber)
-	if subscriber == "" {
-		subscriber = "notifications@leocode.app"
-	}
-	ttl := job.TTL
-	if ttl <= 0 {
-		ttl = 86400
-	}
-	urgency := webpush.Urgency(job.Urgency)
-	if urgency == "" {
-		urgency = webpush.UrgencyNormal
+func sendPush(job pushJob, client webpush.HTTPClient) pushResult {
+	failed := pushResult{ID: job.ID}
+	if !validPushEndpoint(job.Endpoint) {
+		return failed
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), pushTimeout)
 	defer cancel()
-	resp, err := webpush.SendNotificationWithContext(ctx, []byte(job.Payload), sub, &webpush.Options{
-		HTTPClient:      httpClient,
-		Subscriber:      subscriber,
+	subscription := &webpush.Subscription{Endpoint: job.Endpoint, Keys: webpush.Keys{P256dh: job.P256dh, Auth: job.Auth}}
+	resp, err := webpush.SendNotificationWithContext(ctx, []byte(job.Payload), subscription, &webpush.Options{
+		HTTPClient:      client,
+		Subscriber:      pushContact,
 		VAPIDPublicKey:  job.VapidPublic,
 		VAPIDPrivateKey: job.VapidPrivate,
-		TTL:             ttl,
-		Urgency:         urgency,
+		TTL:             job.TTL,
+		Urgency:         webpush.Urgency(job.Urgency),
 	})
 	if err != nil {
-		return pushResult{ID: job.ID, Status: 0, Error: err.Error()}
+		return failed
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -226,34 +183,28 @@ func sendPush(job pushJob, httpClient webpush.HTTPClient, checkHost bool) pushRe
 }
 
 func validPushEndpoint(raw string) bool {
-	if raw == "" || len(raw) > maxPushEndpoint {
+	if strings.IndexFunc(raw, func(r rune) bool { return r <= ' ' || r >= 0x7f }) >= 0 {
 		return false
-	}
-	for _, r := range raw {
-		if r <= ' ' || r == 0x7f {
-			return false
-		}
 	}
 	u, err := url.Parse(raw)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Opaque != "" {
-		return false
-	}
-	if port := u.Port(); port != "" && port != "443" {
+	if err != nil || len(raw) > maxPushEndpoint || u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	if host == "" || strings.HasSuffix(host, ".") || net.ParseIP(host) != nil {
-		return false
+	for _, exact := range []string{"web.push.apple.com", "fcm.googleapis.com", "updates.push.services.mozilla.com"} {
+		if host == exact {
+			return true
+		}
 	}
-	return host == "web.push.apple.com" ||
-		strings.HasSuffix(host, ".push.apple.com") && len(host) > len(".push.apple.com") ||
-		host == "fcm.googleapis.com" ||
-		host == "updates.push.services.mozilla.com" ||
-		strings.HasSuffix(host, ".push.services.mozilla.com") && len(host) > len(".push.services.mozilla.com") ||
-		strings.HasSuffix(host, ".notify.windows.com") && len(host) > len(".notify.windows.com")
+	for _, suffix := range []string{".push.apple.com", ".push.services.mozilla.com", ".notify.windows.com"} {
+		if sub, ok := strings.CutSuffix(host, suffix); ok && sub != "" {
+			return true
+		}
+	}
+	return false
 }
 
-func watch(status func() (*ipnstate.Status, error), login func(), startTLS func()) {
+func watch(status func() (*ipnstate.Status, error), login func(), secure func() bool) {
 	last := ""
 	asked := time.Now()
 	for ; ; time.Sleep(time.Second) {
@@ -265,37 +216,27 @@ func watch(status func() (*ipnstate.Status, error), login func(), startTLS func(
 			asked = time.Now()
 			login()
 		}
-		msg := describeMap(current)
-		if msg["https"] != "" && startTLS != nil {
-			go startTLS()
+		message := describe(current)
+		if message["https"] != "" && !secure() {
+			delete(message, "https")
 		}
-		encoded, _ := json.Marshal(msg)
+		encoded, _ := json.Marshal(message)
 		if string(encoded) != last {
-			emit(msg)
+			emit(message)
 			last = string(encoded)
 		}
 	}
 }
 
-func describe(status *ipnstate.Status) (string, string) {
-	msg := describeMap(status)
-	for k, v := range msg {
-		if k != "https" {
-			return k, v
-		}
-	}
-	return "wait", "Connecting to your tailnet"
-}
-
-func describeMap(status *ipnstate.Status) map[string]string {
+func describe(status *ipnstate.Status) map[string]string {
 	if status.BackendState == "Running" {
 		for _, address := range status.TailscaleIPs {
 			if address.Is4() {
-				out := map[string]string{"ready": address.String()}
-				if len(status.CertDomains) > 0 && status.CertDomains[0] != "" {
-					out["https"] = status.CertDomains[0]
+				message := map[string]string{"ready": address.String()}
+				if len(status.CertDomains) > 0 {
+					message["https"] = status.CertDomains[0]
 				}
-				return out
+				return message
 			}
 		}
 	}
@@ -311,6 +252,9 @@ func describeMap(status *ipnstate.Status) map[string]string {
 func relay(phone net.Conn, leo, secret string) {
 	defer phone.Close()
 	_ = phone.SetDeadline(time.Now().Add(time.Minute))
+	if secured, ok := phone.(*tls.Conn); ok && secured.Handshake() != nil {
+		return
+	}
 	peer, _, err := net.SplitHostPort(phone.RemoteAddr().String())
 	if err != nil {
 		return

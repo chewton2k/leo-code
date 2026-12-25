@@ -115,8 +115,7 @@ impl Remote {
     }
 
     pub(crate) fn observe_state(&self, state: &State) {
-        let host = self.https_host.lock().unwrap().clone();
-        self.push.observe_state(state, host.as_deref());
+        self.push.observe_state(state);
     }
 
     pub fn paired(&self) -> bool {
@@ -129,12 +128,8 @@ impl Remote {
 
     pub fn new_link(&self, core: &Core) -> Result<String, String> {
         let Reach::Listening(address) = self.reach() else { return Err("phone access is not listening".into()) };
-        let token = self.new_token(core)?;
-        if let Some(host) = self.https_host() {
-            Ok(format!("https://{host}/#token={token}"))
-        } else {
-            Ok(format!("http://{address}/#token={token}"))
-        }
+        let origin = self.https_host().map_or_else(|| format!("http://{address}"), |host| format!("https://{host}"));
+        Ok(format!("{origin}/#token={}", self.new_token(core)?))
     }
 
     fn new_token(&self, core: &Core) -> Result<String, String> {
@@ -215,10 +210,9 @@ fn supervise(core: &Weak<Core>) {
             builtin.reach(program.as_deref(), &core.store.dir().join("mcp").join("tailnet"), &device)
         } else {
             builtin = Builtin::default();
-            remote.push.reset_vapid_request();
             Reach::Off
         };
-        let mut changed = remote.set_reach(reach.clone());
+        let mut changed = remote.set_reach(reach);
         if let Some(helper) = &mut builtin.helper {
             for line in helper.drain_events() {
                 remote.push.handle_helper_line(&line, &core.store);
@@ -232,7 +226,7 @@ fn supervise(core: &Weak<Core>) {
             }
         } else {
             changed |= remote.set_https_host(None);
-            remote.push.reset_vapid_request();
+            remote.push.helper_gone();
         }
         if changed {
             core.update(|_| {});
@@ -247,7 +241,6 @@ fn supervise(core: &Weak<Core>) {
         };
         if broken {
             builtin = Builtin::default();
-            remote.push.reset_vapid_request();
             std::thread::sleep(WAIT);
         }
     }
@@ -293,13 +286,8 @@ impl Helper {
         let (output, latest, latest_https, queue) = (child.stdout.take(), said.clone(), https.clone(), events.clone());
         let reader = std::thread::spawn(move || {
             for line in output.into_iter().flat_map(|out| BufReader::new(out).lines().map_while(Result::ok)) {
-                let (reach, host) = heard_event(&line);
-                if let Some(reach) = reach {
-                    if let Some(host) = host {
-                        *latest_https.lock().unwrap() = Some(host);
-                    } else if !matches!(reach, Reach::Listening(_)) {
-                        *latest_https.lock().unwrap() = None;
-                    }
+                if let Some(reach) = heard(&line) {
+                    *latest_https.lock().unwrap() = secure_host(&line);
                     *latest.lock().unwrap() = reach;
                 } else {
                     let mut q = queue.lock().unwrap();
@@ -388,35 +376,26 @@ fn device_name(machine: &str) -> String {
     name.trim_end_matches('-').to_string()
 }
 
-fn valid_https_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 253
-        && host.contains('.')
-        && !host.starts_with('.')
-        && !host.ends_with('.')
-        && !host.contains("..")
-        && host.split('.').all(|part| !part.is_empty() && !part.starts_with('-') && !part.ends_with('-') && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+fn secure_host(line: &str) -> Option<String> {
+    let said: Value = serde_json::from_str(line).ok()?;
+    let host = said["https"].as_str()?;
+    let label = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    (host.len() <= 253 && host.contains('.') && host.split('.').all(label)).then(|| host.into())
 }
 
-fn heard_event(line: &str) -> (Option<Reach>, Option<String>) {
-    let Ok(said) = serde_json::from_str::<Value>(line) else { return (None, None) };
+fn heard(line: &str) -> Option<Reach> {
+    let said: Value = serde_json::from_str(line).ok()?;
     if let Some(url) = said["login"].as_str() {
-        return (url.starts_with("https://").then(|| Reach::SignIn(url.into())), None);
+        return url.starts_with("https://").then(|| Reach::SignIn(url.into()));
     }
     if let Some(ip) = said["ready"].as_str() {
-        let Ok(ip) = ip.parse::<Ipv4Addr>() else { return (None, None) };
-        let host = said["https"].as_str().filter(|h| valid_https_host(h)).map(str::to_string);
-        return (tailnet(ip).then(|| Reach::Listening(SocketAddr::from((ip, PORT)))), host);
+        let ip: Ipv4Addr = ip.parse().ok()?;
+        return tailnet(ip).then(|| Reach::Listening(SocketAddr::from((ip, PORT))));
     }
     if let Some(why) = said["wait"].as_str() {
-        return (Some(Reach::Starting(why.into())), None);
+        return Some(Reach::Starting(why.into()));
     }
-    (said["error"].as_str().map(|why| Reach::Failed(format!("Built-in Tailscale stopped: {why}"))), None)
-}
-
-#[cfg(test)]
-fn heard(line: &str) -> Option<Reach> {
-    heard_event(line).0
+    said["error"].as_str().map(|why| Reach::Failed(format!("Built-in Tailscale stopped: {why}")))
 }
 
 struct Slot(Arc<AtomicUsize>);
@@ -661,7 +640,11 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         core.update(|_| {});
     }
     match (request.method.as_str(), parts.as_slice()) {
-        ("GET", ["api", "threads"]) => answer(200, listing(&core.lock())),
+        ("GET", ["api", "threads"]) => {
+            let mut out = listing(&core.lock());
+            out["alerts"] = remote.push.recent();
+            answer(200, out)
+        }
         ("GET", ["api", "usage"]) => answer(200, usage_json(&core.lock())),
         ("GET", ["api", "push"]) => answer(200, json!({
             "httpsHost": remote.https_host(),
@@ -2515,10 +2498,15 @@ mod tests {
         let plain_link = remote.new_link(&r.core).unwrap();
         assert!(plain_link.starts_with("http://100.101.2.3:47433/#token="), "{plain_link}");
 
-        let (reach, host) = heard_event(r#"{"ready":"100.101.2.3","https":"leo-mac.tail1234.ts.net"}"#);
-        assert_eq!(reach, Some(Reach::Listening("100.101.2.3:47433".parse().unwrap())));
-        assert_eq!(host.as_deref(), Some("leo-mac.tail1234.ts.net"));
-        let (_, bad_host) = heard_event(r#"{"ready":"100.101.2.3","https":"https://evil.com"}"#);
-        assert_eq!(bad_host, None);
+        assert_eq!(secure_host(r#"{"ready":"100.101.2.3","https":"leo-mac.tail1234.ts.net"}"#).as_deref(), Some("leo-mac.tail1234.ts.net"));
+        assert_eq!(secure_host(r#"{"ready":"100.101.2.3","https":"evil.com/x"}"#), None);
+
+        r.core.update(|st| st.settings.remote = true);
+        r.core.edit(&r.id, |t| t.status = Status::Running);
+        r.core.edit(&r.id, |t| (t.status, t.final_text) = (Status::Idle, Some("All green".into())));
+        let token = remote.new_token(&r.core).unwrap();
+        let (code, body) = r.request("GET", "/api/threads", &token, "");
+        let list: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((code, list["alerts"][0]["kind"].as_str(), list["alerts"][0]["detail"].as_str()), (200, Some("finished"), Some("All green")));
     }
 }

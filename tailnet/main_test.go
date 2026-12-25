@@ -66,18 +66,13 @@ func TestDescribePicksWhatTheAppShows(t *testing.T) {
 		{&ipnstate.Status{BackendState: "NeedsMachineAuth"}, "wait", "Approve this device in the Tailscale admin console"},
 		{&ipnstate.Status{BackendState: "Starting"}, "wait", "Connecting to your tailnet"},
 	} {
-		if key, value := describe(c.status); key != c.key || value != c.value {
-			t.Errorf("%s: got %s %q", c.status.BackendState, key, value)
+		if got := describe(c.status); len(got) != 1 || got[c.key] != c.value {
+			t.Errorf("%s: got %v", c.status.BackendState, got)
 		}
 	}
-	withCert := &ipnstate.Status{
-		BackendState: "Running",
-		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.101.2.3")},
-		CertDomains:  []string{"leo-mac.tail1234.ts.net"},
-	}
-	msg := describeMap(withCert)
-	if msg["ready"] != "100.101.2.3" || msg["https"] != "leo-mac.tail1234.ts.net" {
-		t.Fatalf("expected https cert domain, got %#v", msg)
+	running.CertDomains = []string{"leo-mac.tail1234.ts.net"}
+	if got := describe(running); got["ready"] != "100.101.2.3" || got["https"] != "leo-mac.tail1234.ts.net" {
+		t.Fatalf("expected the certificate domain, got %v", got)
 	}
 }
 
@@ -150,18 +145,18 @@ func TestSendPushEncryptsAndReportsStatus(t *testing.T) {
 		Payload:      `{"kind":"approval","title":"Test","body":"hi","thread":"t1"}`,
 		VapidPublic:  pub,
 		VapidPrivate: priv,
-		Subscriber:   "https://leo-mac.tail1234.ts.net",
 		Urgency:      "high",
 		TTL:          60,
-	}, client, true)
-	if res.Status != 410 || res.Error != "" || res.ID != "job-1" {
+	}, client)
+	if res.Status != 410 || res.ID != "job-1" {
 		t.Fatalf("unexpected result: %#v", res)
 	}
 	if !strings.HasPrefix(seenAuth, "vapid t=") || seenEnc != "aes128gcm" || seenLen == 0 {
 		t.Fatalf("unexpected headers: auth=%q enc=%q len=%d", seenAuth, seenEnc, seenLen)
 	}
-	blocked := sendPush(pushJob{ID: "bad", Endpoint: "https://example.com/hook"}, client, true)
-	if blocked.Status != 0 || blocked.Error == "" {
+	seenLen = 0
+	blocked := sendPush(pushJob{ID: "bad", Endpoint: "https://example.com/hook"}, client)
+	if blocked.Status != 0 || seenLen != 0 {
 		t.Fatalf("expected endpoint rejection, got %#v", blocked)
 	}
 }

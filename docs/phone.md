@@ -4,9 +4,20 @@ Leo ships with [Tailscale](https://tailscale.com) built in, so the Mac needs not
 
 The Mac joins your tailnet as its own device named `leo-<computer name>`. Remove it in the Tailscale admin console when you no longer want it.
 
-It is off by default. When on, a bundled helper listens on that device, port 47433, and passes each connection to Leo, which serves the page and the JSON API below. Tailscale encrypts the connection; the listener itself speaks plain HTTP.
+It is off by default. When on, a bundled helper listens on that device, port 47433, and passes each connection to Leo, which serves the page and the JSON API below. Tailscale encrypts the connection; the listener on port 47433 speaks plain HTTP. When your tailnet has MagicDNS and HTTPS Certificates on, the helper also serves HTTPS on port 443 with a Tailscale certificate, and **Pair a phone** gives the `https://` link. Phones paired on the plain address keep working.
 
 The Mac must be awake. macOS may ask you to allow incoming connections.
+
+## Notifications
+
+The page shows a banner when another agent needs approval or an answer, finishes or fails. Alerts with the page closed need HTTPS:
+
+1. In the Tailscale admin console, open **DNS** and turn on **MagicDNS** and **HTTPS Certificates**. The certificate puts this Mac's Tailscale name, `leo-<computer name>`, in public certificate logs.
+2. On the Mac, **Pair a phone** again and open the `https://` link.
+3. On iPhone (iOS 16.4 or later), tap Share, then **Add to Home Screen**, and open Leo from that icon. It normally arrives already paired; if it asks, paste the pairing link.
+4. On the phone, open **Settings** and tap **Turn on notifications**. Choose among **Needs approval**, **Finished** and **Failed**.
+
+An alert carries the kind, the thread's title and at most 120 characters of detail, such as the command waiting for approval; detail that looks like a key is left out, and walled threads send the title only. It is encrypted for that phone and sent through the browser's push service (Apple, Google, Mozilla or Microsoft), which sees when alerts are sent but not what they say. There are no alerts for side chats or muted threads, and sub-agents alert only when they need approval. The Mac must be awake. **Pair a phone** removes every subscription, so turn notifications on again afterwards.
 
 ## Settings
 
@@ -16,6 +27,8 @@ The **Settings** tab changes these on the Mac: reading and layout, notifications
 
 - Only devices on your tailnet can reach it.
 - Every `/api/` request needs `Authorization: Bearer <token>`. The pairing link carries the token after `#`. **Pair a phone** signs out every phone paired so far.
+- In a browser tab on the `https://` address the page also keeps the token in a cookie for a day, because iOS copies only cookies into a Home Screen app. The app removes it once it has it. Leo itself never reads the cookie.
+- A subscription is accepted only for the push services of Apple, Google, Mozilla and Microsoft, at most 16 of them, and is dropped when the service says it is gone.
 - Leo keeps only a fingerprint of the token on disk. It blocks commands naming the folder that holds it when the agent has to ask Leo first. Codex runs commands inside its sandbox without asking, and the check reads command text, so it is not a sandbox of its own.
 - The link stays on the clipboard until you copy something else, where any program on the Mac can read it.
 - Anyone holding the link on your tailnet can read your chats, upload attachments (images or text/code/PDF files up to 5 MB each, 4 files / 10 MB per message), send messages, change models on idle threads, change the settings listed above, approve commands and start agents. They can also see folder names in your home folder and make any of those folders a project, then have an agent work there. Hidden folders and `Library` are refused.
@@ -25,7 +38,12 @@ The **Settings** tab changes these on the Mac: reading and layout, notifications
 
 | Request | Body | Result |
 | --- | --- | --- |
-| `GET /api/threads` | | `{api: 1, threads, projects: [{id, name}], providers: [{id, label, short, models: [{id, label}], efforts: [{id, label}], defaultModel, defaultEffort}], favorites, provider, defaultModel, defaultEffort, background, theme, reduceMotion}`. A thread is `{id, parent, home, project, title, provider, engine, model, modelLabel, effort, effortLabel, walled, status, group, groupLabel, statusLabel, activity, lastActive, stepsDone, stepsTotal, queueCount, contextPercent, art, who, captain}`; `project` is a project id |
+| `GET /api/threads` | | `{api: 1, threads, alerts: [{seq, kind, thread, title, detail, command}], projects: [{id, name}], providers: [{id, label, short, models: [{id, label}], efforts: [{id, label}], defaultModel, defaultEffort}], favorites, provider, defaultModel, defaultEffort, background, theme, reduceMotion}`. A thread is `{id, parent, home, project, title, provider, engine, model, modelLabel, effort, effortLabel, walled, status, group, groupLabel, statusLabel, activity, lastActive, stepsDone, stepsTotal, queueCount, contextPercent, art, who, captain}`; `project` is a project id |
+| `GET /api/push` | | `{httpsHost, publicKey}`; either is null until it is known |
+| `POST /api/push/status` | `{"endpoint": "…"}` | `{subscribed, prefs: {approval, finished, failed}}` |
+| `POST /api/push/subscribe` | `{"endpoint": "…", "keys": {"p256dh": "…", "auth": "…"}, "prefs": {…}}` | `{subscribed, prefs}`; `400` for another host or an oversized field, `409` at 16 phones |
+| `PATCH /api/push/prefs` | `{"endpoint": "…", "prefs": {"finished": false}}` | `{prefs}` |
+| `POST /api/push/unsubscribe` | `{"endpoint": "…"}` | `{subscribed: false}` |
 | `GET /api/settings` | | `{theme, background, reduceMotion, groups: [{label, screens: [{id, title, summary, footer, rows}]}]}`. A row with a `field` can be changed; the others are view only. No pairing token, CLI path, setup command or profile text is sent |
 | `PATCH /api/settings` | `{"field": "notify", "value": false, "was": true}` | the same as `GET`, after saving. Only fields `GET` offers are accepted, with one of the offered values; `autonomous` only takes `false`; `model` takes `{provider, model, effort}`. `403` for any other field, `400` for a bad value, `409` when `was` no longer matches |
 | `GET /api/usage` | | `{now, providers: [{id, label, short, limits: [{window, label, remaining, resetsAt, paceLeft}]}]}`. Enabled providers and their last reported plan limits only (empty `limits` when none have been reported yet) |

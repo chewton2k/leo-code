@@ -1,22 +1,26 @@
 use super::fingerprint;
+use crate::core::unix_now;
 use crate::memory::looks_secret;
 use crate::state::*;
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const VAPID_FILE: &str = "push-vapid";
 const SUBS_FILE: &str = "push-subs";
-pub(super) const PUSH_SUB_CAP: usize = 16;
+const PUSH_SUB_CAP: usize = 16;
 const ENDPOINT_CAP: usize = 2048;
 const P256DH_CAP: usize = 256;
 const AUTH_CAP: usize = 64;
 const DETAIL_CHARS: usize = 120;
 const OUTBOX_CAP: usize = 64;
 const IN_FLIGHT_CAP: usize = 128;
+const RECENT_CAP: usize = 16;
+const BANNER_AGE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct VapidKeys {
@@ -44,14 +48,6 @@ impl PushPrefs {
             AlertKind::Finished => self.finished,
             AlertKind::Failed => self.failed,
         }
-    }
-
-    fn from_value(value: &Value) -> Result<PushPrefs, u16> {
-        let obj = value.as_object().ok_or(400u16)?;
-        let approval = obj.get("approval").and_then(Value::as_bool).unwrap_or(true);
-        let finished = obj.get("finished").and_then(Value::as_bool).unwrap_or(true);
-        let failed = obj.get("failed").and_then(Value::as_bool).unwrap_or(true);
-        Ok(PushPrefs { approval, finished, failed })
     }
 
     fn merge(self, value: &Value) -> Result<PushPrefs, u16> {
@@ -113,141 +109,117 @@ impl AlertKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct AlertEvent {
-    pub kind: AlertKind,
-    pub thread_id: String,
-    pub title: String,
-    pub detail: String,
-    pub walled: bool,
-    pub question: bool,
+struct AlertEvent {
+    kind: AlertKind,
+    thread_id: String,
+    title: String,
+    detail: String,
+    walled: bool,
+    question: bool,
+    command: bool,
 }
 
 impl AlertEvent {
-    pub(super) fn payload(&self) -> Value {
-        let body = if self.walled {
-            self.title.clone()
-        } else {
-            match self.kind {
-                AlertKind::Approval if self.question => format!("{} has a question", self.title),
-                AlertKind::Approval if !self.detail.is_empty() => format!("{} wants to run {}", self.title, self.detail),
-                AlertKind::Approval => format!("{} needs your approval", self.title),
-                AlertKind::Finished => format!("{} is ready to read", self.title),
-                AlertKind::Failed => format!("{} stopped with an error", self.title),
-            }
+    fn payload(&self) -> Value {
+        let title = &self.title;
+        let body = match self.kind {
+            _ if self.walled => title.clone(),
+            AlertKind::Approval if self.question => format!("{title} has a question"),
+            AlertKind::Approval if self.command && !self.detail.is_empty() => format!("{title} wants to run {}", self.detail),
+            AlertKind::Approval => format!("{title} needs your approval"),
+            AlertKind::Finished => format!("{title} is ready to read"),
+            AlertKind::Failed => format!("{title} stopped with an error"),
         };
-        json!({
-            "kind": self.kind.as_str(),
-            "title": self.kind.heading(),
-            "body": body,
-            "thread": self.thread_id,
-        })
+        json!({"kind": self.kind.as_str(), "title": self.kind.heading(), "body": body, "thread": self.thread_id})
+    }
+
+    fn banner(&self, seq: u64) -> Value {
+        json!({"seq": seq, "kind": self.kind.as_str(), "thread": self.thread_id, "title": self.title, "detail": self.detail, "command": self.command})
     }
 }
 
 #[derive(Default)]
 struct AlertTracker {
     seeded: bool,
-    busy: HashSet<String>,
-    waiting: HashSet<String>,
-    stopping: HashSet<String>,
+    last: HashMap<String, Status>,
 }
 
 fn eligible(state: &State, t: &Thread) -> bool {
-    !state.in_side_chat(t) && !t.is_worker() && !state.muted(t) && !t.archived && state.place(t).is_some_and(|(_, closed)| !closed)
+    !state.in_side_chat(t) && !state.muted(t) && !t.archived && state.place(t).is_some_and(|(_, closed)| !closed)
 }
 
-fn sanitize_title(t: &Thread) -> String {
-    let raw = if t.title.is_empty() { call_sign(&t.name) } else { t.title.clone() };
-    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.is_empty() || looks_secret(&raw) || looks_secret(&clean) {
-        call_sign(&t.name)
-    } else {
-        clean.chars().take(DETAIL_CHARS).collect()
-    }
-}
-
-fn sanitize_detail(raw: &str) -> String {
-    if looks_secret(raw) {
-        return String::new();
-    }
-    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.is_empty() || looks_secret(&clean) {
+fn clip(raw: &str) -> String {
+    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if looks_secret(raw) || looks_secret(&clean) {
         return String::new();
     }
     clean.chars().take(DETAIL_CHARS).collect()
 }
 
-fn approval_detail(t: &Thread) -> (bool, String) {
-    let Some(item) = t.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })) else {
-        return (false, String::new());
-    };
-    if item.text == QUESTION {
-        return (true, String::new());
+fn first_line(text: &str) -> &str {
+    text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default()
+}
+
+fn bare_command(command: &str) -> &str {
+    let Some((shell, script)) = command.split_once(" -lc ") else { return command };
+    if !shell.ends_with("sh") || shell.contains(' ') {
+        return command;
     }
-    if t.walled {
-        return (false, String::new());
-    }
-    let raw = if let Some(rest) = item.detail.strip_prefix(crate::claude::NEEDS_APPROVAL) {
-        rest.split_once('\n').map_or("", |(_, cmd)| cmd).lines().next().unwrap_or("")
-    } else if !item.detail.is_empty() {
-        item.detail.lines().next().unwrap_or("")
-    } else {
-        &item.text
-    };
-    (false, sanitize_detail(raw))
+    ['\'', '"'].iter().find_map(|&quote| script.strip_prefix(quote)?.strip_suffix(quote)).unwrap_or(script)
 }
 
 fn make_alert(t: &Thread, kind: AlertKind) -> AlertEvent {
-    let title = sanitize_title(t);
-    let (question, detail) = match kind {
-        AlertKind::Approval => approval_detail(t),
-        AlertKind::Finished | AlertKind::Failed => (false, String::new()),
+    let name = t.captain.as_ref().map_or_else(|| clip(&t.title), |c| clip(&c.name));
+    let title = if name.is_empty() { call_sign(&t.name) } else { name };
+    let asked = (kind == AlertKind::Approval)
+        .then(|| t.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })))
+        .flatten();
+    let question = asked.is_some_and(|i| i.text == QUESTION);
+    let command = asked.is_some_and(|i| i.text == "Run a command");
+    let detail = match asked {
+        _ if t.walled => String::new(),
+        Some(item) if question => item.questions().and_then(|q| q.first().map(|q| clip(first_line(&q.question)))).unwrap_or_default(),
+        Some(item) if command => {
+            let text = match item.detail.split_once('\n') {
+                Some((reason, rest)) if reason.starts_with(crate::claude::NEEDS_APPROVAL) => rest,
+                _ => &item.detail,
+            };
+            let text = text.split("\nWorking directory: ").next().unwrap_or_default();
+            clip(first_line(bare_command(text)))
+        }
+        Some(item) => clip(first_line(&item.detail)),
+        None if kind == AlertKind::Finished => clip(first_line(t.final_text.as_deref().unwrap_or_default())),
+        None if kind == AlertKind::Failed => clip(first_line(t.items.iter().rev().find(|i| i.kind == Kind::Notice).map_or("", |i| &i.text))),
+        None => String::new(),
     };
-    AlertEvent { kind, thread_id: t.id.clone(), title, detail: if t.walled { String::new() } else { detail }, walled: t.walled, question }
+    AlertEvent { kind, thread_id: t.id.clone(), title, detail, walled: t.walled, question, command }
 }
 
 impl AlertTracker {
     fn observe(&mut self, state: &State) -> Vec<AlertEvent> {
-        let mut next_busy = HashSet::new();
-        let mut next_waiting = HashSet::new();
-        let mut next_stopping = HashSet::new();
-        for t in &state.threads {
-            if t.busy() {
-                next_busy.insert(t.id.clone());
-            }
-            if t.status == Status::WaitingApproval {
-                next_waiting.insert(t.id.clone());
-            }
-            if t.status == Status::Stopping {
-                next_stopping.insert(t.id.clone());
-            }
-        }
-        if !self.seeded {
-            self.seeded = true;
-            self.busy = next_busy;
-            self.waiting = next_waiting;
-            self.stopping = next_stopping;
+        if !state.settings.remote {
+            *self = AlertTracker::default();
             return Vec::new();
         }
         let mut alerts = Vec::new();
-        for id in self.busy.difference(&next_busy) {
-            let Some(t) = state.thread(id).filter(|t| eligible(state, t)) else { continue };
-            let stopped = self.stopping.contains(id)
-                || t.last_turn_stopped
-                || t.items.last().is_some_and(|i| i.kind == Kind::Notice && i.text == "Stopped");
-            if t.status == Status::Failed {
-                alerts.push(make_alert(t, AlertKind::Failed));
-            } else if t.status == Status::Idle && !stopped {
-                alerts.push(make_alert(t, AlertKind::Finished));
+        for t in &state.threads {
+            if self.last.get(&t.id) == Some(&t.status) {
+                continue;
             }
+            let was = self.last.insert(t.id.clone(), t.status);
+            if !self.seeded || !eligible(state, t) {
+                continue;
+            }
+            let ran = matches!(was, Some(Status::Running | Status::WaitingApproval)) && !t.is_worker();
+            let kind = match t.status {
+                Status::WaitingApproval => AlertKind::Approval,
+                Status::Failed if ran => AlertKind::Failed,
+                Status::Idle if ran && !t.last_turn_stopped && !t.harness.measuring => AlertKind::Finished,
+                _ => continue,
+            };
+            alerts.push(make_alert(t, kind));
         }
-        for id in next_waiting.difference(&self.waiting) {
-            let Some(t) = state.thread(id).filter(|t| eligible(state, t)) else { continue };
-            alerts.push(make_alert(t, AlertKind::Approval));
-        }
-        self.busy = next_busy;
-        self.waiting = next_waiting;
-        self.stopping = next_stopping;
+        self.seeded = true;
         alerts
     }
 }
@@ -256,9 +228,10 @@ pub(super) struct PushHub {
     vapid: Mutex<Option<VapidKeys>>,
     subs: Mutex<Vec<PushSub>>,
     tracker: Mutex<AlertTracker>,
+    recent: Mutex<VecDeque<(Instant, u64, AlertEvent)>>,
     outbox: Mutex<VecDeque<String>>,
     in_flight: Mutex<HashMap<String, String>>,
-    vapid_requested: Mutex<bool>,
+    vapid_requested: AtomicBool,
 }
 
 impl PushHub {
@@ -275,10 +248,11 @@ impl PushHub {
         PushHub {
             vapid: Mutex::new(vapid),
             subs: Mutex::new(subs),
-            tracker: Mutex::new(AlertTracker::default()),
-            outbox: Mutex::new(VecDeque::new()),
-            in_flight: Mutex::new(HashMap::new()),
-            vapid_requested: Mutex::new(false),
+            tracker: Mutex::default(),
+            recent: Mutex::default(),
+            outbox: Mutex::default(),
+            in_flight: Mutex::default(),
+            vapid_requested: AtomicBool::new(false),
         }
     }
 
@@ -287,18 +261,29 @@ impl PushHub {
     }
 
     pub(super) fn ensure_vapid(&self) {
-        if self.vapid.lock().unwrap().is_some() {
-            return;
-        }
-        let mut asked = self.vapid_requested.lock().unwrap();
-        if !*asked {
-            *asked = true;
+        if self.vapid.lock().unwrap().is_none() && !self.vapid_requested.swap(true, Ordering::Relaxed) {
             self.enqueue(json!({"vapid_gen": true}));
         }
     }
 
-    pub(super) fn reset_vapid_request(&self) {
-        *self.vapid_requested.lock().unwrap() = false;
+    pub(super) fn helper_gone(&self) {
+        self.vapid_requested.store(false, Ordering::Relaxed);
+        self.outbox.lock().unwrap().clear();
+        self.in_flight.lock().unwrap().clear();
+    }
+
+    pub(super) fn recent(&self) -> Value {
+        let recent = self.recent.lock().unwrap();
+        recent.iter().filter(|(at, ..)| at.elapsed() < BANNER_AGE).map(|(_, seq, alert)| alert.banner(*seq)).collect()
+    }
+
+    fn remember(&self, alert: &AlertEvent) {
+        let mut recent = self.recent.lock().unwrap();
+        let seq = recent.back().map_or_else(|| unix_now() as u64 * 1000, |(_, seq, _)| seq + 1);
+        if recent.len() >= RECENT_CAP {
+            recent.pop_front();
+        }
+        recent.push_back((Instant::now(), seq, alert.clone()));
     }
 
     fn enqueue(&self, value: Value) {
@@ -313,23 +298,19 @@ impl PushHub {
         self.outbox.lock().unwrap().drain(..).collect()
     }
 
-    pub(super) fn observe_state(&self, state: &State, https_host: Option<&str>) {
+    pub(super) fn observe_state(&self, state: &State) {
         let alerts = self.tracker.lock().unwrap().observe(state);
-        if !state.settings.remote || alerts.is_empty() {
+        for alert in &alerts {
+            self.remember(alert);
+        }
+        if alerts.is_empty() {
             return;
         }
         let Some(vapid) = self.vapid.lock().unwrap().clone() else { return };
         let subs = self.subs.lock().unwrap().clone();
-        if subs.is_empty() {
-            return;
-        }
-        let subscriber = https_host.map(|h| format!("https://{h}")).unwrap_or_else(|| "notifications@leocode.app".to_string());
         for alert in alerts {
             let payload = alert.payload().to_string();
-            for sub in &subs {
-                if !sub.prefs.allows(alert.kind) || !valid_push_endpoint(&sub.endpoint) {
-                    continue;
-                }
+            for sub in subs.iter().filter(|sub| sub.prefs.allows(alert.kind)) {
                 let job_id = uuid::Uuid::new_v4().simple().to_string();
                 {
                     let mut flight = self.in_flight.lock().unwrap();
@@ -347,7 +328,6 @@ impl PushHub {
                         "payload": payload,
                         "vapidPublic": vapid.public,
                         "vapidPrivate": vapid.private,
-                        "subscriber": subscriber,
                         "urgency": alert.kind.urgency(),
                         "ttl": 86400,
                     }
@@ -393,6 +373,7 @@ impl PushHub {
         let mut subs = self.subs.lock().unwrap();
         subs.clear();
         self.in_flight.lock().unwrap().clear();
+        self.outbox.lock().unwrap().retain(|line| !line.starts_with("{\"push\""));
         let _ = self.save_subs(store, &subs);
     }
 
@@ -430,7 +411,7 @@ impl PushHub {
             return Err(400);
         }
         let prefs = match body.get("prefs") {
-            Some(v) if !v.is_null() => PushPrefs::from_value(v)?,
+            Some(v) if !v.is_null() => PushPrefs::default().merge(v)?,
             _ => PushPrefs::default(),
         };
         let id = sub_id_for(endpoint);
@@ -483,41 +464,25 @@ fn sub_id_for(endpoint: &str) -> String {
     fingerprint(endpoint).chars().take(16).collect()
 }
 
-pub(super) fn valid_key(raw: &str, max_len: usize) -> bool {
+fn valid_key(raw: &str, max_len: usize) -> bool {
     !raw.is_empty() && raw.len() <= max_len && raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
 }
 
-pub(super) fn valid_push_endpoint(raw: &str) -> bool {
-    if raw.is_empty() || raw.len() > ENDPOINT_CAP {
+fn valid_push_endpoint(raw: &str) -> bool {
+    if raw.len() > ENDPOINT_CAP || raw.bytes().any(|b| b <= b' ' || b >= 0x7f) {
         return false;
     }
-    if raw.bytes().any(|b| b <= b' ' || b == 0x7f) {
+    let Some(rest) = raw.strip_prefix("https://") else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    if !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
         return false;
     }
-    let Some(rest) = raw.strip_prefix("https://").or_else(|| {
-        (raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://")).then(|| &raw[8..])
-    }) else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
-        return false;
-    }
-    let host = match authority.split_once(':') {
-        Some((h, "443")) => h,
-        Some(_) => return false,
-        None => authority,
-    };
     let host = host.to_ascii_lowercase();
-    if host.is_empty() || host.ends_with('.') || host.parse::<IpAddr>().is_ok() {
-        return false;
-    }
-    host == "web.push.apple.com"
-        || host.strip_suffix(".push.apple.com").is_some_and(|p| !p.is_empty())
-        || host == "fcm.googleapis.com"
-        || host == "updates.push.services.mozilla.com"
-        || host.strip_suffix(".push.services.mozilla.com").is_some_and(|p| !p.is_empty())
-        || host.strip_suffix(".notify.windows.com").is_some_and(|p| !p.is_empty())
+    ["web.push.apple.com", "fcm.googleapis.com", "updates.push.services.mozilla.com"].contains(&host.as_str())
+        || [".push.apple.com", ".push.services.mozilla.com", ".notify.windows.com"]
+            .iter()
+            .any(|suffix| host.strip_suffix(suffix).is_some_and(|sub| !sub.is_empty()))
 }
 
 #[cfg(test)]
@@ -592,77 +557,104 @@ mod tests {
         assert_eq!(PushHub::load(&store).subs.lock().unwrap().len(), 0);
     }
 
+    fn ask(core: &crate::core::Core, id: &str, text: &str, detail: String) {
+        core.edit(id, |t| {
+            t.status = Status::WaitingApproval;
+            let mut item = Item::new(Kind::Approval { request: "r".into(), answer: None }, text);
+            item.detail = detail;
+            t.items = vec![item];
+        });
+    }
+
     #[test]
-    fn event_mapping_filters_secrets_walls_side_chats_and_workers() {
+    fn events_become_alerts_without_secrets_walled_detail_side_chats_or_finished_workers() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
+        core.update(|st| st.settings.remote = true);
         let project = core.lock().thread(&id).unwrap().project.clone();
         let side = core.open_side_chat(&id).unwrap();
-        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&side));
-        let top_worker = core.new_thread(&project, Provider::Claude, "default", Some(&id));
+        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&id));
+        core.edit(&id, |t| t.title = "Add CSV export".into());
 
         let mut tracker = AlertTracker::default();
-        assert!(tracker.observe(&core.lock()).is_empty());
+        let mut observe = || tracker.observe(&core.lock());
+        assert!(observe().is_empty());
 
-        core.edit(&id, |t| {
-            t.title = "Add CSV export".into();
-            t.status = Status::WaitingApproval;
-            let mut item = Item::new(Kind::Approval { request: "r1".into(), answer: None }, "Run command");
-            item.detail = format!("{}it runs\ncargo publish --dry-run", crate::claude::NEEDS_APPROVAL);
-            t.items.push(item);
-        });
-        let alerts = tracker.observe(&core.lock());
+        ask(&core, &id, "Run a command", format!("{}publishes\ncargo publish --dry-run", crate::claude::NEEDS_APPROVAL));
+        let alerts = observe();
         assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].kind, AlertKind::Approval);
-        assert_eq!(alerts[0].detail, "cargo publish --dry-run");
-        assert_eq!(alerts[0].payload()["title"], "Needs your approval");
-        assert_eq!(alerts[0].payload()["body"], "Add CSV export wants to run cargo publish --dry-run");
-
-        core.edit(&side, |t| t.status = Status::WaitingApproval);
-        core.edit(&worker, |t| t.status = Status::WaitingApproval);
-        core.edit(&top_worker, |t| t.status = Status::WaitingApproval);
-        assert!(tracker.observe(&core.lock()).is_empty());
-
-        core.edit(&id, |t| {
-            t.walled = true;
-            t.items.clear();
-            let mut item = Item::new(Kind::Approval { request: "r2".into(), answer: None }, "Run command");
-            item.detail = "secret-command --token ghp_abc1234567890".into();
-            t.items.push(item);
-        });
-        let walled = make_alert(core.lock().thread(&id).unwrap(), AlertKind::Approval);
-        assert_eq!(walled.detail, "");
-        assert_eq!(walled.payload()["body"], "Add CSV export");
-
-        let secret_detail = sanitize_detail(&format!("{} ghp_1234567890abcdef", "x".repeat(120)));
-        assert_eq!(secret_detail, "");
-        let long_ok = sanitize_detail(&"a".repeat(200));
-        assert_eq!(long_ok.chars().count(), DETAIL_CHARS);
+        assert_eq!(alerts[0].payload(), json!({"kind": "approval", "title": "Needs your approval", "body": "Add CSV export wants to run cargo publish --dry-run", "thread": id}));
+        assert!(observe().is_empty());
 
         core.edit(&id, |t| t.status = Status::Running);
-        assert!(tracker.observe(&core.lock()).is_empty());
-        core.edit(&id, |t| {
-            t.status = Status::Idle;
-            t.last_turn_stopped = false;
-        });
-        let done = tracker.observe(&core.lock());
-        assert_eq!(done.len(), 1);
-        assert_eq!(done[0].kind, AlertKind::Finished);
+        observe();
+        ask(&core, &id, "Run a command", "/bin/zsh -lc 'cargo test'\nWorking directory: /tmp".into());
+        assert_eq!(observe()[0].detail, "cargo test");
 
         core.edit(&id, |t| t.status = Status::Running);
-        tracker.observe(&core.lock());
-        core.edit(&id, |t| {
-            t.status = Status::Idle;
-            t.last_turn_stopped = true;
-        });
-        assert!(tracker.observe(&core.lock()).is_empty());
+        observe();
+        ask(&core, &id, QUESTION, r#"[{"id":"0","question":"Which format?","options":[],"multi":false}]"#.into());
+        let question = observe().remove(0);
+        assert_eq!((question.detail.as_str(), question.payload()["body"].as_str()), ("Which format?", Some("Add CSV export has a question")));
+
+        ask(&core, &side, "Run a command", "ls".into());
+        assert!(observe().is_empty());
+        ask(&core, &worker, "Run a command", "ls".into());
+        assert_eq!(observe().len(), 1);
+        core.edit(&worker, |t| t.status = Status::Idle);
+        assert!(observe().is_empty());
+
+        core.edit(&id, |t| (t.status, t.final_text) = (Status::Idle, Some("\nExport is in.\nMore".into())));
+        let done = observe().remove(0);
+        assert_eq!((done.kind, done.detail.as_str(), done.payload()["body"].as_str()), (AlertKind::Finished, "Export is in.", Some("Add CSV export is ready to read")));
 
         core.edit(&id, |t| t.status = Status::Running);
-        tracker.observe(&core.lock());
+        observe();
+        core.edit(&id, |t| (t.status, t.last_turn_stopped) = (Status::Idle, true));
+        assert!(observe().is_empty());
+
+        core.edit(&id, |t| t.status = Status::Running);
+        observe();
+        core.edit(&id, |t| {
+            t.status = Status::Failed;
+            t.items = vec![Item::new(Kind::Notice, "key sk-ant-abc123 was rejected")];
+        });
+        let failed = observe().remove(0);
+        assert_eq!((failed.kind, failed.detail.as_str()), (AlertKind::Failed, ""));
+
+        core.edit(&id, |t| (t.status, t.walled) = (Status::Running, true));
+        observe();
+        ask(&core, &id, "Run a command", "cat private".into());
+        let walled = observe().remove(0);
+        assert_eq!((walled.detail.as_str(), walled.payload()["body"].as_str()), ("", Some("Add CSV export")));
+
+        assert_eq!(clip(&format!("{} ghp_1234567890abcdef", "x".repeat(120))), "");
+        assert_eq!(clip(&"a".repeat(200)).chars().count(), DETAIL_CHARS);
+    }
+
+    #[test]
+    fn a_subscription_gets_only_the_kinds_it_asked_for() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.remote = true);
+        let hub = PushHub::load(&core.store);
+        hub.handle_helper_line(r#"{"vapid":{"public":"PUB","private":"PRIV"}}"#, &core.store);
+        hub.subscribe(&core.store, &json!({"endpoint": "https://web.push.apple.com/a", "keys": {"p256dh": "abc", "auth": "def"}, "prefs": {"finished": false}})).unwrap();
+        hub.observe_state(&core.lock());
+        core.edit(&id, |t| t.status = Status::Running);
+        hub.observe_state(&core.lock());
+        core.edit(&id, |t| t.status = Status::Idle);
+        hub.observe_state(&core.lock());
+        assert!(hub.drain_commands().is_empty());
         core.edit(&id, |t| t.status = Status::Failed);
-        let failed = tracker.observe(&core.lock());
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].kind, AlertKind::Failed);
+        core.edit(&id, |t| t.status = Status::Running);
+        hub.observe_state(&core.lock());
+        core.edit(&id, |t| t.status = Status::Failed);
+        hub.observe_state(&core.lock());
+        let sent = hub.drain_commands();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with("{\"push\"") && sent[0].contains("stopped with an error"), "{}", sent[0]);
+        assert_eq!(hub.recent().as_array().unwrap().len(), 2);
     }
 
     #[test]

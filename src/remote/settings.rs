@@ -211,7 +211,6 @@ fn groups(state: &State, facts: &Facts) -> Value {
         ]},
         {"label": "", "screens": [
             screen("reading", "Reading & layout", format!("{}% · {font}", (settings.ui_zoom * 100.0).round()), "These change Leo Code on your Mac.", reading),
-            screen("phone-alerts", "Phone notifications", "This phone", "", vec![]),
             screen("notifications", "Mac notifications", alerts, "These change notifications on your Mac.", notifications),
         ]},
         {"label": "Agents", "screens": [

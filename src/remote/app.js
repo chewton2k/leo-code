@@ -33,6 +33,7 @@ const notifyKind = byId("notify-kind");
 const notifyTitle = byId("notify-title");
 const notifyDetail = byId("notify-detail");
 const notifyOpen = byId("notify-open");
+const notifyLive = byId("notify-live");
 const pickerEl = byId("picker");
 const pickerBackdrop = byId("picker-backdrop");
 const pickerRail = byId("picker-rail");
@@ -171,7 +172,7 @@ let macLook = recall("leo-look-mac");
 let myLook = recall("leo-look");
 const saving = new Map();
 let flushingSettings = false;
-let seenThreads = null;
+let lastAlert = null;
 let bannerQueue = [];
 let bannerCurrent = null;
 let bannerTimer = 0;
@@ -283,7 +284,10 @@ function setTokenCookie(value) {
 function stored() {
   try {
     const saved = localStorage.getItem("leo-token") || "";
-    if (saved) return saved;
+    if (saved) {
+      handToInstalledApp(saved);
+      return saved;
+    }
   } catch {}
   const fromCookie = readTokenCookie();
   if (fromCookie) {
@@ -300,8 +304,13 @@ function keep(value) {
   try {
     localStorage.setItem("leo-token", value);
   } catch {}
-  if (value && !isStandalone() && location.protocol === "https:") setTokenCookie(value);
-  else if (!value) setTokenCookie("");
+  if (value) handToInstalledApp(value);
+  else setTokenCookie("");
+}
+
+// iOS copies cookies, and nothing else, into the app made by Add to Home Screen.
+function handToInstalledApp(value) {
+  if (!isStandalone() && location.protocol === "https:") setTokenCookie(value);
 }
 
 function extractToken(raw) {
@@ -335,212 +344,162 @@ const ALERT_LABELS = {
   failed: "Failed",
 };
 
+const threadOpen = (id) => view.name === "thread" && decodeURIComponent(current) === id;
+
 function dismissBanner() {
   clearTimeout(bannerTimer);
+  bannerTimer = 0;
+  if (!bannerCurrent) return;
   bannerCurrent = null;
   notifyBanner.classList.remove("is-visible");
-  notifyBanner.setAttribute("aria-hidden", "true");
-  if (bannerQueue.length) {
-    const next = bannerQueue.shift();
-    setTimeout(() => showBanner(next), reducedMotion() ? 10 : 220);
-  }
+  bannerTimer = setTimeout(() => {
+    bannerTimer = 0;
+    nextBanner();
+  }, reducedMotion() ? 10 : 340);
 }
 
-function showBanner(alert) {
-  if (view.name === "thread" && decodeURIComponent(current) === alert.thread.id) {
-    if (bannerQueue.length) showBanner(bannerQueue.shift());
-    return;
-  }
+function nextBanner() {
+  if (bannerCurrent || bannerTimer) return;
+  let alert = bannerQueue.shift();
+  while (alert && threadOpen(alert.thread)) alert = bannerQueue.shift();
+  if (!alert) return;
   bannerCurrent = alert;
   notifyBanner.dataset.kind = alert.kind;
-  const urgent = alert.kind === "approval" || alert.kind === "failed";
-  notifyBanner.setAttribute("role", urgent ? "alert" : "status");
-  notifyBanner.setAttribute("aria-live", urgent ? "assertive" : "polite");
-  const face = mark(alert.thread, alert.thread.status);
+  const face = mark(alert.face, alert.face.status);
   face.querySelector(".dot")?.remove();
   notifyFace.replaceChildren(face);
-  notifyKind.textContent = ALERT_LABELS[alert.kind] || "Alert";
-  notifyTitle.textContent = alert.thread.captain?.name || alert.thread.title || "Agent";
-  const detail = alert.detail || "";
-  notifyDetail.textContent = detail;
-  notifyDetail.hidden = !detail;
-  notifyBanner.setAttribute("aria-hidden", "false");
+  notifyKind.textContent = ALERT_LABELS[alert.kind];
+  notifyTitle.textContent = alert.title;
+  notifyDetail.textContent = alert.detail;
+  notifyDetail.hidden = !alert.detail;
+  notifyDetail.classList.toggle("is-command", alert.command);
+  notifyLive.textContent = [ALERT_LABELS[alert.kind], alert.title, alert.detail].filter(Boolean).join(". ");
   notifyBanner.classList.add("is-visible");
-  clearTimeout(bannerTimer);
-  bannerTimer = setTimeout(dismissBanner, 7000);
+  const expire = () => {
+    if (notifyBanner.contains(document.activeElement)) bannerTimer = setTimeout(expire, 3000);
+    else dismissBanner();
+  };
+  bannerTimer = setTimeout(expire, 7000);
 }
 
 function enqueueBanner(alert) {
-  if (!pushPrefs[alert.kind]) return;
-  if (view.name === "thread" && decodeURIComponent(current) === alert.thread.id) return;
-  if (bannerCurrent && bannerCurrent.thread.id === alert.thread.id && bannerCurrent.kind === alert.kind) return;
-  if (!bannerCurrent) {
-    showBanner(alert);
-    return;
-  }
-  if (bannerQueue.length >= 3) bannerQueue.shift();
+  if (!pushPrefs[alert.kind] || threadOpen(alert.thread)) return;
+  bannerQueue = bannerQueue.filter((queued) => queued.thread !== alert.thread).slice(-2);
   bannerQueue.push(alert);
+  nextBanner();
 }
 
-function observeAlerts(threads) {
-  if (!Array.isArray(threads)) return;
-  const next = new Map();
-  const events = [];
-  for (const t of threads) {
-    if (!t?.id || t.parent || t.archived || t.closed) continue;
-    next.set(t.id, { status: t.status, group: t.group });
-    if (!seenThreads) continue;
-    const prev = seenThreads.get(t.id);
-    if (t.status === "WaitingApproval" && prev?.status !== "WaitingApproval") {
-      events.push({ kind: "approval", thread: t, detail: t.walled ? "" : t.activity || "" });
-    } else if (prev && isBusyStatus(prev.status) && !isBusyStatus(t.status)) {
-      if (t.status === "Failed") {
-        events.push({ kind: "failed", thread: t, detail: t.walled ? "" : t.activity || "" });
-      } else if (t.group === "finished") {
-        events.push({ kind: "finished", thread: t, detail: t.walled ? "" : t.activity || "" });
-      }
-    }
+function observeAlerts(data) {
+  const first = lastAlert === null;
+  for (const alert of data?.alerts || []) {
+    if (alert.seq <= (lastAlert || 0)) continue;
+    lastAlert = alert.seq;
+    const face = data.threads.find((t) => t.id === alert.thread);
+    if (first || !face) continue;
+    const over = alert.kind === "approval" ? face.status !== "WaitingApproval" : isBusyStatus(face.status);
+    if (!over) enqueueBanner({ ...alert, face });
   }
-  seenThreads = next;
-  for (const ev of events) enqueueBanner(ev);
+  lastAlert ||= 0;
 }
 
 function ensureSW() {
   if (!("serviceWorker" in navigator)) return null;
-  if (location.protocol !== "https:" && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") return null;
-  if (!swReadyPromise) {
-    swReadyPromise = navigator.serviceWorker.register("/sw.js").catch(() => null);
-  }
+  swReadyPromise ||= navigator.serviceWorker.register("/sw.js").catch(() => null);
   return swReadyPromise;
 }
 
-function isLocalHost() {
-  return location.hostname === "localhost" || location.hostname === "127.0.0.1";
-}
-
-function detectNotifyState() {
-  if (location.protocol !== "https:" && !isLocalHost()) return "insecure";
-  if (!("Notification" in window && "serviceWorker" in navigator && "PushManager" in window)) return "unsupported";
+function notifyState() {
+  if (!pushState.loaded) return "loading";
+  if (!window.isSecureContext) return "insecure";
   if (isIOS() && !isStandalone()) return "home-screen";
+  if (!("Notification" in window && "serviceWorker" in navigator && "PushManager" in window)) return "unsupported";
   if (Notification.permission === "denied") return "denied";
   if (pushState.subscribed && Notification.permission === "granted") return "subscribed";
-  if (!pushState.publicKey) return "no-key";
-  return "ready";
-}
-
-function phoneAlertsSummary() {
-  const mode = detectNotifyState();
-  if (mode === "subscribed") return "On";
-  if (mode === "denied") return "Blocked";
-  if (mode === "insecure") return "Needs HTTPS";
-  if (mode === "home-screen") return "Add to Home";
-  if (mode === "unsupported") return "Unsupported";
-  return "Off";
+  return pushState.publicKey ? "ready" : "no-key";
 }
 
 async function refreshPushState() {
   if (!token) return;
   try {
     const info = await api("/api/push");
-    pushState.httpsHost = info.httpsHost || null;
-    pushState.publicKey = info.publicKey || null;
-    pushState.loaded = true;
-    const reg = await ensureSW()?.then((r) => r || navigator.serviceWorker?.getRegistration());
-    const sub = reg?.pushManager ? await reg.pushManager.getSubscription().catch(() => null) : null;
-    if (sub?.endpoint) {
-      pushState.endpoint = sub.endpoint;
-      const status = await api("/api/push/status", { endpoint: sub.endpoint });
-      pushState.subscribed = Boolean(status.subscribed);
-      if (status.subscribed && status.prefs) {
-        pushPrefs = {
-          approval: status.prefs.approval !== false,
-          finished: status.prefs.finished !== false,
-          failed: status.prefs.failed !== false,
-        };
+    pushState.httpsHost = info.httpsHost;
+    pushState.publicKey = info.publicKey;
+    await ensureSW();
+    const registration = await navigator.serviceWorker?.getRegistration();
+    const subscription = await registration?.pushManager?.getSubscription().catch(() => null);
+    pushState.endpoint = subscription?.endpoint || "";
+    pushState.subscribed = false;
+    if (pushState.endpoint) {
+      const status = await api("/api/push/status", { endpoint: pushState.endpoint });
+      pushState.subscribed = status.subscribed;
+      if (status.subscribed) {
+        pushPrefs = status.prefs;
         store("leo-push-prefs", pushPrefs);
       }
-    } else {
-      pushState.endpoint = "";
-      pushState.subscribed = false;
     }
+    pushState.loaded = true;
   } catch (error) {
     if (error === 401) return signedOut();
   }
-  if (view.name === "setting" && view.arg === "phone-alerts") paintPhoneAlerts();
-  else if (view.name === "settings") paintSettings();
+  paintSettings();
 }
 
-async function enablePush() {
-  if (pushState.busy || !pushState.publicKey) return;
-  pushState.busy = true;
-  pushState.error = "";
-  paintPhoneAlerts();
-  try {
-    const permission = await Notification.requestPermission();
-    if (permission !== "granted") {
-      pushState.busy = false;
-      paintPhoneAlerts();
-      return;
-    }
-    const reg = (await ensureSW()) || (await navigator.serviceWorker.ready);
-    if (!reg?.pushManager) throw new Error("push unavailable");
-    let sub = await reg.pushManager.getSubscription();
-    if (!sub) {
-      sub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(pushState.publicKey),
-      });
-    }
-    const raw = sub.toJSON();
-    const res = await api("/api/push/subscribe", {
-      endpoint: raw.endpoint,
-      keys: raw.keys,
-      prefs: pushPrefs,
-    });
-    pushState.endpoint = raw.endpoint;
-    pushState.subscribed = Boolean(res.subscribed);
-    note("Notifications turned on", "good");
-    noteClearTimer = setTimeout(() => note(""), 1800);
-  } catch (error) {
-    if (error === 401) return signedOut();
-    pushState.error = error === 409 ? "Too many phones are subscribed. Reset pairing on your Mac to clear old ones." : "Could not turn on notifications. Try again.";
-  }
-  pushState.busy = false;
-  paintPhoneAlerts();
-}
-
-async function disablePush() {
+async function changePush(failure, change) {
   if (pushState.busy) return;
   pushState.busy = true;
   pushState.error = "";
-  paintPhoneAlerts();
+  paintSettings();
   try {
-    const reg = await navigator.serviceWorker?.getRegistration();
-    const sub = reg?.pushManager ? await reg.pushManager.getSubscription() : null;
-    const endpoint = sub?.endpoint || pushState.endpoint;
-    if (sub) await sub.unsubscribe().catch(() => {});
-    if (endpoint) await api("/api/push/unsubscribe", { endpoint });
-    pushState.endpoint = "";
-    pushState.subscribed = false;
+    await change();
   } catch (error) {
     if (error === 401) return signedOut();
-    pushState.error = "Could not turn off notifications. Try again.";
+    pushState.error = error === 409 ? "Too many phones are subscribed. Pair again on your Mac to clear old ones." : failure;
   }
   pushState.busy = false;
-  paintPhoneAlerts();
+  paintSettings();
+}
+
+function enablePush() {
+  changePush("Could not turn on notifications. Try again.", async () => {
+    if ((await Notification.requestPermission()) !== "granted") return;
+    await ensureSW();
+    const registration = await navigator.serviceWorker.ready;
+    await (await registration.pushManager.getSubscription())?.unsubscribe();
+    const subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(pushState.publicKey),
+    });
+    const { endpoint, keys } = subscription.toJSON();
+    await api("/api/push/subscribe", { endpoint, keys, prefs: pushPrefs });
+    pushState.endpoint = endpoint;
+    pushState.subscribed = true;
+  });
+}
+
+function disablePush() {
+  changePush("Could not turn off notifications. Try again.", async () => {
+    const registration = await navigator.serviceWorker.getRegistration();
+    await (await registration?.pushManager.getSubscription())?.unsubscribe();
+    await api("/api/push/unsubscribe", { endpoint: pushState.endpoint });
+    pushState.endpoint = "";
+    pushState.subscribed = false;
+  });
 }
 
 async function togglePushPref(key) {
+  const before = pushPrefs;
   pushPrefs = { ...pushPrefs, [key]: !pushPrefs[key] };
   store("leo-push-prefs", pushPrefs);
-  paintPhoneAlerts();
-  if (!pushState.endpoint || !pushState.subscribed) return;
+  paintSettings();
+  if (!pushState.subscribed) return;
   try {
     await api("/api/push/prefs", { endpoint: pushState.endpoint, prefs: pushPrefs }, "PATCH");
   } catch (error) {
     if (error === 401) return signedOut();
-    pushState.error = "Could not save notification preferences.";
-    paintPhoneAlerts();
+    pushPrefs = before;
+    store("leo-push-prefs", pushPrefs);
+    pushState.error = "Could not save that. Try again.";
+    paintSettings();
   }
 }
 
@@ -553,86 +512,110 @@ function bellIcon() {
   return svg;
 }
 
-function paintPhoneAlerts() {
-  if (view.name !== "setting" || view.arg !== "phone-alerts") return;
-  byId("title").textContent = "Notifications";
-  subtitle("");
-  const mode = detectNotifyState();
-  const sig = "phone-alerts:" + JSON.stringify([mode, pushState.httpsHost, pushState.busy, pushState.error, pushPrefs]);
-  if (sig === shown) return;
-  const hero = el("div", "group notify-hero");
+const NOTIFY_HINT = "On iPhone, add Leo to your Home Screen first: Share, then Add to Home Screen.";
+
+function notifyCopy(mode) {
+  const standard = {
+    heading: "Get told when an agent needs you",
+    copy: "Alerts on your lock screen, even with this page closed.",
+    hint: NOTIFY_HINT,
+    action: ["Turn on notifications", enablePush],
+  };
+  if (mode === "ready") return standard;
+  if (mode === "loading") return { ...standard, action: ["Turn on notifications", null] };
+  if (mode === "subscribed") {
+    return { ...standard, heading: "Notifications are on", hint: "", action: ["Turn off notifications", disablePush] };
+  }
+  if (mode === "insecure" && pushState.httpsHost) {
+    return {
+      heading: "Open the secure address",
+      copy: "Notifications need HTTPS. Open Leo on its https address, then add it to your Home Screen there.",
+      hint: NOTIFY_HINT,
+      action: ["Open secure address", () => {
+        location.href = `https://${pushState.httpsHost}/#token=${encodeURIComponent(token)}`;
+      }],
+    };
+  }
+  if (mode === "insecure") {
+    return {
+      heading: "Turn on HTTPS in Tailscale",
+      copy: "In the Tailscale admin console, open DNS and enable MagicDNS and HTTPS Certificates. Then pair again with the https link on your Mac.",
+      hint: "",
+    };
+  }
+  if (mode === "home-screen") {
+    return {
+      heading: "Add Leo to your Home Screen",
+      copy: "On iPhone, notifications only work in the Home Screen app.",
+      hint: "Tap Share, then Add to Home Screen. Open Leo from its icon. If it asks to pair, paste the link from your Mac.",
+    };
+  }
+  if (mode === "denied") {
+    return {
+      heading: "Notifications are blocked",
+      copy: "Allow notifications for Leo in your phone or browser settings, then come back.",
+      hint: "On iPhone: Settings, Notifications, Leo.",
+    };
+  }
+  if (mode === "no-key") {
+    return { heading: "Getting ready", copy: "Leo on your Mac is still setting up notifications. This takes a moment.", hint: "" };
+  }
+  return {
+    heading: "Not supported here",
+    copy: "This browser has no web notifications. On iPhone, use iOS 16.4 or later from the Home Screen.",
+    hint: "",
+  };
+}
+
+function notifySignature() {
+  return JSON.stringify([notifyState(), pushState.httpsHost, pushState.busy, pushState.error]);
+}
+
+function notifyBlocks() {
+  const mode = notifyState();
+  const { heading, copy, hint, action } = notifyCopy(mode);
+  const hero = el("section", "group notify-hero");
   const bell = el("span", "notify-bell");
   bell.append(bellIcon());
-  let heading = "Get told when an agent needs you";
-  let copy = "Alerts on your lock screen, even with this page closed.";
-  let actionNode = null;
-  let hint = "On iPhone, add Leo to your Home Screen first: Share, then Add to Home Screen.";
-  if (mode === "subscribed") {
-    bell.classList.add("is-on");
-    heading = "Notifications are on";
-    copy = "Leo sends encrypted alerts to this phone when an agent needs you, finishes, or fails.";
-    actionNode = button(pushState.busy ? "Working…" : "Turn off notifications", "notify-cta is-secondary", disablePush);
-    actionNode.disabled = pushState.busy;
-  } else if (mode === "ready") {
-    actionNode = button(pushState.busy ? "Turning on…" : "Turn on notifications", "notify-cta", enablePush);
-    actionNode.disabled = pushState.busy;
-  } else if (mode === "insecure") {
-    bell.classList.add("is-warn");
-    heading = "HTTPS is required";
-    if (pushState.httpsHost) {
-      copy = "This page is open on plain HTTP. Reopen Leo on your Tailscale HTTPS address to turn on push notifications.";
-      actionNode = button("Open HTTPS link", "notify-cta", () => {
-        location.href = `https://${pushState.httpsHost}/#token=${encodeURIComponent(token)}`;
-      });
-      hint = "After opening the HTTPS link on iPhone, tap Share, then Add to Home Screen.";
-    } else {
-      copy = "Enable MagicDNS and HTTPS Certificates in the Tailscale admin console, then pair again on the https:// link Leo shows on your Mac.";
-      hint = "Tailscale admin console → DNS → Enable MagicDNS and HTTPS Certificates.";
-    }
-  } else if (mode === "home-screen") {
-    bell.classList.add("is-warn");
-    heading = "Add Leo to your Home Screen";
-    copy = "On iPhone, web notifications only work inside the installed Home Screen app.";
-    hint = "Tap Share, then Add to Home Screen. Open Leo from its icon and pair once if asked.";
-  } else if (mode === "denied") {
-    bell.classList.add("is-bad");
-    heading = "Notifications are blocked";
-    copy = "Allow notifications for Leo in your device or browser Settings, then come back here.";
-    hint = "On iPhone: Settings → Notifications → Leo.";
-  } else if (mode === "no-key") {
-    bell.classList.add("is-warn");
-    heading = "Getting push keys ready";
-    copy = "Wait a moment for Leo on your Mac to finish connecting to Tailscale, then try again.";
-  } else {
-    bell.classList.add("is-warn");
-    heading = "Not supported here";
-    copy = "This browser does not support Web Push notifications. Use Safari on iOS 16.4+ (from the Home Screen) or a modern desktop browser.";
+  hero.append(bell, el("h3", "", heading), el("p", "", copy));
+  if (action) {
+    const [label, run] = action;
+    const act = button(pushState.busy ? "Working…" : label, run === disablePush ? "notify-cta is-secondary" : "notify-cta", run);
+    act.disabled = pushState.busy || !run;
+    hero.append(act);
   }
-  hero.append(bell, el("strong", "", heading), el("p", "", copy));
-  if (actionNode) hero.append(actionNode);
-  if (pushState.error) hero.append(el("p", "", pushState.error));
+  if (pushState.error) {
+    const error = el("p", "notify-error", pushState.error);
+    error.setAttribute("role", "alert");
+    hero.append(error);
+  }
 
   const list = el("div", "group");
-  for (const [key, label, noteText] of [
+  for (const [key, label, note] of [
     ["approval", "Needs approval", "Commands and questions"],
     ["finished", "Finished", "An agent is done"],
     ["failed", "Failed", "A run stopped with an error"],
   ]) {
     const row = button("", "notify-toggle", () => togglePushPref(key));
+    row.dataset.pref = key;
     row.setAttribute("role", "switch");
-    row.setAttribute("aria-checked", String(Boolean(pushPrefs[key])));
     const text = el("span", "notify-toggle-text");
-    text.append(el("span", "notify-toggle-label", label), el("span", "notify-toggle-note", noteText));
+    text.append(el("span", "notify-toggle-label", label), el("span", "notify-toggle-note", note));
     row.append(text, el("span", "notify-switch"));
     list.append(row);
   }
   const section = el("section", "block");
   section.append(sectionLabel("Tell me about"), list);
-  shown = sig;
-  content.replaceChildren(hero, section, el("p", "hint", hint));
+  return hint ? [hero, section, el("p", "hint notify-hint", hint)] : [hero, section];
 }
 
-function pairCard() {
+function syncPushSwitches() {
+  for (const row of content.querySelectorAll(".notify-toggle")) {
+    row.setAttribute("aria-checked", String(Boolean(pushPrefs[row.dataset.pref])));
+  }
+}
+
+function pairCard(title, message) {
   const form = el("form", "pair-form");
   const input = el("input", "pair-input");
   input.type = "text";
@@ -661,12 +644,7 @@ function pairCard() {
     submitBtn.disabled = false;
   });
   form.append(input, submitBtn);
-  return stateCard(
-    "Pair this phone",
-    "On your Mac, open Settings, Phone, choose Pair a phone, then scan the code or paste the link below.",
-    null,
-    form,
-  );
+  return stateCard(title, message, null, form);
 }
 
 const tooLong = (text) => new TextEncoder().encode(text).length > 32000;
@@ -1859,7 +1837,9 @@ async function api(path, body, method) {
   }
   const response = await fetch(path, options);
   if (!response.ok) throw response.status;
-  return response.status === 202 ? null : response.json();
+  const data = response.status === 202 ? null : await response.json();
+  if (path === "/api/threads") observeAlerts(data);
+  return data;
 }
 
 async function act(thread, action, body, key, refused) {
@@ -1946,7 +1926,6 @@ function showHome(data) {
   viewCache.set("home", data);
   storeCatalog(data);
   rememberThreads(data.threads);
-  observeAlerts(data.threads);
   syncAgentsDot(data.threads);
   if (data.background) syncSky(data.background);
   subtitle(summary(data.threads));
@@ -2015,7 +1994,6 @@ function showAgents(data) {
   viewCache.set("agents", data);
   storeCatalog(data);
   rememberThreads(data.threads);
-  observeAlerts(data.threads);
   syncAgentsDot(data.threads);
   if (data.background) syncSky(data.background);
   const { threads, projects } = data;
@@ -2345,12 +2323,7 @@ function showUsage(data) {
 }
 
 function settingsScreens() {
-  const groups = settingsData.groups.map((group) => ({
-    label: group.label,
-    screens: group.screens.map((screen) =>
-      screen.id === "phone-alerts" ? { ...screen, summary: phoneAlertsSummary() } : screen,
-    ),
-  }));
+  const groups = settingsData.groups.map((group) => ({ label: group.label, screens: [...group.screens] }));
   const mine = look();
   const forced = Boolean(motionMedia?.matches);
   const appearance = {
@@ -2373,7 +2346,7 @@ function settingsScreens() {
 
 const allScreens = () => (settingsData ? settingsScreens().flatMap((group) => group.screens) : []);
 const editable = (row) => Boolean(row.field || row.local !== undefined || row.action);
-const canChange = (screen) => screen.id === "phone-alerts" || screen.rows.some(editable);
+const canChange = (screen) => screen.rows.some(editable);
 const settingsRow = (field) => allScreens().flatMap((screen) => screen.rows).find((row) => row.field === field);
 
 const sameValue = (a, b) => (a && typeof a === "object"
@@ -2541,7 +2514,6 @@ function settingsList() {
 }
 
 function paintSettings() {
-  if (view.name === "setting" && view.arg === "phone-alerts") return paintPhoneAlerts();
   if (!settingsData || (view.name !== "settings" && view.name !== "setting")) return;
   let sections;
   if (view.name === "settings") {
@@ -2553,7 +2525,8 @@ function paintSettings() {
     sections = [{ label: "", rows: screen.rows, footer: screen.footer }];
   }
   const top = view.name === "settings" && searching ? [searchField] : [];
-  const signature = "settings:" + top.length + JSON.stringify(sections.map((section) => [
+  const alerts = view.name === "settings" && !searching && !editableOnly;
+  const signature = "settings:" + top.length + (alerts ? notifySignature() : "") + JSON.stringify(sections.map((section) => [
     section.label,
     section.rows.map((row) => [row.screen, row.field, row.local, row.action, row.lock, Boolean(row.options), typeof row.value, row.options ? row.options : row.screen || row.field || row.local ? "" : row.label]),
   ]));
@@ -2562,6 +2535,7 @@ function paintSettings() {
     for (const section of sections) {
       for (const row of section.rows) settingsViews[at++].set(row);
     }
+    syncPushSwitches();
     return;
   }
   const focused = document.activeElement === searchField;
@@ -2591,7 +2565,8 @@ function paintSettings() {
     });
     blocks.push(stateCard("No settings match", query ? `Nothing matches “${query}”.` : "Nothing to change here.", null, clear));
   }
-  place([...top, ...blocks]);
+  place([...top, ...(alerts ? notifyBlocks() : []), ...blocks]);
+  syncPushSwitches();
   if (focused) searchField.focus({ preventScroll: true });
   if (fresh) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
 }
@@ -3130,19 +3105,19 @@ async function poll() {
   const at = view;
   try {
     art ||= await api("/art.json");
-    if ((at.name === "thread" || at.name === "usage" || at.name === "setting" || at.name === "settings" || at.name === "history") && (!catalogLoaded || (document.visibilityState === "visible" && Date.now() - lastBgPoll > 3000))) {
+    if (!["home", "agents", "new"].includes(at.name) && (!catalogLoaded || (document.visibilityState === "visible" && Date.now() - lastBgPoll > 3000))) {
       lastBgPoll = Date.now();
+      const unseen = !catalogLoaded;
       api("/api/threads").then((list) => {
-        if (list) {
-          storeCatalog(list);
-          rememberThreads(list.threads);
-          observeAlerts(list.threads);
-          syncAgentsDot(list.threads || []);
-          if (list.background) syncSky(list.background);
-          updateComposerControls(false);
-        }
+        syncAgentsDot(list.threads || []);
+        if (!unseen) return;
+        storeCatalog(list);
+        rememberThreads(list.threads);
+        if (list.background) syncSky(list.background);
+        updateComposerControls(false);
       }).catch(() => {});
     }
+    if (at.name === "settings" && !pushState.publicKey) refreshPushState();
     const data = await fetched(at);
     if (mine !== round) return;
     if (failures) note("");
@@ -3199,15 +3174,17 @@ function signedOut() {
   round += 1;
   token = "";
   keep("");
-  seenThreads = null;
-  dismissBanner();
+  lastAlert = null;
   bannerQueue = [];
+  dismissBanner();
   pushState.subscribed = false;
   pushState.endpoint = "";
   closePicker(false);
   closeProjectSheet(false);
   revokeAllMedia();
-  content.replaceChildren(pairCard());
+  content.replaceChildren(
+    pairCard("Phone signed out", "This link no longer works. On your Mac, choose Pair a phone, then scan the code or paste the link below."),
+  );
   shown = "";
   activeThread = null;
   setComposerVisible(false);
@@ -3317,31 +3294,25 @@ function route() {
     if (preview) headerFromThread(preview);
   }
 
-  if (view.name === "thread" && bannerCurrent && bannerCurrent.thread.id === decodeURIComponent(current)) {
-    dismissBanner();
-  }
+  if (bannerCurrent && threadOpen(bannerCurrent.thread)) dismissBanner();
   if (token) {
     note("");
-    if (view.name === "setting" && view.arg === "phone-alerts") {
-      if (settingsData) showSettings(settingsData);
-      else paintPhoneAlerts();
-      refreshPushState();
+    const cachedData = viewCache.get(view.name === "setting" ? "settings" : viewKey(view));
+    if (view.name === "usage" && (cachedData || usageCache)) {
+      showUsage(cachedData || usageCache);
+    } else if (cachedData && screens[view.name]) {
+      screens[view.name](cachedData);
     } else {
-      const cachedData = viewCache.get(view.name === "setting" ? "settings" : viewKey(view));
-      if (view.name === "usage" && (cachedData || usageCache)) {
-        showUsage(cachedData || usageCache);
-      } else if (cachedData && screens[view.name]) {
-        screens[view.name](cachedData);
-      } else {
-        content.replaceChildren(loadingSkeleton());
-      }
+      content.replaceChildren(loadingSkeleton());
     }
     if (prevView.name !== view.name || prevView.arg !== view.arg) {
       if (!chatView) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
     }
   } else {
     byId("title").textContent = "Leo Code";
-    content.replaceChildren(pairCard());
+    content.replaceChildren(
+      pairCard("Pair this phone", "On your Mac, open Settings, Phone, choose Pair a phone, then scan the code or paste the link below."),
+    );
     note("");
   }
   syncTabs(view.name);
@@ -3350,7 +3321,7 @@ function route() {
   updateComposerControls(false);
   if (token) {
     ensureSW();
-    if (!pushState.loaded) refreshPushState();
+    if (!pushState.loaded || view.name === "settings") refreshPushState();
     poll();
   }
 }
@@ -3423,7 +3394,7 @@ window.addEventListener("resize", () => {
 });
 noteClose.addEventListener("click", () => note(""));
 notifyOpen.addEventListener("click", () => {
-  const target = bannerCurrent?.thread?.id;
+  const target = bannerCurrent?.thread;
   dismissBanner();
   if (target) go("t=" + encodeURIComponent(target));
 });

@@ -2,11 +2,13 @@ module github.com/chewton2k/leo-code/tailnet
 
 go 1.27.5
 
-require tailscale.com v1.106.8
+require (
+	github.com/SherClockHolmes/webpush-go v1.4.0
+	tailscale.com v1.106.8
+)
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
-	github.com/SherClockHolmes/webpush-go v1.4.0 // indirect
 	github.com/akutz/memconn v0.1.0 // indirect
 	github.com/alexbrainman/sspi v0.0.0-20250919150558-7d374ff0d59e // indirect
 	github.com/coder/websocket v1.8.15 // indirect
