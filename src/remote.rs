@@ -1,3 +1,4 @@
+mod push;
 mod settings;
 
 use crate::core::Core;
@@ -49,7 +50,7 @@ const TEXT_EXTS: &[&str] = &[
     "txt", "md", "markdown", "json", "csv", "tsv", "log", "yaml", "yml", "toml", "xml",
     "rs", "js", "ts", "jsx", "tsx", "py", "go", "sh", "css", "html", "sql", "diff", "patch",
 ];
-const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'";
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reach {
@@ -73,6 +74,7 @@ type Skies = HashMap<(&'static str, bool), Arc<Vec<u8>>>;
 
 pub struct Remote {
     reach: Mutex<Reach>,
+    https_host: Mutex<Option<String>>,
     token_hash: Mutex<Option<String>>,
     run: String,
     home: PathBuf,
@@ -82,13 +84,16 @@ pub struct Remote {
     skies: Mutex<Skies>,
     seen: Mutex<Option<Instant>>,
     storage: Mutex<(Option<Instant>, Option<settings::Usage>)>,
+    push: push::PushHub,
 }
 
 impl Remote {
     fn load(core: &Core) -> Remote {
         let token_hash = core.store.read_secret(TOKEN_FILE).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        let push = push::PushHub::load(&core.store, token_hash.as_deref().unwrap_or_default());
         Remote {
             reach: Mutex::new(Reach::Off),
+            https_host: Mutex::new(None),
             token_hash: Mutex::new(token_hash),
             run: uuid::Uuid::new_v4().simple().to_string(),
             home: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
@@ -98,11 +103,20 @@ impl Remote {
             skies: Mutex::default(),
             seen: Mutex::default(),
             storage: Mutex::default(),
+            push,
         }
     }
 
     pub fn reach(&self) -> Reach {
         self.reach.lock().unwrap().clone()
+    }
+
+    pub fn https_host(&self) -> Option<String> {
+        self.https_host.lock().unwrap().clone()
+    }
+
+    pub(crate) fn observe_state(&self, state: &State) {
+        self.push.observe_state(state);
     }
 
     pub fn paired(&self) -> bool {
@@ -113,15 +127,17 @@ impl Remote {
         self.seen.lock().unwrap().map(|at| at.elapsed())
     }
 
-    pub fn new_link(&self, core: &Core) -> Result<String, String> {
+    pub fn new_link(&self, core: &Core, plain: bool) -> Result<String, String> {
         let Reach::Listening(address) = self.reach() else { return Err("phone access is not listening".into()) };
-        Ok(format!("http://{address}/#token={}", self.new_token(core)?))
+        let origin = self.https_host().filter(|_| !plain).map_or_else(|| format!("http://{address}"), |host| format!("https://{host}"));
+        Ok(format!("{origin}/#token={}", self.new_token(core)?))
     }
 
     fn new_token(&self, core: &Core) -> Result<String, String> {
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let hash = fingerprint(&token);
         core.store.save_secret(TOKEN_FILE, &hash)?;
+        self.push.revoke(&core.store, &hash);
         *self.token_hash.lock().unwrap() = Some(hash);
         *self.seen.lock().unwrap() = None;
         Ok(token)
@@ -152,6 +168,13 @@ impl Remote {
         let mut current = self.reach.lock().unwrap();
         let changed = *current != reach;
         *current = reach;
+        changed
+    }
+
+    fn set_https_host(&self, host: Option<String>) -> bool {
+        let mut current = self.https_host.lock().unwrap();
+        let changed = *current != host;
+        *current = host;
         changed
     }
 }
@@ -190,7 +213,26 @@ fn supervise(core: &Weak<Core>) {
             builtin = Builtin::default();
             Reach::Off
         };
-        if remote.set_reach(reach) {
+        let mut changed = remote.set_reach(reach);
+        if let Some(helper) = &mut builtin.helper {
+            for line in helper.drain_events() {
+                if let Some(problem) = remote.push.handle_helper_line(&line, &core.store) {
+                    eprintln!("leo: {problem}");
+                }
+            }
+            changed |= remote.set_https_host(helper.https_host());
+            remote.push.ensure_vapid();
+            remote.push.dispatch();
+            for cmd in remote.push.drain_commands() {
+                if !helper.send_line(&cmd) {
+                    break;
+                }
+            }
+        } else {
+            changed |= remote.set_https_host(None);
+            remote.push.helper_gone();
+        }
+        if changed {
             core.update(|_| {});
         }
         let broken = match &builtin.helper {
@@ -210,10 +252,13 @@ fn supervise(core: &Weak<Core>) {
 
 struct Helper {
     child: Child,
+    stdin: Option<std::process::ChildStdin>,
     reader: Option<std::thread::JoinHandle<()>>,
     listener: TcpListener,
     secret: String,
     said: Arc<Mutex<Reach>>,
+    https: Arc<Mutex<Option<String>>>,
+    events: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl Drop for Helper {
@@ -240,19 +285,42 @@ impl Helper {
             .stderr(Stdio::null())
             .spawn()?;
         let said = Arc::new(Mutex::new(Reach::Starting("Connecting to your tailnet".into())));
-        let (output, latest) = (child.stdout.take(), said.clone());
+        let https = Arc::new(Mutex::new(None));
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let (output, latest, latest_https, queue) = (child.stdout.take(), said.clone(), https.clone(), events.clone());
         let reader = std::thread::spawn(move || {
             for line in output.into_iter().flat_map(|out| BufReader::new(out).lines().map_while(Result::ok)) {
                 if let Some(reach) = heard(&line) {
+                    *latest_https.lock().unwrap() = secure_host(&line);
                     *latest.lock().unwrap() = reach;
+                } else {
+                    let mut q = queue.lock().unwrap();
+                    if q.len() >= 128 {
+                        q.pop_front();
+                    }
+                    q.push_back(line);
                 }
             }
         });
-        let mut helper = Helper { child, reader: Some(reader), listener, secret, said };
-        if let Some(input) = &mut helper.child.stdin {
-            writeln!(input, "{}", helper.secret)?;
+        let mut stdin = child.stdin.take();
+        if let Some(input) = &mut stdin {
+            writeln!(input, "{secret}")?;
+            input.flush()?;
         }
-        Ok(helper)
+        Ok(Helper { child, stdin, reader: Some(reader), listener, secret, said, https, events })
+    }
+
+    fn https_host(&self) -> Option<String> {
+        self.https.lock().unwrap().clone()
+    }
+
+    fn drain_events(&self) -> Vec<String> {
+        self.events.lock().unwrap().drain(..).collect()
+    }
+
+    fn send_line(&mut self, line: &str) -> bool {
+        let Some(input) = &mut self.stdin else { return false };
+        writeln!(input, "{line}").and_then(|_| input.flush()).is_ok()
     }
 }
 
@@ -310,6 +378,13 @@ fn device_name(machine: &str) -> String {
     let mut name = std::iter::once("leo").chain(clean.split_whitespace()).collect::<Vec<_>>().join("-");
     name.truncate(63);
     name.trim_end_matches('-').to_string()
+}
+
+fn secure_host(line: &str) -> Option<String> {
+    let said: Value = serde_json::from_str(line).ok()?;
+    let host = said["https"].as_str()?;
+    let label = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    (host.len() <= 253 && host.contains('.') && host.split('.').all(label)).then(|| host.into())
 }
 
 fn heard(line: &str) -> Option<Reach> {
@@ -540,6 +615,8 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
     let file = match (request.method.as_str(), parts.as_slice()) {
         ("GET", [""]) => Some(("text/html; charset=utf-8", include_str!("remote/page.html"))),
         ("GET", ["app.js"]) => Some(("text/javascript; charset=utf-8", include_str!("remote/app.js"))),
+        ("GET", ["sw.js"]) => Some(("text/javascript; charset=utf-8", include_str!("remote/sw.js"))),
+        ("GET", ["manifest.webmanifest"]) => Some(("application/manifest+json", include_str!("remote/manifest.webmanifest"))),
         ("GET", ["style.css"]) => Some(("text/css; charset=utf-8", include_str!("remote/style.css"))),
         ("GET", ["claude.svg"]) => Some(("image/svg+xml", include_str!("../assets/claude.svg"))),
         ("GET", ["openai.svg"]) => Some(("image/svg+xml", include_str!("../assets/openai.svg"))),
@@ -548,6 +625,15 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
     };
     if let Some((kind, body)) = file {
         return (200, kind, body.as_bytes().to_vec());
+    }
+    let icon = match (request.method.as_str(), parts.as_slice()) {
+        ("GET", ["icon-180.png"]) => Some(&include_bytes!("../assets/icon-180.png")[..]),
+        ("GET", ["icon-192.png"]) => Some(&include_bytes!("../assets/icon-192.png")[..]),
+        ("GET", ["icon-512.png"]) => Some(&include_bytes!("../assets/icon-512.png")[..]),
+        _ => None,
+    };
+    if let Some(bytes) = icon {
+        return (200, "image/png", bytes.to_vec());
     }
     if request.method == "GET" && parts == ["art.json"] {
         return answer(200, crate::ui::web_art());
@@ -558,8 +644,23 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         core.update(|_| {});
     }
     match (request.method.as_str(), parts.as_slice()) {
-        ("GET", ["api", "threads"]) => answer(200, listing(&core.lock())),
+        ("GET", ["api", "threads"]) => {
+            let mut out = listing(&core.lock());
+            out["alerts"] = remote.push.recent();
+            answer(200, out)
+        }
         ("GET", ["api", "usage"]) => answer(200, usage_json(&core.lock())),
+        ("GET", ["api", "push"]) => answer(200, json!({
+            "httpsHost": remote.https_host(),
+            "publicKey": remote.push.public_key(),
+        })),
+        ("PATCH", ["api", "push", "prefs"]) => {
+            let body = serde_json::from_slice(&request.body).map_err(|_| 400);
+            match body.and_then(|body| remote.push.update_prefs(&core.store, &body)) {
+                Ok(out) => answer(200, out),
+                Err(code) => answer(code, json!({})),
+            }
+        }
         ("GET", ["api", "settings"]) => answer(200, settings::read(core, remote)),
         ("PATCH", ["api", "settings"]) => {
             let body = serde_json::from_slice(&request.body).map_err(|_| 400);
@@ -593,6 +694,9 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
                 ["favorites"] => set_favorite(core, &body, peer).map(|out| (200, out)),
                 ["folders"] => folders(&remote.home, &body).map(|found| (200, found)),
                 ["history"] => past(&core.lock(), &body).map(|found| (200, found)),
+                ["push", "status"] => remote.push.status(&body).map(|out| (200, out)),
+                ["push", "subscribe"] => remote.push.subscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)),
+                ["push", "unsubscribe"] => remote.push.unsubscribe(&core.store, &body).map(|out| (200, out)),
                 _ => Err(404),
             });
             let (code, out) = outcome.unwrap_or_else(|code| (code, json!({})));
@@ -2396,5 +2500,57 @@ mod tests {
     fn the_page_never_turns_text_into_html() {
         let script = include_str!("remote/app.js");
         assert!(!script.contains("innerHTML") && !script.contains("insertAdjacentHTML") && !script.contains("eval("));
+    }
+
+    #[test]
+    fn push_routes_require_token_and_pwa_assets_are_public() {
+        let r = Running::new();
+        for asset in ["/manifest.webmanifest", "/sw.js", "/icon-180.png", "/icon-192.png", "/icon-512.png"] {
+            assert_eq!(r.request("GET", asset, "", "").0, 200, "{asset}");
+        }
+        assert_eq!(r.request("GET", "/api/push", "", "").0, 401);
+        assert_eq!(r.request("POST", "/api/push/status", "", r#"{"endpoint":"https://fcm.googleapis.com/a"}"#).0, 401);
+        assert_eq!(r.request("POST", "/api/push/subscribe", "", r#"{"endpoint":"https://fcm.googleapis.com/a","keys":{"p256dh":"a","auth":"b"}}"#).0, 401);
+        assert_eq!(r.request("PATCH", "/api/push/prefs", "", r#"{"endpoint":"https://fcm.googleapis.com/a","prefs":{"finished":false}}"#).0, 401);
+        assert_eq!(r.request("POST", "/api/push/unsubscribe", "", r#"{"endpoint":"https://fcm.googleapis.com/a"}"#).0, 401);
+
+        let remote = r.core.remote.get().unwrap();
+        remote.push.handle_helper_line(r#"{"vapid":{"public":"PUB_TEST","private":"PRIV_TEST"}}"#, &r.core.store);
+        assert!(remote.set_https_host(Some("leo-mac.tail1234.ts.net".into())));
+        let (code, info) = r.get("/api/push");
+        assert_eq!(code, 200);
+        assert_eq!(info["httpsHost"], "leo-mac.tail1234.ts.net");
+        assert_eq!(info["publicKey"], "PUB_TEST");
+        assert!(!info.to_string().contains("PRIV_TEST"));
+
+        let ep = "https://web.push.apple.com/QTest1";
+        let (code, sub) = r.send("/api/push/subscribe", json!({"endpoint": ep, "keys": {"p256dh": "PUB_KEY", "auth": "AUTH_KEY"}}));
+        assert_eq!((code, sub["subscribed"].as_bool()), (200, Some(true)));
+        let (code, prefs) = r.send_with("PATCH", "/api/push/prefs", json!({"endpoint": ep, "prefs": {"failed": false}}));
+        assert_eq!((code, prefs["prefs"]["failed"].as_bool()), (200, Some(false)));
+
+        assert!(remote.set_reach(Reach::Listening("100.101.2.3:47433".parse().unwrap())));
+        let link = remote.new_link(&r.core, false).unwrap();
+        assert!(link.starts_with("https://leo-mac.tail1234.ts.net/#token="), "{link}");
+        assert_eq!(remote.push.status(&json!({"endpoint": ep})).unwrap()["subscribed"], false);
+
+        for https in [true, false] {
+            if !https {
+                assert!(remote.set_https_host(None));
+            }
+            let plain_link = remote.new_link(&r.core, https).unwrap();
+            assert!(plain_link.starts_with("http://100.101.2.3:47433/#token="), "{plain_link}");
+        }
+
+        assert_eq!(secure_host(r#"{"ready":"100.101.2.3","https":"leo-mac.tail1234.ts.net"}"#).as_deref(), Some("leo-mac.tail1234.ts.net"));
+        assert_eq!(secure_host(r#"{"ready":"100.101.2.3","https":"evil.com/x"}"#), None);
+
+        r.core.update(|st| st.settings.remote = true);
+        r.core.edit(&r.id, |t| t.status = Status::Running);
+        r.core.edit(&r.id, |t| (t.status, t.final_text) = (Status::Idle, Some("All green".into())));
+        let token = remote.new_token(&r.core).unwrap();
+        let (code, body) = r.request("GET", "/api/threads", &token, "");
+        let list: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((code, list["alerts"][0]["kind"].as_str(), list["alerts"][0]["detail"].as_str()), (200, Some("finished"), Some("All green")));
     }
 }
