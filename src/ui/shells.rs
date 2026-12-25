@@ -219,7 +219,7 @@ impl App {
             self.shells.reap(|path| st.projects.iter().any(|p| p.path == path) || st.threads.iter().any(|t| t.cwd.as_deref() == Some(path)) || std::env::var("HOME").is_ok_and(|home| home == path))
         };
         if let Some(error) = error {
-            self.toast(&error);
+            self.toast_as(Tone::Bad, &error);
         }
         if self.shells.wants_focus && !self.shells.has_shell() {
             self.shells.wants_focus = false;

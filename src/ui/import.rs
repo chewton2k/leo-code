@@ -147,7 +147,7 @@ impl App {
             Ok(()) if watching => {
                 self.import = None;
                 self.add_project(&cloning.dest);
-                self.toast(format!("Added {name}"));
+                self.toast_as(Tone::Good, format!("Added {name}"));
             }
             Ok(()) => {
                 let id = self.register_project(&cloning.dest);

@@ -136,8 +136,8 @@ impl App {
             self.side.merge_job = None;
             self.side.git_at = None;
             match result {
-                Ok(()) => self.toast(format!("Merged #{number}")),
-                Err(e) => self.toast(format!("Could not merge #{number}: {e}")),
+                Ok(()) => self.toast_as(Tone::Good, format!("Merged #{number}")),
+                Err(e) => self.toast_as(Tone::Bad, format!("Could not merge #{number}: {e}")),
             }
         }
         let Some(dir) = self.side.dir.clone() else { return };
@@ -200,7 +200,7 @@ impl App {
         let copy = line(ui, "Copy folder path", glyph, p().muted, |ui| name(ui, &shown));
         if copy.on_hover_text(format!("{dir} (click to copy)")).clicked() {
             ui.ctx().copy_text(dir.clone());
-            self.toast("Copied path");
+            self.toast_as(Tone::Good, "Copied path");
         }
         let editors = self.editors();
         let first = editors.first().copied();
@@ -291,7 +291,7 @@ impl App {
             });
             if r.on_hover_text("Click to copy branch name").clicked() {
                 ui.ctx().copy_text(branch.clone());
-                self.toast(format!("Copied branch “{branch}”"));
+                self.toast_as(Tone::Good, format!("Copied branch “{branch}”"));
             }
         } else {
             line(ui, "No git branch", icon::GIT_BRANCH, p().faint, |ui| name(ui, "No git branch"));

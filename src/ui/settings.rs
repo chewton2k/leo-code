@@ -734,9 +734,9 @@ impl App {
                 Ok(link) => {
                     self.pairing = qrcode::QrCode::new(&link).ok();
                     ui.ctx().copy_text(link);
-                    self.toast("Pairing link copied");
+                    self.toast_as(Tone::Good, "Pairing link copied");
                 }
-                Err(why) => self.toast(format!("Could not make a link: {why}")),
+                Err(why) => self.toast_as(Tone::Bad, format!("Could not make a link: {why}")),
             }
         }
         if next != saved {
