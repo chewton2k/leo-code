@@ -435,8 +435,9 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(under_toggles(ui));
                     let counts = match &self.changes {
-                        Some(Ok(c)) if self.show_changes && !c.files.is_empty() => {
-                            line_counts(c.files.iter().map(|f| f.added).sum(), c.files.iter().map(|f| f.removed).sum()).into()
+                        Some(Ok(c)) if self.show_changes && c.totals().0 > 0 => {
+                            let (_, added, removed) = c.totals();
+                            line_counts(added, removed).into()
                         }
                         _ => egui::WidgetText::default(),
                     };

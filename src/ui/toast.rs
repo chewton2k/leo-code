@@ -37,6 +37,7 @@ pub(super) enum ToastAction {
     Restart(PathBuf), Unarchive(String),
     OpenProject(String),
     ShowImport,
+    UndoDiscard(Box<diff::Undo>),
 }
 
 impl Toast {
@@ -76,9 +77,10 @@ impl App {
     }
 
     fn push_toast(&mut self, toast: Toast) -> &mut Toast {
-        if self.toasts.len() >= MAX_TOASTS {
-            let drain = self.toasts.len() + 1 - MAX_TOASTS;
-            self.toasts.drain(..drain);
+        if self.toasts.len() >= MAX_TOASTS
+            && let Some(oldest) = self.toasts.iter().position(|t| !matches!(t.action, Some((_, ToastAction::UndoDiscard(_)))))
+        {
+            self.toasts.remove(oldest);
         }
         self.toasts.push(toast);
         self.toasts.last_mut().expect("just pushed")
@@ -136,10 +138,14 @@ impl App {
                                             ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(p().faint)).truncate());
                                         }
                                     });
-                                    if let Some((label, _)) = &toast.action
-                                        && ui.button(RichText::new(label).color(p().text)).clicked()
-                                    {
-                                        clicked = Some(index);
+                                    if let Some((label, action)) = &toast.action {
+                                        let button = ui.button(RichText::new(label).color(p().text));
+                                        if matches!(action, ToastAction::UndoDiscard(_)) {
+                                            self.hot.insert("undo-discard", button.rect);
+                                        }
+                                        if button.clicked() {
+                                            clicked = Some(index);
+                                        }
                                     }
                                 });
                             });
@@ -159,6 +165,11 @@ impl App {
                 Some((_, ToastAction::Restart(bundle))) => self.restart_into(ctx, bundle), Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),
                 Some((_, ToastAction::OpenProject(id))) => self.select_project(id),
                 Some((_, ToastAction::ShowImport)) => self.open_project(),
+                Some((label, ToastAction::UndoDiscard(undo))) if !self.start_review(ctx, diff::Work::Undo((*undo).clone())) => {
+                    let text = format!("Git is busy — {} is still discarded", undo.request.target.path);
+                    self.toast_with_action(text, label, ToastAction::UndoDiscard(undo));
+                }
+                Some((_, ToastAction::UndoDiscard(_))) => {}
                 None => {}
             }
             ctx.request_repaint();
