@@ -32,6 +32,7 @@ mod settings;
 mod sidebar;
 mod sky;
 mod sprites;
+pub(crate) use sprites::web_art;
 mod syntax;
 mod thread;
 mod toast;
@@ -1109,7 +1110,7 @@ impl eframe::App for App {
         self.update_git(&ctx);
         self.tick_editor(&ctx);
         let editor_workspace = self.editor.expanded && self.show_changes && !self.page_open();
-        let overlay = ctx.viewport_rect().width() < 900.0;
+        let overlay = ctx.viewport_rect().width() < changes::OVERLAY_BELOW;
         let was_changes = self.show_changes;
         if !editor_workspace && !self.page_open() && !overlay {
             self.changes_panel(ui);
@@ -1123,10 +1124,14 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| {
             if editor_workspace {
                 self.side.card = false;
+                let full = ui.max_rect();
                 Frame::new().fill(p().ground).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
                     self.changes_content(ui);
                 });
+                if !self.sidebar_hidden {
+                    ui.painter().vline(full.left() + 0.5, full.y_range(), Stroke::new(1.0, p().line));
+                }
             } else {
                 let full = ui.max_rect();
                 let on_thread = self.thread.is_some() && !self.page_open();

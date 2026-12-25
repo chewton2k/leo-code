@@ -21,7 +21,7 @@
 - **Project memory** that carries decisions and past failures into new work
 - **Changes, commit and pull request** without leaving the app, including checks and merge
 - **Preview** of a local server or HTML file beside the thread
-- **Your phone:** you can also use [Tailscale](docs/phone.md) to read, message and approve your agents from your phone
+- **Your phone:** you can also use [Tailscale](docs/phone.md) to read, message and approve your agents, start threads and add projects from your phone
 
 ## Install
 

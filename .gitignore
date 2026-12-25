@@ -1,7 +1,9 @@
 /target
 /docs/*
+!/docs/benchmarks.md
 !/docs/data-privacy.md
 !/docs/orchestration.md
+!/docs/phone.md
 !/docs/safety-gate.md
 !/docs/testing.md
 !/docs/token-saving.md

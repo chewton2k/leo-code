@@ -43,6 +43,7 @@ pub struct Palette {
     pub link: Color32,
     pub merged: Color32,
     pub warn: Color32,
+    pub orange: Color32,
     pub shadow: Color32,
     dark: bool,
     pub sky: Color32,
@@ -70,6 +71,7 @@ const NIGHT: Palette = Palette {
     link: Color32::from_rgb(0x58, 0xa6, 0xff),
     merged: Color32::from_rgb(0xb0, 0x83, 0xff),
     warn: Color32::from_rgb(0xe3, 0xb3, 0x41),
+    orange: Color32::from_rgb(0xf0, 0x88, 0x3e),
     shadow: Color32::from_black_alpha(150),
     dark: true,
 };
@@ -96,6 +98,7 @@ const LIGHT: Palette = Palette {
     link: Color32::from_rgb(0x09, 0x69, 0xda),
     merged: Color32::from_rgb(0x82, 0x50, 0xdf),
     warn: Color32::from_rgb(0x9a, 0x67, 0x00),
+    orange: Color32::from_rgb(0xbc, 0x4c, 0x00),
     // Warm shadow, rgba(60, 50, 35, .2)
     shadow: Color32::from_rgba_premultiplied(12, 10, 7, 51),
     dark: false,
