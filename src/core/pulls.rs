@@ -200,7 +200,7 @@ impl Core {
         };
         let said = match crate::git::commit_fix(&repo, dir, pr, &from) {
             Ok(None) => format!("The fix changed nothing, so #{} is unchanged", pr.number),
-            Err(why) => format!("leo did not commit the fix: {}. Its changes are in {dir}. Look at them, then commit and push them yourself.", crate::github::one_line(&why, 300)),
+            Err(why) => format!("leo did not commit the fix: {}. Its changes are in {dir}. Read them before you commit or push there, because the fix could have changed a Git hook those commands run.", crate::github::one_line(&why, 300)),
             Ok(Some((made, files))) => {
                 // GitHub still has the commit without the fix, which must not be merged in its place.
                 let mut merge = false;
