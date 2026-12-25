@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -10,8 +11,9 @@ const READ_CAP: usize = 16 << 20;
 const PREVIEW_CAP: u64 = 64 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
+const CUT_NOTE: &str = "Diff too large to show in full. Whole-file actions include the changes not shown";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileChange {
     pub status: char,
     pub path: String,
@@ -21,11 +23,28 @@ pub struct FileChange {
     pub lines: Vec<String>,
     /// Parallel to `lines`: (old, new) line numbers, 0 when the line has no such side.
     pub nums: Vec<(usize, usize)>,
+    pub live: bool,
+    pub untracked: bool,
+    pub seen: String,
+    pub hunks: Vec<Vec<u8>>,
+    pub note: Option<&'static str>,
 }
 
+#[derive(Default)]
 pub struct ChangeView {
     pub files: Vec<FileChange>,
     pub committable: Vec<String>,
+    pub staged: Vec<FileChange>,
+    pub index: String,
+    pub root: String,
+}
+
+impl ChangeView {
+    pub fn totals(&self) -> (usize, usize, usize) {
+        let all = || self.staged.iter().chain(&self.files);
+        let paths: HashSet<_> = all().map(|f| &f.path).collect();
+        (paths.len(), all().map(|f| f.added).sum(), all().map(|f| f.removed).sum())
+    }
 }
 
 fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
@@ -86,6 +105,9 @@ fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path
     }
     if subcommand != "config" {
         command.args(["-c", "core.fsmonitor=false"]);
+    }
+    if subcommand == "apply" {
+        command.args(["-c", "apply.ignoreWhitespace=no"]);
     }
     // The project's own hooks run for actions the person or leo takes on purpose; background reads skip them.
     if !matches!(subcommand, "config" | "commit" | "push" | "worktree") && !args.ends_with(&["--git-path", "hooks"]) {
@@ -148,17 +170,24 @@ pub fn changes(cwd: &str) -> Result<Vec<FileChange>, String> {
             f.lines = d.lines;
             f.nums = d.nums;
         } else if f.status == 'A' || f.status == '?' {
-            f.status = 'A';
-            if let Some(bytes) = preview_prefix(&Path::new(cwd).join(&f.path)) {
-                let text = std::str::from_utf8(&bytes).unwrap_or_default();
-                f.lines = text.lines().take(400).map(|l| format!("+{l}")).collect();
-                f.nums = (1..=f.lines.len()).map(|n| (0, n)).collect();
-                // shortcut: count lines in the preview prefix, count the whole file if exact totals are needed.
-                f.added = text.lines().count();
-            }
+            preview_new(cwd, f);
         }
     }
     Ok(files)
+}
+
+fn preview_new(cwd: &str, f: &mut FileChange) {
+    f.status = 'A';
+    let path = Path::new(cwd).join(&f.path);
+    if let Some(bytes) = preview_prefix(&path) {
+        let text = std::str::from_utf8(&bytes).unwrap_or_default();
+        f.lines = text.lines().take(400).map(|l| format!("+{l}")).collect();
+        f.nums = (1..=f.lines.len()).map(|n| (0, n)).collect();
+        // shortcut: count lines in the preview prefix, count the whole file if exact totals are needed.
+        f.added = text.lines().count();
+    } else if path.is_file() && !path.is_symlink() {
+        f.note = Some("Binary file changed");
+    }
 }
 
 fn preview_prefix(path: &Path) -> Option<Vec<u8>> {
@@ -194,7 +223,7 @@ pub fn parse_porcelain(s: &str) -> Vec<FileChange> {
                 _ => 'M',
             };
             let renamed_from = source.filter(|_| status == 'R').map(str::to_owned);
-            files.push(FileChange { status, path: path.to_string(), renamed_from, added: 0, removed: 0, lines: vec![], nums: vec![] });
+            files.push(FileChange { status, path: path.to_string(), renamed_from, ..Default::default() });
         }
     }
     files
@@ -237,7 +266,7 @@ pub fn parse_diff(s: &str) -> Vec<FileChange> {
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             let path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
-            out.push(FileChange { status: 'M', path, renamed_from: None, added: 0, removed: 0, lines: vec![], nums: vec![] });
+            out.push(FileChange { status: 'M', path, ..Default::default() });
             in_hunk = false;
             continue;
         }
@@ -310,6 +339,457 @@ pub fn commit(cwd: &str, message: &str, paths: &[String]) -> Result<String, Stri
         return Err(err);
     }
     git(cwd, &["log", "-1", "--format=%h %s"]).map(|s| s.trim().to_string())
+}
+
+fn diff_bytes(root: &str, from: &[&str], paths: &[&str], limit: Duration) -> Result<(Vec<u8>, bool), String> {
+    let mut command = Command::new("git");
+    command
+        .args(["--no-optional-locks", "--literal-pathspecs", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false"])
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "diff.suppressBlankEmpty=false", "diff", "--no-ext-diff", "--no-textconv"])
+        .args(["--no-color", "--src-prefix=a/", "--dst-prefix=b/", "-U3", "--inter-hunk-context=0", "-M", "--submodule=short"])
+        .args(from)
+        .arg("--")
+        .args(paths)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let mut out = timed(command, root, "git diff", limit, None)?;
+    let cut = out.len() > DIFF_CAP;
+    if cut {
+        out.truncate(DIFF_CAP);
+        out.truncate(out.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1));
+    }
+    Ok((out, cut))
+}
+
+#[derive(Default)]
+struct Section {
+    path: String,
+    header: Vec<u8>,
+    hunks: Vec<Vec<u8>>,
+}
+
+fn sections(patch: &[u8]) -> Vec<Section> {
+    let mut out: Vec<Section> = vec![];
+    let mut in_hunk = false;
+    for line in patch.split_inclusive(|&b| b == b'\n') {
+        if line.starts_with(b"diff --") {
+            out.push(Section { header: line.to_vec(), ..Default::default() });
+            in_hunk = false;
+            continue;
+        }
+        let Some(section) = out.last_mut() else { continue };
+        if line.starts_with(b"@@") {
+            section.hunks.push(line.to_vec());
+            in_hunk = true;
+        } else if in_hunk {
+            match section.hunks.last_mut() {
+                Some(hunk) if matches!(line.first(), Some(b' ' | b'+' | b'-' | b'\\')) => hunk.extend_from_slice(line),
+                _ => in_hunk = false,
+            }
+        } else if !line.starts_with(b"* ") {
+            section.header.extend_from_slice(line);
+        }
+    }
+    for section in &mut out {
+        section.path = section_path(&String::from_utf8_lossy(&section.header));
+    }
+    out
+}
+
+fn section_path(header: &str) -> String {
+    let named = |start: &str, prefix: &str| header.lines().find_map(|l| l.strip_prefix(start)).and_then(|p| patch_path(p, prefix));
+    let first = header.lines().next().unwrap_or_default();
+    named("+++ ", "b/")
+        .or_else(|| named("--- ", "a/"))
+        .or_else(|| named("rename to ", ""))
+        .or_else(|| {
+            let rest = first.strip_prefix("diff --git ")?;
+            if rest.ends_with('"') {
+                return patch_path(&rest[rest.rfind(" \"b/")? + 1..], "b/");
+            }
+            let n = rest.len().checked_sub(5)? / 2;
+            rest.get(2..2 + n).map(str::to_owned)
+        })
+        .unwrap_or_else(|| first.rsplit(' ').next().unwrap_or_default().to_owned())
+}
+
+fn whole_hunk(hunk: &[u8]) -> bool {
+    let mut lines = hunk.split_inclusive(|&b| b == b'\n');
+    let header = String::from_utf8_lossy(lines.next().unwrap_or_default()).into_owned();
+    let mut ranges = header.split(' ').skip(1).map(|range| range.split_once(',').map_or(Some(1), |(_, n)| n.parse::<usize>().ok()));
+    let (Some(Some(old)), Some(Some(new))) = (ranges.next(), ranges.next()) else { return false };
+    let (mut seen_old, mut seen_new) = (0, 0);
+    for line in lines {
+        seen_old += usize::from(matches!(line.first(), Some(b' ' | b'-')));
+        seen_new += usize::from(matches!(line.first(), Some(b' ' | b'+')));
+    }
+    hunk.ends_with(b"\n") && (seen_old, seen_new) == (old, new)
+}
+
+fn fill(files: &mut [FileChange], patch: &[u8], cut: bool) {
+    let mut found = sections(patch);
+    if cut && let Some(hunk) = found.last_mut().and_then(|last| last.hunks.last_mut()) {
+        hunk.push(b'~');
+    }
+    let last = found.last().filter(|_| cut).map(|section| section.path.clone());
+    let mut by_path: HashMap<String, Vec<Section>> = HashMap::new();
+    for section in found {
+        by_path.entry(section.path.clone()).or_default().push(section);
+    }
+    for f in files {
+        let Some(parts) = by_path.remove(&f.path) else {
+            if cut && f.status != '?' {
+                f.note = Some(CUT_NOTE);
+            }
+            continue;
+        };
+        let header: Vec<_> = parts.iter().map(|s| String::from_utf8_lossy(&s.header).into_owned()).collect();
+        let marked = |start: &str| header.iter().flat_map(|h| h.lines()).any(|l| l.starts_with(start));
+        let gitlink = header.iter().any(|h| h.lines().any(|l| l.ends_with(" 160000")));
+        let whole_file_only = parts.len() > 1 || f.renamed_from.is_some() || gitlink || marked("old mode ") || f.note.is_some();
+        if marked("Binary files ") {
+            f.note = Some("Binary file changed");
+        }
+        if last.as_ref() == Some(&f.path) {
+            f.note = Some(CUT_NOTE);
+        }
+        for section in &parts {
+            let mut text = section.header.clone();
+            section.hunks.iter().for_each(|hunk| text.extend_from_slice(hunk));
+            let Some(parsed) = parse_diff(&String::from_utf8_lossy(&text)).pop() else { continue };
+            f.added += parsed.added;
+            f.removed += parsed.removed;
+            f.lines.extend(parsed.lines);
+            f.nums.extend(parsed.nums);
+            f.hunks.extend(section.hunks.iter().map(|hunk| {
+                if !whole_file_only && whole_hunk(hunk) { hunk.clone() } else { Vec::new() }
+            }));
+        }
+    }
+}
+
+fn split_index(root: &str) -> Result<(Vec<FileChange>, Vec<FileChange>), String> {
+    let status = git_timed(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--renames"], READ_TIMEOUT)?;
+    let mut records = status.split_terminator('\0');
+    let (mut staged, mut unstaged, mut conflicted) = (Vec::new(), Vec::new(), Vec::new());
+    let letter = |c: u8| match c {
+        b'D' => 'D',
+        b'A' | b'C' => 'A',
+        b'R' => 'R',
+        _ => 'M',
+    };
+    while let Some(record) = records.next() {
+        let Some((code, path)) = record.split_at_checked(3) else { continue };
+        let code = &code.as_bytes()[..2];
+        let source = if code.iter().any(|c| matches!(c, b'R' | b'C')) { records.next() } else { None };
+        let entry = |c: u8| FileChange {
+            status: letter(c),
+            path: path.to_owned(),
+            renamed_from: source.filter(|_| c == b'R').map(str::to_owned),
+            live: !path.ends_with('/'),
+            ..Default::default()
+        };
+        if matches!(code, b"DD" | b"AU" | b"UD" | b"UA" | b"DU" | b"AA" | b"UU") {
+            conflicted.push(path);
+            unstaged.push(FileChange { live: false, note: Some("Resolve the conflict before staging"), ..entry(b'M') });
+        } else if code == b"??" {
+            unstaged.push(FileChange { status: '?', untracked: true, ..entry(b'A') });
+        } else {
+            if code[0] != b' ' {
+                staged.push(entry(code[0]));
+            }
+            if code[1] != b' ' {
+                let mut file = entry(code[1]);
+                if code[1] == b'A' {
+                    file.note = Some("Stage the file to include it");
+                }
+                unstaged.push(file);
+            }
+        }
+    }
+    let mut folders = Vec::new();
+    for f in unstaged.iter_mut().filter(|f| f.live) {
+        f.seen = seen(root, &f.path, f.renamed_from.as_deref());
+        if std::fs::symlink_metadata(Path::new(root).join(&f.path)).is_ok_and(|meta| meta.is_dir()) {
+            folders.push(f.path.clone());
+        }
+    }
+    if !unstaged.is_empty() {
+        let (patch, cut) = diff_bytes(root, &[], &[], READ_TIMEOUT)?;
+        let (mut plain, mut marked): (Vec<_>, Vec<_>) = unstaged.into_iter().partition(|f| !conflicted.contains(&f.path.as_str()));
+        fill(&mut plain, &patch, cut);
+        if !conflicted.is_empty() {
+            let (patch, cut) = diff_bytes(root, &["HEAD"], &conflicted, READ_TIMEOUT)?;
+            fill(&mut marked, &patch, cut);
+        }
+        unstaged = plain.into_iter().chain(marked).collect();
+        unstaged.sort_by(|a, b| a.path.cmp(&b.path));
+        for f in unstaged.iter_mut().filter(|f| f.status == '?') {
+            preview_new(root, f);
+        }
+    }
+    if !folders.is_empty() {
+        let mut args = vec!["diff", "--name-only", "-z", "--ignore-submodules=dirty", "--"];
+        args.extend(folders.iter().map(String::as_str));
+        let moved = git_timed(root, &args, READ_TIMEOUT)?;
+        let moved: HashSet<_> = moved.split_terminator('\0').collect();
+        for f in unstaged.iter_mut().filter(|f| folders.contains(&f.path) && !moved.contains(f.path.as_str())) {
+            f.live = false;
+            f.note = Some("Commit the changes inside the submodule first");
+        }
+    }
+    if !staged.is_empty() {
+        let (patch, cut) = diff_bytes(root, &["--cached"], &[], READ_TIMEOUT)?;
+        fill(&mut staged, &patch, cut);
+    }
+    Ok((staged, unstaged))
+}
+
+fn seen(root: &str, path: &str, renamed_from: Option<&str>) -> String {
+    let one = |path: &str| {
+        let file = Path::new(root).join(path);
+        match std::fs::symlink_metadata(&file) {
+            Ok(meta) if meta.is_dir() => {
+                let head = file.to_str().and_then(|dir| git_timed(dir, &["rev-parse", "HEAD"], READ_TIMEOUT).ok());
+                head.unwrap_or_default()
+            }
+            Ok(m) => format!("{} {} {} {} {} {} {}", m.ino(), m.mode(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()),
+            Err(_) => String::new(),
+        }
+    };
+    format!("{}/{}", one(path), renamed_from.map(one).unwrap_or_default())
+}
+
+pub fn review_view(cwd: &str, thread: Option<ChangeView>) -> Result<ChangeView, String> {
+    let root = git_timed(cwd, &["rev-parse", "--show-toplevel"], READ_TIMEOUT)?.trim_end_matches('\n').to_owned();
+    let (staged, unstaged) = split_index(&root)?;
+    let index = if staged.is_empty() { String::new() } else { staged_mark(&root)? };
+    let Some(thread) = thread else {
+        let committable = unstaged.iter().flat_map(|f| std::iter::once(f.path.clone()).chain(f.renamed_from.clone())).collect();
+        return Ok(ChangeView { files: unstaged, committable, staged, index, root });
+    };
+    let in_index: HashSet<_> = staged.iter().flat_map(|f| std::iter::once(&f.path).chain(&f.renamed_from)).collect();
+    let mut live: HashMap<_, _> = unstaged.into_iter().map(|f| (f.path.clone(), f)).collect();
+    let files = thread.files.into_iter().filter_map(|mut saved| {
+        let current = thread.committable.contains(&saved.path);
+        match live.remove(&saved.path) {
+            Some(now) if current => Some(now),
+            Some(_) => {
+                saved.note = Some("Changed since this thread's last turn");
+                Some(saved)
+            }
+            None if in_index.contains(&saved.path) => None,
+            None => Some(saved),
+        }
+    }).collect();
+    Ok(ChangeView { files, committable: thread.committable, staged, index, root })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Move {
+    Stage,
+    Unstage,
+    Discard,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub root: String,
+    pub path: String,
+    pub renamed_from: Option<String>,
+    pub staged: bool,
+    pub hunk: Option<Vec<u8>>,
+    pub seen: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Saved {
+    bytes: Vec<u8>,
+    mode: u32,
+    link: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Discarded {
+    Hunk { patch: Vec<u8>, staged: bool, before: Option<Saved>, after: Option<Saved> },
+    New(Saved),
+}
+
+fn apply_patch(root: &str, patch: &[u8], flags: &[&str]) -> Result<(), String> {
+    let temp = TempIndex::new()?;
+    let file = temp.0.join("patch");
+    std::fs::write(&file, patch).map_err(|e| format!("temporary patch: {e}"))?;
+    let file = file.to_str().ok_or("temporary patch: path is not UTF-8")?;
+    if flags.contains(&"--index") {
+        git(root, &["update-index", "-q", "--unmerged", "--refresh"])?;
+    }
+    let mut args = vec!["apply", "--whitespace=nowarn"];
+    args.extend_from_slice(flags);
+    args.push(file);
+    git(root, &args).map(drop)
+}
+
+pub fn review(target: &Target, action: Move) -> Result<Option<Discarded>, String> {
+    let Target { root, path, staged, .. } = target;
+    let stale = || format!("{path} changed since this diff was read. Nothing was changed.");
+    let paths: Vec<&str> = std::iter::once(path.as_str()).chain(target.renamed_from.as_deref()).collect();
+    let Some(hunk) = &target.hunk else {
+        if !*staged && seen(root, path, target.renamed_from.as_deref()) != target.seen {
+            return Err(stale());
+        }
+        return match action {
+            Move::Stage => git(root, &[&["add", "-A", "--"][..], &paths].concat()).map(|_| None),
+            Move::Unstage => git(root, &[&["reset", "-q", "--"][..], &paths].concat()).map(|_| None),
+            Move::Discard => discard_new(root, path).map(Some),
+        };
+    };
+    let from: &[&str] = if *staged { &["--cached"] } else { &[] };
+    let (patch, cut) = diff_bytes(root, from, &paths, READ_TIMEOUT)?;
+    let mut found = sections(&patch);
+    if cut && let Some(last) = found.last_mut() {
+        last.hunks.pop();
+    }
+    let mut patch = found
+        .into_iter()
+        .find(|s| s.path == *path && s.hunks.iter().any(|h| h == hunk && whole_hunk(h)))
+        .ok_or_else(stale)?
+        .header;
+    patch.extend_from_slice(hunk);
+    let flags: &[&str] = match (action, staged) {
+        (Move::Stage, false) => &["--cached"],
+        (Move::Unstage, true) => &["--cached", "--reverse"],
+        (Move::Discard, false) => &["--reverse"],
+        (Move::Discard, true) => &["--index", "--reverse"],
+        _ => return Err(stale()),
+    };
+    let before = (action == Move::Discard).then(|| read_saved(root, path)).transpose()?;
+    apply_patch(root, &patch, flags).map_err(|e| format!("{path} could not be changed, so nothing was. {e}"))?;
+    let Some(before) = before else { return Ok(None) };
+    let after = read_saved(root, path).unwrap_or_default();
+    Ok(Some(Discarded::Hunk { patch, staged: *staged, before, after }))
+}
+
+fn read_saved(root: &str, path: &str) -> Result<Option<Saved>, String> {
+    let file = Path::new(root).join(path);
+    let read = |e: std::io::Error| format!("{path}: {e}");
+    let meta = match std::fs::symlink_metadata(&file) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(read(e)),
+    };
+    let link = meta.file_type().is_symlink();
+    let bytes = if link {
+        std::fs::read_link(&file).map_err(read)?.into_os_string().into_encoded_bytes()
+    } else if meta.is_file() && meta.len() <= READ_CAP as u64 {
+        std::fs::read(&file).map_err(read)?
+    } else {
+        return Err(format!("{path} is too large to keep for Undo, so it was left alone."));
+    };
+    Ok(Some(Saved { bytes, mode: meta.permissions().mode(), link }))
+}
+
+fn write_saved(file: &Path, saved: &Saved, replace: bool) -> std::io::Result<()> {
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let new = if replace { file.with_file_name(format!(".leo-undo-{}", uuid::Uuid::new_v4())) } else { file.to_path_buf() };
+    let write = || {
+        if saved.link {
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&saved.bytes), &new)?;
+        } else {
+            let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&new)?;
+            out.write_all(&saved.bytes)?;
+            out.set_permissions(std::fs::Permissions::from_mode(saved.mode))?;
+        }
+        if replace { std::fs::rename(&new, file) } else { Ok(()) }
+    };
+    write().inspect_err(|_| {
+        if replace {
+            let _ = std::fs::remove_file(&new);
+        }
+    })
+}
+
+fn discard_new(root: &str, path: &str) -> Result<Discarded, String> {
+    let status = git_timed(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", path], READ_TIMEOUT)?;
+    if status != format!("?? {path}\0") {
+        return Err(format!("{path} is no longer a new file. Nothing was changed."));
+    }
+    let saved = read_saved(root, path)?.ok_or_else(|| format!("{path} is already gone. Nothing was changed."))?;
+    std::fs::remove_file(Path::new(root).join(path)).map_err(|e| format!("{path}: {e}"))?;
+    Ok(Discarded::New(saved))
+}
+
+fn put_back(root: &str, path: &str, discarded: &Discarded) -> Result<(), String> {
+    let file = Path::new(root).join(path);
+    match discarded {
+        Discarded::New(saved) => write_saved(&file, saved, false).map_err(|e| e.to_string()),
+        Discarded::Hunk { patch, staged, before, after } => {
+            if read_saved(root, path)? != *after {
+                return Err("The file is no longer as the discard left it.".into());
+            }
+            if *staged {
+                apply_patch(root, patch, &["--cached"])?;
+            }
+            match before {
+                Some(saved) => write_saved(&file, saved, after.is_some()),
+                None => std::fs::remove_file(&file),
+            }
+            .map_err(|e| e.to_string())
+        }
+    }
+}
+
+pub fn undo_discard(root: &str, path: &str, discarded: &Discarded) -> Result<(), String> {
+    let Err(error) = put_back(root, path, discarded) else { return Ok(()) };
+    let bytes = match discarded {
+        Discarded::Hunk { patch, .. } => patch,
+        Discarded::New(saved) => &saved.bytes,
+    };
+    let name = format!("leo-discarded-{}", uuid::Uuid::new_v4());
+    let saved = Path::new(root).join(git(root, &["rev-parse", "--git-path", &name])?.trim_end_matches('\n'));
+    std::fs::write(&saved, bytes).map_err(|e| format!("{error}; {e}"))?;
+    Err(format!("{path} changed since the discard, so Undo left it alone. What was discarded is saved in {}. {error}", saved.display()))
+}
+
+pub fn reviewed_tree(root: &str, after: &str, path: &str) -> Result<String, String> {
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let live = snapshot(root, left(deadline))?;
+    with_paths(root, after, &live, &[path.to_owned()], deadline)
+}
+
+pub fn tree_without(root: &str, after: &str, path: &str, discarded: &Discarded) -> Result<String, String> {
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let temp = TempIndex::new()?;
+    let index = temp.file();
+    let run = |args: &[&str]| git_timed_at(root, args, left(deadline), None, Some(&index));
+    run(&["read-tree", after])?;
+    match discarded {
+        Discarded::Hunk { patch, .. } => {
+            let file = temp.0.join("patch");
+            std::fs::write(&file, patch).map_err(|e| format!("temporary patch: {e}"))?;
+            let file = file.to_str().ok_or("temporary patch: path is not UTF-8")?;
+            run(&["apply", "--cached", "--reverse", "--whitespace=nowarn", file])?;
+        }
+        Discarded::New(_) => {
+            run(&["update-index", "--force-remove", "--", path])?;
+        }
+    }
+    run(&["write-tree"]).map(|s| s.trim().to_string())
+}
+
+fn staged_mark(root: &str) -> Result<String, String> {
+    git_timed(root, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"], READ_TIMEOUT)
+}
+
+pub fn commit_staged(root: &str, message: &str, shown: &str) -> Result<String, String> {
+    if message.trim().is_empty() {
+        return Err("Write a commit message first".into());
+    }
+    if staged_mark(root)? != shown {
+        return Err("The staged changes moved since they were shown. Nothing was committed; check them and try again.".into());
+    }
+    git(root, &["commit", "-m", message])?;
+    git(root, &["log", "-1", "--format=%h %s"]).map(|s| s.trim().to_string())
 }
 
 fn exclude_worktrees(path: &Path) -> std::io::Result<()> {
@@ -831,9 +1311,7 @@ pub fn thread_changes(
         let mut check = Vec::new();
         while let (Some(status), Some(path)) = (entries.next(), entries.next()) {
             let status = status.chars().next().unwrap_or('M');
-            let mut file = diffs.remove(path).unwrap_or_else(|| FileChange {
-                status, path: path.to_string(), renamed_from: None, added: 0, removed: 0, lines: vec![], nums: vec![],
-            });
+            let mut file = diffs.remove(path).unwrap_or_else(|| FileChange { status, path: path.to_string(), ..Default::default() });
             file.status = status;
             files.push(file);
             if pending.contains(path) {
@@ -867,7 +1345,7 @@ pub fn thread_changes(
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     committable.sort_unstable();
-    Ok(ChangeView { files, committable })
+    Ok(ChangeView { files, committable, ..Default::default() })
 }
 
 fn is_tree_id(tree: &str) -> bool {
@@ -1002,7 +1480,7 @@ pub fn worktree_changes(repo: &str, path: &str) -> Result<Vec<FileChange>, Strin
         let file = fields.next()?;
         let whole = shown.remove(file).filter(|f| f.added == added && f.removed == removed);
         let (lines, nums) = whole.map_or_else(Default::default, |f| (f.lines, f.nums));
-        Some(FileChange { status: 'M', path: file.to_string(), renamed_from: None, added, removed, lines, nums })
+        Some(FileChange { status: 'M', path: file.to_string(), added, removed, lines, nums, ..Default::default() })
     }).collect())
 }
 
@@ -1470,6 +1948,367 @@ mod tests {
 
     fn initial_commit(cwd: &str) {
         git(cwd, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+    }
+
+    fn committed(dir: &Path, files: &[(&str, &[u8])]) -> String {
+        let cwd = dir.to_str().unwrap().to_owned();
+        for (path, bytes) in files {
+            std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(path), bytes).unwrap();
+        }
+        git(&cwd, &["add", "-A"]).unwrap();
+        git(&cwd, &["commit", "-qm", "init"]).unwrap();
+        cwd
+    }
+
+    fn target(view: &ChangeView, path: &str, staged: bool, hunk: usize) -> Target {
+        let list = if staged { &view.staged } else { &view.files };
+        let file = list.iter().find(|f| f.path == path).unwrap_or_else(|| panic!("{path} is not listed"));
+        let hunk = file.hunks.get(hunk).filter(|h| !h.is_empty()).cloned();
+        assert!(hunk.is_some(), "{path} offers no hunk: {:?}", file.note);
+        Target { root: view.root.clone(), path: path.into(), renamed_from: file.renamed_from.clone(), staged, hunk, seen: file.seen.clone() }
+    }
+
+    fn whole_file(view: &ChangeView, path: &str, staged: bool) -> Target {
+        let list = if staged { &view.staged } else { &view.files };
+        let file = list.iter().find(|f| f.path == path).unwrap();
+        Target { root: view.root.clone(), path: path.into(), renamed_from: file.renamed_from.clone(), staged, hunk: None, seen: file.seen.clone() }
+    }
+
+    fn two_hunks(a: &str, b: &str, end: &str) -> Vec<u8> {
+        let mut lines: Vec<String> = (0..20).map(|n| format!("line {n}")).collect();
+        lines[1] = a.into();
+        lines[18] = b.into();
+        (lines.join(end) + end).into_bytes()
+    }
+
+    #[test]
+    fn hunks_stage_unstage_discard_and_undo_one_at_a_time() {
+        for (name, end) in [("plain.txt", "\n"), ("with space [1] é\"q.txt", "\r\n")] {
+            let temp = TestDir::new();
+            let dir = repo(&temp);
+            let original = two_hunks("line 1", "line 18", end);
+            let edited = two_hunks("first", "second", end);
+            let cwd = committed(&dir, &[(name, &original)]);
+            std::fs::write(dir.join(name), &edited).unwrap();
+            let disk = || std::fs::read(dir.join(name)).unwrap();
+            let index = || git(&cwd, &["show", &format!(":{name}")]).unwrap().into_bytes();
+            let view = || review_view(&cwd, None).unwrap();
+
+            let before = view();
+            assert_eq!((before.staged.len(), before.files[0].hunks.len()), (0, 2));
+            assert!(review(&target(&before, name, false, 0), Move::Stage).unwrap().is_none());
+            assert_eq!(index(), two_hunks("first", "line 18", end));
+            assert_eq!(disk(), edited);
+
+            let split = view();
+            assert_eq!((split.staged[0].added, split.files[0].added), (1, 1));
+            review(&target(&split, name, true, 0), Move::Unstage).unwrap();
+            assert_eq!((index(), disk()), (original.clone(), edited.clone()));
+
+            let undo = review(&target(&view(), name, false, 1), Move::Discard).unwrap().unwrap();
+            assert_eq!(disk(), two_hunks("first", "line 18", end));
+            assert_eq!(index(), original);
+            undo_discard(&before.root, name, &undo).unwrap();
+            assert_eq!(disk(), edited);
+        }
+    }
+
+    #[test]
+    fn a_stale_hunk_changes_nothing() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.txt", &two_hunks("line 1", "line 18", "\n"))]);
+        std::fs::write(dir.join("a.txt"), two_hunks("first", "second", "\n")).unwrap();
+        let shown = review_view(&cwd, None).unwrap();
+        let moved = two_hunks("agent", "second", "\n");
+        std::fs::write(dir.join("a.txt"), &moved).unwrap();
+        for action in [Move::Stage, Move::Discard] {
+            assert!(review(&target(&shown, "a.txt", false, 0), action).unwrap_err().contains("Nothing was changed"));
+        }
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), moved);
+        assert!(git(&cwd, &["diff", "--cached", "--name-only"]).unwrap().is_empty());
+        review(&target(&shown, "a.txt", false, 1), Move::Stage).unwrap();
+    }
+
+    #[test]
+    fn a_missing_final_newline_and_a_deletion_survive_stage_and_discard() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("nonl.txt", b"one\ntwo"), ("gone.txt", b"bye\n")]);
+        std::fs::write(dir.join("nonl.txt"), "one\nthree").unwrap();
+        std::fs::remove_file(dir.join("gone.txt")).unwrap();
+        let view = || review_view(&cwd, None).unwrap();
+
+        let undo = review(&target(&view(), "gone.txt", false, 0), Move::Discard).unwrap().unwrap();
+        assert_eq!(std::fs::read(dir.join("gone.txt")).unwrap(), b"bye\n");
+        undo_discard(&view().root, "gone.txt", &undo).unwrap();
+        assert!(!dir.join("gone.txt").exists());
+
+        review(&target(&view(), "nonl.txt", false, 0), Move::Stage).unwrap();
+        assert_eq!(git(&cwd, &["show", ":nonl.txt"]).unwrap(), "one\nthree");
+        review(&target(&view(), "gone.txt", false, 0), Move::Stage).unwrap();
+        assert_eq!(git(&cwd, &["diff", "--cached", "--name-status"]).unwrap(), "D\tgone.txt\nM\tnonl.txt\n");
+        review(&target(&view(), "gone.txt", true, 0), Move::Unstage).unwrap();
+        assert_eq!(git(&cwd, &["diff", "--cached", "--name-status"]).unwrap(), "M\tnonl.txt\n");
+    }
+
+    #[test]
+    fn a_staged_hunk_is_discarded_only_when_nothing_unstaged_is_in_the_way() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let original = two_hunks("line 1", "line 18", "\n");
+        let cwd = committed(&dir, &[("a.txt", &original)]);
+        std::fs::write(dir.join("a.txt"), two_hunks("first", "second", "\n")).unwrap();
+        let view = || review_view(&cwd, None).unwrap();
+        review(&target(&view(), "a.txt", false, 0), Move::Stage).unwrap();
+        assert!(review(&target(&view(), "a.txt", true, 0), Move::Discard).is_err());
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), two_hunks("first", "second", "\n"));
+        assert_eq!(git(&cwd, &["show", ":a.txt"]).unwrap().into_bytes(), two_hunks("first", "line 18", "\n"));
+
+        review(&target(&view(), "a.txt", false, 0), Move::Stage).unwrap();
+        let undo = review(&target(&view(), "a.txt", true, 1), Move::Discard).unwrap().unwrap();
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), two_hunks("first", "line 18", "\n"));
+        undo_discard(&view().root, "a.txt", &undo).unwrap();
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), two_hunks("first", "second", "\n"));
+        assert_eq!(git(&cwd, &["show", ":a.txt"]).unwrap().into_bytes(), two_hunks("first", "second", "\n"));
+    }
+
+    #[test]
+    fn new_binary_and_renamed_files_move_whole_and_a_subfolder_project_reaches_them() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("sub/keep.txt", b"k\n"), ("old name.txt", b"same\nsame\nsame\n"), ("b.bin", b"\0one")]);
+        std::fs::write(dir.join("new file.sh"), "echo hi").unwrap();
+        std::fs::set_permissions(dir.join("new file.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("b.bin"), b"\0two").unwrap();
+        git(&cwd, &["mv", "old name.txt", "new name.txt"]).unwrap();
+        let sub = dir.join("sub");
+        let view = || review_view(sub.to_str().unwrap(), None).unwrap();
+
+        let first = view();
+        let listed = |files: &[FileChange]| files.iter().map(|f| (f.status, f.path.clone(), f.hunks.len(), f.note)).collect::<Vec<_>>();
+        assert_eq!(listed(&first.staged), [('R', "new name.txt".into(), 0, None)]);
+        assert_eq!(listed(&first.files), [('M', "b.bin".into(), 0, Some("Binary file changed")), ('A', "new file.sh".into(), 0, None)]);
+
+        let undo = review(&whole_file(&first, "new file.sh", false), Move::Discard).unwrap().unwrap();
+        assert!(!dir.join("new file.sh").exists());
+        undo_discard(&first.root, "new file.sh", &undo).unwrap();
+        assert_eq!(std::fs::read(dir.join("new file.sh")).unwrap(), b"echo hi");
+        assert_eq!(std::fs::metadata(dir.join("new file.sh")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert!(review(&whole_file(&first, "b.bin", false), Move::Discard).is_err());
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"\0two");
+
+        review(&whole_file(&view(), "new file.sh", false), Move::Stage).unwrap();
+        review(&whole_file(&view(), "new name.txt", true), Move::Unstage).unwrap();
+        assert_eq!(git(&cwd, &["diff", "--cached", "--name-status"]).unwrap(), "A\tnew file.sh\n");
+        review(&whole_file(&view(), "new file.sh", true), Move::Unstage).unwrap();
+        assert!(git(&cwd, &["diff", "--cached", "--name-only"]).unwrap().is_empty());
+        assert_eq!(std::fs::read(dir.join("new file.sh")).unwrap(), b"echo hi");
+    }
+
+    #[test]
+    fn an_undo_that_no_longer_fits_keeps_the_discarded_text() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.txt", b"one\n")]);
+        std::fs::write(dir.join("a.txt"), "mine\n").unwrap();
+        let view = review_view(&cwd, None).unwrap();
+        let undo = review(&target(&view, "a.txt", false, 0), Move::Discard).unwrap().unwrap();
+        std::fs::write(dir.join("a.txt"), "theirs\n").unwrap();
+        let error = undo_discard(&view.root, "a.txt", &undo).unwrap_err();
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"theirs\n");
+        let saved = std::fs::read_dir(dir.join(".git")).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("leo-discarded-")).unwrap();
+        assert!(std::fs::read_to_string(saved.path()).unwrap().contains("+mine"), "{error}");
+    }
+
+    #[test]
+    fn a_hunk_cut_off_by_the_size_cap_offers_no_action() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.txt", b"a\n"), ("big.txt", b"b\n"), ("z.txt", b"z\n")]);
+        std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        std::fs::write(dir.join("big.txt"), "x\n".repeat(700_000)).unwrap();
+        std::fs::write(dir.join("z.txt"), "changed\n").unwrap();
+        let view = review_view(&cwd, None).unwrap();
+        let offered: Vec<_> = view.files.iter().map(|f| (f.path.as_str(), f.hunks.iter().filter(|h| !h.is_empty()).count(), f.note)).collect();
+        assert_eq!(offered, [("a.txt", 1, None), ("big.txt", 0, Some(CUT_NOTE)), ("z.txt", 0, Some(CUT_NOTE))]);
+    }
+
+    #[test]
+    fn a_staged_commit_takes_only_the_index_and_only_the_one_that_was_shown() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.txt", &two_hunks("line 1", "line 18", "\n")), ("b.txt", b"b\n")]);
+        std::fs::write(dir.join("a.txt"), two_hunks("first", "second", "\n")).unwrap();
+        std::fs::write(dir.join("b.txt"), "edited\n").unwrap();
+        let view = || review_view(&cwd, None).unwrap();
+        review(&target(&view(), "a.txt", false, 0), Move::Stage).unwrap();
+        let shown = view();
+        git(&cwd, &["add", "b.txt"]).unwrap();
+        assert!(commit_staged(&shown.root, "partial", &shown.index).unwrap_err().contains("moved"));
+        git(&cwd, &["reset", "-q", "--", "b.txt"]).unwrap();
+        assert!(commit_staged(&shown.root, "partial", &shown.index).unwrap().ends_with(" partial"));
+        assert_eq!(git(&cwd, &["show", "HEAD:a.txt"]).unwrap().into_bytes(), two_hunks("first", "line 18", "\n"));
+        assert_eq!(git(&cwd, &["show", "HEAD:b.txt"]).unwrap(), "b\n");
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), two_hunks("first", "second", "\n"));
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "edited\n");
+    }
+
+    #[test]
+    fn a_thread_view_acts_only_on_files_still_as_the_thread_left_them() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.txt", &two_hunks("line 1", "line 18", "\n")), ("b.txt", b"b\n")]);
+        let before = snapshot(&cwd, READ_TIMEOUT).unwrap();
+        std::fs::write(dir.join("a.txt"), two_hunks("first", "second", "\n")).unwrap();
+        std::fs::write(dir.join("b.txt"), "agent\n").unwrap();
+        let after = snapshot(&cwd, READ_TIMEOUT).unwrap();
+        std::fs::write(dir.join("b.txt"), "mine\n").unwrap();
+        let mut trees: BTreeMap<_, _> =
+            ["a.txt", "b.txt"].map(|p| (p.to_owned(), (before.clone(), after.clone()))).into_iter().collect();
+        let view = |trees: &BTreeMap<String, (String, String)>| {
+            review_view(&cwd, Some(thread_changes(&cwd, trees, Some(&before), &[]).unwrap())).unwrap()
+        };
+        let first = view(&trees);
+        assert_eq!(first.files.iter().map(|f| (f.path.as_str(), f.live)).collect::<Vec<_>>(), [("a.txt", true), ("b.txt", false)]);
+        let discarded = review(&target(&first, "a.txt", false, 0), Move::Discard).unwrap().unwrap();
+        let left = std::fs::read(dir.join("a.txt")).unwrap();
+        let expected = reviewed_tree(&first.root, &after, "a.txt").unwrap();
+        std::fs::write(dir.join("a.txt"), "agent, meanwhile\n").unwrap();
+        trees.get_mut("a.txt").unwrap().1 = tree_without(&first.root, &after, "a.txt", &discarded).unwrap();
+        assert_eq!(trees["a.txt"].1, expected);
+        std::fs::write(dir.join("a.txt"), left).unwrap();
+        let second = view(&trees);
+        assert_eq!(second.committable, ["a.txt"]);
+        assert_eq!(second.files.iter().find(|f| f.path == "a.txt").map(|f| (f.live, f.added)), Some((true, 1)));
+
+        review(&target(&second, "a.txt", false, 0), Move::Stage).unwrap();
+        std::fs::write(dir.join("a.txt"), two_hunks("line 1", "outside", "\n")).unwrap();
+        let third = view(&trees);
+        assert_eq!(third.files.iter().find(|f| f.path == "a.txt").map(|f| f.live), Some(false));
+    }
+
+    #[test]
+    fn a_dirty_submodule_offers_nothing_until_its_commit_moves() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let inner = sub.to_str().unwrap();
+        git(inner, &["init", "-q", "--template="]).unwrap();
+        for (key, value) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgSign", "false"), ("core.hooksPath", "/dev/null")] {
+            git(inner, &["config", "--local", key, value]).unwrap();
+        }
+        committed(&sub, &[("f", b"a\n")]);
+        let cwd = committed(&dir, &[("top", b"t\n")]);
+        let shown = || {
+            let file = review_view(&cwd, None).unwrap().files.into_iter().find(|f| f.path == "sub").unwrap();
+            (file.live, file.note)
+        };
+        let blocked = (false, Some("Commit the changes inside the submodule first"));
+        std::fs::write(sub.join("f"), "dirty\n").unwrap();
+        assert_eq!(shown(), blocked);
+        std::fs::write(sub.join("f"), "a\n").unwrap();
+        std::fs::write(sub.join("untracked"), "u\n").unwrap();
+        assert_eq!(shown(), blocked);
+        git(inner, &["add", "-A"]).unwrap();
+        git(inner, &["commit", "-qm", "next"]).unwrap();
+        assert!(shown().0);
+        let view = review_view(&cwd, None).unwrap();
+        git(inner, &["commit", "-q", "--allow-empty", "-m", "unseen"]).unwrap();
+        assert!(review(&whole_file(&view, "sub", false), Move::Stage).unwrap_err().contains("Nothing was changed"));
+    }
+
+    #[test]
+    fn a_whole_file_action_refuses_a_file_that_changed_since_it_was_shown() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("b.bin", b"\0one")]);
+        std::fs::write(dir.join("b.bin"), b"\0two").unwrap();
+        std::fs::write(dir.join("new.txt"), "shown\n").unwrap();
+        let view = review_view(&cwd, None).unwrap();
+        std::fs::write(dir.join("b.bin"), b"\0agent").unwrap();
+        std::fs::write(dir.join("new.txt"), "agent wrote this\n").unwrap();
+        for (path, action) in [("b.bin", Move::Stage), ("new.txt", Move::Stage), ("new.txt", Move::Discard)] {
+            assert!(review(&whole_file(&view, path, false), action).unwrap_err().contains("Nothing was changed"));
+        }
+        assert_eq!(std::fs::read(dir.join("new.txt")).unwrap(), b"agent wrote this\n");
+        assert!(git(&cwd, &["diff", "--cached", "--name-only"]).unwrap().is_empty());
+        review(&whole_file(&review_view(&cwd, None).unwrap(), "new.txt", false), Move::Stage).unwrap();
+    }
+
+    #[test]
+    fn whitespace_config_cannot_let_a_stale_patch_apply() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.txt", b"  one\ntwo\nthree\n")]);
+        std::fs::write(dir.join("a.txt"), "  one\nTWO\nthree\n").unwrap();
+        let (patch, _) = diff_bytes(&cwd, &[], &[], READ_TIMEOUT).unwrap();
+        std::fs::write(dir.join("a.txt"), "      one\nTWO\nthree\n").unwrap();
+        git(&cwd, &["config", "apply.ignoreWhitespace", "change"]).unwrap();
+        assert!(apply_patch(&cwd, &patch, &["--reverse"]).is_err());
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"      one\nTWO\nthree\n");
+    }
+
+    #[test]
+    fn undo_restores_the_exact_bytes_under_autocrlf_and_refuses_a_changed_file() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.txt", &two_hunks("line 1", "line 18", "\r\n"))]);
+        git(&cwd, &["config", "core.autocrlf", "true"]).unwrap();
+        git(&cwd, &["add", "--renormalize", "a.txt"]).unwrap();
+        git(&cwd, &["commit", "-qm", "lf"]).unwrap();
+        let mixed = String::from_utf8(two_hunks("first", "second", "\r\n")).unwrap().replace("line 9\r\n", "line 9\n").into_bytes();
+        std::fs::write(dir.join("a.txt"), &mixed).unwrap();
+        for staged in [false, true] {
+            if staged {
+                git(&cwd, &["add", "a.txt"]).unwrap();
+            }
+            let index = git(&cwd, &["show", ":a.txt"]).unwrap();
+            let view = review_view(&cwd, None).unwrap();
+            let discard = target(&view, "a.txt", staged, 0);
+            let undo = review(&discard, Move::Discard).unwrap().unwrap();
+            let left = std::fs::read(dir.join("a.txt")).unwrap();
+            assert_ne!(left, mixed);
+            undo_discard(&view.root, "a.txt", &undo).unwrap();
+            assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), mixed);
+            assert_eq!(git(&cwd, &["show", ":a.txt"]).unwrap(), index);
+
+            let undo = review(&target(&review_view(&cwd, None).unwrap(), "a.txt", staged, 0), Move::Discard).unwrap().unwrap();
+            let edited = [std::fs::read(dir.join("a.txt")).unwrap(), b"later\r\n".to_vec()].concat();
+            std::fs::write(dir.join("a.txt"), &edited).unwrap();
+            assert!(undo_discard(&view.root, "a.txt", &undo).is_err());
+            assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), edited);
+            git(&cwd, &["reset", "-q"]).unwrap();
+            std::fs::write(dir.join("a.txt"), &mixed).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_rename_is_one_staged_entry_even_when_status_renames_are_off() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("old.txt", b"same\nsame\nsame\n")]);
+        git(&cwd, &["config", "status.renames", "false"]).unwrap();
+        git(&cwd, &["mv", "old.txt", "new.txt"]).unwrap();
+        let view = review_view(&cwd, None).unwrap();
+        review(&whole_file(&view, "new.txt", true), Move::Unstage).unwrap();
+        assert!(git(&cwd, &["diff", "--cached", "--name-only"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_untracked_files_count_as_new_for_discard() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.txt", b"a\n")]);
+        std::fs::write(dir.join("empty"), "").unwrap();
+        std::fs::write(dir.join("intent.bin"), b"\0x").unwrap();
+        git(&cwd, &["add", "-N", "empty", "intent.bin"]).unwrap();
+        std::fs::write(dir.join("untracked"), "").unwrap();
+        let files = review_view(&cwd, None).unwrap().files;
+        let untracked: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.untracked)).collect();
+        assert_eq!(untracked, [("empty", false), ("intent.bin", false), ("untracked", true)]);
     }
 
     #[test]

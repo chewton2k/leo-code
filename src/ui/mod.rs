@@ -19,6 +19,7 @@ mod changes;
 mod compare;
 mod composer;
 mod details;
+mod diff;
 mod history;
 mod schedules;
 mod keys;
@@ -159,6 +160,7 @@ pub struct App {
     changes_at: Option<Instant>,
     changes_job: Option<(String, Job<Result<crate::git::ChangeView, String>>)>,
     git_job: Option<GitJob>,
+    review: diff::Review,
     bringing: bool,
     conflicts: Conflicts,
     second: Option<(Provider, String, String)>,
@@ -353,6 +355,7 @@ impl App {
             changes_at: None,
             changes_job: None,
             git_job: None,
+            review: Default::default(),
             bringing: false,
             conflicts: Default::default(),
             second: None,

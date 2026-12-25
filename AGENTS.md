@@ -37,7 +37,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/e2e.rs` | ignored real-provider integration tests and routing evals |
 | `src/store.rs` | `state.json` + `threads/<id>.jsonl`, atomic writes |
 | `src/skills.rs` | `/` menu entries: Claude and Codex skills, commands and enabled plugins, cached off the UI thread |
-| `src/git.rs` | changes panel data, commit, PR via `gh` |
+| `src/git.rs` | changes panel data, staging and discarding hunks, commit, PR via `gh` |
 | `src/terminal.rs` | egui_term drawer |
 | `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |
 | `src/ui/keys.rs` | every keyboard shortcut, its default and the person's changes |
@@ -57,6 +57,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/animals.rs` | the pixel portrait for each thread's animal name |
 | `src/ui/usage.rs` | CPU, memory and disk gauges and their graph over time |
 | `src/ui/sections.rs` | the Overview card's sections and dragging them into a new order |
+| `src/ui/diff.rs` | diffs in the side panel: unified and split rows, line comments, hunk stage/unstage/discard and undo |
 | `src/ui/details.rs` | the Overview card: folder, editor, scripts, branch, PR checks and merge, agents, context, machine load |
 | `src/ui/sky.rs` | pixel-art backgrounds behind threads, dark mode only |
 | `src/ui/changes.rs` | the side panel (launcher, Changes, Files editor, full view), terminal drawer |
