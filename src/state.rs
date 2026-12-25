@@ -1300,6 +1300,19 @@ impl State {
         let mut all = std::iter::once(id.to_string()).chain(self.descendants(id));
         all.any(|t| self.settling.contains(&t) || self.thread(&t).is_some_and(Thread::busy))
     }
+    pub fn working_set(&self) -> std::collections::HashSet<&str> {
+        let by_id: std::collections::HashMap<&str, &Thread> = self.threads.iter().map(|t| (t.id.as_str(), t)).collect();
+        let mut stack: Vec<&str> = self.settling.iter().map(String::as_str).chain(self.threads.iter().filter(|t| t.busy()).map(|t| t.id.as_str())).collect();
+        let mut set = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if set.insert(id)
+                && let Some(t) = by_id.get(id)
+            {
+                stack.extend(t.parent.as_deref().into_iter().chain(t.captain.as_ref().and_then(|c| c.home.as_deref())));
+            }
+        }
+        set
+    }
     pub fn descendants(&self, id: &str) -> Vec<String> {
         let mut out = vec![];
         let mut stack = vec![id.to_string()];

@@ -12,6 +12,8 @@ pub(super) const OVERLAY_BELOW: f32 = 900.0;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(450);
 const AUTOSAVE_FOLLOWUP: Duration = Duration::from_millis(250);
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+const IDLE_AFTER: Duration = Duration::from_secs(30);
+const IDLE_GIT_EVERY: Duration = Duration::from_secs(10);
 const SAVED_BADGE_SECS: u64 = 2;
 
 type Picked = ((Option<String>, String, usize), usize, usize, String, egui::Pos2);
@@ -136,6 +138,15 @@ impl RightTab {
 
 type ReloadJob = (String, String, Job<Result<LoadedFile, String>>);
 
+type TreeRow = (usize, bool, String, String);
+
+struct Tree {
+    drafts: Vec<String>,
+    query: String,
+    collapsed: HashSet<String>,
+    rows: Arc<Vec<TreeRow>>,
+}
+
 /// State for the right-hand panel (Overview metadata, git Changes, and visual Code editor).
 #[derive(Default)]
 pub(super) struct CodeEditor {
@@ -154,6 +165,8 @@ pub(super) struct CodeEditor {
     files_job: Option<(String, Job<Vec<String>>)>,
     filter: String,
     collapsed_dirs: HashSet<String>,
+    /// Dropped whenever `files` changes; the rest of its key is compared each frame.
+    tree: Option<Tree>,
     pub(super) open_tabs: Vec<String>,
     pub(super) open_path: Option<String>,
     saved: String,
@@ -189,6 +202,68 @@ pub(super) struct CodeEditor {
 }
 
 impl CodeEditor {
+    fn tree_rows(&mut self) -> Arc<Vec<TreeRow>> {
+        let query = self.filter.trim().to_lowercase();
+        let drafts: BTreeSet<&str> = self.drafts.keys()
+            .filter(|(root, _)| self.root.as_ref() == Some(root))
+            .map(|(_, path)| path.as_str())
+            .collect();
+        if let Some(tree) = &self.tree
+            && tree.query == query
+            && tree.collapsed == self.collapsed_dirs
+            && tree.drafts.iter().map(String::as_str).eq(drafts.iter().copied())
+        {
+            return tree.rows.clone();
+        }
+        let files = drafts.iter().copied()
+            .chain(self.files.iter().map(String::as_str).filter(|path| !drafts.contains(path)));
+        let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+        let mut rows: Vec<TreeRow> = Vec::new();
+        if !query.is_empty() {
+            for f in files.filter(|f| f.to_lowercase().contains(&query)).take(250) {
+                rows.push((0, false, f.to_string(), name(f)));
+            }
+        } else {
+            // Hierarchical collapsible directory tree sorted folders-first.
+            let mut children: HashMap<&str, (BTreeSet<&str>, Vec<&str>)> = HashMap::new();
+            for path in files {
+                let mut parent = "";
+                for (end, _) in path.match_indices('/') {
+                    children.entry(parent).or_default().0.insert(&path[..end]);
+                    parent = &path[..end];
+                }
+                children.entry(parent).or_default().1.push(path);
+            }
+            fn walk(
+                dir: &str,
+                depth: usize,
+                children: &mut HashMap<&str, (BTreeSet<&str>, Vec<&str>)>,
+                collapsed: &HashSet<String>,
+                out: &mut Vec<TreeRow>,
+            ) {
+                if out.len() >= 600 {
+                    return;
+                }
+                let Some((dirs, mut files)) = children.remove(dir) else { return };
+                for d in dirs {
+                    out.push((depth, true, d.to_string(), d.rsplit('/').next().unwrap_or(d).to_string()));
+                    if !collapsed.contains(d) {
+                        walk(d, depth + 1, children, collapsed, out);
+                    }
+                }
+                files.sort_unstable();
+                for f in files {
+                    out.push((depth, false, f.to_string(), f.rsplit('/').next().unwrap_or(f).to_string()));
+                }
+            }
+            walk("", 0, &mut children, &self.collapsed_dirs, &mut rows);
+        }
+        let rows = Arc::new(rows);
+        let drafts = drafts.into_iter().map(str::to_string).collect();
+        self.tree = Some(Tree { drafts, query, collapsed: self.collapsed_dirs.clone(), rows: rows.clone() });
+        rows
+    }
+
     pub(super) fn open_find(&mut self) {
         self.find_open = true;
         self.find_focus = true;
@@ -422,6 +497,7 @@ impl CodeEditor {
             self.flush_current(ctx, false);
             self.root = root;
             self.files.clear();
+            self.tree = None;
             self.files_loaded = false;
             self.files_job = None;
             self.open_path = None;
@@ -459,6 +535,7 @@ impl CodeEditor {
         {
             if self.root.as_ref() == Some(root) {
                 self.files = files;
+                self.tree = None;
                 self.files_loaded = true;
             }
             self.files_job = None;
@@ -1000,68 +1077,7 @@ impl App {
                 }
             });
         });
-        let q = self.editor.filter.trim().to_lowercase();
-        let mut rows: Vec<(usize, bool, String, String)> = Vec::new();
-        let drafts: BTreeSet<&str> = self.editor.drafts.keys()
-            .filter(|(root, _)| self.editor.root.as_ref() == Some(root))
-            .map(|(_, path)| path.as_str())
-            .collect();
-        let files = drafts.iter().copied()
-            .chain(self.editor.files.iter().map(String::as_str).filter(|path| !drafts.contains(path)));
-        if !q.is_empty() {
-            for f in files.filter(|f| f.to_lowercase().contains(&q)).take(250) {
-                let name = f.rsplit('/').next().unwrap_or(f).to_string();
-                rows.push((0, false, f.to_string(), name));
-            }
-        } else {
-            // Hierarchical collapsible directory tree sorted folders-first.
-            let mut children: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
-            for path in files {
-                let mut parts: Vec<&str> = path.split('/').collect();
-                let file = parts.pop().unwrap_or("");
-                let mut parent = String::new();
-                for dir in parts {
-                    let full = if parent.is_empty() { dir.to_string() } else { format!("{parent}/{dir}") };
-                    let entry = children.entry(parent.clone()).or_default();
-                    if !entry.0.contains(&full) {
-                        entry.0.push(full.clone());
-                    }
-                    parent = full;
-                }
-                let entry = children.entry(parent).or_default();
-                entry.1.push(path.to_string());
-                let _ = file;
-            }
-            fn walk(
-                dir: &str,
-                depth: usize,
-                children: &HashMap<String, (Vec<String>, Vec<String>)>,
-                collapsed: &HashSet<String>,
-                out: &mut Vec<(usize, bool, String, String)>,
-            ) {
-                if out.len() >= 600 {
-                    return;
-                }
-                let Some((dirs, files)) = children.get(dir) else { return };
-                let mut dirs = dirs.clone();
-                dirs.sort();
-                let mut files = files.clone();
-                files.sort();
-                for d in dirs {
-                    let name = d.rsplit('/').next().unwrap_or(&d).to_string();
-                    let closed = collapsed.contains(&d);
-                    out.push((depth, true, d.clone(), name));
-                    if !closed {
-                        walk(&d, depth + 1, children, collapsed, out);
-                    }
-                }
-                for f in files {
-                    let name = f.rsplit('/').next().unwrap_or(&f).to_string();
-                    out.push((depth, false, f, name));
-                }
-            }
-            walk("", 0, &children, &self.editor.collapsed_dirs, &mut rows);
-        }
+        let rows = self.editor.tree_rows();
         let mut toggle_dir = None;
         egui::ScrollArea::vertical().id_salt("code-explorer-tree").min_scrolled_height(0.0).auto_shrink(false).content_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1076,20 +1092,20 @@ impl App {
                 Frame::new().inner_margin(16).show(ui, |ui| ui.label(RichText::new(msg).color(p().faint)));
             }
             let mut recorded_first_file = false;
-            for (depth, is_dir, full, name) in rows {
+            for &(depth, is_dir, ref full, ref name) in rows.iter() {
                 let active = !is_dir && self.editor.open_path.as_deref() == Some(full.as_str());
                 let indent = (depth as f32) * 12.0;
-                let resp = row(ui, &full, active, 8.0 + indent, |ui| {
+                let resp = row(ui, full, active, 8.0 + indent, |ui| {
                     if is_dir {
-                        let closed = self.editor.collapsed_dirs.contains(&full);
+                        let closed = self.editor.collapsed_dirs.contains(full);
                         ui.label(ico(if closed { icon::CARET_RIGHT } else { icon::CARET_DOWN }).size(12.0).color(p().faint));
                         ui.label(ico(icon::FOLDER).size(14.0).color(p().muted));
-                        ui.add(egui::Label::new(RichText::new(&name).color(p().text)).truncate());
+                        ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
                     } else {
-                        let (glyph, color) = file_mark(&name);
+                        let (glyph, color) = file_mark(name);
                         ui.label(ico(glyph).size(14.0).color(color));
-                        ui.add(egui::Label::new(RichText::new(&name).color(if active { p().text } else { p().muted })).truncate());
-                        if let Some(&st) = git_status.get(&full) {
+                        ui.add(egui::Label::new(RichText::new(name).color(if active { p().text } else { p().muted })).truncate());
+                        if let Some(&st) = git_status.get(full) {
                             let color = match st {
                                 'A' | '?' => p().good,
                                 'D' => p().bad,
@@ -1105,11 +1121,11 @@ impl App {
                     recorded_first_file = true;
                     self.hot.insert("code-first-file", resp.rect);
                 }
-                if resp.on_hover_text(&full).clicked() {
+                if resp.on_hover_text(full).clicked() {
                     if is_dir {
-                        toggle_dir = Some(full);
+                        toggle_dir = Some(full.clone());
                     } else {
-                        pick = Some(full);
+                        pick = Some(full.clone());
                     }
                 }
             }
@@ -1306,7 +1322,8 @@ impl App {
             let wrap = self.editor.wrap;
             let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
                 let width = if wrap { width } else { f32::INFINITY };
-                let job = super::syntax::highlight_job(text.as_str(), lang, code_mono(12.5), width, &matches_snapshot, active_match);
+                let mut job = (*super::syntax::cached_job(ui.ctx(), text.as_str(), lang, code_mono(12.5), &matches_snapshot, active_match)).clone();
+                job.wrap.max_width = width;
                 ui.fonts_mut(|f| f.layout_job(job))
             };
             Frame::new().fill(p().code_bg).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
@@ -1498,7 +1515,26 @@ impl App {
         self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.path.clone())
     }
 
+    pub(super) fn git_every(&self, fast: Duration) -> Duration {
+        if self.active_at.elapsed() < IDLE_AFTER { fast } else { IDLE_GIT_EVERY }
+    }
+
+    fn note_activity(&mut self, ctx: &egui::Context) {
+        let (input, returned) = ctx.input(|i| {
+            (!i.raw.events.is_empty(), i.raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))))
+        });
+        let busy = self.core.lock().threads.iter().any(Thread::busy);
+        if input || busy {
+            self.active_at = Instant::now();
+        }
+        if busy != self.agents_busy || returned {
+            self.agents_busy = busy;
+            self.changes_at = None;
+        }
+    }
+
     pub(super) fn update_git(&mut self, ctx: &egui::Context) {
+        self.note_activity(ctx);
         let path = self.git_dir();
         if path != self.git_project || self.thread != self.git_thread {
             let previous = notes_id(&self.git_project, &self.git_thread).with("commit");
@@ -1556,8 +1592,11 @@ impl App {
         // Polling git spawns several processes; skip it while the window is in the background. A refresh is
         // already due when focus returns.
         let focused = ctx.input(|i| i.viewport().focused != Some(false));
-        if focused && self.show_changes && !self.show_settings && self.git_project.is_some() && self.changes_job.is_none() && self.git_job.is_none() && !self.review.busy() {
-            let interval = Duration::from_secs(2);
+        if focused && self.show_changes && !self.show_settings && !self.page_open() && self.git_project.is_some() && self.changes_job.is_none() && self.git_job.is_none() && !self.review.busy() {
+            // Other tabs only show the header's line counts.
+            let diff_shown = matches!(self.editor.tab, RightTab::Changes | RightTab::Code);
+            let fast = Duration::from_secs(2);
+            let interval = if self.agents_busy { fast } else if diff_shown { self.git_every(fast) } else { IDLE_GIT_EVERY };
             let delay = self.changes_at.map_or(Duration::ZERO, |at| interval.saturating_sub(at.elapsed()));
             if delay.is_zero() {
                 self.refresh_changes(ctx);
@@ -2883,6 +2922,70 @@ mod tests {
         assert!(read_editable_file(root, "blob.bin").err().unwrap().contains("Binary"));
         assert!(read_editable_file(root, "../outside").is_err());
         assert!(write_editable_file(root, "../outside", None, "nope").is_err());
+    }
+
+    #[test]
+    fn kept_tree_rows_follow_files_folds_filter_and_drafts() {
+        let mut editor = CodeEditor { files: vec!["b.rs".into(), "src/z.rs".into(), "src/a/x.rs".into()], ..Default::default() };
+        let paths = |editor: &mut CodeEditor| editor.tree_rows().iter().map(|row| row.2.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&mut editor), ["src", "src/a", "src/a/x.rs", "src/z.rs", "b.rs"]);
+        assert!(Arc::ptr_eq(&editor.tree_rows(), &editor.tree_rows()));
+        editor.collapsed_dirs.insert("src".into());
+        assert_eq!(paths(&mut editor), ["src", "b.rs"]);
+        editor.filter = "Z.RS".into();
+        assert_eq!(paths(&mut editor), ["src/z.rs"]);
+        editor.filter.clear();
+        editor.collapsed_dirs.clear();
+        let root = "root".to_string();
+        editor.root = Some(root.clone());
+        editor.drafts.insert((root, "new.rs".into()), Draft { saved: String::new(), buffer: "x".into(), sig: None, conflict: false });
+        assert!(paths(&mut editor).contains(&"new.rs".to_string()));
+        editor.drafts.clear();
+        assert!(!paths(&mut editor).contains(&"new.rs".to_string()));
+        let ctx = egui::Context::default();
+        editor.files_job = Some(("root".into(), spawn_job(&ctx, || vec!["only.rs".into()])));
+        let until = Instant::now() + Duration::from_secs(5);
+        while editor.files_job.is_some() {
+            editor.poll(&ctx);
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert_eq!(paths(&mut editor), ["only.rs"]);
+        editor.reset_root(&ctx, None);
+        assert!(paths(&mut editor).is_empty());
+    }
+
+    #[test]
+    fn git_reads_slow_down_when_idle_and_resume_at_a_turns_start_and_end() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let ctx = egui::Context::default();
+        let fast = Duration::from_secs(2);
+        let idle = Instant::now().checked_sub(IDLE_AFTER * 2).unwrap();
+        app.active_at = idle;
+        app.changes_at = Some(Instant::now());
+        app.note_activity(&ctx);
+        assert_eq!(app.git_every(fast), IDLE_GIT_EVERY);
+        assert!(app.changes_at.is_some());
+        app.core.edit(&id, |t| t.status = Status::Running);
+        app.note_activity(&ctx);
+        assert_eq!(app.git_every(fast), fast);
+        assert!(app.changes_at.is_none(), "a turn that starts is read at once");
+        app.changes_at = Some(Instant::now());
+        app.note_activity(&ctx);
+        assert!(app.changes_at.is_some());
+        app.core.edit(&id, |t| t.status = Status::Idle);
+        app.note_activity(&ctx);
+        assert!(app.changes_at.is_none(), "a turn that ends is read at once");
+        app.active_at = idle;
+        app.changes_at = Some(Instant::now());
+        let _ = ctx.run_ui(egui::RawInput { events: vec![egui::Event::WindowFocused(true)], ..Default::default() }, |_| app.note_activity(&ctx));
+        assert!(app.changes_at.is_none(), "coming back is read at once");
+        assert_eq!(app.git_every(fast), fast);
     }
 
     #[test]

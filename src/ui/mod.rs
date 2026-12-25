@@ -175,6 +175,9 @@ pub struct App {
     git_project: Option<String>,
     git_thread: Option<String>,
     changes_at: Option<Instant>,
+    active_at: Instant,
+    agents_busy: bool,
+    listed: Option<Arc<sidebar::SidebarList>>,
     changes_job: Option<(String, Job<Result<crate::git::ChangeView, String>>)>,
     git_job: Option<GitJob>,
     review: diff::Review,
@@ -410,6 +413,9 @@ impl App {
             git_project: None,
             git_thread: None,
             changes_at: None,
+            active_at: Instant::now(),
+            agents_busy: false,
+            listed: None,
             changes_job: None,
             git_job: None,
             review: Default::default(),
@@ -1045,7 +1051,8 @@ impl App {
             .collect();
         let visible = sidebar::matching_threads(&scope, &st.projects, &query);
         let leads = scope.iter().copied().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).collect();
-        let threads = sidebar::arrange(leads, st.settings.sidebar_sort, |t| sidebar::agent_counts(&t.id, &st.threads).1 > 0, |t| self.thread_unread(t));
+        let agents = sidebar::agent_counts(&st.threads);
+        let threads = sidebar::arrange(leads, st.settings.sidebar_sort, |t| agents.get(t.id.as_str()).is_some_and(|c| c.1 > 0), |t| self.thread_unread(t));
         let len = threads.len();
         if len == 0 {
             return;

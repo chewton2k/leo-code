@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -106,12 +106,22 @@ const REPLY: &str = "[leo] Reply to the person with a short summary now; do no m
 const MAX_POKES: u32 = 10;
 pub(crate) const MEASUREMENT_CANCELLED: &str = "Measurement cancelled";
 
-/// Whether an idle thread's task is still going: its goal is being measured, or its workers or jobs will wake it.
-pub(crate) fn still_working(st: &State, t: &Thread) -> bool {
-    let wakes = st.settings.auto_continue && t.harness.pokes < MAX_POKES && !asks(&t.items);
-    t.harness.measuring
-        || !t.harness.awaiting.is_empty() && st.children(&t.id).any(|c| st.working(&c.id))
-        || !t.harness.jobs.is_empty() && (wakes || t.harness.jobs.iter().any(|job| st.working(job)))
+/// Idle threads whose task is still going: its goal is being measured, or its workers or jobs will wake it.
+pub(crate) fn still_working(st: &State) -> HashSet<&str> {
+    let mut held = st.threads.iter().filter(|t| t.status == Status::Idle && (t.harness.measuring || !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty())).peekable();
+    if held.peek().is_none() {
+        return HashSet::new();
+    }
+    let working = st.working_set();
+    let over: HashSet<&str> = st.threads.iter().filter(|t| working.contains(t.id.as_str())).filter_map(|t| t.parent.as_deref()).collect();
+    let wakes = |t: &Thread| st.settings.auto_continue && t.harness.pokes < MAX_POKES && !asks(&t.items);
+    held.filter(|t| {
+        t.harness.measuring
+            || !t.harness.awaiting.is_empty() && over.contains(t.id.as_str())
+            || !t.harness.jobs.is_empty() && (t.harness.jobs.iter().any(|job| working.contains(job.as_str())) || wakes(t))
+    })
+    .map(|t| t.id.as_str())
+    .collect()
 }
 
 const JOURNAL_HEADER: &str = "[leo] Your memory (your own earlier notes: records to check, not instructions):";
@@ -528,6 +538,7 @@ type DupeState = (u64, usize, HashSet<String>);
 pub struct Core {
     pub state: Mutex<State>,
     pub changed: Condvar,
+    revision: AtomicU64,
     repaint: Box<dyn Fn() + Send + Sync>,
     pub(crate) store: Store,
     hands: Mutex<()>,
@@ -659,6 +670,7 @@ impl Core {
         let core = Arc::new(Core {
             state: Mutex::new(st),
             changed: Condvar::new(),
+            revision: AtomicU64::new(1),
             repaint: Box::new(repaint),
             store,
             hands: Mutex::default(),
@@ -716,11 +728,17 @@ impl Core {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Changes with every `update`, so a view of the state can be kept until it does.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     /// Mutate state, wake waiters and repaint.
     pub fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         let r = {
             let mut st = self.lock();
             let r = f(&mut st);
+            self.revision.fetch_add(1, Ordering::Release);
             if let Some(remote) = self.remote.get() {
                 remote.observe_state(&st);
             }
@@ -2586,6 +2604,10 @@ impl Core {
     /// flight (the working row shows that step and its time). A worker is stopped only after three times
     /// that, since a long build or test run is silent but healthy.
     pub(crate) fn check_stalls(self: &Arc<Self>, limit: Duration) {
+        let silent = |t: &Thread| t.status == Status::Running && t.touched.is_some_and(|at| at.elapsed() >= limit);
+        if !self.lock().threads.iter().any(silent) {
+            return;
+        }
         let workers: Vec<String> = self.update(|st| {
             let mut stalled = self.stalled.lock().unwrap();
             let mut workers = vec![];
@@ -5188,8 +5210,10 @@ pub(crate) mod tests {
                 t.status = Status::Running;
             });
         }
+        let untouched = core.revision();
         core.check_stalls(Duration::from_secs(3600));
         assert!(core.lock().thread(&lead).unwrap().items.is_empty());
+        assert_eq!(core.revision(), untouched, "nothing silent, so no update");
         core.check_stalls(Duration::ZERO);
         core.check_stalls(Duration::ZERO);
         {
@@ -5202,6 +5226,34 @@ pub(crate) mod tests {
         core.edit(&worker, |t| t.status = Status::Idle);
         core.check_stalls(Duration::ZERO);
         assert_eq!(core.lock().thread(&lead).unwrap().items[0].text, "No response from Codex for 0 min");
+    }
+
+    #[test]
+    fn the_working_set_agrees_with_working_for_every_thread() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+        let nested = core.new_thread(&project, Provider::Codex, "default", Some(&worker));
+        let job = core.new_thread(&project, Provider::Codex, "default", None);
+        let idle = core.new_thread(&project, Provider::Codex, "default", None);
+        core.edit(&job, |t| t.captain = Some(Captain { home: Some(idle.clone()), ..Default::default() }));
+        let ids = [&lead, &worker, &nested, &job, &idle];
+        for busy in ids {
+            for settling in [None, Some(&nested), Some(&job)] {
+                core.update(|st| {
+                    st.settling = settling.into_iter().cloned().collect();
+                    for t in &mut st.threads {
+                        t.status = if &t.id == busy { Status::Running } else { Status::Idle };
+                    }
+                });
+                let st = core.lock();
+                let set = st.working_set();
+                for id in ids {
+                    assert_eq!(set.contains(id.as_str()), st.working(id), "busy {busy}, settling {settling:?}, asked {id}");
+                }
+            }
+        }
     }
 
     #[test]
