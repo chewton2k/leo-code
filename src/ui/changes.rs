@@ -106,6 +106,7 @@ pub(super) enum RightTab {
     Code,
     Terminal,
     Preview,
+    GitHistory,
     Agents,
     Pulls,
     Usage,
@@ -113,13 +114,15 @@ pub(super) enum RightTab {
 }
 
 impl RightTab {
-    const SURFACES: [Self; 9] = [Self::SideChat, Self::Code, Self::Changes, Self::Terminal, Self::Preview, Self::Agents, Self::Pulls, Self::Usage, Self::Overview];
+    const SURFACES: [Self; 10] =
+        [Self::SideChat, Self::Code, Self::Changes, Self::GitHistory, Self::Terminal, Self::Preview, Self::Agents, Self::Pulls, Self::Usage, Self::Overview];
 
     fn describe(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Launcher => ("New", icon::PLUS, "tab-new"),
             Self::Overview => ("Overview", icon::INFO, "tab-overview"),
             Self::Changes => ("Changes", icon::GIT_DIFF, "tab-changes"),
+            Self::GitHistory => ("Git history", icon::GIT_BRANCH, "tab-git-history"),
             Self::Code => ("Files", icon::FILE_CODE, "tab-code"),
             Self::Terminal => ("Terminal", icon::TERMINAL_WINDOW, "tab-terminal"),
             Self::Preview => ("Preview", icon::GLOBE, "tab-preview"),
@@ -1869,6 +1872,11 @@ impl App {
                 self.launcher(ui);
                 return;
             }
+            RightTab::GitHistory => {
+                self.changes = changes;
+                self.git_history_content(ui);
+                return;
+            }
             RightTab::SideChat => {
                 self.changes = changes;
                 self.side_chat_content(ui);
@@ -1931,7 +1939,7 @@ impl App {
             if let Some(Some((side, path))) = &selected {
                 if let Some(f) = if *side { staged } else { files }.iter().find(|f| f.path == *path) {
                     Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                        file_header(ui, f);
+                        file_header(ui, f, None);
                         ui.add_space(6.0);
                         self.file_review(ui, f, *side, store, &mut asked);
                     });
@@ -2659,13 +2667,18 @@ fn status_color(status: char) -> Color32 {
     }
 }
 
-fn file_header(ui: &mut Ui, file: &FileChange) {
+pub(super) fn file_header(ui: &mut Ui, file: &FileChange, open: Option<bool>) {
     Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(line_counts(file.added, file.removed));
+                if file.note.is_none() || file.added + file.removed > 0 {
+                    ui.label(line_counts(file.added, file.removed));
+                }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if let Some(open) = open {
+                        ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).size(12.0).color(p().faint));
+                    }
                     ui.label(RichText::new(file.status.to_string()).font(mono(12.0)).color(status_color(file.status)));
                     ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.5)).color(p().text)).truncate().show_tooltip_when_elided(false))
                         .on_hover_text(&file.path);
