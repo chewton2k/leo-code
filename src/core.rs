@@ -3748,10 +3748,8 @@ fn start_time(pid: u32) -> String {
 }
 
 fn ps_start_time(pid: u32) -> String {
-    Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    crate::env::run_capped(Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]), Duration::from_secs(5), 1 << 10)
+        .map(|(_, stdout, _)| String::from_utf8_lossy(&stdout).trim().to_string())
         .unwrap_or_default()
 }
 
