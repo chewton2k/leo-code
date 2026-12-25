@@ -8,6 +8,8 @@ const COLLAPSED: &str = "sidebar-collapsed";
 const PROJECT_RENAME: &str = "sidebar-project-rename";
 pub(super) const REMOVE: &str = "sidebar-remove-project";
 pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
+/// Below this height the menu scrolls with the threads and usage takes one line, or no thread would fit.
+const SHORT_WINDOW: f32 = 640.0;
 
 type Slot = Arc<Mutex<Option<Result<(), String>>>>;
 type Run = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
@@ -96,6 +98,45 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
 }
 
 /// Where the sidebar toggle sits, shown or hidden: after the traffic lights, which leave in full screen.
+type PlanLimit = (Provider, Option<(String, f64, Option<i64>)>);
+
+fn limit_hint(provider: Provider, (window, remaining, reset): &(String, f64, Option<i64>)) -> String {
+    let reset = reset.map(|at| format!(", resets {}", clock(at))).unwrap_or_default();
+    format!("{} {window}: {remaining:.0}% left{reset}", provider.name())
+}
+
+/// Every plan window on one line. When they do not all fit, the fullest ones are left out.
+fn usage_line(ui: &mut Ui, limits: &[PlanLimit]) {
+    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
+    let row = row.shrink2(egui::vec2(8.0, 0.0));
+    let mut parts: Vec<_> = limits
+        .iter()
+        .filter_map(|(provider, limit)| limit.as_ref().map(|limit| (*provider, limit)))
+        .map(|(provider, limit)| {
+            let low = limit.1 <= LOW_PLAN_PERCENT;
+            let text = format!("{} {:.0}%{}", limit.0, limit.1, if low { " left" } else { "" });
+            (provider, limit, ui.painter().layout_no_wrap(text, mono(11.0), if low { p().bad } else { p().faint }))
+        })
+        .collect();
+    let width = |galley: &egui::Galley| galley.size().x + 17.0;
+    let mut used = parts.iter().map(|(.., galley)| width(galley)).sum::<f32>();
+    while used + 10.0 * parts.len().saturating_sub(1) as f32 > row.width()
+        && let Some(fullest) = (0..parts.len()).max_by(|a, b| parts[*a].1.1.total_cmp(&parts[*b].1.1))
+    {
+        used -= width(&parts.remove(fullest).2);
+    }
+    let gap = if parts.len() > 1 { (row.width() - used) / (parts.len() - 1) as f32 } else { 0.0 };
+    let mut x = row.left();
+    for (provider, limit, galley) in parts {
+        let rect = egui::Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(width(&galley), row.height()));
+        x = rect.right() + gap;
+        provider_logo(provider, 12.0).paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 6.0, rect.center().y), egui::Vec2::splat(12.0)));
+        let ink = egui::pos2(rect.left() + 17.0, rect.center().y - galley.size().y / 2.0);
+        ui.painter().galley(ink, galley, p().faint);
+        ui.interact(rect, ui.id().with(("plan", provider.name(), &limit.0)), Sense::hover()).on_hover_text(limit_hint(provider, limit));
+    }
+}
+
 pub(super) fn toggle_x(ui: &Ui) -> f32 {
     let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
     if full || !cfg!(target_os = "macos") { 20.0 } else { 84.0 / ui.ctx().zoom_factor().min(1.0) }
@@ -295,159 +336,7 @@ impl App {
                 head_ui.add_space(2.0);
                 blot(&mut head_ui, 18.0, ink);
                 head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
-                ui.add_space(4.0);
-                if row(ui, "New thread", false, 0.0, |ui| {
-                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
-                    ui.label(RichText::new("New thread").color(p().muted));
-                })
-                .clicked()
-                {
-                    self.new_thread();
-                }
-                let setting_up = self.cloning.as_ref().map(|cloning| cloning.summary());
-                if row(ui, "Open project", false, 0.0, |ui| {
-                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().faint)));
-                    match &setting_up {
-                        Some((status, failed)) => {
-                            let ink = if *failed { p().bad } else { p().agent };
-                            ui.add(egui::Label::new(RichText::new(status).color(ink)).truncate().selectable(false));
-                        }
-                        None => {
-                            ui.label(RichText::new("Open project").color(p().muted));
-                        }
-                    }
-                })
-                .clicked()
-                {
-                    self.open_project();
-                }
-                let (live_agents, waiting_agents) = {
-                    let st = self.core.lock();
-                    st.threads.iter().filter(|t| !t.archived && !t.is_side_chat() && t.busy()).fold((0usize, 0usize), |(b, w), t| {
-                        (b + 1, w + usize::from(t.status == Status::WaitingApproval))
-                    })
-                };
-                let on_agents = self.show_agents && !self.history && !self.schedules;
-                let agents = row(ui, "Agents", on_agents, 0.0, |ui| {
-                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(if live_agents > 0 { p().agent } else { p().faint })));
-                    ui.label(RichText::new("Agents").color(if on_agents { p().text } else { p().muted }));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if live_agents > 0 {
-                            let badge = if waiting_agents > 0 { format!("{waiting_agents}!") } else { live_agents.to_string() };
-                            ui.label(RichText::new(badge).font(medium(11.5)).color(p().agent));
-                        }
-                    });
-                });
-                self.hot.insert("agents", agents.rect);
-                if agents.clicked() {
-                    self.toggle_agents();
-                }
-                let on_history = self.show_agents && self.history;
-                let history = row(ui, "History", on_history, 0.0, |ui| {
-                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::CLOCK_COUNTER_CLOCKWISE).color(p().faint)));
-                    ui.label(RichText::new("History").color(if on_history { p().text } else { p().muted }));
-                });
-                self.hot.insert("history", history.rect);
-                if history.clicked() {
-                    self.toggle_overview(true);
-                }
-                let (approvals, missed) = schedules::attention(&self.core.lock());
-                let on_schedules = self.show_agents && self.schedules;
-                let scheduled = row(ui, "Schedules", on_schedules, 0.0, |ui| {
-                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::CALENDAR_BLANK).color(p().faint)));
-                    ui.label(RichText::new("Schedules").color(if on_schedules { p().text } else { p().muted }));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if approvals > 0 {
-                            ui.label(RichText::new(format!("{approvals}!")).font(medium(11.5)).color(p().agent));
-                        } else if missed > 0 {
-                            ui.label(RichText::new(missed.to_string()).font(medium(11.5)).color(p().warn));
-                        }
-                    });
-                });
-                self.hot.insert("schedules", scheduled.rect);
-                if scheduled.clicked() {
-                    self.toggle_schedules();
-                }
-                ui.add_space(4.0);
-                let filter_id = egui::Id::new(FILTER);
-                let rename_id = egui::Id::new(RENAME);
-                let delete_id = egui::Id::new(DELETE);
-                let mut filter = ui.data(|data| data.get_temp::<String>(filter_id)).unwrap_or_default();
-                let escape = ui.input(|input| input.events.iter().any(first_escape));
-                if escape && !egui::Popup::is_any_open(ui.ctx()) && self.sidebar_wants_escape(ui.ctx()) {
-                    ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
-                    let handled = dismiss_guarded_modal(ui.ctx(), delete_id)
-                        || dismiss_guarded_modal(ui.ctx(), egui::Id::new(REMOVE))
-                        || ui.data_mut(|data| {
-                            data.remove_temp::<(String, String)>(rename_id).is_some()
-                                || data.remove_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
-                        });
-                    if !handled {
-                        filter.clear();
-                        ui.memory_mut(|memory| memory.surrender_focus(egui::Id::new(FILTER_EDIT)));
-                    }
-                }
-                let edit_id = egui::Id::new(FILTER_EDIT);
-                // Leave room on the right for the match count.
-                let pad = ((32.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
-                let margin = Margin { left: 8, right: if filter.is_empty() { 8 } else { 76 }, top: pad, bottom: pad };
-                let row_size = egui::vec2(ui.available_width(), 32.0);
-                let edit = ui.allocate_ui_with_layout(row_size, Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    self.view_menu(ui);
-                    ui.add(egui::TextEdit::singleline(&mut filter)
-                        .id(edit_id)
-                        .hint_text("Filter threads and projects")
-                        .background_color(p().tint)
-                        .margin(margin)
-                        .desired_width(f32::INFINITY))
-                }).inner;
-                if edit.changed() {
-                    ui.data_mut(|data| data.remove::<(String, String)>(rename_id));
-                }
-                let (projects, threads): (Vec<Project>, Vec<Thread>) = {
-                    let st = self.core.lock();
-                    let threads = st.threads.iter().map(|t| {
-                        let mut summary = t.list_entry();
-                        // The sidebar needs to know whether an answer exists without copying its text.
-                        summary.final_text = t.final_text.as_ref().map(|_| String::new());
-                        summary
-                    }).collect();
-                    (st.projects.clone(), threads)
-                };
-                let closed: HashSet<&str> = projects.iter().filter(|p| p.archived).map(|p| p.id.as_str()).collect();
-                let filtering = !filter.is_empty();
-                let scope: Vec<_> = threads.iter().filter(|t| filtering || !(t.archived || closed.contains(t.project.as_str()))).collect();
-                let shown_projects: Vec<_> = projects.iter().filter(|proj| filtering || !proj.archived).collect();
-                let standing = |t: &Thread| t.captain.as_ref().is_some_and(|c| c.home.is_none());
-                let is_captain: HashSet<&str> = threads.iter().filter(|t| standing(t)).map(|t| t.id.as_str()).collect();
-                let captains: Vec<&Thread> = scope.iter().copied().filter(|t| standing(t)).collect();
-                let scope: Vec<&Thread> = scope.into_iter().filter(|t| !t.is_side_chat() && !is_captain.contains(t.id.as_str()) && !t.parent.as_deref().is_some_and(|p| is_captain.contains(p))).collect();
-                let visible = matching_threads(&scope, &projects, &filter);
-                let query = filter.to_lowercase();
-                if filtering {
-                    let hit = !visible.is_empty() || shown_projects.iter().any(|proj| proj.name.to_lowercase().contains(&query));
-                    let text = match visible.len() {
-                        _ if !hit => "No matches".to_string(),
-                        1 => "1 match".to_string(),
-                        n => format!("{n} matches"),
-                    };
-                    let font = egui::FontId { size: 12.0, ..egui::TextStyle::Body.resolve(ui.style()) };
-                    ui.painter().text(
-                        egui::pos2(edit.rect.right() - 8.0, edit.rect.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        text,
-                        font,
-                        p().faint,
-                    );
-                }
-                ui.data_mut(|data| data.insert_temp(filter_id, filter));
-                {
-                    let st = self.core.lock();
-                    self.row_fields = (st.settings.row_status, st.settings.row_plan, st.settings.row_branch);
-                }
-                let collapsed_id = egui::Id::new(COLLAPSED);
-                let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
+                let short = ui.max_rect().height() < SHORT_WINDOW;
                 let signed_in = self.signed_in();
                 let limits: Vec<_> = {
                     let st = self.core.lock();
@@ -459,47 +348,29 @@ impl App {
                         rows
                     }).collect()
                 };
-                let footer = limits.len() as f32 * 24.0 + if limits.is_empty() { 0.0 } else { 4.0 } + 52.0;
-                egui::ScrollArea::vertical().id_salt("projects").max_height((ui.available_height() - footer).max(0.0))
-                    .auto_shrink(false).show(ui, |ui| {
-                        if !filtering {
-                            self.captain_rows(ui, &captains, &threads);
-                        }
-                        for proj in shown_projects {
-                            if !filtering || proj.name.to_lowercase().contains(&query)
-                                || scope.iter().any(|t| t.project == proj.id && visible.contains(t.id.as_str()))
-                            {
-                                self.project_section(ui, proj, &scope, &threads, &visible, filtering, &mut collapsed);
-                            }
-                        }
-                    });
-                ui.data_mut(|data| data.insert_temp(collapsed_id, collapsed));
-                if let Some(id) = ui.data(|data| data.get_temp::<String>(delete_id)) {
-                    if let Some(t) = threads.iter().find(|t| t.id == id) {
-                        let (core, tid) = (self.core.clone(), id.clone());
-                        let run: Run = Arc::new(move |anyway| if anyway { core.delete_anyway(&tid); Ok(()) } else { core.delete(&tid) });
-                        let title = format!("Delete “{}”?", t.title);
-                        if let Some(done) = guarded_modal(ui.ctx(), delete_id, &title, "This permanently clears its history and its workers.", "Delete", run) {
-                            ui.data_mut(|data| data.remove::<String>(delete_id));
-                            if done {
-                                self.forget(None);
-                            }
-                        }
-                    } else {
-                        ui.data_mut(|data| data.remove::<String>(delete_id));
-                        ui.data_mut(|data| data.remove::<Phase>(delete_id.with("phase")));
-                        self.forget(None);
-                    }
+                let usage = match limits.len() {
+                    0 => 0.0,
+                    _ if short => 28.0,
+                    n => n as f32 * 24.0 + 4.0,
+                };
+                let room = (ui.available_height() - usage - 52.0).max(0.0);
+                if short {
+                    egui::ScrollArea::vertical().id_salt("sidebar-short").max_height(room).auto_shrink(false).show(ui, |ui| self.sidebar_body(ui, None));
+                } else {
+                    let end = ui.cursor().top() + room;
+                    self.sidebar_body(ui, Some(end));
                 }
                 // What is left of each plan, always in view, so a spent window is never a surprise.
-                if !limits.is_empty() {
+                if short && !limits.is_empty() {
+                    usage_line(ui, &limits);
+                } else if !limits.is_empty() {
                     ui.add_space(4.0);
                 }
-                for (provider, limit) in &limits {
+                for (provider, limit) in limits.iter().filter(|_| !short) {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
                     let y = rect.center().y;
                     provider_logo(*provider, 12.0).paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, y), egui::vec2(12.0, 12.0)));
-                    let Some((window, remaining, reset)) = limit else {
+                    let Some(limit @ (window, remaining, _)) = limit else {
                         ui.painter().text(egui::pos2(rect.left() + 26.0, y), egui::Align2::LEFT_CENTER, "no usage yet", mono(11.0), p().faint);
                         resp.on_hover_text(format!("{} is signed in; its limits show after it has run", provider.name()));
                         continue;
@@ -508,8 +379,7 @@ impl App {
                     let pct = format!("{remaining:.0}% left");
                     ui.painter().text(egui::pos2(rect.right() - 8.0, y), egui::Align2::RIGHT_CENTER, &pct, mono(11.0), if *remaining <= LOW_PLAN_PERCENT { p().bad } else { p().faint });
                     plan_bar(ui, egui::Rect::from_min_max(egui::pos2(rect.left() + 64.0, y - 2.0), egui::pos2(rect.right() - 76.0, y + 2.0)), *remaining);
-                    let reset = reset.map(|at| format!(", resets {}", clock(at))).unwrap_or_default();
-                    resp.on_hover_text(format!("{} {window}: {pct}{reset}", provider.name()));
+                    resp.on_hover_text(limit_hint(*provider, limit));
                 }
                 ui.add_space(4.0);
                 let (divider, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
@@ -523,6 +393,212 @@ impl App {
                     self.toggle_settings();
                 }
             });
+    }
+
+    fn sidebar_menu(&mut self, ui: &mut Ui) {
+        if row(ui, "New thread", false, 0.0, |ui| {
+            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
+            ui.label(RichText::new("New thread").color(p().muted));
+        })
+        .clicked()
+        {
+            self.new_thread();
+        }
+        let setting_up = self.cloning.as_ref().map(|cloning| cloning.summary());
+        if row(ui, "Open project", false, 0.0, |ui| {
+            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().faint)));
+            match &setting_up {
+                Some((status, failed)) => {
+                    let ink = if *failed { p().bad } else { p().agent };
+                    ui.add(egui::Label::new(RichText::new(status).color(ink)).truncate().selectable(false));
+                }
+                None => {
+                    ui.label(RichText::new("Open project").color(p().muted));
+                }
+            }
+        })
+        .clicked()
+        {
+            self.open_project();
+        }
+        let (live_agents, waiting_agents) = {
+            let st = self.core.lock();
+            st.threads.iter().filter(|t| !t.archived && !t.is_side_chat() && t.busy()).fold((0usize, 0usize), |(b, w), t| {
+                (b + 1, w + usize::from(t.status == Status::WaitingApproval))
+            })
+        };
+        let on_agents = self.show_agents && !self.history && !self.schedules;
+        let agents = row(ui, "Agents", on_agents, 0.0, |ui| {
+            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(if live_agents > 0 { p().agent } else { p().faint })));
+            ui.label(RichText::new("Agents").color(if on_agents { p().text } else { p().muted }));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if live_agents > 0 {
+                    let badge = if waiting_agents > 0 { format!("{waiting_agents}!") } else { live_agents.to_string() };
+                    ui.label(RichText::new(badge).font(medium(11.5)).color(p().agent));
+                }
+            });
+        });
+        self.hot.insert("agents", agents.rect);
+        if agents.clicked() {
+            self.toggle_agents();
+        }
+        let on_history = self.show_agents && self.history;
+        let history = row(ui, "History", on_history, 0.0, |ui| {
+            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::CLOCK_COUNTER_CLOCKWISE).color(p().faint)));
+            ui.label(RichText::new("History").color(if on_history { p().text } else { p().muted }));
+        });
+        self.hot.insert("history", history.rect);
+        if history.clicked() {
+            self.toggle_overview(true);
+        }
+        let (approvals, missed) = schedules::attention(&self.core.lock());
+        let on_schedules = self.show_agents && self.schedules;
+        let scheduled = row(ui, "Schedules", on_schedules, 0.0, |ui| {
+            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::CALENDAR_BLANK).color(p().faint)));
+            ui.label(RichText::new("Schedules").color(if on_schedules { p().text } else { p().muted }));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if approvals > 0 {
+                    ui.label(RichText::new(format!("{approvals}!")).font(medium(11.5)).color(p().agent));
+                } else if missed > 0 {
+                    ui.label(RichText::new(missed.to_string()).font(medium(11.5)).color(p().warn));
+                }
+            });
+        });
+        self.hot.insert("schedules", scheduled.rect);
+        if scheduled.clicked() {
+            self.toggle_schedules();
+        }
+    }
+
+    /// The menu, the filter and the list. The list scrolls by itself down to `end`; with no `end` a short window
+    /// scrolls all three together and the filter stops at the top.
+    fn sidebar_body(&mut self, ui: &mut Ui, end: Option<f32>) {
+        let whole = ui.clip_rect();
+        ui.add_space(4.0);
+        self.sidebar_menu(ui);
+        ui.add_space(4.0);
+        let filter_id = egui::Id::new(FILTER);
+        let rename_id = egui::Id::new(RENAME);
+        let delete_id = egui::Id::new(DELETE);
+        let mut filter = ui.data(|data| data.get_temp::<String>(filter_id)).unwrap_or_default();
+        let escape = ui.input(|input| input.events.iter().any(first_escape));
+        if escape && !egui::Popup::is_any_open(ui.ctx()) && self.sidebar_wants_escape(ui.ctx()) {
+            ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+            let handled = dismiss_guarded_modal(ui.ctx(), delete_id)
+                || dismiss_guarded_modal(ui.ctx(), egui::Id::new(REMOVE))
+                || ui.data_mut(|data| {
+                    data.remove_temp::<(String, String)>(rename_id).is_some()
+                        || data.remove_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
+                });
+            if !handled {
+                filter.clear();
+                ui.memory_mut(|memory| memory.surrender_focus(egui::Id::new(FILTER_EDIT)));
+            }
+        }
+        let edit_id = egui::Id::new(FILTER_EDIT);
+        // Leave room on the right for the match count.
+        let pad = ((32.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
+        let margin = Margin { left: 12, right: if filter.is_empty() { 12 } else { 76 }, top: pad, bottom: pad };
+        let (place, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), Sense::hover());
+        let bar = place.translate(egui::vec2(0.0, (whole.top() - place.top()).max(0.0)));
+        let edit = {
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)));
+            ui.spacing_mut().item_spacing.x = 4.0;
+            self.view_menu(ui);
+            ui.add(egui::TextEdit::singleline(&mut filter)
+                .id(edit_id)
+                .hint_text("Filter threads")
+                .background_color(p().tint)
+                .margin(margin)
+                .desired_width(f32::INFINITY))
+        };
+        if edit.changed() {
+            ui.data_mut(|data| data.remove::<(String, String)>(rename_id));
+        }
+        let (projects, threads): (Vec<Project>, Vec<Thread>) = {
+            let st = self.core.lock();
+            let threads = st.threads.iter().map(|t| {
+                let mut summary = t.list_entry();
+                // The sidebar needs to know whether an answer exists without copying its text.
+                summary.final_text = t.final_text.as_ref().map(|_| String::new());
+                summary
+            }).collect();
+            (st.projects.clone(), threads)
+        };
+        let closed: HashSet<&str> = projects.iter().filter(|p| p.archived).map(|p| p.id.as_str()).collect();
+        let filtering = !filter.is_empty();
+        let scope: Vec<_> = threads.iter().filter(|t| filtering || !(t.archived || closed.contains(t.project.as_str()))).collect();
+        let shown_projects: Vec<_> = projects.iter().filter(|proj| filtering || !proj.archived).collect();
+        let standing = |t: &Thread| t.captain.as_ref().is_some_and(|c| c.home.is_none());
+        let is_captain: HashSet<&str> = threads.iter().filter(|t| standing(t)).map(|t| t.id.as_str()).collect();
+        let captains: Vec<&Thread> = scope.iter().copied().filter(|t| standing(t)).collect();
+        let scope: Vec<&Thread> = scope.into_iter().filter(|t| !t.is_side_chat() && !is_captain.contains(t.id.as_str()) && !t.parent.as_deref().is_some_and(|p| is_captain.contains(p))).collect();
+        let visible = matching_threads(&scope, &projects, &filter);
+        let query = filter.to_lowercase();
+        if filtering {
+            let hit = !visible.is_empty() || shown_projects.iter().any(|proj| proj.name.to_lowercase().contains(&query));
+            let text = match visible.len() {
+                _ if !hit => "No matches".to_string(),
+                1 => "1 match".to_string(),
+                n => format!("{n} matches"),
+            };
+            let font = egui::FontId { size: 12.0, ..egui::TextStyle::Body.resolve(ui.style()) };
+            ui.painter().text(
+                egui::pos2(edit.rect.right() - 12.0, edit.rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                text,
+                font,
+                p().faint,
+            );
+        }
+        ui.data_mut(|data| data.insert_temp(filter_id, filter));
+        {
+            let st = self.core.lock();
+            self.row_fields = (st.settings.row_status, st.settings.row_plan, st.settings.row_branch);
+        }
+        let collapsed_id = egui::Id::new(COLLAPSED);
+        let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
+        let list = |ui: &mut Ui| {
+            if !filtering {
+                self.captain_rows(ui, &captains, &threads);
+            }
+            for proj in shown_projects {
+                if !filtering || proj.name.to_lowercase().contains(&query)
+                    || scope.iter().any(|t| t.project == proj.id && visible.contains(t.id.as_str()))
+                {
+                    self.project_section(ui, proj, &scope, &threads, &visible, filtering, &mut collapsed);
+                }
+            }
+        };
+        match end {
+            Some(end) => {
+                egui::ScrollArea::vertical().id_salt("projects").max_height((end - ui.cursor().top()).max(0.0)).auto_shrink(false).show(ui, list);
+            }
+            None => {
+                ui.scope(|ui| {
+                    ui.set_clip_rect(whole.with_min_y(bar.bottom() + 4.0));
+                    list(ui);
+                });
+            }
+        }
+        ui.data_mut(|data| data.insert_temp(collapsed_id, collapsed));
+        if let Some(id) = ui.data(|data| data.get_temp::<String>(delete_id)) {
+            if let Some(t) = threads.iter().find(|t| t.id == id) {
+                let (core, tid) = (self.core.clone(), id.clone());
+                let run: Run = Arc::new(move |anyway| if anyway { core.delete_anyway(&tid); Ok(()) } else { core.delete(&tid) });
+                let title = format!("Delete “{}”?", t.title);
+                if let Some(done) = guarded_modal(ui.ctx(), delete_id, &title, "This permanently clears its history and its workers.", "Delete", run) {
+                    ui.data_mut(|data| data.remove::<String>(delete_id));
+                    if done {
+                        self.forget(None);
+                    }
+                }
+            } else {
+                ui.data_mut(|data| data.remove::<String>(delete_id));
+                ui.data_mut(|data| data.remove::<Phase>(delete_id.with("phase")));
+                self.forget(None);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -744,7 +820,7 @@ impl App {
     }
 
     fn thread_row(&mut self, ui: &mut Ui, t: &Thread, all: &[Thread], paired: bool) {
-        let open = self.thread.as_deref().filter(|_| !self.show_agents);
+        let open = self.picked_thread();
         let selected = open.is_some_and(|open| {
             std::iter::successors(all.iter().find(|x| x.id == open), |x| all.iter().find(|p| Some(&p.id) == x.parent.as_ref()))
                 .any(|x| x.id == t.id)
@@ -752,7 +828,10 @@ impl App {
         let rename_id = egui::Id::new(RENAME);
         let edit_id = rename_id.with(&t.id);
         let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &t.id).map(|(_, title)| title);
-        let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 32.0));
+        // "Needs you" gets a line of its own, so asking never costs the title its room.
+        let asks = t.status == Status::WaitingApproval && !t.archived && draft.is_none();
+        let height = if asks { 46.0 } else { 32.0 };
+        let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
         if draft.is_none()
             && !ui.is_rect_visible(slot)
             && !ui.memory(|m| m.has_focus(ui.next_auto_id()))
@@ -775,7 +854,6 @@ impl App {
         let word = match t.status {
             _ if t.archived => None,
             Status::Running => Some(("Working", p().muted)),
-            Status::WaitingApproval => Some(("Needs you", p().agent)),
             Status::Failed => Some(("Failed", p().muted)),
             _ => None,
         };
@@ -792,7 +870,7 @@ impl App {
         if let Some((_, at)) = self.pinned_at.as_ref().filter(|(id, _)| id == &t.id) {
             ui.multiply_opacity(0.25 + 0.75 * reveal(ui.ctx(), *at, 150));
         }
-        let resp = row(ui, &t.title, selected, if paired { 16.0 } else { 0.0 }, |ui| {
+        let resp = row_of(ui, height, &t.title, selected, if paired { 16.0 } else { 0.0 }, |ui| {
             if draft.is_none() && !ui.is_rect_visible(ui.max_rect()) {
                 return;
             }
@@ -803,8 +881,7 @@ impl App {
                 dot(ui, if t.archived { p().faint } else { status_color(t) })
             };
             if let Some((word, color)) = word {
-                // "Needs you" is the one status that asks for action, so it always pairs colour with text.
-                if (show_status && wide) || t.status == Status::WaitingApproval {
+                if show_status && wide {
                     ui.label(RichText::new(word).size(12.0).color(color));
                 } else {
                     mark.on_hover_text(word);
@@ -862,7 +939,18 @@ impl App {
                     } else {
                         let title = RichText::new(model.as_deref().unwrap_or(&t.title)).color(color);
                         let title = if unread { title.font(medium(egui::TextStyle::Body.resolve(ui.style()).size)) } else { title };
-                        title_rect = Some(ui.add(egui::Label::new(title).truncate()).rect);
+                        let title = egui::Label::new(title).truncate();
+                        if asks {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let lines = ui.text_style_height(&egui::TextStyle::Body) + ui.text_style_height(&egui::TextStyle::Small);
+                                ui.add_space((height - lines) / 2.0);
+                                title_rect = Some(ui.add(title).rect);
+                                ui.label(RichText::new("Needs you").size(12.0).color(p().agent));
+                            });
+                        } else {
+                            title_rect = Some(ui.add(title).rect);
+                        }
                     }
                 });
             });
