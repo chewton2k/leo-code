@@ -1123,6 +1123,7 @@ fn listing(state: &State) -> Value {
         "accent": crate::theme::accent_id(&state.settings.accent),
         "theme": state.settings.theme,
         "reduceMotion": state.settings.reduce_motion,
+        "steerMidTurn": state.settings.steer_mid_turn,
     })
 }
 
@@ -1326,6 +1327,13 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             "stop"
         }
         ["archive"] => {
+            let allowed = {
+                let state = core.lock();
+                visible(&state, id).is_some_and(|t| t.parent.is_none() && !State::is_captain_lead(t))
+            };
+            if !allowed {
+                return Err(403);
+            }
             core.set_archived(id, true);
             "archive"
         }
@@ -1793,6 +1801,42 @@ mod tests {
         assert_eq!((read["thread"]["closed"].as_bool(), read["thread"]["archived"].as_bool()), (Some(true), Some(false)));
         assert_eq!(r.post("messages", json!({"text": "hi"})), 404);
         assert_eq!(ids(json!({})), (1, 0));
+    }
+
+    #[test]
+    fn archive_refuses_workers_and_captain_leads() {
+        let r = Running::new();
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let worker = r.core.new_thread(&project, Provider::Claude, "default", Some(&r.id));
+        let lead = r.core.new_thread(&project, Provider::Claude, "default", None);
+        r.core.edit(&lead, |t| {
+            t.captain = Some(Captain {
+                name: "Ada".into(),
+                role: "Captain".into(),
+                sprite: "leo".into(),
+                home: None,
+                chief: false,
+                ..Default::default()
+            });
+        });
+        let job = r.core.new_thread(&project, Provider::Claude, "default", None);
+        r.core.edit(&job, |t| {
+            t.captain = Some(Captain {
+                name: "Ada".into(),
+                role: "Job".into(),
+                sprite: "leo".into(),
+                home: Some(lead.clone()),
+                chief: false,
+                ..Default::default()
+            });
+        });
+
+        assert_eq!(r.request("POST", &format!("/api/threads/{worker}/archive"), &r.token, "").0, 403);
+        assert!(!r.core.lock().thread(&worker).unwrap().archived);
+
+        assert_eq!(r.request("POST", &format!("/api/threads/{lead}/archive"), &r.token, "").0, 403);
+        assert!(!r.core.lock().thread(&lead).unwrap().archived);
+        assert!(!r.core.lock().thread(&job).unwrap().archived);
     }
 
     #[test]
@@ -2431,7 +2475,7 @@ mod tests {
             assert!(!body.contains(secret), "{secret}");
         }
         let read: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!((read["theme"].as_str(), read["reduceMotion"].as_bool()), (Some("system"), Some(false)));
+        assert_eq!((read["theme"].as_str(), read["reduceMotion"].as_bool(), read["steerMidTurn"].as_bool()), (Some("system"), Some(false), Some(false)));
         assert_eq!(settings_row(&read, "autonomous")["value"], true);
         assert!(body.contains("shelved"));
         r.core.update(|st| st.settings.remote = false);
@@ -2471,6 +2515,8 @@ mod tests {
             assert!(now.as_f64().map_or(now == *value, |n| (n - value.as_f64().unwrap()).abs() < 0.001), "{field}: {now}");
         }
         assert_eq!(patch(&r, json!({"field": "model", "value": {"provider": "claude", "model": "claude-sonnet-5-6", "effort": "low"}})).0, 200);
+        assert_eq!(r.get("/api/threads").1["steerMidTurn"], true);
+        assert_eq!(r.get("/api/settings").1["steerMidTurn"], true);
         r.core.store.flush();
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(r.core.store.dir().join("state.json")).unwrap()).unwrap();
         let kept = &saved["settings"];

@@ -259,6 +259,7 @@ fn model(state: &State, facts: &Facts) -> Value {
         "backgroundStrength": state.settings.background_strength,
         "accent": crate::theme::accent_id(&state.settings.accent),
         "reduceMotion": state.settings.reduce_motion,
+        "steerMidTurn": state.settings.steer_mid_turn,
     })
 }
 

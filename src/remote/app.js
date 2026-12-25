@@ -256,9 +256,10 @@ function store(key, value) {
 }
 
 function look() {
+  const validAccent = (id) => (ACCENTS.some(([k]) => k === id) ? id : "");
   return {
     theme: myLook.theme || macLook.theme || "system",
-    accent: myLook.accent || macLook.accent || "default",
+    accent: validAccent(myLook.accent) || validAccent(macLook.accent) || "default",
     background: myLook.background || macLook.background || "constellation",
     strength: myLook.strength || macLook.strength || "normal",
     textSize: Number(myLook.textSize) || 16,
@@ -272,7 +273,9 @@ function look() {
 
 function chatPrefs() {
   return {
-    run: myChat.run === "queue" ? "queue" : "steer",
+    run: myChat.run === "queue" || myChat.run === "steer"
+      ? myChat.run
+      : macLook.steerMidTurn ? "steer" : "queue",
     openAtLast: myChat.openAtLast !== false,
     shrinkPhotos: myChat.shrinkPhotos !== false,
   };
@@ -282,7 +285,6 @@ function rowPrefs() {
   return {
     model: myRows.model !== false,
     branch: myRows.branch !== false,
-    pr: myRows.pr !== false,
     plan: Boolean(myRows.plan),
     height: myRows.height === "same" ? "same" : "fit",
     sort: SORTS.some(([k]) => k === myRows.sort) ? myRows.sort : "recent",
@@ -328,13 +330,14 @@ function applyLook() {
 }
 
 function followMac(data) {
-  if (!data.theme) return;
+  if (!data.theme && typeof data.steerMidTurn !== "boolean") return;
   const next = {
-    theme: data.theme,
-    background: data.background || "constellation",
-    strength: data.backgroundStrength || "normal",
-    accent: data.accent || "default",
-    motion: Boolean(data.reduceMotion),
+    theme: data.theme || macLook.theme || "system",
+    background: data.background || macLook.background || "constellation",
+    strength: data.backgroundStrength || macLook.strength || "normal",
+    accent: data.accent || macLook.accent || "default",
+    motion: data.theme ? Boolean(data.reduceMotion) : Boolean(macLook.motion),
+    steerMidTurn: typeof data.steerMidTurn === "boolean" ? data.steerMidTurn : Boolean(macLook.steerMidTurn),
   };
   if (JSON.stringify(next) === JSON.stringify(macLook)) return;
   macLook = next;
@@ -1411,36 +1414,58 @@ async function uploadSelectedFiles(files) {
       note(WALLED_FILE, "error");
       continue;
     }
+    if (file.size === 0) {
+      note(`${file.name || "That file"} is empty.`, "error");
+      continue;
+    }
+    const localId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+    const entry = {
+      localId,
+      name: file.name || "attachment",
+      size: file.size,
+      image: isImage,
+      previewUrl: isImage ? URL.createObjectURL(file) : "",
+      id: "",
+      uploading: true,
+    };
+    const currentList = pendingFiles.get(key) || [];
+    currentList.push(entry);
+    pendingFiles.set(key, currentList);
+    updateComposerControls(true);
     let payload = file;
     if (isImage && chatPrefs().shrinkPhotos && file.type !== "image/gif") {
       payload = await shrinkImage(file);
     }
+    if (!(pendingFiles.get(key) || []).some((f) => f.localId === localId)) {
+      continue;
+    }
     if (payload.size === 0) {
+      removePendingFile(key, localId);
+      updateComposerControls(false);
       note(`${file.name || "That file"} is empty.`, "error");
       continue;
     }
     if (payload.size > MAX_FILE_BYTES) {
+      removePendingFile(key, localId);
+      updateComposerControls(false);
       note(`${file.name || "That file"} is over 5 MB.`, "error");
       continue;
     }
     if (totalBytes + payload.size > MAX_TOTAL_BYTES) {
+      removePendingFile(key, localId);
+      updateComposerControls(false);
       note("Attachments cannot exceed 10 MB per message.", "error");
       continue;
     }
     totalBytes += payload.size;
-    const localId = Date.now().toString(36) + Math.random().toString(36).slice(2);
-    const entry = {
-      localId,
-      name: payload.name || file.name || "attachment",
-      size: payload.size,
-      image: isImage,
-      previewUrl: isImage ? URL.createObjectURL(payload) : "",
-      id: "",
-      uploading: true,
-    };
-    list.push(entry);
-    pendingFiles.set(key, list);
-    updateComposerControls(true);
+    if (payload !== file) {
+      const oldPreview = entry.previewUrl;
+      entry.name = payload.name || entry.name;
+      entry.size = payload.size;
+      if (isImage) entry.previewUrl = URL.createObjectURL(payload);
+      if (oldPreview) URL.revokeObjectURL(oldPreview);
+      updateComposerControls(false);
+    }
     try {
       const headers = {
         "X-File-Name": encodeURIComponent(entry.name),
@@ -1460,8 +1485,9 @@ async function uploadSelectedFiles(files) {
       entry.image = Boolean(saved.image);
       entry.uploading = false;
     } catch (error) {
-      totalBytes -= file.size;
+      totalBytes -= payload.size;
       removePendingFile(key, localId);
+      updateComposerControls(false);
       if (error === 413) note(`${entry.name} is over 5 MB.`, "error");
       else if (error === 403) note(WALLED_FILE, "error");
       else if (error === 400) note(`${entry.name} is not a supported file type.`, "error");
@@ -2051,10 +2077,13 @@ async function api(path, body, method) {
 
 async function act(thread, action, body, key, refused) {
   if (sending.has(key)) return false;
+  const resetView = Boolean(current && thread === current);
   sending.add(key);
   updateComposerControls(false);
-  shown = current;
-  rev = "";
+  if (resetView) {
+    shown = current;
+    rev = "";
+  }
   let done = true;
   try {
     await api(`/api/threads/${thread}/${action}`, body);
@@ -2069,8 +2098,10 @@ async function act(thread, action, body, key, refused) {
   sending.delete(key);
   built.delete(key);
   updateComposerControls(false);
-  shown = current;
-  rev = "";
+  if (resetView && current === thread) {
+    shown = current;
+    rev = "";
+  }
   poll();
   return done;
 }
@@ -2117,11 +2148,6 @@ function rowBits(thread) {
     b.append(icon("branch"), el("span", "", thread.branch));
     bits.push(b);
   }
-  if (prefs.pr && thread.pr) {
-    const pr = el("span", "c-merged");
-    pr.append(icon("pr"), el("span", "", String(thread.pr)));
-    bits.push(pr);
-  }
   if (prefs.plan && thread.stepsTotal) {
     bits.push(el("span", "", `${thread.stepsDone || 0} of ${thread.stepsTotal}`));
   }
@@ -2153,12 +2179,18 @@ function runSwipeAction(thread, mode) {
       if (!res.ok) return note("Could not archive that thread.", "error");
       note("Archived thread", "good", async () => {
         note("");
-        const back = await authed(`/api/threads/${encodeURIComponent(thread.id)}/unarchive`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}",
-        });
-        if (back.ok) poll();
+        try {
+          const back = await authed(`/api/threads/${encodeURIComponent(thread.id)}/unarchive`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          });
+          if (back.status === 401) return signedOut();
+          if (!back.ok) return note("Could not undo archiving that thread.", "error");
+          poll();
+        } catch {
+          note("Could not undo archiving that thread.", "error");
+        }
       }, "Undo");
       noteClearTimer = setTimeout(() => note(""), 5000);
       poll();
@@ -2169,6 +2201,7 @@ function runSwipeAction(thread, mode) {
 function attachSwipe(node, thread) {
   const mode = rowPrefs().swipe;
   if (mode === "off" || thread.archived || thread.closed) return node;
+  if (mode === "archive" && (thread.parent || thread.captain)) return node;
   if (mode === "stop" && thread.status !== "Running" && thread.status !== "WaitingApproval") return node;
   const wrap = el("div", "swipe-wrap");
   const action = el("div", mode === "stop" ? "swipe-action is-stop" : "swipe-action", mode === "stop" ? "Stop" : "Archive");
@@ -2180,12 +2213,13 @@ function attachSwipe(node, thread) {
   let locked = false;
   let dx = 0;
   let swiped = false;
-  const stopDrag = () => {
+  const stopDrag = (e) => {
     if (!dragging) return;
     dragging = false;
     wrap.classList.remove("is-swiping");
-    if (dx <= -76) {
-      swiped = true;
+    const cancelled = e.type === "pointercancel";
+    if (locked) swiped = true;
+    if (!cancelled && dx <= -76) {
       node.style.transform = reducedMotion() ? "" : "translateX(-100%)";
       setTimeout(() => {
         node.style.transform = "";
@@ -2227,9 +2261,11 @@ function attachSwipe(node, thread) {
   node.addEventListener("pointercancel", stopDrag);
   node.addEventListener("click", (e) => {
     if (swiped) {
-      e.preventDefault();
-      e.stopImmediatePropagation();
       swiped = false;
+      if (e.detail !== 0) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
     }
   }, true);
   return wrap;
@@ -2377,6 +2413,7 @@ function showAgents(data) {
       for (const t of rows) {
         const prefs = rowPrefs();
         const meta = [names.get(t.project), prefs.model && (t.modelLabel || t.provider)];
+        if (t.stepsTotal && !prefs.plan) meta.push(`${t.stepsDone || 0}/${t.stepsTotal} steps`);
         if (t.queueCount) meta.push(`${t.queueCount} queued`);
         if (t.contextPercent) meta.push(`${t.contextPercent}% context`);
         card.append(
@@ -3043,6 +3080,7 @@ function settingsScreens() {
   const macReading = macScreenById("reading");
   const macPerms = macScreenById("permissions");
   const macProjects = macScreenById("projects");
+  const macRows = macScreenById("rows");
   const macStorage = macScreenById("storage");
   const macNotify = macScreenById("notifications");
   const macPhone = macScreenById("phone");
@@ -3066,11 +3104,11 @@ function settingsScreens() {
       custom: true,
     },
     {
-      id: "rows",
+      id: "phone-rows",
       title: "Thread rows",
       summary: sortLabel,
       editable: true,
-      searchTerms: "Model Branch Pull request Plan progress Row height Fit each Same height Sort by Recent Newest A to Z Status Swipe left Archive Stop Off",
+      searchTerms: "Model Branch Plan progress Row height Fit each Same height Sort by Recent Newest A to Z Status Swipe left Archive Stop Off",
       custom: true,
     },
     {
@@ -3095,7 +3133,7 @@ function settingsScreens() {
   ];
   if (macPhone) connections.push(macPhone);
 
-  const onThisMac = [macModel, macReading, macPerms, macProjects, macStorage, macNotify].filter(Boolean);
+  const onThisMac = [macModel, macReading, macPerms, macProjects, macRows, macStorage, macNotify].filter(Boolean);
   const bottom = [];
   if (macArchived) bottom.push(macArchived);
   bottom.push({
@@ -3103,7 +3141,7 @@ function settingsScreens() {
     title: "About",
     summary: version,
     editable: false,
-    searchTerms: "About Version Saved on this phone Copy diagnostics Sign out Data and privacy Open source licenses",
+    searchTerms: "About Version Reset phone settings Saved on this phone Copy diagnostics Sign out Data and privacy Open source licenses",
     custom: true,
   });
 
@@ -3264,12 +3302,13 @@ const SCREEN_ICONS = {
   phone: "phone",
   appearance: "palette",
   chat: "chat",
-  rows: "rows",
+  "phone-rows": "rows",
   "phone-notifications": "bell",
   defaults: "sliders",
   reading: "file",
   permissions: "shield",
   projects: "folder",
+  rows: "rows",
   storage: "disk",
   notifications: "bell",
   archived: "archive",
@@ -3553,9 +3592,9 @@ function renderChatScreen() {
 }
 
 const PREVIEW_ROWS = [
-  { art: "octopus", engine: "claude", title: "Cap retry backoff at 30s", project: "leo-code", model: "Opus 5.6", branch: "t3/retry-cap", status: "Working", tone: "c-agent", age: "4 m", pr: 142, plan: "3 of 5" },
-  { art: "turtle", engine: "codex", title: "Speed up the texture bake", project: "render-farm", model: "GPT-5.6", branch: "leo/bake", status: "Needs you", tone: "c-agent", age: "now", pr: 0, plan: "" },
-  { art: "bee", engine: "claude", title: "Compare two bench runs", project: "leo-bench", model: "Sonnet 5.6", branch: "main", status: "Finished", tone: "c-good", age: "22 m", pr: 88, plan: "4 of 4" },
+  { art: "octopus", engine: "claude", title: "Cap retry backoff at 30s", project: "leo-code", model: "Opus 5.6", branch: "t3/retry-cap", status: "Working", tone: "c-agent", age: "4 m", plan: "3 of 5" },
+  { art: "turtle", engine: "codex", title: "Speed up the texture bake", project: "render-farm", model: "GPT-5.6", branch: "leo/bake", status: "Needs you", tone: "c-agent", age: "now", plan: "" },
+  { art: "bee", engine: "claude", title: "Compare two bench runs", project: "leo-bench", model: "Sonnet 5.6", branch: "main", status: "Finished", tone: "c-good", age: "22 m", plan: "4 of 4" },
 ];
 
 function previewThreadRow(t, prefs) {
@@ -3575,11 +3614,6 @@ function previewThreadRow(t, prefs) {
     const b = el("span");
     b.append(icon("branch"), el("span", "", t.branch));
     bits.push(b);
-  }
-  if (prefs.pr && t.pr) {
-    const pr = el("span", "c-merged");
-    pr.append(icon("pr"), el("span", "", String(t.pr)));
-    bits.push(pr);
   }
   if (prefs.plan && t.plan) {
     bits.push(el("span", "", t.plan));
@@ -3612,7 +3646,6 @@ function renderThreadRowsScreen() {
   showCard.append(
     sToggleRow("Model", "", prefs.model, (on) => { setRows({ model: on }); updatePreview(); }, { icon: "cube" }),
     sToggleRow("Branch", "", prefs.branch, (on) => { setRows({ branch: on }); updatePreview(); }, { icon: "branch" }),
-    sToggleRow("Pull request", "", prefs.pr, (on) => { setRows({ pr: on }); updatePreview(); }, { icon: "pr" }),
     sToggleRow("Plan progress", "", prefs.plan, (on) => { setRows({ plan: on }); updatePreview(); }, { icon: "rows" }),
   );
   showBlock.append(showCard);
@@ -3705,15 +3738,59 @@ function renderProvidersScreen() {
   return [block];
 }
 
+async function signOutPhone() {
+  let pushFailed = false;
+  let endpoint = pushState.endpoint;
+  try {
+    const registration = await navigator.serviceWorker?.getRegistration();
+    const subscription = await registration?.pushManager?.getSubscription();
+    if (subscription) {
+      endpoint = endpoint || subscription.endpoint || "";
+      await subscription.unsubscribe();
+    }
+  } catch {
+    pushFailed = true;
+  }
+  if (endpoint) {
+    try {
+      await api("/api/push/unsubscribe", { endpoint });
+    } catch (error) {
+      if (error !== 401) pushFailed = true;
+    }
+  }
+  signedOut("manual");
+  if (pushFailed) {
+    note("Signed out, but could not turn off push notifications. Pair again on your Mac to clear them.", "error");
+  }
+}
+
 function openSignOutSheet() {
   const title = el("h2", "", "Sign out this phone?");
   const sub = el("p", "info-sheet-sub", "You will need a new pairing code from your Mac to get back in.");
-  const confirmBtn = button("Sign out", "s-btn is-killmain", () => {
-    closeInfoSheet(false);
-    signedOut();
-  });
   const keepBtn = button("Stay signed in", "s-btn", () => closeInfoSheet(true));
+  const confirmBtn = button("Sign out", "s-btn is-killmain", async () => {
+    confirmBtn.disabled = true;
+    keepBtn.disabled = true;
+    confirmBtn.textContent = "Signing out…";
+    await signOutPhone();
+  });
   openInfoSheet([title, sub, confirmBtn, keepBtn], "Sign out");
+}
+
+function openResetPhoneSheet(onDone) {
+  const title = el("h2", "", "Reset phone settings?");
+  const sub = el("p", "info-sheet-sub", "Clears look, chat and thread-row settings saved on this phone. You will stay signed in and your Mac stays as it is.");
+  const confirmBtn = button("Reset settings", "s-btn is-killmain", () => {
+    closeInfoSheet(false);
+    setLook(null);
+    setChat(null);
+    setRows(null);
+    onDone();
+    note("Cleared. Following your Mac again.", "good");
+    noteClearTimer = setTimeout(() => note(""), 2000);
+  });
+  const keepBtn = button("Cancel", "s-btn", () => closeInfoSheet(true));
+  openInfoSheet([title, sub, confirmBtn, keepBtn], "Reset phone settings");
 }
 
 function renderAboutScreen() {
@@ -3736,15 +3813,10 @@ function renderAboutScreen() {
   phoneBlock.append(sHeading("This phone"));
   const phoneCard = el("div", "s-group");
   const savedVal = el("span", "s-val", formatSavedSize(savedBytes()));
-  const savedRow = button("", "s-row", () => {
-    setLook(null);
-    setChat(null);
-    setRows(null);
+  const savedRow = button("", "s-row", () => openResetPhoneSheet(() => {
     savedVal.textContent = "0 B";
-    note("Cleared. Following your Mac again.", "good");
-    noteClearTimer = setTimeout(() => note(""), 2000);
-  });
-  savedRow.append(sIcon("disk"), sLabel("Saved on this phone", "Look, chat and row settings"), savedVal);
+  }));
+  savedRow.append(sIcon("disk"), sLabel("Reset phone settings", "Saved on this phone · look, chat and rows"), savedVal, chevron());
 
   const diagRow = button("", "s-row", async () => {
     const info = [
@@ -3829,7 +3901,10 @@ function paintSettings() {
   if (!settingsData || (view.name !== "settings" && view.name !== "setting")) return;
   if (view.name === "settings") {
     const top = searching ? "search" : "list";
-    const sig = "settings-home:" + top + ":" + query + ":" + editableOnly + ":" + look().theme + ":" + chatPrefs().run + ":" + rowPrefs().sort + ":" + notifyState() + ":" + (settingsData.version || "") + ":" + (settingsData.providers || []).length;
+    const summaries = settingsScreens()
+      .filter((g) => !g.hidden)
+      .flatMap((g) => g.screens.map((s) => `${s.id}=${s.summary || ""}`));
+    const sig = "settings-home:" + top + ":" + query + ":" + editableOnly + ":" + summaries.join("|");
     if (sig === shown) return;
     const focused = document.activeElement === searchField;
     const fresh = !shown;
@@ -3861,7 +3936,7 @@ function paintSettings() {
   const customRenderers = {
     appearance: renderAppearanceScreen,
     chat: renderChatScreen,
-    rows: renderThreadRowsScreen,
+    "phone-rows": renderThreadRowsScreen,
     providers: renderProvidersScreen,
     about: renderAboutScreen,
     privacy: renderPrivacyScreen,
@@ -3869,7 +3944,14 @@ function paintSettings() {
   };
 
   if (customRenderers[screen.id]) {
-    const sig = "custom:" + screen.id + ":" + (screen.id === "appearance" ? isDark() : "") + ":" + (screen.id === "providers" ? JSON.stringify(settingsData.providers || []) : "");
+    const extra = screen.id === "appearance"
+      ? `${isDark()}:${JSON.stringify(look())}`
+      : screen.id === "chat"
+        ? chatPrefs().run
+        : screen.id === "providers"
+          ? JSON.stringify(settingsData.providers || [])
+          : "";
+    const sig = "custom:" + screen.id + ":" + extra;
     if (sig === shown) return;
     const fresh = !shown;
     shown = sig;
@@ -4463,7 +4545,7 @@ async function poll() {
         updateComposerControls(false);
       }).catch(() => {});
     }
-    if ((at.name === "settings" || (at.name === "setting" && at.arg === "notifications")) && !pushState.publicKey) refreshPushState();
+    if ((at.name === "settings" || (at.name === "setting" && at.arg === "phone-notifications")) && !pushState.publicKey) refreshPushState();
     const data = await fetched(at);
     if (mine !== round) return;
     if (failures) note("");
@@ -4515,13 +4597,13 @@ function revokeAllMedia() {
   for (const key of [...pendingFiles.keys()]) clearAllPendingFiles(key);
 }
 
-function signedOut() {
+function signedOut(reason) {
   let saved = "";
   try {
     saved = localStorage.getItem("leo-token") || "";
   } catch {}
   pushState.busy = false;
-  if (saved && saved !== token) {
+  if (reason !== "manual" && saved && saved !== token) {
     token = saved;
     pushState.loaded = false;
     pushState.subscribed = false;
@@ -4542,9 +4624,10 @@ function signedOut() {
   closePicker(false);
   closeProjectSheet(false);
   revokeAllMedia();
-  content.replaceChildren(
-    pairCard("Phone signed out", "This link no longer works. On your Mac, choose Pair a phone, then scan the code or paste the link below."),
-  );
+  const body = reason === "manual"
+    ? "You signed out of this phone. On your Mac, choose Pair a phone to get back in, then scan the code or paste the link below."
+    : "This link no longer works. On your Mac, choose Pair a phone, then scan the code or paste the link below.";
+  content.replaceChildren(pairCard("Phone signed out", body));
   shown = "";
   activeThread = null;
   setComposerVisible(false);
@@ -4682,7 +4765,7 @@ function route() {
   updateComposerControls(false);
   if (token) {
     ensureSW();
-    if (!pushState.loaded || view.name === "settings" || (view.name === "setting" && view.arg === "notifications")) refreshPushState();
+    if (!pushState.loaded || view.name === "settings" || (view.name === "setting" && view.arg === "phone-notifications")) refreshPushState();
     poll();
   }
 }
@@ -4815,7 +4898,11 @@ for (const ev of ["pointerup", "pointercancel", "pointerleave"]) {
   sendBtn.addEventListener(ev, () => {
     clearTimeout(sendHoldTimer);
     sendBtn.classList.remove("is-alt-mode");
-    if (ev !== "pointerup") sendAltMode = "";
+    if (ev !== "pointerup" || sendBtn.disabled) {
+      const hadAlt = Boolean(sendAltMode);
+      sendAltMode = "";
+      if (hadAlt) note("");
+    }
   });
 }
 
@@ -4845,18 +4932,32 @@ pickerEffort.addEventListener("change", () => {
 });
 composer.addEventListener("submit", async (event) => {
   event.preventDefault();
+  const altMode = sendAltMode;
+  clearTimeout(sendHoldTimer);
+  sendAltMode = "";
+  sendBtn.classList.remove("is-alt-mode");
   const key = draftKey();
-  if (!key) return;
+  if (!key) {
+    if (altMode) note("");
+    return;
+  }
   const text = message.value.trim();
   const files = pendingFiles.get(key) || [];
-  if (files.some((f) => f.uploading)) return;
+  if (files.some((f) => f.uploading)) {
+    if (altMode) note("");
+    return;
+  }
   const sentLocalIds = new Set(files.map((f) => f.localId));
   const sentLabels = files.map((f) => (f.image ? "Image" : f.name));
   const attachments = files.map((f) => f.id).filter(Boolean);
-  if (!text && !attachments.length) return;
+  if (!text && !attachments.length) {
+    if (altMode) note("");
+    return;
+  }
   if (tooLong(text)) return note("That message is too long to send from here.", "error");
 
   if (view.name === "new") {
+    if (altMode) note("");
     const projectId = view.arg;
     const choice = defaultChoiceFor(projectId);
     if (!choice.provider) return note(OFF, "error");
@@ -4890,15 +4991,19 @@ composer.addEventListener("submit", async (event) => {
 
   const thread = current;
   const reqId = draftId(thread, text, attachments);
-  const sendMode = sendAltMode || chatPrefs().run;
-  const usedAlt = Boolean(sendAltMode);
-  sendAltMode = "";
-  sendBtn.classList.remove("is-alt-mode");
-  const body = { text, id: reqId, mode: sendMode };
+  const sendMode = altMode || chatPrefs().run;
+  const hasImages = files.some((f) => f.image);
+  const effectiveMode = sendMode === "steer" && hasImages ? "queue" : sendMode;
+  const body = { text, id: reqId, mode: effectiveMode };
   if (attachments.length) body.attachments = attachments;
-  if (usedAlt) {
-    note(sendMode === "steer" ? "Sent as Steer" : "Sent as Queue", "good");
-    noteClearTimer = setTimeout(() => note(""), 1800);
+  if (altMode) {
+    const msg = effectiveMode === "steer"
+      ? "Sent as Steer"
+      : sendMode === "steer" && hasImages
+        ? "Queued (messages with images cannot steer)"
+        : "Sent as Queue";
+    note(msg, "good");
+    noteClearTimer = setTimeout(() => note(""), 2200);
   }
   const savedDraftText = message.value;
   const outItem = {
