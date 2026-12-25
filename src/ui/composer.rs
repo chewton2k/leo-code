@@ -202,6 +202,20 @@ pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: boo
     job
 }
 
+fn ime_composing(ui: &Ui) -> bool {
+    let id = egui::Id::new("composer-ime");
+    let was = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let (now, composed) = ui.input(|input| {
+        input.events.iter().fold((was, false), |(now, composed), event| match event {
+            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => (!text.is_empty(), composed || !text.is_empty()),
+            egui::Event::Ime(egui::ImeEvent::Commit(_)) => (false, composed),
+            _ => (now, composed),
+        })
+    });
+    ui.data_mut(|d| d.insert_temp(id, now));
+    was || composed
+}
+
 fn skill_rows(list: &[skills::Skill], q: &str) -> Vec<Hit> {
     let mut v: Vec<(u8, &skills::Skill)> = list.iter().filter_map(|s| Some((skills::rank(&s.name, q)?, s))).collect();
     v.sort_by_key(|(r, s)| (*r, s.name.len()));
@@ -552,7 +566,13 @@ impl App {
                         self.splice(ui.ctx(), edit_id, m.start, m.end, &insert);
                     }
                 }
-                let queue_on_enter = busy
+                let (enter_sends, steer_mid_turn) = {
+                    let st = self.core.lock();
+                    (st.settings.send_on_enter, st.settings.steer_mid_turn)
+                };
+                let composing = ime_composing(ui);
+                let plain_enter_sends = (busy || enter_sends)
+                    && !composing
                     && ui.memory(|m| m.has_focus(edit_id))
                     && ui.input_mut(|input| {
                         let mut enter = false;
@@ -621,8 +641,12 @@ impl App {
                 self.dropped(ui, t, edit_id);
                 self.pasted(ui, t, edit_id);
                 shown = focused.then(|| self.menu(ui, &root, provider, edit_id)).flatten();
-                if queue_on_enter {
-                    self.send();
+                if plain_enter_sends {
+                    if busy && enter_sends && steer_mid_turn && !self.draft.trim_start().starts_with('/') {
+                        self.steer();
+                    } else {
+                        self.send();
+                    }
                 }
                 if t.is_none() {
                     self.second_row(ui);
@@ -634,9 +658,16 @@ impl App {
                     ui.set_min_height(32.0);
                     self.draft_tools(ui, t, edit_id, &mut preview);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.footer_actions(ui, t, stop_shortcut);
+                        let width_id = edit_id.with("controls-width");
+                        let known = ui.data(|d| d.get_temp::<f32>(width_id));
+                        let reserved = if stacked { 0.0 } else { known.map_or(f32::INFINITY, |width| width + 16.0) };
+                        self.footer_actions(ui, t, stop_shortcut, reserved);
                         if !stacked {
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.footer_controls(ui, t));
+                            let used = ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.footer_controls(ui, t)).response.rect.width();
+                            if known != Some(used) {
+                                ui.data_mut(|d| d.insert_temp(width_id, used));
+                                ui.ctx().request_repaint();
+                            }
                         }
                     });
                 });
@@ -770,24 +801,46 @@ impl App {
         ui.data_mut(|d| d.insert_temp(key, (step, chosen)));
     }
 
-    fn footer_actions(&mut self, ui: &mut Ui, t: Option<&Thread>, stop_shortcut: bool) {
+    fn footer_actions(&mut self, ui: &mut Ui, t: Option<&Thread>, stop_shortcut: bool, reserved: f32) {
         let has_images = has_images(self.draft_key());
         let has_draft = !self.draft.trim().is_empty() || has_images;
+        let (enter_sends, steer_mid_turn) = {
+            let st = self.core.lock();
+            (st.settings.send_on_enter, st.settings.steer_mid_turn)
+        };
+        let send_key = if enter_sends { "↵" } else { "⌘↵" };
+        let hint;
         if let Some(t) = t.filter(|t| t.busy()) {
             let stopping = t.status == Status::Stopping;
             let label = if stopping { "Stopping…" } else { "Stop" };
             let stop = icon_button(ui, icon::STOP, label, false, !stopping).on_hover_text("Stop").on_disabled_hover_text(label);
             self.stop_prompt(t, &stop, !stopping && stop_shortcut);
-            let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, has_draft)
-                .on_hover_text("Queue for after this turn")
-                .on_disabled_hover_text("Write a message to queue");
-            if queue.clicked() {
-                self.send();
-            }
-            if has_draft && !has_images && icon_button(ui, icon::LIGHTNING, "Send now", false, true).on_hover_text("Send now: delivered after the agent's current step").clicked() {
-                self.steer();
+            let steer_first = steer_mid_turn && !has_images;
+            if steer_first {
+                let now = icon_button(ui, icon::LIGHTNING, "Send now", true, has_draft)
+                    .on_hover_text("Send now: delivered after the agent's current step")
+                    .on_disabled_hover_text("Write a message to send");
+                if now.clicked() {
+                    self.steer();
+                }
+                if has_draft && icon_button(ui, icon::ARROW_UP, "Queue", false, true).on_hover_text("Queue for after this turn").clicked() {
+                    self.send();
+                }
+                hint = Some((send_key, "to send now"));
+            } else {
+                let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, has_draft)
+                    .on_hover_text("Queue for after this turn")
+                    .on_disabled_hover_text("Write a message to queue");
+                if queue.clicked() {
+                    self.send();
+                }
+                if has_draft && !has_images && icon_button(ui, icon::LIGHTNING, "Send now", false, true).on_hover_text("Send now: delivered after the agent's current step").clicked() {
+                    self.steer();
+                }
+                hint = Some(("↵", "to queue"));
             }
         } else if t.is_some_and(|t| !t.loaded) {
+            hint = None;
             icon_button(ui, icon::ARROW_UP, "Send", true, false).on_disabled_hover_text("Loading this thread…");
         } else {
             let pair = t.is_none() && self.second.is_some();
@@ -799,6 +852,16 @@ impl App {
                 .on_disabled_hover_text(why);
             if send.clicked() {
                 self.send();
+            }
+            hint = Some((send_key, "to send"));
+        }
+        if let Some((key, words)) = hint {
+            let room = ui.available_width() - reserved;
+            if room >= 44.0 {
+                if room >= 140.0 {
+                    ui.label(RichText::new(words).size(12.0).color(p().faint));
+                }
+                keycap(ui, key);
             }
         }
     }

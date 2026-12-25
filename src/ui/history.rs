@@ -822,7 +822,7 @@ mod tests {
             serde_json::from_value::<Thread>(value).unwrap()
         };
         let st = State {
-            projects: vec![Project { id: "p".into(), name: "leo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![] }],
+            projects: vec![Project { id: "p".into(), name: "leo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], muted: false }],
             threads: vec![
                 thread("old", "Idle", 10, serde_json::json!({ "final_text": "\n  Fixed the Login bug\nmore" })),
                 thread("shelved", "Idle", 30, serde_json::json!({ "archived": true })),
