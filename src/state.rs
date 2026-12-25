@@ -220,6 +220,56 @@ pub struct Project {
     pub scripts: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
+    #[serde(default, skip_serializing_if = "Overrides::is_empty")]
+    pub overrides: Overrides,
+}
+
+pub const BRANCH_PREFIX: &str = "leo/";
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Overrides {
+    pub model: Option<(Provider, String, String)>,
+    pub autonomous: Option<bool>,
+    pub worktree: Option<bool>,
+    #[serde(deserialize_with = "kept_branch_prefix")]
+    pub branch_prefix: Option<String>,
+}
+
+fn kept_branch_prefix<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(source)?.and_then(|raw| branch_prefix(&raw).ok().flatten()))
+}
+
+impl Overrides {
+    pub fn count(&self) -> usize {
+        [self.model.is_some(), self.autonomous.is_some(), self.worktree.is_some(), self.branch_prefix.is_some()]
+            .into_iter()
+            .filter(|set| *set)
+            .count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count() == 0
+    }
+}
+
+pub fn branch_prefix(raw: &str) -> Result<Option<String>, &'static str> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("A branch name cannot contain spaces");
+    }
+    if raw.contains(['~', '^', ':', '?', '*', '[', '\\']) || raw.contains("..") || raw.contains("@{") {
+        return Err("Branch names cannot contain ~ ^ : ? * [ \\ .. or @{");
+    }
+    let body = raw.strip_suffix('/').unwrap_or(raw);
+    if raw.starts_with(['/', '-'])
+        || body.split('/').any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+    {
+        return Err("Each part needs a name that does not start with . or end in .lock, and the prefix cannot start with / or -");
+    }
+    Ok(Some(format!("{body}/")).filter(|prefix| prefix != BRANCH_PREFIX))
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -743,6 +793,8 @@ pub struct State {
     pub procs: Vec<(u32, String)>,
     #[serde(default)]
     pub reclaimed_worktrees: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub worktree_branches: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub settings: Settings,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1031,7 +1083,35 @@ pub fn thread_dir(st: &State, t: &Thread) -> String {
 impl State {
     /// Workers that run freely never stop to ask; the person's own threads always may.
     pub fn may_ask(&self, thread: &str) -> bool {
-        !self.settings.autonomous || self.thread(thread).is_some_and(|t| t.parent.is_none())
+        self.thread(thread).is_some_and(|t| t.parent.is_none() || !self.autonomous(t))
+    }
+
+    pub fn autonomous(&self, t: &Thread) -> bool {
+        !t.walled && self.project(&t.project).is_some_and(|p| p.overrides.autonomous.unwrap_or(self.settings.autonomous))
+    }
+
+    pub fn auto_approves(&self, thread: &str) -> bool {
+        self.thread(thread).is_some_and(|t| t.status != Status::Stopping && self.autonomous(t))
+    }
+
+    pub fn model_override(&self, project: &str) -> Option<&(Provider, String, String)> {
+        self.project(project)?.overrides.model.as_ref().filter(|(provider, ..)| self.settings.prefs(*provider).enabled)
+    }
+
+    pub fn branch_prefix(&self, project: &str) -> &str {
+        self.project(project).and_then(|p| p.overrides.branch_prefix.as_deref()).unwrap_or(BRANCH_PREFIX)
+    }
+
+    pub fn branch_of(&self, worktree: &str) -> String {
+        let root = worktree.split_once("/.leo/worktrees/").map(|(repo, rest)| {
+            let name = rest.split('/').next().unwrap_or(rest);
+            (format!("{repo}/.leo/worktrees/{name}"), name)
+        });
+        let (path, name) = root.unwrap_or_else(|| {
+            let name = std::path::Path::new(worktree).file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            (worktree.to_string(), name)
+        });
+        self.worktree_branches.get(&path).cloned().unwrap_or_else(|| format!("{BRANCH_PREFIX}{name}"))
     }
 
     /// A thread's usage plus every worker below it.
@@ -1257,11 +1337,75 @@ mod tests {
     }
 
     #[test]
+    fn a_project_override_wins_an_unset_one_inherits_and_walled_threads_ignore_it() {
+        use super::{Overrides, Provider, State, Thread};
+        let thread = |id: &str, project: &str, parent: Option<&str>, walled: bool| -> Thread {
+            serde_json::from_value(serde_json::json!({"id": id, "project": project, "parent": parent, "walled": walled, "title": id, "provider": "claude", "model": "default", "status": "Idle"})).unwrap()
+        };
+        let project = |id: &str| serde_json::from_value(serde_json::json!({"id": id, "name": id, "path": "/tmp"})).unwrap();
+        let mut st = State { projects: vec![project("plain"), project("set")], ..Default::default() };
+        st.threads = vec![thread("plain", "plain", None, false), thread("set", "set", None, false), thread("worker", "set", Some("set"), false), thread("walled", "set", Some("set"), true)];
+        let runs = |st: &State, id: &str| st.autonomous(st.thread(id).unwrap());
+        assert_eq!((st.model_override("set"), st.branch_prefix("set")), (None, "leo/"));
+        for global in [true, false] {
+            st.settings.autonomous = global;
+            st.projects[1].overrides.autonomous = None;
+            assert!(["plain", "set", "worker"].iter().all(|id| runs(&st, id) == global));
+            assert!(!runs(&st, "walled") && st.may_ask("walled"), "a walled thread never runs freely");
+            st.projects[1].overrides.autonomous = Some(!global);
+            assert_eq!(["plain", "set", "worker", "walled"].map(|id| runs(&st, id)), [global, !global, !global, false]);
+        }
+        st.settings.autonomous = false;
+        st.projects[1].overrides.autonomous = Some(true);
+        assert!(!runs(&st, "walled"), "a project never loosens a walled thread");
+        assert!(!st.may_ask("worker") && st.may_ask("set") && st.may_ask("walled"));
+
+        st.settings.autonomous = true;
+        assert!(st.auto_approves("worker") && !st.auto_approves("walled") && !st.auto_approves("gone"));
+        st.threads[2].status = super::Status::Stopping;
+        assert!(!st.auto_approves("worker"));
+        st.threads[2].status = super::Status::Idle;
+        let removed = st.projects.pop().unwrap();
+        assert!(!st.auto_approves("worker") && !runs(&st, "set"), "a removed project approves nothing");
+        st.projects.push(removed);
+
+        let choice = (Provider::Codex, "gpt-w".to_string(), "low".to_string());
+        st.projects[1].overrides = Overrides { model: Some(choice.clone()), branch_prefix: Some("cs/".into()), ..Default::default() };
+        assert_eq!((st.model_override("set"), st.model_override("plain"), st.branch_prefix("set")), (Some(&choice), None, "cs/"));
+        assert_eq!(st.projects[1].overrides.count(), 2);
+        st.settings.codex.enabled = false;
+        assert_eq!(st.model_override("set"), None, "a provider that is off falls back to the global default");
+
+        st.worktree_branches.insert("/r/.leo/worktrees/fox".into(), "cs/fox".into());
+        assert_eq!(st.branch_of("/r/.leo/worktrees/fox"), "cs/fox");
+        assert_eq!(st.branch_of("/r/.leo/worktrees/owl"), "leo/owl");
+        let old: State = serde_json::from_value(serde_json::json!({"projects": [{"id": "p", "name": "p", "path": "/tmp"}], "threads": []})).unwrap();
+        assert!(old.projects[0].overrides.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("overrides"));
+        let edited = |prefix: &str| serde_json::from_value::<Overrides>(serde_json::json!({"branch_prefix": prefix})).unwrap().branch_prefix;
+        assert_eq!(["-x", "a b", "", "leo", "cs"].map(edited), [None, None, None, None, Some("cs/".to_string())]);
+    }
+
+    #[test]
+    fn branch_prefixes_get_a_slash_and_refuse_what_git_refuses() {
+        use super::branch_prefix;
+        assert_eq!(branch_prefix(""), Ok(None));
+        assert_eq!(branch_prefix("leo"), Ok(None));
+        for (typed, kept) in [("cs", "cs/"), ("cs/", "cs/"), ("team/cs", "team/cs/"), ("v1.2", "v1.2/")] {
+            assert_eq!(branch_prefix(typed), Ok(Some(kept.to_string())), "{typed}");
+        }
+        for bad in ["my branch", "a..b", "a~", "a^", "a:", "a?", "a*", "a[", "a\\b", "a\tb", "/a", "a//", "a//b", "-a", ".a", "a/.b", "a.lock", "a.lock/b", "a@{b", "/"] {
+            assert!(branch_prefix(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn workers_running_freely_never_stop_to_ask_but_your_own_threads_do() {
         let thread = |id: &str, parent: Option<&str>| {
             serde_json::from_value::<super::Thread>(serde_json::json!({"id": id, "project": "p", "title": id, "provider": "codex", "model": "default", "status": "Idle", "parent": parent})).unwrap()
         };
-        let mut st = super::State { threads: vec![thread("lead", None), thread("worker", Some("lead"))], ..Default::default() };
+        let project = serde_json::from_value(serde_json::json!({"id": "p", "name": "p", "path": "/tmp"})).unwrap();
+        let mut st = super::State { projects: vec![project], threads: vec![thread("lead", None), thread("worker", Some("lead"))], ..Default::default() };
         st.settings.autonomous = true;
         assert!(st.may_ask("lead") && !st.may_ask("worker") && !st.may_ask("gone"));
         st.settings.autonomous = false;

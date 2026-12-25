@@ -819,15 +819,28 @@ fn exclude_worktrees(path: &Path) -> std::io::Result<()> {
     file.write_all(if old.is_empty() || old.ends_with(b"\n") { b".leo/\n" } else { b"\n.leo/\n" })
 }
 
-/// A new worktree on branch `leo/<name>` under `<repo>/.leo/worktrees/`; returns (path, branch).
-pub fn add_worktree(repo: &str, name: &str) -> Result<(String, String), String> {
+/// A new worktree on branch `<prefix><name>` under `<repo>/.leo/worktrees/`; returns (path, branch).
+pub fn add_worktree(repo: &str, name: &str, prefix: &str) -> Result<(String, String), String> {
     // Keep `.leo/` out of status without touching the tracked .gitignore.
     let exclude = git(repo, &["rev-parse", "--git-path", "info/exclude"]).map(|p| std::path::Path::new(repo).join(p.trim()))?;
     exclude_worktrees(&exclude).map_err(|e| format!("could not update .git/info/exclude: {e}"))?;
     let path = format!("{}/.leo/worktrees/{name}", repo.trim_end_matches('/'));
-    let branch = format!("leo/{name}");
+    let branch = format!("{prefix}{name}");
     git(repo, &["worktree", "add", "-b", &branch, "--", &path])?;
+    if prefix != crate::state::BRANCH_PREFIX
+        && let Err(error) = record_branch(repo, &path, &branch)
+    {
+        let _ = remove_worktree(repo, &path);
+        let _ = git(repo, &["branch", "-d", "--", &branch]);
+        return Err(error);
+    }
     Ok((path, branch))
+}
+
+const BRANCH: &str = "leo-branch";
+
+fn record_branch(repo: &str, path: &str, branch: &str) -> Result<(), String> {
+    std::fs::write(worktree_git_dir(repo, path)?.join(BRANCH), branch).map_err(|e| format!("could not record the branch: {e}"))
 }
 
 /// Holds, inside a worktree's Git folder, the setup command it was last set up with.
@@ -923,7 +936,11 @@ pub fn remove_worktree(repo: &str, path: &str) -> Result<(), String> {
 
 pub(crate) fn managed_worktree(repo: &str, path: &str) -> Option<String> {
     let branch = managed_branch(repo, path)?;
-    std::fs::symlink_metadata(path).ok()?.is_dir().then_some(branch)
+    if !std::fs::symlink_metadata(path).ok()?.is_dir() {
+        return None;
+    }
+    let recorded = worktree_git_dir(repo, path).ok().and_then(|dir| std::fs::read_to_string(dir.join(BRANCH)).ok());
+    Some(recorded.filter(|name| !name.trim().is_empty()).unwrap_or(branch))
 }
 
 fn managed_branch(repo: &str, path: &str) -> Option<String> {
@@ -961,8 +978,8 @@ pub(crate) fn remove_clean_worktree(repo: &str, path: &str, head: &str) -> Resul
     Ok(())
 }
 
-pub(crate) fn restore_worktree(repo: &str, path: &str, head: &str) -> Result<(), String> {
-    let branch = managed_branch(repo, path).ok_or("Invalid worktree path")?;
+pub(crate) fn restore_worktree(repo: &str, path: &str, head: &str, branch: &str) -> Result<(), String> {
+    let default = managed_branch(repo, path).ok_or("Invalid worktree path")?;
     if head.len() < 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid worktree commit".into());
     }
@@ -971,10 +988,11 @@ pub(crate) fn restore_worktree(repo: &str, path: &str, head: &str) -> Result<(),
         if oid.trim_end() != head {
             return Err(format!("{branch} changed since its worktree was cleaned up"));
         }
-        git(repo, &["worktree", "add", "--", path, &branch]).map(drop)
+        git(repo, &["worktree", "add", "--", path, branch])?;
     } else {
-        git(repo, &["worktree", "add", "-b", &branch, "--", path, head]).map(drop)
+        git(repo, &["worktree", "add", "-b", branch, "--", path, head])?;
     }
+    if branch == default { Ok(()) } else { record_branch(repo, path, branch) }
 }
 
 pub(crate) fn remove_undo_refs(repo: &str, thread: &str) -> Result<(), String> {
@@ -2294,6 +2312,44 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_branch_prefix_is_still_cleaned_up_and_restored() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let root = dir.to_str().unwrap();
+        initial_commit(root);
+        let (tree, branch) = add_worktree(root, "fox-1", "cs/").unwrap();
+        assert_eq!(branch, "cs/fox-1");
+        assert_eq!(managed_worktree(root, &tree).as_deref(), Some("cs/fox-1"));
+        let head = clean_worktree_head(root, &tree).unwrap();
+        remove_clean_worktree(root, &tree, &head).unwrap();
+        assert!(!Path::new(&tree).exists() && git(root, &["rev-parse", "--verify", "refs/heads/cs/fox-1"]).is_err());
+        restore_worktree(root, &tree, &head, "cs/fox-1").unwrap();
+        assert_eq!(managed_worktree(root, &tree).as_deref(), Some("cs/fox-1"));
+        assert_eq!(clean_worktree_head(root, &tree), Some(head));
+    }
+
+    #[test]
+    fn a_branch_that_cannot_be_recorded_leaves_no_worktree_and_an_empty_record_is_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let root = dir.to_str().unwrap();
+        initial_commit(root);
+        let (tree, _) = add_worktree(root, "owl-1", "leo/").unwrap();
+        std::fs::write(worktree_git_dir(root, &tree).unwrap().join(BRANCH), "").unwrap();
+        assert_eq!(managed_worktree(root, &tree).as_deref(), Some("leo/owl-1"));
+
+        let hook = dir.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nmkdir \"$(git rev-parse --git-dir)/leo-branch\"\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(root, &["config", "--local", "core.hooksPath", hook.parent().unwrap().to_str().unwrap()]).unwrap();
+        assert!(add_worktree(root, "fox-1", "cs/").unwrap_err().contains("could not record the branch"));
+        assert!(!dir.join(".leo/worktrees/fox-1").exists());
+        assert!(git(root, &["rev-parse", "--verify", "refs/heads/cs/fox-1"]).is_err());
+    }
+
+    #[test]
     fn a_saved_attempt_shows_its_work_and_can_be_removed_and_restored() {
         let temp = TestDir::new();
         let dir = repo(&temp);
@@ -2301,7 +2357,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
         git(root, &["add", "a.txt"]).unwrap();
         git(root, &["commit", "-qm", "init"]).unwrap();
-        let (tree, _) = add_worktree(root, "fox-1").unwrap();
+        let (tree, _) = add_worktree(root, "fox-1", "leo/").unwrap();
         std::fs::write(Path::new(&tree).join("a.txt"), "two\n").unwrap();
         git(&tree, &["commit", "-qam", "agent"]).unwrap();
         std::fs::write(Path::new(&tree).join("new.txt"), "added\n").unwrap();
@@ -2325,12 +2381,12 @@ mod tests {
         let head = commit_worktree(root, &tree).unwrap();
         remove_saved_worktree(root, &tree).unwrap();
         assert!(!Path::new(&tree).exists());
-        restore_worktree(root, &tree, &head).unwrap();
+        restore_worktree(root, &tree, &head, "leo/fox-1").unwrap();
         assert_eq!(std::fs::read_to_string(Path::new(&tree).join("new.txt")).unwrap(), "added\n");
 
         std::fs::remove_dir_all(dir.join(".git/worktrees/fox-1")).unwrap();
         assert!(remove_saved_worktree(root, &tree).unwrap_err().contains("fox-1-leftover"));
-        restore_worktree(root, &tree, &head).unwrap();
+        restore_worktree(root, &tree, &head, "leo/fox-1").unwrap();
 
         std::fs::create_dir(Path::new(&tree).join("nested")).unwrap();
         git(Path::new(&tree).join("nested").to_str().unwrap(), &["init", "-q", "--template="]).unwrap();
@@ -2357,7 +2413,7 @@ mod tests {
         write("local/dev.json", "{}");
         write("node_modules/pkg/.env", "dependency");
 
-        let (tree, _) = add_worktree(root, "fox-1").unwrap();
+        let (tree, _) = add_worktree(root, "fox-1", "leo/").unwrap();
         let read = |tree: &str, name: &str| std::fs::read_to_string(Path::new(tree).join(name)).ok();
         std::fs::write(Path::new(&tree).join(".env"), "kept").unwrap();
         copy_ignored(root, &tree).unwrap();
@@ -2368,7 +2424,7 @@ mod tests {
         assert_eq!(worktree_counts(root, &tree), Ok((0, 0)));
 
         write(".worktreeinclude", "local/\napp/main.txt\n");
-        let (listed, _) = add_worktree(root, "owl-2").unwrap();
+        let (listed, _) = add_worktree(root, "owl-2", "leo/").unwrap();
         copy_ignored(root, &listed).unwrap();
         assert_eq!(read(&listed, "local/dev.json").as_deref(), Some("{}"));
         assert_eq!(read(&listed, ".env"), None);
@@ -2381,7 +2437,7 @@ mod tests {
         write("app/.worktreeinclude", "/cfg/\n");
         write("app/cfg/dev.json", "sub");
         let app = dir.join("app");
-        let (sub, _) = add_worktree(app.to_str().unwrap(), "elk-3").unwrap();
+        let (sub, _) = add_worktree(app.to_str().unwrap(), "elk-3", "leo/").unwrap();
         copy_ignored(app.to_str().unwrap(), &sub).unwrap();
         assert_eq!(read(&sub, "app/cfg/dev.json").as_deref(), Some("sub"));
         assert!(clean_worktree_head(app.to_str().unwrap(), &sub).is_some());
@@ -2398,7 +2454,7 @@ mod tests {
         write(root, "a.txt", &lines("one", "five"));
         git(root, &["add", "a.txt"]).unwrap();
         git(root, &["commit", "-qm", "init"]).unwrap();
-        let (tree, _) = add_worktree(root, "fox-1").unwrap();
+        let (tree, _) = add_worktree(root, "fox-1", "leo/").unwrap();
 
         write(&tree, "a.txt", &lines("one", "agent"));
         write(&tree, "new.txt", "added\n");
@@ -2442,7 +2498,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
         git(root, &["add", ".gitignore", "a.txt"]).unwrap();
         git(root, &["commit", "-qm", "init"]).unwrap();
-        let (tree, _) = add_worktree(root, "fox-1").unwrap();
+        let (tree, _) = add_worktree(root, "fox-1", "leo/").unwrap();
         std::fs::write(Path::new(&tree).join("secret"), "agent\n").unwrap();
         std::fs::write(Path::new(&tree).join("a.txt"), "two\n").unwrap();
         git(&tree, &["add", "-f", "secret"]).unwrap();
@@ -2469,7 +2525,7 @@ mod tests {
         std::fs::write(dir.join("z.txt"), "one\n").unwrap();
         git(root, &["add", ".gitignore", "a.txt", "z.txt"]).unwrap();
         git(root, &["commit", "-qm", "init"]).unwrap();
-        let (tree, _) = add_worktree(root, "fox-1").unwrap();
+        let (tree, _) = add_worktree(root, "fox-1", "leo/").unwrap();
         std::fs::create_dir(Path::new(&tree).join("foo")).unwrap();
         for name in ["a.txt", "z.txt", "foo/bar"] {
             std::fs::write(Path::new(&tree).join(name), "two\n").unwrap();
@@ -2811,17 +2867,17 @@ mod tests {
         let exclude = dir.join(".git/info/exclude");
         std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
         std::fs::write(&exclude, b"# \xff\nlocal.log").unwrap();
-        let (path, branch) = add_worktree(d, "fox-1").unwrap();
+        let (path, branch) = add_worktree(d, "fox-1", "leo/").unwrap();
         assert_eq!(branch, "leo/fox-1");
         assert!(std::path::Path::new(&path).join(".git").exists());
         std::fs::write(std::path::Path::new(&path).join("w.txt"), "x").unwrap();
         assert!(changes(d).unwrap().is_empty(), ".leo/ must not show in status");
-        add_worktree(d, "fox-2").unwrap();
+        add_worktree(d, "fox-2", "leo/").unwrap();
         assert_eq!(std::fs::read(&exclude).unwrap(), b"# \xff\nlocal.log\n.leo/\n");
-        assert!(add_worktree(d, "fox-1").is_err(), "branch already exists");
+        assert!(add_worktree(d, "fox-1", "leo/").is_err(), "branch already exists");
         remove_worktree(d, &path).unwrap();
         assert!(!std::path::Path::new(&path).exists());
-        assert!(add_worktree(dir.join("missing").to_str().unwrap(), "x").is_err());
+        assert!(add_worktree(dir.join("missing").to_str().unwrap(), "x", "leo/").is_err());
     }
 
     #[test]
@@ -2830,7 +2886,7 @@ mod tests {
         let dir = repo(&temp);
         let d = dir.to_str().unwrap();
         initial_commit(d);
-        let (path, _) = add_worktree(d, "fox-1").unwrap();
+        let (path, _) = add_worktree(d, "fox-1", "leo/").unwrap();
         assert_eq!(worktree_state(d, &path), Ok((false, 0)));
         std::fs::write(std::path::Path::new(&path).join("w.txt"), "x").unwrap();
         assert_eq!(worktree_counts(d, &path), Ok((1, 0)));
