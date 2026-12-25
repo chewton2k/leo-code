@@ -1343,9 +1343,7 @@ pub const NAMES: &[&str] = &[
 ];
 
 fn is_open(st: &State, t: &Thread) -> bool {
-    !t.archived
-        && !st.project(&t.project).is_some_and(|p| p.archived)
-        && !matches!(t.status, Status::Failed | Status::Cancelled)
+    !t.archived && !st.project(&t.project).is_some_and(|p| p.archived)
 }
 
 pub fn pick_name(st: &State, project: &str) -> String {
@@ -1630,15 +1628,15 @@ mod tests {
             overrides: Default::default(),
         };
         let mut st = State { projects: vec![project("a", false), project("b", false), project("closed", true)], ..Default::default() };
-        st.threads.push(stub_thread("1", "a", NAMES[0].into(), Status::Failed, false));
-        st.threads.push(stub_thread("2", "a", NAMES[1].into(), Status::Cancelled, false));
-        st.threads.push(stub_thread("3", "a", NAMES[2].into(), Status::Idle, true));
-        st.threads.push(stub_thread("4", "closed", NAMES[3].into(), Status::Idle, false));
+        st.threads.push(stub_thread("1", "a", NAMES[0].into(), Status::Idle, true));
+        st.threads.push(stub_thread("2", "closed", NAMES[1].into(), Status::Idle, false));
+        st.threads.push(stub_thread("3", "a", NAMES[2].into(), Status::Failed, false));
         assert_eq!(pick_name(&st, "b"), NAMES[0]);
         assert_eq!(pick_name(&st, "a"), format!("{} 2", NAMES[0]));
-        st.threads.push(stub_thread("5", "b", NAMES[0].into(), Status::Idle, false));
+        st.threads.push(stub_thread("4", "b", NAMES[0].into(), Status::Idle, false));
         assert_eq!(pick_name(&st, "b"), NAMES[1]);
-        assert_eq!(pick_name(&st, "a"), format!("{} 2", NAMES[1]));
+        st.threads.push(stub_thread("5", "a", NAMES[1].into(), Status::Cancelled, false));
+        assert_eq!(pick_name(&st, "b"), NAMES[3]);
     }
 
     #[test]
