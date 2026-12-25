@@ -2426,7 +2426,8 @@ impl Core {
             if let Some(side) = st.side_chat(source) {
                 return Some(side.id.clone());
             }
-            (t.title.clone(), side_chat_defaults(&st.settings, t.walled))
+            let project_model = st.model_override(&t.project).filter(|(provider, ..)| !(t.walled && *provider == Provider::Agy));
+            (t.title.clone(), project_model.cloned().unwrap_or_else(|| side_chat_defaults(&st.settings, t.walled)))
         };
         self.branch(source, None, |st| st.side_chat(source).map(|t| t.id.clone()), |t| {
             let carried = t.inherited.clone().unwrap_or_default();
@@ -6557,6 +6558,12 @@ pub(crate) mod tests {
         let s = st.side_chat(&id).unwrap();
         assert_eq!(s.id, side);
         assert_eq!((s.project.as_str(), s.cwd.clone()), (project.as_str(), cwd));
+        drop(st);
+        let model = Some((Provider::Claude, "claude-haiku-5-5".to_string(), "low".to_string()));
+        reloaded.set_project_overrides(&project, Overrides { model, ..Default::default() });
+        reloaded.trash_side_chat(&id);
+        let side = reloaded.open_side_chat(&id).unwrap();
+        assert_eq!(reloaded.lock().thread(&side).unwrap().model, "claude-haiku-5-5");
     }
 
     #[test]
