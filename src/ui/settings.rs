@@ -4,7 +4,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const SETTINGS_TABS: [(&str, &str, &str, &str); 8] = [
+const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
     (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch"),
     (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
@@ -13,14 +13,16 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 8] = [
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky reduce motion color zoom scale transcript font size chat width reading"),
     (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone remove project model effort approvals permissions worktree local branch prefix override"),
     (icon::DEVICE_MOBILE, "Phone", "tab-phone", "tailscale remote access phone pairing link token connect built-in sign in"),
+    (icon::CALENDAR_BLANK, "Scheduled tasks", "tab-schedules", "schedules recurring automation cron repeat daily weekly hourly interval once later missed"),
 ];
 
-const SETTINGS_NAV: [(&str, &[usize]); 4] = [("", &[0, 5]), ("Agents", &[1, 2]), ("Code", &[6]), ("Leo Code", &[3, 7, 4])];
+const SETTINGS_NAV: [(&str, &[usize]); 4] = [("", &[0, 5]), ("Agents", &[1, 2, SCHEDULES_TAB]), ("Code", &[6]), ("Leo Code", &[3, 7, 4])];
 
 const AGENTS_TAB: usize = 2;
 const PHONE_TAB: usize = 7;
 pub(super) const SHORTCUTS_TAB: usize = 3;
 const PROJECTS_TAB: usize = 6;
+const SCHEDULES_TAB: usize = 8;
 const RENAMED: &str = "renamed-profile";
 const SELECTED_PROJECT: &str = "settings-project";
 const SETUP_DRAFT: &str = "settings-project-setup";
@@ -181,8 +183,8 @@ static MACOS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 const CLI_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn run_text(program: &str, args: &[&str]) -> String {
-    let out = std::process::Command::new(program).args(args).output().ok();
-    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+    let out = crate::env::run_capped(Command::new(program).args(args), CLI_TIMEOUT, 1 << 16).ok();
+    out.map(|(_, stdout, _)| String::from_utf8_lossy(&stdout).trim().to_string()).unwrap_or_default()
 }
 
 impl Diag {
@@ -1305,6 +1307,12 @@ impl App {
         self.show_settings = true;
     }
 
+    pub(super) fn open_schedules(&mut self) {
+        self.settings_search.clear();
+        self.settings_tab = SCHEDULES_TAB;
+        self.show_settings = true;
+    }
+
     fn shortcuts_page(&mut self, ui: &mut Ui) {
         let id = egui::Id::new("settings-shortcut-search");
         let mut query = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
@@ -1397,6 +1405,7 @@ impl App {
         {
             self.settings_tab = first;
         }
+        let attention = schedules::attention(&self.core.lock());
         for (group, tabs) in SETTINGS_NAV {
             if !tabs.iter().any(|i| shown.contains(i)) {
                 continue;
@@ -1412,6 +1421,9 @@ impl App {
                 let r = row(ui, name, on, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(glyph).color(if on { p().text } else { p().faint })));
                     ui.label(RichText::new(name).color(if on { p().text } else { p().muted }));
+                    if i == SCHEDULES_TAB {
+                        schedules::badge(ui, attention);
+                    }
                 });
                 self.hot.insert(hot, r.rect);
                 if r.clicked() {
@@ -1446,13 +1458,14 @@ impl App {
         let screen = ctx.content_rect().size();
         let size = egui::vec2((screen.x - 48.0).min(1080.0), (screen.y - 64.0).min(760.0));
         let frame = Frame::new().fill(p().page).stroke(Stroke::new(1.0, p().line)).shadow(lift()).corner_radius(16);
-        let close = open && self.keys.consume(ctx, Action::Settings);
+        let on_top = open && ctx.memory(|m| m.top_modal_layer()).is_none_or(|top| top.id == layer);
+        let close = on_top && self.keys.consume(ctx, Action::Settings);
         let modal = fading_modal(ctx, layer, frame, shown, open, |ui| {
-            if !self.settings_search.is_empty() && open && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            if !self.settings_search.is_empty() && on_top && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
                 self.settings_search.clear();
             } else if ui.data(|d| d.get_temp::<String>(egui::Id::new(RESET_CONFIRM))).is_some() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
                 ui.data_mut(|d| d.remove::<String>(egui::Id::new(RESET_CONFIRM)));
-            } else if open && self.escape_text_edit.is_some() {
+            } else if on_top && self.escape_text_edit.is_some() {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
             }
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -1485,6 +1498,8 @@ impl App {
         }
         if !self.show_settings {
             ctx.request_repaint();
+        } else if self.settings_tab == SCHEDULES_TAB {
+            self.schedule_windows(ctx);
         }
     }
 
@@ -1959,6 +1974,7 @@ impl App {
 
                         }
                         1 => self.providers_page(ui),
+                        SCHEDULES_TAB => self.schedules_page(ui),
                         AGENTS_TAB => {
                 let mut next = self.core.lock().settings.clone();
                 section(ui, "Permissions", |ui| {

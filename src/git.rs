@@ -859,14 +859,40 @@ fn exclude_worktrees(path: &Path) -> std::io::Result<()> {
     file.write_all(if old.is_empty() || old.ends_with(b"\n") { b".leo/\n" } else { b"\n.leo/\n" })
 }
 
+pub fn branches(cwd: &str) -> Option<Vec<String>> {
+    let listing = git_timed(cwd, &["for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads", "refs/remotes"], READ_TIMEOUT).unwrap_or_default();
+    if listing.is_empty()
+        && let Err(why) = git_timed(cwd, &["rev-parse", "--verify", "-q", "HEAD"], READ_TIMEOUT)
+        && (why.is_empty() || why.contains("not a git repository"))
+    {
+        return None;
+    }
+    let (local, remote): (Vec<&str>, Vec<&str>) = listing.lines().partition(|name| name.starts_with("refs/heads/"));
+    let local = local.into_iter().filter_map(|name| name.strip_prefix("refs/heads/")).filter(|name| !name.starts_with(crate::state::BRANCH_PREFIX));
+    let remote = remote.into_iter().filter_map(|name| name.strip_prefix("refs/remotes/")).filter(|name| !name.ends_with("/HEAD"));
+    Some(local.chain(remote).map(str::to_string).collect())
+}
+
 /// A new worktree on branch `<prefix><name>` under `<repo>/.leo/worktrees/`; returns (path, branch).
+#[cfg(test)]
 pub fn add_worktree(repo: &str, name: &str, prefix: &str) -> Result<(String, String), String> {
+    add_worktree_from(repo, name, prefix, None)
+}
+
+pub fn add_worktree_from(repo: &str, name: &str, prefix: &str, base: Option<&str>) -> Result<(String, String), String> {
+    if base.is_some_and(|base| base.starts_with(FORK_BRANCH)) {
+        return Err("A fork's branch cannot be the starting point, because nothing would guard it. Open the pull request instead.".into());
+    }
     // Keep `.leo/` out of status without touching the tracked .gitignore.
     let exclude = git(repo, &["rev-parse", "--git-path", "info/exclude"]).map(|p| std::path::Path::new(repo).join(p.trim()))?;
     exclude_worktrees(&exclude).map_err(|e| format!("could not update .git/info/exclude: {e}"))?;
     let path = format!("{}/.leo/worktrees/{name}", repo.trim_end_matches('/'));
     let branch = format!("{prefix}{name}");
-    git(repo, &["worktree", "add", "-b", &branch, "--", &path])?;
+    let mut args = vec!["worktree", "add", "-b", &branch];
+    args.extend(base.map(|_| "--no-track"));
+    args.extend(["--", &path]);
+    args.extend(base);
+    git(repo, &args)?;
     if prefix != crate::state::BRANCH_PREFIX
         && let Err(error) = record_branch(repo, &path, &branch)
     {
@@ -2194,6 +2220,7 @@ pub(crate) mod pull_worktree_tests {
         remove_worktree(&repo, &path).unwrap();
         restore_worktree(&repo, &path, &fix, "leo/pr-42").unwrap();
         assert!(!dir.0.join("hooked").exists(), "a pull request's own hook ran when its worktree came back");
+        assert!(add_worktree_from(&repo, "on-fork", "leo/", Some("leo/pr-42")).unwrap_err().contains("guard"));
         assert_eq!(run(&repo, &["config", "branch.leo/pr-42.merge"]), "refs/pull/42/head");
         assert!(add_pull_worktree(&repo, "pr-43", &from("fix/uploads", true)).is_err(), "a fork's branch always carries leo's own name");
         std::fs::create_dir_all(at("notorbit")).unwrap();

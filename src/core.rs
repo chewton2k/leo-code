@@ -2024,9 +2024,9 @@ impl Core {
         })
     }
 
-    pub(crate) fn add_worktree(&self, project: &str, repo: &str, name: &str) -> Result<(String, String), String> {
+    pub(crate) fn add_worktree(&self, project: &str, repo: &str, name: &str, base: Option<&str>) -> Result<(String, String), String> {
         let prefix = self.lock().branch_prefix(project).to_string();
-        let (path, branch) = crate::git::add_worktree(repo, name, &prefix)?;
+        let (path, branch) = crate::git::add_worktree_from(repo, name, &prefix, base)?;
         if prefix != BRANCH_PREFIX || self.lock().worktree_branches.contains_key(&path) {
             self.update(|st| {
                 if prefix == BRANCH_PREFIX {
@@ -2044,7 +2044,7 @@ impl Core {
         let spare = &thread[..thread.len().min(4)];
         let Some(number) = from.pull else {
             let prefix = self.lock().branch_prefix(project).to_string();
-            return self.add_worktree(project, repo, &crate::git::free_name(repo, &from.name, &prefix, spare));
+            return self.add_worktree(project, repo, &crate::git::free_name(repo, &from.name, &prefix, spare), None);
         };
         let (path, branch) = crate::git::add_pull_worktree(repo, &crate::git::free_name(repo, &format!("pr-{number}"), "", spare), from)?;
         self.update(|st| {
@@ -2055,7 +2055,7 @@ impl Core {
     }
 
     fn prepare_worktree(&self, thread: &str, turn: u64) -> bool {
-        let (project, repo, name, from) = {
+        let (project, repo, name, from, base) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.turn == turn && t.status == Status::Running) else { return false };
             if !t.worktree_pending {
@@ -2063,11 +2063,11 @@ impl Core {
             }
             let Some(project) = st.project(&t.project) else { return false };
             let name = worktree_name(&t.name, thread);
-            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") }, t.harness.from.clone())
+            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") }, t.harness.from.clone(), t.worktree_base.clone())
         };
         let added = match &from {
             Some(from) => self.add_worktree_from(&project, &repo, thread, from),
-            None => self.add_worktree(&project, &repo, &name),
+            None => self.add_worktree(&project, &repo, &name, base.as_deref()),
         };
         let (path, branch) = match added {
             Ok(pair) => pair,
@@ -2090,7 +2090,7 @@ impl Core {
             let _ = crate::git::remove_worktree(&repo, &path);
             // A pull request's branch may have been here before and hold commits.
             if from.is_none_or(|from| from.pull.is_none()) {
-                let _ = Command::new("git").args(["-C", &repo, "branch", "-D", "--", &branch]).output();
+                let _ = crate::git::git_timed(&repo, &["branch", "-D", "--", &branch], crate::git::READ_TIMEOUT);
             }
         }
         attached
@@ -3013,11 +3013,17 @@ impl Core {
         if let Some((how, rule)) = logged {
             self.log_event("approval", thread, json!({"how": how, "rule": rule}));
         }
-        let applied = target.is_some();
-        if let Some(target) = target {
-            self.send_answer(thread, target, asked, allow, server);
+        let Some(target) = target else { return false };
+        let delivered = self.send_answer(thread, target, asked, allow, server);
+        if !delivered {
+            self.edit(thread, |t| {
+                if let Some(Item { kind: Kind::Approval { answer, .. }, .. }) = t.item_mut(item) {
+                    *answer = Some(false);
+                }
+                t.items.push(Item::new(Kind::Notice, "Approval expired"));
+            });
         }
-        applied
+        delivered
     }
 
     /// Save one thread's transcript and the metadata now, so a crash mid-turn loses little.
@@ -3204,6 +3210,7 @@ fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model:
         effort: None,
         cwd: None,
         worktree_pending: false,
+        worktree_base: None,
         tier: None,
         status: Status::Idle,
         session: None,
@@ -3792,30 +3799,39 @@ pub fn kill_group(pid: u32) {
     });
 }
 
-/// Signal the group, wait briefly for the leader to exit while it still reserves its pid,
-/// escalate to SIGKILL only if needed, then reap.
+/// Signal the group, wait briefly for the leader and then its children to exit while the unreaped
+/// leader still reserves its pid, escalate to SIGKILL only if needed, then reap.
 pub fn kill_group_and_wait(child: &mut Child) -> Option<i32> {
     let pid = child.id();
     if pid > 1 && pid <= i32::MAX as u32 {
         unsafe {
             libc::kill(-(pid as i32), libc::SIGTERM);
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.code(),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-                Ok(None) => {
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGKILL);
-                    }
-                    break;
-                }
-                Err(_) => break,
+        let mut deadline = Instant::now() + Duration::from_secs(5);
+        let mut left = false;
+        while let Some(exited) = exited_unreaped(pid) {
+            if exited && !left {
+                (left, deadline) = (true, deadline.min(Instant::now() + Duration::from_secs(1)));
             }
+            if exited && unsafe { libc::kill(-(pid as i32), 0) } != 0 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
     child.wait().ok().and_then(|s| s.code())
+}
+
+fn exited_unreaped(pid: u32) -> Option<bool> {
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    let found = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    (found == 0).then(|| unsafe { info.si_pid() } != 0)
 }
 
 /// Mark every item finished and expire approvals nobody answered, so a stale card can never
@@ -3846,10 +3862,8 @@ fn start_time(pid: u32) -> String {
 }
 
 fn ps_start_time(pid: u32) -> String {
-    Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    crate::env::run_capped(Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]), Duration::from_secs(5), 1 << 10)
+        .map(|(_, stdout, _)| String::from_utf8_lossy(&stdout).trim().to_string())
         .unwrap_or_default()
 }
 
@@ -4970,6 +4984,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_approval_claude_never_received_expires() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let approval = Item::new(Kind::Approval { request: "ask".into(), answer: None }, "Run command");
+        let item_id = approval.id.clone();
+        core.edit(&id, |t| {
+            (t.provider, t.turn, t.status) = (Provider::Claude, 1, Status::WaitingApproval);
+            t.items.push(approval);
+        });
+        assert!(!core.answer_approval(&id, &item_id, true, None));
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(matches!(t.items[0].kind, Kind::Approval { answer: Some(false), .. }));
+        assert_eq!(t.items[1].text, "Approval expired");
+    }
+
+    #[test]
     fn pressure_warns_once_per_running_turn_at_85_percent() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -5199,6 +5230,21 @@ pub(crate) mod tests {
         assert_eq!((t.status, t.items.last().unwrap().text.as_str()), (Status::Idle, "Stopped"));
         drop(st);
         assert_eq!(core.await_retry(&worker, 1, "go".into(), vec![], Duration::ZERO), Some((Provider::Claude, 1, "go".into(), vec![])));
+    }
+
+    #[test]
+    fn a_failed_write_from_the_same_crash_does_not_cancel_the_retry() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.provider = Provider::Agy);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "go".into()));
+        let late = || TurnEnd::SendFailed("could not write to agy: Broken pipe (os error 32)".into());
+        assert!(core.schedule_retry(&id, 1, "Antigravity exited unexpectedly (connection reset)").is_some());
+        core.end_turn(&id, 1, late());
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Running);
+        assert!(core.await_retry(&id, 1, "go".into(), vec![], Duration::ZERO).is_some());
+        core.end_turn(&id, 1, late());
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Failed, "the retry's own send failed");
     }
 
     #[test]
@@ -6304,6 +6350,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_timed_out_command_takes_a_child_that_ignores_sigterm_with_it() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let command = "sh -c 'trap \"\" TERM; echo $$ > pid; exec sleep 30' & wait";
+        let folder = dir.0.to_string_lossy();
+        let ran = run_shell(command, &folder, &[], true, Duration::from_secs(3), |_| {}, || false);
+        let (why, said) = ran.unwrap_err();
+        assert!(why.starts_with("timed out"), "{why}: {said}");
+        let pid: i32 = std::fs::read_to_string(dir.0.join("pid")).unwrap().trim().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "{pid} is still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
     fn a_metric_command_reports_its_last_number_or_why_it_failed() {
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
         assert_eq!(run_metric("echo warmup; echo 'took 12.5 ms'", &dir, Duration::from_secs(30), |_| {}), Ok(12.5));
@@ -6571,6 +6634,44 @@ pub(crate) mod tests {
         assert_eq!(crate::git::current_branch(&path), Some(branch.clone()));
         drop(core);
         assert_eq!(Core::new(Store::open(dir.0.clone()), || {}).lock().branch_of(&path), branch);
+    }
+
+    #[test]
+    fn a_turn_cancelled_during_checkout_drops_its_branch_without_running_repo_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let at = |name: &str| dir.0.join(name);
+        for (hook, body) in [
+            ("post-checkout", format!("touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done", at("waiting").display(), at("go").display())),
+            ("reference-transaction", format!("[ -e '{}' ] && grep -q refs/heads/ && touch '{}'; exit 0", at("go").display(), at("ran").display())),
+        ] {
+            let path = repo.join(".git/hooks").join(hook);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let project = core.open_project(repo.to_str().unwrap());
+        let id = core.new_thread(&project, Provider::Codex, "default", None);
+        core.edit(&id, |t| t.worktree_pending = true);
+        let (_, turn, ..) = core.prepare_send(&id, "implement", vec![]).unwrap();
+        let (preparing, thread) = (core.clone(), id.clone());
+        let preparing = std::thread::spawn(move || preparing.prepare_worktree(&thread, turn));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !at("waiting").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(at("waiting").exists());
+        core.edit(&id, |t| t.turn += 1);
+        std::fs::write(at("go"), "").unwrap();
+        assert!(!preparing.join().unwrap());
+        let branches = Command::new("git").args(["branch", "--list", "leo/*"]).current_dir(&repo).output().unwrap();
+        assert!(branches.stdout.is_empty(), "{}", String::from_utf8_lossy(&branches.stdout));
+        assert!(!at("ran").exists(), "the repository's own hook ran during cleanup");
     }
 
     #[test]

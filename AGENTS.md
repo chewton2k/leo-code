@@ -47,7 +47,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |
 | `src/ui/keys.rs` | every keyboard shortcut, its default and the person's changes |
 | `src/ui/sidebar.rs` | project and thread list |
-| `src/ui/schedules.rs` | the Schedules page, its form and missed-run banners |
+| `src/ui/schedules.rs` | the Scheduled tasks tab in Settings, its form and missed-run banners |
 | `src/ui/history.rs` | settled and archived threads, searchable |
 | `src/ui/avatar.rs` | a project's own icon from its folder, or a lettered tile |
 | `src/ui/thread.rs` | header, transcript, approvals, child cards |

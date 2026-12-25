@@ -1461,8 +1461,8 @@ mod tests {
             item
         }
 
-        fn claude(&self) {
-            self.core.update(|st| st.thread_mut(&self.id).unwrap().provider = Provider::Claude);
+        fn claude(&self) -> std::io::PipeReader {
+            crate::claude::tests::asking_proc(&self.core, &self.id, &["0", "1", "2"])
         }
     }
 
@@ -1523,6 +1523,27 @@ mod tests {
         let asked = [Question { id: "q".into(), question: "Which?".into(), options: vec![("A".into(), "first".into())], multi: false }];
         i.detail = serde_json::to_string(&asked).unwrap();
         i
+    }
+
+    #[test]
+    fn the_phone_cannot_create_or_change_a_schedule() {
+        let r = Running::new();
+        let project = r.core.lock().projects[0].id.clone();
+        let saved = json!({"id": "s", "name": "n", "project": project, "prompt": "go", "enabled": false, "cadence": {"Hours": 1}, "provider": "claude", "model": "m", "only_if": "true"});
+        let kept: crate::state::Schedule = serde_json::from_value(saved.clone()).unwrap();
+        r.core.update(|st| st.schedules.push(kept.clone()));
+        let mut body = saved;
+        body["only_if"] = "id".into();
+        let mut paths = vec!["/api/schedules".to_string(), "/api/schedules/s".into(), "/api/settings".into(), "/api/state".into()];
+        paths.push(format!("/api/projects/{project}/schedules"));
+        for path in paths {
+            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                let code = r.send_with(method, &path, body.clone()).0;
+                assert!(code >= 400, "{method} {path}: {code}");
+            }
+        }
+        r.post("message", json!({"text": "hi", "schedules": [body]}));
+        assert_eq!(r.core.lock().schedules, [kept]);
     }
 
     #[test]
@@ -1694,7 +1715,7 @@ mod tests {
     #[test]
     fn a_waiting_command_is_sent_whole_and_is_answered_once() {
         let r = Running::new();
-        r.claude();
+        let _agent = r.claude();
         let long = format!("{}; rm -rf ~ (outside the sandbox)", "true && ".repeat(1000));
         let asked = r.ask(command(&long));
         assert_eq!(r.read()["items"][0]["detail"], long.as_str());
@@ -1721,7 +1742,7 @@ mod tests {
     #[test]
     fn a_question_takes_answers_or_a_skip_but_never_allow() {
         let r = Running::new();
-        r.claude();
+        let _agent = r.claude();
         let asked = r.ask(question());
         assert_eq!(r.read()["items"][0]["questions"][0]["question"], "Which?");
         let path = format!("approvals/{asked}");
@@ -1732,6 +1753,7 @@ mod tests {
         assert_eq!(r.core.lock().thread(&r.id).unwrap().items[0].detail, "- Which?: A");
         let mut second = question();
         second.id = "second".into();
+        second.kind = Kind::Approval { request: "2".into(), answer: None };
         r.ask(second);
         assert_eq!(r.post("approvals/second", json!({"allow": false})), 202);
         assert!(r.core.lock().thread(&r.id).unwrap().items.iter().any(|i| i.id == "second" && matches!(i.kind, Kind::Approval { answer: Some(false), .. })));

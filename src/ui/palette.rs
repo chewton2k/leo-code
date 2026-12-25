@@ -199,7 +199,7 @@ impl App {
             Cmd::Waiting => self.jump_waiting(),
             Cmd::Agents => self.toggle_agents(),
             Cmd::History => self.toggle_overview(true),
-            Cmd::Schedules => self.toggle_schedules(),
+            Cmd::Schedules => self.open_schedules(),
         }
     }
 

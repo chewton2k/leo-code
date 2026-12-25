@@ -147,7 +147,6 @@ pub struct App {
     effort: String,
     show_agents: bool,
     history: bool,
-    schedules: bool,
     schedules_page_state: schedules::Page,
     show_settings: bool,
     settings_tab: usize,
@@ -390,7 +389,6 @@ impl App {
             default_seen: (settings.model.clone(), settings.effort.clone()),
             show_agents: false,
             history: false,
-            schedules: false,
             schedules_page_state: Default::default(),
             show_settings: false,
             settings_tab: 0,
@@ -1404,7 +1402,7 @@ impl eframe::App for App {
         self.sidebar(ui);
         self.hold_view(&ctx);
         self.sync_draft();
-        let bare = (self.show_agents && (self.history || self.schedules)) || self.compare.is_some() || self.captain_form.is_some();
+        let bare = (self.show_agents && self.history) || self.compare.is_some() || self.captain_form.is_some();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let sidebar_shown = ctx.animate_bool_responsive(egui::Id::new("sidebar").with("animation"), !self.sidebar_hidden);
         if bare && sidebar_shown < 1.0 && !full && cfg!(target_os = "macos") {
@@ -1634,7 +1632,7 @@ pub(super) fn play_sound(name: &str) {
     let path = format!("/System/Library/Sounds/{name}.aiff");
     if cfg!(all(target_os = "macos", not(test))) {
         std::thread::spawn(move || {
-            let _ = std::process::Command::new("afplay").arg(path).status();
+            let _ = crate::env::run_capped(std::process::Command::new("afplay").arg(path), Duration::from_secs(10), 0);
         });
     }
 }
@@ -1667,7 +1665,7 @@ fn notify(thread: Option<&str>, title: &str, body: &str) {
     let esc = |t: &str| t.replace('\\', "").replace('"', "'");
     let script = format!("display notification \"{}\" with title \"leo\" subtitle \"{}\"", esc(body), esc(title));
     std::thread::spawn(move || {
-        let _ = std::process::Command::new("osascript").args(["-e", &script]).status();
+        let _ = crate::env::run_capped(std::process::Command::new("osascript").args(["-e", &script]), Duration::from_secs(10), 0);
     });
 }
 
