@@ -114,6 +114,7 @@ impl Core {
                 Err(why) => (Reviewed::Failed, failure(by, &why, resets, unix_now())),
             };
             (i.kind, i.detail) = (Kind::Review { by, state }, detail);
+            self.plan_ran(by, thread);
             self.save_thread(t);
         });
     }

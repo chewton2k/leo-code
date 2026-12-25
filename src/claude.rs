@@ -503,10 +503,17 @@ fn upsert_limit(limits: &mut Vec<(String, f64, Option<i64>)>, window: String, pe
     }
 }
 
+fn record_window(core: &Core, window: String, percent: f64, resets_at: Option<i64>) {
+    core.usage_warn("Claude", &window, percent, resets_at);
+    if window == "seven_day" {
+        core.week_reading(Provider::Claude, percent, resets_at);
+    }
+    core.update(|st| upsert_limit(&mut st.claude_limits, window, percent, resets_at));
+}
+
 fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
     for (window, percent, resets_at) in rate_windows(v) {
-        core.usage_warn("Claude", &window, percent, resets_at);
-        core.update(|st| upsert_limit(&mut st.claude_limits, window, percent, resets_at));
+        record_window(core, window, percent, resets_at);
     }
     // Claude starts a turn of its own when a background task finishes after the last one ended.
     if v["type"] == "system" && v["subtype"] == "init" {
@@ -883,6 +890,7 @@ pub fn load_usage(core: &Arc<Core>) {
     std::thread::spawn(move || {
         let path = core.lock().settings.claude.path.clone();
         let Some(binary) = crate::env::resolve("claude", &path) else { return };
+        core.plan_fetch(Provider::Claude, Some(false));
         let mut command = std::process::Command::new(binary);
         command
             .args(["-p", "/usage", "--output-format", "json", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--tools", ""])
@@ -893,9 +901,11 @@ pub fn load_usage(core: &Arc<Core>) {
             && let Ok(v) = serde_json::from_slice::<Value>(&stdout)
         {
             for (window, percent, resets_at) in usage_windows(v["result"].as_str().unwrap_or_default(), crate::core::unix_now()) {
-                core.usage_warn("Claude", &window, percent, resets_at);
-                core.update(|st| upsert_limit(&mut st.claude_limits, window, percent, resets_at));
+                record_window(&core, window, percent, resets_at);
             }
+            core.plan_fetch(Provider::Claude, None);
+        } else {
+            core.plan_fetch(Provider::Claude, Some(true));
         }
     });
 }

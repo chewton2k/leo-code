@@ -361,6 +361,7 @@ impl Core {
                 "confidence_first": trail.first(), "confidence_last": trail.last(), "spiked": spike.is_some(),
             });
             self.log_event("turn_end", thread, run);
+            self.plan_ran(t.provider, thread);
             // Record finished initial worker turns for failure hints and adaptive routing (skip transient/quota outages).
             let worker_traj = (!compacted && t.is_worker() && t.turn == 1).then(|| {
                 let tier = t.tier.clone().unwrap_or_default();

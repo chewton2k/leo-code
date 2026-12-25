@@ -271,6 +271,9 @@ fn record_limits(core: &Core, snapshot: &Value) {
         .filter_map(|name| rate_window(&snapshot[name]).map(|limits| (name, limits)))
         .map(|(name, limits)| {
             core.usage_warn("Codex", name, limits.used_percent, limits.resets_at);
+            if limits.window_mins.is_some_and(|mins| mins >= 10_000) {
+                core.week_reading(Provider::Codex, limits.used_percent, limits.resets_at);
+            }
             limits
         })
         .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent));
@@ -283,10 +286,14 @@ fn record_limits(core: &Core, snapshot: &Value) {
 pub fn load_usage(core: &Arc<Core>) {
     let core = core.clone();
     std::thread::spawn(move || {
+        core.plan_fetch(Provider::Codex, Some(false));
         if let Ok(server) = ensure(&core, true)
             && let Ok(reply) = server.request("account/rateLimits/read", Value::Null, Duration::from_secs(20))
         {
             record_limits(&core, &reply["rateLimits"]);
+            core.plan_fetch(Provider::Codex, None);
+        } else {
+            core.plan_fetch(Provider::Codex, Some(true));
         }
     });
 }

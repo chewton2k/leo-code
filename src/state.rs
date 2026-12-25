@@ -850,6 +850,63 @@ impl Schedule {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanUse {
+    #[serde(default)]
+    pub claude: WeekUse,
+    #[serde(default)]
+    pub codex: WeekUse,
+}
+
+impl PlanUse {
+    pub fn week(&self, provider: Provider) -> Option<&WeekUse> {
+        match provider {
+            Provider::Claude => Some(&self.claude),
+            Provider::Codex => Some(&self.codex),
+            Provider::Agy => None,
+        }
+    }
+    pub fn week_mut(&mut self, provider: Provider) -> Option<&mut WeekUse> {
+        match provider {
+            Provider::Claude => Some(&mut self.claude),
+            Provider::Codex => Some(&mut self.codex),
+            Provider::Agy => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WeekUse {
+    /// The last total the provider reported; None until it has reported one.
+    pub reading: Option<Reading>,
+    /// Oldest first, only days with use.
+    pub days: Vec<DayUse>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reading {
+    pub percent: f64,
+    /// Unix seconds, 0 when not given.
+    pub resets_at: i64,
+    pub at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DayUse {
+    /// Local midnight, unix seconds.
+    pub day: i64,
+    /// Largest first.
+    pub shares: Vec<Share>,
+}
+
+/// One thread's estimated part of a day's use, in percent of the weekly plan.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Share {
+    pub thread: String,
+    pub title: String,
+    pub percent: f64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
     /// Schema version of `state.json`.
@@ -881,6 +938,9 @@ pub struct State {
     pub claude_limits: Vec<(String, f64, Option<i64>)>,
     #[serde(default)]
     pub agy_limits: Vec<(String, f64, Option<i64>)>,
+    /// What used each provider's weekly plan, for the last seven days.
+    #[serde(default)]
+    pub plan_use: PlanUse,
     /// One-time message for the user, e.g. that saved state had to be recovered.
     #[serde(skip)]
     pub notice: Option<String>,

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod plan;
 mod provider;
 mod review;
 pub(crate) mod schedule;
@@ -577,6 +578,9 @@ pub struct Core {
     usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
     /// Item ids of the reviews whose process is still running.
     reviews: Mutex<HashSet<String>>,
+    /// Threads that used a provider since its weekly total last rose.
+    plan_ran: Mutex<HashSet<(Provider, String)>>,
+    plan_fetching: Mutex<HashMap<Provider, bool>>,
     /// Persistent per-project memory, swarm blackboard and outcome trajectories (Ruflo-inspired).
     pub(crate) memory: crate::memory::Memory,
 }
@@ -696,6 +700,8 @@ impl Core {
             dupe_notes: Mutex::new(HashMap::new()),
             usage_warned: Mutex::default(),
             reviews: Mutex::default(),
+            plan_ran: Mutex::default(),
+            plan_fetching: Mutex::default(),
             memory: crate::memory::Memory::default(),
         });
         claude::start_reaper(&core);
@@ -3497,6 +3503,19 @@ fn handoff_body(t: &Thread, resend: Option<&str>) -> String {
         list("Messages still queued:", queued),
     );
     clip(body.trim_end(), HANDOFF_CAP)
+}
+
+/// Local midnight of the day holding `at`.
+pub(crate) fn day_start(at: i64) -> i64 {
+    let mut tm = local_tm(at);
+    (tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst) = (0, 0, 0, -1);
+    // SAFETY: mktime only normalizes the struct it is given.
+    unsafe { libc::mktime(&mut tm) as i64 }
+}
+
+/// The local day of the week of a unix time, Sunday first.
+pub(crate) fn weekday(at: i64) -> usize {
+    local_tm(at).tm_wday as usize % 7
 }
 
 /// Local `h:mm` of a unix time.

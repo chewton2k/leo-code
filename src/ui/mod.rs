@@ -149,6 +149,8 @@ pub struct App {
     schedules_page_state: schedules::Page,
     show_settings: bool,
     settings_tab: usize,
+    usage_provider: Option<Provider>,
+    usage_day: Option<i64>,
     settings_search: String,
     show_shortcuts: bool,
     /// Command palette: (query, selected row) while open.
@@ -384,6 +386,8 @@ impl App {
             schedules_page_state: Default::default(),
             show_settings: false,
             settings_tab: 0,
+            usage_provider: None,
+            usage_day: None,
             settings_search: String::new(),
             show_shortcuts: false,
             palette: None,

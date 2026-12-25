@@ -214,10 +214,11 @@ impl App {
 
     pub(super) fn usage_content(&mut self, ui: &mut Ui) {
         let family = self.family();
-        let Some(thread) = family.iter().find(|t| self.thread.as_ref() == Some(&t.id)).cloned() else {
-            return empty(ui, "No usage yet", "Open a thread to see what it has used.");
-        };
+        let thread = family.iter().find(|t| self.thread.as_ref() == Some(&t.id)).cloned();
         egui::ScrollArea::vertical().id_salt("usage-panel").auto_shrink([false, true]).show(ui, |ui| {
+            self.plan_use(ui, thread.as_ref().map(|t| t.provider));
+            let Some(thread) = thread else { return };
+            ui.add_space(12.0);
             heading(ui, "This agent");
             self.provider_rows(ui, &thread);
             heading(ui, "Tokens");
@@ -250,6 +251,146 @@ impl App {
             }
         });
     }
+
+    /// Seven days of a provider's weekly plan, and the threads that used the chosen one.
+    fn plan_use(&mut self, ui: &mut Ui, current: Option<Provider>) {
+        let provider = self.usage_provider.or(current).filter(|p| *p != Provider::Agy).unwrap_or(Provider::Claude);
+        let mut picked = provider;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("What used your plan").size(12.0).color(p().muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let options = [(Provider::Claude, "Claude"), (Provider::Codex, "Codex")];
+                let switch = ui.scope(|ui| segmented(ui, &mut picked, &options, Some("Whose weekly plan to show")));
+                self.hot.insert("usage-codex", switch.response.rect.with_min_x(switch.response.rect.center().x));
+                if switch.inner {
+                    self.usage_provider = Some(picked);
+                }
+            });
+        });
+        ui.add_space(8.0);
+        let now = crate::core::unix_now();
+        let (week, scheduled) = {
+            let st = self.core.lock();
+            let week = st.plan_use.week(provider).cloned().unwrap_or_default();
+            let scheduled: HashSet<String> = st.schedules.iter().flat_map(|s| [s.target.clone(), s.last_thread_id.clone()]).flatten().collect();
+            (week, scheduled)
+        };
+        let name = provider.short_label();
+        if week.reading.is_none() {
+            match self.core.plan_fetching(provider) {
+                Some(false) => note(ui, "Adding up this week…"),
+                Some(true) => {
+                    note(ui, "Could not read this week’s use.");
+                    if ui.button("Try again").clicked() {
+                        self.core.load_usage();
+                    }
+                }
+                None => note(ui, &format!("{name} has not shared its plan use yet. This fills in after its next reply.")),
+            }
+            return;
+        }
+        let days = last_week(now);
+        let selected = self.usage_day.filter(|d| days.contains(d)).unwrap_or(days[6]);
+        let shares = |day: i64| week.days.iter().find(|d| d.day == day).map_or(&[][..], |d| &d.shares[..]);
+        let total = |day: i64| shares(day).iter().map(|s| s.percent).sum::<f64>();
+        let most = days.iter().map(|&d| total(d)).fold(1.0, f64::max);
+        let (chart, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 120.0), Sense::hover());
+        let slot = chart.width() / 7.0;
+        for (n, &day) in days.iter().enumerate() {
+            let column = egui::Rect::from_min_size(chart.min + egui::vec2(slot * n as f32, 0.0), egui::vec2(slot, chart.height()));
+            let label = if n == 6 { "Today" } else { &WEEKDAYS[crate::core::weekday(day)][..3] };
+            let used = total(day);
+            let hit = ui.interact(column, ui.id().with(("plan-day", n)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let spoken = format!("{label}, {} of the weekly plan", percent(used));
+            hit.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, day == selected, &spoken));
+            if hit.clicked() {
+                self.usage_day = Some(day);
+            }
+            if n == 6 {
+                self.hot.insert("usage-today", column);
+            } else if n == 5 {
+                self.hot.insert("usage-yesterday", column);
+            }
+            let painter = ui.painter();
+            if day == selected || hit.hovered() || hit.has_focus() {
+                painter.rect_filled(column.shrink2(egui::vec2(2.0, 0.0)), 8, p().tint);
+            }
+            let ink = if day == selected { p().text } else { p().muted };
+            let floor = column.bottom() - 22.0;
+            let height = (used / most) as f32 * 72.0;
+            let bar = egui::Rect::from_min_max(egui::pos2(column.center().x - 9.0, floor - height.max(2.0)), egui::pos2(column.center().x + 9.0, floor));
+            painter.rect_filled(bar, 3, if day == selected { p().agent } else { p().line });
+            painter.text(egui::pos2(column.center().x, bar.top() - 4.0), egui::Align2::CENTER_BOTTOM, percent(used), mono(11.0), ink);
+            painter.text(egui::pos2(column.center().x, column.bottom() - 6.0), egui::Align2::CENTER_BOTTOM, label, medium(11.0), ink);
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let title = if selected == days[6] { "Today" } else { WEEKDAYS[crate::core::weekday(selected)] };
+            ui.label(RichText::new(title).color(p().text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format!("{} of the weekly plan", percent(total(selected)))).size(12.0).color(p().muted));
+            });
+        });
+        let rows = shares(selected);
+        if rows.is_empty() {
+            note(ui, &format!("Nothing used {name} that day."));
+            return;
+        }
+        let whole = total(selected);
+        for share in rows {
+            let response = row(ui, &share.title, false, 0.0, |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                if scheduled.contains(&share.thread) {
+                    ui.label(ico(icon::CALENDAR_BLANK).color(p().muted));
+                } else {
+                    ui.add(provider_logo(provider, 14.0));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (bar, _) = ui.allocate_exact_size(egui::vec2(44.0, 4.0), Sense::hover());
+                    ui.painter().rect_filled(bar, 2, p().line);
+                    let filled = bar.width() * (share.percent / whole) as f32;
+                    ui.painter().rect_filled(bar.with_max_x(bar.left() + filled.max(2.0)), 2, p().muted);
+                    let about = if share.percent < 0.5 { "" } else { "≈" };
+                    ui.label(RichText::new(format!("{about}{}", percent(share.percent))).font(mono(11.0)).color(p().muted));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&share.title).color(p().text)).truncate());
+                    });
+                });
+            });
+            if response.clicked() {
+                self.open_shared(&share.thread);
+            }
+        }
+        note(ui, &format!("{name} only reports a total, so each thread’s share is an estimate."));
+    }
+
+    fn open_shared(&mut self, thread: &str) {
+        let project = self.core.lock().thread(thread).map(|t| t.project.clone());
+        if let Some(project) = project {
+            self.open_thread(project, thread.to_string());
+        }
+    }
+}
+
+const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/// Local midnight of today and the six days before, oldest first.
+fn last_week(now: i64) -> [i64; 7] {
+    let mut days = [crate::core::day_start(now); 7];
+    for n in (0..6).rev() {
+        days[n] = crate::core::day_start(days[n + 1] - 43_200);
+    }
+    days
+}
+
+fn percent(value: f64) -> String {
+    if value > 0.0 && value < 0.5 { "<1%".into() } else { format!("{:.0}%", value.max(0.0) + 0.0) }
+}
+
+fn note(ui: &mut Ui, text: &str) {
+    ui.add_space(4.0);
+    ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p().muted)).wrap());
+    ui.add_space(4.0);
 }
 
 #[cfg(test)]
