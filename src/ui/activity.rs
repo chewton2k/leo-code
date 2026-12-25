@@ -55,7 +55,7 @@ fn heading(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).font(medium(12.0)).color(p().muted)).truncate());
 }
 
-fn empty(ui: &mut Ui, title: &str, body: &str) {
+pub(super) fn empty(ui: &mut Ui, title: &str, body: &str) {
     ui.add_space((ui.available_height() * 0.25).max(24.0));
     ui.vertical_centered(|ui| {
         ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
