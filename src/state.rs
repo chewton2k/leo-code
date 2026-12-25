@@ -725,6 +725,8 @@ pub struct State {
     #[serde(skip)]
     pub notice: Option<String>,
     #[serde(skip)]
+    pub update_status: String,
+    #[serde(skip)]
     pub proposals: Vec<(String, Captain)>,
     #[serde(skip)]
     pub settling: std::collections::HashSet<String>,

@@ -134,6 +134,7 @@ pub struct App {
     cloning: Option<import::Cloning>,
     sidebar_hidden: bool,
     zoom: f32,
+    default_seen: (String, String),
     row_fields: (bool, bool, bool),
     pinned_at: Option<(String, Instant)>,
     /// Turn last viewed per thread this session; a finished turn beyond it is unread.
@@ -311,6 +312,7 @@ impl App {
             provider: settings.provider(),
             model: settings.model.clone(),
             effort: settings.effort.clone(),
+            default_seen: (settings.model.clone(), settings.effort.clone()),
             show_agents: false,
             history: false,
             show_settings: false,
@@ -1059,6 +1061,14 @@ impl eframe::App for App {
                 UpdateState::Checked(Ok(Outcome::Ready(version, bundle))) => Some((version.clone(), bundle.clone())),
                 _ => None,
             };
+            let status = match &state {
+                UpdateState::Checking => "Checking for updates".into(),
+                UpdateState::Checked(Ok(Outcome::Current)) => "Up to date".into(),
+                UpdateState::Checked(Ok(Outcome::Available(version))) => format!("Version {version} is available"),
+                UpdateState::Checked(Ok(Outcome::Ready(version, _))) => format!("Version {version} is ready. Restart on your Mac."),
+                UpdateState::Checked(Err(_)) => "Could not check for updates".into(),
+            };
+            self.core.update(|st| st.update_status = status);
             watch.state = state;
             if let Some((version, bundle)) = ready {
                 self.toast_with_action(format!("Leo Code {version} is ready — restart to update"), "Restart", ToastAction::Restart(bundle));
@@ -1098,6 +1108,11 @@ impl eframe::App for App {
         let (theme, background, reduce_motion, zoom) = {
             let st = self.core.lock();
             crate::theme::set_reading(&st.settings.transcript_font, st.settings.transcript_size, st.settings.chat_width);
+            let default = (st.settings.model.clone(), st.settings.effort.clone());
+            if default != self.default_seen {
+                (self.provider, self.model, self.effort) = (st.settings.provider(), default.0.clone(), default.1.clone());
+                self.default_seen = default;
+            }
             (st.settings.theme.clone(), st.settings.background.clone(), st.settings.reduce_motion, st.settings.ui_zoom.clamp(0.85, 1.35))
         };
         if zoom != self.zoom {
@@ -1342,7 +1357,7 @@ fn focused_text_edit(ctx: &egui::Context) -> Option<egui::Id> {
     ctx.memory(|m| m.focused()).filter(|id| egui::TextEdit::load_state(ctx, *id).is_some())
 }
 
-pub(super) const SOUNDS: [(&str, &str); 4] = [("Tink", "Subtle chime"), ("Glass", "Glass"), ("Ping", "Ping"), ("Pop", "Pop")];
+pub(crate) const SOUNDS: [(&str, &str); 4] = [("Tink", "Subtle chime"), ("Glass", "Glass"), ("Ping", "Ping"), ("Pop", "Pop")];
 
 pub(super) fn play_sound(name: &str) {
     let name = SOUNDS.iter().find(|(file, _)| *file == name).map_or(SOUNDS[0].0, |(file, _)| file);

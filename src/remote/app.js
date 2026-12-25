@@ -37,6 +37,9 @@ const projectSheet = byId("project-sheet");
 const projectBackdrop = byId("project-backdrop");
 const projectList = byId("project-list");
 const skyEl = byId("sky");
+const filterBtn = byId("filter-btn");
+const searchBtn = byId("search-btn");
+const noteRetry = byId("note-retry");
 
 const picked = new Map();
 const typed = new Map();
@@ -75,7 +78,11 @@ const AGENT_GROUPS = [
   { key: "cancelled", heading: "Cancelled", muted: true, icon: "stop" },
   { key: "idle", heading: "Idle", muted: true, icon: "circle" },
 ];
-const TAB_INDEX = { home: 0, agents: 1, usage: 2 };
+const TAB_INDEX = { home: 0, agents: 1, usage: 2, settings: 3, setting: 3 };
+const SCENES = [["constellation", "Constellation"], ["galaxy", "Galaxy"], ["moonrise", "Moonrise"]];
+const THEMES = [["system", "Auto"], ["light", "Light"], ["dark", "Dark"]];
+const ACCENTS = [["", "Default"], ["teal", "Teal"], ["green", "Green"], ["purple", "Purple"], ["orange", "Orange"], ["rose", "Rose"]];
+const OFFLINE = "Offline. Showing the last synced settings. Edits pause until your Mac reconnects.";
 const SVG = "http://www.w3.org/2000/svg";
 const PATHS = {
   folder: ["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"],
@@ -93,6 +100,7 @@ const PATHS = {
   stop: ["M7 7h10v10H7z"],
   refresh: ["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"],
   gauge: ["M12 14l4-4", "M3.34 19a10 10 0 1 1 17.32 0"],
+  lock: ["M7 11V8a5 5 0 0 1 10 0v3", "M5 11h14v10H5z"],
   cube: ["M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z", "M12 12l8-4.5", "M12 12v9", "M12 12L4 7.5"],
 };
 const MAX_FILES = 4;
@@ -104,7 +112,7 @@ const OFF = "That provider is turned off in Settings on your Mac.";
 const WALLED_FILE = "Walled threads cannot read non-image attachments.";
 const darkMedia = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 const motionMedia = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
-const reducedMotion = () => Boolean(motionMedia?.matches);
+const reducedMotion = () => Boolean(motionMedia?.matches) || Boolean(look().motion);
 const measureCanvas = document.createElement("canvas");
 const measureCtx = measureCanvas.getContext("2d");
 
@@ -145,6 +153,83 @@ let workingNode = null;
 let lastFocusedBeforeSheet = null;
 let noteClearTimer = 0;
 let boxAnimTimer = 0;
+let settingsData = null;
+let settingsViews = [];
+let offline = false;
+let searching = false;
+let query = "";
+let editableOnly = false;
+let macLook = recall("leo-look-mac");
+let myLook = recall("leo-look");
+const saving = new Map();
+const themeRules = [];
+const motionRules = [];
+const searchField = document.createElement("input");
+searchField.type = "search";
+searchField.className = "setting-search";
+searchField.placeholder = "Search settings";
+searchField.autocomplete = "off";
+searchField.setAttribute("aria-label", "Search settings");
+for (const rule of document.styleSheets[0]?.cssRules || []) {
+  const media = rule.media?.mediaText || "";
+  if (media.includes("prefers-color-scheme")) themeRules.push(rule);
+  else if (media.includes("prefers-reduced-motion")) motionRules.push(rule);
+}
+
+function recall(key) {
+  try {
+    return JSON.parse(localStorage.getItem(key)) || {};
+  } catch {
+    return {};
+  }
+}
+
+function store(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+
+function look() {
+  return {
+    theme: myLook.theme || macLook.theme || "system",
+    accent: myLook.accent || "",
+    background: myLook.background || macLook.background || "",
+    motion: myLook.motion ?? macLook.motion ?? false,
+  };
+}
+
+const isDark = () => look().theme === "dark" || (look().theme === "system" && Boolean(darkMedia?.matches));
+
+function applyLook() {
+  const { theme, accent, motion } = look();
+  const scheme = theme === "dark" ? "all" : theme === "light" ? "not all" : "(prefers-color-scheme: dark)";
+  for (const rule of themeRules) if (rule.media.mediaText !== scheme) rule.media.mediaText = scheme;
+  const still = motion ? "all" : "(prefers-reduced-motion: reduce)";
+  for (const rule of motionRules) if (rule.media.mediaText !== still) rule.media.mediaText = still;
+  const root = document.documentElement;
+  root.style.colorScheme = isDark() ? "dark" : "light";
+  if (accent) root.dataset.accent = accent;
+  else delete root.dataset.accent;
+  for (const meta of document.querySelectorAll('meta[name="theme-color"]')) meta.content = isDark() ? "#0b0c11" : "#faf9f6";
+  if (skyScene && token) syncSky(skyScene);
+}
+
+function followMac(data) {
+  if (!data.theme) return;
+  const next = { theme: data.theme, background: data.background, motion: Boolean(data.reduceMotion) };
+  if (JSON.stringify(next) === JSON.stringify(macLook)) return;
+  macLook = next;
+  store("leo-look-mac", next);
+  applyLook();
+}
+
+function setLook(key, value) {
+  myLook = key ? { ...myLook, [key]: value } : {};
+  store("leo-look", myLook);
+  applyLook();
+  paintSettings();
+}
 
 function stored() {
   try {
@@ -280,7 +365,7 @@ function subtitle(text) {
 }
 
 function isTabView(name) {
-  return name === "home" || name === "agents" || name === "usage";
+  return name === "home" || name === "agents" || name === "usage" || name === "settings";
 }
 
 function summary(threads) {
@@ -397,12 +482,13 @@ async function loadProjectIcon(projectId) {
 async function syncSky(scene) {
   if (!scene || !token) return;
   skyScene = scene;
-  const tone = darkMedia?.matches ? "dark" : "light";
-  const key = `${scene}:${tone}`;
+  const chosen = myLook.background || scene;
+  const tone = isDark() ? "dark" : "light";
+  const key = `${chosen}:${tone}`;
   if (key === currentSky) return;
   currentSky = key;
   try {
-    const response = await fetch(`/api/sky/${encodeURIComponent(scene)}?tone=${tone}`, {
+    const response = await fetch(`/api/sky/${encodeURIComponent(chosen)}?tone=${tone}`, {
       headers: { Authorization: "Bearer " + token },
       signal: AbortSignal.timeout(10000),
     });
@@ -421,12 +507,7 @@ async function syncSky(scene) {
 }
 
 if (darkMedia?.addEventListener) {
-  darkMedia.addEventListener("change", () => {
-    if (skyScene && token) {
-      currentSky = "";
-      syncSky(skyScene);
-    }
-  });
+  darkMedia.addEventListener("change", () => applyLook());
 }
 
 function storeCatalog(data) {
@@ -439,6 +520,7 @@ function storeCatalog(data) {
     defaultEffort: data.defaultEffort || "",
   };
   catalogLoaded = true;
+  followMac(data);
   if (Array.isArray(data.projects)) projectsCache = data.projects;
 }
 
@@ -472,6 +554,10 @@ function defaultChoiceFor(projectId) {
 
 function currentChoice() {
   if (view.name === "new") return defaultChoiceFor(view.arg);
+  if (view.name === "setting") {
+    const row = settingsRow("model");
+    return row ? saving.get("model") || row.value : { provider: "", model: "", effort: "" };
+  }
   const opt = current && optimisticModels.get(current);
   if (opt) return opt;
   if (activeThread) {
@@ -1012,6 +1098,11 @@ function applyModelChoice(providerId, modelId, effortId) {
     renderPicker();
     return;
   }
+  if (view.name === "setting") {
+    saveSetting("model", { provider: providerId, model: modelId, effort });
+    renderPicker();
+    return;
+  }
   if (!current) return;
   const threadId = current;
   optimisticModels.set(threadId, { provider: providerId, model: modelId, effort });
@@ -1298,8 +1389,10 @@ function markdown(text) {
   return root;
 }
 
-function note(text, tone) {
+function note(text, tone, retry) {
   clearTimeout(noteClearTimer);
+  noteRetry.hidden = !retry;
+  noteRetry.onclick = retry || null;
   if (text) {
     noteText.textContent = text;
     if (tone) noteEl.dataset.tone = tone;
@@ -1317,10 +1410,10 @@ function note(text, tone) {
   }
 }
 
-async function api(path, body) {
+async function api(path, body, method) {
   const options = { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(10000) };
   if (body) {
-    options.method = "POST";
+    options.method = method || "POST";
     options.body = JSON.stringify(body);
   }
   const response = await fetch(path, options);
@@ -1654,6 +1747,254 @@ function showUsage(data) {
       }
     }
   }
+}
+
+function settingsScreens() {
+  const groups = settingsData.groups.map((group) => ({ label: group.label, screens: [...group.screens] }));
+  const mine = look();
+  const forced = Boolean(motionMedia?.matches);
+  const appearance = {
+    id: "appearance",
+    title: "Appearance",
+    summary: THEMES.find(([value]) => value === mine.theme)?.[1] || "Auto",
+    footer: "Changes this phone only. Your Mac stays as it is.",
+    rows: [
+      { local: "theme", label: "Theme", value: mine.theme, options: THEMES },
+      { local: "accent", label: "Accent color", value: mine.accent, options: ACCENTS, swatches: true },
+      { local: "background", label: "Background", value: mine.background, options: SCENES },
+      { local: "motion", label: "Reduce motion", note: forced ? "Set by this phone's settings" : "", value: forced || mine.motion, fixed: forced },
+      { local: "", action: "reset", label: "Match my Mac", note: Object.keys(myLook).length ? "" : "Following your Mac", fixed: !Object.keys(myLook).length },
+    ],
+  };
+  const second = groups.find((group) => !group.label);
+  second.screens.unshift(appearance);
+  return groups;
+}
+
+const allScreens = () => (settingsData ? settingsScreens().flatMap((group) => group.screens) : []);
+const editable = (row) => Boolean(row.field || row.local !== undefined || row.action);
+const canChange = (screen) => screen.rows.some(editable);
+const settingsRow = (field) => allScreens().flatMap((screen) => screen.rows).find((row) => row.field === field);
+
+async function saveSetting(field, value) {
+  const row = settingsRow(field);
+  if (!row || offline || saving.has(field)) return;
+  if (JSON.stringify(row.value) === JSON.stringify(value)) return;
+  saving.set(field, value);
+  round += 1;
+  clearTimeout(timer);
+  note(`Saving “${row.label}”…`);
+  paintSettings();
+  try {
+    settingsData = await api("/api/settings", { field, value, was: row.value }, "PATCH");
+    viewCache.set("settings", settingsData);
+    note("Saved to Leo Code on your Mac", "good");
+    noteClearTimer = setTimeout(() => note(""), 1800);
+  } catch (error) {
+    saving.delete(field);
+    if (error === 401) return signedOut();
+    if (error === 409) note("That changed on your Mac. Showing the latest.");
+    else note("Couldn’t save. Reverted.", "error", () => saveSetting(field, value));
+  }
+  saving.delete(field);
+  paintSettings();
+  poll();
+}
+
+function chevron() {
+  return icon("chevron", "row-chevron");
+}
+
+function settingLabel(title) {
+  const label = el("span", "label");
+  const name = el("span", "name", title);
+  const sub = el("span", "meta");
+  label.append(name, sub);
+  return { label, set: (text, hint) => {
+    if (name.textContent !== text) name.textContent = text;
+    if (sub.textContent !== (hint || "")) sub.textContent = hint || "";
+    sub.hidden = !hint;
+  } };
+}
+
+function settingRow(first) {
+  let row = first;
+  const text = settingLabel(row.label);
+  const value = el("span", "setting-value");
+  const current = () => (saving.has(row.field) ? saving.get(row.field) : row.value);
+  const change = (next) => (row.field ? saveSetting(row.field, next) : setLook(row.local, next));
+  const locked = () => Boolean(row.fixed || (row.field && offline));
+  let node;
+  let update = () => {};
+
+  if (row.screen) {
+    node = button("", "row setting", () => go("s=" + row.screen));
+    node.append(text.label, value);
+    if (row.lock) node.append(icon("lock", "setting-lock"));
+    node.append(chevron());
+    update = () => (value.textContent = row.value);
+  } else if (row.action === "reset") {
+    node = button("", "row setting", () => setLook(""));
+    node.append(text.label);
+    update = () => (node.disabled = locked());
+  } else if (row.action === "favorites" || row.field === "model") {
+    node = button("", "row setting", async () => {
+      await openPicker();
+      if (row.action === "favorites") {
+        pickerTab = "favorites";
+        renderPicker();
+      }
+    });
+    node.append(text.label, value, chevron());
+    update = () => {
+      const chosen = current();
+      value.textContent = row.action ? row.value : saving.has(row.field) ? `${labelForModel(chosen.provider, chosen.model)} · ${labelForEffort(chosen.provider, chosen.effort)}` : row.text;
+      node.disabled = offline;
+    };
+  } else if (row.options) {
+    node = el("div", "row setting stacked");
+    const group = el("div", row.swatches ? "swatches" : "segments");
+    group.setAttribute("role", "group");
+    const picks = row.options.map(([choice, name]) => {
+      const pick = button(row.swatches ? "" : name, row.swatches ? "swatch " + (choice || "default") : "segment", () => change(choice));
+      if (row.swatches) pick.setAttribute("aria-label", name);
+      group.append(pick);
+      return pick;
+    });
+    node.append(text.label, group);
+    update = () => {
+      group.setAttribute("aria-label", row.label);
+      picks.forEach((pick, at) => {
+        pick.setAttribute("aria-pressed", String(row.options[at][0] === current()));
+        pick.disabled = locked();
+      });
+    };
+  } else if (typeof row.value === "boolean") {
+    node = button("", "row setting", () => change(!current()));
+    node.setAttribute("role", "switch");
+    node.append(text.label, el("span", "switch"));
+    update = () => {
+      node.setAttribute("aria-checked", String(current()));
+      node.disabled = locked();
+    };
+  } else {
+    node = el("div", "row setting");
+    node.append(text.label, value);
+    if (row.lock) node.append(icon("lock", "setting-lock"));
+    update = () => (value.textContent = row.value);
+  }
+
+  const set = (next) => {
+    row = next;
+    text.set(row.label, row.note);
+    update();
+  };
+  set(first);
+  return { node, set };
+}
+
+function settingsList() {
+  const needle = searching ? query.trim().toLowerCase() : "";
+  const found = [];
+  for (const group of settingsScreens()) {
+    const rows = [];
+    for (const screen of group.screens) {
+      if (editableOnly && !canChange(screen)) continue;
+      const hits = needle ? screen.rows.filter((row) => `${row.label} ${row.note || ""}`.toLowerCase().includes(needle)) : [];
+      if (needle && !hits.length && !screen.title.toLowerCase().includes(needle)) continue;
+      rows.push({
+        screen: screen.id,
+        label: screen.title,
+        note: needle ? hits.slice(0, 3).map((row) => row.label).join(", ") : canChange(screen) ? "" : "View on phone",
+        value: screen.summary,
+        lock: !canChange(screen),
+      });
+    }
+    if (rows.length) found.push({ label: needle ? "" : group.label, rows, footer: "" });
+  }
+  return found;
+}
+
+function paintSettings() {
+  if (!settingsData || (view.name !== "settings" && view.name !== "setting")) return;
+  let sections;
+  if (view.name === "settings") {
+    sections = settingsList();
+  } else {
+    const screen = allScreens().find((found) => found.id === view.arg);
+    if (!screen) return replace("tab=settings");
+    byId("title").textContent = screen.title;
+    sections = [{ label: "", rows: screen.rows, footer: screen.footer }];
+  }
+  const top = view.name === "settings" && searching ? [searchField] : [];
+  const signature = "settings:" + top.length + JSON.stringify(sections.map((section) => [
+    section.label,
+    section.rows.map((row) => [row.screen, row.field, row.local, row.action, row.lock, Boolean(row.options), typeof row.value, row.options ? row.options : row.screen || row.field || row.local ? "" : row.label]),
+  ]));
+  if (signature === shown) {
+    let at = 0;
+    for (const section of sections) {
+      for (const row of section.rows) settingsViews[at++].set(row);
+    }
+    return;
+  }
+  const focused = document.activeElement === searchField;
+  const fresh = !shown;
+  shown = signature;
+  settingsViews = [];
+  const blocks = sections.map((section) => {
+    const block = el("section", "block");
+    if (section.label) block.append(sectionLabel(section.label));
+    const card = el("div", "group");
+    for (const row of section.rows) {
+      const made = settingRow(row);
+      settingsViews.push(made);
+      card.append(made.node);
+    }
+    if (!section.rows.length) card.append(el("p", "hint", "Nothing here yet."));
+    block.append(card);
+    if (section.footer) block.append(el("p", "setting-footer", section.footer));
+    return block;
+  });
+  if (!blocks.length) {
+    const clear = button("Clear", "", () => {
+      query = searchField.value = "";
+      editableOnly = false;
+      syncSearch();
+      paintSettings();
+    });
+    blocks.push(stateCard("No settings match", query ? `Nothing matches “${query}”.` : "Nothing to change here.", null, clear));
+  }
+  place([...top, ...blocks]);
+  if (focused) searchField.focus({ preventScroll: true });
+  if (fresh) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
+}
+
+function syncSearch() {
+  const list = view.name === "settings" && Boolean(token);
+  filterBtn.hidden = searchBtn.hidden = !list;
+  filterBtn.setAttribute("aria-pressed", String(editableOnly));
+  searchBtn.setAttribute("aria-expanded", String(searching));
+  if (list) {
+    headerActions.hidden = false;
+    pillDivider.hidden = false;
+  }
+}
+
+function toggleSearch() {
+  searching = !searching;
+  if (!searching) query = searchField.value = "";
+  syncSearch();
+  paintSettings();
+  if (searching) searchField.focus({ preventScroll: true });
+}
+
+function showSettings(data) {
+  settingsData = data;
+  viewCache.set("settings", data);
+  followMac(data);
+  if (data.background) syncSky(data.background);
+  paintSettings();
 }
 
 async function submit(key, control, path, body, refused, done) {
@@ -2118,12 +2459,15 @@ const screens = {
   thread: showThread,
   new: showNew,
   add: showAdd,
+  settings: showSettings,
+  setting: showSettings,
 };
 
 function fetched(at) {
   if (at.name === "thread") return api(`/api/threads/${at.arg}?rev=${rev}`);
   if (at.name === "add") return api("/api/folders", { path: at.arg });
   if (at.name === "usage") return api("/api/usage");
+  if (at.name === "settings" || at.name === "setting") return api("/api/settings");
   return api("/api/threads");
 }
 
@@ -2133,7 +2477,7 @@ async function poll() {
   const at = view;
   try {
     art ||= await api("/art.json");
-    if ((at.name === "thread" || at.name === "usage") && !catalogLoaded) {
+    if ((at.name === "thread" || at.name === "usage" || at.name === "setting") && !catalogLoaded) {
       api("/api/threads").then((list) => {
         if (list) {
           storeCatalog(list);
@@ -2148,6 +2492,7 @@ async function poll() {
     if (mine !== round) return;
     if (failures) note("");
     failures = 0;
+    offline = false;
     if (!held) {
       screens[at.name](data);
       if (at.name === "add") return;
@@ -2166,7 +2511,13 @@ async function poll() {
     }
     if (error === 404) return replace("");
     failures += 1;
-    note("Cannot reach your Mac. Retrying…", "error");
+    if (at.name === "settings" || at.name === "setting") {
+      offline = true;
+      paintSettings();
+      note(settingsData ? OFFLINE : "Cannot reach your Mac. Retrying…");
+    } else {
+      note("Cannot reach your Mac. Retrying…", "error");
+    }
   }
   if (mine === round) timer = setTimeout(poll, held ? 500 : failures < 10 ? 2000 : 30000);
 }
@@ -2205,6 +2556,7 @@ function signedOut() {
   setComposerVisible(false);
   setTabbarVisible(false);
   headerActions.hidden = true;
+  settingsData = null;
   note("");
 }
 
@@ -2212,20 +2564,21 @@ function parse(hash) {
   if (hash.get("t")) return { name: "thread", arg: encodeURIComponent(hash.get("t")) };
   if (hash.get("new")) return { name: "new", arg: hash.get("new") };
   if (hash.has("add")) return { name: "add", arg: hash.get("add") };
+  if (hash.get("s")) return { name: "setting", arg: hash.get("s") };
   const tab = hash.get("tab");
-  if (tab === "agents" || tab === "usage") return { name: tab, arg: "" };
+  if (tab === "agents" || tab === "usage" || tab === "settings") return { name: tab, arg: "" };
   return { name: "home", arg: "" };
 }
 
 function syncTabs(name) {
-  const show = isTabView(name) && Boolean(token);
+  const show = (isTabView(name) || name === "setting") && Boolean(token);
   setTabbarVisible(show);
   if (!show) return;
   const idx = TAB_INDEX[name] ?? 0;
   tabIndicator.style.setProperty("--tab-index", String(idx));
   tabbar.style.setProperty("--tab-index", String(idx));
   for (const btn of tabbar.querySelectorAll(".tab-btn")) {
-    btn.setAttribute("aria-selected", String(btn.dataset.tab === name));
+    btn.setAttribute("aria-selected", String(btn.dataset.tab === (name === "setting" ? "settings" : name)));
   }
 }
 
@@ -2265,7 +2618,8 @@ function route() {
   headerEl.dataset.mode = tabView ? "tab" : chatView ? "chat" : "sub";
   headerEl.classList.remove("is-scrolled");
   content.classList.toggle("chat", chatView);
-  content.classList.toggle("sub", view.name === "add");
+  content.classList.toggle("sub", view.name === "add" || view.name === "setting");
+  content.classList.toggle("tabbed", view.name === "setting");
   applyNavAnimation(navDir);
   navDir = "";
 
@@ -2284,6 +2638,8 @@ function route() {
     home: "Threads",
     agents: "Agents",
     usage: "Usage",
+    settings: "Settings",
+    setting: "Settings",
     thread: "",
     new: "New thread",
     add: "Add project",
@@ -2303,7 +2659,7 @@ function route() {
 
   if (token) {
     note("");
-    const cachedData = viewCache.get(viewKey(view));
+    const cachedData = viewCache.get(view.name === "setting" ? "settings" : viewKey(view));
     if (view.name === "usage" && (cachedData || usageCache)) {
       showUsage(cachedData || usageCache);
     } else if (cachedData && screens[view.name]) {
@@ -2324,6 +2680,7 @@ function route() {
     note("");
   }
   syncTabs(view.name);
+  syncSearch();
   setJumpVisible(false);
   updateComposerControls(false);
   if (token) poll();
@@ -2363,6 +2720,10 @@ for (const btn of tabbar.querySelectorAll(".tab-btn")) {
     if (!target || view.name === target) return;
     const fromIdx = TAB_INDEX[view.name] ?? 0;
     const toIdx = TAB_INDEX[target] ?? 0;
+    if (target === "settings" && view.name === "setting" && history.state?.depth > 0) {
+      navDir = "back";
+      return history.back();
+    }
     replace(target === "home" ? "" : "tab=" + target, toIdx >= fromIdx ? "tab-next" : "tab-prev");
   });
 }
@@ -2383,16 +2744,28 @@ window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if (pickerOpen) closePicker(true);
     else if (projectSheetOpen) closeProjectSheet(true);
+    else if (view.name === "setting") byId("back").click();
+    else if (view.name === "settings" && searching) toggleSearch();
   }
 });
 window.addEventListener("resize", () => {
   if (composer.classList.contains("is-visible")) syncComposerLayout(false);
 });
 noteClose.addEventListener("click", () => note(""));
+filterBtn.addEventListener("click", () => {
+  editableOnly = !editableOnly;
+  syncSearch();
+  paintSettings();
+});
+searchBtn.addEventListener("click", () => toggleSearch());
+searchField.addEventListener("input", () => {
+  query = searchField.value;
+  paintSettings();
+});
 byId("back").addEventListener("click", () => {
   navDir = "back";
   if (history.state?.depth > 0) history.back();
-  else replace("", "back");
+  else replace(view.name === "setting" ? "tab=settings" : "", "back");
 });
 stopBtn.addEventListener("click", () => {
   if (workers && !confirm(`Stop this agent and its ${workers} working agent${workers > 1 ? "s" : ""}?`)) return;
@@ -2542,4 +2915,5 @@ document.addEventListener("visibilitychange", () => {
     poll();
   }
 });
+applyLook();
 route();
