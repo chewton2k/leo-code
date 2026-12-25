@@ -5,7 +5,7 @@
 use crate::core::{Core, TurnEnd, kill_group, kill_group_and_wait};
 use crate::state::{Helper, HelperStatus, Item, Kind, Provider, Question, Settings, State, Status, Step, StepStatus, Thread, thread_dir, truncate};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -526,8 +526,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
         let mut answered = 0;
         let mut last_step = 0;
         let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
+        for line in crate::env::lines_lossy(reader) {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -813,6 +812,34 @@ read line
             assert_eq!(t.helpers.iter().map(|h| (h.name.as_str(), h.status)).collect::<Vec<_>>(), [("Scout", HelperStatus::Done)]);
         }
         interrupt(&core, &id, 2);
+    }
+
+    #[test]
+    fn an_invalid_byte_from_agy_does_not_end_the_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::core::tests::TestDir::new();
+        let (core, id) = crate::core::tests::thread(&dir);
+        let fake = dir.0.join("agy");
+        std::fs::write(&fake, r#"#!/bin/sh
+read line
+printf '\377\376\n'
+echo '{"event":"result","conversation_id":"c","result":{"status":"SUCCESS","response":"harbor"}}'
+read line
+"#).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(|st| {
+            st.settings.agy.path = fake.display().to_string();
+            let t = st.thread_mut(&id).unwrap();
+            (t.provider, t.status, t.turn) = (Provider::Agy, Status::Running, 1);
+        });
+        send(&core, &id, 1, "go", &[]).unwrap();
+        assert!(core.wait_until(Duration::from_secs(20), |st| !st.thread(&id).unwrap().busy()));
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.status, t.final_text.as_deref()), (Status::Idle, Some("harbor")));
+        }
+        interrupt(&core, &id, 1);
     }
 
     #[test]
