@@ -1141,9 +1141,19 @@ pub fn worktree_state(repo: &str, path: &str) -> Result<(bool, usize), String> {
 }
 
 pub fn create_pr(cwd: &str) -> Result<String, String> {
+    create_pr_with(cwd, "", "")
+}
+
+pub fn create_pr_with(cwd: &str, title: &str, body: &str) -> Result<String, String> {
     git(cwd, &["push", "-u", "origin", "HEAD"])?;
     let mut command = Command::new("gh");
-    command.args(["pr", "create", "--fill"]).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0");
+    command.args(["pr", "create"]);
+    if title.is_empty() {
+        command.arg("--fill");
+    } else {
+        command.arg(format!("--title={title}")).arg(format!("--body={body}"));
+    }
+    command.env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0");
     let out = timed(command, cwd, "gh pr create", ACTION_TIMEOUT, None)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
@@ -1161,6 +1171,7 @@ pub struct Pr {
     pub title: String,
     pub url: String,
     pub head: String,
+    pub base: String,
     pub state: String,
     pub draft: bool,
     pub conflicting: bool,
@@ -1201,6 +1212,7 @@ pub fn parse_pr(json: &str) -> Result<Pr, String> {
         url: text(&v["url"]),
         state: text(&v["state"]),
         head: v["headRefOid"].as_str().unwrap_or_default().to_string(),
+        base: text(&v["baseRefName"]),
         draft: v["isDraft"].as_bool().unwrap_or(false),
         conflicting: v["mergeable"].as_str() == Some("CONFLICTING"),
         checks,
@@ -1256,7 +1268,7 @@ pub fn pulls(cwd: &str) -> Result<Vec<Pull>, String> {
 }
 
 pub fn pr_status(cwd: &str) -> Result<Option<Pr>, String> {
-    match gh(cwd, &["pr", "view", "--json", "number,title,url,state,isDraft,mergeable,statusCheckRollup,headRefOid"]) {
+    match gh(cwd, &["pr", "view", "--json", "number,title,url,state,isDraft,mergeable,statusCheckRollup,headRefOid,baseRefName"]) {
         Ok(json) => parse_pr(&json).map(Some),
         Err(e) if e.contains("no pull requests found") => Ok(None),
         Err(e) => Err(e),
@@ -1791,12 +1803,12 @@ mod pr_tests {
 
     #[test]
     fn a_pull_request_reports_each_check_and_refuses_a_merge_when_one_failed() {
-        let pr = parse_pr(r#"{"number":19,"title":"Set up","url":"https://github.com/o/r/pull/19","state":"OPEN","isDraft":false,"mergeable":"MERGEABLE",
+        let pr = parse_pr(r#"{"number":19,"title":"Set up","url":"https://github.com/o/r/pull/19","state":"OPEN","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE",
             "statusCheckRollup":[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"},
             {"__typename":"CheckRun","name":"build","status":"IN_PROGRESS","conclusion":""},
             {"__typename":"StatusContext","context":"lint","state":"SUCCESS"}]}"#)
         .unwrap();
-        assert_eq!((pr.number, pr.count(CheckState::Passed), pr.count(CheckState::Pending)), (19, 2, 1));
+        assert_eq!((pr.number, pr.base.as_str(), pr.count(CheckState::Passed), pr.count(CheckState::Pending)), (19, "main", 2, 1));
         assert!(pr.can_merge());
         let failed = parse_pr(r#"{"number":2,"state":"OPEN","statusCheckRollup":[{"name":"test","conclusion":"FAILURE"}]}"#).unwrap();
         assert!(!failed.can_merge() && failed.count(CheckState::Failed) == 1);

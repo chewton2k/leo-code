@@ -244,6 +244,9 @@ impl Core {
             let mut codex_spent = false;
             let busy_workers: Vec<String> = st.children(thread).filter(|c| c.busy()).map(|c| c.id.clone()).collect();
             let (children_busy, auto_continue) = (!busy_workers.is_empty(), settings.auto_continue);
+            let low_plan = st.thread(thread).is_some_and(|t| {
+                crate::ui::plan_limits(st, t.provider).iter().any(|(_, remaining, _)| *remaining <= 10.0)
+            });
             // Workers a self-started turn's lead was still waiting on that have finished since.
             let waited = st.thread(thread).map(|t| t.harness.awaiting.clone()).unwrap_or_default();
             let unheard: String = st.children(thread).filter(|c| !c.busy() && waited.contains(&c.id)).map(worker_report).collect();
@@ -374,6 +377,14 @@ impl Core {
                         }
                         // A compaction that just finished still owes the turn before it its follow-up.
                         let next = if asking || rebuilding > 0 { FollowUp::None } else { follow_up(t, children_busy, auto_continue, unix_now()) };
+                        let next = if low_plan && matches!(next, FollowUp::Until { .. }) {
+                            FollowUp::EndUntil("Stopped working: plan has 10% or less left".into())
+                        } else if low_plan && matches!(next, FollowUp::Measure) && t.harness.goal.as_ref().is_some_and(|g| g.cmd == REVIEW) {
+                            t.harness.goal = None;
+                            FollowUp::Stop("Stopped working: plan has 10% or less left".into())
+                        } else {
+                            next
+                        };
                         let start = if !unheard.is_empty() && !children_busy && !asking && !asks(&t.items) && auto_continue && t.harness.pokes < MAX_POKES {
                             Some(self.auto_turn(t, format!("{WORKERS_DONE}{unheard}")))
                         } else {
