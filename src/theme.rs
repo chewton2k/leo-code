@@ -4,7 +4,7 @@
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, TextStyle};
 use eframe::egui::epaint::text::VariationCoords;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 pub const TILES: [Color32; 6] = [
     Color32::from_rgb(0x3b, 0x6f, 0xd8),
@@ -106,6 +106,26 @@ const LIGHT: Palette = Palette {
 
 static IS_LIGHT: AtomicBool = AtomicBool::new(false);
 
+pub const TRANSCRIPT_FONTS: [(&str, &str); 3] = [("inter", "Inter"), ("instrument", "Instrument"), ("newsreader", "Newsreader")];
+pub const DEFAULT_CHAT_WIDTH: f32 = 760.0;
+pub const DEFAULT_TRANSCRIPT_SIZE: f32 = 14.0;
+pub const WIDE_CHAT: f32 = 4000.0;
+
+static FONT: AtomicU8 = AtomicU8::new(0);
+static SIZE: AtomicU32 = AtomicU32::new(DEFAULT_TRANSCRIPT_SIZE.to_bits());
+static CHAT_WIDTH: AtomicU32 = AtomicU32::new(DEFAULT_CHAT_WIDTH.to_bits());
+
+pub fn set_reading(font: &str, size: f32, chat_width: f32) {
+    let font = TRANSCRIPT_FONTS.iter().position(|(key, _)| *key == font).unwrap_or(0);
+    FONT.store(font as u8, Ordering::Relaxed);
+    SIZE.store(size.clamp(12.0, 20.0).to_bits(), Ordering::Relaxed);
+    CHAT_WIDTH.store(chat_width.max(480.0).to_bits(), Ordering::Relaxed);
+}
+
+pub fn chat_width() -> f32 {
+    f32::from_bits(CHAT_WIDTH.load(Ordering::Relaxed))
+}
+
 /// The palette for the current appearance.
 pub const QR_LIGHT: Color32 = Color32::WHITE;
 pub const QR_DARK: Color32 = Color32::BLACK;
@@ -157,12 +177,21 @@ pub fn mono(size: f32) -> FontId {
 
 /// What a person writes: their messages and thread titles.
 pub fn writing(size: f32) -> FontId {
-    reading(size)
+    prose(size)
 }
 
 /// The agents' voice: their replies, like notes from a colleague.
 pub fn voice(size: f32) -> FontId {
-    reading(size)
+    prose(size)
+}
+
+fn prose(size: f32) -> FontId {
+    let scale = f32::from_bits(SIZE.load(Ordering::Relaxed)) / DEFAULT_TRANSCRIPT_SIZE;
+    prose_in(TRANSCRIPT_FONTS[usize::from(FONT.load(Ordering::Relaxed))].0, size * scale)
+}
+
+pub fn prose_in(font: &str, size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(if font == "inter" { "reading".into() } else { font.into() }))
 }
 
 fn reading(size: f32) -> FontId {
@@ -247,6 +276,15 @@ pub fn install(ctx: &egui::Context) {
     }
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("phosphor".into());
     fonts.families.insert(FontFamily::Name("reading".into()), fonts.families[&FontFamily::Proportional].clone());
+    for (family, bytes) in [
+        ("instrument", &include_bytes!("../assets/fonts/InstrumentSans-Regular.ttf")[..]),
+        ("newsreader", &include_bytes!("../assets/fonts/Newsreader-Regular.ttf")[..]),
+    ] {
+        fonts.font_data.insert(family.into(), Arc::new(FontData::from_static(bytes)));
+        let mut faces = fonts.families[&FontFamily::Proportional].clone();
+        faces.insert(0, family.into());
+        fonts.families.insert(FontFamily::Name(family.into()), faces);
+    }
     let mut medium = fonts.families[&FontFamily::Proportional].clone();
     medium.insert(0, "inter-medium".into());
     fonts.families.insert(FontFamily::Proportional, medium.clone());

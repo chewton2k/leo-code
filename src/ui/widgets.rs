@@ -409,18 +409,22 @@ pub(super) fn label_with_note(ui: &mut Ui, label: &str, note: &str) {
     });
 }
 
-/// Centered transcript column, max 760 wide with 20px gutters.
+/// Centered page column, max 760 wide with 20px gutters.
 pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
-    column_beside(ui, 0.0, f);
+    column_in(ui, 0.0, crate::theme::DEFAULT_CHAT_WIDTH, f);
 }
 
 /// The column centered in the whole chat, moving left only as far as `covered` points on its right need.
 pub(super) fn column_beside(ui: &mut Ui, covered: f32, f: impl FnOnce(&mut Ui)) {
+    column_in(ui, covered, crate::theme::chat_width(), f);
+}
+
+fn column_in(ui: &mut Ui, covered: f32, max: f32, f: impl FnOnce(&mut Ui)) {
     let rect = ui.available_rect_before_wrap();
     let clip = ui.clip_rect();
     let left = rect.left().max(clip.left());
     let rect = rect.with_min_x(left).with_max_x(rect.right().min(clip.right()).max(left));
-    let (min, max) = column_span(rect.x_range(), covered);
+    let (min, max) = span(rect.x_range(), covered, max);
     let rect = rect.with_min_x(min).with_max_x(max);
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.set_width(rect.width());
@@ -430,7 +434,11 @@ pub(super) fn column_beside(ui: &mut Ui, covered: f32, f: impl FnOnce(&mut Ui)) 
 }
 
 pub(super) fn column_span(free: egui::Rangef, covered: f32) -> (f32, f32) {
-    let width = (free.span() - 40.0).clamp(0.0, 760.0);
+    span(free, covered, crate::theme::chat_width())
+}
+
+fn span(free: egui::Rangef, covered: f32, max: f32) -> (f32, f32) {
+    let width = (free.span() - 40.0).clamp(0.0, max);
     let centered = (free.min + free.max + covered - width) / 2.0;
     let left = centered.min(free.max - 20.0 - width).max(free.min);
     (left, left + width)
@@ -561,6 +569,8 @@ mod tests {
         assert_eq!(column_span(free(1400.0), 300.0), (470.0, 1230.0));
         assert_eq!(column_span(free(900.0), 300.0), (120.0, 880.0));
         assert_eq!(column_span(free(500.0), 300.0), (20.0, 480.0));
+        assert_eq!(super::span(free(1000.0), 0.0, 640.0), (180.0, 820.0));
+        assert_eq!(super::span(free(1000.0), 0.0, 4000.0), (20.0, 980.0));
     }
 
     #[test]

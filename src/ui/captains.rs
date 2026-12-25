@@ -292,6 +292,10 @@ impl App {
                 self.edit_captain(thread);
                 ui.close();
             }
+            if ui.button(if thread.muted { "Unmute notifications" } else { "Mute notifications" }).clicked() {
+                self.core.set_thread(&thread.id, |t| t.muted = !t.muted);
+                ui.close();
+            }
             if ui.button("Delete captain").clicked() {
                 ui.data_mut(|data| data.insert_temp(egui::Id::new(sidebar::DELETE), thread.id.clone()));
                 ui.close();

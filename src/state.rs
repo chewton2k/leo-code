@@ -218,6 +218,8 @@ pub struct Project {
     pub setup: String,
     #[serde(default)]
     pub scripts: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -405,6 +407,12 @@ pub struct Thread {
     pub turn: u64,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
     /// Messages typed while the thread was busy, sent in order when the turn ends.
     #[serde(default)]
     pub queue: Vec<String>,
@@ -653,6 +661,9 @@ impl Thread {
             usage: self.usage.clone(),
             turn: self.turn,
             archived: self.archived,
+            pinned: self.pinned,
+            muted: self.muted,
+            unread: self.unread,
             queue: self.queue.clone(),
             queue_images: self.queue_images.clone(),
             last_active: self.last_active,
@@ -737,6 +748,21 @@ pub struct Settings {
     pub remote: bool,
     /// System notification when an agent finishes or needs you while leo is in the background.
     pub notify: bool,
+    pub notify_finished: bool,
+    pub notify_approval: bool,
+    pub notify_failed: bool,
+    pub notify_sound: bool,
+    pub sound_name: String,
+    pub send_on_enter: bool,
+    pub steer_mid_turn: bool,
+    pub ui_zoom: f32,
+    pub transcript_font: String,
+    pub transcript_size: f32,
+    pub chat_width: f32,
+    pub sidebar_sort: SidebarSort,
+    pub row_status: bool,
+    pub row_plan: bool,
+    pub row_branch: bool,
     /// Keep the Mac awake while any agent works.
     pub keep_awake: bool,
     pub auto_update: bool,
@@ -773,6 +799,15 @@ pub struct Settings {
     pub profiles: Vec<Profile>,
     pub favorite_models: Vec<String>,
     pub shortcuts: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub enum SidebarSort {
+    Recent,
+    #[default]
+    Created,
+    Alphabetical,
+    Status,
 }
 
 /// A reusable worker: unset fields leave the delegation's own choice.
@@ -818,6 +853,21 @@ impl Default for Settings {
             reduce_motion: false,
             remote: false,
             notify: true,
+            notify_finished: true,
+            notify_approval: true,
+            notify_failed: true,
+            notify_sound: false,
+            sound_name: "Tink".into(),
+            send_on_enter: false,
+            steer_mid_turn: false,
+            ui_zoom: 1.0,
+            transcript_font: "inter".into(),
+            transcript_size: 14.0,
+            chat_width: 760.0,
+            sidebar_sort: SidebarSort::default(),
+            row_status: true,
+            row_plan: true,
+            row_branch: false,
             keep_awake: true,
             auto_update: true,
             sidebar_width: None,
@@ -973,6 +1023,11 @@ impl State {
         let t = self.threads.iter_mut().find(|t| t.id == id).filter(|t| edit(t))?;
         t.rev += 1;
         Some(t)
+    }
+    pub fn muted(&self, t: &Thread) -> bool {
+        t.muted
+            || self.project(&t.project).is_some_and(|p| p.muted)
+            || t.parent.as_deref().and_then(|id| self.thread(id)).is_some_and(|parent| self.muted(parent))
     }
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
@@ -1252,6 +1307,9 @@ mod tests {
                 archived: false,
                 queue: vec![],
                 queue_images: vec![],
+                pinned: false,
+                muted: false,
+                unread: false,
                 last_active: 0,
                 context_tokens: 0,
                 context_window: 0,
@@ -1307,6 +1365,9 @@ mod tests {
                 archived: false,
                 queue: vec![],
                 queue_images: vec![],
+                pinned: false,
+                muted: false,
+                unread: false,
                 last_active: 0,
                 context_tokens: 0,
                 context_window: 0,
