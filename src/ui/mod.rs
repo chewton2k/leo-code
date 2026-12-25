@@ -20,6 +20,7 @@ mod compare;
 mod composer;
 mod details;
 mod diff;
+mod git_history;
 mod history;
 pub(crate) use history::past_matches;
 mod schedules;
@@ -217,6 +218,7 @@ pub struct App {
     terminal_job: Option<(String, Job<crate::terminal::Terminal>)>,
     shells: shells::Shells,
     pulls: activity::Pulls,
+    git_history: git_history::GitHistory,
     quitting: bool,
     quit_shortcut: QuitShortcut,
     first_frame: bool,
@@ -421,6 +423,7 @@ impl App {
             terminal_job: None,
             shells: Default::default(),
             pulls: Default::default(),
+            git_history: Default::default(),
             quitting: false,
             quit_shortcut: QuitShortcut::default(),
             first_frame: true,

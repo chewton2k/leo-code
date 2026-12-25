@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 const DIFF_CAP: usize = 1 << 20;
 const READ_CAP: usize = 16 << 20;
 const PREVIEW_CAP: u64 = 64 * 1024;
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 const CUT_NOTE: &str = "Diff too large to show in full. Whole-file actions include the changes not shown";
 
@@ -91,7 +91,7 @@ pub fn can_auto_stage_or_commit(cwd: &str) -> bool {
 }
 
 /// Run Git with a deadline.
-fn git_timed(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String> {
+pub(crate) fn git_timed(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String> {
     git_timed_at(cwd, args, limit, None, None)
 }
 
@@ -341,7 +341,7 @@ pub fn commit(cwd: &str, message: &str, paths: &[String]) -> Result<String, Stri
     git(cwd, &["log", "-1", "--format=%h %s"]).map(|s| s.trim().to_string())
 }
 
-fn diff_bytes(root: &str, from: &[&str], paths: &[&str], limit: Duration) -> Result<(Vec<u8>, bool), String> {
+pub(crate) fn diff_bytes(root: &str, from: &[&str], paths: &[&str], limit: Duration) -> Result<(Vec<u8>, bool), String> {
     let mut command = Command::new("git");
     command
         .args(["--no-optional-locks", "--literal-pathspecs", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false"])
@@ -1151,10 +1151,51 @@ pub fn parse_pr(json: &str) -> Result<Pr, String> {
 }
 
 fn gh(cwd: &str, args: &[&str]) -> Result<String, String> {
+    gh_timed(cwd, args, ACTION_TIMEOUT)
+}
+
+fn gh_timed(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String> {
     let mut command = Command::new("gh");
     command.args(args).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0");
-    let out = timed(command, cwd, "gh", ACTION_TIMEOUT, None)?;
+    let out = timed(command, cwd, "gh", limit, None)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// A pull request as `gh pr list` reports it. `head` is its last commit and `merge` the commit that landed it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pull {
+    pub number: u64,
+    pub url: String,
+    pub state: String,
+    pub branch: String,
+    pub base: String,
+    pub head: String,
+    pub merge: Option<String>,
+    pub draft: bool,
+}
+
+pub fn parse_pulls(json: &str) -> Result<Vec<Pull>, String> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(json).map_err(|e| format!("gh pr list: {e}"))?;
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    let pull = |v: &serde_json::Value| {
+        Some(Pull {
+            number: v["number"].as_u64()?,
+            url: text(&v["url"]),
+            state: text(&v["state"]),
+            branch: text(&v["headRefName"]),
+            base: text(&v["baseRefName"]),
+            head: text(&v["headRefOid"]),
+            merge: v["mergeCommit"]["oid"].as_str().map(str::to_owned),
+            draft: v["isDraft"].as_bool().unwrap_or(false),
+        })
+    };
+    Ok(list.iter().filter_map(pull).collect())
+}
+
+/// The newest 300 pull requests in any state.
+pub fn pulls(cwd: &str) -> Result<Vec<Pull>, String> {
+    let fields = "number,url,state,headRefName,baseRefName,headRefOid,mergeCommit,isDraft";
+    parse_pulls(&gh_timed(cwd, &["pr", "list", "--state", "all", "--limit", "300", "--json", fields], Duration::from_secs(20))?)
 }
 
 pub fn pr_status(cwd: &str) -> Result<Option<Pr>, String> {
