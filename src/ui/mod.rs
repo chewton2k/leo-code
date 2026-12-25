@@ -133,6 +133,9 @@ pub struct App {
     import: Option<import::Import>,
     cloning: Option<import::Cloning>,
     sidebar_hidden: bool,
+    zoom: f32,
+    row_fields: (bool, bool, bool),
+    pinned_at: Option<(String, Instant)>,
     /// Turn last viewed per thread this session; a finished turn beyond it is unread.
     seen_turn: std::collections::HashMap<String, u64>,
     toasts: Vec<Toast>,
@@ -319,6 +322,9 @@ impl App {
             cloning: None,
             sidebar_hidden: false,
             seen_turn,
+            zoom: 1.0,
+            row_fields: (true, true, false),
+            pinned_at: None,
             toasts: Vec::new(),
             seen_busy: Default::default(),
             seen_stopping: HashSet::new(),
@@ -416,9 +422,16 @@ impl App {
         self.show_agents = false;
         self.show_settings = false;
         self.project = Some(project);
+        self.clear_unread(&thread);
         self.thread = Some(thread);
         self.composing = false;
         self.focus_composer = true;
+    }
+
+    fn clear_unread(&self, thread: &str) {
+        if self.core.lock().thread(thread).is_some_and(|t| t.unread) {
+            self.core.set_thread(thread, |t| t.unread = false);
+        }
     }
 
     fn new_thread(&mut self) {
@@ -561,7 +574,7 @@ impl App {
     /// Deliver the draft into the running turn now; the draft stays if that fails.
     fn steer(&mut self) {
         self.sync_draft();
-        if composer::has_images(self.draft_key()) || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        if composer::has_images(self.draft_key()) || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 || composer::is_leo_command(&self.draft) {
             self.send();
             return;
         }
@@ -709,8 +722,12 @@ impl App {
         if enter && !self.page_open() && !self.show_settings && !terminal_focused
             && ctx.memory(|m| m.focused()).is_none_or(|id| self.draft_key().is_some_and(|key| id == composer::draft_id().with(key)))
         {
-            let busy = self.thread.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(|t| t.busy()));
-            if busy {
+            let (busy, queues) = {
+                let st = self.core.lock();
+                let busy = self.thread.as_ref().is_some_and(|id| st.thread(id).is_some_and(|t| t.busy()));
+                (busy, st.settings.send_on_enter && st.settings.steer_mid_turn)
+            };
+            if busy && !queues {
                 self.steer();
             } else {
                 self.send();
@@ -777,7 +794,8 @@ impl App {
             .filter(|t| &t.project == project && (!query.is_empty() || !(closed || t.archived)))
             .collect();
         let visible = sidebar::matching_threads(&scope, &st.projects, &query);
-        let threads: Vec<_> = scope.iter().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).collect();
+        let leads = scope.iter().copied().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).collect();
+        let threads = sidebar::arrange(leads, st.settings.sidebar_sort, |t| sidebar::agent_counts(&t.id, &st.threads).1 > 0, |t| self.thread_unread(t));
         let len = threads.len();
         if len == 0 {
             return;
@@ -860,13 +878,21 @@ impl App {
                         .max_height(max_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
+                            let send_on_enter = self.core.lock().settings.send_on_enter;
                             egui::Grid::new("shortcut-keys").spacing([16.0, 6.0]).show(ui, |ui| {
                                 for (bound, description) in SHORTCUTS {
-                                    match bound {
-                                        Bound::Fixed(keys) => keycap(ui, keys),
-                                        Bound::Set(action, ..) => keycap(ui, &self.keys.label(*action)),
+                                    let description = match bound {
+                                        Bound::Fixed(keys) => {
+                                            let (keys, description) = keys::shown(keys, description, send_on_enter);
+                                            keycap(ui, keys);
+                                            description
+                                        }
+                                        Bound::Set(action, ..) => {
+                                            keycap(ui, &self.keys.label(*action));
+                                            description
+                                        }
                                     };
-                                    ui.label(RichText::new(*description).color(p().text));
+                                    ui.label(RichText::new(description).color(p().text));
                                     ui.end_row();
                                 }
                             });
@@ -1039,7 +1065,7 @@ impl eframe::App for App {
             }
         }
         // AppKit resets the buttons on resize and full screen; re-place them every frame (cheap).
-        crate::mac::place_traffic_lights(20.0, 30.0);
+        crate::mac::place_traffic_lights(20.0, 44.0 * f64::from(ctx.zoom_factor()) - 14.0);
         if std::env::var("LEO_SIZE").is_ok() && self.first_frame {
             if let Some(n) = crate::mac::window_number() {
                 eprintln!("leo: window id {n}");
@@ -1069,10 +1095,24 @@ impl eframe::App for App {
         self.hot.clear();
         self.preview.start_frame();
         let ctx = ui.ctx().clone();
-        let (theme, background, reduce_motion) = {
+        // ⌘+, ⌘− and ⌘0 change egui's zoom directly, so keep the setting in step with them.
+        let keyed = ctx.zoom_factor();
+        if (keyed - self.zoom).abs() > 0.001 {
+            self.zoom = keyed;
+            self.core.update(|st| st.settings.ui_zoom = keyed);
+        }
+        if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            crate::mac::recheck_notifications();
+        }
+        let (theme, background, reduce_motion, zoom) = {
             let st = self.core.lock();
-            (st.settings.theme.clone(), st.settings.background.clone(), st.settings.reduce_motion)
+            crate::theme::set_reading(&st.settings.transcript_font, st.settings.transcript_size, st.settings.chat_width);
+            (st.settings.theme.clone(), st.settings.background.clone(), st.settings.reduce_motion, st.settings.ui_zoom.clamp(0.5, 2.5))
         };
+        if zoom != self.zoom {
+            self.zoom = zoom;
+            ctx.set_zoom_factor(zoom);
+        }
         crate::theme::follow_system(&ctx, &theme, reduce_motion);
         if self.thread.is_some() || self.composing {
             (self.compare, self.captain_form) = (None, None);
@@ -1151,7 +1191,7 @@ impl eframe::App for App {
                 if !self.page_open() {
                     let shown = ctx.animate_bool_responsive(egui::Id::new("overview-card").with("animation"), card);
                     let column = full.width() - details::CARD_WIDTH * shown;
-                    let reading = on_thread.then(|| (full.left() + column / 2.0, (column - 40.0).clamp(0.0, 760.0)));
+                    let reading = on_thread.then(|| (full.left() + column / 2.0, (column - 40.0).clamp(0.0, crate::theme::chat_width())));
                     sky::paint(ui, full, &background, reading);
                 }
                 self.side.card = card;
@@ -1311,6 +1351,27 @@ fn focused_text_edit(ctx: &egui::Context) -> Option<egui::Id> {
     ctx.memory(|m| m.focused()).filter(|id| egui::TextEdit::load_state(ctx, *id).is_some())
 }
 
+pub(super) const SOUNDS: [(&str, &str); 4] = [("Tink", "Subtle chime"), ("Glass", "Glass"), ("Ping", "Ping"), ("Pop", "Pop")];
+
+pub(super) fn play_sound(name: &str) {
+    let name = SOUNDS.iter().find(|(file, _)| *file == name).map_or(SOUNDS[0].0, |(file, _)| file);
+    let path = format!("/System/Library/Sounds/{name}.aiff");
+    if cfg!(all(target_os = "macos", not(test))) {
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("afplay").arg(path).status();
+        });
+    }
+}
+
+fn alerts_on(settings: &Settings, status: Status) -> bool {
+    settings.notify
+        && match status {
+            Status::WaitingApproval => settings.notify_approval,
+            Status::Failed => settings.notify_failed,
+            _ => settings.notify_finished,
+        }
+}
+
 fn notify(title: &str, body: &str) {
     if crate::mac::notify(title, body) {
         return;
@@ -1374,13 +1435,13 @@ impl App {
                 .chain(just_stopped)
                 .map(|t| {
                     let stopped = t.items.last().is_some_and(|item| matches!(item.kind, Kind::Notice) && item.text == "Stopped");
-                    (t.id.clone(), (face(t).1, t.title.clone(), t.status, stopped))
+                    (t.id.clone(), (face(t).1, t.title.clone(), t.status, stopped, st.muted(t)))
                 })
                 .collect();
-            (busy, waiting, stopping, names, (st.settings.notify, st.settings.keep_awake), pending, sig)
+            (busy, waiting, stopping, names, st.settings.clone(), pending, sig)
         };
-        let (notify_enabled, keep_awake) = settings;
-        for (id, (_, title, status, stopped)) in &names {
+        let (notify_enabled, keep_awake) = (settings.notify, settings.keep_awake);
+        for (id, (_, title, status, stopped, _)) in &names {
             if *status != Status::Idle || !self.seen_busy.contains(id) || busy.contains(id) {
                 continue;
             }
@@ -1401,15 +1462,25 @@ impl App {
             }
         }
         if notify_enabled && !focused && !self.first_frame {
+            let mut sound = false;
             for id in self.seen_busy.difference(&busy) {
-                if let Some((name, title, status, _)) = names.get(id) {
+                if let Some((name, title, status, _, false)) = names.get(id)
+                    && alerts_on(&settings, *status)
+                {
                     notify(title, &format!("{name} {}", if *status == Status::Failed { "stopped with an error" } else { "finished" }));
+                    sound = true;
                 }
             }
             for id in waiting.difference(&self.seen_waiting) {
-                if let Some((name, title, _, _)) = names.get(id) {
+                if let Some((name, title, _, _, false)) = names.get(id)
+                    && alerts_on(&settings, Status::WaitingApproval)
+                {
                     notify(title, &format!("{name} needs you"));
+                    sound = true;
                 }
+            }
+            if sound && settings.notify_sound {
+                play_sound(&settings.sound_name);
             }
         }
         for text in self.core.take_usage_warnings() {
@@ -1732,6 +1803,101 @@ mod tests {
         app.open_thread(project, first.clone());
         app.send();
         assert_eq!(app.core.lock().thread(&first).unwrap().queue, ["private"]);
+    }
+
+    fn key(modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn the_send_key_and_mid_turn_settings_decide_what_return_does() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.core.edit(&id, |t| t.status = Status::Running);
+        app.open_thread(project, id.clone());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let press = |app: &mut App, event: Option<egui::Event>| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+            let input = egui::RawInput { screen_rect: Some(screen), events: event.into_iter().collect(), ..Default::default() };
+            let thread = app.core.lock().thread(&id).cloned();
+            let _ = ctx.run_ui(input, |ui| {
+                app.shortcuts(ui);
+                app.composer(ui, thread.as_ref(), false);
+            });
+        };
+        // With no Codex server a steer fails without spawning anything: it stays in the transcript and then queues.
+        let send = |app: &mut App, text: &str, modifiers: egui::Modifiers| {
+            let before = app.core.lock().thread(&id).unwrap().items.len();
+            app.draft = text.into();
+            press(app, Some(key(modifiers)));
+            let steered = app.core.lock().thread(&id).unwrap().items.len() > before;
+            let waited = Instant::now();
+            while !app.core.lock().thread(&id).unwrap().queue.iter().any(|queued| queued == text) {
+                assert!(waited.elapsed() < Duration::from_secs(5), "{text} was neither queued nor steered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(app.draft, "");
+            steered
+        };
+        app.sync_draft();
+        press(&mut app, None);
+        let (plain, command) = (egui::Modifiers::NONE, egui::Modifiers::COMMAND);
+        assert!(!send(&mut app, "queue, return", plain));
+        assert!(send(&mut app, "queue, command return", command));
+
+        app.core.update(|st| st.settings.steer_mid_turn = true);
+        assert!(!send(&mut app, "steer, return", plain));
+        assert!(send(&mut app, "steer, command return", command));
+
+        app.core.update(|st| st.settings.send_on_enter = true);
+        assert!(send(&mut app, "enter sends and steers, return", plain));
+        assert!(!send(&mut app, "enter sends and steers, command return", command));
+
+        app.core.update(|st| st.settings.steer_mid_turn = false);
+        assert!(!send(&mut app, "enter sends and queues, return", plain));
+        assert!(send(&mut app, "enter sends and queues, command return", command));
+
+        let queued = app.core.lock().thread(&id).unwrap().queue.len();
+        app.draft = "new line".into();
+        press(&mut app, Some(key(egui::Modifiers::SHIFT)));
+        assert!(app.draft.contains('\n') && app.core.lock().thread(&id).unwrap().queue.len() == queued, "{:?}", app.draft);
+
+        app.draft = "composing".into();
+        press(&mut app, Some(egui::Event::Ime(egui::ImeEvent::Preedit { text: "ni".into(), active_range_chars: None })));
+        press(&mut app, Some(key(plain)));
+        assert_eq!(app.core.lock().thread(&id).unwrap().queue.len(), queued);
+    }
+
+    #[test]
+    fn alerts_follow_their_own_switch_and_mutes_cover_workers() {
+        let mut settings = Settings::default();
+        assert!([Status::Idle, Status::Failed, Status::WaitingApproval].into_iter().all(|s| alerts_on(&settings, s)));
+        settings.notify_failed = false;
+        assert!(!alerts_on(&settings, Status::Failed) && alerts_on(&settings, Status::Idle));
+        settings.notify = false;
+        assert!(!alerts_on(&settings, Status::WaitingApproval));
+
+        let dir = crate::core::tests::TestDir::new();
+        let core = Core::new(crate::store::Store::open(dir.0.clone()), || {});
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let lead = core.new_thread(&project, Provider::Claude, "default", None);
+        let worker = core.new_thread(&project, Provider::Codex, "default", None);
+        core.edit(&worker, |t| t.parent = Some(lead.clone()));
+        let muted = || {
+            let st = core.lock();
+            st.muted(st.thread(&worker).unwrap())
+        };
+        assert!(!muted());
+        core.set_thread(&lead, |t| t.muted = true);
+        assert!(muted());
+        core.set_thread(&lead, |t| t.muted = false);
+        core.set_project_muted(&project, true);
+        assert!(muted());
     }
 
     #[test]
