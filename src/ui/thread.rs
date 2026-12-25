@@ -1128,6 +1128,7 @@ impl App {
                     });
                 }
                 Kind::Child { thread } => self.child_card(ui, item, thread),
+                Kind::Review { by, state } => self.review_card(ui, item, *by, *state),
             }
             let used = ui.min_rect();
             let ui = transcript;
@@ -1476,7 +1477,7 @@ impl App {
                 if now.clicked() {
                     self.core.retry_now(&t.id);
                 }
-                let change = ui.button("Change backup");
+                let change = ui.button("Change setting");
                 self.hot.insert("overload-change", change.rect);
                 if change.clicked() {
                     if !self.show_settings {
@@ -1486,6 +1487,31 @@ impl App {
                 }
             });
         }
+    }
+
+    fn review_card(&self, ui: &mut Ui, item: &Item, by: Provider, state: Reviewed) {
+        let (word, comments) = match state {
+            Reviewed::Running if self.core.reviewing(&item.id) => ("running", String::new()),
+            Reviewed::Running => ("stopped", String::new()),
+            Reviewed::Found(0) => ("done", " · no comments".into()),
+            Reviewed::Found(1) => ("done", " · 1 comment".into()),
+            Reviewed::Found(n) => ("done", format!(" · {n} comments")),
+            Reviewed::Failed => ("failed", String::new()),
+        };
+        card(p().raised).shadow(lift()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(tag(word));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(provider_logo(by, 14.0));
+                        ui.add(egui::Label::new(RichText::new(&item.text).color(p().text)).truncate());
+                    });
+                });
+            });
+            ui.label(RichText::new(format!("{} · read only{comments}", by.short_label())).size(12.0).color(p().muted));
+        });
     }
 
     fn working_row(&self, ui: &mut Ui, t: &Thread) {

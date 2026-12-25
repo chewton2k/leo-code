@@ -210,7 +210,8 @@ impl Core {
             t.status = Status::Running;
             t.overload = overload;
             self.kill_agent(thread);
-            let notice = match t.item_mut(&old) {
+            // The line saying which backup answered stays; a later unrelated retry gets its own.
+            let notice = match t.item_mut(&old).filter(|i| i.detail != BACKUP_NOTE || !detail.is_empty()) {
                 Some(i) => {
                     (i.text, i.detail) = (note, detail.into());
                     old

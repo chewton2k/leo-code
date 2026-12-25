@@ -18,9 +18,20 @@ pub(super) struct DiffNote {
     new_side: bool,
     pub(super) text: String,
     pub(super) note: String,
+    /// The reviewer and its card, for a comment an agent left.
+    pub(super) by: Option<(Provider, String)>,
 }
 
 impl DiffNote {
+    pub(super) fn from_review(f: crate::core::Finding, by: Provider, card: &str) -> Self {
+        DiffNote { path: f.path, line: f.line, new_side: f.new_side, text: f.text, note: f.note, by: Some((by, card.to_string())) }
+    }
+
+    /// Where the comments a person dropped wait for the panel to tell the reviewer's card.
+    pub(super) fn dropped(store: egui::Id) -> egui::Id {
+        store.with("dropped")
+    }
+
     pub(super) fn still_in<'a>(&self, files: impl IntoIterator<Item = &'a FileChange>) -> bool {
         files.into_iter().filter(|f| f.path == self.path).any(|f| {
             f.lines.iter().zip(&f.nums).any(|(l, &(old, new))| {
@@ -347,18 +358,26 @@ impl Notes {
                 ui.set_width(width - 40.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let delete = ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false).min_size(vec2(24.0, 24.0)));
-                    delete.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Remove comment"));
-                    if delete.on_hover_text("Remove comment").clicked() {
+                    let remove_label = if c.by.is_some() { "Drop this comment" } else { "Remove comment" };
+                    delete.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, remove_label));
+                    if delete.on_hover_text(remove_label).clicked() {
                         remove = Some(i);
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if let Some((by, _)) = &c.by {
+                            ui.add(provider_logo(*by, 13.0));
+                        }
                         ui.add(egui::Label::new(RichText::new(&c.note).size(12.0).color(p().text)).wrap());
                     });
                 });
             });
         }
         if let Some(i) = remove {
-            self.notes.remove(i);
+            let note = self.notes.remove(i);
+            if note.by.is_some() {
+                let store = DiffNote::dropped(self.store);
+                ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<DiffNote>>(store).push(note));
+            }
         }
         let staged = self.staged;
         let Some(d) = self.draft.as_mut().filter(|d| d.idx == idx && d.staged == staged && d.path == file.path) else { return };
@@ -381,7 +400,7 @@ impl Notes {
         if done.is_some() {
             let note = d.note.trim().to_string();
             if !note.is_empty() {
-                self.notes.push(DiffNote { path: file.path.clone(), line: number, new_side, text, note });
+                self.notes.push(DiffNote { path: file.path.clone(), line: number, new_side, text, note, by: None });
             }
             self.draft = None;
         }

@@ -182,6 +182,7 @@ fn feed(h: &mut DefaultHasher, i: &Item) {
     match &i.kind {
         Kind::Approval { request, answer } => (request, answer).hash(h),
         Kind::Child { thread } => thread.hash(h),
+        Kind::Review { by, state } => (by, state).hash(h),
         _ => {}
     }
 }

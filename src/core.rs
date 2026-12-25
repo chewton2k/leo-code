@@ -10,8 +10,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod provider;
+mod review;
 pub(crate) mod schedule;
 mod turn;
+pub(crate) use review::{Finding, reviewer_for};
 #[cfg(test)]
 use provider::codex_for_tier;
 
@@ -494,7 +496,7 @@ pub(crate) const BACKUP_NOTE: &str = "overload:backup";
 
 fn overloaded(why: &str) -> bool {
     let low = why.to_lowercase();
-    !usage_spent(&low) && (low.contains("overloaded") || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "529"))
+    !usage_spent(&low) && (low.contains("overloaded") || low.contains("experiencing high load") || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "529"))
 }
 
 fn end_retry_note(note: &mut Item, outcome: &str) {
@@ -573,6 +575,8 @@ pub struct Core {
     dupe_notes: Mutex<HashMap<String, DupeState>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
     usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
+    /// Item ids of the reviews whose process is still running.
+    reviews: Mutex<HashSet<String>>,
     /// Persistent per-project memory, swarm blackboard and outcome trajectories (Ruflo-inspired).
     pub(crate) memory: crate::memory::Memory,
 }
@@ -691,6 +695,7 @@ impl Core {
             peer_notes: Mutex::new(HashMap::new()),
             dupe_notes: Mutex::new(HashMap::new()),
             usage_warned: Mutex::default(),
+            reviews: Mutex::default(),
             memory: crate::memory::Memory::default(),
         });
         claude::start_reaper(&core);

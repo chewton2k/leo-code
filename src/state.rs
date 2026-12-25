@@ -112,6 +112,18 @@ pub enum Kind {
     Child {
         thread: String,
     },
+    /// A second agent reading this thread's diff; `detail` holds its comments, or why it failed.
+    Review {
+        by: Provider,
+        state: Reviewed,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Hash, Serialize, Deserialize)]
+pub enum Reviewed {
+    Running,
+    Found(usize),
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -181,6 +193,7 @@ impl Item {
             Kind::Thinking => "thinking",
             Kind::Notice => "notice",
             Kind::Child { .. } => "child",
+            Kind::Review { .. } => "review",
         }
     }
 
