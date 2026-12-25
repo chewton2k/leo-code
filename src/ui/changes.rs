@@ -2062,13 +2062,16 @@ impl App {
         for (name, files, side) in [("Staged", &view.staged, true), ("Unstaged", &view.files, false)] {
             let key = if side { "\0staged" } else { "\0unstaged" };
             let open = !folded(ui, store, key);
+            if !side {
+                ui.add_space(12.0);
+            }
             let resp = row(ui, name, false, 8.0, |ui| {
                 ui.style_mut().interaction.selectable_labels = false;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(tag(&files.len().to_string()));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().faint));
-                        ui.label(RichText::new(name).font(medium(13.0)).color(p().text));
+                        ui.label(RichText::new(name).font(medium(11.5)).color(p().faint));
                     });
                 });
             });
