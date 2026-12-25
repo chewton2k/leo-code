@@ -29,6 +29,7 @@ const SCROLL_STUCK: &str = "transcript-stuck-to-end";
 const FIND_HIT: &str = "thread-find-hit";
 const FIND_FLASH: f64 = 1.5;
 const HIGHLIGHT_CAP: usize = 20_000;
+#[cfg(test)]
 const QUOTE_LINES: usize = 12;
 const PROMPT_SLACK: f32 = 24.0;
 
@@ -36,13 +37,32 @@ fn jump_to_latest_id(thread: Option<&str>) -> egui::Id {
     egui::Id::new(("jump-to-latest", thread))
 }
 
-fn quoted(text: &str) -> String {
+fn quoted_lines(text: &str, max: Option<usize>) -> String {
     let mut lines = text.trim().lines();
-    let mut out: Vec<String> = lines.by_ref().take(QUOTE_LINES).map(|line| format!("> {line}")).collect();
-    if lines.next().is_some() {
-        out.push("> …".into());
+    let mut out: Vec<String> = match max {
+        Some(n) => {
+            let mut v: Vec<String> = lines.by_ref().take(n).map(|line| format!("> {line}")).collect();
+            if lines.next().is_some() {
+                v.push("> …".into());
+            }
+            v
+        }
+        None => lines.map(|line| format!("> {line}")).collect(),
+    };
+    if out.is_empty() {
+        return String::new();
     }
+    out.shrink_to_fit();
     out.join("\n")
+}
+
+pub(super) fn quoted_all(text: &str) -> String {
+    quoted_lines(text, None)
+}
+
+#[cfg(test)]
+fn quoted(text: &str) -> String {
+    quoted_lines(text, Some(QUOTE_LINES))
 }
 
 /// Positions in `texts` that contain `query`, ignoring case; none for an empty query.
@@ -237,15 +257,22 @@ impl App {
             });
         self.prompt_step = None;
         // Set directly: egui drops a queued scroll when the wheel moves in the same frame.
-        if let Some((shift, shifted)) = ui.data_mut(|d| d.remove_temp::<(f32, bool)>(egui::Id::new(SCROLL_SHIFT))) {
+        if let Some(t) = thread
+            && let Some((shift, shifted)) = ui.data_mut(|d| d.remove_temp::<(f32, bool)>(egui::Id::new((SCROLL_SHIFT, &t.id))))
+        {
             let mut state = scroll.state;
             state.offset.y += shift;
             state.store(ui.ctx(), scroll.id);
-            // A visible row moved in this frame; redraw it before it is shown.
             if shifted {
                 ui.ctx().request_discard("rows above the view changed height");
             }
             ui.ctx().request_repaint();
+        }
+        if let Some(t) = thread {
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(("transcript-scroll-offset", &t.id)), scroll.state.offset));
+            if self.selection_bar.as_ref().is_some_and(|b| b.thread == t.id && (scroll.state.offset - b.scroll).length() > 0.5) {
+                self.selection_bar = None;
+            }
         }
         let viewport = scroll.inner_rect;
         let stuck = scroll.content_size.y - viewport.height() - scroll.state.offset.y <= 0.5;
@@ -819,12 +846,13 @@ impl App {
         // Built only when a user message is drawn, not every frame.
         let names = std::cell::LazyCell::new(|| skills.iter().map(|skill| skill.name.as_str()).collect::<std::collections::HashSet<_>>());
         let (mut index, mut skipped, mut above, mut shifted) = (0, 0.0_f32, 0.0_f32, false);
-        let jump = ui.data(|d| d.get_temp::<(String, u8)>(egui::Id::new(FIND_JUMP)));
-        let flash = ui.data(|d| d.get_temp::<(String, f64)>(egui::Id::new(FIND_HIT)));
+        let jump = if self.in_side_chat { None } else { ui.data(|d| d.get_temp::<(String, u8)>(egui::Id::new(FIND_JUMP))) };
+        let flash = if self.in_side_chat { None } else { ui.data(|d| d.get_temp::<(String, f64)>(egui::Id::new(FIND_HIT))) };
         let now = ui.input(|i| i.time);
         let mut landed = false;
         let step = self.prompt_step.take();
         let mut prompt: Option<&str> = None;
+        let mut msg_rects: Vec<egui::Rect> = Vec::new();
         // Hidden thinking is dropped first so it neither leaves a gap nor splits a run of tool calls.
         let shown: Vec<&Item> = t.items.iter().filter(|i| self.details || i.kind != Kind::Thinking).collect();
         let anchor = flash.as_ref().filter(|(_, at)| now - at < FIND_FLASH).and_then(|(id, _)| shown.iter().position(|i| &i.id == id));
@@ -879,7 +907,7 @@ impl App {
                     let galley = ui.painter().layout_job(composer::skill_layout(&item.text, &names, true, ink, width));
                     // The person's own messages on a lead keep a line below for fork and undo, drawn while hovered on an
                     // idle thread; the line is always there so rows do not jump.
-                    let own = item.detail != crate::core::STEER_DETAIL && item.detail != crate::core::AUTO_DETAIL && !t.is_worker();
+                    let own = item.detail != crate::core::STEER_DETAIL && item.detail != crate::core::AUTO_DETAIL && !t.is_worker() && !t.is_side_chat();
                     let row_id = ui.make_persistent_id(("user-row", &item.id));
                     let columns = ui.max_rect().x_range();
                     let hovered = ui.data(|d| d.get_temp::<egui::Rect>(row_id)).is_some_and(|r| ui.rect_contains_pointer(egui::Rect::from_x_y_ranges(columns, r.y_range())));
@@ -930,6 +958,9 @@ impl App {
                     if own {
                         ui.data_mut(|d| d.insert_temp(row_id, row.response.rect));
                     }
+                    if !self.in_side_chat {
+                        msg_rects.push(row.response.rect);
+                    }
                     let mut fork = false;
                     area_menu(ui, row_id.with("menu"), row.response.rect, |ui| {
                         if ui.button("Copy message").clicked() {
@@ -970,6 +1001,9 @@ impl App {
                         }
                     });
                     ui.data_mut(|d| d.insert_temp(rect_id, message.response.rect));
+                    if !self.in_side_chat {
+                        msg_rects.push(message.response.rect);
+                    }
                     let (mut quote, mut fork) = (false, false);
                     area_menu(ui, rect_id.with("menu"), message.response.rect, |ui| {
                         if ui.button("Copy message").clicked() {
@@ -980,7 +1014,7 @@ impl App {
                             quote = true;
                             ui.close();
                         }
-                        if !t.is_worker() && !t.project.is_empty() && ui.add_enabled(!t.worktree_pending, egui::Button::new("Fork from here")).clicked() {
+                        if !t.is_worker() && !t.is_side_chat() && !t.project.is_empty() && ui.add_enabled(!t.worktree_pending, egui::Button::new("Fork from here")).clicked() {
                             fork = true;
                             ui.close();
                         }
@@ -1097,7 +1131,31 @@ impl App {
         }
         // Rows measured above the viewport must not push what the reader is looking at; at the bottom, stick-to-bottom owns the offset.
         if above.abs() > 0.5 && !follows {
-            ui.data_mut(|d| d.insert_temp(egui::Id::new(SCROLL_SHIFT), (above, shifted)));
+            ui.data_mut(|d| d.insert_temp(egui::Id::new((SCROLL_SHIFT, &t.id)), (above, shifted)));
+        }
+        if !self.in_side_chat {
+            let (pressed, released, interact_pos, had_copy) = ui.input(|i| {
+                let had_copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy | egui::Event::Cut));
+                (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos(), had_copy)
+            });
+            if pressed {
+                self.selection_press = interact_pos.filter(|pos| msg_rects.iter().any(|r| r.contains(*pos)));
+            }
+            if released
+                && let Some(press_pos) = self.selection_press.take()
+                && !had_copy
+                && selection::has_selection(ui.ctx())
+            {
+                ui.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+                let release_pos = interact_pos.unwrap_or(press_pos);
+                let anchor = egui::Rect::from_two_pos(press_pos, release_pos);
+                let scroll = ui.data(|d| d.get_temp::<egui::Vec2>(egui::Id::new(("transcript-scroll-offset", &t.id)))).unwrap_or_default();
+                selection::arm(ui.ctx(), selection::Probe { thread: t.id.clone(), anchor, scroll });
+            }
         }
         if let Some((id, frames)) = jump {
             // Bounded: the match may be hidden (thinking with details off) or too near the end to reach the top.
@@ -1253,10 +1311,10 @@ impl App {
     }
 
     /// Put a message back in the composer, ahead of anything the person is already typing.
-    fn quote(&mut self, ctx: &egui::Context, text: &str) {
-        let before = self.draft.trim_end();
-        let gap = if before.is_empty() { "" } else { "\n\n" };
-        self.draft = format!("{before}{gap}{}\n\n", quoted(text));
+    pub(super) fn quote(&mut self, ctx: &egui::Context, text: &str) {
+        if composer::insert_cite(&mut self.draft, &mut self.pastes, text).is_none() {
+            return;
+        }
         self.focus_composer = true;
         if let Some(key) = self.draft_key() {
             composer::cursor_to_end(ctx, composer::draft_id().with(key), &self.draft);
@@ -2778,6 +2836,130 @@ mod tests {
         let long = quoted(&"line\n".repeat(30));
         assert_eq!(long.lines().count(), QUOTE_LINES + 1);
         assert!(long.ends_with("> …"));
+    }
+
+    #[test]
+    fn selection_bar_captures_text_without_overwriting_clipboard_and_dismisses() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        app.core.edit(&id, |t| {
+            t.items.push(Item::new(Kind::Assistant, "Alpha beta gamma delta"));
+        });
+        app.open_thread(project.clone(), id.clone());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(880.0, 700.0));
+        let mut run = |events| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                selection::install(&ctx);
+                let t = app.core.lock().thread(&id).unwrap().clone();
+                egui::CentralPanel::default().show(ui, |ui| app.transcript(ui, &t));
+                app.selection_bar_ui(&ctx);
+            })
+        };
+        let out = run(vec![]);
+        let text_rect = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().contains("Alpha") => Some(t.galley.rect.translate(t.pos.to_vec2())),
+            _ => None,
+        }).unwrap();
+        let start = egui::pos2(text_rect.left() + 2.0, text_rect.center().y);
+        let end = egui::pos2(text_rect.right() - 2.0, text_rect.center().y);
+        let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        run(vec![egui::Event::PointerMoved(start), btn(start, true)]);
+        run(vec![egui::Event::PointerMoved(end)]);
+        run(vec![btn(end, false)]);
+        let probe_out = run(vec![]);
+        assert!(
+            !probe_out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))),
+            "selection probe must not emit CopyText"
+        );
+        run(vec![]);
+        let bar = app.selection_bar.as_ref().expect("selection bar should open");
+        assert!(bar.text.contains("Alpha"));
+        assert!(app.hot.contains_key("selection-cite"));
+        assert!(app.hot.contains_key("selection-side-chat"));
+
+        app.dismiss_selection_bar(&ctx);
+        assert!(app.selection_bar.is_none());
+
+        let captain = app.core.new_captain("", Provider::Claude, "default", None, Captain { name: "Chief".into(), ..Default::default() });
+        app.core.edit(&captain, |t| t.items.push(Item::new(Kind::Assistant, "Captain note text")));
+        app.thread = Some(captain.clone());
+        app.hot.clear();
+        let mut run_cap = |events| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let t = app.core.lock().thread(&captain).unwrap().clone();
+                egui::CentralPanel::default().show(ui, |ui| app.transcript(ui, &t));
+                app.selection_bar_ui(&ctx);
+            })
+        };
+        let cap_out = run_cap(vec![]);
+        let cap_rect = cap_out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().contains("Captain note") => Some(t.galley.rect.translate(t.pos.to_vec2())),
+            _ => None,
+        }).unwrap();
+        let cap_start = egui::pos2(cap_rect.left() + 2.0, cap_rect.center().y);
+        let cap_end = egui::pos2(cap_rect.right() - 2.0, cap_rect.center().y);
+        run_cap(vec![egui::Event::PointerMoved(cap_start), btn(cap_start, true)]);
+        run_cap(vec![egui::Event::PointerMoved(cap_end)]);
+        run_cap(vec![btn(cap_end, false)]);
+        run_cap(vec![]);
+        run_cap(vec![]);
+        assert!(app.hot.contains_key("selection-cite"));
+        assert!(!app.hot.contains_key("selection-side-chat"));
+    }
+
+    #[test]
+    fn side_chat_approvals_questions_and_sidebar_visibility() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = Core::new(store, || {});
+        core.update(|st| st.settings.claude.enabled = false);
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let source = core.new_thread(&project, Provider::Claude, "default", None);
+        let side = core.open_side_chat(&source).unwrap();
+        let mut app = App::new(core.clone(), lock, Default::default());
+        app.open_thread(project, source.clone());
+        app.editor.tab = changes::RightTab::SideChat;
+
+        let approval = Item::new(Kind::Approval { request: "req-1".into(), answer: None }, "Run bash");
+        core.edit(&side, |t| {
+            t.status = Status::WaitingApproval;
+            t.items.push(approval.clone());
+        });
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 700.0));
+        app.hot.clear();
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.side_chat_content(ui);
+        });
+        assert!(app.hot.contains_key("allow"));
+        assert!(app.hot.contains_key("side-chat-add"));
+        assert!(app.hot.contains_key("side-chat-trash"));
+        assert!(app.hot.contains_key("side-chat-close"));
+
+        let q = Question { id: "q1".into(), question: "Pick one?".into(), options: vec![("yes".into(), String::new())], multi: false };
+        let mut q_item = Item::new(Kind::Approval { request: "req-2".into(), answer: None }, QUESTION);
+        q_item.detail = serde_json::to_string(&[q]).unwrap();
+        core.edit(&side, |t| t.items.push(q_item));
+        app.hot.clear();
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.side_chat_content(ui);
+        });
+        assert!(app.hot.contains_key("question-first"));
+        assert!(app.hot.contains_key("question-send"));
+
+        let st = core.lock();
+        let source_t = st.thread(&source).unwrap();
+        let side_t = st.thread(&side).unwrap();
+        assert!(!source_t.is_side_chat() && side_t.is_side_chat());
     }
 
     #[test]

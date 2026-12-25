@@ -133,7 +133,7 @@ impl App {
         let matches_draft = mode == Mode::Threads && subsequence("draft", query);
         actions.into_iter().filter(|(_, label)| mode == Mode::Commands && subsequence(label, query))
             .map(|(cmd, label)| (cmd, label.to_string(), String::new()))
-            .chain(st.threads.iter().rev().filter(|t| !t.archived).filter_map(|t| {
+            .chain(st.threads.iter().rev().filter(|t| !t.archived && !t.is_side_chat()).filter_map(|t| {
                 let (place, false) = st.place(t)? else { return None };
                 let matches = subsequence(&t.title, query) || subsequence(place, query);
                 if !matches && !matches_draft {

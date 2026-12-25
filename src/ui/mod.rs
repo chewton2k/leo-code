@@ -31,7 +31,9 @@ mod shells;
 mod activity;
 mod animals;
 mod sections;
+mod selection;
 mod settings;
+mod side_chat;
 mod sidebar;
 mod sky;
 pub(crate) use sky::{render as sky_render, scene as sky_scene};
@@ -118,6 +120,18 @@ pub struct App {
     draft_owner: Option<String>,
     /// Large pastes shown as chips in the draft, chip text to full text; expanded on send.
     pastes: HashMap<String, String>,
+    side_draft: String,
+    side_drafts: HashMap<String, (String, HashMap<String, String>)>,
+    side_draft_owner: Option<String>,
+    side_pastes: HashMap<String, String>,
+    side_choice: Option<composer::Choice>,
+    side_focused: Option<(u64, Thread)>,
+    side_md: egui_commonmark::CommonMarkCache,
+    side_focus_composer: bool,
+    side_opened_at: Option<Instant>,
+    in_side_chat: bool,
+    selection_bar: Option<selection::SelectionBar>,
+    selection_press: Option<egui::Pos2>,
     image_previews: HashMap<PathBuf, composer::ImagePreview>,
     shown_files: HashMap<(String, PathBuf), media::Card>,
     provider: Provider,
@@ -286,7 +300,7 @@ impl App {
         let st = core.lock();
         let settings = st.settings.clone();
         let thread = st.threads.iter().rev().find(|t| {
-            t.parent.is_none() && !t.archived && st.project(&t.project).is_some_and(|p| !p.archived)
+            t.parent.is_none() && !t.is_side_chat() && !t.archived && st.project(&t.project).is_some_and(|p| !p.archived)
         });
         let project = thread.map(|t| t.project.clone()).or_else(|| st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone()));
         let thread = thread.map(|t| t.id.clone());
@@ -308,6 +322,18 @@ impl App {
             draft: String::new(),
             drafts: Default::default(),
             pastes: Default::default(),
+            side_draft: String::new(),
+            side_drafts: Default::default(),
+            side_draft_owner: None,
+            side_pastes: Default::default(),
+            side_choice: None,
+            side_focused: None,
+            side_md: Default::default(),
+            side_focus_composer: false,
+            side_opened_at: None,
+            in_side_chat: false,
+            selection_bar: None,
+            selection_press: None,
             image_previews: Default::default(),
             shown_files: Default::default(),
             provider: settings.provider(),
@@ -463,6 +489,7 @@ impl App {
             self.project = self.core.lock().projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
         }
         if self.draft_key() == self.draft_owner.as_deref() {
+            self.sync_side_draft();
             return;
         }
         let owner = self.draft_key().map(str::to_owned);
@@ -475,6 +502,7 @@ impl App {
         self.draft_owner = owner;
         self.image_previews.clear();
         self.shown_files.clear();
+        self.sync_side_draft();
     }
 
     fn clear_draft(&mut self) {
@@ -694,6 +722,10 @@ impl App {
             || (!self.page_open() && self.find.is_some())
             || self.compare.as_ref().is_some_and(compare::Compare::dialog_open)
             || self.escape_text_edit.is_some();
+        if !escape_taken && self.selection_bar.is_some() && ctx.input_mut(|i| i.consume_key(M::NONE, Key::Escape)) {
+            self.dismiss_selection_bar(ctx);
+            return false;
+        }
         let [n, o, d, j, tick] = [Action::NewThread, Action::OpenProject, Action::Changes, Action::Waiting, Action::Terminal]
             .map(|action| self.keys.consume(ctx, action));
         let (enter, esc) = ctx.input_mut(|i| {
@@ -797,7 +829,7 @@ impl App {
             .filter(|t| &t.project == project && (!query.is_empty() || !(closed || t.archived)))
             .collect();
         let visible = sidebar::matching_threads(&scope, &st.projects, &query);
-        let leads = scope.iter().copied().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).collect();
+        let leads = scope.iter().copied().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).collect();
         let threads = sidebar::arrange(leads, st.settings.sidebar_sort, |t| sidebar::agent_counts(&t.id, &st.threads).1 > 0, |t| self.thread_unread(t));
         let len = threads.len();
         if len == 0 {
@@ -923,7 +955,7 @@ impl App {
             let st = self.core.lock();
             let mut order = vec![];
             for proj in &st.projects {
-                for t in st.threads.iter().rev().filter(|t| t.project == proj.id && t.parent.is_none()) {
+                for t in st.threads.iter().rev().filter(|t| t.project == proj.id && t.parent.is_none() && !t.is_side_chat()) {
                     order.push(t);
                     walk(&st, &t.id, &mut order);
                 }
@@ -1005,7 +1037,7 @@ impl crate::driver::Host for App {
         let hit = {
             let st = self.core.lock();
             let find = |top: bool| {
-                st.threads.iter().rev().find(|t| (!top || t.parent.is_none()) && t.title.to_lowercase().contains(&needle))
+                st.threads.iter().rev().find(|t| !t.is_side_chat() && (!top || t.parent.is_none()) && t.title.to_lowercase().contains(&needle))
             };
             find(true).or_else(|| find(false)).map(|t| (t.project.clone(), t.id.clone()))
         };
@@ -1098,6 +1130,7 @@ impl eframe::App for App {
         self.hot.clear();
         self.preview.start_frame();
         let ctx = ui.ctx().clone();
+        selection::install(&ctx);
         // ⌘+, ⌘− and ⌘0 change egui's zoom directly, so keep the setting in step with them.
         let keyed = ctx.zoom_factor();
         if (keyed - self.zoom).abs() > 0.001 {
@@ -1211,6 +1244,7 @@ impl eframe::App for App {
         if !self.page_open() && self.project.is_some() {
             self.window_toggles(&ctx);
         }
+        self.selection_bar_ui(&ctx);
         if self.show_shortcuts {
             self.shortcuts_overlay(&ctx);
         }

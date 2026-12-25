@@ -465,6 +465,8 @@ pub struct Thread {
     pub recall: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_of: Option<String>,
     /// leo's own loop state: the agent's plan, a measured goal, a deadline and worker checks.
     #[serde(default)]
     pub harness: Harness,
@@ -612,6 +614,9 @@ impl Thread {
     pub fn is_worker(&self) -> bool {
         self.parent.is_some()
     }
+    pub fn is_side_chat(&self) -> bool {
+        self.side_of.is_some()
+    }
     pub fn busy(&self) -> bool {
         matches!(self.status, Status::Running | Status::WaitingApproval | Status::Stopping)
     }
@@ -684,6 +689,7 @@ impl Thread {
             inherited: None,
             recall: None,
             pair: self.pair.clone(),
+            side_of: self.side_of.clone(),
             harness: self.harness.clone(),
             helpers: Vec::new(),
             rev: self.rev,
@@ -1078,6 +1084,30 @@ impl State {
     pub fn children(&self, id: &str) -> impl Iterator<Item = &Thread> {
         self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id))
     }
+    pub fn side_chats<'a>(&'a self, source: &'a str) -> impl Iterator<Item = &'a Thread> {
+        self.threads.iter().filter(move |t| t.side_of.as_deref() == Some(source))
+    }
+    pub fn side_chat(&self, source: &str) -> Option<&Thread> {
+        self.threads.iter().find(|t| t.side_of.as_deref() == Some(source))
+    }
+    pub fn family_ids(&self, thread: &str) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut stack = vec![thread.to_string()];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            out.push(cur.clone());
+            for child in self.crew(&cur) {
+                stack.push(child.id.clone());
+            }
+            for side in self.side_chats(&cur) {
+                stack.push(side.id.clone());
+            }
+        }
+        out
+    }
     pub fn is_captain_lead(t: &Thread) -> bool {
         !t.is_worker() && t.captain.as_ref().is_some_and(|c| c.home.is_none())
     }
@@ -1330,6 +1360,7 @@ mod tests {
                 inherited: None,
                 recall: None,
                 pair: None,
+                side_of: None,
                 harness: Default::default(),
                 helpers: Default::default(),
                 rev: 0,
@@ -1388,6 +1419,7 @@ mod tests {
                 inherited: None,
                 recall: None,
                 pair: None,
+                side_of: None,
                 harness: Default::default(),
                 helpers: Default::default(),
                 rev: 0,

@@ -20,7 +20,7 @@ fn images() -> std::sync::MutexGuard<'static, HashMap<String, Vec<PathBuf>>> {
 }
 
 /// "[Pasted 1,234 lines]", numbered when that text is already a chip in the draft.
-fn paste_chip(text: &str, taken: &HashMap<String, String>) -> String {
+pub(super) fn paste_chip(text: &str, taken: &HashMap<String, String>) -> String {
     let (count, unit) = match text.lines().count() {
         1 => (text.chars().count(), "characters"),
         lines => (lines, "lines"),
@@ -39,26 +39,82 @@ fn paste_chip(text: &str, taken: &HashMap<String, String>) -> String {
         .unwrap_or_default()
 }
 
-/// The draft as sent: every chip replaced by the text that was pasted.
+pub(super) fn cite_chip(text: &str, taken: &HashMap<String, String>) -> String {
+    let first = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    let multi = text.lines().filter(|line| !line.trim().is_empty()).count() > 1;
+    let mut chars = first.chars();
+    let head: String = chars.by_ref().take(48).collect();
+    let clipped = chars.next().is_some();
+    let preview = if clipped || multi { format!("{head}…") } else { head };
+    (1..)
+        .map(|k| {
+            if k == 1 {
+                format!("{} {preview}", icon::QUOTES)
+            } else {
+                format!("{} {preview} #{k}", icon::QUOTES)
+            }
+        })
+        .find(|chip| !taken.contains_key(chip))
+        .unwrap_or_default()
+}
+
+pub(super) fn insert_cite(draft: &mut String, pastes: &mut HashMap<String, String>, text: &str) -> Option<String> {
+    let full = super::thread::quoted_all(text);
+    if full.is_empty() {
+        return None;
+    }
+    let chip = cite_chip(text, pastes);
+    pastes.insert(chip.clone(), full);
+    let before = draft.trim_end();
+    let gap = if before.is_empty() { "" } else { "\n\n" };
+    *draft = format!("{before}{gap}{chip}\n\n");
+    Some(chip)
+}
+
+fn chip_at<'a>(text: &str, at: usize, pastes: &'a HashMap<String, String>) -> Option<(usize, &'a str)> {
+    let rest = &text[at..];
+    if rest.starts_with(icon::QUOTES) {
+        let mut best: Option<(usize, &'a str)> = None;
+        for (key, value) in pastes {
+            if key.starts_with(icon::QUOTES) && rest.starts_with(key.as_str()) {
+                let end = key.len();
+                let boundary = rest[end..].is_empty()
+                    || rest[end..].starts_with('\n')
+                    || rest[end..].starts_with(' ');
+                if boundary && best.is_none_or(|(len, _)| end > len) {
+                    best = Some((end, value.as_str()));
+                }
+            }
+        }
+        return best;
+    }
+    if rest.starts_with("[Pasted ") {
+        let end = rest.find(']')? + 1;
+        let value = pastes.get(&rest[..end])?;
+        return Some((end, value.as_str()));
+    }
+    None
+}
+
 pub(super) fn expand_pastes(text: &str, pastes: &HashMap<String, String>) -> String {
     let mut result = String::with_capacity(text.len());
-    for part in text.split_inclusive(']') {
-        if let Some(at) = part.rfind("[Pasted ")
-            && let Some(full) = pastes.get(&part[at..])
-        {
-            result.push_str(&part[..at]);
+    let mut i = 0;
+    while i < text.len() {
+        if let Some((len, full)) = chip_at(text, i, pastes) {
             result.push_str(full);
+            i += len;
         } else {
-            result.push_str(part);
+            let ch = text[i..].chars().next().unwrap();
+            result.push(ch);
+            i += ch.len_utf8();
         }
     }
     result
 }
 
-/// One question's picked options and typed text.
 type Answer = (Vec<String>, String);
 
-fn pending_question(t: &Thread) -> Option<(&Item, Vec<Question>)> {
+pub(super) fn pending_question(t: &Thread) -> Option<(&Item, Vec<Question>)> {
     let open = t.items.iter().rev().filter(|i| matches!(i.kind, Kind::Approval { answer: None, .. }));
     open.filter_map(|i| i.questions().filter(|asked| !asked.is_empty()).map(|asked| (i, asked))).next()
 }
@@ -197,19 +253,66 @@ fn skill_spans(text: &str, names: &HashSet<&str>, allow_leading: bool) -> Vec<(R
     spans
 }
 
-pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: bool, ink: Color32, width: f32) -> egui::text::LayoutJob {
+pub(super) fn draft_layout(
+    text: &str,
+    pastes: &HashMap<String, String>,
+    names: &HashSet<&str>,
+    allow_leading: bool,
+    ink: Color32,
+    width: f32,
+) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
     let font = writing(15.0);
-    for (range, is_skill) in skill_spans(text, names, allow_leading) {
-        let color = if is_skill { p().agent } else { ink };
-        job.append(&text[range], 0.0, egui::TextFormat::simple(font.clone(), color));
+    let icon_f = icon_font(14.0);
+    let mut i = 0;
+    let mut plain_start = 0;
+    while i < text.len() {
+        if text[i..].starts_with(icon::QUOTES)
+            && let Some((len, _)) = chip_at(text, i, pastes)
+        {
+            if plain_start < i {
+                append_skill_spans(&mut job, &text[plain_start..i], names, allow_leading && plain_start == 0, &font, ink);
+            }
+            let glyph_len = icon::QUOTES.len();
+            job.append(&text[i..i + glyph_len], 0.0, egui::TextFormat::simple(icon_f.clone(), p().link));
+            job.append(&text[i + glyph_len..i + len], 0.0, egui::TextFormat::simple(font.clone(), p().link));
+            i += len;
+            plain_start = i;
+        } else {
+            i += text[i..].chars().next().unwrap().len_utf8();
+        }
+    }
+    if plain_start < text.len() || text.is_empty() {
+        append_skill_spans(&mut job, &text[plain_start..], names, allow_leading && plain_start == 0, &font, ink);
     }
     job
 }
 
-fn ime_composing(ui: &Ui) -> bool {
-    let id = egui::Id::new("composer-ime");
+fn append_skill_spans(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    names: &HashSet<&str>,
+    allow_leading: bool,
+    font: &egui::FontId,
+    ink: Color32,
+) {
+    for (range, is_skill) in skill_spans(text, names, allow_leading) {
+        let color = if is_skill { p().agent } else { ink };
+        job.append(&text[range], 0.0, egui::TextFormat::simple(font.clone(), color));
+    }
+}
+
+pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: bool, ink: Color32, width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width;
+    let font = writing(15.0);
+    append_skill_spans(&mut job, text, names, allow_leading, &font, ink);
+    job
+}
+
+pub(super) fn ime_composing_for(ui: &Ui, id: egui::Id) -> bool {
+    let id = id.with("composer-ime");
     let was = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let (now, composed) = ui.input(|input| {
         input.events.iter().fold((was, false), |(now, composed), event| match event {
@@ -220,6 +323,10 @@ fn ime_composing(ui: &Ui) -> bool {
     });
     ui.data_mut(|d| d.insert_temp(id, now));
     was || composed
+}
+
+fn ime_composing(ui: &Ui) -> bool {
+    ime_composing_for(ui, egui::Id::new("composer-ime"))
 }
 
 fn skill_rows(list: &[skills::Skill], q: &str) -> Vec<Hit> {
@@ -381,24 +488,53 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn draft_images(&mut self, ui: &mut Ui) {
-        let Some(owner) = self.draft_key().map(str::to_owned) else { return };
-        let paths = images().get(&owner).cloned().unwrap_or_default();
+    pub(super) fn attach_to_side(&mut self, ctx: &egui::Context, owner: &str, root: &str, edit_id: egui::Id, files: Vec<PathBuf>) {
+        for path in files {
+            if is_image(&path) {
+                add_image(owner, path);
+                continue;
+            }
+            let shown = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+            let end = egui::TextEdit::load_state(ctx, edit_id).and_then(|s| s.cursor.char_range()).map_or(self.side_draft.chars().count(), |r| r.primary.index.into());
+            let lead = if self.side_draft.chars().take(end).last().is_none_or(char::is_whitespace) { "" } else { " " };
+            let insert = format!("{lead}{}", file_reference(&shown));
+            let at = self.side_draft.char_indices().nth(end).map_or(self.side_draft.len(), |(i, _)| i);
+            self.side_draft.replace_range(at..at, &insert);
+            if let Some(mut state) = egui::TextEdit::load_state(ctx, edit_id) {
+                let cursor = egui::text::CCursor::new(end + insert.chars().count());
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+                state.store(ctx, edit_id);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    pub(super) fn draft_images_for(&mut self, ui: &mut Ui, owner: &str, edit_id: egui::Id) {
+        let paths = images().get(owner).cloned().unwrap_or_default();
         if !paths.is_empty() {
-            egui::ScrollArea::horizontal().id_salt("draft-images").show(ui, |ui| {
+            egui::ScrollArea::horizontal().id_salt(("draft-images", edit_id)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for path in paths {
                         if self.image_tile(ui, &path, true) {
-                            if let Some(draft) = images().get_mut(&owner) {
+                            if let Some(draft) = images().get_mut(owner) {
                                 draft.retain(|p| p != &path);
                             }
                             self.image_previews.remove(&path);
-                            self.focus_composer = true;
+                            if edit_id == draft_id().with(owner) && owner.starts_with("side:") {
+                                self.side_focus_composer = true;
+                            } else {
+                                self.focus_composer = true;
+                            }
                         }
                     }
                 });
             });
         }
+    }
+
+    fn draft_images(&mut self, ui: &mut Ui) {
+        let Some(owner) = self.draft_key().map(str::to_owned) else { return };
+        self.draft_images_for(ui, &owner, draft_id().with(&owner));
     }
 
     pub(super) fn image_tile(&mut self, ui: &mut Ui, path: &Path, removable: bool) -> bool {
@@ -600,12 +736,6 @@ impl App {
                     skills::known(&root, provider, move || ctx.request_repaint())
                 });
                 let names = skills.iter().flat_map(|list| list.iter()).map(|skill| skill.name.as_str()).collect();
-                let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
-                    let mut job = skill_layout(buf.as_str(), &names, false, p().text, width);
-                    job.keep_trailing_whitespace = true;
-                    ui.fonts_mut(|f| f.layout_job(job))
-                };
-                // A big paste becomes a chip in the draft; the full text comes back on send.
                 if !terminal_focused && ui.memory(|m| m.focused().is_none_or(|f| f == edit_id)) {
                     ui.input_mut(|i| {
                         for event in &mut i.events {
@@ -618,6 +748,12 @@ impl App {
                         }
                     });
                 }
+                let pastes = &self.pastes;
+                let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
+                    let mut job = draft_layout(buf.as_str(), pastes, &names, false, p().text, width);
+                    job.keep_trailing_whitespace = true;
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
                     .hint_text(RichText::new("Describe the task, / for skills, @ for files").font(writing(15.0)).color(p().faint))
@@ -692,7 +828,7 @@ impl App {
     }
 
     /// Takes the composer's place while the agent waits for an answer; the draft is left as it was.
-    fn question_composer(&mut self, ui: &mut Ui, t: &Thread, item: &Item, asked: &[Question], stop_shortcut: bool) {
+    pub(super) fn question_composer(&mut self, ui: &mut Ui, t: &Thread, item: &Item, asked: &[Question], stop_shortcut: bool) {
         let key = egui::Id::new(("answers", &item.id));
         let (mut step, mut chosen): (usize, Vec<Answer>) = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| (0, vec![Default::default(); asked.len()]));
         step = step.min(asked.len() - 1);
@@ -1353,6 +1489,34 @@ mod tests {
         pastes.insert(first.clone(), second.clone());
         pastes.insert(second.clone(), first.clone());
         assert_eq!(expand_pastes(&draft, &pastes), format!("see {second} and {first}"));
+    }
+
+    #[test]
+    fn cite_chips_render_in_link_color_expand_full_markdown_and_drop_when_deleted() {
+        let mut draft = String::new();
+        let mut pastes = HashMap::new();
+        let long = (1..=20).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let first = insert_cite(&mut draft, &mut pastes, &long).unwrap();
+        assert!(first.starts_with(icon::QUOTES) && first.contains("line 1") && first.ends_with('…'));
+        let second = insert_cite(&mut draft, &mut pastes, &long).unwrap();
+        assert!(second.ends_with("#2"));
+        draft.push_str("my question");
+
+        let expanded = expand_pastes(draft.trim(), &pastes);
+        let expected_quote = (1..=20).map(|i| format!("> line {i}")).collect::<Vec<_>>().join("\n");
+        assert!(expanded.contains(&expected_quote));
+        assert_eq!(expanded.matches("> line 20").count(), 2);
+        assert!(expanded.ends_with("my question"));
+
+        let layout = draft_layout(&draft, &pastes, &HashSet::new(), false, Color32::WHITE, 400.0);
+        assert!(layout.sections.iter().any(|s| s.format.color == p().link && s.format.font_id == icon_font(14.0)));
+        assert!(layout.sections.iter().any(|s| s.format.color == p().link && s.format.font_id == writing(15.0)));
+
+        let mut shorter = first.clone();
+        shorter.pop();
+        let broken = draft.replacen(&first, &shorter, 1);
+        let expanded_broken = expand_pastes(broken.trim(), &pastes);
+        assert_eq!(expanded_broken.matches("> line 20").count(), 1);
     }
 
     #[test]

@@ -432,7 +432,7 @@ impl App {
                 let standing = |t: &Thread| t.captain.as_ref().is_some_and(|c| c.home.is_none());
                 let is_captain: HashSet<&str> = threads.iter().filter(|t| standing(t)).map(|t| t.id.as_str()).collect();
                 let captains: Vec<&Thread> = scope.iter().copied().filter(|t| standing(t)).collect();
-                let scope: Vec<&Thread> = scope.into_iter().filter(|t| !is_captain.contains(t.id.as_str()) && !t.parent.as_deref().is_some_and(|p| is_captain.contains(p))).collect();
+                let scope: Vec<&Thread> = scope.into_iter().filter(|t| !t.is_side_chat() && !is_captain.contains(t.id.as_str()) && !t.parent.as_deref().is_some_and(|p| is_captain.contains(p))).collect();
                 let visible = matching_threads(&scope, &projects, &filter);
                 let query = filter.to_lowercase();
                 if filtering {
@@ -677,8 +677,8 @@ impl App {
         if folded {
             return;
         }
-        let archived_leads = all.iter().filter(|t| t.project == proj.id && t.parent.is_none() && t.archived).count();
-        let leads = project_threads.into_iter().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).rev().collect();
+        let archived_leads = all.iter().filter(|t| t.project == proj.id && t.parent.is_none() && !t.is_side_chat() && t.archived).count();
+        let leads = project_threads.into_iter().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).rev().collect();
         let sort = self.core.lock().settings.sidebar_sort;
         let leads = arrange(leads, sort, |t| agent_counts(&t.id, all).1 > 0, |t| self.thread_unread(t));
         if leads.is_empty() {
