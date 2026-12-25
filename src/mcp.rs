@@ -1194,7 +1194,7 @@ fn delegate(
         let child = core.new_thread(&project, prov, &model, Some(parent));
         let (shared, ask_push, fixing) = core.lock().thread(parent).map_or((None, false, None), |p| (p.cwd.clone(), p.ask_push, p.harness.pull.fixing.clone()));
         core.edit(&child, |t| {
-            t.harness.pull.fixing = fixing.map(|_| crate::state::Fixing { turn: u64::MAX, push: None });
+            t.harness.pull.fixing = fixing.map(|_| crate::state::Fixing::default());
             t.ask_push = ask_push;
             t.effort = if fixed { lead_effort } else { Some(effort.into()) };
             t.tier = (!fixed).then(|| tier.into());
@@ -1613,7 +1613,7 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
         let t = st.thread(thread).ok_or("thread is gone")?;
         // Workers share their lead's `swarm` blackboard scope; leads own their own scope.
         let scope = t.parent.clone().unwrap_or_else(|| t.id.clone());
-        (t.project.clone(), scope, t.scout || t.is_worker())
+        (t.project.clone(), scope, t.scout || t.is_worker() || t.fixing())
     };
     if project.is_empty() {
         return Err("this thread has no project".into());
@@ -1624,7 +1624,7 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
             let norm_ns = crate::memory::normalize_namespace(ns)?;
             let key = v["key"].as_str().unwrap_or_default();
             if limited && norm_ns != "swarm" {
-                return Err("workers and read-only chats can only write to the 'swarm' namespace; report lasting findings instead".into());
+                return Err("workers, read-only chats and pull request fixes can only write to the 'swarm' namespace; report lasting findings instead".into());
             }
             let value = v["value"].as_str().unwrap_or_default();
             let tags = v["tags"]
@@ -2010,6 +2010,16 @@ mod tests {
     use super::*;
 
     use crate::core::tests::TestDir;
+
+    #[test]
+    fn a_fix_writes_only_to_the_swarm_blackboard() {
+        let dir = TestDir::new();
+        let (core, id) = crate::core::tests::thread(&dir);
+        core.edit(&id, |t| t.harness.pull.fixing = Some(Default::default()));
+        let put = |namespace: &str| memory_call(&core, &id, &json!({"op": "put", "namespace": namespace, "key": "k", "value": "v"}));
+        assert!(put("decisions").unwrap_err().contains("swarm"));
+        assert!(put("swarm").is_ok());
+    }
 
     fn core() -> (Arc<Core>, Arc<TestDir>) {
         let dir = TestDir::new();

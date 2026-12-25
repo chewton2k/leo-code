@@ -325,8 +325,17 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
         for feature in ["apps", "plugins"] {
             config["features"][feature] = json!(false);
         }
+        config["web_search"] = json!("disabled");
     }
     config
+}
+
+/// Codex then loads no settings, hooks or rules from the project, which it finds by any of these folders.
+fn distrust(params: &mut Value, cwd: &str) {
+    let real = Path::new(cwd).canonicalize().unwrap_or_else(|_| cwd.into());
+    for folder in real.ancestors().chain(Path::new(cwd).ancestors()) {
+        params["config"]["projects"][folder.to_string_lossy().as_ref()] = json!({"trust_level": "untrusted"});
+    }
 }
 
 fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String], walls: &[std::path::PathBuf]) -> Value {
@@ -347,6 +356,14 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user
     }
     for wall in walls {
         files[wall.to_string_lossy().as_ref()] = json!("none");
+    }
+    if t.fixing() {
+        // Codex runs what the person's allow rules name outside its sandbox, unless the profile hides something.
+        files["/private/var/empty/leo"] = json!("none");
+        for path in crate::git::guarded(cwd) {
+            files[path.to_string_lossy().as_ref()] = json!("read");
+        }
+        distrust(&mut p, cwd);
     }
     p["config"]["default_permissions"] = json!("leo");
     p["config"]["permissions"] = json!({"leo": {"extends": if t.scout { ":read-only" } else { ":workspace" }, "filesystem": files}});
@@ -399,6 +416,9 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     }
     let user_servers = if t.is_worker() || t.walled || t.fixing() { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
     let mut params = thread_params(&t, &cwd, core.mcp.get(), &user_servers, &walls);
+    if core.runs_foreign_code(id) {
+        distrust(&mut params, &cwd);
+    }
     set_reply_style(&mut params, core.lock().settings.terse_replies, t.is_worker());
     if !t.scout
         && let Some(hook) = srv.shell_hook.get()
@@ -567,7 +587,8 @@ fn turn_params(t: &Thread, codex_id: &str, input: Value) -> Value {
         turn["model"] = json!(t.model);
     }
     // The server may still hold the loaded thread with its old sandbox, so a scout asks per turn.
-    if t.scout && !t.walled {
+    // A walled or fixing one keeps its profile, whose hidden paths this would drop.
+    if t.scout && !t.walled && !t.fixing() {
         turn["sandboxPolicy"] = json!({"type": "readOnly"});
     }
     turn
@@ -1472,9 +1493,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     let verdict = if walled && outside { verdict.max(Verdict::Ask("runs outside the sandbox")) } else { verdict };
                     asked = actions.iter().cloned().chain([detail.clone()]).collect();
                     if let Some(t) = &fixing {
-                        let guard = |cmd: &str| crate::gate::fix_guard(t, "Bash", &json!({"command": cmd, "dangerouslyDisableSandbox": true}), &base.to_string_lossy());
-                        let known = asked.iter().filter(|cmd| !typed && !outside && !cmd.trim().is_empty()).map(|cmd| guard(cmd)).reduce(Verdict::max);
-                        contained = known.unwrap_or_else(|| guard(""));
+                        contained = crate::gate::fix_guard(t, "Bash", &json!({"dangerouslyDisableSandbox": true}), &project);
                     }
                     let detail = if detail.is_empty() { actions.join("\n") } else { detail };
                     let mut detail = truncate(&detail, 8192);
@@ -2198,8 +2217,7 @@ mod tests {
         assert_eq!(run("rm -rf target", Some(cwd), "rm -rf target").0, accept);
         assert_eq!(run("", Some(cwd), "ls").0, accept);
         core.edit(&id, |t| t.harness.pull.fixing = Some(Default::default()));
-        assert_eq!(run(git_commit, Some(cwd), git_commit).0, accept);
-        for (command, at) in [("gh pr merge 42", cwd), ("git push", cwd), ("npm test", cwd), ("", cwd), (git_commit, "/")] {
+        for (command, at) in [(git_commit, cwd), ("gh pr merge 42", cwd), ("git push", cwd), ("npm test", cwd), ("", cwd), (git_commit, "/")] {
             assert_eq!(run(command, Some(at), command).0, decline, "{command} in {at}");
         }
         core.edit(&id, |t| t.harness.pull.fixing = None);
@@ -2403,6 +2421,12 @@ mod tests {
         plain.walled = true;
         assert_eq!(thread_config(&plain, None, &user)["mcp_servers"]["github"]["enabled"], false);
         (plain.walled, plain.harness.pull.fixing) = (false, Some(Default::default()));
+        let params = thread_params(&plain, "/tmp/web", None, &user, &[]);
+        let denies = params["config"]["permissions"]["leo"]["filesystem"].as_object().unwrap().values().any(|v| v == "none");
+        assert!(denies, "without a denied path Codex runs what its allow rules name outside the sandbox");
+        assert_eq!((&params["config"]["web_search"], &params["config"]["projects"]["/tmp"]["trust_level"]), (&json!("disabled"), &json!("untrusted")));
+        plain.scout = true;
+        assert!(turn_params(&plain, "s", json!([])).get("sandboxPolicy").is_none(), "it would replace the profile and its denied paths");
         let fix = thread_config(&plain, None, &user);
         assert_eq!((&fix["mcp_servers"]["github"]["enabled"], &fix["features"]["apps"], &fix["features"]["multi_agent"]), (&json!(false), &json!(false), &json!(false)));
     }

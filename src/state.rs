@@ -415,7 +415,7 @@ pub struct BranchFrom {
 #[serde(default)]
 pub struct Fixing {
     pub turn: u64,
-    /// The pull request's commit when it began, until leo has pushed what the agent committed on top.
+    /// The pull request's commit when it began, until leo has committed and pushed what the agent changed.
     pub push: Option<String>,
 }
 
@@ -1253,11 +1253,21 @@ impl State {
     }
 
     pub fn walls(&self, t: &Thread, data: &std::path::Path) -> Vec<std::path::PathBuf> {
-        if !t.walled {
+        if !t.walled && !t.fixing() {
             return vec![];
         }
         let real = |path: std::path::PathBuf| path.canonicalize().unwrap_or(path);
         let own = real(thread_dir(self, t).into());
+        let user = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        if !t.walled {
+            let secrets = user.iter().flat_map(|home| SECRETS.map(|name| home.join(name)));
+            let copied = self.project(&t.project).map(|p| crate::git::copied_files(&p.path, &thread_dir(self, t))).unwrap_or_default();
+            let mut walls = vec![];
+            for wall in secrets.chain([data.to_path_buf()]).chain(copied).filter(|p| p.exists()).map(real) {
+                carve(wall, std::slice::from_ref(&own), &mut walls);
+            }
+            return walls;
+        }
         let mut keep = vec![own.clone()];
         if let Some(p) = self.project(&t.project) {
             keep.push(real(p.path.clone().into()));
@@ -1265,7 +1275,6 @@ impl State {
         }
         let projects: Vec<_> = self.projects.iter().filter(|p| p.id != t.project).map(|p| real(p.path.clone().into())).collect();
         let homes: Vec<_> = std::fs::read_dir(data.with_extension("captains")).into_iter().flatten().flatten().map(|e| real(e.path())).collect();
-        let user = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let history = user.iter().flat_map(|home| {
             [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl"].map(|name| home.join(name))
         });
@@ -1352,8 +1361,18 @@ fn carve(wall: std::path::PathBuf, keep: &[std::path::PathBuf], walls: &mut Vec<
     }
 }
 
-fn git_common_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let git = dir.ancestors().map(|a| a.join(".git")).find(|g| g.exists())?;
+/// Credentials under the home folder. A fix has no network, but what it reads could end up in the commit leo pushes.
+const SECRETS: [&str; 15] = [
+    ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker/config.json", ".config/gcloud", ".config/gh", ".netrc", ".git-credentials",
+    ".npmrc", ".cargo/credentials.toml", ".codex/auth.json", ".claude/.credentials.json", "Library/Keychains",
+];
+
+pub(crate) fn git_entry(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    dir.ancestors().map(|a| a.join(".git")).find(|g| g.exists())
+}
+
+pub(crate) fn git_common_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let git = git_entry(dir)?;
     if git.is_dir() {
         return Some(git);
     }

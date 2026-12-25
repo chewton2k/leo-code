@@ -69,6 +69,8 @@ pub(crate) const STEER_DETAIL: &str = "steer";
 /// Marks a user item leo wrote itself (a nudge, goal iteration or check), drawn as a muted row.
 pub(crate) const AUTO_DETAIL: &str = "auto";
 const UNHEARD_DETAIL: &str = "unheard";
+/// Marks where a fix's guard ended: replies before it, back to the fix request, were written under strangers' text.
+const LIFTED_DETAIL: &str = "lifted";
 /// Start of the notice an undo leaves; the last such notice carries the Redo button.
 pub(crate) const UNDONE: &str = "Files restored to before this message";
 const STILL_REMEMBERS: &str = " The agent still remembers later turns.";
@@ -196,7 +198,8 @@ pub(crate) fn follow_up(t: &Thread, children_busy: bool, auto_continue: bool, no
         FollowUp::Recheck(format!(
             "{RECHECK} {jump} with no check in between. Re-run the acceptance check and report, ending with confidence: N."
         ))
-    } else if h.goal.is_some() {
+    } else if h.goal.is_some() && !t.fixing() {
+        // The goal's command would run a fix's changes outside every sandbox.
         FollowUp::Measure
     } else if let Some(u) = &h.until {
         let changed = h.edited || rest.iter().any(|i| i.kind == Kind::Notice && i.text.starts_with(PLAN_NOTICE));
@@ -1527,6 +1530,40 @@ impl Core {
         })
     }
 
+    /// Workers of a fix keep its guard until their lead has lost it.
+    fn lift_workers(&self, lead: &str) {
+        let done = |st: &State| -> Vec<String> {
+            if st.thread(lead).is_none_or(Thread::fixing) {
+                return vec![];
+            }
+            st.descendants(lead).into_iter().filter(|id| st.thread(id).is_some_and(|t| t.fixing() && !t.busy())).collect()
+        };
+        let workers = done(&self.lock());
+        if workers.is_empty() {
+            return;
+        }
+        workers.iter().for_each(|id| self.ensure_loaded(id));
+        self.update(|st| {
+            for id in done(st) {
+                if let Some(t) = st.thread_mut(&id) {
+                    lift_fix(t);
+                    self.save_thread(t);
+                }
+            }
+            self.store.save_meta(st);
+        });
+    }
+
+    /// Whether this thread, or one it works for, is in a worktree of a pull request from a fork.
+    pub(crate) fn runs_foreign_code(&self, thread: &str) -> bool {
+        let folders: Vec<(String, String)> = {
+            let st = self.lock();
+            let chain = std::iter::successors(st.thread(thread), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?));
+            chain.filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect()
+        };
+        folders.iter().any(|(repo, path)| crate::git::managed_worktree(repo, path).is_some_and(|branch| branch.starts_with(crate::git::FORK_BRANCH)))
+    }
+
     fn start_request(&self, t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
         let compact = t.provider == Provider::Codex && text == "/compact" && images.is_empty();
         if !t.is_worker() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
@@ -1537,8 +1574,12 @@ impl Core {
             t.ask_push = !c.push || text.starts_with(JOB_PREFIX);
         }
         // A retried fix still carries strangers' text, and a finished one is still to be pushed.
-        if !t.unpushed() && !crate::github::has_data(&text) {
-            t.harness.pull.fixing.take_if(|f| f.turn <= t.turn);
+        if !t.is_worker() && !t.unpushed() && !crate::github::has_data(&text) && t.harness.pull.fixing.as_ref().is_some_and(|f| f.turn <= t.turn) {
+            lift_fix(t);
+        }
+        // Sent again after its guard was lifted, a fix request still carries what strangers wrote. leo pushes nothing for it.
+        if !t.fixing() && crate::github::is_fix(&text) {
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, push: None });
         }
         let start = begin_turn_with(t, text, images);
         if compact {
@@ -2092,6 +2133,7 @@ impl Core {
     pub(crate) fn launch_turn(self: &Arc<Self>, thread: &str, (provider, turn, text, images): TurnStart) {
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
+            core.lift_workers(&id);
             let prepared = {
                 let _cleanup = core.worktree_cleanup.lock().unwrap();
                 core.restore_thread_worktree(&id).map(|()| core.prepare_worktree(&id, turn))
@@ -2122,6 +2164,10 @@ impl Core {
         let (repo, path, command) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return false };
+            // A setup command runs the folder's code outside every sandbox.
+            if t.fixing() {
+                return true;
+            }
             let (Some(project), Some(path)) = (st.project(&t.project), &t.cwd) else { return true };
             (project.path.clone(), path.clone(), project.setup.clone())
         };
@@ -3463,6 +3509,24 @@ fn rebuilt_context(t: &Thread) -> String {
     view
 }
 
+/// Ends a fix's guard. Its session read strangers' text, so what follows starts a new one without that text or the replies to it.
+fn lift_fix(t: &mut Thread) {
+    let Some(fix) = t.harness.pull.fixing.take() else { return };
+    let said = if fix.push.is_some() {
+        format!("The fix for #{} did not finish, so leo did not push it. Its changes are still in this folder.", t.harness.pull.number)
+    } else {
+        "The fix is over, so the agent starts fresh without what it read or said during it.".into()
+    };
+    let mut note = Item::new(Kind::Notice, said);
+    note.detail = LIFTED_DETAIL.into();
+    t.items.push(note);
+    if t.session.is_some() {
+        t.handoff = Some(handoff(t, None));
+        t.reset_context();
+        t.session = None;
+    }
+}
+
 /// Longest handoff, in characters (about 3k tokens).
 const HANDOFF_CAP: usize = 12_000;
 
@@ -3491,8 +3555,14 @@ fn handoff_body(t: &Thread, resend: Option<&str>) -> String {
     let asked: Vec<_> = kind(Kind::User).filter(|s| Some(*s) != resend.map(str::trim)).collect();
     // The request being sent again travels as the new prompt, so it is not listed twice.
     let requests = asked.iter().skip(asked.len().saturating_sub(10)).map(|s| format!("- {}", clip(&crate::github::shown(s), 600))).collect();
-    let m = kind(Kind::Assistant).count();
-    let replies = kind(Kind::Assistant).skip(m.saturating_sub(3)).map(|s| format!("- {}", clip(s, 2000))).collect();
+    // What the agent said during a fix can repeat instructions strangers wrote.
+    let mut fix = false;
+    let said: Vec<&str> = t.items.iter().filter(|i| {
+        fix |= i.kind == Kind::User && crate::github::is_fix(&i.text);
+        fix &= !(i.kind == Kind::Notice && i.detail == LIFTED_DETAIL);
+        i.kind == Kind::Assistant && !fix
+    }).map(|i| i.text.trim()).collect();
+    let replies = said.iter().skip(said.len().saturating_sub(3)).map(|s| format!("- {}", clip(s, 2000))).collect();
     let files = t.touched_paths.iter().take(50).map(|p| format!("- {p}")).collect();
     let queued = t.queue.iter().take(10).map(|q| format!("- {}", clip(&crate::github::shown(q), 300))).collect();
     let inherited = t.inherited.as_deref().map(|s| format!("{}\n", clip(s, HANDOFF_CAP / 3))).unwrap_or_default();
@@ -6129,6 +6199,8 @@ pub(crate) mod tests {
         assert_eq!(follow_up(&lead, false, true, 0), FollowUp::Measure, "leads are not rechecked");
         t.items.extend([auto(&text), said("confidence: 100")]);
         assert_eq!(follow_up(&t, false, true, 0), FollowUp::Measure, "a recheck is not rechecked");
+        t.harness.pull.fixing = Some(Default::default());
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "a fix's changes are not run to measure them");
     }
 
     #[test]

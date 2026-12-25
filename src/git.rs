@@ -917,37 +917,147 @@ fn points_at(url: &str, (host, owner, name): (&str, &str, &str)) -> bool {
     host && path.strip_suffix(".git").unwrap_or(path).eq_ignore_ascii_case(&format!("{owner}/{name}"))
 }
 
-/// Push what a fix committed on top of `from`, the pull request's commit when the fix began; false when it committed nothing.
-/// Never forced, and never a change to `.github`, which would run with the repository's own secrets.
-pub fn push_fix(cwd: &str, pr: &Pr, from: &str) -> Result<bool, String> {
-    // An agent can write its worktree's replacement refs and tracked hooks, so neither counts here.
-    let git = |args: &[&str]| {
-        let mut command = Command::new("git");
-        command.args(["--no-replace-objects", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]).args(args).env("GIT_TERMINAL_PROMPT", "0");
-        timed(command, cwd, "git", ACTION_TIMEOUT, None).map(|out| String::from_utf8_lossy(&out).trim().to_string())
-    };
+/// Submodule paths in `git ls-files -s -z` output.
+fn submodules(staged: &str) -> impl Iterator<Item = &str> {
+    staged.split_terminator('\0').filter(|e| e.starts_with("160000 ")).filter_map(|e| Some(e.split_once('\t')?.1))
+}
+
+/// The Git folders and links a fix may read but not change: through a rewritten one, leo's own reads would run what it names.
+pub fn guarded(cwd: &str) -> Vec<PathBuf> {
+    let folder = Path::new(cwd).canonicalize().unwrap_or_else(|_| cwd.into());
+    let mut paths: Vec<PathBuf> = [crate::state::git_entry(&folder), crate::state::git_common_dir(&folder), Some(folder.join(".git"))].into_iter().flatten().collect();
+    if let Ok(top) = git_timed(cwd, &["rev-parse", "--show-toplevel"], READ_TIMEOUT)
+        && let top = top.trim_end_matches('\n')
+        && let Ok(staged) = git_timed(top, &["ls-files", "-s", "-z"], READ_TIMEOUT)
+    {
+        paths.extend(submodules(&staged).map(|path| Path::new(top).join(path).join(".git")));
+    }
+    paths = paths.into_iter().map(|p| p.canonicalize().unwrap_or(p)).collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// The local files leo copied into a worktree, and where it copied them from: a fix has no business reading either.
+pub fn copied_files(repo: &str, worktree: &str) -> Vec<PathBuf> {
+    let Ok(record) = worktree_git_dir(repo, worktree).map(|dir| std::fs::read_to_string(dir.join(COPIED)).unwrap_or_default()) else { return vec![] };
+    let Ok(top) = git_timed(repo, &["rev-parse", "--show-toplevel"], READ_TIMEOUT) else { return vec![] };
+    let (top, worktree) = (PathBuf::from(top.trim_end_matches('\n')), Path::new(worktree));
+    let worktree = worktree.canonicalize().unwrap_or_else(|_| worktree.to_path_buf());
+    record.split_terminator('\0').filter_map(|line| line.splitn(3, ' ').nth(2)).flat_map(|path| [worktree.join(path), top.join(path)]).collect()
+}
+
+/// A fix's folder, read from the project's own Git folder: what the folder's `.git` says does not count.
+struct FixFolder {
+    top: String,
+    common: PathBuf,
+    git_dir: PathBuf,
+    head: String,
+}
+
+fn fix_folder(repo: &str, dir: &str, pr: &Pr) -> Result<FixFolder, String> {
     if pr.fork {
         return Err(format!("#{} comes from a fork", pr.number));
     }
-    if pr.state != "OPEN" || pr.branch == pr.base || from.is_empty() || pr.head != from {
+    if pr.state != "OPEN" || pr.branch == pr.base {
         return Err(format!("#{} changed on GitHub meanwhile", pr.number));
     }
-    if current_branch(cwd).as_ref() != Some(&pr.branch) {
+    let real = |path: &str| Path::new(path).canonicalize().map_err(|e| format!("{path}: {e}"));
+    let own = git_timed(repo, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir"], READ_TIMEOUT)?;
+    let [top, common, git_dir] = own.lines().collect::<Vec<_>>()[..] else { return Err("this project is not a Git repository".into()) };
+    let (top, git_dir) = if real(dir)? == real(repo)? { (top.to_string(), git_dir.into()) } else { (dir.to_string(), worktree_git_dir(repo, dir)?) };
+    let read = |args: &[&str]| git_timed_at(&top, args, READ_TIMEOUT, Some(&git_dir), None);
+    if read(&["symbolic-ref", "--short", "HEAD"]).is_ok_and(|branch| branch.trim_end() != pr.branch) {
         return Err(format!("this folder is no longer on {}", pr.branch));
     }
-    let made = git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
-    if made == from {
-        return Ok(false);
+    let head = read(&["rev-parse", "--verify", "HEAD^{commit}"])?.trim().to_string();
+    if read(&["ls-files", "-v"])?.lines().any(|line| !line.starts_with("H ")) {
+        return Err("this folder has files hidden from git status".into());
     }
-    git(&["merge-base", "--is-ancestor", from, &made]).map_err(|_| format!("{} no longer continues from the pull request's last commit", pr.branch))?;
-    let changed = git(&["diff-tree", "-r", "-z", "--name-only", "--no-renames", from, &made])?;
-    if changed.split('\0').any(|path| path.to_lowercase().starts_with(".github/")) {
-        return Err("it changes files in .github, which leo leaves to you".into());
+    // Such a filter can name a program in the folder, which the agent may have changed.
+    let mut filters = Command::new("git");
+    personal_filters(&mut filters, repo, Some(&git_dir), READ_TIMEOUT)?;
+    if filters.get_args().next().is_some() {
+        return Err("this repository's own Git settings run a filter on its files".into());
     }
-    let remote = remote_of(cwd, &pr.url, "(push)")?;
-    git(&["push", "--no-verify", "--recurse-submodules=no", "--no-follow-tags", "--", &remote, &format!("{made}:refs/heads/{}", pr.branch)])?;
-    Ok(true)
+    Ok(FixFolder { common: common.into(), git_dir, head, top })
 }
+
+/// Leo commits everything in the folder when a fix ends, so it has to begin at the pull request's commit with nothing else in it.
+pub fn check_fix(repo: &str, dir: &str, pr: &Pr) -> Result<(), String> {
+    let folder = fix_folder(repo, dir, pr)?;
+    if folder.head != pr.head {
+        return Err(format!("this folder is not at the newest commit of #{}. Pull or push first", pr.number));
+    }
+    let args = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all"];
+    if !git_timed_at(&folder.top, &args, READ_TIMEOUT, Some(&folder.git_dir), None)?.is_empty() {
+        return Err("this folder has changes that are not committed. Commit or discard them first".into());
+    }
+    Ok(())
+}
+
+/// Commit what a fix left in `dir` on top of `from`, the pull request's commit when the fix began; `None` when nothing changed.
+/// Runs nothing the agent could have written: no hooks, file monitors, submodules or filters of the repository.
+/// Never a change to `.github`, which would run with the repository's own secrets, to agent settings, which run
+/// programs on the machines that open them, or to `.gitignore`, which keeps local secrets out of this commit.
+pub fn commit_fix(repo: &str, dir: &str, pr: &Pr, from: &str) -> Result<Option<String>, String> {
+    if from.is_empty() || pr.head != from {
+        return Err(format!("#{} changed on GitHub meanwhile", pr.number));
+    }
+    let FixFolder { top, common, git_dir, head } = fix_folder(repo, dir, pr)?;
+    if head != from {
+        return Err("something else was committed here while it ran".into());
+    }
+    let temp = TempIndex::new()?;
+    let index = temp.file();
+    let run = |args: &[&str]| {
+        let args = [&["--no-replace-objects"], args].concat();
+        git_timed_at(&top, &args, ACTION_TIMEOUT, Some(&common), Some(&index))
+    };
+    run(&["read-tree", from])?;
+    let staged = run(&["ls-files", "-s", "-z"])?;
+    let inner: Vec<&str> = submodules(&staged).collect();
+    if !inner.is_empty() {
+        // Otherwise git looks inside each one and runs what its settings name.
+        run(&[&["update-index", "--skip-worktree", "--"], &inner[..]].concat())?;
+    }
+    if run(&["ls-files", "--others", "--exclude-standard", "-z"])?.split_terminator('\0').any(|path| path.ends_with('/')) {
+        return Err("it holds another repository".into());
+    }
+    run(&["add", "-A"])?;
+    let tree = run(&["write-tree"])?;
+    let changed = run(&["diff-tree", "-r", "-z", "--name-only", "--no-renames", from, tree.trim()])?;
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    const OWN: [&str; 6] = [".github", ".claude", ".codex", ".agents", ".mcp.json", ".gitignore"];
+    if changed.split(['\0', '/']).any(|part| OWN.iter().any(|own| part.eq_ignore_ascii_case(own))) {
+        return Err("it changes .github, agent settings or .gitignore, which leo leaves to you".into());
+    }
+    let patch = run(&["diff-tree", "-r", "-p", "-U0", "--text", "--no-renames", from, tree.trim()])?;
+    if patch.lines().filter_map(|line| line.strip_prefix('+')).any(crate::memory::looks_secret) {
+        return Err("it adds what looks like a secret or private key".into());
+    }
+    let made = run(&["commit-tree", tree.trim(), "-p", from, "-m", "Address failed checks and review comments"])?.trim().to_string();
+    run(&["update-ref", &format!("refs/heads/{}", pr.branch), &made, from])?;
+    git_timed_at(&top, &["read-tree", &made], ACTION_TIMEOUT, Some(&git_dir), None)?;
+    Ok(Some(made))
+}
+
+/// Push `made`, a commit from `commit_fix`, from the project's own repository. Never forced.
+pub fn push_fix(repo: &str, pr: &Pr, made: &str) -> Result<(), String> {
+    let remote = remote_of(repo, &pr.url, "(push)")?;
+    let run = |args: &[&str]| git_timed(repo, &[&["--no-replace-objects"], args].concat(), ACTION_TIMEOUT);
+    let default = run(&["ls-remote", "--symref", "--", &remote, "HEAD"])?;
+    let default = default.lines().find_map(|line| line.strip_prefix("ref: refs/heads/")?.strip_suffix("\tHEAD")).ok_or("GitHub did not say which branch is the default")?;
+    if default == pr.branch {
+        return Err(format!("{default} is the repository's default branch"));
+    }
+    run(&["push", "--no-verify", "--recurse-submodules=no", "--no-follow-tags", "--", &remote, &format!("{made}:refs/heads/{}", pr.branch)]).map(drop)
+}
+
+/// A project can keep its hooks in a tracked folder, and then a pull request brings its own.
+const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 
 /// A worktree on pull request `from`'s own branch; a branch that is already here keeps its commits.
 pub fn add_pull_worktree(repo: &str, name: &str, from: &crate::state::BranchFrom) -> Result<(String, String), String> {
@@ -975,13 +1085,13 @@ pub fn add_pull_worktree(repo: &str, name: &str, from: &crate::state::BranchFrom
     let path = format!("{}/.leo/worktrees/{name}", repo.trim_end_matches('/'));
     let upstream = format!("{remote}/{branch}");
     if here || from.fork {
-        git(repo, &["worktree", "add", "--", &path, branch])?;
+        git(repo, &["-c", NO_HOOKS, "worktree", "add", "--", &path, branch])?;
         if !from.fork {
             // Commits made here and not pushed yet stay; the agent sees both sides.
             let _ = git(&path, &["merge", "--ff-only", &upstream]);
         }
     } else {
-        git(repo, &["worktree", "add", "--track", "-b", branch, "--", &path, &upstream])?;
+        git(repo, &["-c", NO_HOOKS, "worktree", "add", "--track", "-b", branch, "--", &path, &upstream])?;
     }
     if let Err(error) = record_branch(repo, &path, branch) {
         let _ = remove_worktree(repo, &path);
@@ -1141,7 +1251,10 @@ pub(crate) fn restore_worktree(repo: &str, path: &str, head: &str, branch: &str)
         if oid.trim_end() != head {
             return Err(format!("{branch} changed since its worktree was cleaned up"));
         }
-        git(repo, &["worktree", "add", "--", path, branch])?;
+        let add = ["worktree", "add", "--", path, branch];
+        git(repo, &if branch.starts_with(FORK_BRANCH) { [&["-c", NO_HOOKS], &add[..]].concat() } else { add.to_vec() })?;
+    } else if branch.starts_with(FORK_BRANCH) {
+        git(repo, &["-c", NO_HOOKS, "worktree", "add", "-b", branch, "--", path, head])?;
     } else {
         git(repo, &["worktree", "add", "-b", branch, "--", path, head])?;
     }
@@ -2002,13 +2115,13 @@ mod pr_tests {
 }
 
 #[cfg(test)]
-mod pull_worktree_tests {
+pub(crate) mod pull_worktree_tests {
     use super::*;
     use crate::state::BranchFrom;
     use std::os::unix::fs::PermissionsExt;
 
     /// Makes `repo` reach `git@github.com:owner/name` in `root` instead of over the network.
-    fn local_github(repo: &str, root: &Path) {
+    pub(crate) fn local_github(repo: &str, root: &Path) {
         let ssh = root.join("ssh");
         std::fs::write(&ssh, format!("#!/bin/sh\nfor last; do :; done\ncd '{}' && eval \"$last\"\n", root.display())).unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2026,58 +2139,6 @@ mod pull_worktree_tests {
         for url in ["https://github.com/notorbit/web", "https://github.com/x/orbit/web", "https://evil.example/orbit/web", "https://github.com.evil.example/orbit/web", "https://github.com@evil.example/orbit/web", "git@evil.example:orbit/web.git", "/tmp/orbit/web.git", "http://github.com/orbit/web", "https://localhost/orbit/web", "file:///orbit/web"] {
             assert!(!points_at(url, web), "{url}");
         }
-    }
-
-    #[test]
-    fn leo_pushes_a_fix_but_never_a_workflow_a_rewrite_or_another_branch() {
-        let dir = crate::core::tests::TestDir::new();
-        let at = |p: &str| dir.0.join(p).to_string_lossy().into_owned();
-        std::fs::create_dir_all(at("orbit")).unwrap();
-        let run = |cwd: &str, args: &[&str]| {
-            let out = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).current_dir(cwd).output().unwrap();
-            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        let (bare, repo) = (at("orbit/web.git"), at("repo"));
-        run(&at(""), &["init", "-q", "--bare", "-b", "main", &bare]);
-        run(&at(""), &["clone", "-q", &bare, &repo]);
-        run(&repo, &["switch", "-qc", "fix"]);
-        run(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
-        run(&repo, &["push", "-q", "origin", "fix", "fix:main"]);
-        local_github(&repo, &dir.0);
-        let from = run(&repo, &["rev-parse", "HEAD"]);
-        let pr = Pr { number: 42, state: "OPEN".into(), url: "https://github.com/orbit/web/pull/42".into(), head: from.clone(), base: "main".into(), branch: "fix".into(), ..Default::default() };
-        let on_github = |branch: &str| run(&bare, &["rev-parse", branch]);
-        let commit = |path: &str| {
-            let file = Path::new(&repo).join(path);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, "x\n").unwrap();
-            run(&repo, &["add", "-A"]);
-            run(&repo, &["commit", "-qm", path]);
-            run(&repo, &["rev-parse", "HEAD"])
-        };
-        assert_eq!(push_fix(&repo, &pr, &from), Ok(false));
-        let workflow = commit(".github/workflows/ci.yml");
-        assert!(push_fix(&repo, &pr, &from).unwrap_err().contains(".github"));
-        run(&repo, &["replace", &workflow, &from]);
-        assert!(push_fix(&repo, &pr, &from).unwrap_err().contains(".github"), "a replacement ref hides nothing");
-        run(&repo, &["replace", "-d", &workflow]);
-        run(&repo, &["reset", "-q", "--hard", &from]);
-        let hook = Path::new(&repo).join(".git/hooks/pre-push");
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let made = commit("a.rs");
-        for wrong in [Pr { fork: true, ..pr.clone() }, Pr { state: "MERGED".into(), ..pr.clone() }, Pr { head: "other".into(), ..pr.clone() }, Pr { base: "fix".into(), ..pr.clone() }, Pr { branch: "main".into(), base: "x".into(), ..pr.clone() }, Pr { url: "https://github.com/evil/web/pull/42".into(), ..pr.clone() }] {
-            assert!(push_fix(&repo, &wrong, &from).is_err(), "{wrong:?}");
-        }
-        assert_eq!((on_github("fix"), on_github("main")), (from.clone(), from.clone()));
-        assert_eq!(push_fix(&repo, &pr, &from), Ok(true));
-        assert_eq!((on_github("fix"), on_github("main")), (made.clone(), from.clone()));
-        run(&repo, &["reset", "-q", "--hard", &from]);
-        commit("b.rs");
-        assert!(push_fix(&repo, &Pr { head: made.clone(), ..pr }, &made).unwrap_err().contains("no longer continues"));
-        assert_eq!(on_github("fix"), made);
     }
 
     #[test]
@@ -2114,9 +2175,25 @@ mod pull_worktree_tests {
         let (path, _) = add_pull_worktree(&repo, "pr-42", &from("fix/uploads", false)).unwrap();
         assert_eq!(run(&path, &["rev-parse", "HEAD"]), mine);
 
+        let hook = dir.0.join("hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", at("hooked"))).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run(&repo, &["config", "core.hooksPath", &at("hooks")]);
         let (path, _) = add_pull_worktree(&repo, &free_name(&repo, "pr-42", "", "ab12"), &from("leo/pr-42", true)).unwrap();
         assert!(path.ends_with("/pr-42-ab12"));
+        assert!(!dir.0.join("hooked").exists(), "a pull request's own hook ran");
         assert_eq!(run(&path, &["rev-parse", "HEAD"]), fix);
+        let core = dir.core();
+        let id = core.new_thread(&core.open_project(&repo), crate::state::Provider::Claude, "default", None);
+        let worker = core.new_thread(&core.open_project(&repo), crate::state::Provider::Claude, "default", Some(&id));
+        assert!(!core.runs_foreign_code(&worker));
+        core.edit(&id, |t| t.cwd = Some(path.clone()));
+        assert!(core.runs_foreign_code(&id) && core.runs_foreign_code(&worker));
+        assert!(crate::agy::send(&core, &id, 0, "go", &[]).unwrap_err().contains("fork's own settings"));
+        remove_worktree(&repo, &path).unwrap();
+        restore_worktree(&repo, &path, &fix, "leo/pr-42").unwrap();
+        assert!(!dir.0.join("hooked").exists(), "a pull request's own hook ran when its worktree came back");
         assert_eq!(run(&repo, &["config", "branch.leo/pr-42.merge"]), "refs/pull/42/head");
         assert!(add_pull_worktree(&repo, "pr-43", &from("fix/uploads", true)).is_err(), "a fork's branch always carries leo's own name");
         std::fs::create_dir_all(at("notorbit")).unwrap();

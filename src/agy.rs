@@ -680,6 +680,9 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
         let why = if walled { "keep a captain inside its project" } else { "show leo each command of a fix before it runs" };
         return Err(format!("Antigravity cannot {why}. Switch this thread to Claude or Codex."));
     }
+    if core.runs_foreign_code(id) {
+        return Err("Antigravity would load this fork's own settings. Switch this thread to Claude or Codex.".into());
+    }
     let Some(p) = ensure(core, id, turn)? else { return Ok(()) };
     *p.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     let folder = core.mcp.get().map(|endpoint| endpoint.agy_folder(id));
