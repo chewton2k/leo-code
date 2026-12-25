@@ -116,7 +116,7 @@ impl Core {
             if t.harness.jobs.iter().any(|job| st.working(job)) {
                 return None;
             }
-            let report: String = t.harness.jobs.iter().filter_map(|job| st.thread(job)).map(worker_report).collect();
+            let report: String = t.harness.jobs.iter().filter_map(|job| st.thread(job)).map(|c| worker_report(st, c)).collect();
             let t = st.thread_mut(caller)?;
             t.harness.jobs.clear();
             if report.is_empty() {
@@ -141,7 +141,7 @@ impl Core {
             if t.harness.awaiting.is_empty() || st.children(&lead).any(Thread::busy) {
                 return None;
             }
-            let report: String = st.children(&lead).filter(|c| t.harness.awaiting.contains(&c.id)).map(worker_report).collect();
+            let report: String = st.children(&lead).filter(|c| t.harness.awaiting.contains(&c.id)).map(|c| worker_report(st, c)).collect();
             let t = st.thread_mut(&lead)?;
             let start = self.auto_turn(t, format!("{WORKERS_DONE}{report}"));
             self.save_thread(t);
@@ -245,7 +245,7 @@ impl Core {
             let (children_busy, auto_continue) = (!busy_workers.is_empty(), settings.auto_continue);
             // Workers a self-started turn's lead was still waiting on that have finished since.
             let waited = st.thread(thread).map(|t| t.harness.awaiting.clone()).unwrap_or_default();
-            let unheard: String = st.children(thread).filter(|c| !c.busy() && waited.contains(&c.id)).map(worker_report).collect();
+            let unheard: String = st.children(thread).filter(|c| !c.busy() && waited.contains(&c.id)).map(|c| worker_report(st, c)).collect();
             let t = st.thread_mut(thread).unwrap();
             // A provider may report completion while the MCP response is still being written.
             // Its stop acknowledgement or the existing stop timeout finishes the rebuild after the reply.
@@ -308,7 +308,7 @@ impl Core {
             });
             self.log_event("turn_end", thread, run);
             // Record finished initial worker turns for failure hints and adaptive routing (skip transient/quota outages).
-            let worker_traj = (!compacted && t.is_worker() && t.turn == 1).then(|| {
+            let worker_traj = (!compacted && !t.fixing() && t.is_worker() && t.turn == 1).then(|| {
                 let tier = t.tier.clone().unwrap_or_default();
                 let (ok, failure) = match &end {
                     TurnEnd::Completed(_) => (true, String::new()),
@@ -413,7 +413,7 @@ impl Core {
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why)
                     if t.captain.as_ref().map_or(settings.auto_switch || (t.is_worker() && task_routing && t.routed_note.is_none()), |c| c.switch)
                         && usage_spent(&why)
-                        && settings.fallback_providers(t.provider, &t.tried_providers).iter().any(|p| !(t.walled && *p == Provider::Agy)) =>
+                        && settings.fallback_providers(t.provider, &t.tried_providers).iter().any(|p| t.allows(*p)) =>
                 {
                     let from = t.provider;
                     if from == Provider::Codex {
@@ -422,7 +422,7 @@ impl Core {
                     if !t.tried_providers.contains(&from) {
                         t.tried_providers.push(from);
                     }
-                    let next = settings.fallback_providers(from, &t.tried_providers).into_iter().find(|p| !(t.walled && *p == Provider::Agy)).expect("checked above");
+                    let next = settings.fallback_providers(from, &t.tried_providers).into_iter().find(|p| t.allows(*p)).expect("checked above");
                     let tier = t.tier.as_deref().unwrap_or(crate::mcp::DEFAULT_TIER);
                     let listed = provider::Listed { codex_live: &live, codex: &listed, agy: &agy_listed };
                     let (model, effort) = provider::fallback_model(next, task_routing || t.is_worker(), tier, &settings, listed);

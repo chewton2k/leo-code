@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod provider;
+pub(crate) mod pulls;
 pub(crate) mod schedule;
 mod turn;
 #[cfg(test)]
@@ -68,6 +69,8 @@ pub(crate) const STEER_DETAIL: &str = "steer";
 /// Marks a user item leo wrote itself (a nudge, goal iteration or check), drawn as a muted row.
 pub(crate) const AUTO_DETAIL: &str = "auto";
 const UNHEARD_DETAIL: &str = "unheard";
+/// Marks where a fix's guard ended: replies before it, back to the fix request, were written under strangers' text.
+const LIFTED_DETAIL: &str = "lifted";
 /// Start of the notice an undo leaves; the last such notice carries the Redo button.
 pub(crate) const UNDONE: &str = "Files restored to before this message";
 const STILL_REMEMBERS: &str = " The agent still remembers later turns.";
@@ -81,7 +84,7 @@ pub(crate) fn unfinished_request(t: &Thread) -> Option<(String, Vec<String>)> {
     if t.harness.self_started {
         return Some(("Continue where you left off.".into(), vec![]));
     }
-    last_request(&t.items).map(|i| (i.text.clone(), i.attachments.clone()))
+    last_request(&t.items[lifted_floor(t)..]).map(|i| (i.text.clone(), i.attachments.clone()))
 }
 
 pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
@@ -205,7 +208,8 @@ pub(crate) fn follow_up(t: &Thread, children_busy: bool, auto_continue: bool, no
         FollowUp::Recheck(format!(
             "{RECHECK} {jump} with no check in between. Re-run the acceptance check and report, ending with confidence: N."
         ))
-    } else if h.goal.is_some() {
+    } else if h.goal.is_some() && !t.fixing() {
+        // The goal's command would run a fix's changes outside every sandbox.
         FollowUp::Measure
     } else if let Some(u) = &h.until {
         let changed = h.edited || rest.iter().any(|i| i.kind == Kind::Notice && i.text.starts_with(PLAN_NOTICE));
@@ -218,7 +222,7 @@ pub(crate) fn follow_up(t: &Thread, children_busy: bool, auto_continue: bool, no
         } else if i64::from(h.pokes) >= 6 * hours {
             FollowUp::EndUntil("Stopped working until a time: 6 follow-ups an hour is the most leo sends".into())
         } else {
-            FollowUp::Until { text: until_text(u, &objective(&t.items), now), idle }
+            FollowUp::Until { text: until_text(u, &objective(&t.items[lifted_floor(t)..]), now), idle }
         }
     } else if auto_continue && !open.is_empty() {
         use std::hash::{Hash, Hasher};
@@ -254,7 +258,7 @@ pub(crate) fn follow_up(t: &Thread, children_busy: bool, auto_continue: bool, no
 
 /// What the person asked for most recently, in their own words, shortened for automatic prompts.
 fn objective(items: &[Item]) -> String {
-    last_request(items).map(|i| i.text.chars().take(400).collect()).unwrap_or_default()
+    last_request(items).map(|i| crate::github::shown(&i.text).chars().take(400).collect()).unwrap_or_default()
 }
 
 fn until_text(u: &Until, objective: &str, now: i64) -> String {
@@ -569,6 +573,10 @@ pub struct Core {
     dupe_notes: Mutex<HashMap<String, DupeState>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
     usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
+    /// Thread -> what leo is doing with its pull request right now. Not persisted; locked after `state`.
+    pulls: Mutex<HashMap<String, pulls::PullRun>>,
+    /// (thread, pull request) merged and settled that the UI has not shown yet.
+    settled_pulls: Mutex<Vec<(String, u64)>>,
     /// Persistent per-project memory, swarm blackboard and outcome trajectories (Ruflo-inspired).
     pub(crate) memory: crate::memory::Memory,
 }
@@ -687,6 +695,8 @@ impl Core {
             peer_notes: Mutex::new(HashMap::new()),
             dupe_notes: Mutex::new(HashMap::new()),
             usage_warned: Mutex::default(),
+            pulls: Mutex::default(),
+            settled_pulls: Mutex::default(),
             memory: crate::memory::Memory::default(),
         });
         claude::start_reaper(&core);
@@ -1304,9 +1314,11 @@ impl Core {
             } else if arg == "off" {
                 self.cancel_measure(t);
                 if t.harness.goal.take().is_some() { "Goal off".into() } else { "No goal to turn off".into() }
+            } else if t.fixing() {
+                "leo is fixing a pull request here, so no goal can be set until the fix is over".into()
             } else if let Some((max, target, cmd)) = goal {
                 let review = cmd == REVIEW;
-                let mut objective = objective(&t.items);
+                let mut objective = objective(&t.items[lifted_floor(t)..]);
                 if objective.is_empty() {
                     objective = if review { "what the person asked for".into() } else { format!("make `{cmd}` report a {} number", if max { "higher" } else { "lower" }) };
                 }
@@ -1357,7 +1369,7 @@ impl Core {
                 let until = Until { at, started: now, mission, idle: 0 };
                 t.harness.pokes = 0;
                 if !t.busy() && t.loaded {
-                    start = Some(until_text(&until, &objective(&t.items), now));
+                    start = Some(until_text(&until, &objective(&t.items[lifted_floor(t)..]), now));
                 }
                 t.harness.until = Some(until);
                 format!("Working until {}: leo keeps the agent going after each turn", clock(at))
@@ -1441,6 +1453,16 @@ impl Core {
     /// Run the goal's metric off the caller's thread, then record it and maybe start the next iteration.
     fn measure(self: &Arc<Self>, thread: &str, turn: u64) {
         let Some((token, cmd, dir)) = self.register_measure(thread, turn) else { return };
+        if cmd != REVIEW && fix_in(&self.lock(), &dir) {
+            self.update(|st| {
+                if let Some(t) = st.thread_mut(thread) {
+                    self.cancel_measure(t);
+                    t.items.push(Item::new(Kind::Notice, "The goal's command did not run: a pull request fix's changes are in this folder."));
+                    self.save_thread(t);
+                }
+            });
+            return;
+        }
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
             let result = if cmd == REVIEW {
@@ -1546,14 +1568,56 @@ impl Core {
         })
     }
 
+    /// Workers of a fix keep its guard until their lead has lost it.
+    fn lift_workers(&self, lead: &str) {
+        let done = |st: &State| -> Vec<String> {
+            if st.thread(lead).is_none_or(Thread::fixing) {
+                return vec![];
+            }
+            st.descendants(lead).into_iter().filter(|id| st.thread(id).is_some_and(|t| t.fixing() && !t.busy())).collect()
+        };
+        let workers = done(&self.lock());
+        if workers.is_empty() {
+            return;
+        }
+        workers.iter().for_each(|id| self.ensure_loaded(id));
+        self.update(|st| {
+            for id in done(st) {
+                if let Some(t) = st.thread_mut(&id) {
+                    lift_fix(t);
+                    self.save_thread(t);
+                }
+            }
+            self.store.save_meta(st);
+        });
+    }
+
+    /// Whether this thread, or one it works for, is in a worktree of a pull request from a fork.
+    pub(crate) fn runs_foreign_code(&self, thread: &str) -> bool {
+        let folders: Vec<(String, String)> = {
+            let st = self.lock();
+            let chain = std::iter::successors(st.thread(thread), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?));
+            chain.filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect()
+        };
+        folders.iter().any(|(repo, path)| crate::git::managed_worktree(repo, path).is_some_and(|branch| branch.starts_with(crate::git::FORK_BRANCH)))
+    }
+
     fn start_request(&self, t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
         let compact = t.provider == Provider::Codex && text == "/compact" && images.is_empty();
         if !t.is_worker() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
-            let hints = self.memory.context_hints(&self.store, &t.project, &text, &t.id, 700);
+            let hints = self.memory.context_hints(&self.store, &t.project, &crate::github::shown(&text), &t.id, 700);
             t.recall = (!hints.is_empty()).then(|| format!("{}\n{hints}", crate::memory::HINTS_HEADER));
         }
         if let Some(c) = &t.captain {
             t.ask_push = !c.push || text.starts_with(JOB_PREFIX);
+        }
+        // A retried fix still carries strangers' text, and a finished one is still to be committed.
+        if !t.is_worker() && !t.uncommitted() && !crate::github::has_data(&text) && t.harness.pull.fixing.as_ref().is_some_and(|f| f.turn <= t.turn) {
+            lift_fix(t);
+        }
+        // Sent again after its guard was lifted, a fix request still carries what strangers wrote. leo commits nothing for it.
+        if !t.fixing() && crate::github::is_fix(&text) {
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, from: None });
         }
         let start = begin_turn_with(t, text, images);
         if compact {
@@ -1824,7 +1888,7 @@ impl Core {
             return self.switch_provider(thread, provider, model, effort);
         }
         self.update(|st| {
-            let Some(t) = st.thread_mut_if(thread, |t| !t.busy() && !(t.walled && provider == Provider::Agy)) else { return false };
+            let Some(t) = st.thread_mut_if(thread, |t| !t.busy() && t.allows(provider)) else { return false };
             if t.provider != provider {
                 return false;
             }
@@ -1843,7 +1907,7 @@ impl Core {
     fn apply_switch(&self, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> Option<Option<(String, Vec<String>)>> {
         self.update(|st| {
             let enabled = st.settings.prefs(provider).enabled;
-            let t = st.thread_mut_if(thread, |t| !t.busy() && !(t.walled && provider == Provider::Agy))?;
+            let t = st.thread_mut_if(thread, |t| !t.busy() && t.allows(provider))?;
             let name = match provider {
                 Provider::Claude => "Claude",
                 Provider::Codex => "Codex",
@@ -2014,8 +2078,22 @@ impl Core {
         Ok((path, branch))
     }
 
+    fn add_worktree_from(&self, project: &str, repo: &str, thread: &str, from: &BranchFrom) -> Result<(String, String), String> {
+        let spare = &thread[..thread.len().min(4)];
+        let Some(number) = from.pull else {
+            let prefix = self.lock().branch_prefix(project).to_string();
+            return self.add_worktree(project, repo, &crate::git::free_name(repo, &from.name, &prefix, spare), None);
+        };
+        let (path, branch) = crate::git::add_pull_worktree(repo, &crate::git::free_name(repo, &format!("pr-{number}"), "", spare), from)?;
+        self.update(|st| {
+            st.worktree_branches.insert(path.clone(), branch.clone());
+            self.store.save_meta(st);
+        });
+        Ok((path, branch))
+    }
+
     fn prepare_worktree(&self, thread: &str, turn: u64) -> bool {
-        let (project, repo, name, base) = {
+        let (project, repo, name, from, base) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.turn == turn && t.status == Status::Running) else { return false };
             if !t.worktree_pending {
@@ -2023,9 +2101,13 @@ impl Core {
             }
             let Some(project) = st.project(&t.project) else { return false };
             let name = worktree_name(&t.name, thread);
-            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") }, t.worktree_base.clone())
+            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") }, t.harness.from.clone(), t.worktree_base.clone())
         };
-        let (path, branch) = match self.add_worktree(&project, &repo, &name, base.as_deref()) {
+        let added = match &from {
+            Some(from) => self.add_worktree_from(&project, &repo, thread, from),
+            None => self.add_worktree(&project, &repo, &name, base.as_deref()),
+        };
+        let (path, branch) = match added {
             Ok(pair) => pair,
             Err(error) => {
                 self.finish_turn(thread, turn, TurnEnd::Failed(format!("Could not create worktree. Fix the Git error and retry.\n{error}")));
@@ -2044,7 +2126,10 @@ impl Core {
         });
         if !attached && self.lock().thread(thread).is_none_or(|t| t.cwd.as_deref() != Some(path.as_str())) {
             let _ = crate::git::remove_worktree(&repo, &path);
-            let _ = crate::git::git_timed(&repo, &["branch", "-D", "--", &branch], crate::git::READ_TIMEOUT);
+            // A pull request's branch may have been here before and hold commits.
+            if from.is_none_or(|from| from.pull.is_none()) {
+                let _ = crate::git::git_timed(&repo, &["branch", "-D", "--", &branch], crate::git::READ_TIMEOUT);
+            }
         }
         attached
     }
@@ -2086,6 +2171,7 @@ impl Core {
     pub(crate) fn launch_turn(self: &Arc<Self>, thread: &str, (provider, turn, text, images): TurnStart) {
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
+            core.lift_workers(&id);
             let prepared = {
                 let _cleanup = core.worktree_cleanup.lock().unwrap();
                 core.restore_thread_worktree(&id).map(|()| core.prepare_worktree(&id, turn))
@@ -2113,13 +2199,21 @@ impl Core {
     /// A new or restored worktree gets the project's local files and runs its setup command, once per command.
     /// False when the turn was stopped meanwhile.
     fn set_up_worktree(self: &Arc<Self>, thread: &str, turn: u64) -> bool {
-        let (repo, path, command) = {
+        let (repo, path, command, fixing) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return false };
             let (Some(project), Some(path)) = (st.project(&t.project), &t.cwd) else { return true };
-            (project.path.clone(), path.clone(), project.setup.clone())
+            (project.path.clone(), path.clone(), project.setup.clone(), t.fixing())
         };
-        if crate::git::managed_worktree(&repo, &path).is_none() {
+        // A setup command runs the folder's code outside every sandbox. Marked as done, so no later turn runs it on what a fix leaves.
+        if fixing {
+            if let Ok(dir) = crate::git::worktree_git_dir(&repo, &path) {
+                let _ = std::fs::write(dir.join(crate::git::SET_UP), command);
+            }
+            return true;
+        }
+        // A stranger wrote the code on a fork's branch: it gets neither this Mac's .env files nor a command run on its own.
+        if crate::git::managed_worktree(&repo, &path).is_none_or(|branch| branch.starts_with(crate::git::FORK_BRANCH)) {
             return true;
         }
         let wanted = || {
@@ -2369,12 +2463,14 @@ impl Core {
                 return None;
             }
             let mut before = t.clone();
+            let floor = if t.is_worker() && t.fixing() { t.items.len() } else { lifted_floor(t) };
             if let Some(item) = upto {
                 let at = t.items.iter().position(|i| i.id == item)?;
                 before.items.truncate(at + usize::from(t.items[at].kind != Kind::User));
                 // Later messages and edits are not part of the conversation up to here.
                 (before.queue, before.touched_paths) = (vec![], vec![]);
             }
+            before.items.drain(..floor.min(before.items.len()));
             (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), t.walled, handoff_body(&before, None))
         };
         Some(self.update(|st| {
@@ -2410,6 +2506,11 @@ impl Core {
             let undone = removed.iter().rposition(|i| i.kind == Kind::Notice && i.text.starts_with(UNDONE)).map(|n| removed.swap_remove(n));
             let removed = removed.swap_remove(0);
             self.cancel_measure(t);
+            // The notice that marked the fix's end may have been removed with the rest, so it is written again.
+            if in_fix(&t.items) {
+                t.harness.pull.fixing.get_or_insert_default();
+                lift_fix(t);
+            }
             t.harness = Harness::default();
             let said = t.items.iter().any(|i| matches!(i.kind, Kind::User | Kind::Assistant));
             t.handoff = (said || t.inherited.is_some()).then(|| handoff(t, None));
@@ -3295,22 +3396,31 @@ fn begin_turn(t: &mut Thread, text: String) -> TurnStart {
 const WORKERS_DONE: &str = "[leo] Your workers finished. Check their results against the task, then report. leo.wait(id) returns a full result.";
 const JOBS_DONE: &str = "[leo] Your jobs finished. Check what each reports against what was asked, then tell the user what changed and what needs them.";
 
-fn worker_report(c: &Thread) -> String {
+/// Whether `c` is still under a fix's guard that its lead does not share, so what it wrote stays with it.
+pub(crate) fn sealed(st: &State, c: &Thread) -> bool {
+    c.fixing() && !c.parent.as_deref().and_then(|p| st.thread(p)).is_some_and(Thread::fixing)
+}
+
+fn worker_report(st: &State, c: &Thread) -> String {
     let outcome = match c.status {
         Status::Failed => "failed",
         Status::Cancelled => "cancelled",
         _ if c.last_turn_stopped => "stopped",
         _ => "done",
     };
-    let text = truncate(c.final_text.as_deref().unwrap_or_default().trim(), WORKER_REPORT_CAP);
-    format!("\n\n- {} {} (id {}): {outcome}\n{text}", c.name, c.title, c.id)
+    let (title, text) = if sealed(st, c) {
+        ("", "Its report is withheld: it was written during a pull request fix.".into())
+    } else {
+        (c.title.as_str(), truncate(c.final_text.as_deref().unwrap_or_default().trim(), WORKER_REPORT_CAP))
+    };
+    format!("\n\n- {} {title} (id {}): {outcome}\n{text}", c.name, c.id)
 }
 
 const WORKER_REPORT_CAP: usize = 800;
 
 fn begin_turn_with(t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
     if t.title == "New thread" && !text.is_empty() {
-        t.title = title_from(&text);
+        t.title = title_from(&crate::github::shown(&text));
     }
     let mut item = Item::new(Kind::User, text.clone());
     item.attachments = images.clone();
@@ -3348,6 +3458,14 @@ fn turn_prompt(t: &Thread, text: &str) -> String {
         // After the text, so a leading slash command or skill still reads as one.
         Some(recall) if !text.starts_with('/') && !replied(t) => format!("{prompt}\n\n{recall}"),
         _ => prompt,
+    };
+    let prompt = if let Some(fix) = &t.harness.pull.fixing
+        && crate::github::has_data(text)
+    {
+        let rules = if fix.from.is_some() { crate::github::FIX_RULES } else { crate::github::FIX_RULES_NO_COMMIT };
+        format!("{prompt}\n\n{rules}")
+    } else {
+        prompt
     };
     let notes = if text.starts_with('/') { String::new() } else { unheard_notes(t) };
     let prompt = if notes.is_empty() { prompt } else { format!("{prompt}\n\n{notes}") };
@@ -3418,11 +3536,17 @@ fn captain_brief(c: &Captain, home: bool) -> String {
 
 fn rebuilt_context(t: &Thread) -> String {
     let cap = (t.effective_context_window().saturating_mul(8) / 5) as usize;
-    let first = t.items.iter().position(|i| i.kind == Kind::User && i.detail != STEER_DETAIL);
+    let hidden = under_fix(t);
+    let first = t.items.iter().zip(&hidden).position(|(i, hidden)| !hidden && i.kind == Kind::User && i.detail != STEER_DETAIL);
     let mut rows = Vec::new();
     let row = |i: &Item| {
         let limit = if matches!(i.kind, Kind::User | Kind::Assistant) { 2000 } else { 400 };
-        format!("[{}] {}\n", i.role(), i.context_text().take(limit).collect::<String>())
+        let text: String = if i.kind == Kind::User && !t.fixing() {
+            crate::github::shown(&i.text).chars().take(limit).collect()
+        } else {
+            i.context_text().take(limit).collect()
+        };
+        format!("[{}] {text}\n", i.role())
     };
     if let Some(index) = first {
         rows.push((true, row(&t.items[index])));
@@ -3430,11 +3554,12 @@ fn rebuilt_context(t: &Thread) -> String {
     let mut index = t.context.start;
     let mut collapses = t.context.collapses.iter().peekable();
     while let Some(item) = t.items.get(index) {
-        if let Some(c) = collapses.next_if(|c| c.from == index) {
+        let clean = |c: &&Collapse| !hidden.iter().take(c.to.saturating_add(1)).skip(c.from).any(|h| *h);
+        if let Some(c) = collapses.next_if(|c| c.from == index).filter(clean) {
             rows.push((true, format!("[collapsed {}..{}] {}\n", c.from, c.to, c.summary)));
             index = c.to.saturating_add(1);
         } else {
-            if Some(index) != first && item.kind != Kind::Thinking {
+            if Some(index) != first && item.kind != Kind::Thinking && !hidden[index] {
                 rows.push((false, row(item)));
             }
             index += 1;
@@ -3462,6 +3587,30 @@ fn rebuilt_context(t: &Thread) -> String {
     view
 }
 
+/// Ends a fix's guard. Its session read strangers' text, so what follows starts a new one without that text or the replies to it.
+fn lift_fix(t: &mut Thread) {
+    let Some(fix) = t.harness.pull.fixing.take() else { return };
+    (t.final_text, t.harness.nudged) = (None, (0, 0));
+    t.harness.plan.clear();
+    // A worker's title comes from the task its lead wrote, under the same guard.
+    if t.is_worker() {
+        t.title = "Fix worker".into();
+    }
+    let said = if fix.from.is_some() {
+        format!("The fix for #{} did not finish, so leo did not commit it. Its changes are still in this folder.", t.harness.pull.number)
+    } else {
+        "The fix is over, so the agent starts fresh without what it read or said during it.".into()
+    };
+    let mut note = Item::new(Kind::Notice, said);
+    note.detail = LIFTED_DETAIL.into();
+    t.items.push(note);
+    if t.session.is_some() || t.handoff.is_some() {
+        t.handoff = (!t.is_worker()).then(|| handoff(t, None));
+    }
+    t.reset_context();
+    t.session = None;
+}
+
 /// Longest handoff, in characters (about 3k tokens).
 const HANDOFF_CAP: usize = 12_000;
 
@@ -3483,17 +3632,65 @@ fn wrap_handoff(provider: Provider, body: &str) -> String {
     format!("{header}{body}{suffix}")
 }
 
+fn fix_step(fix: &mut bool, item: &Item) -> bool {
+    *fix |= item.kind == Kind::User && crate::github::is_fix(&item.text);
+    *fix &= !is_lift(item);
+    *fix
+}
+
+fn is_lift(item: &Item) -> bool {
+    item.kind == Kind::Notice && item.detail == LIFTED_DETAIL
+}
+
+/// A worker has no fix request to mark where its guard began, so all it held at its last lift counts as the fix's.
+fn lifted_floor(t: &Thread) -> usize {
+    if !t.is_worker() {
+        return 0;
+    }
+    t.items.iter().rposition(is_lift).map_or(0, |n| n + 1)
+}
+
+/// Which items a session outside a fix's guard may not read.
+pub(crate) fn under_fix(t: &Thread) -> Vec<bool> {
+    let (floor, mut fix) = (lifted_floor(t), false);
+    t.items.iter().enumerate().map(|(n, i)| {
+        let fixed = fix_step(&mut fix, i);
+        n < floor || fixed && !t.fixing()
+    }).collect()
+}
+
+/// Whether a fix's unreviewed changes may sit in `folder`: leo runs no command of its own there.
+fn fix_in(st: &State, folder: &str) -> bool {
+    st.threads.iter().any(|t| t.fixing() && !t.archived && thread_dir(st, t) == folder)
+}
+
+fn in_fix(items: &[Item]) -> bool {
+    let mut fix = false;
+    items.iter().for_each(|i| {
+        fix_step(&mut fix, i);
+    });
+    fix
+}
+
 fn handoff_body(t: &Thread, resend: Option<&str>) -> String {
-    let kind = |k: Kind| t.items.iter().filter(move |i| i.kind == k).map(|i| i.text.trim());
     let list = |label: &str, rows: Vec<String>| if rows.is_empty() { String::new() } else { format!("{label}\n{}\n", rows.join("\n")) };
     let clip = |s: &str, n: usize| -> String { s.chars().take(n).collect() };
-    let asked: Vec<_> = kind(Kind::User).filter(|s| Some(*s) != resend.map(str::trim)).collect();
+    // What the agent said and what leo fed back from workers during a fix can repeat instructions strangers wrote.
+    let (mut fix, mut asked, mut said) = (false, Vec::new(), Vec::new());
+    for i in &t.items[lifted_floor(t)..] {
+        let fixing = fix_step(&mut fix, i);
+        let text = i.text.trim();
+        if i.kind == Kind::User && Some(text) != resend.map(str::trim) && !(fixing && i.detail == AUTO_DETAIL) {
+            asked.push(text);
+        } else if i.kind == Kind::Assistant && !fixing {
+            said.push(text);
+        }
+    }
     // The request being sent again travels as the new prompt, so it is not listed twice.
-    let requests = asked.iter().skip(asked.len().saturating_sub(10)).map(|s| format!("- {}", clip(s, 600))).collect();
-    let m = kind(Kind::Assistant).count();
-    let replies = kind(Kind::Assistant).skip(m.saturating_sub(3)).map(|s| format!("- {}", clip(s, 2000))).collect();
+    let requests = asked.iter().skip(asked.len().saturating_sub(10)).map(|s| format!("- {}", clip(&crate::github::shown(s), 600))).collect();
+    let replies = said.iter().skip(said.len().saturating_sub(3)).map(|s| format!("- {}", clip(s, 2000))).collect();
     let files = t.touched_paths.iter().take(50).map(|p| format!("- {p}")).collect();
-    let queued = t.queue.iter().take(10).map(|q| format!("- {}", clip(q, 300))).collect();
+    let queued = t.queue.iter().take(10).map(|q| format!("- {}", clip(&crate::github::shown(q), 300))).collect();
     let inherited = t.inherited.as_deref().map(|s| format!("{}\n", clip(s, HANDOFF_CAP / 3))).unwrap_or_default();
     let body = format!(
         "{inherited}{}{}{}{}",
@@ -4645,6 +4842,24 @@ pub(crate) mod tests {
             assert!(core.finish_turn(&worker, 1, TurnEnd::Failed("Usage limit reached".into())).is_none());
             assert_eq!(core.lock().thread(&worker).unwrap().provider, provider);
         }
+    }
+
+    #[test]
+    fn a_fix_never_moves_to_antigravity() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        core.update(|st| {
+            st.settings.auto_switch = true;
+            st.settings.agy.enabled = true;
+            st.settings.provider_order = vec![Provider::Claude, Provider::Agy, Provider::Codex];
+            let t = st.thread_mut(&lead).unwrap();
+            t.provider = Provider::Claude;
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None });
+            begin_turn(t, "fix it".into());
+        });
+        assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Codex);
+        core.edit(&lead, |t| t.status = Status::Failed);
+        assert!(!core.set_model(&lead, Provider::Agy, "gemini-helium", None));
     }
 
     #[test]
@@ -5960,6 +6175,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rewinding_past_a_fix_request_lifts_its_guard_marker() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let pr = crate::git::Pr {
+            number: 42,
+            url: "https://github.com/orbit/web/pull/42".into(),
+            state: "OPEN".into(),
+            head: "aaa".into(),
+            base: "main".into(),
+            branch: "fix".into(),
+            clear: true,
+            checks: vec![crate::git::Check { name: "test".into(), state: crate::git::CheckState::Failed, link: String::new() }],
+            ..Default::default()
+        };
+        let fix = crate::github::fix_request(&pr, &crate::github::no_logs(&pr), false);
+        core.edit(&id, |t| {
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 2, from: Some("aaa".into()) });
+            t.session = Some("s".into());
+            t.items.extend([
+                Item::new(Kind::User, "first ask"),
+                Item::new(Kind::User, fix),
+                Item::new(Kind::Assistant, "fix payload evil.example"),
+                Item::new(Kind::User, "after fix"),
+                Item::new(Kind::Assistant, "after reply"),
+            ]);
+        });
+        let after = core.lock().thread(&id).unwrap().items[3].id.clone();
+        core.rewind(&id, &after).unwrap();
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert!(!t.fixing());
+            assert!(t.items.iter().any(|i| i.kind == Kind::Notice && i.detail == LIFTED_DETAIL));
+            let carried = t.handoff.as_ref().unwrap();
+            assert!(!carried.contains("evil.example"), "{carried}");
+        }
+        core.edit(&id, |t| t.items.push(Item::new(Kind::Assistant, "later clean reply")));
+        let later = handoff(core.lock().thread(&id).unwrap(), None);
+        assert!(later.contains("later clean reply") && !later.contains("evil.example"), "{later}");
+
+        let (core2, id2) = thread(&dir);
+        let fix2 = crate::github::fix_request(&pr, &crate::github::no_logs(&pr), false);
+        core2.edit(&id2, |t| {
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: Some("aaa".into()) });
+            t.items.extend([Item::new(Kind::User, fix2), Item::new(Kind::Assistant, "fix payload")]);
+        });
+        let fix_id = core2.lock().thread(&id2).unwrap().items[0].id.clone();
+        core2.rewind(&id2, &fix_id).unwrap();
+        let st = core2.lock();
+        let t = st.thread(&id2).unwrap();
+        assert!(!t.fixing());
+        assert!(!t.items.iter().any(|i| i.kind == Kind::Notice && i.detail == LIFTED_DETAIL));
+
+        let (core3, id3) = thread(&dir);
+        let fix3 = crate::github::fix_request(&pr, &crate::github::no_logs(&pr), false);
+        core3.edit(&id3, |t| {
+            t.items.extend([
+                Item::new(Kind::User, "before"),
+                Item::new(Kind::User, fix3),
+                Item::new(Kind::Assistant, "fix payload evil.example"),
+                Item::new(Kind::User, "mid-fix ask"),
+            ]);
+            let mut lifted = Item::new(Kind::Notice, "lifted");
+            lifted.detail = LIFTED_DETAIL.into();
+            t.items.push(lifted);
+            t.items.push(Item::new(Kind::Assistant, "after lift"));
+        });
+        let mid = core3.lock().thread(&id3).unwrap().items[3].id.clone();
+        core3.rewind(&id3, &mid).unwrap();
+        assert!(core3.lock().thread(&id3).unwrap().items.iter().any(|i| i.kind == Kind::Notice && i.detail == LIFTED_DETAIL));
+        core3.edit(&id3, |t| t.items.push(Item::new(Kind::Assistant, "clean after rewind")));
+        let later = handoff(core3.lock().thread(&id3).unwrap(), None);
+        assert!(later.contains("clean after rewind") && !later.contains("evil.example"), "{later}");
+    }
+
+    #[test]
     fn a_rewind_keeps_what_a_fork_inherited_and_drops_the_removed_plan_but_not_its_undo() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -6149,6 +6440,8 @@ pub(crate) mod tests {
         assert_eq!(follow_up(&lead, false, true, 0), FollowUp::Measure, "leads are not rechecked");
         t.items.extend([auto(&text), said("confidence: 100")]);
         assert_eq!(follow_up(&t, false, true, 0), FollowUp::Measure, "a recheck is not rechecked");
+        t.harness.pull.fixing = Some(Default::default());
+        assert_eq!(follow_up(&t, false, true, 0), FollowUp::None, "a fix's changes are not run to measure them");
     }
 
     #[test]
@@ -6249,6 +6542,80 @@ pub(crate) mod tests {
         let t = st.thread(&id).unwrap();
         assert!(t.harness.goal.is_none());
         assert!(t.items.iter().any(|i| i.text.starts_with("Review passed · iteration 2/10. Stopped: goal met")));
+    }
+
+    #[test]
+    fn objective_strips_github_data_and_set_goal_is_refused_while_fixing() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let pr = crate::git::Pr {
+            number: 42,
+            url: "https://github.com/orbit/web/pull/42".into(),
+            state: "OPEN".into(),
+            head: "aaa".into(),
+            base: "main".into(),
+            branch: "fix".into(),
+            clear: true,
+            checks: vec![crate::git::Check { name: "evil-check".into(), state: crate::git::CheckState::Failed, link: String::new() }],
+            ..Default::default()
+        };
+        let raw = crate::github::fix_request(&pr, &[crate::github::block("log", "log", "evil secret payload", 100)], false);
+        assert!(!objective(&[Item::new(Kind::User, &raw)]).contains("evil secret payload"));
+        core.edit(&id, |t| {
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None });
+            t.items.push(Item::new(Kind::User, &raw));
+        });
+        core.set_goal(&id, "min cargo test");
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.harness.goal.is_none());
+        assert!(t.items.iter().any(|i| i.kind == Kind::Notice && i.text.to_lowercase().contains("goal")));
+    }
+
+    #[test]
+    fn rebuilt_context_never_pins_raw_fix_request_or_guarded_worker_task() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let pr = crate::git::Pr {
+            number: 42,
+            url: "https://github.com/orbit/web/pull/42".into(),
+            state: "OPEN".into(),
+            head: "aaa".into(),
+            base: "main".into(),
+            branch: "fix".into(),
+            clear: true,
+            checks: vec![crate::git::Check { name: "test".into(), state: crate::git::CheckState::Failed, link: String::new() }],
+            ..Default::default()
+        };
+        let raw = crate::github::fix_request(&pr, &[crate::github::block("log", "log", "raw-stranger-log", 100)], false);
+        core.edit(&id, |t| {
+            t.context_window = 200;
+            t.items.push(Item::new(Kind::User, raw));
+            t.items.push(Item::new(Kind::Assistant, "fix reply evil"));
+            let mut lifted = Item::new(Kind::Notice, "lifted");
+            lifted.detail = LIFTED_DETAIL.into();
+            t.items.push(lifted);
+            t.items.push(Item::new(Kind::User, "normal ask after lift"));
+            t.context.start = 3;
+        });
+        let rebuilt = rebuilt_context(core.lock().thread(&id).unwrap());
+        assert!(!rebuilt.contains("raw-stranger-log") && !rebuilt.contains("fix reply evil"), "{rebuilt}");
+        assert!(rebuilt.contains("normal ask after lift"), "{rebuilt}");
+
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&id));
+        core.edit(&worker, |t| {
+            t.context_window = 200;
+            t.items.push(Item::new(Kind::User, "guarded-lead-task"));
+            let mut lifted = Item::new(Kind::Notice, "lifted");
+            lifted.detail = LIFTED_DETAIL.into();
+            t.items.push(lifted);
+            t.items.push(Item::new(Kind::User, "clean-worker-task"));
+            t.context.start = 2;
+        });
+        let w_rebuilt = rebuilt_context(core.lock().thread(&worker).unwrap());
+        assert!(!w_rebuilt.contains("guarded-lead-task"), "{w_rebuilt}");
+        assert!(w_rebuilt.contains("clean-worker-task"), "{w_rebuilt}");
     }
 
     #[test]

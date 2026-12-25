@@ -26,6 +26,7 @@ pub(crate) use history::past_matches;
 mod schedules;
 mod keys;
 mod import;
+mod issues;
 mod media;
 mod palette;
 mod picker;
@@ -156,6 +157,9 @@ pub struct App {
     /// The palette while it fades out.
     palette_leaving: Option<palette::Palette>,
     import: Option<import::Import>,
+    issues: Option<issues::Issues>,
+    /// Project -> the issue or pull request its next thread starts from.
+    picked: HashMap<String, crate::github::Picked>,
     cloning: Option<import::Cloning>,
     sidebar_hidden: bool,
     zoom: f32,
@@ -216,6 +220,10 @@ pub struct App {
     shot_write: Option<Job<std::io::Result<()>>>,
     changes: Option<Result<crate::git::ChangeView, String>>,
     commit_msg: String,
+    /// (whose changes, for the pull request form, its job)
+    draft_job: Option<(egui::Id, bool, Job<changes::Drafted>)>,
+    draft_error: Option<(egui::Id, String)>,
+    pr_forms: HashMap<egui::Id, changes::PrForm>,
     git_note: Option<(egui::Id, Result<String, String>)>,
     terminal: Option<crate::terminal::Terminal>,
     parked_terminals: HashMap<String, crate::terminal::Terminal>,
@@ -392,6 +400,8 @@ impl App {
             palette: None,
             palette_leaving: None,
             import: None,
+            issues: None,
+            picked: HashMap::new(),
             cloning: None,
             sidebar_hidden: false,
             seen_turn,
@@ -447,6 +457,9 @@ impl App {
             shot_write: None,
             changes: None,
             commit_msg: String::new(),
+            draft_job: None,
+            draft_error: None,
+            pr_forms: HashMap::new(),
             git_note: None,
             terminal: None,
             parked_terminals: HashMap::new(),
@@ -777,6 +790,8 @@ impl App {
             self.send_both(&project, second, &text, images);
             return;
         }
+        let picked = self.project.as_ref().filter(|_| self.thread.is_none()).and_then(|p| self.picked.remove(p));
+        let text = picked.as_ref().map_or_else(|| text.clone(), |p| format!("{}\n\n{text}", p.block));
         let id = match &self.thread {
             Some(t) => t.clone(),
             None => {
@@ -785,6 +800,10 @@ impl App {
                 self.core.edit(&t, |x| {
                     x.effort = Some(effort);
                     x.worktree_pending = self.worktree;
+                    if let Some(picked) = picked {
+                        x.title = picked.title;
+                        x.harness.from = self.worktree.then_some(picked.from);
+                    }
                 });
                 self.thread = Some(t.clone());
                 t
@@ -1397,6 +1416,7 @@ impl eframe::App for App {
         self.palette_ui(&ctx);
         self.poll_cloning();
         self.import_ui(&ctx);
+        self.issues_ui(&ctx);
         self.sidebar(ui);
         self.hold_view(&ctx);
         self.sync_draft();
@@ -1703,6 +1723,7 @@ impl App {
                     }
                     self.toast_usage(text);
                 }
+                self.show_settled_pulls();
                 return self.last_pending;
             }
             let pending = pending_approvals(&st);
@@ -1774,6 +1795,7 @@ impl App {
             }
             self.toast_usage(text);
         }
+        self.show_settled_pulls();
         let want_awake = keep_awake && !busy.is_empty();
         if want_awake && self.awake.is_none() {
             // caffeinate exits by itself if leo dies (-w), so it can never outlive us.

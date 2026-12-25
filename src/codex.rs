@@ -40,8 +40,8 @@ pub struct Server {
     pending: Mutex<HashMap<u64, Reply>>,
     turns: Mutex<HashMap<String, ActiveTurn>>,
     closed: AtomicBool,
-    /// codex threads loaded in this server process (resumed or started)
-    loaded: Mutex<HashMap<String, Vec<std::path::PathBuf>>>,
+    /// codex threads loaded in this server process (resumed or started), with the walls and fix each was opened for
+    loaded: Mutex<HashMap<String, (Vec<std::path::PathBuf>, bool)>>,
     shell_hook: OnceLock<Value>,
     models: OnceLock<HashMap<&'static str, String>>,
     pub(crate) pid: u32,
@@ -306,7 +306,7 @@ pub fn codex_model(core: &Core, class: &str) -> String {
 
 pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String]) -> Value {
     let mut servers = serde_json::Map::new();
-    if t.is_worker() || t.walled {
+    if t.is_worker() || t.walled || t.fixing() {
         // Lean worker: keep the user's MCP servers out of its process tree and its prompt.
         for name in user_servers {
             servers.insert(name.clone(), json!({"enabled": false}));
@@ -320,7 +320,25 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
         // Leads delegate only through leo: no built-in spawn_agent side door.
         config["features"] = json!({"multi_agent": false, "multi_agent_v2": false});
     }
+    if t.fixing() {
+        // ChatGPT connectors and plugins reach GitHub without a command leo sees.
+        for feature in ["apps", "plugins"] {
+            config["features"][feature] = json!(false);
+        }
+        config["web_search"] = json!("disabled");
+    }
     config
+}
+
+// Codex runs what the person's allow rules name outside its sandbox, unless the profile hides something.
+const SANDBOX_ANCHOR: &str = "/private/var/empty/leo";
+
+/// Codex then loads no settings, hooks or rules from the project, which it finds by any of these folders.
+fn distrust(params: &mut Value, cwd: &str) {
+    let real = Path::new(cwd).canonicalize().unwrap_or_else(|_| cwd.into());
+    for folder in real.ancestors().chain(Path::new(cwd).ancestors()) {
+        params["config"]["projects"][folder.to_string_lossy().as_ref()] = json!({"trust_level": "untrusted"});
+    }
 }
 
 fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String], walls: &[std::path::PathBuf]) -> Value {
@@ -341,6 +359,13 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user
     }
     for wall in walls {
         files[wall.to_string_lossy().as_ref()] = json!("none");
+    }
+    if t.fixing() {
+        files[SANDBOX_ANCHOR] = json!("none");
+        for path in crate::git::guarded(cwd) {
+            files[path.to_string_lossy().as_ref()] = json!("read");
+        }
+        distrust(&mut p, cwd);
     }
     p["config"]["default_permissions"] = json!("leo");
     p["config"]["permissions"] = json!({"leo": {"extends": if t.scout { ":read-only" } else { ":workspace" }, "filesystem": files}});
@@ -382,7 +407,8 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         return Ok(None);
     }
     let walls = core.lock().walls(&t, core.store.dir());
-    let live = t.session.as_ref().and_then(|sid| srv.loaded.lock().unwrap().get(sid).map(|seen| (sid.clone(), *seen == walls)));
+    let opened = (walls.clone(), t.fixing());
+    let live = t.session.as_ref().and_then(|sid| srv.loaded.lock().unwrap().get(sid).map(|seen| (sid.clone(), *seen == opened)));
     let borrowed = t.on_borrowed_session();
     if let Some((sid, true)) = &live
         && !borrowed
@@ -390,8 +416,12 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         core.checkpoint(id);
         return Ok(Some((srv, t, sid.clone())));
     }
-    let user_servers = if t.is_worker() || t.walled { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
+    let user_servers = if t.is_worker() || t.walled || t.fixing() { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
     let mut params = thread_params(&t, &cwd, core.mcp.get(), &user_servers, &walls);
+    if core.runs_foreign_code(id) {
+        params["config"]["permissions"]["leo"]["filesystem"][SANDBOX_ANCHOR] = json!("none");
+        distrust(&mut params, &cwd);
+    }
     set_reply_style(&mut params, core.lock().settings.terse_replies, t.is_worker());
     if !t.scout
         && let Some(hook) = srv.shell_hook.get()
@@ -405,7 +435,6 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
             let method = if fork { "thread/fork" } else { "thread/resume" };
             match request_thread(core, &srv, method, params.clone()) {
                 Ok(r) if fork => {
-                    srv.loaded.lock().unwrap().remove(sid);
                     let new = r["thread"]["id"].as_str().map(str::to_string).ok_or("Codex did not return a thread id")?;
                     if borrowed && new == *sid {
                         return Err("Codex did not copy the terminal chat, so nothing was sent".into());
@@ -427,6 +456,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         }
         None => start(core, &srv, params)?,
     };
+    srv.loaded.lock().unwrap().insert(codex_id.clone(), opened);
     if !core.edit_turn(id, number, |t| {
         if t.session.as_deref() != Some(codex_id.as_str()) {
             t.usage.seen = [0; 3];
@@ -436,7 +466,6 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         return Ok(None);
     }
     core.checkpoint(id);
-    srv.loaded.lock().unwrap().insert(codex_id.clone(), walls);
     Ok(Some((srv, t, codex_id)))
 }
 
@@ -547,10 +576,10 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[Strin
         .and_then(|listed| skill_item(text, &listed));
     let prompt = mentioned_files(text, &cwd).map_or(text.to_string(), |files| format!("{text}\n\n{files}"));
     let prompt = if State::starts_fresh_captain(&t) { core.with_journal(id, prompt) } else { prompt };
-    submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images)))
+    submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images), core.runs_foreign_code(id)))
 }
 
-fn turn_params(t: &Thread, codex_id: &str, input: Value) -> Value {
+fn turn_params(t: &Thread, codex_id: &str, input: Value, foreign: bool) -> Value {
     let mut turn = json!({"threadId": codex_id, "input": input, "approvalsReviewer": "user"});
     if let Some(e) = &t.effort {
         turn["effort"] = json!(e);
@@ -560,7 +589,8 @@ fn turn_params(t: &Thread, codex_id: &str, input: Value) -> Value {
         turn["model"] = json!(t.model);
     }
     // The server may still hold the loaded thread with its old sandbox, so a scout asks per turn.
-    if t.scout && !t.walled {
+    // A walled or fixing one, or one among a fork's files, keeps its profile, whose hidden paths this would drop.
+    if t.scout && !t.walled && !t.fixing() && !foreign {
         turn["sandboxPolicy"] = json!({"type": "readOnly"});
     }
     turn
@@ -1476,6 +1506,8 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 answer(srv, &request, false);
                 return;
             }
+            let fixing = core.lock().thread(id).filter(|t| t.fixing()).map(Thread::summary);
+            let mut contained = Verdict::Allow;
             let mut asked = Vec::new();
             let (title, detail, verdict, auto_rule) = match kind {
                 ApprovalKind::Command { cwd, actions, typed } => {
@@ -1484,7 +1516,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     // Codex asks only to leave its sandbox, so git here would run the repo's hooks unsandboxed.
                     let walled = core.lock().thread(id).is_some_and(|t| t.walled);
                     let escape = if walled { crate::gate::walled_escape } else { crate::gate::sandbox_escape };
-                    let outside = walled && !base.canonicalize().is_ok_and(|b| Path::new(&project).canonicalize().is_ok_and(|own| b.starts_with(own)));
+                    let outside = !base.canonicalize().is_ok_and(|b| Path::new(&project).canonicalize().is_ok_and(|own| b.starts_with(own)));
                     let judge = |cmd: &str| judge_command_in(cmd, &project, Some(base.as_path())).max(escape(cmd, &base.to_string_lossy()));
                     let verdict = if detail.trim().is_empty() && actions.iter().all(|a| a.trim().is_empty()) {
                         Verdict::Ask("runs an unspecified command")
@@ -1492,8 +1524,11 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                         actions.iter().fold(judge(&detail), |verdict, action| verdict.max(judge(action)))
                     };
                     let verdict = if typed { verdict.max(Verdict::Ask("runs a command leo cannot read")) } else { verdict };
-                    let verdict = if outside { verdict.max(Verdict::Ask("runs outside the sandbox")) } else { verdict };
+                    let verdict = if walled && outside { verdict.max(Verdict::Ask("runs outside the sandbox")) } else { verdict };
                     asked = actions.iter().cloned().chain([detail.clone()]).collect();
+                    if let Some(t) = &fixing {
+                        contained = crate::gate::fix_guard(t, "Bash", &json!({"dangerouslyDisableSandbox": true}), &project);
+                    }
                     let detail = if detail.is_empty() { actions.join("\n") } else { detail };
                     let mut detail = truncate(&detail, 8192);
                     if let Some(cwd) = cwd.filter(|cwd| *cwd != project) {
@@ -1504,13 +1539,16 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 ApprovalKind::FileChange { item, root } => {
                     let files = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.files.get(&item).cloned());
                     let verdict = file_verdict(files.as_deref(), root, &project);
+                    if let Some(t) = fixing.as_ref().filter(|_| verdict != Verdict::Allow) {
+                        contained = crate::gate::fix_guard(t, "", &Value::Null, &project);
+                    }
                     let detail = files.into_iter().flatten().chain((!detail.is_empty()).then_some(detail)).collect::<Vec<_>>().join("\n");
                     ("Edit files", truncate(&detail, 8192), verdict, "file edit")
                 }
             };
             let autonomous = core.lock().auto_approves(id);
             let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
-            let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| crate::gate::publish_guard(t, "Bash", &asked.join("\n"))));
+            let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| crate::gate::publish_guard(t, "Bash", &asked.join("\n")))).max(contained);
             if verdict == Verdict::Allow {
                 core.log_event("approval", id, json!({"how": "auto", "rule": auto_rule}));
                 answer(srv, &request, !stopping);
@@ -1543,14 +1581,18 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let (verdict, stopping) = {
                 let st = core.lock();
                 let t = st.thread(id);
-                let verdict = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::publish_guard(t, &name, ""));
+                let verdict = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::publish_guard(t, &name, "").max(crate::gate::fix_guard(t, &name, &Value::Null, "")));
                 (verdict, t.is_none_or(|t| t.status == Status::Stopping))
             };
             match verdict {
                 crate::gate::Verdict::Allow => {
                     answer(srv, &request, !stopping);
                 }
-                crate::gate::Verdict::Block(_) | crate::gate::Verdict::Ask(_) => {
+                crate::gate::Verdict::Block(why) => {
+                    core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, format!("Blocked a tool that {why}"))));
+                    answer(srv, &request, false);
+                }
+                crate::gate::Verdict::Ask(_) => {
                     let mut presented = false;
                     core.edit_turn(id, number, |t| {
                         if t.status == Status::Stopping {
@@ -1725,7 +1767,7 @@ mod tests {
         let (core, id) = thread(&dir);
         let (srv, mut reader) = fake_server();
         srv.models.get_or_init(HashMap::new);
-        srv.loaded.lock().unwrap().insert("warm".into(), vec![]);
+        srv.loaded.lock().unwrap().insert("warm".into(), Default::default());
         *core.codex.lock().unwrap() = Some(srv.clone());
         core.edit(&id, |t| {
             t.parent = Some("lead".into());
@@ -2261,6 +2303,11 @@ mod tests {
         core.update(|st| st.settings.autonomous = true);
         assert_eq!(run("rm -rf target", Some(cwd), "rm -rf target").0, accept);
         assert_eq!(run("", Some(cwd), "ls").0, accept);
+        core.edit(&id, |t| t.harness.pull.fixing = Some(Default::default()));
+        for (command, at) in [(git_commit, cwd), ("gh pr merge 42", cwd), ("git push", cwd), ("npm test", cwd), ("", cwd), (git_commit, "/")] {
+            assert_eq!(run(command, Some(at), command).0, decline, "{command} in {at}");
+        }
+        core.edit(&id, |t| t.harness.pull.fixing = None);
         core.update(|st| st.settings.autonomous = false);
         assert_eq!(run("", Some(cwd), "").1, Status::WaitingApproval);
         for autonomous in [true, false] {
@@ -2409,7 +2456,12 @@ mod tests {
         let written = replies(&core, srv, reader, std::slice::from_ref(&call));
         assert_eq!(written.trim(), r#"{"id":9,"result":{"action":"accept","content":{}}}"#);
 
-        core.edit(&id, |t| t.ask_push = true);
+        core.edit(&id, |t| t.harness.pull.fixing = Some(Default::default()));
+        let (srv, reader) = fake_server();
+        bound_turn(&core, &srv, &id);
+        assert_eq!(replies(&core, srv, reader, std::slice::from_ref(&call)).trim(), r#"{"id":9,"result":{"action":"decline","content":{}}}"#);
+
+        core.edit(&id, |t| (t.ask_push, t.harness.pull.fixing) = (true, None));
         let (srv, reader) = fake_server();
         bound_turn(&core, &srv, &id);
         let resolved = json!({"method": "serverRequest/resolved", "params": {"threadId": "s", "requestId": 9}});
@@ -2455,6 +2507,15 @@ mod tests {
         assert!(thread_config(&plain, None, &user)["mcp_servers"].get("github").is_none());
         plain.walled = true;
         assert_eq!(thread_config(&plain, None, &user)["mcp_servers"]["github"]["enabled"], false);
+        (plain.walled, plain.harness.pull.fixing) = (false, Some(Default::default()));
+        let params = thread_params(&plain, "/tmp/web", None, &user, &[]);
+        let denies = params["config"]["permissions"]["leo"]["filesystem"].as_object().unwrap().values().any(|v| v == "none");
+        assert!(denies, "without a denied path Codex runs what its allow rules name outside the sandbox");
+        assert_eq!((&params["config"]["web_search"], &params["config"]["projects"]["/tmp"]["trust_level"]), (&json!("disabled"), &json!("untrusted")));
+        plain.scout = true;
+        assert!(turn_params(&plain, "s", json!([]), false).get("sandboxPolicy").is_none(), "it would replace the profile and its denied paths");
+        let fix = thread_config(&plain, None, &user);
+        assert_eq!((&fix["mcp_servers"]["github"]["enabled"], &fix["features"]["apps"], &fix["features"]["multi_agent"]), (&json!(false), &json!(false), &json!(false)));
     }
 
     #[test]
@@ -2463,9 +2524,10 @@ mod tests {
         let (core, id) = thread(&dir);
         let mut t = core.lock().thread(&id).unwrap().summary();
         t.effort = Some("high".into());
-        assert_eq!(turn_params(&t, "s", json!([])), json!({"threadId": "s", "input": [], "effort": "high", "approvalsReviewer": "user"}));
+        assert_eq!(turn_params(&t, "s", json!([]), false), json!({"threadId": "s", "input": [], "effort": "high", "approvalsReviewer": "user"}));
         t.scout = true;
-        assert_eq!(turn_params(&t, "s", json!([]))["sandboxPolicy"], json!({"type": "readOnly"}));
+        assert_eq!(turn_params(&t, "s", json!([]), false)["sandboxPolicy"], json!({"type": "readOnly"}));
+        assert!(turn_params(&t, "s", json!([]), true).get("sandboxPolicy").is_none(), "a fork's files keep the profile");
         let hung = format!("{TIMED_OUT}thread/start");
         assert!(crate::core::transient(&hung, None) && !thread_missing(&hung));
     }
@@ -2615,7 +2677,7 @@ mod tests {
         let (srv, reader) = fake_server();
         srv.models.get_or_init(HashMap::new);
         if loaded {
-            srv.loaded.lock().unwrap().insert("original".into(), vec![]);
+            srv.loaded.lock().unwrap().insert("original".into(), Default::default());
         }
         *core.codex.lock().unwrap() = Some(srv.clone());
         core.edit(&id, |t| {

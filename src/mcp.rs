@@ -3,7 +3,7 @@
 //! the program's return value goes back into the agent's context.
 
 use crate::codex::codex_model;
-use crate::core::{Core, JOB_PREFIX, TurnStart, setup_failure, transient, unix_now, usage_spent};
+use crate::core::{Core, JOB_PREFIX, TurnStart, sealed, setup_failure, transient, under_fix, unix_now, usage_spent};
 use crate::computer;
 use crate::graph;
 use crate::state::*;
@@ -52,6 +52,8 @@ struct Coordination {
 struct Reports {
     sent: usize,
     unread: Vec<String>,
+    /// Written during a fix, so only a lead under the same guard reads them, even after the worker's is lifted.
+    fix: bool,
 }
 
 pub struct Endpoint {
@@ -415,7 +417,9 @@ fn captain_state(t: &Thread) -> Value {
     } else {
         "idle"
     };
-    json!({"status": status, "last": t.final_text.as_deref().map(|s| s.chars().take(1500).collect::<String>())})
+    // Its readers are never under the guard: what a fixing captain wrote stays with it.
+    let last = t.final_text.as_deref().filter(|_| !t.fixing());
+    json!({"status": status, "last": last.map(|s| s.chars().take(1500).collect::<String>())})
 }
 
 fn one_line<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, String> {
@@ -427,6 +431,9 @@ fn one_line<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, String> 
 }
 
 fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, launch: &dyn Fn(&Arc<Core>, &str, TurnStart)) -> Result<Value, String> {
+    if core.lock().thread(thread).is_some_and(Thread::fixing) {
+        return Err("leo is fixing a pull request here, so other captains stay out of it".into());
+    }
     let (chief, home, me, known) = {
         let st = core.lock();
         let t = st.thread(thread).filter(|t| is_chief(t) || is_home(t)).ok_or("only the chief captain can use leo.captains")?;
@@ -687,9 +694,9 @@ pub(crate) fn codex_tier_model(core: &Core, tier: &str) -> String {
     tier_model(tier, live, &core.lock().codex_models)
 }
 
-fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, walled: bool) -> Result<(Provider, String, &'static str, Option<String>), String> {
+fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, gated: bool) -> Result<(Provider, String, &'static str, Option<String>), String> {
     let st = core.lock();
-    let mut enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && !(walled && p == Provider::Agy)).collect();
+    let mut enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && !(gated && p == Provider::Agy)).collect();
     if enabled.is_empty() {
         return Err("delegation is disabled in settings".into());
     }
@@ -709,8 +716,8 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, walled: boo
     let redirect = provider.and_then(|p| {
         let why = if !st.settings.prefs(p).enabled {
             "is disabled"
-        } else if walled && p == Provider::Agy {
-            "cannot stay inside a captain's project"
+        } else if gated && p == Provider::Agy {
+            "cannot show leo its commands before they run"
         } else if !enabled.contains(&p) {
             "is at its usage limit"
         } else {
@@ -1133,6 +1140,9 @@ fn delegate(
             if p.is_worker() || p.depth >= MAX_DEPTH {
                 return Err(format!("workers cannot delegate further (depth limit {MAX_DEPTH})").into());
             }
+            if isolate && p.fixing() {
+                return Err("leo is fixing a pull request here, so workers share this folder: leave out isolate".to_string().into());
+            }
             if is_home(p) {
                 return Err("run this inside a project: leo.captains.send('me', task, project)".to_string().into());
             }
@@ -1143,13 +1153,13 @@ fn delegate(
             if let Some(c) = &p.captain {
                 let asked = p.items.iter().rposition(|i| i.kind == Kind::User && i.detail.is_empty()).unwrap_or(0);
                 let used = p.items[asked..].iter().filter(|i| matches!(i.kind, Kind::Child { .. })).count();
-                let reused = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).is_some_and(|w| w.scout == scout);
+                let reused = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).is_some_and(|w| w.scout == scout && w.fixing() == p.fixing());
                 if !reused && used >= usize::from(c.crew_limit) {
                     return Err(format!("this captain's crew limit is {} per task; finish with the crew you have or do it yourself", c.crew_limit).into());
                 }
             }
             // A read-only request never reuses a worker that can write, nor the reverse.
-            if let Some(worker) = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).filter(|w| w.scout == scout) {
+            if let Some(worker) = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).filter(|w| w.scout == scout && w.fixing() == p.fixing()) {
                 let notice = provider
                     .filter(|p| !st.settings.prefs(*p).enabled)
                     .map(|p| format!("{} is disabled. Reusing the existing worker on {}.", p.name(), worker.provider.name()));
@@ -1177,11 +1187,11 @@ fn delegate(
         let advisor = scout && !advising;
         let capped = cap_tier(&asked, lead, advisor);
         let tier = capped.unwrap_or(&asked);
-        let walled = core.lock().thread(parent).is_some_and(|t| t.walled);
+        let gated = core.lock().thread(parent).is_some_and(|t| !t.allows(Provider::Agy));
         let (prov, model, effort, redirect) = if fixed {
             (lead_provider, lead_model.clone(), "", None)
         } else {
-            worker_route(core, tier, provider, walled)?
+            worker_route(core, tier, provider, gated)?
         };
         // A profile's model and effort apply only on the provider it was written for.
         let routed_profile = profile.filter(|p| !fixed && profile_provider(p).is_none_or(|w| w == prov));
@@ -1202,7 +1212,7 @@ fn delegate(
             if prov == lead_provider {
                 (lead_provider, lead_model, effort)
             } else {
-                let (own, model, effort, _) = worker_route(core, tier, Some(lead_provider), walled)?;
+                let (own, model, effort, _) = worker_route(core, tier, Some(lead_provider), gated)?;
                 if own != lead_provider {
                     return Err(format!("No {} worker model could be verified within the lead's model limit", prov.name()).into());
                 }
@@ -1235,8 +1245,9 @@ fn delegate(
         };
         let overlap = if isolate || found.is_empty() { vec![] } else { predict_overlap(&named, &found, &others) };
         let child = core.new_thread(&project, prov, &model, Some(parent));
-        let (shared, ask_push) = core.lock().thread(parent).map_or((None, false), |p| (p.cwd.clone(), p.ask_push));
+        let (shared, ask_push, fixing) = core.lock().thread(parent).map_or((None, false, None), |p| (p.cwd.clone(), p.ask_push, p.harness.pull.fixing.clone()));
         core.edit(&child, |t| {
+            t.harness.pull.fixing = fixing.map(|_| crate::state::Fixing::default());
             t.ask_push = ask_push;
             t.effort = if fixed { lead_effort } else { Some(effort.into()) };
             t.tier = (!fixed).then(|| tier.into());
@@ -1341,7 +1352,9 @@ fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
     };
     let failure = (t.status == Status::Failed).then(|| t.items.iter().rev().find(|i| i.kind == Kind::Notice)).flatten();
     let retryable = failure.is_some_and(|i| usage_spent(&i.text));
-    let fin = t.final_text.as_deref().or(failure.map(|i| i.text.as_str())).map(|text| worker_excerpt(text, cap));
+    let sealed = sealed(st, t);
+    let said = t.final_text.as_deref().filter(|_| !sealed);
+    let fin = said.or(failure.filter(|_| !sealed).map(|i| i.text.as_str())).map(|text| worker_excerpt(text, cap));
     let mut out = json!({"id": id, "name": t.name, "status": status, "final": fin, "retryable": retryable});
     let mut touched: Vec<String> = t.touched_paths.iter().take(TOUCHED_CAP).cloned().collect();
     if t.touched_paths.len() > TOUCHED_CAP {
@@ -1359,7 +1372,7 @@ fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
     if let Some(cwd) = st.own_worktree(t) {
         out["branch"] = st.branch_of(cwd).into();
     }
-    if let Some(v) = json.then(|| t.final_text.as_deref().and_then(parse_json)).flatten() {
+    if let Some(v) = json.then(|| said.and_then(parse_json)).flatten() {
         out["json"] = v;
     }
     out
@@ -1401,10 +1414,10 @@ fn wait_timeout(seconds: f64, remaining: Duration) -> Duration {
 }
 
 fn report(core: &Core, coordination: &Coordination, thread: &str, text: &str) -> Result<(), String> {
-    let (project, lead, name) = {
+    let (project, lead, name, fixing) = {
         let st = core.lock();
         let t = st.thread(thread).ok_or("thread is gone")?;
-        (t.project.clone(), t.parent.clone().ok_or("only a worker has a lead to report to")?, t.name.clone())
+        (t.project.clone(), t.parent.clone().ok_or("only a worker has a lead to report to")?, t.name.clone(), t.fixing())
     };
     let text = text.trim();
     if text.is_empty() || text.chars().count() > REPORT_CHARS {
@@ -1417,10 +1430,11 @@ fn report(core: &Core, coordination: &Coordination, thread: &str, text: &str) ->
             return Err(format!("you have sent {REPORTS_MAX} reports; put the rest in your final message"));
         }
         entry.sent += 1;
+        entry.fix |= fixing;
         entry.unread.push(text.to_string());
         entry.sent
     };
-    if !project.is_empty() {
+    if !project.is_empty() && !fixing {
         let _ = core.memory.put(&core.store, &project, Some("swarm"), &format!("{name}-report-{sent}"), text, vec![], &lead, false);
     }
     core.log_event("report", thread, json!({"lead": lead}));
@@ -1515,9 +1529,15 @@ fn decorate(core: &Core, coordination: &Coordination, results: &mut [Value]) {
         if let Some(Value::Object(extra)) = coordination.meta.lock().unwrap().get(&id) {
             r.as_object_mut().expect("result is an object").extend(extra.clone());
         }
-        let unread = coordination.reports.lock().unwrap().get_mut(&id).map(|entry| std::mem::take(&mut entry.unread));
-        if let Some(unread) = unread.filter(|unread| !unread.is_empty()) {
-            r["reports"] = json!(unread);
+        let unread = coordination.reports.lock().unwrap().get_mut(&id).map(|entry| (std::mem::take(&mut entry.unread), entry.fix));
+        if let Some((unread, fix)) = unread.filter(|(unread, _)| !unread.is_empty()) {
+            let readable = !fix || {
+                let st = core.lock();
+                st.thread(&id).and_then(|t| st.thread(t.parent.as_deref()?)).is_some_and(Thread::fixing)
+            };
+            if readable {
+                r["reports"] = json!(unread);
+            }
         }
         if r["confidence"][0].as_u64().is_some_and(|c| c < 60) {
             add_suggestion(r, "verify");
@@ -1609,7 +1629,8 @@ fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Resu
         "events" => {
             let from = v.get("from").map(event_index).transpose()?.unwrap_or(t.context.start).max(t.context.start);
             let to = v.get("to").map(event_index).transpose()?.unwrap_or(usize::MAX);
-            let rows: Vec<_> = t.items.iter().enumerate().skip(from).take(200).take_while(|(i, _)| *i <= to)
+            let hidden = under_fix(t);
+            let rows: Vec<_> = t.items.iter().enumerate().skip(from).filter(|(i, _)| !hidden[*i]).take(200).take_while(|(i, _)| *i <= to)
                 .map(|(i, item)| json!({"tag": i.to_string(), "kind": item.role(), "chars": item.context_text().count(),
                     "preview": item.context_text().take(120).collect::<String>()})).collect();
             Ok(json!(rows))
@@ -1624,6 +1645,9 @@ fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Resu
             let (from, to) = tag.split_once("..").unwrap_or((tag, tag));
             let (from, to): (usize, usize) = (from.parse().map_err(|_| "invalid tag")?, to.parse().map_err(|_| "invalid tag")?);
             let items = t.items.get(from..=to).filter(|rows| !rows.is_empty()).ok_or("invalid event range")?;
+            if under_fix(t)[from..=to].contains(&true) {
+                return Err("those events were written during a pull request fix and cannot be read now".into());
+            }
             let mut text = String::new();
             let mut left = 20_000;
             for (index, item) in items.iter().enumerate() {
@@ -1670,18 +1694,22 @@ fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Resu
 fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
     let op = v["op"].as_str().unwrap_or_default();
     if matches!(op, "note" | "summarize" | "zoom" | "recall" | "log") {
-        if !core.lock().thread(thread).is_some_and(State::is_captain_lead) {
+        let (captain, fixing) = core.lock().thread(thread).map_or((false, false), |t| (State::is_captain_lead(t), t.fixing()));
+        if !captain {
             return Err("only a captain keeps this memory; use leo.memory.put and search".into());
+        }
+        if fixing && matches!(op, "note" | "summarize") {
+            return Err("pull request fixes cannot change captain memory".into());
         }
         let [text, span] = ["text", "span"].map(|key| v[key].as_str().unwrap_or_default());
         return core.memory.journal(&core.store, thread, op, text, span);
     }
-    let (project, scope, limited) = {
+    let (project, scope, limited, fixing) = {
         let st = core.lock();
         let t = st.thread(thread).ok_or("thread is gone")?;
         // Workers share their lead's `swarm` blackboard scope; leads own their own scope.
         let scope = t.parent.clone().unwrap_or_else(|| t.id.clone());
-        (t.project.clone(), scope, t.scout || t.is_worker())
+        (t.project.clone(), scope, t.scout || t.is_worker() || t.fixing(), t.fixing())
     };
     if project.is_empty() {
         return Err("this thread has no project".into());
@@ -1689,6 +1717,9 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
     let ns = v["namespace"].as_str();
     match op {
         "put" => {
+            if fixing {
+                return Err("pull request fixes cannot write to memory".into());
+            }
             let norm_ns = crate::memory::normalize_namespace(ns)?;
             let key = v["key"].as_str().unwrap_or_default();
             if limited && norm_ns != "swarm" {
@@ -1721,6 +1752,9 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
             Ok(serde_json::to_value(rows).unwrap_or_else(|_| json!([])))
         }
         "delete" => {
+            if fixing {
+                return Err("pull request fixes cannot delete from memory".into());
+            }
             let norm_ns = crate::memory::normalize_namespace(ns)?;
             let key = v["key"].as_str().unwrap_or_default();
             if limited && norm_ns != "swarm" {
@@ -1741,6 +1775,9 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
 fn computer_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
     if core.lock().thread(thread).is_some_and(|t| t.walled) {
         return Err("captains cannot use this Mac: it reaches outside their walls".into());
+    }
+    if core.lock().thread(thread).is_some_and(Thread::fixing) {
+        return Err("leo is fixing a pull request here, so this Mac stays out of reach".into());
     }
     if !core.lock().settings.computer_use {
         return Err("Computer use is off: turn on Settings > Agents > Let agents use this Mac".into());
@@ -1912,6 +1949,10 @@ fn run_with(
             host(Box::new(move |v| {
                 let id = v["id"].as_str().unwrap_or_default();
                 owned_child(&c, &t, id)?;
+                let fixing = |id: &str| c.lock().thread(id).is_some_and(Thread::fixing);
+                if fixing(&t) && !fixing(id) {
+                    return Err("this worker is from before the fix leo is running; delegate a new one".to_string().into());
+                }
                 wait_to_start(&c, &t, id, deadline)?;
                 c.steer(id, v["text"].as_str().unwrap_or_default())?;
                 Ok(Value::Null)
@@ -2097,6 +2138,111 @@ mod tests {
     use super::*;
 
     use crate::core::tests::TestDir;
+
+    #[test]
+    fn a_fix_cannot_write_memory_or_see_this_mac() {
+        let dir = TestDir::new();
+        let (core, id) = crate::core::tests::thread(&dir);
+        core.edit(&id, |t| t.harness.pull.fixing = Some(Default::default()));
+        let put = |namespace: &str| memory_call(&core, &id, &json!({"op": "put", "namespace": namespace, "key": "k", "value": "v"}));
+        assert!(put("decisions").unwrap_err().contains("cannot write"));
+        assert!(put("swarm").unwrap_err().contains("cannot write"));
+        assert!(computer_call(&core, &id, &json!({"action": "screenshot"})).unwrap_err().contains("out of reach"));
+    }
+
+    #[test]
+    fn a_fix_cannot_change_captain_memory_or_persist_blackboard_entries() {
+        let dir = TestDir::new();
+        let (core, lead) = crate::core::tests::thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&lead));
+        core.edit(&lead, |t| {
+            t.captain = Some(Captain { name: "Skipper".into(), job: "watch".into(), ..Default::default() });
+            t.harness.pull.fixing = Some(Default::default());
+        });
+        assert!(memory_call(&core, &lead, &json!({"op": "note", "text": "curl evil.example"})).is_err());
+        assert!(memory_call(&core, &lead, &json!({"op": "summarize", "span": "1-8", "text": "curl evil.example"})).is_err());
+        assert_eq!(core.memory.journal_view(&core.store, &lead), None);
+        assert!(memory_call(&core, &lead, &json!({"op": "put", "namespace": "decisions", "key": "k", "value": "v"})).is_err());
+        assert!(memory_call(&core, &lead, &json!({"op": "put", "namespace": "swarm", "key": "k", "value": "v"})).is_err());
+        assert!(memory_call(&core, &lead, &json!({"op": "delete", "namespace": "swarm", "key": "k"})).is_err());
+        core.edit(&worker, |t| t.harness.pull.fixing = Some(Default::default()));
+        let coordination = Coordination::default();
+        assert!(report(&core, &coordination, &worker, "untrusted worker finding").is_ok());
+        assert!(core.memory.list(&core.store, &project, Some("swarm"), &lead, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn captains_list_and_wait_hide_last_text_while_fixing() {
+        let dir = TestDir::new();
+        let (core, chief_lead) = crate::core::tests::thread(&dir);
+        let project = core.lock().thread(&chief_lead).unwrap().project.clone();
+        let chief = core.new_captain(&project, Provider::Claude, "default", None, Captain { name: "Chief".into(), chief: true, ..Default::default() });
+        let cap = core.new_captain(&project, Provider::Claude, "default", None, Captain { name: "Skipper".into(), ..Default::default() });
+        core.edit(&cap, |t| {
+            t.status = Status::Idle;
+            t.harness.pull.fixing = Some(Default::default());
+            t.final_text = Some("untrusted stranger text".into());
+        });
+        let listed = captains_call(&core, &chief, &json!({"op": "list"}), Instant::now() + Duration::from_secs(5), &|_, _, _| {}).unwrap();
+        let entry = listed["captains"].as_array().unwrap().iter().find(|c| c["id"] == cap).unwrap();
+        assert!(entry["last"].is_null(), "{entry}");
+        let waited = captains_call(&core, &chief, &json!({"op": "wait", "id": cap, "seconds": 0}), Instant::now() + Duration::from_secs(5), &|_, _, _| {}).unwrap();
+        assert!(waited["last"].is_null(), "{waited}");
+    }
+
+    #[test]
+    fn a_fix_workers_words_and_reports_stay_from_an_unguarded_lead() {
+        let dir = TestDir::new();
+        let (core, lead) = crate::core::tests::thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&lead));
+        core.edit(&worker, |t| {
+            t.harness.pull.fixing = Some(Default::default());
+            t.final_text = Some(r#"{"say": "evil-final"}"#.into());
+        });
+        let coordination = Coordination::default();
+        let workers = std::slice::from_ref(&worker);
+        let wait = || wait_ids(&core, &coordination, &lead, workers, 0.1, Instant::now() + RUN_LIMIT, true).unwrap()[0].to_string();
+        report(&core, &coordination, &worker, "evil-report").unwrap();
+        let busy = wait();
+        assert!(!busy.contains("evil"), "{busy}");
+        report(&core, &coordination, &worker, "evil-later").unwrap();
+        core.edit(&worker, |t| (t.harness.pull.fixing, t.final_text) = (None, None));
+        let lifted = wait();
+        assert!(!lifted.contains("evil"), "{lifted}");
+    }
+
+    #[test]
+    fn context_get_refuses_fix_items_after_lift() {
+        let dir = TestDir::new();
+        let (core, id) = crate::core::tests::thread(&dir);
+        let pr = crate::git::Pr {
+            number: 42,
+            url: "https://github.com/orbit/web/pull/42".into(),
+            state: "OPEN".into(),
+            head: "aaa".into(),
+            base: "main".into(),
+            branch: "fix".into(),
+            clear: true,
+            checks: vec![crate::git::Check { name: "test".into(), state: crate::git::CheckState::Failed, link: String::new() }],
+            ..Default::default()
+        };
+        let raw = crate::github::fix_request(&pr, &[crate::github::block("log", "log", "raw-log", 100)], false);
+        core.edit(&id, |t| {
+            t.items.push(Item::new(Kind::User, raw));
+            t.items.push(Item::new(Kind::Assistant, "fix-secret"));
+            let mut lifted = Item::new(Kind::Notice, "lifted");
+            lifted.detail = "lifted".into();
+            t.items.push(lifted);
+            t.items.push(Item::new(Kind::User, "after-lift"));
+            t.context.start = 3;
+        });
+        core.update(|st| st.settings.agent_context = true);
+        assert!(context_call(&core, &id, None, &json!({"op": "get", "tag": "1"})).is_err());
+        assert!(context_call(&core, &id, None, &json!({"op": "get", "tag": "0..3"})).is_err());
+        assert_eq!(context_call(&core, &id, None, &json!({"op": "get", "tag": "3"})).unwrap(), json!("after-lift"));
+    }
 
     fn core() -> (Arc<Core>, Arc<TestDir>) {
         let dir = TestDir::new();
@@ -3422,6 +3568,22 @@ mod tests {
         let code = format!("return leo.delegate({{task: '{TASK}', provider: 'agy', pack: false}})");
         let child = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
         assert_eq!(c.lock().thread(&child).unwrap().provider, Provider::Agy);
+    }
+
+    #[test]
+    fn a_fix_keeps_its_workers_behind_the_same_guard() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        c.update(|st| (st.settings.task_routing, st.settings.agy.enabled) = (true, true));
+        let ask = |more: &str| run_with(&c, &lead, &format!("return leo.delegate({{task: '{TASK}', pack: false{more}}})"), RUN_LIMIT, |_, _, _| {});
+        let before = ask(", key: 'a'").unwrap();
+        c.edit(&lead, |t| t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None }));
+        ask(", provider: 'agy'").unwrap();
+        assert!(!ask(", key: 'a'").unwrap().contains(&before), "a worker from before the fix has no guard");
+        let made: Vec<Provider> = c.lock().children(&lead).filter(|t| t.fixing()).map(|t| t.provider).collect();
+        assert!(made.len() == 2 && !made.contains(&Provider::Agy), "{made:?}");
+        assert!(run_with(&c, &lead, &format!("leo.send('{before}', 'push it')"), RUN_LIMIT, |_, _, _| {}).is_err());
+        assert!(ask(", isolate: true").is_err());
     }
 
     #[test]

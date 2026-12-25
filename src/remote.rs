@@ -1189,7 +1189,7 @@ fn item(provider: Provider, i: &Item) -> Value {
         _ => None,
     };
     let questions = if open { i.questions() } else { None };
-    let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&i.text, TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
+    let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
     let detail = if questions.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,
@@ -1309,7 +1309,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                     return Err(409);
                 }
                 let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
-                if t.walled && provider == Provider::Agy {
+                if !t.allows(provider) {
                     return Err(403);
                 }
                 let model = body["model"].as_str().ok_or(400u16)?;

@@ -994,6 +994,25 @@ fn read_only(cmd: &str) -> bool {
 /// `judge` plus the rules of the thread's role: leads delegate only through leo, scouts only read.
 const PUBLISHES: &str = "pushes or changes a pull request, which this captain asks about first";
 
+const LEAVES: &str = "reaches past this folder while leo fixes a pull request; just edit the files here, and leo commits them when you finish";
+
+/// While leo fixes a pull request, the text that started the turn came from strangers. Its sandbox has no network,
+/// so this only has to keep the agent inside it: every tool or command leo does not know to stay there is refused.
+pub fn fix_guard(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdict {
+    if !t.fixing() {
+        return Verdict::Allow;
+    }
+    match tool {
+        "Bash" if input["dangerouslyDisableSandbox"] == true => Verdict::Block(LEAVES),
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" if judge(tool, input, project) != Verdict::Allow => Verdict::Block(LEAVES),
+        "Bash" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Read" | "Grep" | "Glob" | "LS" | "NotebookRead" | "BashOutput" | "KillShell" | "TaskOutput"
+        | "TaskStop" | "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskGet" | "TaskList" | "Skill" | "ToolSearch" | "AskUserQuestion"
+        | "Agent" | "Task" | "ExitPlanMode" => Verdict::Allow,
+        _ if tool.starts_with("mcp__leo__") => Verdict::Allow,
+        _ => Verdict::Block(LEAVES),
+    }
+}
+
 pub fn publish_guard(t: &Thread, tool: &str, cmd: &str) -> Verdict {
     let tool_publishes = tool.starts_with("mcp__")
         && (tool.contains("push") || tool.contains("pull_request") && ["create", "merge", "update"].iter().any(|w| tool.contains(w)));
@@ -1007,9 +1026,10 @@ pub fn publish_guard(t: &Thread, tool: &str, cmd: &str) -> Verdict {
     if t.ask_push && publishes { Verdict::Ask(PUBLISHES) } else { Verdict::Allow }
 }
 
-pub fn walled_escape(cmd: &str, cwd: &str) -> Verdict {
+/// A plain `git add` or `git commit` of files in this folder.
+fn records_work(cmd: &str) -> bool {
     let mut words = cmd.split_whitespace();
-    let records_work = !cmd.contains(['\\', '{', '*', '?', '['])
+    !cmd.contains(['\\', '{', '*', '?', '['])
         && words.next() == Some("git")
         && matches!(words.next(), Some("add" | "commit"))
         && words.map(|w| w.trim_matches(['"', '\''])).all(|w| {
@@ -1018,9 +1038,12 @@ pub fn walled_escape(cmd: &str, cwd: &str) -> Verdict {
             } else {
                 !w.starts_with(['/', '~']) && !w.contains("..")
             }
-        });
+        })
+}
+
+pub fn walled_escape(cmd: &str, cwd: &str) -> Verdict {
     let verdict = sandbox_escape(cmd, cwd);
-    if records_work { verdict } else { verdict.max(Verdict::Ask("runs outside the sandbox")) }
+    if records_work(cmd) { verdict } else { verdict.max(Verdict::Ask("runs outside the sandbox")) }
 }
 
 pub fn judge_for(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdict {
@@ -1045,6 +1068,36 @@ pub fn judge_for(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdic
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_fix_never_leaves_its_sandbox() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let repo = dir.0.to_string_lossy().into_owned();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+        let mut t = thread(None, false);
+        let outside = |t: &Thread, cmd: &str| fix_guard(t, "Bash", &json!({"command": cmd, "dangerouslyDisableSandbox": true}), &repo);
+        assert_eq!(outside(&t, "gh pr merge 42"), Verdict::Allow, "no fix is running");
+        t.harness.pull.fixing = Some(Default::default());
+        for cmd in [
+            "git add -A", "git commit -m 'fix the list'",
+            "gh pr merge 42", "gh pr edit 42 --base x", "gh api -X PATCH repos/o/r/pulls/42 -f base=x", "gh api graphql -f query='mutation{updatePullRequest(input:{})}'",
+            "git push", "git push --force origin fix", "git checkout main -q", "git -c alias.p=push p origin HEAD:main", "gh alias set m 'pr merge'", "g'h' pr merge 42", "git push origin HEAD:ma\"\"in",
+            "curl -X PUT https://api.github.com/repos/o/r/pulls/42/merge?x=1", "python3 -c \"import subprocess\"", "eval \"$(echo Z2ggcHI= | base64 -d)\"", "wget --method=PUT https://api.github.com/x", "npm test", "",
+        ] {
+            assert_eq!(outside(&t, cmd), Verdict::Block(LEAVES), "{cmd}");
+        }
+        assert_ne!(outside(&t, "git add a && gh pr merge 42"), Verdict::Allow);
+        let tool = |name: &str, input: Value| fix_guard(&t, name, &input, &repo);
+        for name in ["mcp__github__update_pull_request_branch", "mcp__github__push_files", "mcp__github__create_or_update_file", "mcp__github__pull_request_read", "mcp__leodesk__run", "WebFetch", "WebSearch", "SandboxNetworkAccess", "RemoteTrigger", "Cron"] {
+            assert_eq!(tool(name, json!({})), Verdict::Block(LEAVES), "{name}");
+        }
+        assert_eq!(tool("mcp__leo__leo_run", json!({})), Verdict::Allow);
+        assert_eq!(tool("Bash", json!({"command": "npm test"})), Verdict::Allow);
+        assert_eq!(tool("Edit", json!({"file_path": "src/a.rs"})), Verdict::Allow);
+        assert_eq!(tool("Edit", json!({"file_path": ".git/config"})), Verdict::Block(LEAVES));
+        assert_eq!(tool("Write", json!({"file_path": "/other/x"})), Verdict::Block(LEAVES));
+    }
 
     #[test]
     fn a_walled_thread_leaves_its_sandbox_only_to_record_its_own_work() {

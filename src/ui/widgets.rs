@@ -478,6 +478,30 @@ pub(super) fn label_with_note(ui: &mut Ui, label: &str, note: &str) {
     });
 }
 
+/// A label, its note and a switch on one row.
+pub(super) fn switch_row(ui: &mut Ui, label: &str, note: &str, on: &mut bool) -> egui::Response {
+    let row = ui.horizontal(|ui| {
+        let width = (ui.available_width() - 48.0).max(0.0);
+        ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(width);
+            label_with_note(ui, label, note);
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| switch(ui, label, on))
+    });
+    row.inner.response
+}
+
+/// Something went wrong here, and what the person can do about it.
+pub(super) fn error_card(ui: &mut Ui, text: &str, actions: impl FnOnce(&mut Ui)) {
+    let frame = Frame::new().fill(p().bad.gamma_multiply(0.12)).stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.45)));
+    frame.corner_radius(10).inner_margin(egui::Margin::symmetric(12, 11)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p().text)).wrap());
+        ui.horizontal_wrapped(actions);
+    });
+}
+
 /// Centered page column, max 760 wide with 20px gutters.
 pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
     column_in(ui, 0.0, crate::theme::DEFAULT_CHAT_WIDTH, f);

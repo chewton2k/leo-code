@@ -6,6 +6,7 @@ use crate::machine::{Load, share};
 pub(super) const CARD_WIDTH: f32 = 280.0;
 pub(super) const CARD_NEEDS: f32 = 760.0;
 const GIT_EVERY: Duration = Duration::from_secs(30);
+const CHECKS_EVERY: Duration = Duration::from_secs(10);
 const LOAD_EVERY: Duration = crate::machine::EVERY;
 const TEXT: f32 = 13.0;
 const SMALL: f32 = 12.0;
@@ -14,10 +15,12 @@ const ROW: f32 = 28.0;
 const AGENT_LIST: f32 = 188.0;
 const EDITORS: [&str; 5] = ["Visual Studio Code", "Cursor", "Zed", "Xcode", "Sublime Text"];
 
+type GitRead = (Result<Option<Pr>, String>, Option<(usize, usize)>);
+
 #[derive(Default)]
 pub(super) struct Side {
     pub(super) dir: Option<String>,
-    git_job: Option<Job<GitInfo>>,
+    git_job: Option<Job<GitRead>>,
     git: GitInfo,
     git_at: Option<Instant>,
     load_job: Option<Job<Load>>,
@@ -27,7 +30,14 @@ pub(super) struct Side {
     pub(super) order: Option<Vec<super::sections::Section>>,
     merge_job: Option<(u64, Job<Result<(), String>>)>,
     confirm_merge: Option<(u64, String)>,
-    checks_open: bool,
+    /// The pull request whose "Merge when ready" waits for a yes.
+    confirm_ready: Option<u64>,
+    /// The thread asked to resolve this branch's conflict.
+    resolving: Option<String>,
+    checks_open: Option<bool>,
+    /// The agent was working at the last look; when it stops, the branch may have changed.
+    busy: bool,
+    comments_open: bool,
     new_script: Option<String>,
     editors: Option<Vec<&'static str>>,
     pub(super) fits: bool,
@@ -38,6 +48,7 @@ pub(super) struct Side {
 struct GitInfo {
     pr: Option<Pr>,
     totals: Option<(usize, usize)>,
+    loaded: bool,
 }
 
 pub(super) fn take<T>(job: &Job<T>) -> Option<T> {
@@ -113,6 +124,25 @@ impl App {
         self.side.git.pr.clone()
     }
 
+    pub(super) fn side_totals(&self) -> Option<(usize, usize)> {
+        self.side.git.totals
+    }
+
+    pub(super) fn pulls_loading(&self) -> bool {
+        self.side.dir.is_some() && !self.side.git.loaded
+    }
+
+    pub(super) fn refresh_side(&mut self) {
+        self.side.git_at = None;
+    }
+
+    /// The thread on screen, when its agent may be asked to work on this folder's pull request.
+    fn pull_thread(&self) -> Option<Thread> {
+        let st = self.core.lock();
+        let t = st.thread(self.thread.as_ref()?).filter(|t| crate::core::pulls::may_watch(t))?;
+        (Some(thread_dir(&st, t)) == self.side.dir).then(|| t.list_entry())
+    }
+
     pub(super) fn poll_side(&mut self, ctx: &egui::Context) {
         let dir = self.git_dir();
         if self.side.dir != dir {
@@ -125,8 +155,10 @@ impl App {
                 ..Side::default()
             };
         }
-        if let Some(info) = self.side.git_job.as_ref().and_then(take) {
-            self.side.git = info;
+        if let Some((pr, totals)) = self.side.git_job.as_ref().and_then(take) {
+            // A read that failed keeps what was last known.
+            let pr = pr.unwrap_or_else(|_| self.side.git.pr.take());
+            self.side.git = GitInfo { pr, totals, loaded: true };
             self.side.git_job = None;
         }
         if let Some(load) = self.side.load_job.as_ref().and_then(take) {
@@ -143,13 +175,19 @@ impl App {
         }
         let Some(dir) = self.side.dir.clone() else { return };
         ctx.request_repaint_after(LOAD_EVERY);
-        if self.side.git_job.is_none() && self.side.git_at.is_none_or(|at| at.elapsed() >= GIT_EVERY) {
+        let busy = self.thread.as_ref().is_some_and(|id| {
+            let st = self.core.lock();
+            st.working(id) || st.thread(id).is_some_and(Thread::uncommitted)
+        });
+        if std::mem::replace(&mut self.side.busy, busy) && !busy {
+            self.side.git_at = None;
+        }
+        let running = self.side.git.pr.as_ref().is_some_and(|pr| pr.state == "OPEN" && pr.count(CheckState::Pending) > 0);
+        let every = if running { CHECKS_EVERY } else { GIT_EVERY };
+        if self.side.git_job.is_none() && self.side.git_at.is_none_or(|at| at.elapsed() >= every) {
             self.side.git_at = Some(Instant::now());
             let cwd = dir.clone();
-            self.side.git_job = Some(spawn_job(ctx, move || GitInfo {
-                pr: crate::git::pr_status(&cwd).ok().flatten(),
-                totals: crate::git::branch_totals(&cwd).ok(),
-            }));
+            self.side.git_job = Some(spawn_job(ctx, move || (crate::git::pr_status(&cwd, None), crate::git::branch_totals(&cwd).ok())));
         }
         if self.side.load_job.is_none() && self.side.load_at.is_none_or(|at| at.elapsed() >= LOAD_EVERY) {
             self.side.load_at = Some(Instant::now());
@@ -298,7 +336,7 @@ impl App {
             line(ui, "No git branch", icon::GIT_BRANCH, p().faint, |ui| name(ui, "No git branch"));
         }
         if let Some(pr) = self.side.git.pr.clone() {
-            self.pr_rows(ui, &pr);
+            self.pr_rows(ui, &pr, false);
         }
         let mut open_tab = None;
         if line(ui, "Commit", icon::GIT_COMMIT, p().muted, |ui| name(ui, "Commit")).clicked() {
@@ -326,7 +364,17 @@ impl App {
         }
     }
 
-    pub(super) fn pr_rows(&mut self, ui: &mut Ui, pr: &Pr) {
+    /// `panel`: the Pull requests panel, which also holds the switches.
+    pub(super) fn pr_rows(&mut self, ui: &mut Ui, pr: &Pr, panel: bool) {
+        let thread = self.pull_thread();
+        let watch = thread.as_ref().map(|t| t.harness.pull.of(pr.number)).unwrap_or_default();
+        let run = thread.as_ref().map(|t| self.core.pull_run(&t.id)).unwrap_or_default();
+        let busy = thread.as_ref().is_some_and(|t| self.core.lock().working(&t.id));
+        let committing = thread.as_ref().is_some_and(Thread::uncommitted);
+        let fixing = run.preparing || committing || busy && watch.fixing.is_some();
+        let open = pr.state == "OPEN";
+        let broken = open && (pr.count(CheckState::Failed) > 0 || pr.changes_requested && !pr.open_comments(false).is_empty());
+        let pending = open && pr.count(CheckState::Pending) > 0;
         let (glyph, color, state) = match (pr.state.as_str(), pr.draft) {
             ("MERGED", _) => (icon::GITHUB_LOGO, p().merged, "Merged"),
             ("CLOSED", _) => (icon::GITHUB_LOGO, p().bad, "Closed"),
@@ -334,16 +382,41 @@ impl App {
             _ => (icon::GITHUB_LOGO, p().link, "Open"),
         };
         let title = format!("#{} {}", pr.number, pr.title);
-        let merging = self.side.merge_job.is_some();
+        let merging = self.side.merge_job.is_some() || run.merging;
+        let mut fix = None;
         with_trailing(
             ui,
             |ui| {
-                if pr.can_merge() && !merging {
+                let tag = |ui: &mut Ui, text: &str, color| ui.label(RichText::new(text).size(SMALL).color(color));
+                if fixing {
+                    let text = if committing && !busy { "Committing…".into() } else if watch.fix && watch.tries > 0 { format!("Try {} of {}", watch.tries, watch.cap) } else { "Fixing…".into() };
+                    tag(ui, &text, p().agent);
+                } else if merging {
+                    tag(ui, "Merging…", color);
+                } else if open && pr.conflicting {
+                    tag(ui, "Conflicts", p().bad);
+                } else if broken && thread.is_some() {
+                    let button = egui::Button::new(RichText::new("Fix").color(p().text)).fill(p().tint);
+                    let tip = if pr.fork {
+                        "Send the failing logs and open comments to this thread. This PR is from a fork, so you review, commit and push the fix"
+                    } else {
+                        "Send the failing logs and open comments to this thread. leo commits the fix and you push it"
+                    };
+                    let button = ui.add_enabled(!busy, button).on_hover_text(tip).on_disabled_hover_text("Waiting for the agent to finish");
+                    self.hot.insert("pr-fix", button.rect);
+                    if button.clicked() {
+                        fix = Some(true);
+                    }
+                } else if pending && watch.merge {
+                    tag(ui, "Waiting for checks", p().warn);
+                } else if pending && !watch.tried_head.is_empty() {
+                    tag(ui, "Checking…", p().warn);
+                } else if pr.can_merge() {
                     if ui.add(egui::Button::new(RichText::new("Merge").color(p().text)).fill(p().tint)).clicked() {
                         self.side.confirm_merge = Some((pr.number, pr.head.clone()));
                     }
                 } else {
-                    ui.label(RichText::new(if merging { "Merging…" } else { state }).size(SMALL).color(color));
+                    tag(ui, state, color);
                 }
             },
             |ui| {
@@ -357,7 +430,7 @@ impl App {
         );
         if self.side.confirm_merge.as_ref().is_some_and(|(n, head)| *n == pr.number && *head == pr.head) {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Merge #{} into its base branch?", pr.number)).size(SMALL).color(p().warn));
+                ui.label(RichText::new(format!("Merge #{} into {}?", pr.number, pr.base)).size(SMALL).color(p().warn));
                 if ui.button("Confirm merge").clicked() {
                     self.side.confirm_merge = None;
                     if let Some(dir) = self.side.dir.clone() {
@@ -370,7 +443,142 @@ impl App {
                 }
             });
         }
-        if pr.checks.is_empty() || pr.state != "OPEN" {
+        if !open {
+            return;
+        }
+        self.check_rows(ui, pr, panel);
+        let unanswered = pr.open_comments(false);
+        if !pr.comments.is_empty() {
+            let summary = match unanswered.len() {
+                0 => format!("{} comment{} answered", pr.comments.len(), if pr.comments.len() == 1 { "" } else { "s" }),
+                n => format!("{n} review comment{}", if n == 1 { "" } else { "s" }),
+            };
+            let shown = self.side.comments_open;
+            let toggle = line(ui, "Review comments", icon::CHAT_CIRCLE_TEXT, p().muted, |ui| {
+                name(ui, &summary);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| caret(ui, shown));
+            });
+            self.hot.insert("pr-comments", toggle.rect);
+            if toggle.clicked() {
+                self.side.comments_open = !shown;
+            }
+            for c in pr.comments.iter().filter(|c| shown && (unanswered.is_empty() || !c.answered)) {
+                let text = c.said.first().map(|s| crate::github::one_line(&s.2, 200)).unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.add(egui::Label::new(RichText::new(format!("{} · {text}", c.place())).size(SMALL).color(p().muted)).truncate()).on_hover_text(&text);
+                });
+            }
+        }
+        let Some(t) = thread else { return };
+        if let Some(check) = &run.no_log {
+            error_card(ui, &format!("Could not read the {check} log. GitHub did not answer."), |ui| {
+                if ui.add_enabled(!busy, egui::Button::new("Try again")).clicked() {
+                    fix = Some(true);
+                }
+                let without = ui.add_enabled(!busy, egui::Button::new("Send without the log"));
+                self.hot.insert("pr-without-log", without.rect);
+                if without.clicked() {
+                    fix = Some(false);
+                }
+            });
+        }
+        if let Some(logs) = fix
+            && let Some(dir) = &self.side.dir
+        {
+            self.core.fix_pull(&t.id, dir, pr, logs);
+        }
+        if pr.conflicting {
+            let who = t.provider.short_label();
+            if busy && self.side.resolving.as_ref() == Some(&t.id) {
+                ui.add(egui::Label::new(small(&format!("{who} is resolving the conflict with {}.", pr.base))).wrap());
+            } else {
+                error_card(ui, &format!("This branch conflicts with {}, so it cannot merge yet.", pr.base), |ui| {
+                    let ask = ui.add_enabled(!busy, egui::Button::new(format!("Ask {who} to resolve")));
+                    self.hot.insert("pr-resolve", ask.rect);
+                    if ask.clicked() {
+                        self.side.resolving = Some(t.id.clone());
+                        let base = crate::github::one_line(&pr.base, 80);
+                        self.core.send(&t.id, &format!("Merge {base} into this branch, resolve the conflicts, run the tests and push. Do not merge #{}.", pr.number));
+                    }
+                });
+            }
+        }
+        if panel {
+            self.pull_switches(ui, pr, &t, &watch);
+        }
+    }
+
+    fn pull_switches(&mut self, ui: &mut Ui, pr: &Pr, t: &Thread, watch: &crate::state::PullWatch) {
+        let alone = crate::core::pulls::may_fix_alone(t, pr);
+        if !alone && pr.conflicting {
+            return;
+        }
+        ui.add_space(4.0);
+        let r = ui.cursor();
+        ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+        ui.add_space(10.0);
+        let mut fix = watch.fix;
+        if alone {
+            let toggled = switch_row(ui, "Fix automatically", "Commits a fix when a check fails or a review asks for changes. You push it", &mut fix);
+            self.hot.insert("pr-auto", toggled.rect);
+            if fix != watch.fix {
+                self.core.set_pull_watch(&t.id, pr.number, |w| (w.fix, w.tries, w.stopped, w.tried_head, w.tried_comments, w.committed) = (fix, 0, false, String::new(), vec![], String::new()));
+            }
+        }
+        if alone && fix {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                name(ui, "Stop after");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut cap = watch.cap;
+                    if choice(ui, &mut cap, &[(1, "1 try"), (3, "3"), (5, "5")]) {
+                        self.core.set_pull_watch(&t.id, pr.number, |w| (w.cap, w.tries, w.stopped) = (cap, 0, false));
+                    }
+                });
+            });
+        }
+        if pr.conflicting {
+            return;
+        }
+        ui.add_space(10.0);
+        let asking = self.side.confirm_ready == Some(pr.number);
+        let mut merge = watch.merge || asking;
+        let toggled = switch_row(ui, "Merge when ready", "Merges once every check passes, then settles this thread", &mut merge);
+        self.hot.insert("pr-ready", toggled.rect);
+        match (merge, watch.merge) {
+            (true, false) => self.side.confirm_ready = Some(pr.number),
+            (false, on) => {
+                self.side.confirm_ready = None;
+                if on {
+                    self.core.set_pull_watch(&t.id, pr.number, |w| w.merge = false);
+                }
+            }
+            _ => {}
+        }
+        if watch.merge && pr.checks.is_empty() {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(small("It has no checks yet, so leo will not merge it on its own.")).wrap());
+        }
+        if asking && merge && !watch.merge {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(format!("Merge #{} into {} as soon as its checks pass?", pr.number, pr.base)).size(SMALL).color(p().warn)).wrap());
+            ui.horizontal(|ui| {
+                let on = ui.add(primary_button("Turn on"));
+                self.hot.insert("pr-ready-yes", on.rect);
+                if on.clicked() {
+                    self.side.confirm_ready = None;
+                    self.core.set_pull_watch(&t.id, pr.number, |w| (w.merge, w.merge_head, w.merge_base) = (true, pr.head.clone(), pr.base.clone()));
+                }
+                if ui.button("Cancel").clicked() {
+                    self.side.confirm_ready = None;
+                }
+            });
+        }
+    }
+
+    fn check_rows(&mut self, ui: &mut Ui, pr: &Pr, panel: bool) {
+        if pr.checks.is_empty() {
             return;
         }
         let (failed, pending, passed) = (pr.count(CheckState::Failed), pr.count(CheckState::Pending), pr.count(CheckState::Passed));
@@ -382,17 +590,17 @@ impl App {
         } else {
             (icon::CHECK_CIRCLE, p().good, format!("All {total} checks passed"))
         };
-        let open = self.side.checks_open;
+        let open = self.side.checks_open.unwrap_or(panel);
         let toggle = line(ui, "Checks", glyph, color, |ui| {
             ui.add(egui::Label::new(RichText::new(&summary).color(if failed > 0 { p().bad } else { p().text })).truncate());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| caret(ui, open));
         });
         if toggle.clicked() {
-            self.side.checks_open = !open;
+            self.side.checks_open = Some(!open);
         }
         if open {
-            for (check, state) in &pr.checks {
-                let (glyph, color) = match state {
+            for check in &pr.checks {
+                let (glyph, color) = match check.state {
                     CheckState::Passed => (icon::CHECK_CIRCLE, p().good),
                     CheckState::Failed => (icon::X_CIRCLE, p().bad),
                     CheckState::Pending => (icon::CLOCK, p().warn),
@@ -400,7 +608,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_space(22.0);
                     ui.label(ico(glyph).color(color));
-                    ui.add(egui::Label::new(RichText::new(check).size(SMALL).color(p().muted)).truncate());
+                    ui.add(egui::Label::new(RichText::new(&check.name).size(SMALL).color(p().muted)).truncate());
                 });
             }
         }

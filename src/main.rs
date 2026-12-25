@@ -6,12 +6,14 @@ mod codex;
 mod compact;
 mod computer;
 mod core;
+mod draft;
 mod driver;
 #[cfg(test)]
 mod e2e;
 mod env;
 mod git;
 mod git_log;
+mod github;
 mod mac;
 mod machine;
 mod mcp;
@@ -110,6 +112,7 @@ fn main() -> eframe::Result {
             remote::start(&core);
             core.load_usage();
             core::schedule::start(&core);
+            core::pulls::start(&core);
             let mut app = ui::App::new(core, lock, restart.clone());
             app.check_providers(&cc.egui_ctx);
             Ok(Box::new(app))

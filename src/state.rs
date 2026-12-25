@@ -399,6 +399,68 @@ pub struct Harness {
     pub awaiting: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<String>,
+    #[serde(default, skip_serializing_if = "PullWatch::is_off")]
+    pub pull: PullWatch,
+    /// The issue or pull request this thread's worktree is made for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<BranchFrom>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BranchFrom {
+    /// The pull request's own branch, or the name after the project's prefix for an issue.
+    pub name: String,
+    pub pull: Option<u64>,
+    pub fork: bool,
+    pub url: String,
+}
+
+/// A fix leo asked for: the turn it began with.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Fixing {
+    pub turn: u64,
+    /// The pull request's commit when it began, until leo has committed what the agent changed.
+    pub from: Option<String>,
+}
+
+/// What the person asked leo to do about pull request `number` of this thread.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PullWatch {
+    pub number: u64,
+    pub fix: bool,
+    pub cap: u8,
+    pub tries: u8,
+    /// Automatic fixing gave up at `cap`; only the person starts it again.
+    pub stopped: bool,
+    /// The commit and comments the last fix was about, so none is sent twice.
+    pub tried_head: String,
+    pub tried_comments: Vec<u64>,
+    pub merge: bool,
+    /// The commit and base branch the person saw when they turned `merge` on.
+    pub merge_head: String,
+    pub merge_base: String,
+    pub fixing: Option<Fixing>,
+    /// The pull request's commit leo last committed a fix on; automatic fixing waits there until it is pushed.
+    pub committed: String,
+}
+
+impl Default for PullWatch {
+    fn default() -> Self {
+        Self { number: 0, fix: false, cap: 3, tries: 0, stopped: false, tried_head: String::new(), tried_comments: vec![], merge: false, merge_head: String::new(), merge_base: String::new(), fixing: None, committed: String::new() }
+    }
+}
+
+impl PullWatch {
+    fn is_off(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The watch for `number`; a different pull request starts with everything off.
+    pub fn of(&self, number: u64) -> Self {
+        if self.number == number { self.clone() } else { Self { number, fixing: self.fixing.clone(), ..Self::default() } }
+    }
 }
 
 impl Harness {
@@ -676,6 +738,21 @@ impl Thread {
     pub fn item_mut(&mut self, id: &str) -> Option<&mut Item> {
         self.items.iter_mut().rev().find(|i| i.id == id)
     }
+    /// Whether leo is fixing a pull request here, from text strangers wrote.
+    pub fn fixing(&self) -> bool {
+        self.harness.pull.fixing.is_some()
+    }
+
+    /// Whether this thread may run on `provider`: Antigravity shows leo no command before it runs.
+    pub fn allows(&self, provider: Provider) -> bool {
+        provider != Provider::Agy || !self.walled && !self.fixing()
+    }
+
+    /// Whether a finished fix has yet to be committed.
+    pub fn uncommitted(&self) -> bool {
+        self.harness.pull.fixing.as_ref().is_some_and(|f| f.from.is_some()) && self.status == Status::Idle && !self.last_turn_stopped
+    }
+
     pub fn is_worker(&self) -> bool {
         self.parent.is_some()
     }
@@ -1224,11 +1301,21 @@ impl State {
     }
 
     pub fn walls(&self, t: &Thread, data: &std::path::Path) -> Vec<std::path::PathBuf> {
-        if !t.walled {
+        if !t.walled && !t.fixing() {
             return vec![];
         }
         let real = |path: std::path::PathBuf| path.canonicalize().unwrap_or(path);
         let own = real(thread_dir(self, t).into());
+        let user = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        if !t.walled {
+            let secrets = user.iter().flat_map(|home| SECRETS.map(|name| home.join(name)));
+            let copied = self.project(&t.project).map(|p| crate::git::copied_files(&p.path, &thread_dir(self, t))).unwrap_or_default();
+            let mut walls = vec![];
+            for wall in secrets.chain([data.to_path_buf()]).chain(copied).filter(|p| p.exists()).map(real) {
+                carve(wall, std::slice::from_ref(&own), &mut walls);
+            }
+            return walls;
+        }
         let mut keep = vec![own.clone()];
         if let Some(p) = self.project(&t.project) {
             keep.push(real(p.path.clone().into()));
@@ -1236,7 +1323,6 @@ impl State {
         }
         let projects: Vec<_> = self.projects.iter().filter(|p| p.id != t.project).map(|p| real(p.path.clone().into())).collect();
         let homes: Vec<_> = std::fs::read_dir(data.with_extension("captains")).into_iter().flatten().flatten().map(|e| real(e.path())).collect();
-        let user = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let history = user.iter().flat_map(|home| {
             [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl"].map(|name| home.join(name))
         });
@@ -1323,8 +1409,18 @@ fn carve(wall: std::path::PathBuf, keep: &[std::path::PathBuf], walls: &mut Vec<
     }
 }
 
-fn git_common_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let git = dir.ancestors().map(|a| a.join(".git")).find(|g| g.exists())?;
+/// Credentials under the home folder. A fix has no network, but what it reads could end up in the commit the person pushes.
+const SECRETS: [&str; 15] = [
+    ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker/config.json", ".config/gcloud", ".config/gh", ".netrc", ".git-credentials",
+    ".npmrc", ".cargo/credentials.toml", ".codex/auth.json", ".claude/.credentials.json", "Library/Keychains",
+];
+
+pub(crate) fn git_entry(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    dir.ancestors().map(|a| a.join(".git")).find(|g| g.exists())
+}
+
+pub(crate) fn git_common_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let git = git_entry(dir)?;
     if git.is_dir() {
         return Some(git);
     }

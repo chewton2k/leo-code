@@ -62,6 +62,13 @@ impl App {
         self.push_toast(Toast { tone, provider, text, action: None, born: Instant::now() });
     }
 
+    pub(super) fn show_settled_pulls(&mut self) {
+        for (thread, number) in self.core.take_settled_pulls() {
+            self.refresh_side();
+            self.toast_with_action(format!("Merged #{number}. Thread settled."), "Keep open", ToastAction::Unarchive(thread)).tone = Tone::Good;
+        }
+    }
+
     pub(super) fn toast_quit_shortcut(&mut self) {
         let hint = if cfg!(target_os = "macos") {
             "Hold ⌘Q or press it twice quickly to quit"

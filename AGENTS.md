@@ -23,6 +23,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/core.rs` | `Core`: state mutex + condvar, send/stop/cancel/answer, process spawn and sweep |
 | `src/core/turn.rs` | how a turn ends: stop and failure outcomes, queued messages, retries, switching provider, waking a waiting lead |
 | `src/core/schedule.rs` | scheduled runs: when each is next due, firing it once, and its thread |
+| `src/core/pulls.rs` | watches a thread's pull request: fixing failed checks up to a cap, committing each fix for the person to push, merging when ready |
 | `src/core/provider.rs` | what differs by provider: send, steer, answer, interrupt, ending processes, reset times, the model a task moves to |
 | `src/compact.rs` | built-in Bash output compaction and the hidden hook modes that run it |
 | `src/claude.rs` | `claude -p` stream-json adapter, one process per active thread, idle reap, `--resume` |
@@ -34,6 +35,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/graph.rs` | built-in repository index, symbol queries, relevance ranking, repo maps |
 | `src/machine.rs` | this computer's name, CPU, memory and disk |
 | `src/env.rs` | login-shell PATH and executable resolution |
+| `src/draft.rs` | commit messages and pull request text written by the provider's small model |
 | `src/driver.rs` | scripted UI input, checks, reports and screenshots for user tests |
 | `src/mac.rs` | macOS application hiding and window controls |
 | `src/e2e.rs` | ignored real-provider integration tests and routing evals |
@@ -41,6 +43,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/chats.rs` | reads Claude Code and Codex terminal chats from disk, read-only, for import |
 | `src/skills.rs` | `/` menu entries: Claude and Codex skills, commands and enabled plugins, cached off the UI thread |
 | `src/git.rs` | changes panel data, staging and discarding hunks, commit, PR via `gh` |
+| `src/github.rs` | what leo reads from GitHub through `gh`: check logs, review comments, issues; marks and caps text strangers wrote |
 | `src/terminal.rs` | egui_term drawer |
 | `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |
 | `src/ui/keys.rs` | every keyboard shortcut, its default and the person's changes |
@@ -55,6 +58,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/preview.rs` | the Preview tab: a local server or HTML file in a native web view (`src/mac.rs`); pointing at its elements (`src/ui/point.js`) |
 | `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
 | `src/ui/import.rs` | ⌘O picker: new project, local folder, clone and its progress |
+| `src/ui/issues.rs` | starting a thread from a GitHub issue or pull request: the picker and the pick above the message |
 | `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows and the create form |
 | `src/ui/sprites.rs` | pixel-art captain and crew characters |
 | `src/ui/animals.rs` | the pixel portrait for each thread's animal name |
@@ -82,6 +86,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 - Persist with `store` only; never write state files directly.
 - UI colors and fonts come from `theme.rs` tokens; `p().agent` marks running agents and approvals; `good`, `bad`, `warn`, `merged` and `link` mark state (branches, PRs, checks, line counts, limits). Decorative icons stay muted, except the file-type icons in the file explorer.
 - Global captains and their jobs are walled (`Thread.walled`): providers get `State::walls` as denied folders, nothing auto-approves, and Antigravity refuses them. Every new provider or way of creating a thread from another must keep this.
+- While leo fixes a pull request (`Thread::fixing`), strangers' text drives the agent: its sandbox has no network, `gate::fix_guard` refuses every way out of it, no project settings, hooks or rules load, and workers inherit all of it. The agent only edits files; leo commits (`git::commit_fix`) from the project's own Git folder, running nothing the agent could have written, and never pushes: the person reviews and pushes. The next request starts a new session (`lift_fix`). Antigravity cannot run fixes. Every new provider or tool must keep this.
 - Workers (threads with a parent) run lean: no user MCP servers; their Bash output is compacted by the RTK hook when `rtk` is installed, else by leo's own.
 - Tests use temp dirs they delete. Regular tests never spawn `claude` or `codex`. The ignored tests in `src/e2e.rs` exercise real providers.
 - Commit messages: imperative summary, no `Co-Authored-By` or AI attribution trailers.
