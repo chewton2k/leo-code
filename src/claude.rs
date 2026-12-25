@@ -437,6 +437,9 @@ pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool) {
     respond(core, id, turn, request, |input| permission_response(request, allow, Some(input)));
 }
 
+/// Leads the reason, which has the first line of an approval's detail to itself.
+pub const NEEDS_APPROVAL: &str = "Needs approval because it ";
+
 /// Answer an `AskUserQuestion` by denying the tool with the person's answers as the reason, which the model reads.
 pub fn answer_question(core: &Core, id: &str, turn: u64, request: &str, asked: &[Question], answers: &[Vec<String>]) {
     respond(core, id, turn, request, |_| deny_response(request, &question_reply(asked, answers)));
@@ -751,7 +754,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                         let raw = input["command"].as_str().unwrap_or_default();
                         let command = truncate(&crate::compact::unwrap(raw).unwrap_or_else(|| raw.to_string()), 8192);
                         let sandbox = if input["dangerouslyDisableSandbox"] == true { "\n(outside the sandbox)" } else { "" };
-                        format!("Needs approval because it {why}\n{command}{sandbox}")
+                        format!("{NEEDS_APPROVAL}{why}\n{command}{sandbox}")
                     } else {
                         tool_summary(&name, &input)
                     };
