@@ -486,6 +486,22 @@ impl App {
         }
     }
 
+    fn reveal_thread(&mut self, id: String) {
+        let project = self.core.lock().thread(&id).map(|thread| thread.project.clone());
+        if let Some(project) = project {
+            self.open_thread(project, id);
+            self.show_shortcuts = false;
+            self.palette = None;
+        }
+    }
+
+    fn open_clicked_notification(&mut self, ctx: &egui::Context) {
+        let Some(id) = ctx.data_mut(|d| d.remove_temp::<String>(clicked_notification())) else { return };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.reveal_thread(id);
+    }
+
     fn side_chat_on_screen(&self) -> Option<String> {
         let source = self.thread.as_deref().filter(|_| self.panel_showing() && self.editor.tab == changes::RightTab::SideChat)?;
         self.core.lock().side_chat(source).map(|t| t.id.clone())
@@ -1226,6 +1242,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::mac::hide_app();
         }
+        self.open_clicked_notification(ctx);
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.diag.frame(ctx.input(|i| i.unstable_dt));
         let pending = self.watch_agents(focused);
@@ -1516,8 +1533,20 @@ fn alerts_on(settings: &Settings, status: Status) -> bool {
         }
 }
 
-fn notify(title: &str, body: &str) {
-    if crate::mac::notify(title, body) {
+fn clicked_notification() -> egui::Id {
+    egui::Id::new("clicked-notification")
+}
+
+pub fn watch_notification_clicks(ctx: &egui::Context) {
+    let ctx = ctx.clone();
+    crate::mac::watch_notification_clicks(move |thread| {
+        ctx.data_mut(|d| d.insert_temp(clicked_notification(), thread));
+        ctx.request_repaint();
+    });
+}
+
+fn notify(thread: Option<&str>, title: &str, body: &str) {
+    if crate::mac::notify(thread, title, body) {
         return;
     }
     let esc = |t: &str| t.replace('\\', "").replace('"', "'");
@@ -1559,7 +1588,7 @@ impl App {
                 drop(st);
                 for text in self.core.take_usage_warnings() {
                     if notify_enabled && !focused {
-                        notify("Plan usage", &text);
+                        notify(None, "Plan usage", &text);
                     }
                     self.toast_usage(text);
                 }
@@ -1612,7 +1641,7 @@ impl App {
                 if let Some((name, title, status, _, false)) = names.get(id)
                     && alerts_on(&settings, *status)
                 {
-                    notify(title, &format!("{name} {}", if *status == Status::Failed { "stopped with an error" } else { "finished" }));
+                    notify(Some(id), title, &format!("{name} {}", if *status == Status::Failed { "stopped with an error" } else { "finished" }));
                     sound = true;
                 }
             }
@@ -1620,7 +1649,7 @@ impl App {
                 if let Some((name, title, _, _, false)) = names.get(id)
                     && alerts_on(&settings, Status::WaitingApproval)
                 {
-                    notify(title, &format!("{name} needs you"));
+                    notify(Some(id), title, &format!("{name} needs you"));
                     sound = true;
                 }
             }
@@ -1630,7 +1659,7 @@ impl App {
         }
         for text in self.core.take_usage_warnings() {
             if notify_enabled && !focused {
-                notify("Plan usage", &text);
+                notify(None, "Plan usage", &text);
             }
             self.toast_usage(text);
         }
@@ -1836,6 +1865,25 @@ mod tests {
         crate::theme::install(&ctx);
         let _ = ctx.run_ui(Default::default(), |_| app.draw_toasts(&ctx));
         assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn a_clicked_notification_opens_its_thread_and_a_deleted_one_changes_nothing() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let waiting = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let ctx = egui::Context::default();
+        app.show_settings = true;
+        for clicked in [waiting.clone(), "deleted".into()] {
+            ctx.data_mut(|d| d.insert_temp(clicked_notification(), clicked));
+            app.open_clicked_notification(&ctx);
+            assert_eq!(app.thread.as_deref(), Some(waiting.as_str()));
+            assert_eq!(app.project.as_deref(), Some(project.as_str()));
+            assert!(!app.show_settings);
+        }
     }
 
     #[test]
