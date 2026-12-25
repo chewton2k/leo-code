@@ -667,9 +667,10 @@ pub(crate) fn judge_command_in(cmd: &str, project: &str, mut cwd: Option<&Path>)
         return judge_command_in(&inner, project, cwd);
     }
     let readers = read_only(cmd);
+    let own = if names_saved_state(cmd, cwd, readers) { Verdict::Block("touches Leo's saved state") } else { Verdict::Allow };
     // Keep backticks on their operands so a deletion using substitution stays unresolved.
     let mut verdict = shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')'))
-        .map(|s| segment(s, project, &mut cwd, readers)).fold(Verdict::Allow, Verdict::max);
+        .map(|s| segment(s, project, &mut cwd, readers)).fold(own, Verdict::max);
     // Substitutions hold commands of their own, including inside double quotes.
     for inner in substitutions(cmd) {
         verdict = verdict.max(judge_command_in(inner, project, cwd));
@@ -681,6 +682,56 @@ pub(crate) fn judge_command_in(cmd: &str, project: &str, mut cwd: Option<&Path>)
         verdict = verdict.max(Verdict::Block("is a fork bomb"));
     }
     verdict
+}
+
+fn operand_parts(word: &str, dir: Option<&[String]>, data: &str) -> Option<Vec<String>> {
+    let home = home_dir().unwrap_or_default();
+    let roots = [("~", home.as_str()), ("$HOME", &home), ("${HOME}", &home), ("$LEO_DATA_DIR", data), ("${LEO_DATA_DIR}", data)];
+    let rooted = roots.iter().find_map(|(name, root)| {
+        word.strip_prefix(name).filter(|rest| rest.is_empty() || rest.starts_with('/')).map(|rest| format!("{root}{rest}"))
+    });
+    let path = rooted.as_deref().unwrap_or(word);
+    let mut parts = if path.starts_with('/') { vec![] } else { dir.filter(|_| !path.starts_with(['$', '`', '~']))?.to_vec() };
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => { parts.pop(); }
+            part => parts.push(part.to_lowercase()),
+        }
+    }
+    Some(parts)
+}
+
+fn names_saved_state(cmd: &str, cwd: Option<&Path>, readers: bool) -> bool {
+    let data = crate::store::Store::default_dir();
+    let real = data.canonicalize().unwrap_or_else(|_| data.clone());
+    let text = data.to_string_lossy();
+    let folders: Vec<Vec<String>> = [&data, &real].iter().filter_map(|d| operand_parts(&d.to_string_lossy(), None, &text)).collect();
+    let state = |part: &str| ["state.json", "state.json.bak", "mcp"].iter().any(|name| glob_matches(part.as_bytes(), name.as_bytes()));
+    let same = |part: &String, name: &String| glob_matches(part.as_bytes(), name.as_bytes());
+    let hit = |parts: &[String]| folders.iter().any(|folder| {
+        parts.len() >= folder.len() && parts.iter().zip(folder).all(|(part, name)| same(part, name))
+            && parts.get(folder.len()).map_or(!readers, |part| state(part))
+    });
+    let tail = |word: &str| {
+        let parts: Vec<String> = word.split('/').filter(|p| !matches!(*p, "" | ".")).map(str::to_lowercase).collect();
+        parts.windows(2).any(|pair| {
+            pair[0].contains(char::is_alphanumeric) && folders.iter().filter_map(|f| f.last()).any(|name| same(&pair[0], name)) && state(&pair[1])
+        })
+    };
+    let mut dir = cwd.and_then(|d| operand_parts(&d.to_string_lossy(), None, &text));
+    shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')')).any(|segment| {
+        let words: Vec<String> = shell_split(segment, char::is_whitespace).map(clean).filter(|w| !w.is_empty()).collect();
+        let named = words.iter().flat_map(|w| w.split(['=', '<', '>'])).any(|word| {
+            let word = word.strip_prefix('@').unwrap_or(word);
+            let word = if word.starts_with('-') { word.find('/').map_or("", |at| &word[at..]) } else { word };
+            !word.is_empty() && operand_parts(word, dir.as_deref(), &text).map_or_else(|| tail(word), |parts| hit(&parts))
+        });
+        if matches!(words.first().map(String::as_str), Some("cd" | "pushd" | "popd")) {
+            dir = words.iter().skip(1).find(|w| !w.starts_with('-')).and_then(|to| operand_parts(to, dir.as_deref(), &text));
+        }
+        named
+    })
 }
 
 /// Bodies of `$(...)` (balanced) and of backtick pairs, wherever they appear.
@@ -1420,6 +1471,46 @@ mod tests {
     fn glob_matches_shell_patterns() {
         for (pat, name, want) in [("hooks", "hooks", true), ("hook?", "hooks", true), ("?ooks", "hooks", true), ("[h]ooks", "hooks", true), ("[a-i]ooks", "hooks", true), ("[!h]ooks", "hooks", false), ("*", "config", true), ("*", ".git", false), (".*", ".git", true), (".ss?", ".ssh", true), ("c*g", "config", true), ("hooks", "config", false), ("h*s", "heads", true), ("refs", "hooks", false)] {
             assert_eq!(glob_matches(pat.as_bytes(), name.as_bytes()), want, "{pat} {name}");
+        }
+    }
+
+    #[test]
+    fn shell_commands_cannot_name_leos_saved_state() {
+        let project = Project::new();
+        let p = project.path();
+        let Some(home) = home_dir() else { return };
+        let data = crate::store::Store::default_dir().to_string_lossy().replace(' ', "\\ ");
+        let (parent, name) = data.rsplit_once('/').unwrap();
+        for command in [
+            format!("cp x {data}/state.json"),
+            format!("cp x {parent}/./{name}//state.json"),
+            format!("cp x {parent}/other/../{name}/state.json"),
+            format!("cp x {data}/stat?.json"),
+            format!("cp x {parent}/{}*/state.jso[n]", &name[..3]),
+            format!("cp state.json {data}"),
+            format!("cp state.json {data}/"),
+            format!("cd {data} && cp ~/x state.json"),
+            format!("cd {parent}; cd {name}; echo x > state.json"),
+            format!("cd {parent} && echo x >{name}/state.json"),
+            format!("cd \"$X\" && echo x > {name}/state.json"),
+            format!("d={data}; cp x $d/state.json"),
+            format!("sh -c 'cp x \"{}/state.json\"'", data.replace('\\', "")),
+            format!("ln -s {data} here"),
+            format!("cat {data}/state.json"),
+            "cp x $LEO_DATA_DIR/state.json".into(),
+            "cp x ${LEO_DATA_DIR}/state.json.bak".into(),
+        ] {
+            assert_eq!(kind(judge_command(&command, p)), "block", "{command}");
+        }
+        for command in [
+            "cp a.json state.json".to_string(),
+            format!("cp a.json {name}/state.json"),
+            "cd sub && cp a.json state.json".into(),
+            format!("ls {data}"),
+            format!("cat {data}/attachments/a.png"),
+            format!("cat {home}/state.json"),
+        ] {
+            assert_eq!(judge_command(&command, p), Verdict::Allow, "{command}");
         }
     }
 

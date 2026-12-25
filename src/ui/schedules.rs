@@ -87,7 +87,7 @@ pub(super) struct Form {
 struct Lists {
     projects: Vec<(String, String)>,
     threads: Vec<(String, String, Choice)>,
-    branches: Option<Vec<String>>,
+    branches: Option<Option<Vec<String>>>,
 }
 
 #[derive(Default)]
@@ -96,7 +96,7 @@ pub(super) struct Page {
     delete: Option<String>,
     rerun: Option<String>,
     fresh: Option<(String, Instant)>,
-    branches: Option<(String, Job<Vec<String>>)>,
+    branches: Option<(String, Job<Option<Vec<String>>>)>,
 }
 
 struct Card {
@@ -144,7 +144,7 @@ fn once_at(date: &str, (hour, min): (u8, u8)) -> Option<i64> {
     (want.tm_hour, want.tm_min, want.tm_sec, want.tm_isdst) = (hour.into(), min.into(), 0, -1);
     let at = unsafe { libc::mktime(&mut want) } as i64;
     let got = tm(at);
-    ((got.tm_mon, got.tm_mday) == (month - 1, day)).then_some(at)
+    ((got.tm_year, got.tm_mon, got.tm_mday) == (year - 1900, month - 1, day)).then_some(at)
 }
 
 fn date_field(at: i64) -> String {
@@ -759,11 +759,11 @@ impl App {
         }
     }
 
-    fn schedule_branches(&mut self, ctx: &egui::Context, project: &str) -> Option<Vec<String>> {
+    fn schedule_branches(&mut self, ctx: &egui::Context, project: &str) -> Option<Option<Vec<String>>> {
         let page = &mut self.schedules_page_state;
         if page.branches.as_ref().is_none_or(|(of, _)| of != project) {
             let path = self.core.lock().project(project).map(|p| p.path.clone())?;
-            let (job, ctx): (Job<Vec<String>>, _) = (Job::default(), ctx.clone());
+            let (job, ctx): (Job<Option<Vec<String>>>, _) = (Job::default(), ctx.clone());
             page.branches = Some((project.to_string(), job.clone()));
             std::thread::spawn(move || {
                 let found = crate::git::branches(&path);
@@ -852,7 +852,7 @@ impl App {
             ctx.set_transform_layer(modal.response.layer_id, around.into_iter().fold(TSTransform::IDENTITY, |all, next| all * next));
         }
         if save {
-            let no_repo = form.worktree && !form.same_thread && lists.branches.as_ref().is_some_and(Vec::is_empty);
+            let no_repo = form.worktree && !form.same_thread && lists.branches == Some(None);
             match form.finish(now) {
                 Ok(_) if no_repo => form.error = Some(NO_REPO),
                 Ok(schedule) => {
@@ -941,13 +941,13 @@ impl App {
                 if option(ui, form.base.is_none(), CURRENT_BRANCH) {
                     form.base = None;
                 }
-                for branch in lists.branches.iter().flatten() {
+                for branch in lists.branches.iter().flatten().flatten() {
                     if option(ui, form.base.as_ref() == Some(branch), branch) {
                         form.base = Some(branch.clone());
                     }
                 }
             });
-            if lists.branches.as_ref().is_some_and(Vec::is_empty) {
+            if lists.branches == Some(None) {
                 ui.add_space(6.0);
                 ui.add(Label::new(RichText::new(NO_REPO).size(12.0).color(p().warn)).wrap());
             }

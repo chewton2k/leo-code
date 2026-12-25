@@ -853,15 +853,21 @@ fn exclude_worktrees(path: &Path) -> std::io::Result<()> {
     file.write_all(if old.is_empty() || old.ends_with(b"\n") { b".leo/\n" } else { b"\n.leo/\n" })
 }
 
-/// A new worktree on branch `<prefix><name>` under `<repo>/.leo/worktrees/`; returns (path, branch).
-pub fn branches(cwd: &str) -> Vec<String> {
+pub fn branches(cwd: &str) -> Option<Vec<String>> {
     let listing = git_timed(cwd, &["for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads", "refs/remotes"], READ_TIMEOUT).unwrap_or_default();
+    if listing.is_empty()
+        && let Err(why) = git_timed(cwd, &["rev-parse", "--verify", "-q", "HEAD"], READ_TIMEOUT)
+        && (why.is_empty() || why.contains("not a git repository"))
+    {
+        return None;
+    }
     let (local, remote): (Vec<&str>, Vec<&str>) = listing.lines().partition(|name| name.starts_with("refs/heads/"));
     let local = local.into_iter().filter_map(|name| name.strip_prefix("refs/heads/")).filter(|name| !name.starts_with(crate::state::BRANCH_PREFIX));
     let remote = remote.into_iter().filter_map(|name| name.strip_prefix("refs/remotes/")).filter(|name| !name.ends_with("/HEAD"));
-    local.chain(remote).map(str::to_string).collect()
+    Some(local.chain(remote).map(str::to_string).collect())
 }
 
+/// A new worktree on branch `<prefix><name>` under `<repo>/.leo/worktrees/`; returns (path, branch).
 #[cfg(test)]
 pub fn add_worktree(repo: &str, name: &str, prefix: &str) -> Result<(String, String), String> {
     add_worktree_from(repo, name, prefix, None)
