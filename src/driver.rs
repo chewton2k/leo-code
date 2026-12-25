@@ -515,6 +515,7 @@ click tool-group-first
 click command-open
 key ctrl+o
 key cmd+d
+sleep 0.6
 click checkpoints
 click checkpoint-first
 shot checkpoint
