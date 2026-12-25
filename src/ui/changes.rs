@@ -1655,20 +1655,26 @@ impl App {
         ResizePanel::Changes.show(ui, self.show_changes, self.core.clone(), Frame::new().fill(p().ground), |ui| self.changes_content(ui));
     }
 
-    pub(super) fn changes_overlay(&mut self, ctx: &egui::Context, bottom: f32) {
+    pub(super) fn changes_overlay(&mut self, ctx: &egui::Context, bottom: f32, slide: f32) {
         let mut bounds = ctx.content_rect();
         bounds.min.y += 52.0;
         bounds.max.y = bottom;
-        let size = egui::vec2(340.0, bounds.height().max(0.0));
+        let width = 340.0;
+        let size = egui::vec2(width, bounds.height().max(0.0));
+        let pos = egui::pos2(bounds.right() - width * slide, bounds.top());
         egui::Area::new(egui::Id::new("changes-overlay"))
             .order(egui::Order::Foreground)
-            .constrain_to(bounds)
-            .anchor(egui::Align2::RIGHT_TOP, egui::Vec2::ZERO)
+            .constrain(false)
+            .fixed_pos(pos)
             .default_size(size)
             .show(ctx, |ui| {
+                ui.set_clip_rect(bounds);
                 ui.set_min_size(size);
                 ui.set_max_size(size);
-                Frame::new().fill(p().raised).shadow(lift()).show(ui, |ui| self.changes_content(ui));
+                Frame::new().fill(p().raised).shadow(lift()).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    self.changes_content(ui);
+                });
             });
     }
 

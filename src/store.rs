@@ -375,9 +375,16 @@ impl Store {
     }
 
     pub fn save_attachment(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+        Self::save_attachment_as(dir, bytes, "png")
+    }
+
+    pub fn save_attachment_as(dir: &Path, bytes: &[u8], ext: &str) -> Result<PathBuf, String> {
+        if ext.is_empty() || ext.len() > 10 || !ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+            return Err("invalid attachment extension".into());
+        }
         let dir = dir.join("attachments");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let path = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
+        let path = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
         atomic_write(&path, bytes)?;
         Ok(path)
     }
@@ -602,8 +609,11 @@ impl Store {
     }
 
     pub(crate) fn sweep_attachments(&self, st: &State) {
-        let queued = st.threads.iter().flat_map(|t| t.queue_images.iter().flatten())
+        let mut queued: HashSet<std::ffi::OsString> = st.threads.iter().flat_map(|t| t.queue_images.iter().flatten())
             .filter_map(|path| Path::new(path).file_name().map(ToOwned::to_owned)).collect();
+        for msg in st.threads.iter().flat_map(|t| &t.queue) {
+            queued.extend(attachment_names(msg));
+        }
         self.tx.send(Job::SweepAttachments(queued));
     }
 
@@ -692,6 +702,17 @@ fn remove_damaged_transcripts(path: &Path) {
     }
 }
 
+fn attachment_names(text: &str) -> Vec<std::ffi::OsString> {
+    text.split("attachments/")
+        .skip(1)
+        .filter_map(|rest| {
+            let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ':' | ')' | ']' | '>' | '\\')).unwrap_or(rest.len());
+            let name = rest[..end].trim_end_matches('.');
+            (!name.is_empty()).then(|| std::ffi::OsString::from(name))
+        })
+        .collect()
+}
+
 fn sweep_attachments(root: &Path, mut referenced: HashSet<std::ffi::OsString>, cutoff: SystemTime) -> std::io::Result<()> {
     let attachments = root.join("attachments");
     if !fs::symlink_metadata(&attachments).is_ok_and(|m| m.is_dir()) {
@@ -710,6 +731,9 @@ fn sweep_attachments(root: &Path, mut referenced: HashSet<std::ffi::OsString>, c
                 };
                 if let Some(paths) = row.get("attachments").and_then(Value::as_array) {
                     referenced.extend(paths.iter().filter_map(Value::as_str).filter_map(|path| Path::new(path).file_name().map(ToOwned::to_owned)));
+                }
+                if let Some(text) = row.get("text").and_then(Value::as_str) {
+                    referenced.extend(attachment_names(text));
                 }
             }
         }
@@ -933,18 +957,22 @@ mod tests {
         let torn_ref = attachment();
         let unused = attachment();
         let recent = attachment();
-        for path in [&referenced, &damaged_ref, &torn_ref, &queued, &unused] {
+        let sent_text_ref = Store::save_attachment_as(&store.dir, b"sent note", "md").unwrap();
+        let queued_text_ref = Store::save_attachment_as(&store.dir, b"queued note", "txt").unwrap();
+        for path in [&referenced, &damaged_ref, &torn_ref, &queued, &unused, &sent_text_ref, &queued_text_ref] {
             fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(90_000)).unwrap();
         }
         let mut st = State::default();
         st.threads.push(serde_json::from_value(json!({
             "id": "queued", "name": "queued", "project": "p", "parent": null,
-            "title": "", "provider": "codex", "model": "default", "status": "Idle"
+            "title": "", "provider": "codex", "model": "default", "status": "Idle",
+            "queue": [format!("see @\"/Users/me/Application Support/leo-code/attachments/{}\"", queued_text_ref.file_name().unwrap().to_string_lossy())]
         })).unwrap());
         st.threads[0].queue_images = vec![vec![queued.to_string_lossy().into_owned()]];
         let mut item = Item::new(Kind::User, "image");
         item.attachments.push(referenced.to_string_lossy().into_owned());
-        store.save_items("unlisted", &[item]);
+        let text_item = Item::new(Kind::User, format!("check @\"{}\".", sent_text_ref.display()));
+        store.save_items("unlisted", &[item, text_item]);
         store.flush();
         let mut item = Item::new(Kind::User, "damaged reference");
         item.attachments.push(damaged_ref.to_string_lossy().into_owned());
@@ -957,7 +985,7 @@ mod tests {
         store.sweep_attachments(&st);
         store.flush();
         assert!(!unused.exists());
-        for path in [referenced, damaged_ref, torn_ref, queued, recent] {
+        for path in [referenced, damaged_ref, torn_ref, queued, recent, sent_text_ref, queued_text_ref] {
             assert!(path.exists());
         }
     }

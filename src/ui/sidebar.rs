@@ -230,7 +230,10 @@ impl App {
                 let lead = toggle_x(ui) - 8.0;
                 let (head, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), Sense::click_and_drag());
                 window_drag(ui, &resp);
+                let sidebar_shown = ui.ctx().animate_bool_responsive(egui::Id::new("sidebar").with("animation"), !self.sidebar_hidden);
+                let head_fade = ((sidebar_shown - 0.3) / 0.7).clamp(0.0, 1.0);
                 let mut head_ui = ui.new_child(egui::UiBuilder::new().max_rect(head).layout(Layout::left_to_right(Align::Center)));
+                head_ui.multiply_opacity(head_fade);
                 head_ui.add_space(lead);
                 head_ui.spacing_mut().item_spacing.x = 6.0;
                 // The toggle leads the row, right after the traffic lights, as in macOS sidebar apps.
@@ -704,7 +707,13 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if hovered && draft.is_none() {
                     let label = if t.archived { "Unarchive" } else { "Archive" };
-                    let button = ui.add_sized([20.0, 20.0], egui::Button::new(ico(icon::ARCHIVE).color(p().muted)).frame(false));
+                    // small() skips Button's interact_size.y (28pt) clamp that shifted the icon 4pt below center.
+                    let button = ui.add(
+                        egui::Button::new(ico(icon::ARCHIVE).color(p().muted))
+                            .frame(false)
+                            .small()
+                            .min_size(egui::vec2(20.0, 20.0)),
+                    );
                     button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
                     archive = button.on_hover_text(label).clicked();
                 }
