@@ -323,7 +323,7 @@ impl App {
                 }
                 let (live_agents, waiting_agents) = {
                     let st = self.core.lock();
-                    st.threads.iter().filter(|t| !t.archived && t.busy()).fold((0usize, 0usize), |(b, w), t| {
+                    st.threads.iter().filter(|t| !t.archived && !t.is_side_chat() && t.busy()).fold((0usize, 0usize), |(b, w), t| {
                         (b + 1, w + usize::from(t.status == Status::WaitingApproval))
                     })
                 };

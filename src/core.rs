@@ -67,6 +67,7 @@ fn cache_share(prev: Option<u64>, input: u64, cached: u64) -> (Option<u64>, Opti
 pub(crate) const STEER_DETAIL: &str = "steer";
 /// Marks a user item leo wrote itself (a nudge, goal iteration or check), drawn as a muted row.
 pub(crate) const AUTO_DETAIL: &str = "auto";
+const UNHEARD_DETAIL: &str = "unheard";
 /// Start of the notice an undo leaves; the last such notice carries the Redo button.
 pub(crate) const UNDONE: &str = "Files restored to before this message";
 const STILL_REMEMBERS: &str = " The agent still remembers later turns.";
@@ -1013,7 +1014,7 @@ impl Core {
         self.restore_thread_worktree(thread)?;
         let st = self.lock();
         let t = st.thread(thread).ok_or("The thread is gone")?;
-        if t.busy() || st.descendants(thread).iter().any(|id| st.thread(id).is_some_and(Thread::busy)) {
+        if st.family_ids(thread).iter().any(|id| st.thread(id).is_some_and(Thread::busy)) {
             return Err("Wait for the agent to finish".into());
         }
         let repo = &st.project(&t.project).ok_or("The project is gone")?.path;
@@ -1069,15 +1070,12 @@ impl Core {
         if matches!(brought, crate::git::Brought::Conflicts(_)) {
             return Ok((brought, None));
         }
-        let pids = {
-            let mut ids = self.lock().descendants(&loser);
-            ids.push(loser.clone());
-            self.agent_pids(&ids)
-        };
-        self.stop(&loser);
-        let stopped = self.wait_until(STOP_LIMIT, |st| {
-            st.descendants(&loser).iter().chain([&loser]).all(|id| !st.thread(id).is_some_and(Thread::busy))
-        });
+        let family = self.lock().family_ids(&loser);
+        let pids = self.agent_pids(&family);
+        for id in &family {
+            self.stop_only(id);
+        }
+        let stopped = self.wait_until(STOP_LIMIT, |st| st.family_ids(&loser).iter().all(|id| !st.thread(id).is_some_and(Thread::busy)));
         self.cancel(&loser);
         self.update(|st| {
             if let Some(t) = st.thread_mut(winner) {
@@ -1099,8 +1097,7 @@ impl Core {
             let st = self.lock();
             let t = st.thread(thread).ok_or("The thread is gone")?;
             let Some(path) = t.cwd.clone() else { return Ok(()) };
-            let mut own = st.descendants(thread);
-            own.push(thread.to_string());
+            let own = st.family_ids(thread);
             if st.threads.iter().any(|o| o.cwd.as_ref() == Some(&path) && !own.contains(&o.id) && (!o.archived || o.busy())) {
                 return Err("another thread is using it".into());
             }
@@ -1145,61 +1142,7 @@ impl Core {
 
     pub fn new_thread(&self, project: &str, provider: Provider, model: &str, parent: Option<&str>) -> String {
         self.update(|st| {
-            let depth = parent.and_then(|p| st.thread(p)).map(|p| p.depth + 1).unwrap_or(0);
-            let id = uuid::Uuid::new_v4().to_string();
-            let name = pick_name(st, project);
-            let walled = parent.and_then(|p| st.thread(p)).is_some_and(|p| p.walled);
-            st.threads.push(Thread {
-                id: id.clone(),
-                name,
-                project: project.to_string(),
-                parent: parent.map(str::to_string),
-                title: "New thread".into(),
-                provider,
-                model: model.to_string(),
-                effort: None,
-                cwd: None,
-                worktree_pending: false,
-                tier: None,
-                status: Status::Idle,
-                session: None,
-                depth,
-                final_text: None,
-                last_turn_stopped: false,
-                usage: Default::default(),
-                turn: 0,
-                archived: false,
-                queue: vec![],
-                queue_images: vec![],
-                pinned: false,
-                muted: false,
-                unread: false,
-                last_active: 0,
-                context_tokens: 0,
-                context_window: 0,
-                context: Default::default(),
-                touched_paths: vec![],
-                change_trees: Default::default(),
-                scout: false,
-                walled,
-                captain: None,
-                ask_push: false,
-                routed_note: None,
-                tried_providers: Vec::new(),
-                resume_at: None,
-                resume_text: None,
-                handoff: None,
-                inherited: None,
-                recall: None,
-                pair: None,
-                side_of: None,
-                harness: Default::default(),
-                helpers: Default::default(),
-                rev: 0,
-                items: vec![],
-                loaded: true,
-                touched: Some(std::time::Instant::now()),
-            });
+            let id = blank_thread(st, project, provider, model, parent).id.clone();
             self.store.save_meta(st);
             id
         })
@@ -1710,10 +1653,11 @@ impl Core {
         }
     }
 
-    /// Note files `thread` just edited and steer a notice to each running peer worker that already touched one.
+    /// Note files `thread` just edited and tell each peer that already touched one: steered into a running
+    /// turn, otherwise carried into the peer's next one.
     pub(crate) fn record_touched(self: &Arc<Self>, thread: &str, turn: u64, paths: &[String]) {
-        let (editor, notes, root, dupes) = self.update(|st| {
-            let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return ((String::new(), ""), vec![], String::new(), None) };
+        let (editor, notes, waiting, root, dupes) = self.update(|st| {
+            let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return ((String::new(), ""), vec![], vec![], String::new(), None) };
             let root = st.project(&t.project).map(|p| p.path.clone()).unwrap_or_default();
             let cwd = thread_dir(st, t);
             let mut new = vec![];
@@ -1731,7 +1675,7 @@ impl Core {
             t.touched_paths.extend(new.iter().cloned());
             let editor = st.thread(thread).unwrap();
             let notes = peer_targets(st, &mut self.peer_notes.lock().unwrap(), editor, &new, Instant::now());
-            let idle_side_notes = idle_side_collisions(st, &mut self.peer_notes.lock().unwrap(), editor, &new, Instant::now());
+            let waiting = idle_side_collisions(st, &mut self.peer_notes.lock().unwrap(), editor, &new, Instant::now());
             let editor_role = if editor.is_side_chat() {
                 "side chat"
             } else if editor.is_worker() {
@@ -1739,20 +1683,8 @@ impl Core {
             } else {
                 "source thread"
             };
-            let editor_name = editor.name.clone();
-            for (receiver, name, path) in idle_side_notes {
-                let text = format!("Note: {editor_name} ({editor_role}) just edited {path}. Re-read it before changing it.");
-                if let Some(r) = st.thread_mut_if(&receiver, |r| r.loaded) {
-                    r.items.push(Item::new(Kind::Notice, text));
-                    self.save_thread(r);
-                }
-                if let Some(e) = st.thread_mut(thread) {
-                    e.items.push(Item::new(Kind::Notice, format!("Told {name} that you edited {path}")));
-                }
-            }
-            let editor = st.thread(thread).unwrap();
             let dupes = (!editor.scout).then(|| (editor.provider, cwd, rels, editor.touched_paths.clone()));
-            ((editor.name.clone(), editor_role), notes, root, dupes)
+            ((editor.name.clone(), editor_role), notes, waiting, root, dupes)
         });
         crate::graph::touch(&root, paths);
         if let Some((provider, cwd, rels, touched)) = dupes {
@@ -1760,16 +1692,38 @@ impl Core {
             std::thread::spawn(move || core.nudge_dupes(&id, provider, turn, &cwd, &rels, &touched));
         }
         let (editor, editor_role) = editor;
+        let note = move |editor: &str, path: &str| {
+            format!("Note: {editor} ({editor_role}) just edited {path}. Re-read it before changing it; coordinate through your result, not by overwriting.")
+        };
+        for (receiver, name, path) in waiting {
+            self.leave_note(thread, &receiver, &name, &path, note(&editor, &path));
+        }
         for (receiver, name, provider, receiver_turn, path) in notes {
-            let (core, editor_id, editor) = (self.clone(), thread.to_string(), editor.clone());
+            let (core, editor_id, text) = (self.clone(), thread.to_string(), note(&editor, &path));
             std::thread::spawn(move || {
-                let text = format!("Note: {editor} ({editor_role}) just edited {path}. Re-read it before changing it; coordinate through your result, not by overwriting.");
                 if core.deliver(provider, &receiver, receiver_turn, &text).is_ok() {
-                    core.edit(&receiver, |t| t.items.push(Item::new(Kind::Notice, text)));
-                    core.edit(&editor_id, |t| t.items.push(Item::new(Kind::Notice, format!("Told {name} that you edited {path}"))));
+                    core.add_notice(&receiver, Item::new(Kind::Notice, text));
+                    core.add_notice(&editor_id, Item::new(Kind::Notice, format!("Told {name} that you edited {path}")));
+                } else {
+                    core.leave_note(&editor_id, &receiver, &name, &path, text);
                 }
             });
         }
+    }
+
+    fn add_notice(&self, thread: &str, notice: Item) {
+        self.ensure_loaded(thread);
+        self.edit(thread, |t| {
+            t.items.push(notice);
+            self.save_thread(t);
+        });
+    }
+
+    fn leave_note(&self, editor: &str, receiver: &str, name: &str, path: &str, text: String) {
+        let mut note = Item::new(Kind::Notice, text);
+        note.detail = UNHEARD_DETAIL.into();
+        self.add_notice(receiver, note);
+        self.add_notice(editor, Item::new(Kind::Notice, format!("{name} will hear on its next turn that you edited {path}")));
     }
 
     /// Steer one line when a function `thread` just added closely matches older code elsewhere: names and paths only.
@@ -1859,7 +1813,11 @@ impl Core {
             }
             let resend = (t.status == Status::Failed).then(|| unfinished_request(t)).flatten();
             let started = t.turn > 0 || !t.items.is_empty();
-            t.handoff = started.then(|| handoff(t, resend.as_ref().map(|(text, _)| text.as_str())));
+            t.handoff = if started {
+                Some(handoff(t, resend.as_ref().map(|(text, _)| text.as_str())))
+            } else {
+                t.inherited.as_deref().map(|carried| wrap_handoff(t.provider, carried))
+            };
             t.reset_context();
             t.context_window = 0;
             (t.resume_at, t.resume_text) = (None, None);
@@ -2359,7 +2317,7 @@ impl Core {
 
     /// A new top-level thread like `thread` (project, provider, model, effort, folder) whose handoff carries
     /// its conversation before item `upto`, or all of it; `setup` adjusts it before it is saved.
-    fn branch(&self, thread: &str, upto: Option<&str>, setup: impl FnOnce(&mut Thread)) -> Option<String> {
+    fn branch(&self, thread: &str, upto: Option<&str>, taken: impl FnOnce(&State) -> Option<String>, setup: impl FnOnce(&mut Thread)) -> Option<String> {
         self.ensure_loaded(thread);
         let (project, provider, model, effort, cwd, walled, carried) = {
             let st = self.lock();
@@ -2376,22 +2334,24 @@ impl Core {
             }
             (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), t.walled, handoff_body(&before, None))
         };
-        let id = self.new_thread(&project, provider, &model, None);
-        self.update(|st| {
-            if let Some(t) = st.thread_mut(&id) {
-                (t.effort, t.cwd, t.handoff) = (effort, cwd, Some(wrap_handoff(provider, &carried)));
-                (t.walled, t.last_active) = (walled, unix_now());
-                t.inherited = (!carried.is_empty()).then_some(carried);
-                setup(t);
+        Some(self.update(|st| {
+            if let Some(id) = taken(st) {
+                return id;
             }
+            let t = blank_thread(st, &project, provider, &model, None);
+            (t.effort, t.cwd, t.handoff) = (effort, cwd, Some(wrap_handoff(provider, &carried)));
+            (t.walled, t.last_active) = (walled, unix_now());
+            t.inherited = (!carried.is_empty()).then_some(carried);
+            setup(t);
+            let id = t.id.clone();
             self.store.save_meta(st);
-        });
-        Some(id)
+            id
+        }))
     }
 
     /// A new thread that continues from before person's message `item`, or from after a reply; returns its id.
     pub fn fork(&self, thread: &str, item: &str) -> Option<String> {
-        self.branch(thread, Some(item), |_| {})
+        self.branch(thread, Some(item), |_| None, |_| {})
     }
 
     pub fn rewind(&self, thread: &str, item: &str) -> Option<(String, Vec<String>)> {
@@ -2450,7 +2410,7 @@ impl Core {
     }
 
     fn side_thread(&self, thread: &str, question: &str) -> Option<String> {
-        self.branch(thread, None, |t| {
+        self.branch(thread, None, |_| None, |t| {
             t.scout = true;
             t.title = format!("btw: {}", title_from(question));
         })
@@ -2468,7 +2428,7 @@ impl Core {
             }
             (t.title.clone(), side_chat_defaults(&st.settings, t.walled))
         };
-        self.branch(source, None, |t| {
+        self.branch(source, None, |st| st.side_chat(source).map(|t| t.id.clone()), |t| {
             let carried = t.inherited.clone().unwrap_or_default();
             t.side_of = Some(source.to_string());
             t.scout = false;
@@ -2483,7 +2443,7 @@ impl Core {
     pub fn trash_side_chat(self: &Arc<Self>, source: &str) {
         let ids: Vec<String> = self.lock().side_chats(source).map(|t| t.id.clone()).collect();
         for id in ids {
-            self.delete_inner(&id, true);
+            self.delete_inner(&id, false);
         }
     }
 
@@ -2737,7 +2697,9 @@ impl Core {
     }
 
     fn project_tops(&self, project: &str) -> Vec<String> {
-        self.lock().threads.iter().filter(|t| t.project == project && t.parent.is_none() && !t.is_side_chat()).map(|t| t.id.clone()).collect()
+        let st = self.lock();
+        let orphan = |t: &Thread| t.side_of.as_deref().is_none_or(|source| st.thread(source).is_none());
+        st.threads.iter().filter(|t| t.project == project && t.parent.is_none() && orphan(t)).map(|t| t.id.clone()).collect()
     }
 
     /// Err naming every worktree of `tops` and their workers that has uncommitted changes or unmerged
@@ -2745,7 +2707,7 @@ impl Core {
     fn unlanded(&self, tops: &[String]) -> Result<(), String> {
         let worktrees: HashSet<(String, String, String)> = {
             let st = self.lock();
-            let ids: Vec<String> = tops.iter().flat_map(|t| st.descendants(t).into_iter().chain([t.clone()])).collect();
+            let ids: Vec<String> = tops.iter().flat_map(|t| st.family_ids(t)).collect();
             st.threads
                 .iter()
                 .filter(|t| ids.contains(&t.id))
@@ -2772,9 +2734,10 @@ impl Core {
     /// Archive or restore a thread together with its workers.
     pub fn set_archived(self: &Arc<Self>, thread: &str, archived: bool) {
         let sides = if archived {
-            self.lock().side_chats(thread).map(|t| t.id.clone()).collect::<Vec<_>>()
+            let st = self.lock();
+            st.family_ids(thread).into_iter().filter(|id| st.thread(id).is_some_and(Thread::is_side_chat)).collect()
         } else {
-            vec![]
+            Vec::new()
         };
         for side in sides {
             self.cancel(&side);
@@ -2794,10 +2757,6 @@ impl Core {
     pub fn delete(self: &Arc<Self>, thread: &str) -> Result<(), String> {
         let tops = [thread.to_string()];
         self.unlanded(&tops)?;
-        let sides: Vec<String> = self.lock().side_chats(thread).map(|t| t.id.clone()).collect();
-        for side in &sides {
-            self.cancel(side);
-        }
         self.cancel(thread);
         self.unlanded(&tops)?;
         self.delete_inner(thread, false);
@@ -2810,10 +2769,6 @@ impl Core {
     }
 
     fn delete_inner(self: &Arc<Self>, thread: &str, force: bool) {
-        let sides: Vec<String> = self.lock().side_chats(thread).map(|t| t.id.clone()).collect();
-        for side in &sides {
-            self.cancel(side);
-        }
         self.cancel(thread);
         let (worktrees, undo_refs) = self.update(|st| {
             let ids = st.family_ids(thread);
@@ -2871,15 +2826,16 @@ impl Core {
         }
     }
 
-    /// Stop a thread and all its descendants, marking them cancelled.
+    /// Stop a thread, its descendants and their side chats, marking them cancelled.
     pub fn cancel(self: &Arc<Self>, thread: &str) {
         let cancelled = self.update(|st| {
-            if let Some(t) = st.thread_mut_if(thread, |t| !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty()) {
-                t.harness.awaiting.clear();
-                t.harness.jobs.clear();
+            let ids = st.family_ids(thread);
+            for id in &ids {
+                if let Some(t) = st.thread_mut_if(id, |t| !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty()) {
+                    t.harness.awaiting.clear();
+                    t.harness.jobs.clear();
+                }
             }
-            let mut ids = st.descendants(thread);
-            ids.push(thread.to_string());
             let cancelled: Vec<_> = ids
                 .into_iter()
                 .filter_map(|id| {
@@ -3135,6 +3091,65 @@ fn take_dupe_note(seen: &mut (u64, usize, HashSet<String>), turn: u64, symbol: &
     true
 }
 
+fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model: &str, parent: Option<&str>) -> &'a mut Thread {
+    let depth = parent.and_then(|p| st.thread(p)).map(|p| p.depth + 1).unwrap_or(0);
+    let id = uuid::Uuid::new_v4().to_string();
+    let name = pick_name(st, project);
+    let walled = parent.and_then(|p| st.thread(p)).is_some_and(|p| p.walled);
+    st.threads.push(Thread {
+        id,
+        name,
+        project: project.to_string(),
+        parent: parent.map(str::to_string),
+        title: "New thread".into(),
+        provider,
+        model: model.to_string(),
+        effort: None,
+        cwd: None,
+        worktree_pending: false,
+        tier: None,
+        status: Status::Idle,
+        session: None,
+        depth,
+        final_text: None,
+        last_turn_stopped: false,
+        usage: Default::default(),
+        turn: 0,
+        archived: false,
+        queue: vec![],
+        queue_images: vec![],
+        pinned: false,
+        muted: false,
+        unread: false,
+        last_active: 0,
+        context_tokens: 0,
+        context_window: 0,
+        context: Default::default(),
+        touched_paths: vec![],
+        change_trees: Default::default(),
+        scout: false,
+        walled,
+        captain: None,
+        ask_push: false,
+        routed_note: None,
+        tried_providers: Vec::new(),
+        resume_at: None,
+        resume_text: None,
+        handoff: None,
+        inherited: None,
+        recall: None,
+        pair: None,
+        side_of: None,
+        harness: Default::default(),
+        helpers: Default::default(),
+        rev: 0,
+        items: vec![],
+        loaded: true,
+        touched: Some(std::time::Instant::now()),
+    });
+    st.threads.last_mut().expect("just pushed")
+}
+
 fn side_chat_defaults(settings: &Settings, walled: bool) -> (Provider, String, String) {
     let preferred = settings.provider();
     let provider = if walled && preferred == Provider::Agy {
@@ -3178,7 +3193,7 @@ fn idle_side_collisions(
     peers.extend(st.side_chats(&editor.id));
     let mut out = vec![];
     for path in new.iter().filter(|p| !p.starts_with(".leo/worktrees")) {
-        for r in peers.iter().copied().filter(|r| r.id != editor.id && r.status != Status::Running && r.loaded && r.cwd == editor.cwd && r.touched_paths.contains(path)) {
+        for r in peers.iter().copied().filter(|r| r.id != editor.id && r.status != Status::Running && r.cwd == editor.cwd && r.touched_paths.contains(path)) {
             let key = (r.id.clone(), path.clone());
             if sent.contains_key(&key) {
                 continue;
@@ -3282,10 +3297,19 @@ fn turn_prompt(t: &Thread, text: &str) -> String {
         Some(recall) if !text.starts_with('/') && !replied(t) => format!("{prompt}\n\n{recall}"),
         _ => prompt,
     };
+    let notes = if text.starts_with('/') { String::new() } else { unheard_notes(t) };
+    let prompt = if notes.is_empty() { prompt } else { format!("{prompt}\n\n{notes}") };
     match &t.captain {
         Some(c) if t.session.is_none() && !text.starts_with('/') => format!("{prompt}\n\n{}", captain_brief(c, t.project.is_empty())),
         _ => prompt,
     }
+}
+
+fn unheard_notes(t: &Thread) -> String {
+    let asked = |i: &&Item| i.kind == Kind::User && i.detail != STEER_DETAIL && !i.text.starts_with('/');
+    let since = t.items.iter().enumerate().rev().filter(|(_, i)| asked(i)).nth(1).map_or(0, |(at, _)| at);
+    let notes = t.items[since..].iter().filter(|i| i.kind == Kind::Notice && i.detail == UNHEARD_DETAIL);
+    notes.map(|i| i.text.as_str()).collect::<Vec<_>>().join("\n")
 }
 
 fn apply_captain(st: &mut State, thread: &str, captain: Captain) {
@@ -6631,5 +6655,137 @@ pub(crate) mod tests {
         let side = st.thread("side").unwrap();
         assert_eq!(peer_targets(&st, &mut HashMap::new(), side, &["src/lib.rs".into()], t0).into_iter().map(|n| n.0).collect::<Vec<_>>(), ["source"]);
         assert_eq!(idle_side_collisions(&st, &mut HashMap::new(), source, &["src/main.rs".into()], t0).into_iter().map(|n| n.0).collect::<Vec<_>>(), ["idle-side"]);
+    }
+
+    #[test]
+    fn side_chats_of_workers_follow_the_lead_when_cancelled_archived_and_deleted() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&lead));
+        let side = core.open_side_chat(&worker).unwrap();
+        let run = || core.edit(&side, |t| (t.status, t.turn) = (Status::Running, 1));
+        let status = || core.lock().thread(&side).map(|t| (t.status, t.archived));
+
+        run();
+        assert_eq!(core.bring_worktree(&lead).err().as_deref(), Some("Wait for the agent to finish"));
+        core.cancel(&lead);
+        assert_eq!(status(), Some((Status::Cancelled, false)));
+
+        run();
+        core.set_archived(&lead, true);
+        assert_eq!(status(), Some((Status::Cancelled, true)));
+
+        run();
+        core.delete_anyway(&lead);
+        assert_eq!(status(), None);
+    }
+
+    #[test]
+    fn a_side_chat_workers_unlanded_work_blocks_delete_and_survives_trash() {
+        let dir = TestDir::new();
+        let (core, lead, _, _) = isolated_worker(&dir);
+        let repo = dir.0.join("repo");
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let side = core.open_side_chat(&lead).unwrap();
+        let helper = core.new_thread(&project, Provider::Claude, "default", Some(&side));
+        let (path, _) = crate::git::add_worktree(repo.to_str().unwrap(), "owl-1", "leo/").unwrap();
+        core.edit(&helper, |t| t.cwd = Some(path.clone()));
+        std::fs::write(Path::new(&path).join("work"), "unsaved").unwrap();
+
+        assert!(core.delete(&lead).is_err());
+        assert!(core.lock().thread(&helper).is_some());
+        core.trash_side_chat(&lead);
+        assert!(core.lock().thread(&helper).is_none());
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(std::fs::read_to_string(Path::new(&path).join("work")).unwrap(), "unsaved");
+    }
+
+    #[test]
+    fn keeping_an_attempt_stops_the_losers_side_chat_before_its_folder_goes() {
+        let dir = TestDir::new();
+        let (core, _, [winner, loser], [_, other]) = two_attempts(&dir);
+        let side = core.open_side_chat(&loser).unwrap();
+        core.edit(&side, |t| (t.status, t.turn) = (Status::Running, 1));
+        let provider = {
+            let (core, side) = (core.clone(), side.clone());
+            std::thread::spawn(move || {
+                if core.wait_until(Duration::from_secs(20), |st| st.thread(&side).is_some_and(|t| t.status == Status::Stopping)) {
+                    core.turn_done(&side, None);
+                }
+            })
+        };
+        assert_eq!(core.keep(&winner), Ok((crate::git::Brought::Files(1), None)));
+        provider.join().unwrap();
+        assert!(!Path::new(&other).exists());
+        let st = core.lock();
+        let side = st.thread(&side).unwrap();
+        assert!(side.archived && !side.busy());
+    }
+
+    #[test]
+    fn an_orphaned_side_chat_is_still_cleaned_up_with_its_project() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let side = core.open_side_chat(&id).unwrap();
+        assert_eq!(core.project_tops(&project), std::slice::from_ref(&id));
+        core.edit(&side, |t| t.side_of = Some("gone".into()));
+        assert!(core.project_tops(&project).contains(&side));
+    }
+
+    #[test]
+    fn opening_a_side_chat_twice_at_once_makes_one() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let opened: Vec<_> = (0..8).map(|_| {
+            let (core, id) = (core.clone(), id.clone());
+            std::thread::spawn(move || core.open_side_chat(&id).unwrap())
+        }).collect();
+        let ids: HashSet<String> = opened.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(core.lock().side_chats(&id).count(), 1);
+    }
+
+    #[test]
+    fn a_side_chat_keeps_its_context_when_the_model_changes_before_the_first_message() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.codex.enabled = true);
+        core.edit(&id, |t| t.items.push(Item::new(Kind::User, "fix the parser")));
+        let side = core.open_side_chat(&id).unwrap();
+        let other = if core.lock().thread(&side).unwrap().provider == Provider::Codex { Provider::Claude } else { Provider::Codex };
+        assert!(core.set_model(&side, other, "default", None));
+        assert!(core.lock().thread(&side).unwrap().handoff.as_deref().unwrap().contains("fix the parser"));
+    }
+
+    #[test]
+    fn an_edit_collision_that_cannot_be_delivered_reaches_the_next_turn_once() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.agy.enabled = true);
+        let side = core.open_side_chat(&id).unwrap();
+        core.edit(&side, |t| {
+            (t.provider, t.status, t.turn) = (Provider::Agy, Status::Running, 1);
+            t.touched_paths = vec!["a.rs".into()];
+        });
+        core.edit(&id, |t| (t.status, t.turn) = (Status::Running, 1));
+        core.record_touched(&id, 1, &["a.rs".into()]);
+        let notices = |thread: &str| core.lock().thread(thread).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.clone()).collect::<Vec<_>>();
+        for _ in 0..200 {
+            if !notices(&id).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(notices(&id)[0].contains("will hear on its next turn"), "{:?}", notices(&id));
+        assert!(!notices(&id).iter().any(|n| n.starts_with("Told ")));
+
+        let next = |text: &str| {
+            core.edit(&side, |t| t.status = Status::Idle);
+            core.prepare_send(&side, text, vec![]).unwrap().2
+        };
+        assert!(next("carry on").contains("just edited a.rs"));
+        assert!(!next("and again").contains("just edited a.rs"));
     }
 }

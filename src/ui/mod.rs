@@ -466,9 +466,27 @@ impl App {
         self.show_settings = false;
         self.project = Some(project);
         self.clear_unread(&thread);
-        self.thread = Some(thread);
+        let source = self.core.lock().thread(&thread).and_then(|t| t.side_of.clone());
         self.composing = false;
-        self.focus_composer = true;
+        self.focus_composer = source.is_none();
+        if let Some(source) = source {
+            self.clear_unread(&source);
+            self.thread = Some(source);
+            self.editor.tab = changes::RightTab::SideChat;
+            self.set_panel(true);
+            self.side_focus_composer = true;
+        } else {
+            self.thread = Some(thread);
+        }
+    }
+
+    fn side_chat_on_screen(&self) -> Option<String> {
+        let source = self.thread.as_deref().filter(|_| self.panel_showing() && self.editor.tab == changes::RightTab::SideChat)?;
+        self.core.lock().side_chat(source).map(|t| t.id.clone())
+    }
+
+    fn on_screen(&self, id: &str, side: Option<&str>) -> bool {
+        self.thread_view_visible() && (self.thread.as_deref() == Some(id) || side == Some(id))
     }
 
     fn clear_unread(&self, thread: &str) {
@@ -1008,11 +1026,12 @@ impl App {
     /// Select the next thread (sidebar order, wrapping) that is waiting for an approval.
     fn jump_waiting(&mut self) {
         fn walk<'a>(st: &'a State, id: &str, out: &mut Vec<&'a Thread>) {
-            for c in st.threads.iter().filter(|c| c.parent.as_deref() == Some(id)) {
+            for c in st.threads.iter().filter(|c| c.parent.as_deref() == Some(id) || c.side_of.as_deref() == Some(id)) {
                 out.push(c);
                 walk(st, &c.id, out);
             }
         }
+        let at = self.side_chat_on_screen().or_else(|| self.thread.clone());
         let hit = {
             let st = self.core.lock();
             let mut order = vec![];
@@ -1023,7 +1042,7 @@ impl App {
                 }
             }
             let n = order.len();
-            let start = order.iter().position(|t| Some(&t.id) == self.thread.as_ref()).map_or(0, |i| i + 1);
+            let start = order.iter().position(|t| Some(&t.id) == at.as_ref()).map_or(0, |i| i + 1);
             (0..n).map(|k| order[(start + k) % n]).find(|t| t.status == Status::WaitingApproval).map(|t| (t.project.clone(), t.id.clone()))
         };
         if let Some((project, id)) = hit {
@@ -1539,20 +1558,21 @@ impl App {
             (busy, waiting, stopping, names, st.settings.clone(), pending, sig)
         };
         let (notify_enabled, keep_awake) = (settings.notify, settings.keep_awake);
+        let side = self.side_chat_on_screen();
         for (id, (_, title, status, stopped, _)) in &names {
             if *status != Status::Idle || !self.seen_busy.contains(id) || busy.contains(id) {
                 continue;
             }
             if *stopped || self.seen_stopping.contains(id) {
                 self.toast(format!("Stopped “{title}”"));
-            } else if !self.thread_view_visible() || self.thread.as_ref() != Some(id) {
+            } else if !self.on_screen(id, side.as_deref()) {
                 self.toast_with_action(format!("“{title}” finished"), "Open", ToastAction::OpenThread(id.clone())).tone = if *status == Status::Failed { Tone::Bad } else { Tone::Good };
             }
         }
         if focused && !self.first_frame {
             let asks: Vec<_> = waiting
                 .difference(&self.seen_waiting)
-                .filter(|id| !self.thread_view_visible() || self.thread.as_ref() != Some(*id))
+                .filter(|id| !self.on_screen(id, side.as_deref()))
                 .filter_map(|id| names.get(id).map(|(_, title, ..)| (id.clone(), title.clone())))
                 .collect();
             for (id, title) in asks {

@@ -386,7 +386,7 @@ impl App {
     fn empty_state(&self, ui: &mut Ui) {
         let home_line = (self.thread.is_none() && !self.composing).then(|| {
             let st = self.core.lock();
-            let busy = st.threads.iter().filter(|t| !t.archived && t.busy());
+            let busy = st.threads.iter().filter(|t| !t.archived && !t.is_side_chat() && t.busy());
             let (running, needs) = busy.fold((0, 0), |(r, n), t| (r + 1, n + usize::from(t.status == Status::WaitingApproval)));
             home_summary(running, needs)
         });
@@ -1023,7 +1023,9 @@ impl App {
                         self.thread = Some(id);
                         self.sync_draft();
                     }
-                    if quote {
+                    if quote && self.in_side_chat {
+                        self.quote_in_side_chat(ui.ctx(), &item.text);
+                    } else if quote {
                         self.quote(ui.ctx(), &item.text);
                     }
                     if !item.text.lines().any(|line| line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~")) {
@@ -1139,18 +1141,14 @@ impl App {
                 (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos(), had_copy)
             });
             if pressed {
-                self.selection_press = interact_pos.filter(|pos| msg_rects.iter().any(|r| r.contains(*pos)));
+                let own = |pos: &egui::Pos2| ui.ctx().layer_id_at(*pos).is_none_or(|layer| layer == ui.layer_id());
+                self.selection_press = interact_pos.filter(|pos| own(pos) && msg_rects.iter().any(|r| r.contains(*pos)));
             }
             if released
                 && let Some(press_pos) = self.selection_press.take()
                 && !had_copy
                 && selection::has_selection(ui.ctx())
             {
-                ui.memory_mut(|m| {
-                    if let Some(id) = m.focused() {
-                        m.surrender_focus(id);
-                    }
-                });
                 let release_pos = interact_pos.unwrap_or(press_pos);
                 let anchor = egui::Rect::from_two_pos(press_pos, release_pos);
                 let scroll = ui.data(|d| d.get_temp::<egui::Vec2>(egui::Id::new(("transcript-scroll-offset", &t.id)))).unwrap_or_default();
@@ -2883,8 +2881,44 @@ mod tests {
         assert!(app.hot.contains_key("selection-cite"));
         assert!(app.hot.contains_key("selection-side-chat"));
 
-        app.dismiss_selection_bar(&ctx);
-        assert!(app.selection_bar.is_none());
+        let mut run = |events| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let t = app.core.lock().thread(&id).unwrap().clone();
+                egui::CentralPanel::default().show(ui, |ui| app.transcript(ui, &t));
+                app.selection_bar_ui(&ctx);
+            })
+        };
+        run(vec![]);
+        let cite = app.hot["selection-cite"].center();
+        let mut run = |events| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let t = app.core.lock().thread(&id).unwrap().clone();
+                egui::CentralPanel::default().show(ui, |ui| app.transcript(ui, &t));
+                app.selection_bar_ui(&ctx);
+            })
+        };
+        run(vec![egui::Event::PointerMoved(cite), btn(cite, true)]);
+        run(vec![btn(cite, false)]);
+        run(vec![]);
+        run(vec![]);
+        assert!(app.selection_bar.is_none(), "the bar's own button must not arm another probe");
+        assert!(app.draft.starts_with(egui_phosphor::regular::QUOTES));
+
+        let mut run = |events| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let t = app.core.lock().thread(&id).unwrap().clone();
+                egui::CentralPanel::default().show(ui, |ui| app.transcript(ui, &t));
+                app.selection_bar_ui(&ctx);
+            })
+        };
+        run(vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "ni".into(), active_range_chars: None })]);
+        run(vec![egui::Event::PointerMoved(start), btn(start, true)]);
+        run(vec![egui::Event::PointerMoved(end)]);
+        run(vec![btn(end, false)]);
+        run(vec![]);
+        run(vec![]);
+        run(vec![egui::Event::Ime(egui::ImeEvent::Commit("ni".into()))]);
+        assert!(app.selection_bar.is_none(), "no probe while an input method is composing");
 
         let captain = app.core.new_captain("", Provider::Claude, "default", None, Captain { name: "Chief".into(), ..Default::default() });
         app.core.edit(&captain, |t| t.items.push(Item::new(Kind::Assistant, "Captain note text")));
@@ -3091,5 +3125,73 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!((&*hits[0].a.0, &*hits[0].b.0), ("busy", "recent"));
         assert_eq!(hits[0].paths, ["a.rs"]);
+    }
+
+    #[test]
+    fn side_chat_takes_pastes_and_stays_behind_its_source() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = Core::new(store, || {});
+        core.update(|st| st.settings.claude.enabled = false);
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let source = core.new_thread(&project, Provider::Claude, "default", None);
+        let side = core.open_side_chat(&source).unwrap();
+        let mut app = App::new(core.clone(), lock, Default::default());
+
+        app.open_thread(project.clone(), side.clone());
+        assert_eq!(app.thread.as_deref(), Some(source.as_str()), "a side chat never opens as a thread of its own");
+        assert!(app.editor.tab == changes::RightTab::SideChat && app.show_changes);
+        assert_eq!(app.side_chat_on_screen().as_deref(), Some(side.as_str()));
+        assert!(app.on_screen(&side, Some(&side)));
+        app.editor.tab = changes::RightTab::Changes;
+        assert!(app.side_chat_on_screen().is_none());
+
+        core.edit(&side, |t| (t.status, t.turn) = (Status::WaitingApproval, 1));
+        app.jump_waiting();
+        assert_eq!(app.thread.as_deref(), Some(source.as_str()));
+        assert!(app.editor.tab == changes::RightTab::SideChat);
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.sync_draft();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 700.0));
+        app.side_focus_composer = true;
+        app.focus_composer = false;
+        let run = |app: &mut App| {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                egui::Panel::right("side").exact_size(420.0).show(ui, |ui| app.side_chat_content(ui));
+                egui::CentralPanel::default().show(ui, |ui| app.composer(ui, None, false));
+            });
+        };
+        core.edit(&side, |t| t.status = Status::Idle);
+        run(&mut app);
+        run(&mut app);
+        let owner = format!("side:{source}");
+        assert_eq!(ctx.data(|d| d.get_temp::<String>(composer::draft_id())), Some(owner.clone()), "paste goes where the cursor is");
+        composer::paste_file(owner, dir.0.join("notes.txt"));
+        run(&mut app);
+        assert!(app.side_draft.contains("@notes.txt"), "{}", app.side_draft);
+    }
+
+    #[test]
+    fn a_walled_side_chat_refuses_a_model_it_cannot_run_and_keeps_the_draft() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = Core::new(store, || {});
+        core.update(|st| (st.settings.claude.enabled, st.settings.agy.enabled) = (false, true));
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let source = core.new_thread(&project, Provider::Claude, "default", None);
+        core.edit(&source, |t| t.walled = true);
+        let side = core.open_side_chat(&source).unwrap();
+        let mut app = App::new(core.clone(), lock, Default::default());
+        app.open_thread(project, source);
+        app.sync_draft();
+        app.side_draft = "look at this".into();
+        app.side_choice = Some((Provider::Agy, "gemini-helium".into(), "high".into()));
+        app.side_chat_send();
+        assert_eq!(app.side_draft, "look at this");
+        assert!(core.lock().thread(&side).unwrap().items.iter().all(|i| i.kind != Kind::User));
     }
 }

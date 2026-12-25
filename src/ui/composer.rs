@@ -40,7 +40,7 @@ pub(super) fn paste_chip(text: &str, taken: &HashMap<String, String>) -> String 
 }
 
 pub(super) fn cite_chip(text: &str, taken: &HashMap<String, String>) -> String {
-    let first = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    let first = unmarked(text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default());
     let multi = text.lines().filter(|line| !line.trim().is_empty()).count() > 1;
     let mut chars = first.chars();
     let head: String = chars.by_ref().take(48).collect();
@@ -56,6 +56,24 @@ pub(super) fn cite_chip(text: &str, taken: &HashMap<String, String>) -> String {
         })
         .find(|chip| !taken.contains_key(chip))
         .unwrap_or_default()
+}
+
+fn unmarked(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut code = false;
+    let kept = chars.iter().enumerate().filter(|&(i, &c)| {
+        if c == '`' {
+            code = !code;
+            return false;
+        }
+        if code || !matches!(c, '*' | '_') {
+            return true;
+        }
+        let before = i.checked_sub(1).map_or(' ', |j| chars[j]);
+        let after = chars.get(i + 1).copied().unwrap_or(' ');
+        before.is_alphanumeric() && after.is_alphanumeric() || before.is_whitespace() && after.is_whitespace()
+    });
+    kept.map(|(_, c)| *c).collect()
 }
 
 pub(super) fn insert_cite(draft: &mut String, pastes: &mut HashMap<String, String>, text: &str) -> Option<String> {
@@ -76,14 +94,9 @@ fn chip_at<'a>(text: &str, at: usize, pastes: &'a HashMap<String, String>) -> Op
     if rest.starts_with(icon::QUOTES) {
         let mut best: Option<(usize, &'a str)> = None;
         for (key, value) in pastes {
-            if key.starts_with(icon::QUOTES) && rest.starts_with(key.as_str()) {
-                let end = key.len();
-                let boundary = rest[end..].is_empty()
-                    || rest[end..].starts_with('\n')
-                    || rest[end..].starts_with(' ');
-                if boundary && best.is_none_or(|(len, _)| end > len) {
-                    best = Some((end, value.as_str()));
-                }
+            let end = key.len();
+            if key.starts_with(icon::QUOTES) && rest.starts_with(key.as_str()) && best.is_none_or(|(len, _)| end > len) {
+                best = Some((end, value.as_str()));
             }
         }
         return best;
@@ -132,6 +145,11 @@ pub(super) fn cursor_to_end(ctx: &egui::Context, edit_id: egui::Id, text: &str) 
 
 /// Files pasted with Cmd+V, attached on the composer's next frame.
 static PASTED: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+
+pub(super) fn take_pasted(owner: &str) -> Vec<PathBuf> {
+    let mut pasted = PASTED.lock().unwrap_or_else(|e| e.into_inner());
+    pasted.extract_if(.., |(to, _)| to == owner).map(|(_, path)| path).collect()
+}
 
 pub(super) fn paste_file(owner: String, path: PathBuf) {
     if is_image(&path) {
@@ -463,9 +481,7 @@ impl App {
     }
 
     fn pasted(&mut self, ui: &Ui, t: Option<&Thread>, edit_id: egui::Id) {
-        let files = PASTED.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |(owner, _)| {
-            Some(owner.as_str()) == self.draft_key()
-        }).map(|(_, path)| path).collect::<Vec<_>>();
+        let files = self.draft_key().map(take_pasted).unwrap_or_default();
         if !files.is_empty() {
             self.attach(ui.ctx(), t, edit_id, files);
         }
@@ -672,7 +688,6 @@ impl App {
                 edit_id = draft_id();
                 if let Some(owner) = self.draft_key() {
                     edit_id = draft_id().with(owner);
-                    ui.data_mut(|d| d.insert_temp(draft_id(), owner.to_owned()));
                 }
                 // Ordinary typing can return to an unfocused draft without taking Escape from the app.
                 let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
@@ -686,6 +701,9 @@ impl App {
                     self.focus_composer = false;
                 }
                 let focused = ui.memory(|m| m.has_focus(edit_id));
+                if focused && let Some(owner) = self.draft_key() {
+                    ui.data_mut(|d| d.insert_temp(draft_id(), owner.to_owned()));
+                }
                 let had_text_escape = self.escape_text_edit == Some(edit_id);
                 let (root, provider) = self.menu_scope(t);
                 if let Some(m) = (focused || had_text_escape).then(|| self.menu(ui, &root, provider, edit_id)).flatten() {
@@ -1105,13 +1123,14 @@ impl App {
         swap(self, choice);
     }
 
-    pub(super) fn apply_choice(&self, t: &Thread, choice: &Choice) {
+    pub(super) fn apply_choice(&self, t: &Thread, choice: &Choice) -> bool {
         let shown = shown_choice(t);
-        if *choice != shown {
-            // An untouched effort stays the provider's default rather than becoming the "high" shown for it.
-            let keep = t.effort.is_none() && choice.2 == shown.2;
-            self.core.set_model(&t.id, choice.0, &choice.1, (!keep).then_some(choice.2.as_str()));
+        if *choice == shown {
+            return true;
         }
+        // An untouched effort stays the provider's default rather than becoming the "high" shown for it.
+        let keep = t.effort.is_none() && choice.2 == shown.2;
+        self.core.set_model(&t.id, choice.0, &choice.1, (!keep).then_some(choice.2.as_str()))
     }
 
     fn default_second(&self) -> (Provider, String, String) {
@@ -1628,5 +1647,16 @@ mod tests {
         let st = app.core.lock();
         assert_eq!(st.thread(&id).unwrap().items.last().unwrap().detail, "- Which db?: postgres\n- Which extras?: sqlite, postgres");
         assert_eq!(app.draft, "half typed");
+    }
+
+    #[test]
+    fn a_citation_survives_punctuation_and_its_preview_drops_markdown_marks() {
+        let (mut draft, mut pastes) = (String::new(), HashMap::new());
+        let quoted = "Run `cargo test` in **src/side_chat.rs**, then *stop*.";
+        let chip = insert_cite(&mut draft, &mut pastes, quoted).unwrap();
+        assert_eq!(chip, format!("{} Run cargo test in src/side_chat.rs, then stop.", icon::QUOTES));
+        let sent = expand_pastes(&format!("{chip}, why?"), &pastes);
+        assert!(sent.contains(quoted) && !sent.contains(icon::QUOTES), "{sent}");
+        assert_eq!(unmarked("2 * 3 and a_b and `__init__`"), "2 * 3 and a_b and __init__");
     }
 }

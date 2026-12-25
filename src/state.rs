@@ -1209,6 +1209,9 @@ impl State {
     pub fn side_chat(&self, source: &str) -> Option<&Thread> {
         self.threads.iter().find(|t| t.side_of.as_deref() == Some(source))
     }
+    pub fn in_side_chat(&self, t: &Thread) -> bool {
+        std::iter::successors(Some(t), |t| self.thread(t.parent.as_deref()?)).any(Thread::is_side_chat)
+    }
     pub fn family_ids(&self, thread: &str) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();

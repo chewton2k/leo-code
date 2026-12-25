@@ -783,7 +783,7 @@ fn resolve_attachments(core: &Core, remote: &Remote, body: &Value) -> Result<(Ve
 }
 
 fn shown(state: &State, t: &Thread) -> bool {
-    !t.archived && state.place(t).is_some_and(|(_, closed)| !closed)
+    !t.archived && !state.in_side_chat(t) && state.place(t).is_some_and(|(_, closed)| !closed)
 }
 
 fn visible<'a>(state: &'a State, id: &str) -> Option<&'a Thread> {
@@ -1286,6 +1286,19 @@ mod tests {
     use super::*;
     use crate::core::tests::{TestDir, thread};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn side_chats_and_their_workers_stay_on_the_desktop() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let side = core.open_side_chat(&id).unwrap();
+        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&side));
+        let state = core.lock();
+        assert!(visible(&state, &id).is_some());
+        assert!(visible(&state, &side).is_none());
+        assert!(visible(&state, &worker).is_none());
+    }
 
     struct Running {
         core: Arc<Core>,

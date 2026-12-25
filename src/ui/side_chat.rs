@@ -48,11 +48,16 @@ impl App {
             return;
         }
         self.sync_side_draft();
-        composer::insert_cite(&mut self.side_draft, &mut self.side_pastes, text);
         self.editor.tab = changes::RightTab::SideChat;
         self.set_panel(true);
-        self.side_focus_composer = true;
         self.side_opened_at = Some(Instant::now());
+        self.quote_in_side_chat(ctx, text);
+    }
+
+    pub(super) fn quote_in_side_chat(&mut self, ctx: &egui::Context, text: &str) {
+        let Some(source) = self.thread.clone() else { return };
+        composer::insert_cite(&mut self.side_draft, &mut self.side_pastes, text);
+        self.side_focus_composer = true;
         composer::cursor_to_end(ctx, side_edit_id(&source), &self.side_draft);
         ctx.request_repaint();
     }
@@ -94,8 +99,11 @@ impl App {
         };
         if let Some(choice) = self.side_choice.take() {
             let st_thread = self.core.lock().thread(&side_id).map(|t| t.list_entry());
-            if let Some(t) = st_thread {
-                self.apply_choice(&t, &choice);
+            if let Some(t) = st_thread
+                && !self.apply_choice(&t, &choice)
+            {
+                self.toast_as(Tone::Warn, "That model cannot be used here. Pick another, then send.");
+                return;
             }
         }
         let enabled = {
@@ -407,6 +415,10 @@ impl App {
                 let cmd_enter_sends = focused
                     && ui.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Enter)));
 
+                let files = composer::take_pasted(&owner);
+                if !files.is_empty() {
+                    self.attach_to_side(ui.ctx(), &owner, &root, edit_id, files);
+                }
                 self.draft_images_for(ui, &owner, edit_id);
 
                 if focused {
@@ -430,8 +442,8 @@ impl App {
                 };
                 let edit = egui::TextEdit::multiline(&mut self.side_draft)
                     .id(edit_id)
-                    .hint_text(RichText::new("Ask a follow-up…").font(writing(14.5)).color(p().faint))
-                    .font(writing(14.5))
+                    .hint_text(RichText::new("Ask a follow-up…").font(writing(15.0)).color(p().faint))
+                    .font(writing(15.0))
                     .layouter(&mut layouter)
                     .desired_rows(2)
                     .frame(egui::Frame::NONE)
@@ -446,7 +458,7 @@ impl App {
                 let narrow = ui.available_width() < 260.0;
                 if narrow {
                     ui.horizontal(|ui| {
-                        ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut choice));
+                        ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut choice, true));
                     });
                 }
                 ui.horizontal(|ui| {
@@ -463,7 +475,7 @@ impl App {
                         ui.ctx().request_repaint();
                     }
                     if !narrow {
-                        ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut choice));
+                        ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut choice, true));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;

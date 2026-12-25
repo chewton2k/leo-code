@@ -88,11 +88,13 @@ impl App {
 
     pub(super) fn draw_toasts(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
-        let current = self.thread.as_ref().filter(|_| self.thread_view_visible());
-        self.toasts.retain(|toast| {
+        let side = self.side_chat_on_screen();
+        let mut toasts = std::mem::take(&mut self.toasts);
+        toasts.retain(|toast| {
             toast.expires() > now
-                && !matches!(&toast.action, Some((_, ToastAction::OpenThread(id))) if current == Some(id))
+                && !matches!(&toast.action, Some((_, ToastAction::OpenThread(id))) if self.on_screen(id, side.as_deref()))
         });
+        self.toasts = toasts;
         if self.toasts.is_empty() {
             return;
         }

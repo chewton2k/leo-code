@@ -12,6 +12,7 @@ struct SelectionCapture {
     pending: Option<Probe>,
     active: Option<Probe>,
     capturing: bool,
+    composing: bool,
     captured: Option<(Probe, String)>,
 }
 
@@ -20,10 +21,17 @@ impl egui::Plugin for SelectionCapture {
         "SelectionCapture"
     }
 
-    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+    fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         self.capturing = false;
+        for event in &input.events {
+            match event {
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => self.composing = !text.is_empty(),
+                egui::Event::Ime(egui::ImeEvent::Commit(_)) => self.composing = false,
+                _ => {}
+            }
+        }
         let Some(req) = self.pending.take() else { return };
-        if input.events.iter().any(|e| matches!(e, egui::Event::Copy | egui::Event::Cut)) {
+        if ctx.memory(|m| m.focused()).is_some() || input.events.iter().any(|e| matches!(e, egui::Event::Copy | egui::Event::Cut)) {
             return;
         }
         self.capturing = true;
@@ -45,7 +53,8 @@ impl egui::Plugin for SelectionCapture {
             }
             _ => true,
         });
-        if let Some(text) = found.filter(|t| !t.trim().is_empty()) {
+        let typing = ctx.memory(|m| m.focused()).is_some();
+        if let Some(text) = found.filter(|t| !typing && !t.trim().is_empty()) {
             self.captured = Some((req, text));
             ctx.request_repaint();
         }
@@ -65,10 +74,17 @@ pub(super) fn clear_selection(ctx: &egui::Context) {
 }
 
 pub(super) fn arm(ctx: &egui::Context, probe: Probe) {
-    if let Some(plugin) = ctx.plugin_opt::<SelectionCapture>() {
-        plugin.lock().pending = Some(probe);
-        ctx.request_repaint();
+    let Some(plugin) = ctx.plugin_opt::<SelectionCapture>() else { return };
+    if plugin.lock().composing {
+        return;
     }
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    plugin.lock().pending = Some(probe);
+    ctx.request_repaint();
 }
 
 pub(super) fn take_captured(ctx: &egui::Context) -> Option<(Probe, String)> {
