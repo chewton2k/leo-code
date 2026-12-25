@@ -64,6 +64,16 @@ fn find_step(at: usize, len: usize, back: bool) -> usize {
     }
 }
 
+fn toggles_id() -> egui::Id {
+    egui::Id::new("window-toggles")
+}
+
+/// How much of this bar's right end the window toggles cover.
+pub(super) fn under_toggles(ui: &Ui) -> f32 {
+    let toggles = ui.ctx().memory(|m| m.area_rect(toggles_id()));
+    toggles.filter(|t| t.y_range().intersects(ui.max_rect().y_range())).map_or(0.0, |t| (ui.max_rect().right() - t.left()).max(0.0))
+}
+
 impl App {
     pub(super) fn transcript_unloaded(&self, id: &str) -> bool {
         self.core.lock().thread(id).is_some_and(|t| !t.loaded)
@@ -381,15 +391,20 @@ impl App {
     }
 
     /// Drawn at the window's top right by whichever bar is there, so they never move when toggled.
-    pub(super) fn fixed_toggles(&mut self, ui: &mut Ui) {
-        let panel = toggle_button(ui, icon::SQUARE_HALF, "Side panel", "", self.show_changes);
-        self.hot.insert("panel-toggle", panel.rect);
-        if panel.clicked() {
-            self.set_panel(!self.panel_showing());
-        }
-        if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", "", self.show_terminal).clicked() {
-            self.toggle_terminal();
-        }
+    /// Drawn once, anchored to the window's top right, so they stay still while panels slide.
+    pub(super) fn window_toggles(&mut self, ctx: &egui::Context) {
+        egui::Area::new(toggles_id()).anchor(egui::Align2::RIGHT_TOP, egui::vec2(-20.0, 10.0)).show(ctx, |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(80.0, 32.0), Layout::left_to_right(Align::Center), |ui| {
+                if toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", "", self.show_terminal).clicked() {
+                    self.toggle_terminal();
+                }
+                let panel = toggle_button(ui, icon::SQUARE_HALF, "Side panel", "", self.show_changes);
+                self.hot.insert("panel-toggle", panel.rect);
+                if panel.clicked() {
+                    self.set_panel(!self.panel_showing());
+                }
+            });
+        });
     }
 
     pub(super) fn header(&mut self, ui: &mut Ui, t: Option<&Thread>) {
@@ -402,13 +417,11 @@ impl App {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
                 if self.sidebar_hidden {
-                    ui.add_space(sidebar::toggle_x(ui) - 20.0);
+                    ui.add_space((sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0));
                     self.sidebar_toggle(ui);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !self.panel_showing() || ui.ctx().viewport_rect().width() < changes::OVERLAY_BELOW {
-                        self.fixed_toggles(ui);
-                    }
+                    ui.add_space(under_toggles(ui));
                     let counts = match &self.changes {
                         Some(Ok(c)) if self.show_changes && !c.files.is_empty() => {
                             line_counts(c.files.iter().map(|f| f.added).sum(), c.files.iter().map(|f| f.removed).sum()).into()

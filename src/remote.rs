@@ -534,7 +534,7 @@ fn opened(state: &State, t: &Thread) -> Value {
     out["busy"] = json!(t.busy() || t.harness.measuring);
     out["workers"] = json!(workers);
     out["queue"] = json!(t.queue);
-    out["crew"] = state.threads.iter().filter(|c| c.parent.as_deref() == Some(t.id.as_str()) && shown(state, c)).map(summary).collect();
+    out["crew"] = state.crew(&t.id).filter(|c| shown(state, c)).map(summary).collect();
     out
 }
 
@@ -687,7 +687,7 @@ fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: I
         if !prefs.enabled {
             return Err(409);
         }
-        let (model, effort) = if provider == settings.provider() {
+        let (model, effort) = if provider == settings.model_provider() {
             (settings.model.clone(), Some(settings.effort.clone()))
         } else {
             let model = if prefs.model.is_empty() { "default".into() } else { prefs.model.clone() };
@@ -726,6 +726,7 @@ fn folders(home: &Path, body: &Value) -> Result<Value, u16> {
     let mut names: Vec<String> = std::fs::read_dir(&real)
         .map_err(|_| 403u16)?
         .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| !kind.is_file()))
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| !name.starts_with('.') && within(home, &inside.join(name)).is_ok())
         .collect();
@@ -1211,6 +1212,12 @@ mod tests {
         }
         r.core.cancel(&claude);
         r.core.cancel(&codex);
+        r.core.update(|st| st.settings.claude.enabled = false);
+        let (code, made) = start(&project, json!({"provider": "codex", "text": "without claude"}));
+        assert_eq!(code, 200);
+        let other = made["thread"].as_str().unwrap().to_string();
+        assert_eq!(r.core.lock().thread(&other).unwrap().model, "default");
+        r.core.cancel(&other);
         r.core.set_project_archived(&project, true);
         assert_eq!(start(&project, json!({"provider": "codex", "text": "hi"})).0, 404);
     }

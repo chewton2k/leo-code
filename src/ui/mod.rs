@@ -1149,6 +1149,9 @@ impl eframe::App for App {
         if !editor_workspace && self.show_changes && !self.page_open() && overlay {
             self.changes_overlay(&ctx, changes_bottom);
         }
+        if !self.page_open() && self.project.is_some() {
+            self.window_toggles(&ctx);
+        }
         if self.show_shortcuts {
             self.shortcuts_overlay(&ctx);
         }

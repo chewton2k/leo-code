@@ -481,7 +481,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
             if let Some(step) = v["step_update"]["step_index"].as_u64().filter(|step| *step > last_step) {
                 last_step = step;
                 // Only a reply or a tool is it working again; other steps may never be followed by a result.
-                let working = matches!(v["step_update"]["step_type"].as_str(), Some("agent_response" | "tool"));
+                let working = matches!(v["step_update"]["step_type"].as_str(), Some("agent_response" | "tool" | "subagent"));
                 let current = || core_out.agy.lock().unwrap_or_else(|e| e.into_inner()).get(&tid).is_some_and(|p| Arc::ptr_eq(p, &proc_out));
                 if working && answered == cur_turn && current() {
                     let register = |next| *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner()) = next;

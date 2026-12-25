@@ -21,7 +21,7 @@ The Mac must be awake. macOS may ask you to allow incoming connections.
 | Request | Body | Result |
 | --- | --- | --- |
 | `GET /api/threads` | | `{api: 1, threads, projects: [{id, name}], providers: [{id, label}], provider}`. A thread is `{id, parent, home, project, title, provider, engine, status, art, who, captain}`; `project` is a project id |
-| `GET /api/threads/{id}?rev=…` | | `{thread, rev, items}`; `items` is null when `rev` has not changed. `thread` adds `busy`, `workers`, `queue` and `crew` (its direct workers) |
+| `GET /api/threads/{id}?rev=…` | | `{thread, rev, items}`; `items` is null when `rev` has not changed. `thread` adds `busy`, `workers`, `queue` and `crew` (its workers and jobs) |
 | `POST /api/threads/{id}/messages` | `{"text": "…", "id": "…"}` | 202; queued if the agent is busy. A repeated `id` (64 characters at most, last 64 messages, until Leo restarts) is not sent twice |
 | `POST /api/threads/{id}/stop` | | 202; stops the agent and its workers |
 | `POST /api/threads/{id}/approvals/{item}` | `{"allow": true}` or `{"answers": [["…"]]}` | 202; `{"allow": false}` skips a question |
@@ -31,6 +31,6 @@ The Mac must be awake. macOS may ask you to allow incoming connections.
 
 An item is `{id, kind, text, detail, diff, attachments, thread, question, questions, waiting, answer}`. A waiting approval carries everything the Mac shows (providers cut commands at 8 KB); long text elsewhere is cut. Only the newest items are sent, at most 100, plus anything still waiting.
 
-Errors: 400 wrong request or a `/leo:` command, 401 bad token, 403 turned off or a refused folder, 404 no such thread, item, project or folder, 409 already answered, expired, the provider is turned off or the folder already exists, 413 body over 64 KB, 431 headers over 8 KB.
+Errors: 400 wrong request or a `/leo:` command, 401 bad token, 403 turned off or a refused folder, 404 no such thread, item, project or folder, 409 already answered, expired, the provider is turned off or the folder already exists, 413 body over 64 KB, 431 headers over 8 KB, 500 a new folder could not be set up.
 
-The API has no terminal and returns no file contents. Creating captains, renaming and archiving stay on the Mac.
+The API has no terminal and no way to read files, though a thread's items include the diffs and tool output the agent produced. Creating captains, renaming and archiving stay on the Mac.

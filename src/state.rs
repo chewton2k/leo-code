@@ -878,14 +878,17 @@ impl Settings {
             .filter(|&p| p != current && !skip.contains(&p) && self.prefs(p).enabled)
             .collect()
     }
-    pub fn provider(&self) -> Provider {
-        let inferred = if self.model.starts_with("claude") {
+    pub fn model_provider(&self) -> Provider {
+        if self.model.starts_with("claude") {
             Provider::Claude
         } else if self.model.starts_with("gemini") || self.model.starts_with("agy") {
             Provider::Agy
         } else {
             Provider::Codex
-        };
+        }
+    }
+    pub fn provider(&self) -> Provider {
+        let inferred = self.model_provider();
         if self.prefs(inferred).enabled {
             return inferred;
         }

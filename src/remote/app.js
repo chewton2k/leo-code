@@ -88,16 +88,20 @@ function drawing(cls, box, path) {
 const blot = () => drawing("blot", "14 14 72 72", BLOT);
 const glyph = (path) => drawing("glyph", "0 0 24 24", path);
 
+const portraits = new Map();
+
 function sprite(name) {
   const found = art?.[name];
   if (!found) return null;
+  if (portraits.has(name)) return portraits.get(name).cloneNode(true);
   const svg = shape("svg", { viewBox: `0 0 ${found.rows[0].length} ${found.rows.length}`, "shape-rendering": "crispEdges" });
   found.rows.forEach((row, y) => {
     for (const run of row.matchAll(/([^.])\1*/g)) {
       svg.append(shape("rect", { x: run.index, y, width: run[0].length, height: 1, fill: found.colors[run[1]] }));
     }
   });
-  return svg;
+  portraits.set(name, svg);
+  return svg.cloneNode(true);
 }
 
 const logo = (engine) => el("span", "logo " + engine);
@@ -325,7 +329,7 @@ async function submit(key, control, path, body, refused, done) {
   note("");
   try {
     const made = await api(path, body);
-    if (view === at) done(made);
+    done(made, view === at);
   } catch (error) {
     if (error === 401) signedOut();
     else if (view === at) note(refused[error] || "That did not go through. Try again.");
@@ -333,6 +337,10 @@ async function submit(key, control, path, body, refused, done) {
   sending.delete(key);
   control.disabled = false;
   control.textContent = label;
+  if (view !== at && view.name === at.name) {
+    shown = "";
+    poll();
+  }
 }
 
 function showNew(data) {
@@ -385,10 +393,10 @@ function showNew(data) {
         `/api/projects/${project.id}/threads`,
         { provider, text, id: draftId(key + provider, text) },
         { 400: LEO_ONLY, 404: "That project is no longer open on your Mac.", 409: OFF },
-        (made) => {
+        (made, here) => {
           unsent.delete(key);
           draft = null;
-          replace(made.thread ? "t=" + made.thread : "");
+          if (here) replace(made.thread ? "t=" + made.thread : "");
         },
       );
     });
@@ -397,8 +405,9 @@ function showNew(data) {
   });
 }
 
-function added(made) {
+function added(made, here) {
   reveal = made.project;
+  if (!here) return;
   const steps = history.state?.add;
   if (steps) history.go(-steps);
   else replace("");
@@ -449,9 +458,9 @@ function showAdd(found) {
       event.preventDefault();
       const value = name.value.trim();
       if (!value) return note("Name the new project first.");
-      submit("add", create, "/api/projects", { path: found.path, name: value }, refused, (made) => {
+      submit("add", create, "/api/projects", { path: found.path, name: value }, refused, (made, here) => {
         unsent.delete(key);
-        added(made);
+        added(made, here);
       });
     });
     form.append(field, create);

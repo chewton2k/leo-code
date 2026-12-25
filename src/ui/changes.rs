@@ -12,14 +12,15 @@ const AUTOSAVE_FOLLOWUP: Duration = Duration::from_millis(250);
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 const SAVED_BADGE_SECS: u64 = 2;
 
-type Picked = (String, usize, usize, String, egui::Pos2);
+type Picked = ((Option<String>, String, usize), usize, usize, String, egui::Pos2);
 
 fn picked_id() -> egui::Id {
     egui::Id::new("editor-selection")
 }
 
 fn quote(path: &str, from: usize, to: usize, code: &str) -> String {
-    let fence = if code.contains("```") { "````" } else { "```" };
+    let longest = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat((longest + 1).max(3));
     let lines = if from == to { format!("line {from}") } else { format!("lines {from}-{to}") };
     format!("`{path}` {lines}:\n{fence}\n{}\n{fence}\n", code.trim_end())
 }
@@ -1317,14 +1318,14 @@ impl App {
                         }
                         changed = output.response.changed();
                         if let Some(range) = output.cursor_range.filter(|r| !r.is_empty())
-                            && output.response.has_focus()
-                            && ui.input(|i| i.pointer.primary_released())
+                            && (output.response.drag_stopped() || output.response.clicked())
                             && let Some(at) = ui.input(|i| i.pointer.interact_pos())
                         {
                             let [a, b] = range.sorted_cursors().map(|c| usize::from(c.index));
                             let code: String = self.editor.buffer.chars().skip(a).take(b - a).collect();
                             let line = |index| super::syntax::cursor_line_col(&self.editor.buffer, index).0;
-                            let picked: Picked = (open_path.clone(), line(a), line(b.saturating_sub(1).max(a)), code, at);
+                            let source = (self.editor.root.clone(), open_path.clone(), self.editor.buffer_rev);
+                            let picked: Picked = (source, line(a), line(b.saturating_sub(1).max(a)), code, at);
                             ui.data_mut(|d| d.insert_temp(picked_id(), picked));
                         }
                         if let Some(cr) = output.cursor_range {
@@ -1390,7 +1391,7 @@ impl App {
     }
 
     fn selection_menu(&mut self, ctx: &egui::Context, open_path: &str, edited: bool) {
-        let Some((file, from, to, code, at)) = ctx.data(|d| d.get_temp::<Picked>(picked_id())) else { return };
+        let Some((source, from, to, code, at)) = ctx.data(|d| d.get_temp::<Picked>(picked_id())) else { return };
         let (mut ask, mut copy) = (false, false);
         let area = egui::Area::new(picked_id())
             .order(egui::Order::Foreground)
@@ -1406,7 +1407,7 @@ impl App {
             });
         let elsewhere = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !area.response.rect.contains(at)));
         if ask {
-            let quoted = quote(&file, from, to, &code);
+            let quoted = quote(&source.1, from, to, &code);
             if !self.draft.is_empty() {
                 self.draft.push_str("\n\n");
             }
@@ -1415,13 +1416,18 @@ impl App {
                 composer::cursor_to_end(ctx, composer::draft_id().with(owner), &self.draft);
             }
             self.editor.expanded = false;
+            if ctx.viewport_rect().width() < OVERLAY_BELOW {
+                self.show_changes = false;
+            }
             self.focus_composer = true;
         }
         if copy {
             ctx.copy_text(code);
             self.toast_as(Tone::Good, "Copied");
         }
-        if ask || copy || elsewhere || edited || file != open_path || ctx.input(|i| i.key_pressed(Key::Escape)) {
+        let stale = source != (self.editor.root.clone(), open_path.to_string(), self.editor.buffer_rev);
+        let typed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
+        if ask || copy || elsewhere || edited || stale || typed {
             ctx.data_mut(|d| d.remove::<Picked>(picked_id()));
         }
     }
@@ -1676,10 +1682,7 @@ impl App {
     }
 
     fn surface_bar(&mut self, ui: &mut Ui) {
-        if self.editor.expanded && self.sidebar_hidden {
-            ui.add_space(sidebar::toggle_x(ui) - 16.0);
-            self.sidebar_toggle(ui);
-        }
+        ui.set_row_height(32.0);
         let mut close = None;
         for surface in self.editor.opened.clone() {
             let (name, _, hot) = surface.describe();
@@ -1777,15 +1780,20 @@ impl App {
                 None => groups.push((dir, vec![f])),
             }
         }
-        let docked = self.editor.expanded || ui.ctx().viewport_rect().width() >= OVERLAY_BELOW;
-        Frame::new().inner_margin(Margin { left: 16, right: 20, top: 10, bottom: 10 }).show(ui, |ui| ui.horizontal(|ui| {
-            let buttons = if docked { 100.0 } else { 36.0 } + if self.editor.tab == RightTab::Changes { 68.0 } else { 0.0 };
+        Frame::new().inner_margin(Margin { left: 16, right: 20, top: 10, bottom: 10 }).show(ui, |ui| ui.horizontal_top(|ui| {
+            if self.editor.expanded && self.sidebar_hidden {
+                let lead = (sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0);
+                ui.allocate_ui_with_layout(egui::vec2(lead + 24.0, 32.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.add_space(lead);
+                    self.sidebar_toggle(ui);
+                });
+            }
+            let covered = super::thread::under_toggles(ui);
+            let buttons = 36.0 + covered + if self.editor.tab == RightTab::Changes { 68.0 } else { 0.0 };
             let bar = egui::vec2((ui.available_width() - buttons).max(80.0), 32.0);
             ui.allocate_ui_with_layout(bar, Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| self.surface_bar(ui));
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
-                if docked {
-                    self.fixed_toggles(ui);
-                }
+                ui.add_space(covered);
                 let (glyph, tip) = if self.editor.expanded { (icon::ARROWS_IN_SIMPLE, "Back to thread") } else { (icon::ARROWS_OUT_SIMPLE, "Full view") };
                 let full = ui.add(egui::Button::new(ico(glyph).color(p().muted)).frame(false));
                 full.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
@@ -2639,6 +2647,7 @@ mod tests {
     fn a_selection_is_quoted_with_its_place_and_file_types_have_their_own_colors() {
         assert_eq!(quote("src/a.rs", 3, 3, "let x = 1;\n"), "`src/a.rs` line 3:\n```\nlet x = 1;\n```\n");
         assert_eq!(quote("a.md", 1, 2, "```\ncode"), "`a.md` lines 1-2:\n````\n```\ncode\n````\n");
+        assert!(quote("a.md", 1, 1, "````").starts_with("`a.md` line 1:\n`````\n"));
         assert_eq!(file_mark("Main.RS"), (icon::FILE_RS, p().orange));
         assert_eq!(file_mark("CLAUDE.md"), (icon::ASTERISK, p().orange));
         assert_eq!(file_mark("LICENSE"), (icon::FILE_TEXT, p().muted));
