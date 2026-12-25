@@ -166,6 +166,7 @@ let changesData = null;
 let changesThread = "";
 let changesChecksOpen = false;
 let changesFixing = false;
+let changesFixingThread = "";
 let changesErrorShown = false;
 const changesOpenFiles = new Set();
 let keepWorkingData = { mode: "off", at: null, time: "23:00", count: 0, running: 0 };
@@ -173,7 +174,8 @@ let keepPick = "time";
 let keepTime = "23:00";
 let prDraft = { title: "", body: "" };
 let mergeSettle = true;
-let actionBusy = false;
+let actionSheetToken = 0;
+const actionInFlight = new Set();
 let pickerTab = "";
 let pickerQuery = "";
 let lastPickerSig = "";
@@ -1333,7 +1335,7 @@ async function uploadSelectedFiles(files) {
 }
 
 function setBackgroundInert(active) {
-  for (const node of [headerEl, content, tabbar, composer, noteEl, jumpLatestBtn, readonlyBar, changesBar]) {
+  for (const node of [headerEl, content, tabbar, composer, jumpLatestBtn, readonlyBar, changesBar]) {
     if (active) node.inert = true;
     else if (node === composer) node.inert = !composer.classList.contains("is-visible");
     else if (node === tabbar) node.inert = !tabbar.classList.contains("is-visible");
@@ -1387,6 +1389,8 @@ function closeProjectSheet(returnFocus = true) {
 
 function openActionSheet(title, nodes) {
   if (!actionSheetOpen) lastFocusedBeforeSheet = document.activeElement;
+  actionSheetToken += 1;
+  const mine = actionSheetToken;
   actionTitle.textContent = title;
   actionBody.replaceChildren(...nodes);
   actionSheetOpen = true;
@@ -1396,12 +1400,13 @@ function openActionSheet(title, nodes) {
   actionBackdrop.classList.add("is-open");
   setBackgroundInert(true);
   focusInsideSheet(actionSheet);
+  return mine;
 }
 
 function closeActionSheet(returnFocus = true) {
   if (!actionSheetOpen) return;
   actionSheetOpen = false;
-  actionBusy = false;
+  actionSheetToken += 1;
   actionSheet.style.transform = "";
   actionBackdrop.style.opacity = "";
   actionSheet.classList.remove("is-open", "is-dragging");
@@ -2123,12 +2128,12 @@ function openKeepWorkingSheet() {
 
 function renderKeepWorkingSheet(active, running) {
   const intro = running === 2
-    ? "Both running threads carry on without waiting for you. Risky commands still ask."
+    ? "Both running threads carry on without waiting for you. Your approval settings don\u2019t change."
     : running === 1
-      ? "The running thread carries on without waiting for you. Risky commands still ask."
+      ? "The running thread carries on without waiting for you. Your approval settings don\u2019t change."
       : running > 2
-        ? `All ${running} running threads carry on without waiting for you. Risky commands still ask.`
-        : "Active threads carry on without waiting for you. Risky commands still ask.";
+        ? `All ${running} running threads carry on without waiting for you. Your approval settings don\u2019t change.`
+        : "Active threads carry on without waiting for you. Your approval settings don\u2019t change.";
   const ask = el("p", "sheet-ask", intro);
   const choices = el("div", "choices");
   choices.setAttribute("role", "radiogroup");
@@ -2179,32 +2184,35 @@ function renderKeepWorkingSheet(active, running) {
 
   choices.append(
     makeChoice("time", "Until a time", "Then they stop after the current step", timeInput),
-    makeChoice("review", "Until review passes", "Each stops once checks are green and comments are answered"),
+    makeChoice("review", "Until review passes", "Stops when a read-only reviewer passes the changes"),
   );
 
   const footer = el("p", "setting-footer", "They also stop when a plan has 10% left.");
   const actions = el("div", "sheet-actions");
+  let sheetToken = 0;
+  const busy = actionInFlight.has("keep");
   const secondary = button(active ? "Turn off" : "Cancel", "sheet-btn", async () => {
     if (!active) return closeActionSheet(true);
-    await submitKeepWorking({ mode: "off" }, "Back to normal");
+    await submitKeepWorking({ mode: "off" }, "Back to normal", sheetToken);
   });
-  secondary.disabled = actionBusy;
+  secondary.disabled = busy;
   const primary = button(active ? "Update" : "Start", "sheet-btn primary", async () => {
     const body = keepPick === "time" ? { mode: "time", time: keepTime } : { mode: "review" };
     const msg = keepPick === "time" ? `Working until ${formatClockHHMM(keepTime)}` : "Working until review passes";
-    await submitKeepWorking(body, msg);
+    await submitKeepWorking(body, msg, sheetToken);
   });
-  primary.disabled = actionBusy;
+  primary.disabled = busy;
   actions.append(secondary, primary);
-  openActionSheet("Keep working", [ask, choices, footer, actions]);
+  sheetToken = openActionSheet("Keep working", [ask, choices, footer, actions]);
 }
 
-async function submitKeepWorking(body, successText) {
-  if (actionBusy) return;
-  actionBusy = true;
+async function submitKeepWorking(body, successText, sheetToken) {
+  if (actionInFlight.has("keep")) return;
+  actionInFlight.add("keep");
   for (const btn of actionBody.querySelectorAll(".sheet-btn")) btn.disabled = true;
   try {
     const updated = await apiAction("/api/keep-working", body, 15000);
+    actionInFlight.delete("keep");
     keepWorkingData = updated;
     const cached = viewCache.get("agents");
     if (cached) {
@@ -2212,12 +2220,14 @@ async function submitKeepWorking(body, successText) {
       shown = "";
       if (view.name === "agents") showAgents(cached);
     }
-    closeActionSheet(true);
+    if (actionSheetOpen && actionSheetToken === sheetToken) closeActionSheet(true);
     note(successText, "good");
     poll();
   } catch (error) {
-    actionBusy = false;
-    for (const btn of actionBody.querySelectorAll(".sheet-btn")) btn.disabled = false;
+    actionInFlight.delete("keep");
+    if (actionSheetOpen && actionSheetToken === sheetToken) {
+      for (const btn of actionBody.querySelectorAll(".sheet-btn")) btn.disabled = false;
+    }
     if (error?.status === 401) return signedOut();
     note(error?.message || "Could not update Keep working.", "error");
   }
@@ -3233,6 +3243,24 @@ function renderChangesPill(thread) {
   }
 }
 
+function localSyncWarning(data) {
+  const pr = data?.pr;
+  if (!pr || pr.state !== "OPEN") return "";
+  const headDiff = Boolean(data.localHead && pr.head && data.localHead !== pr.head);
+  const dirty = Boolean(data.dirty);
+  if (headDiff && dirty) return "Local commits and uncommitted changes aren\u2019t in this PR yet. Merging won\u2019t include them.";
+  if (headDiff) return "Local commits aren\u2019t on this PR yet. Merging only merges what\u2019s pushed.";
+  if (dirty) return "Uncommitted local changes aren\u2019t in this PR yet. Merging won\u2019t include them.";
+  return "";
+}
+
+function splitFilePath(path) {
+  const raw = String(path || "");
+  const slash = raw.lastIndexOf("/");
+  if (slash === -1) return ["", raw];
+  return [raw.slice(0, slash), raw.slice(slash + 1)];
+}
+
 function syncChangesBar(data) {
   const show = Boolean(view.name === "changes" && data && !data.readonly && data.hasRepo && !data.prError);
   if (!show) {
@@ -3242,14 +3270,9 @@ function syncChangesBar(data) {
     return;
   }
   const pr = data.pr;
+  const openPr = pr && pr.state === "OPEN" ? pr : null;
   const hasFiles = Array.isArray(data.files) && data.files.length > 0;
-  if (!pr && !hasFiles) {
-    changesBar.classList.remove("is-visible");
-    changesBar.setAttribute("aria-hidden", "true");
-    changesBar.inert = true;
-    return;
-  }
-  if (pr && pr.state !== "OPEN") {
+  if (!openPr && !hasFiles) {
     changesBar.classList.remove("is-visible");
     changesBar.setAttribute("aria-hidden", "true");
     changesBar.inert = true;
@@ -3259,29 +3282,37 @@ function syncChangesBar(data) {
   let btnLabel = "";
   let disabled = false;
   let onClick = null;
-  if (!pr) {
-    text = data.walled ? "Walled thread" : "No pull request yet";
+  if (!openPr) {
+    if (data.walled) {
+      text = "Walled thread";
+      disabled = true;
+    } else if (data.onDefaultBranch) {
+      text = data.branch ? `On ${data.branch}` : "On default branch";
+      disabled = true;
+    } else {
+      text = pr ? "Ready for a new pull request" : "No pull request yet";
+      disabled = false;
+      onClick = () => openCreatePrSheet(data);
+    }
     btnLabel = "Create PR";
-    disabled = Boolean(data.walled);
-    onClick = () => openCreatePrSheet(data);
   } else {
-    const failed = pr.checks.filter((c) => c.state === "failed").length;
-    const pending = pr.checks.filter((c) => c.state === "pending").length;
+    const failed = openPr.checks.filter((c) => c.state === "failed").length;
+    const pending = openPr.checks.filter((c) => c.state === "pending").length;
     if (failed > 0) {
-      const fixing = changesFixing || Boolean(data.busy);
+      const fixing = Boolean(data.fixing) || (changesFixing && changesFixingThread === current);
       text = fixing ? `${data.provider || "Agent"} is fixing it` : `${failed} ${failed === 1 ? "check" : "checks"} failed`;
       btnLabel = fixing ? "Fixing\u2026" : "Fix";
       disabled = fixing;
-      onClick = () => runPrFix(pr);
+      onClick = () => runPrFix(openPr);
     } else if (pending > 0) {
       text = "Checks running";
       btnLabel = "Merge";
       disabled = true;
-    } else if (pr.draft) {
+    } else if (openPr.draft) {
       text = "Draft pull request";
       btnLabel = "Merge";
       disabled = true;
-    } else if (pr.conflicting) {
+    } else if (openPr.conflicting) {
       text = "Merge conflicts";
       btnLabel = "Merge";
       disabled = true;
@@ -3293,7 +3324,7 @@ function syncChangesBar(data) {
       text = "Ready to merge";
       btnLabel = "Merge";
       disabled = false;
-      onClick = () => openMergeSheet(pr);
+      onClick = () => openMergeSheet(openPr, data);
     }
   }
   changesBarText.textContent = text;
@@ -3329,7 +3360,7 @@ function showChanges(data) {
   changesData = data;
   viewCache.set("changes:" + current, data);
   subtitle(data.title || "");
-  if (!data.busy && changesFixing) changesFixing = false;
+  if (data.fixing && changesFixingThread === current) changesFixing = false;
   if (data.prError) {
     changesErrorShown = true;
     note(data.prError, "error", () => poll());
@@ -3341,125 +3372,141 @@ function showChanges(data) {
     note("");
   }
   const files = Array.isArray(data.files) ? data.files : [];
+  const filesMore = Math.max(0, Number(data.filesMore) || 0);
   const pr = data.pr;
-  if (!pr && !files.length && !data.prError && !data.diffError) {
-    content.replaceChildren(stateCard("No changes yet", "Files this thread edits show here.", stateIcon("file")));
-    syncChangesBar(data);
-    return;
-  }
-  const blocks = [];
-  if (pr || data.prError) {
-    const prSection = el("section", "block");
-    prSection.append(sectionLabel("Pull request"));
-    const card = el("div", "group");
-    if (pr) {
-      const iconCls = pr.state === "MERGED" ? "is-merged" : pr.state === "CLOSED" ? "is-bad" : pr.draft ? "" : "is-link";
-      const meta = pr.state === "MERGED"
-        ? (pr.base ? `Merged into ${pr.base}` : "Merged")
-        : pr.state === "CLOSED"
-          ? "Closed"
-          : pr.draft
-            ? (pr.base ? `Draft, into ${pr.base}` : "Draft")
-            : (pr.base ? `Open, into ${pr.base}` : "Open");
-      const href = safeHref(pr.url);
-      const prRow = href ? el("a", "row row-link") : el("div", "row");
-      if (href) {
-        prRow.href = href;
-        prRow.target = "_blank";
-        prRow.rel = "noopener noreferrer";
-      }
-      const label = el("span", "label");
-      label.append(
-        el("span", "name", `#${pr.number} ${pr.title || "Pull request"}`),
-        el("span", "meta", meta),
-      );
-      prRow.append(icon("pr", "glyph " + iconCls), label);
-      if (href) prRow.append(chevron());
-      card.append(prRow);
-
-      if (pr.state === "OPEN" && pr.checks.length > 0) {
-        const failed = pr.checks.filter((c) => c.state === "failed").length;
-        const pending = pr.checks.filter((c) => c.state === "pending").length;
-        const passed = pr.checks.length - failed - pending;
-        const total = pr.checks.length;
-        const summaryText = failed
-          ? `${failed} of ${total} checks failed`
-          : pending
-            ? `${passed} of ${total} checks passing`
-            : `All ${total} checks passed`;
-        const [icName, icCls] = checkVisual(failed ? "failed" : pending ? "pending" : "passed");
-        const ckRow = button("", "row");
-        ckRow.setAttribute("aria-expanded", String(changesChecksOpen));
-        const ckLabel = el("span", "label");
-        ckLabel.append(el("span", "name", summaryText));
-        const ckTurn = icon("chevronDown", "row-chevron fold-turn" + (changesChecksOpen ? " is-open" : ""));
-        ckRow.append(icon(icName, "glyph " + icCls), ckLabel, ckTurn);
-
-        const list = el("div", "checks-list");
-        for (const check of pr.checks) {
-          const [ci, cc] = checkVisual(check.state);
-          const item = el("div", "check-item");
-          item.append(icon(ci, "glyph " + cc), el("span", "", check.name));
-          list.append(item);
+  const syncWarn = localSyncWarning(data);
+  const drawKey = "changes:" + JSON.stringify([current, data]);
+  draw(data, () => {
+    if (!pr && !files.length && !data.prError && !data.diffError) {
+      return [stateCard("No changes yet", "Files this thread edits show here.", stateIcon("file"))];
+    }
+    const blocks = [];
+    if (pr || data.prError) {
+      const prSection = el("section", "block");
+      prSection.append(sectionLabel("Pull request"));
+      const card = el("div", "group");
+      if (pr) {
+        const iconCls = pr.state === "MERGED" ? "is-merged" : pr.state === "CLOSED" ? "is-bad" : pr.draft ? "" : "is-link";
+        const meta = pr.state === "MERGED"
+          ? (pr.base ? `Merged into ${pr.base}` : "Merged")
+          : pr.state === "CLOSED"
+            ? "Closed"
+            : pr.draft
+              ? (pr.base ? `Draft, into ${pr.base}` : "Draft")
+              : (pr.base ? `Open, into ${pr.base}` : "Open");
+        const href = safeHref(pr.url);
+        const prRow = href ? el("a", "row row-link") : el("div", "row");
+        if (href) {
+          prRow.href = href;
+          prRow.target = "_blank";
+          prRow.rel = "noopener noreferrer";
         }
-        const ckFold = makeFold(changesChecksOpen, list);
-        ckRow.addEventListener("click", () => {
-          changesChecksOpen = !changesChecksOpen;
-          toggleFold(ckRow, ckFold, ckTurn, changesChecksOpen);
+        const label = el("span", "label");
+        label.append(
+          el("span", "name", `#${pr.number} ${pr.title || "Pull request"}`),
+          el("span", "meta", meta),
+        );
+        prRow.append(icon("pr", "glyph " + iconCls), label);
+        if (href) prRow.append(chevron());
+        card.append(prRow);
+
+        if (pr.state === "OPEN" && pr.checks.length > 0) {
+          const failed = pr.checks.filter((c) => c.state === "failed").length;
+          const pending = pr.checks.filter((c) => c.state === "pending").length;
+          const passed = pr.checks.length - failed - pending;
+          const total = pr.checks.length;
+          const summaryText = failed
+            ? `${failed} of ${total} checks failed`
+            : pending
+              ? `${passed} of ${total} checks passing`
+              : `All ${total} checks passed`;
+          const [icName, icCls] = checkVisual(failed ? "failed" : pending ? "pending" : "passed");
+          const ckRow = button("", "row");
+          ckRow.setAttribute("aria-expanded", String(changesChecksOpen));
+          const ckLabel = el("span", "label");
+          ckLabel.append(el("span", "name", summaryText));
+          const ckTurn = icon("chevronDown", "row-chevron fold-turn" + (changesChecksOpen ? " is-open" : ""));
+          ckRow.append(icon(icName, "glyph " + icCls), ckLabel, ckTurn);
+
+          const list = el("div", "checks-list");
+          for (const check of pr.checks) {
+            const [ci, cc] = checkVisual(check.state);
+            const item = el("div", "check-item");
+            item.append(icon(ci, "glyph " + cc), el("span", "", check.name));
+            list.append(item);
+          }
+          const ckFold = makeFold(changesChecksOpen, list);
+          ckRow.addEventListener("click", () => {
+            changesChecksOpen = !changesChecksOpen;
+            toggleFold(ckRow, ckFold, ckTurn, changesChecksOpen);
+          });
+          card.append(ckRow, ckFold);
+        }
+
+        if (syncWarn) {
+          const warnRow = el("div", "row changes-warn-row");
+          const warnLabel = el("span", "label");
+          warnLabel.append(el("span", "meta", syncWarn));
+          warnRow.append(icon("clockCircle", "glyph is-warn"), warnLabel);
+          card.append(warnRow);
+        }
+      } else if (data.prError) {
+        const errRow = el("div", "row pr-error-row");
+        const label = el("span", "label");
+        label.append(el("span", "name", "Could not load pull request"), el("span", "meta", data.prError));
+        errRow.append(icon("badCircle", "glyph is-bad"), label);
+        card.append(errRow);
+      }
+      prSection.append(card);
+      blocks.push(prSection);
+    }
+
+    if (files.length > 0) {
+      const fileSection = el("section", "block");
+      fileSection.append(sectionLabel("Files", { count: files.length + filesMore }));
+      const card = el("div", "group");
+      for (const file of files) {
+        const fileKey = (file.staged ? "s:" : "u:") + file.path;
+        const isOpen = changesOpenFiles.has(fileKey);
+        const row = button("", "row");
+        row.setAttribute("aria-expanded", String(isOpen));
+        const [folder, name] = splitFilePath(file.path);
+        const label = el("span", "label");
+        label.append(el("span", "name", name));
+        if (folder) label.append(el("span", "meta meta-clip", folder));
+        const trailing = el("span", "row-trailing");
+        const counts = el("span", "diff-counts");
+        counts.append(el("span", "add", `+${file.added}`), el("span", "del", `\u2212${file.removed}`));
+        const turn = icon("chevronDown", "row-chevron fold-turn" + (isOpen ? " is-open" : ""));
+        trailing.append(counts, turn);
+        row.append(icon("file", "glyph"), label, trailing);
+
+        const diff = el("div", "diff-view");
+        if (Array.isArray(file.lines) && file.lines.length > 0) {
+          for (const [kind, text] of file.lines) {
+            const cls = kind === "p" ? "diff-line is-add" : kind === "m" ? "diff-line is-del" : kind === "h" ? "diff-line is-hunk" : "diff-line";
+            diff.append(el("div", cls, text || " "));
+          }
+        }
+        if (file.note) diff.append(el("div", "diff-note", file.note));
+        if (!file.lines?.length && !file.note) diff.append(el("div", "diff-note", "No textual diff."));
+        const fold = makeFold(isOpen, diff);
+        row.addEventListener("click", () => {
+          const next = !changesOpenFiles.has(fileKey);
+          if (next) changesOpenFiles.add(fileKey);
+          else changesOpenFiles.delete(fileKey);
+          toggleFold(row, fold, turn, next);
         });
-        card.append(ckRow, ckFold);
+        card.append(row, fold);
       }
-    } else if (data.prError) {
-      const errRow = el("div", "row pr-error-row");
-      const label = el("span", "label");
-      label.append(el("span", "name", "Could not load pull request"), el("span", "meta", data.prError));
-      errRow.append(icon("badCircle", "glyph is-bad"), label);
-      card.append(errRow);
-    }
-    prSection.append(card);
-    blocks.push(prSection);
-  }
-
-  if (files.length > 0) {
-    const fileSection = el("section", "block");
-    fileSection.append(sectionLabel("Files", { count: files.length }));
-    const card = el("div", "group");
-    for (const file of files) {
-      const fileKey = (file.staged ? "s:" : "u:") + file.path;
-      const isOpen = changesOpenFiles.has(fileKey);
-      const row = button("", "row");
-      row.setAttribute("aria-expanded", String(isOpen));
-      const label = el("span", "label");
-      label.append(el("span", "name", file.path));
-      const trailing = el("span", "row-trailing");
-      const counts = el("span", "diff-counts");
-      counts.append(el("span", "add", `+${file.added}`), el("span", "del", `\u2212${file.removed}`));
-      const turn = icon("chevronDown", "row-chevron fold-turn" + (isOpen ? " is-open" : ""));
-      trailing.append(counts, turn);
-      row.append(icon("file", "glyph"), label, trailing);
-
-      const diff = el("div", "diff-view");
-      if (Array.isArray(file.lines) && file.lines.length > 0) {
-        for (const [kind, text] of file.lines) {
-          const cls = kind === "p" ? "diff-line is-add" : kind === "m" ? "diff-line is-del" : kind === "h" ? "diff-line is-hunk" : "diff-line";
-          diff.append(el("div", cls, text || " "));
-        }
+      if (filesMore > 0) {
+        card.append(el("div", "diff-note files-more", `Showing first ${files.length} files (${filesMore} more not shown).`));
       }
-      if (file.note) diff.append(el("div", "diff-note", file.note));
-      if (!file.lines?.length && !file.note) diff.append(el("div", "diff-note", "No textual diff."));
-      const fold = makeFold(isOpen, diff);
-      row.addEventListener("click", () => {
-        const next = !changesOpenFiles.has(fileKey);
-        if (next) changesOpenFiles.add(fileKey);
-        else changesOpenFiles.delete(fileKey);
-        toggleFold(row, fold, turn, next);
-      });
-      card.append(row, fold);
+      fileSection.append(card);
+      blocks.push(fileSection);
     }
-    fileSection.append(card);
-    blocks.push(fileSection);
-  }
-  content.replaceChildren(...blocks);
+    return blocks;
+  }, drawKey);
   syncChangesBar(data);
 }
 
@@ -3480,6 +3527,13 @@ function showChangesSkeleton() {
 function openCreatePrSheet(data) {
   const threadTitle = data.title || "";
   if (!prDraft.title) prDraft.title = threadTitle;
+  const branchText = data.branch
+    ? data.onDefaultBranch
+      ? `Branch: ${data.branch}. Switch off the default branch before creating a pull request.`
+      : `Pushes branch ${data.branch} to GitHub.`
+    : "";
+  const intro = branchText ? el("p", data.onDefaultBranch ? "sheet-warn" : "sheet-ask", branchText) : null;
+
   const titleWrap = el("label", "sheet-field");
   titleWrap.append(el("span", "", "Title"));
   const titleInput = el("input");
@@ -3502,35 +3556,45 @@ function openCreatePrSheet(data) {
   bodyWrap.append(bodyInput);
 
   const footer = el("p", "setting-footer", "Goes to GitHub when you create it. Leave the title blank to fill from commits.");
-  const submit = button("Create PR", "sheet-btn primary", async () => {
-    if (actionBusy) return;
-    actionBusy = true;
+  const thread = current;
+  const busyKey = `create:${thread}`;
+  const busy = actionInFlight.has(busyKey);
+  let sheetToken = 0;
+  const submit = button(busy ? "Creating\u2026" : "Create PR", "sheet-btn primary", async () => {
+    if (actionInFlight.has(busyKey) || data.onDefaultBranch) return;
+    actionInFlight.add(busyKey);
     submit.disabled = true;
     submit.textContent = "Creating\u2026";
-    const thread = current;
     try {
       const made = await apiAction(`/api/threads/${thread}/pr/create`, { title: prDraft.title.trim(), body: prDraft.body.trim() }, 125000);
+      actionInFlight.delete(busyKey);
       prDraft = { title: "", body: "" };
-      closeActionSheet(true);
+      if (actionSheetOpen && actionSheetToken === sheetToken) closeActionSheet(true);
       const label = made?.pr?.number ? `Opened #${made.pr.number}` : "Pull request opened";
       note(label, "good");
       poll();
     } catch (error) {
-      actionBusy = false;
-      submit.disabled = false;
-      submit.textContent = "Create PR";
+      actionInFlight.delete(busyKey);
+      if (actionSheetOpen && actionSheetToken === sheetToken) {
+        submit.disabled = Boolean(data.onDefaultBranch);
+        submit.textContent = "Create PR";
+      }
       if (error?.status === 401) return signedOut();
       note(error?.message || "Could not create pull request.", "error");
     }
   });
-  openActionSheet("New pull request", [titleWrap, bodyWrap, footer, submit]);
+  submit.disabled = busy || Boolean(data.onDefaultBranch);
+  const nodes = intro ? [intro, titleWrap, bodyWrap, footer, submit] : [titleWrap, bodyWrap, footer, submit];
+  sheetToken = openActionSheet("New pull request", nodes);
 }
 
-function openMergeSheet(pr) {
+function openMergeSheet(pr, data) {
   const total = pr.checks.length;
   const checkNote = total ? `All ${total} checks passed.` : "No checks reported.";
   const target = pr.base ? `${pr.title || "This pull request"} goes into ${pr.base}.` : `${pr.title || "This pull request"} goes into its base branch.`;
   const ask = el("p", "sheet-ask", `${target} ${checkNote}`);
+  const syncWarn = localSyncWarning(data);
+  const warnEl = syncWarn ? el("p", "sheet-warn", syncWarn) : null;
 
   const card = el("div", "group flat");
   const sw = button("", "row setting", () => {
@@ -3544,55 +3608,76 @@ function openMergeSheet(pr) {
   sw.append(label, el("span", "switch"));
   card.append(sw);
 
+  const thread = current;
+  const busyKey = `merge:${thread}:${pr.number}`;
+  const busy = actionInFlight.has(busyKey);
+  let sheetToken = 0;
   const actions = el("div", "sheet-actions");
   const cancel = button("Cancel", "sheet-btn", () => closeActionSheet(true));
-  const mergeBtn = button("Merge", "sheet-btn primary", async () => {
-    if (actionBusy) return;
-    actionBusy = true;
+  cancel.disabled = busy;
+  const mergeBtn = button(busy ? "Merging\u2026" : "Merge", "sheet-btn primary", async () => {
+    if (actionInFlight.has(busyKey)) return;
+    actionInFlight.add(busyKey);
     cancel.disabled = true;
     mergeBtn.disabled = true;
     mergeBtn.textContent = "Merging\u2026";
-    const thread = current;
     const settle = mergeSettle;
     try {
       const res = await apiAction(
         `/api/threads/${thread}/pr/merge`,
-        { number: pr.number, head: pr.head, confirm: true, settle },
+        { number: pr.number, head: pr.head, base: pr.base, confirm: true, settle },
         125000,
       );
-      closeActionSheet(true);
-      note(res?.settled ? `Merged #${pr.number}. Thread settled.` : `Merged #${pr.number}`, "good");
+      actionInFlight.delete(busyKey);
+      if (actionSheetOpen && actionSheetToken === sheetToken) closeActionSheet(true);
+      note(
+        res?.settled
+          ? `Merged #${pr.number}. Thread settled.`
+          : settle
+            ? `Merged #${pr.number}. Thread left open.`
+            : `Merged #${pr.number}`,
+        "good",
+      );
       poll();
     } catch (error) {
-      actionBusy = false;
-      cancel.disabled = false;
-      mergeBtn.disabled = false;
-      mergeBtn.textContent = "Merge";
+      actionInFlight.delete(busyKey);
+      if (actionSheetOpen && actionSheetToken === sheetToken) {
+        cancel.disabled = false;
+        mergeBtn.disabled = false;
+        mergeBtn.textContent = "Merge";
+      }
       if (error?.status === 401) return signedOut();
       note(error?.message || "Could not merge pull request. Nothing was merged.", "error", () => {
-        closeActionSheet(false);
+        if (actionSheetOpen && actionSheetToken === sheetToken) closeActionSheet(false);
         poll();
       });
     }
   });
+  mergeBtn.disabled = busy;
   actions.append(cancel, mergeBtn);
-  openActionSheet(`Merge #${pr.number}?`, [ask, card, actions]);
+  const nodes = warnEl ? [ask, warnEl, card, actions] : [ask, card, actions];
+  sheetToken = openActionSheet(`Merge #${pr.number}?`, nodes);
 }
 
 async function runPrFix(pr) {
   if (changesFixing) return;
-  changesFixing = true;
-  if (changesData) syncChangesBar(changesData);
   const thread = current;
+  changesFixing = true;
+  changesFixingThread = thread;
+  if (changesData) syncChangesBar(changesData);
   try {
     await apiAction(`/api/threads/${thread}/pr/fix`, { id: `fix-${pr.number}-${Date.now()}` }, 30000);
     note(`Sent the failing checks to ${changesData?.provider || "the agent"}`, "good");
-    poll();
+    await poll();
   } catch (error) {
-    changesFixing = false;
-    if (changesData) syncChangesBar(changesData);
     if (error?.status === 401) return signedOut();
     note(error?.message || "Could not send failing checks to the agent.", "error");
+  } finally {
+    if (changesFixingThread === thread) {
+      changesFixing = false;
+      changesFixingThread = "";
+    }
+    if (changesData) syncChangesBar(changesData);
   }
 }
 
@@ -3887,6 +3972,7 @@ function route() {
     changesData = null;
     changesChecksOpen = false;
     changesFixing = false;
+    changesFixingThread = "";
     changesErrorShown = false;
     changesOpenFiles.clear();
     prDraft = { title: "", body: "" };

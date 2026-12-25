@@ -467,7 +467,7 @@ main.nav-tab-prev {
   top: calc(70px + env(safe-area-inset-top));
   left: max(16px, env(safe-area-inset-left));
   right: max(16px, env(safe-area-inset-right));
-  z-index: 16;
+  z-index: 30;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -3069,6 +3069,30 @@ main.barred {
 .pr-error-row .meta {
   color: var(--bad);
   white-space: normal;
+}
+
+.changes-warn-row {
+  background: var(--warn-bg);
+}
+
+.changes-warn-row .meta {
+  color: var(--warn);
+  white-space: normal;
+}
+
+.sheet-warn {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 13.5px;
+  line-height: 1.4;
+}
+
+.files-more {
+  padding: 12px 16px;
+  border-top: 1px solid var(--card-line);
 }
 
 .skel-group {
