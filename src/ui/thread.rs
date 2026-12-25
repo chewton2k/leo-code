@@ -1117,6 +1117,9 @@ impl App {
                         ui.horizontal(|ui| self.user_actions(ui, t, item, true));
                     }
                 }
+                Kind::Notice if item.detail == crate::core::OVERLOAD_NOTE || item.detail == crate::core::BACKUP_NOTE => {
+                    self.overload_notice(ui, t, item, old);
+                }
                 Kind::Notice => {
                     let ink = arrive(ui, item, p().muted, old);
                     ui.horizontal_top(|ui| {
@@ -1127,6 +1130,7 @@ impl App {
                     });
                 }
                 Kind::Child { thread } => self.child_card(ui, item, thread),
+                Kind::Review { by, state } => self.review_card(ui, item, *by, *state),
             }
             let used = ui.min_rect();
             let ui = transcript;
@@ -1472,6 +1476,60 @@ impl App {
         }
     }
 
+    fn overload_notice(&mut self, ui: &mut Ui, t: &Thread, item: &Item, old: bool) {
+        let ink = arrive(ui, item, p().muted, old);
+        let swapped = item.detail == crate::core::BACKUP_NOTE;
+        ui.horizontal_top(|ui| {
+            let (glyph, color) = if swapped { (icon::ARROWS_CLOCKWISE, p().muted) } else { (icon::CLOCK, p().warn) };
+            ui.label(ico(glyph).color(color));
+            ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
+        });
+        let last = t.items.iter().rev().find(|i| i.detail == item.detail).is_some_and(|i| i.id == item.id);
+        if last && t.overload.waiting == Some(OverloadWait::Both) {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                let now = ui.button("Try now");
+                self.hot.insert("overload-now", now.rect);
+                if now.clicked() {
+                    self.core.retry_now(&t.id);
+                }
+                let change = ui.button("Change setting");
+                self.hot.insert("overload-change", change.rect);
+                if change.clicked() {
+                    if !self.show_settings {
+                        self.toggle_settings();
+                    }
+                    self.settings_tab = 1;
+                }
+            });
+        }
+    }
+
+    fn review_card(&self, ui: &mut Ui, item: &Item, by: Provider, state: Reviewed) {
+        let (word, comments) = match state {
+            Reviewed::Running if self.core.reviewing(&item.id) => ("running", String::new()),
+            Reviewed::Running => ("stopped", String::new()),
+            Reviewed::Found(0) => ("done", " · no comments".into()),
+            Reviewed::Found(1) => ("done", " · 1 comment".into()),
+            Reviewed::Found(n) => ("done", format!(" · {n} comments")),
+            Reviewed::Failed => ("failed", String::new()),
+        };
+        card(p().raised).shadow(lift()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(tag(word));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(provider_logo(by, 14.0));
+                        ui.add(egui::Label::new(RichText::new(&item.text).color(p().text)).truncate());
+                    });
+                });
+            });
+            ui.label(RichText::new(format!("{} · read only{comments}", by.short_label())).size(12.0).color(p().muted));
+        });
+    }
+
     fn working_row(&self, ui: &mut Ui, t: &Thread) {
         let shells = if t.provider == Provider::Claude {
             self.core.claude.lock().unwrap().get(&t.id).map_or_else(Vec::new, |proc| proc.background_list())
@@ -1507,9 +1565,18 @@ impl App {
                 Status::WaitingApproval if t.items.iter().any(|i| i.text == QUESTION && matches!(i.kind, Kind::Approval { answer: None, .. })) => "Waiting for your answer",
                 Status::WaitingApproval => "Waiting for your approval",
                 Status::Stopping => "Stopping",
+                _ if t.overload.waiting.is_some() => "Waiting",
                 _ => "Working",
             }
             .into()
+        };
+        let step: String = if t.overload.waiting.is_some() && step == "Waiting" {
+            match t.model.as_str() {
+                "default" => format!("Waiting for {}", t.provider.short_label()),
+                model => format!("Waiting for {}", crate::state::model_label(&self.core.lock(), model)),
+            }
+        } else {
+            step
         };
         let row = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;

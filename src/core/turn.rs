@@ -53,17 +53,24 @@ impl Core {
             if retries.get(thread).is_some_and(|r| r.turn == turn) { retries.remove(thread) } else { None }
         };
         if let Some(r) = retried {
+            let backup = {
+                let st = self.lock();
+                st.thread(thread)
+                    .filter(|t| t.items.iter().any(|i| i.id == r.notice && i.detail == OVERLOAD_NOTE))
+                    .and_then(|t| t.overload.backup.as_ref())
+                    .map(|(model, _)| crate::state::model_label(&st, model))
+            };
             let outcome = match &end {
-                TurnEnd::Completed(_) => format!(". Recovered on retry {}", r.tries),
+                TurnEnd::Completed(_) => match backup {
+                    Some(model) => format!(". {model} answered on retry {}", r.tries),
+                    None => format!(". Recovered on retry {}", r.tries),
+                },
                 TurnEnd::Failed(_) | TurnEnd::SendFailed(_) => format!(". Gave up after {} retries", r.tries),
                 _ => ". Retry stopped".to_string(),
             };
             self.edit(thread, |t| {
-                if let Some(i) = t.item_mut(&r.notice)
-                    && let Some(at) = i.text.find(". Retrying in ")
-                {
-                    i.text.truncate(at);
-                    i.text.push_str(&outcome);
+                if let Some(i) = t.item_mut(&r.notice) {
+                    end_retry_note(i, &outcome);
                 }
             });
         }
@@ -151,18 +158,39 @@ impl Core {
     }
 
     /// A transiently failed turn stays Running and is sent again after 5, 20, then 60 s, resuming its
-    /// session; the next failure ends it as usual. Returns the request to resend and the wait.
+    /// session; the next failure ends it as usual. An overloaded model is instead waited for, or covered
+    /// by the next model down for this one turn. Returns the request to resend and the wait.
     pub(super) fn schedule_retry(&self, thread: &str, turn: u64, why: &str) -> Option<(String, Vec<String>, Duration)> {
         let now = unix_now();
+        // Read before the state lock: reap_idle takes the codex slot first, then the state.
+        let live = crate::mcp::CODEX_TIERS.map(|(_, class, _)| crate::codex::codex_model(self, class));
         self.update(|st| {
             let codex_reset = st.codex_limits.as_ref().filter(|l| l.used_percent >= 100.0).and_then(|l| l.resets_at);
             let t = st.thread(thread).filter(|t| t.active_turn(turn) && t.status != Status::Stopping && t.context.rebuilding == 0)?;
-            let reset = provider::reset_at(t.provider, why, now, codex_reset);
-            let mut retried = self.retried.lock().unwrap();
-            let (tries, old) = retried.get(thread).filter(|r| r.turn == turn).map_or((0, String::new()), |r| (r.tries, r.notice.clone()));
-            if !transient(why, reset.map(|at| at - now)) || tries >= RETRY_DELAYS.len() || self.compacting.lock().unwrap().get(thread) == Some(&turn) {
+            if self.compacting.lock().unwrap().get(thread) == Some(&turn) {
                 return None;
             }
+            let mut retried = self.retried.lock().unwrap();
+            let (tries, soft, waits, old) = retried
+                .get(thread)
+                .filter(|r| r.turn == turn)
+                .map_or((0, 0, 0, String::new()), |r| (r.tries, r.soft, r.waits, r.notice.clone()));
+            let busy = overloaded(why);
+            let held = t.overload.backup.clone();
+            let next = (busy && held.is_none() && st.settings.overload_backup)
+                .then(|| {
+                    let listed = provider::Listed { codex_live: &live, codex: &st.codex_models, agy: &st.agy_models };
+                    provider::backup_model(t.provider, &t.model, &st.settings, listed)
+                })
+                .flatten();
+            let delay = if next.is_some() {
+                0
+            } else if busy {
+                (waits < OVERLOAD_WAITS).then_some(OVERLOAD_WAIT)?
+            } else {
+                let reset = provider::reset_at(t.provider, why, now, codex_reset);
+                *transient(why, reset.map(|at| at - now)).then(|| RETRY_DELAYS.get(soft)).flatten()?
+            };
             let asked = t.items.iter().rposition(|i| i.kind == Kind::User && i.detail != STEER_DETAIL)?;
             let produced = t.harness.self_started || t.session.is_some() && t.items[asked..].iter().any(|i| matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Thinking));
             let (text, images) = if produced {
@@ -170,37 +198,75 @@ impl Core {
             } else {
                 (turn_prompt(t, &t.items[asked].text), t.items[asked].attachments.clone())
             };
+            let label = |model: &str| match model {
+                "default" => t.provider.short_label().to_string(),
+                model => crate::state::model_label(st, model),
+            };
+            let (note, detail) = match (&next, &held) {
+                (Some((backup, _)), _) => (format!("{} is overloaded. {} is answering this turn.", label(&t.model), label(backup)), BACKUP_NOTE),
+                (None, Some((backup, _))) if busy => {
+                    (format!("{} and {} are both overloaded. Trying again in {delay} s.", label(&t.model), label(backup)), OVERLOAD_NOTE)
+                }
+                (None, None) if busy => (format!("{} is overloaded. Trying again in {delay} s.", label(&t.model)), OVERLOAD_NOTE),
+                _ => {
+                    let short = truncate(why.lines().next().unwrap_or_default(), 160).replace(". Send again to continue", "");
+                    (format!("{} error: {short}. Retrying in {delay} s ({}/{})", t.provider.short_label(), soft + 1, RETRY_DELAYS.len()), "")
+                }
+            };
+            let overload = Overload {
+                waiting: (busy && next.is_none()).then_some(if held.is_some() { OverloadWait::Both } else { OverloadWait::Model }),
+                backup: next.clone().or(held),
+            };
             let t = st.thread_mut(thread).unwrap();
             // The failed attempt's steps and approvals are over; the retry starts its own.
             finish_thread(t);
             t.status = Status::Running;
+            t.overload = overload;
             self.kill_agent(thread);
-            let delay = RETRY_DELAYS[tries];
-            let name = t.provider.short_label();
-            let short = truncate(why.lines().next().unwrap_or_default(), 160).replace(". Send again to continue", "");
-            let note = format!("{name} error: {short}. Retrying in {delay} s ({}/{})", tries + 1, RETRY_DELAYS.len());
-            let notice = match t.item_mut(&old) {
+            // The line saying which backup answered stays; a later unrelated retry gets its own.
+            let notice = match t.item_mut(&old).filter(|i| i.detail != BACKUP_NOTE || !detail.is_empty()) {
                 Some(i) => {
-                    i.text = note;
+                    (i.text, i.detail) = (note, detail.into());
                     old
                 }
                 None => {
-                    let i = Item::new(Kind::Notice, note);
+                    let mut i = Item::new(Kind::Notice, note);
+                    i.detail = detail.into();
                     let id = i.id.clone();
                     t.items.push(i);
                     id
                 }
             };
-            retried.insert(thread.to_string(), Retry { turn, tries: tries + 1, notice, waiting: true });
+            let retry = Retry {
+                turn,
+                tries: tries + 1,
+                soft: soft + usize::from(!busy),
+                waits: waits + usize::from(busy && next.is_none()),
+                notice,
+                waiting: true,
+            };
+            retried.insert(thread.to_string(), retry);
             self.save_thread(t);
-            self.log_event("retry", thread, json!({"turn": turn, "try": tries + 1, "delay_s": delay}));
+            self.log_event("retry", thread, json!({"turn": turn, "try": tries + 1, "delay_s": delay, "overloaded": busy, "backup": next.map(|b| b.0)}));
             Some((text, images, Duration::from_secs(delay)))
         })
     }
 
+    pub fn retry_now(&self, thread: &str) {
+        self.update(|st| {
+            if let Some(t) = st.thread_mut(thread) {
+                t.overload.waiting = None;
+            }
+        });
+    }
+
     /// Sleep out the backoff; a Stop, cancel or new message in the meantime wakes this at once and ends or drops the retry.
     pub(super) fn await_retry(self: &Arc<Self>, thread: &str, turn: u64, text: String, images: Vec<String>, delay: Duration) -> Option<TurnStart> {
-        self.wait_until(delay, |st| !st.thread(thread).is_some_and(|t| t.active_turn(turn) && t.status == Status::Running));
+        let held = delay == Duration::from_secs(OVERLOAD_WAIT);
+        self.wait_until(delay, |st| {
+            !st.thread(thread).is_some_and(|t| t.active_turn(turn) && t.status == Status::Running && (!held || t.overload.waiting.is_some()))
+        });
+        self.retry_now(thread);
         let (provider, status) = {
             let st = self.lock();
             // Under the state lock, so a send after this queues behind the retry instead of replacing it.
@@ -301,12 +367,13 @@ impl Core {
             }
             let (trail, spike) = if compacted { Default::default() } else { confidence(&t.items[turn_opening(&t.items).map_or(0, |n| n + 1)..]) };
             let run = json!({
-                "turn": turn, "end": end.kind(), "worker": t.is_worker(), "provider": t.provider.name(), "model": t.model,
-                "effort": t.effort, "tier": t.tier, "tokens_in": tin, "tokens_cached": tcached, "tokens_out": tout, "duration_ms": ms,
+                "turn": turn, "end": end.kind(), "worker": t.is_worker(), "provider": t.provider.name(), "model": t.run_model(),
+                "effort": t.run_effort(), "tier": t.tier, "tokens_in": tin, "tokens_cached": tcached, "tokens_out": tout, "duration_ms": ms,
                 "claude_cache_writes": writes,
                 "confidence_first": trail.first(), "confidence_last": trail.last(), "spiked": spike.is_some(),
             });
             self.log_event("turn_end", thread, run);
+            self.plan_ran(t.provider, thread);
             // Record finished initial worker turns for failure hints and adaptive routing (skip transient/quota outages).
             let worker_traj = (!compacted && t.is_worker() && t.turn == 1).then(|| {
                 let tier = t.tier.clone().unwrap_or_default();

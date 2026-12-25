@@ -271,6 +271,9 @@ fn record_limits(core: &Core, snapshot: &Value) {
         .filter_map(|name| rate_window(&snapshot[name]).map(|limits| (name, limits)))
         .map(|(name, limits)| {
             core.usage_warn("Codex", name, limits.used_percent, limits.resets_at);
+            if limits.window_mins.is_some_and(|mins| mins >= 10_000) {
+                core.week_reading(Provider::Codex, limits.used_percent, limits.resets_at);
+            }
             limits
         })
         .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent));
@@ -283,10 +286,14 @@ fn record_limits(core: &Core, snapshot: &Value) {
 pub fn load_usage(core: &Arc<Core>) {
     let core = core.clone();
     std::thread::spawn(move || {
+        core.plan_fetch(Provider::Codex, Some(false));
         if let Ok(server) = ensure(&core, true)
             && let Ok(reply) = server.request("account/rateLimits/read", Value::Null, Duration::from_secs(20))
         {
             record_limits(&core, &reply["rateLimits"]);
+            core.plan_fetch(Provider::Codex, None);
+        } else {
+            core.plan_fetch(Provider::Codex, Some(true));
         }
     });
 }
@@ -552,12 +559,12 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[Strin
 
 fn turn_params(t: &Thread, codex_id: &str, input: Value) -> Value {
     let mut turn = json!({"threadId": codex_id, "input": input, "approvalsReviewer": "user"});
-    if let Some(e) = &t.effort {
+    if let Some(e) = t.run_effort() {
         turn["effort"] = json!(e);
     }
     // A model picked mid-thread applies from this turn on, in the same session.
-    if t.model != "default" {
-        turn["model"] = json!(t.model);
+    if t.run_model() != "default" {
+        turn["model"] = json!(t.run_model());
     }
     // The server may still hold the loaded thread with its old sandbox, so a scout asks per turn.
     if t.scout && !t.walled {
@@ -2174,6 +2181,7 @@ mod tests {
             ask_push: false,
             routed_note: None,
             tried_providers: Vec::new(),
+            overload: Default::default(),
             resume_at: None,
             resume_text: None,
             handoff: None,

@@ -1,5 +1,6 @@
 use super::diff::{DiffDraft, DiffNote};
 use super::*;
+use crate::core::reviewer_for;
 use crate::store::{EditorDraft, Store};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Read;
@@ -13,6 +14,12 @@ const AUTOSAVE_DELAY: Duration = Duration::from_millis(450);
 const AUTOSAVE_FOLLOWUP: Duration = Duration::from_millis(250);
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 const SAVED_BADGE_SECS: u64 = 2;
+
+struct Reviewer {
+    own: Provider,
+    walled: bool,
+    last: Option<(Item, bool)>,
+}
 
 type Picked = ((Option<String>, String, usize), usize, usize, String, egui::Pos2);
 
@@ -1835,7 +1842,7 @@ impl App {
         let (files, staged) = (view.files.as_slice(), view.staged.as_slice());
         let store = notes_id(&self.git_project, &self.git_thread);
         if matches!(changes, Some(Ok(_))) {
-            ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<DiffNote>>(store).retain(|c| c.still_in(files.iter().chain(staged))));
+            self.sync_notes(ui, store, view);
         }
         let folders: BTreeSet<&str> = files.iter().chain(staged).map(|f| folder(&f.path)).filter(|dir| !dir.is_empty()).collect();
         Frame::new().inner_margin(Margin { left: 16, right: 20, top: 10, bottom: 10 }).show(ui, |ui| {
@@ -1972,7 +1979,12 @@ impl App {
                     _ if self.git_thread.is_some() => ("No changes in this thread", p().faint),
                     _ => ("No changes", p().faint),
                 };
-                Frame::new().inner_margin(16).show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).color(color)).wrap()));
+                Frame::new().inner_margin(16).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+                    if matches!(changes, Some(Ok(_))) && text == "No changes in this thread" {
+                        ui.add(egui::Label::new(RichText::new("There is nothing to review yet.").size(12.0).color(p().faint)).wrap());
+                    }
+                });
             }
             Frame::new().inner_margin(Margin::symmetric(8, 0)).show(ui, |ui| self.changes_list(ui, view, store, None, &mut open_editor_path, &mut asked));
         });
@@ -2350,8 +2362,167 @@ impl App {
         expanded
     }
 
+    fn sync_notes(&mut self, ui: &mut Ui, store: egui::Id, view: &crate::git::ChangeView) {
+        let dropped = ui.data_mut(|d| d.remove_temp::<Vec<DiffNote>>(DiffNote::dropped(store))).unwrap_or_default();
+        if let Some(thread) = self.review_thread() {
+            for note in &dropped {
+                if let Some((_, card)) = &note.by {
+                    self.core.drop_findings(&thread, card, Some((&note.path, note.line, &note.note)));
+                }
+            }
+        }
+        let found = self.latest_review().map_or_else(Vec::new, |(card, _)| self.review_comments(card));
+        ui.data_mut(|d| {
+            let notes = d.get_temp_mut_or_default::<Vec<DiffNote>>(store);
+            notes.retain(|c| c.by.is_none());
+            notes.extend(found);
+            notes.retain(|c| c.still_in(view.files.iter().chain(&view.staged)));
+        });
+    }
+
+    fn review_comments(&mut self, card: Item) -> Vec<DiffNote> {
+        let Kind::Review { by, .. } = card.kind else { return vec![] };
+        match &self.review_notes {
+            Some((id, detail, notes)) if *id == card.id && *detail == card.detail => notes.clone(),
+            _ => {
+                let notes: Vec<DiffNote> = card.findings().into_iter().map(|f| DiffNote::from_review(f, by, &card.id)).collect();
+                self.review_notes = Some((card.id, card.detail, notes.clone()));
+                notes
+            }
+        }
+    }
+
+    // The project view keeps its reviews in a thread it never selects, so the diff stays on screen.
+    fn review_thread(&self) -> Option<String> {
+        if self.git_thread.is_some() {
+            return self.git_thread.clone();
+        }
+        let (project, holder) = self.project_review.as_ref()?;
+        if self.project.as_ref() != Some(project) {
+            return None;
+        }
+        self.core.ensure_loaded(holder);
+        self.core.lock().thread(holder).map(|t| t.id.clone())
+    }
+
+    fn latest_review(&self) -> Option<(Item, bool)> {
+        let thread = self.review_thread()?;
+        let st = self.core.lock();
+        let items = &st.thread(&thread)?.items;
+        let at = items.iter().rposition(|i| matches!(i.kind, Kind::Review { .. }))?;
+        Some((items[at].clone(), !items[at..].iter().any(|i| i.kind == Kind::User)))
+    }
+
+    fn reviewer(&self) -> Reviewer {
+        let last = self.latest_review();
+        let st = self.core.lock();
+        let thread = self.git_thread.as_deref().and_then(|id| st.thread(id));
+        let own = thread.map_or_else(|| st.settings.provider(), |t| t.provider);
+        let walled = thread.is_some_and(|t| t.walled);
+        Reviewer { own, walled, last }
+    }
+
+    fn cli_found(&mut self, by: Provider, path: &str) -> bool {
+        match self.review_cli.get(&by) {
+            Some((at, searched, found)) if searched == path && at.elapsed() < Duration::from_secs(5) => *found,
+            _ => {
+                let found = crate::env::resolve(by.name(), path).is_some();
+                self.review_cli.insert(by, (Instant::now(), path.to_string(), found));
+                found
+            }
+        }
+    }
+
+    fn unready(&mut self, by: Provider, walled: bool) -> Option<String> {
+        let name = by.short_label();
+        let prefs = self.core.lock().settings.prefs(by).clone();
+        if walled && by == Provider::Codex {
+            Some("Codex cannot be kept out of a captain job's walled folders.".into())
+        } else if !prefs.enabled {
+            Some(format!("Turn on {name} in Settings › Providers to review with it."))
+        } else if !self.cli_found(by, &prefs.path) {
+            Some(format!("Install {name} and sign in to review with it."))
+        } else {
+            None
+        }
+    }
+
+    fn review_outcome(&mut self, ui: &mut Ui, reviewer: &Reviewer, view: &crate::git::ChangeView) {
+        let Some((card, true)) = &reviewer.last else { return };
+        let Kind::Review { by, state } = card.kind else { return };
+        match state {
+            Reviewed::Found(0) => {
+                ui.horizontal(|ui| {
+                    ui.label(ico(icon::CHECK_CIRCLE).color(p().good));
+                    ui.add(egui::Label::new(RichText::new(format!("{} found nothing to fix.", by.short_label())).color(p().muted)).wrap());
+                });
+            }
+            Reviewed::Failed => {
+                let instead = if by == reviewer.own { reviewer_for(reviewer.own) } else { reviewer.own };
+                let offered = instead != Provider::Agy && instead != by && self.unready(instead, reviewer.walled).is_none();
+                Frame::new()
+                    .fill(p().bad.gamma_multiply(0.12))
+                    .stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.45)))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(&card.detail).size(12.5).color(p().text)).selectable(true).wrap());
+                        if offered {
+                            ui.add_space(8.0);
+                            let other = ui.button(format!("Review with {} instead", instead.short_label()));
+                            self.hot.insert("review-instead", other.rect);
+                            if other.clicked() {
+                                self.ask_reviewer(instead, reviewer.own, view);
+                            }
+                        }
+                    });
+            }
+            Reviewed::Running | Reviewed::Found(_) => {}
+        }
+    }
+
+    fn review_button(&mut self, ui: &mut Ui, reviewer: &Reviewer, view: &crate::git::ChangeView) {
+        let running = reviewer.last.as_ref().and_then(|(card, _)| match card.kind {
+            Kind::Review { by, state: Reviewed::Running } if self.core.reviewing(&card.id) => Some(by),
+            _ => None,
+        });
+        let by = running.unwrap_or_else(|| reviewer_for(reviewer.own));
+        let unready = self.unready(by, reviewer.walled);
+        let empty = view.files.is_empty() && view.staged.is_empty();
+        let label = match running {
+            Some(_) => format!("{} is reviewing…", by.short_label()),
+            None => format!("Review with {}", by.short_label()),
+        };
+        let enabled = running.is_none() && !empty && unready.is_none() && self.git_project.is_some();
+        let button = egui::Button::new((provider_logo(by, 14.0), label)).min_size(egui::vec2(ui.available_width(), 28.0));
+        let review = ui.add_enabled(enabled, button).on_hover_text("A second agent reads the diff. It cannot change files.");
+        self.hot.insert("review", review.rect);
+        if review.clicked() {
+            self.ask_reviewer(by, reviewer.own, view);
+        }
+        if let Some(why) = unready {
+            ui.add(egui::Label::new(RichText::new(why).size(12.0).color(p().muted)).wrap());
+        }
+    }
+
+    fn ask_reviewer(&mut self, by: Provider, own: Provider, view: &crate::git::ChangeView) {
+        let thread = match (self.review_thread(), &self.project) {
+            (Some(thread), _) => thread,
+            (None, Some(project)) => {
+                let id = self.core.new_thread(project, own, "default", None);
+                self.core.edit(&id, |t| t.title = "Review the changes".into());
+                self.project_review = Some((project.clone(), id.clone()));
+                id
+            }
+            (None, None) => return,
+        };
+        let files = view.staged.iter().chain(&view.files).cloned().collect();
+        self.core.second_review(&thread, by, view.root.clone(), files);
+    }
+
     fn changes_footer(&mut self, ui: &mut Ui, view: &crate::git::ChangeView) {
-        let (files, committable) = (view.files.as_slice(), view.committable.as_slice());
+        let committable = view.committable.as_slice();
         let staged = view.staged.len();
         let available = ui.available_rect_before_wrap();
         let margin = Margin::symmetric(16, 12);
@@ -2362,6 +2533,31 @@ impl App {
                 ui.set_max_height((available.height() - margin.sum().y - ui.spacing().interact_size.y).max(0.0));
                 let r = ui.max_rect();
                 ui.painter().hline(available.x_range(), r.top() - f32::from(margin.top), Stroke::new(1.0, p().line));
+                let store = notes_id(&self.git_project, &self.git_thread);
+                let reviewer = self.reviewer();
+                self.review_outcome(ui, &reviewer, view);
+                let notes = ui.data(|d| d.get_temp::<Vec<DiffNote>>(store)).unwrap_or_default();
+                if !notes.is_empty() {
+                    let label = format!("Send {} comment{}", notes.len(), if notes.len() == 1 { "" } else { "s" });
+                    let send = ui.add(primary_button(&label).min_size(egui::vec2(ui.available_width(), 28.0)));
+                    self.hot.insert("send-comments", send.rect);
+                    if send.clicked() {
+                        // Sending may open a new thread, after which the project view's holder is out of reach.
+                        let held = self.review_thread().zip(reviewer.last.as_ref().map(|(card, _)| card.id.clone()));
+                        let list: Vec<String> =
+                            notes.iter().map(|c| format!("- {}:{} `{}`: {}", c.path, c.line, c.text, c.note)).collect();
+                        let text = format!(
+                            "Review comments on the current diff:\n\n{}\n\nAddress each one, then summarize what you changed.",
+                            list.join("\n")
+                        );
+                        if self.send_to_focused_or_new(&text, reviewer.own, true) {
+                            ui.data_mut(|d| d.remove::<Vec<DiffNote>>(store));
+                            if let Some((thread, card)) = &held {
+                                self.core.drop_findings(thread, card, None);
+                            }
+                        }
+                    }
+                }
                 ui.add(
                     egui::TextEdit::singleline(&mut self.commit_msg)
                         .id(notes_id(&self.git_project, &self.git_thread).with("commit-edit"))
@@ -2370,29 +2566,6 @@ impl App {
                         .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(12, 8)),
                 );
-                let store = notes_id(&self.git_project, &self.git_thread);
-                let notes = ui.data(|d| d.get_temp::<Vec<DiffNote>>(store)).unwrap_or_default();
-                let (other, enabled) = {
-                    let st = self.core.lock();
-                    let other = self.thread.as_ref().and_then(|id| st.thread(id)).map_or_else(|| st.settings.provider(), |t| t.provider);
-                    (other, st.settings.prefs(other).enabled)
-                };
-                if !notes.is_empty() {
-                    let label = format!("Send {} comment{}", notes.len(), if notes.len() == 1 { "" } else { "s" });
-                    let send = ui.add(primary_button(&label).min_size(egui::vec2(ui.available_width(), 28.0)));
-                    self.hot.insert("send-comments", send.rect);
-                    if send.clicked() {
-                        let list: Vec<String> =
-                            notes.iter().map(|c| format!("- {}:{} `{}`: {}", c.path, c.line, c.text, c.note)).collect();
-                        let text = format!(
-                            "Review comments on the current diff:\n\n{}\n\nAddress each one, then summarize what you changed.",
-                            list.join("\n")
-                        );
-                        if self.send_to_focused_or_new(&text, other, true) {
-                            ui.data_mut(|d| d.remove::<Vec<DiffNote>>(store));
-                        }
-                    }
-                }
                 {
                     let idle = self.git_job.is_none() && !self.review.busy() && !self.review.outdated && self.git_project.is_some();
                     let pending = self.git_job.as_ref().filter(|(_, owner, ..)| *owner == store).map(|(_, _, msg, _)| msg.is_some());
@@ -2436,34 +2609,7 @@ impl App {
                     }
                 }
                 self.bring_controls(ui, store);
-                let label = format!("Review with {}", other.short_label());
-                let review = ui.add_enabled(
-                    (!files.is_empty() || staged > 0) && enabled,
-                    egui::Button::new((provider_logo(other, 14.0), label)).min_size(egui::vec2(ui.available_width(), 28.0)),
-                ).on_disabled_hover_text(if enabled { "No changes to review" } else { "Enable this provider in Settings" });
-                self.hot.insert("review", review.rect);
-                if review.clicked() {
-                    let prompt = {
-                        let st = self.core.lock();
-                        if let Some(t) = self.git_thread.as_ref().and_then(|id| st.thread(id)) {
-                            let base = t.items.iter().find_map(|i| i.snapshot.as_deref()).unwrap_or("HEAD");
-                            let base = base.split('@').next().unwrap_or("HEAD");
-                            let mut by_tree = std::collections::BTreeMap::new();
-                            let paths: BTreeSet<&String> = view.staged.iter().chain(files).map(|f| &f.path).collect();
-                            for f in paths {
-                                let trees = t.change_trees.get(f).map_or((base, ""), |(a, b)| (a.as_str(), b.as_str()));
-                                by_tree.entry(trees).or_insert_with(Vec::new).push(f);
-                            }
-                            let paths = by_tree.into_iter().map(|((before, after), paths)| {
-                                format!("- Compare {before} {after} with `git diff --no-renames`, limited to these literal paths: {paths:?}")
-                            }).collect::<Vec<_>>().join("\n");
-                            format!("Review the following changes for this thread. List concrete bugs, risky changes and missing tests, most severe first, with file:line. Do not edit files.\n{paths}")
-                        } else {
-                            REVIEW_PROMPT.to_owned()
-                        }
-                    };
-                    self.send_to_focused_or_new(&prompt, other, false);
-                }
+                self.review_button(ui, &reviewer, view);
                 if let Some((owner, note)) = &self.git_note
                     && *owner == store
                 {
@@ -2993,6 +3139,138 @@ mod tests {
         }
         assert_eq!(app.thread, Some(id));
         assert!(!app.show_agents && app.draft.is_empty());
+    }
+
+    #[test]
+    fn a_reviewers_comments_stay_one_row_each_in_the_diff_and_can_be_dropped() {
+        let dir = crate::core::tests::TestDir::new();
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let cwd = repo.to_str().unwrap();
+        assert!(std::process::Command::new("git").current_dir(&repo).args(["init", "-q", "--template="]).status().unwrap().success());
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        let before = crate::git::snapshot(cwd, Duration::from_secs(10)).unwrap();
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        let after = crate::git::snapshot(cwd, Duration::from_secs(10)).unwrap();
+
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(cwd);
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let found = ["First problem.", "Second problem."]
+            .map(|note| crate::core::Finding { path: "a.txt".into(), line: 1, new_side: true, text: "two".into(), note: note.into() });
+        let mut card = Item::new(Kind::Review { by: Provider::Codex, state: Reviewed::Found(2) }, "Review the changes");
+        card.detail = serde_json::to_string(&found).unwrap();
+        app.core.edit(&id, |t| {
+            t.change_trees.insert("a.txt".into(), (before, after));
+            t.touched_paths.push("a.txt".into());
+            t.items.push(card);
+        });
+        app.open_thread(project, id.clone());
+        app.show_changes = true;
+        app.editor.tab = RightTab::Changes;
+        app.editor.expanded = true;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let frame = |app: &mut App, events| {
+            app.hot.clear();
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                app.update_git(&ctx);
+                app.changes_content(ui);
+            });
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            nodes.iter().filter(|(_, n)| n.label() == Some("Drop this comment")).filter_map(|(_, n)| n.bounds()).collect::<Vec<_>>()
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        while frame(&mut app, vec![]).len() < 2 {
+            assert!(Instant::now() < until, "the comments never showed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        frame(&mut app, vec![]);
+        let drops = frame(&mut app, vec![]);
+        assert!(drops[1].y0 - drops[0].y0 < 60.0, "{drops:?}");
+
+        let pos = egui::pos2((drops[0].x0 + drops[0].x1) as f32 / 2.0, (drops[0].y0 + drops[0].y1) as f32 / 2.0);
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, vec![egui::Event::PointerMoved(pos), button]);
+        }
+        assert_eq!(frame(&mut app, vec![]).len(), 1);
+        let kept: Vec<String> = app.core.lock().thread(&id).unwrap().items.iter().flat_map(|i| i.findings()).map(|f| f.note).collect();
+        assert_eq!(kept, ["Second problem."]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_review_asked_for_in_the_project_view_stays_on_that_diff() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::core::tests::TestDir::new();
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(std::process::Command::new("git").current_dir(&repo).args(["init", "-q", "--template="]).status().unwrap().success());
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        let reviewer = dir.0.join("codex");
+        std::fs::write(&reviewer, r##"#!/bin/sh
+cat <<'END'
+{"type":"item.completed","item":{"type":"agent_message","text":"[{\"file\":\"a.txt\",\"line\":1,\"comment\":\"First problem.\"}]"}}
+END
+"##).unwrap();
+        std::fs::set_permissions(&reviewer, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.core.update(|st| st.settings.codex.path = reviewer.to_string_lossy().into_owned());
+        let project = app.core.open_project(repo.to_str().unwrap());
+        app.project = Some(project);
+        app.thread = None;
+        app.show_changes = true;
+        app.editor.tab = RightTab::Changes;
+        app.editor.expanded = true;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let frame = |app: &mut App, events| {
+            app.hot.clear();
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                app.update_git(&ctx);
+                app.changes_content(ui);
+            });
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            nodes.iter().filter(|(_, n)| n.label() == Some("Drop this comment")).count()
+        };
+        let click = |app: &mut App, pos| {
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                frame(app, vec![egui::Event::PointerMoved(pos), button]);
+            }
+        };
+        let until = Instant::now() + Duration::from_secs(20);
+        while app.changes.as_ref().is_none_or(|view| view.as_ref().is_ok_and(|view| view.files.is_empty())) || !app.hot.contains_key("review") {
+            assert!(Instant::now() < until, "the diff never showed");
+            std::thread::sleep(Duration::from_millis(5));
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![]);
+        let review = app.hot["review"].center();
+        click(&mut app, review);
+        while frame(&mut app, vec![]) < 1 {
+            assert!(Instant::now() < until, "the comment never showed on the project's diff");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((app.thread.clone(), app.core.lock().threads.len()), (None, 1));
+
+        app.core.store.flush();
+        app.core.collect_garbage(Duration::ZERO);
+        assert!(!app.core.lock().threads[0].loaded);
+        frame(&mut app, vec![]);
+        assert_eq!(frame(&mut app, vec![]), 1, "an unloaded transcript took the comment with it");
     }
 
     #[test]

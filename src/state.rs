@@ -115,6 +115,17 @@ pub enum Kind {
     Child {
         thread: String,
     },
+    Review {
+        by: Provider,
+        state: Reviewed,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Hash, Serialize, Deserialize)]
+pub enum Reviewed {
+    Running,
+    Found(usize),
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -184,6 +195,7 @@ impl Item {
             Kind::Thinking => "thinking",
             Kind::Notice => "notice",
             Kind::Child { .. } => "child",
+            Kind::Review { .. } => "review",
         }
     }
 
@@ -512,6 +524,8 @@ pub struct Thread {
     /// Providers already attempted on the current auto-switch chain to prevent ping-pong loops.
     #[serde(skip)]
     pub tried_providers: Vec<Provider>,
+    #[serde(skip)]
+    pub overload: Overload,
     /// Unix seconds at which a usage-limit failure is sent again (`resume_text`); cleared by any new turn.
     #[serde(default)]
     pub resume_at: Option<i64>,
@@ -543,6 +557,18 @@ pub struct Thread {
     pub loaded: bool,
     #[serde(skip)]
     pub touched: Option<std::time::Instant>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Overload {
+    pub backup: Option<(String, String)>,
+    pub waiting: Option<OverloadWait>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OverloadWait {
+    Model,
+    Both,
 }
 
 const HELPERS_KEPT: usize = 200;
@@ -709,6 +735,14 @@ impl Thread {
     pub fn summary(&self) -> Thread {
         Thread { touched_paths: self.touched_paths.iter().take(50).cloned().collect(), ..self.list_entry() }
     }
+    pub fn run_model(&self) -> &str {
+        self.overload.backup.as_ref().map_or(&self.model, |(model, _)| model)
+    }
+
+    pub fn run_effort(&self) -> Option<&String> {
+        self.overload.backup.as_ref().map(|(_, effort)| effort).or(self.effort.as_ref())
+    }
+
     /// The summary without touched paths, for lists drawn every frame.
     pub fn list_entry(&self) -> Thread {
         Thread {
@@ -750,6 +784,7 @@ impl Thread {
             ask_push: self.ask_push,
             routed_note: self.routed_note.clone(),
             tried_providers: Vec::new(),
+            overload: self.overload.clone(),
             resume_at: self.resume_at,
             resume_text: None,
             handoff: None,
@@ -819,6 +854,57 @@ impl Schedule {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanUse {
+    #[serde(default)]
+    pub claude: WeekUse,
+    #[serde(default)]
+    pub codex: WeekUse,
+}
+
+impl PlanUse {
+    pub fn week(&self, provider: Provider) -> Option<&WeekUse> {
+        match provider {
+            Provider::Claude => Some(&self.claude),
+            Provider::Codex => Some(&self.codex),
+            Provider::Agy => None,
+        }
+    }
+    pub fn week_mut(&mut self, provider: Provider) -> Option<&mut WeekUse> {
+        match provider {
+            Provider::Claude => Some(&mut self.claude),
+            Provider::Codex => Some(&mut self.codex),
+            Provider::Agy => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WeekUse {
+    pub reading: Option<Reading>,
+    pub days: Vec<DayUse>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reading {
+    pub percent: f64,
+    pub resets_at: i64,
+    pub at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DayUse {
+    pub day: i64,
+    pub shares: Vec<Share>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Share {
+    pub thread: String,
+    pub title: String,
+    pub percent: f64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
     /// Schema version of `state.json`.
@@ -850,6 +936,8 @@ pub struct State {
     pub claude_limits: Vec<(String, f64, Option<i64>)>,
     #[serde(default)]
     pub agy_limits: Vec<(String, f64, Option<i64>)>,
+    #[serde(default)]
+    pub plan_use: PlanUse,
     /// One-time message for the user, e.g. that saved state had to be recovered.
     #[serde(skip)]
     pub notice: Option<String>,
@@ -924,6 +1012,7 @@ pub struct Settings {
     pub provider_order: Vec<Provider>,
     /// Automatically move to the next enabled provider in `provider_order` when a limit or send error hits.
     pub auto_switch: bool,
+    pub overload_backup: bool,
     /// Lead Claude threads ask for the 1-hour prompt cache instead of 5 minutes.
     pub lead_cache_1h: bool,
     pub agent_context: bool,
@@ -1030,6 +1119,7 @@ impl Default for Settings {
             agy: ProviderPrefs { enabled: false, ..ProviderPrefs::default() },
             provider_order: Provider::ALL.to_vec(),
             auto_switch: false,
+            overload_backup: false,
             lead_cache_1h: true,
             agent_context: true,
             computer_use: false,
@@ -1322,6 +1412,11 @@ fn carve(wall: std::path::PathBuf, keep: &[std::path::PathBuf], walls: &mut Vec<
         }
     }
 }
+
+pub(crate) const SECRETS: [&str; 15] = [
+    ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker/config.json", ".config/gcloud", ".config/gh", ".netrc", ".git-credentials",
+    ".npmrc", ".cargo/credentials.toml", ".codex/auth.json", ".claude/.credentials.json", "Library/Keychains",
+];
 
 fn git_common_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     let git = dir.ancestors().map(|a| a.join(".git")).find(|g| g.exists())?;
@@ -1641,6 +1736,7 @@ mod tests {
             ask_push: false,
             routed_note: None,
             tried_providers: Vec::new(),
+            overload: Default::default(),
             resume_at: None,
             resume_text: None,
             handoff: None,
@@ -1763,6 +1859,7 @@ mod tests {
                 ask_push: false,
                 routed_note: None,
                 tried_providers: Vec::new(),
+                overload: Default::default(),
                 resume_at: None,
                 resume_text: None,
                 handoff: None,

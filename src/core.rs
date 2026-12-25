@@ -9,9 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod plan;
 mod provider;
+mod review;
 pub(crate) mod schedule;
 mod turn;
+pub(crate) use review::{Finding, reviewer_for};
 #[cfg(test)]
 use provider::codex_for_tier;
 
@@ -495,7 +498,7 @@ pub(crate) fn transient(why: &str, reset_in: Option<i64>) -> bool {
     let body = low.strip_prefix("usage limit reached: ").unwrap_or(&low);
     let word = |w: &str| body.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w);
     let has = |keys: &[&str]| keys.iter().any(|k| body.contains(k));
-    if has(&SIGNED_OUT) || has(&["invalid_request", "invalid request", "starts fresh", "no such file", "not installed"]) || ["400", "401", "403", "404"].into_iter().any(word) {
+    if fatal(body) {
         return false;
     }
     if usage_spent(body) {
@@ -506,10 +509,38 @@ pub(crate) fn transient(why: &str, reset_in: Option<i64>) -> bool {
         || ["500", "502", "503", "504", "529"].into_iter().any(word)
 }
 
+fn fatal(low: &str) -> bool {
+    let keys = ["invalid_request", "invalid request", "starts fresh", "no such file", "not installed"];
+    SIGNED_OUT.iter().chain(&keys).any(|k| low.contains(k)) || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| ["400", "401", "403", "404"].contains(&x))
+}
+
+const OVERLOAD_WAIT: u64 = 30;
+const OVERLOAD_WAITS: usize = 10;
+pub(crate) const OVERLOAD_NOTE: &str = "overload:wait";
+pub(crate) const BACKUP_NOTE: &str = "overload:backup";
+
+fn overloaded(why: &str) -> bool {
+    let low = why.to_lowercase();
+    !usage_spent(&low) && !fatal(&low) && (low.contains("overloaded") || low.contains("experiencing high load") || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "529"))
+}
+
+fn end_retry_note(note: &mut Item, outcome: &str) {
+    match [". Retrying in ", ". Trying again in "].iter().find_map(|marker| note.text.find(marker)) {
+        Some(at) => note.text.truncate(at),
+        None if note.detail == BACKUP_NOTE && !outcome.starts_with(". Recovered") => {
+            note.text.truncate(note.text.trim_end_matches('.').len());
+        }
+        None => return,
+    }
+    note.text.push_str(outcome);
+}
+
 /// A turn's automatic retries: how many it has had, their one notice, and whether one is waiting out its backoff.
 struct Retry {
     turn: u64,
     tries: usize,
+    soft: usize,
+    waits: usize,
     notice: String,
     waiting: bool,
 }
@@ -569,6 +600,9 @@ pub struct Core {
     dupe_notes: Mutex<HashMap<String, DupeState>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
     usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
+    reviews: Mutex<HashSet<String>>,
+    plan_ran: Mutex<HashSet<(Provider, String)>>,
+    plan_fetching: Mutex<HashMap<Provider, bool>>,
     /// Persistent per-project memory, swarm blackboard and outcome trajectories (Ruflo-inspired).
     pub(crate) memory: crate::memory::Memory,
 }
@@ -687,6 +721,9 @@ impl Core {
             peer_notes: Mutex::new(HashMap::new()),
             dupe_notes: Mutex::new(HashMap::new()),
             usage_warned: Mutex::default(),
+            reviews: Mutex::default(),
+            plan_ran: Mutex::default(),
+            plan_fetching: Mutex::default(),
             memory: crate::memory::Memory::default(),
         });
         claude::start_reaper(&core);
@@ -1587,11 +1624,8 @@ impl Core {
             let waiting = self.retried.lock().unwrap().get(thread).filter(|r| r.waiting && r.turn == t.turn && t.status == Status::Running).map(|r| r.notice.clone());
             if let Some(notice) = &waiting {
                 finish_thread(t);
-                if let Some(i) = t.item_mut(notice)
-                    && let Some(at) = i.text.find(". Retrying in ")
-                {
-                    i.text.truncate(at);
-                    i.text.push_str(". Retry cancelled by a new message");
+                if let Some(i) = t.item_mut(notice) {
+                    end_retry_note(i, ". Retry cancelled by a new message");
                 }
             }
             let start = if t.busy() && waiting.is_none() {
@@ -3185,6 +3219,7 @@ fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model:
         ask_push: false,
         routed_note: None,
         tried_providers: Vec::new(),
+        overload: Default::default(),
         resume_at: None,
         resume_text: None,
         handoff: None,
@@ -3505,6 +3540,17 @@ fn handoff_body(t: &Thread, resend: Option<&str>) -> String {
     clip(body.trim_end(), HANDOFF_CAP)
 }
 
+pub(crate) fn day_start(at: i64) -> i64 {
+    let mut tm = local_tm(at);
+    (tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst) = (0, 0, 0, -1);
+    // SAFETY: mktime only normalizes the struct it is given.
+    unsafe { libc::mktime(&mut tm) as i64 }
+}
+
+pub(crate) fn weekday(at: i64) -> usize {
+    local_tm(at).tm_wday as usize % 7
+}
+
 /// Local time of day of a unix time.
 pub(crate) fn clock(at: i64) -> String {
     let tm = local_tm(at);
@@ -3564,6 +3610,7 @@ fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.final_text = None;
     (t.resume_at, t.resume_text) = (None, None);
     t.turn += 1;
+    t.overload = Default::default();
     t.context.warned = false;
     t.context.rebuilding = 0;
     (t.harness.edited, t.harness.self_started) = (false, false);
@@ -3759,6 +3806,7 @@ fn exited_unreaped(pid: u32) -> Option<bool> {
 /// Mark every item finished and expire approvals nobody answered, so a stale card can never
 /// send its request id to a later turn or a restarted provider.
 fn finish_thread(t: &mut Thread) {
+    t.overload = Default::default();
     t.last_active = unix_now();
     t.touched = Some(Instant::now());
     // A tool that never got its real tool_use would otherwise stay as a finished "Preparing" row.
@@ -5105,7 +5153,7 @@ pub(crate) mod tests {
         });
         core.begin_steer(&lead, "go faster").unwrap().unwrap();
         core.update(|st| begin_turn(st.thread_mut(&worker).unwrap(), "go".into()));
-        let why = "API Error: 529 overloaded_error (success)";
+        let why = "API Error: 503 service unavailable";
         assert_eq!(core.schedule_retry(&lead, 1, "Usage limit reached: You've hit your limit, resets 3pm"), None);
         assert_eq!(core.schedule_retry(&lead, 1, why), Some((prompt, images, Duration::from_secs(5))));
         core.edit(&lead, |t| {
@@ -5121,7 +5169,7 @@ pub(crate) mod tests {
         let t = st.thread(&lead).unwrap();
         assert_eq!(t.status, Status::Running);
         let notices: Vec<&str> = t.items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.as_str()).collect();
-        assert_eq!(notices, ["Claude error: API Error: 529 overloaded_error (success). Retrying in 60 s (3/3)"]);
+        assert_eq!(notices, ["Claude error: API Error: 503 service unavailable. Retrying in 60 s (3/3)"]);
         drop(st);
 
         let waiting = core.clone();
@@ -5156,11 +5204,92 @@ pub(crate) mod tests {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "go".into()));
-        assert!(core.schedule_retry(&id, 1, "API Error: 529 overloaded").is_some());
+        assert!(core.schedule_retry(&id, 1, "API Error: 503 unavailable").is_some());
         core.end_turn(&id, 1, TurnEnd::Completed(None));
         let st = core.lock();
         let notices: Vec<&str> = st.thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.as_str()).collect();
-        assert_eq!(notices, ["Codex error: API Error: 529 overloaded. Recovered on retry 1"]);
+        assert_eq!(notices, ["Codex error: API Error: 503 unavailable. Recovered on retry 1"]);
+    }
+
+    fn last_notice(core: &Core, id: &str) -> String {
+        core.lock().thread(id).unwrap().items.iter().rev().find(|i| i.kind == Kind::Notice).unwrap().text.clone()
+    }
+
+    #[test]
+    fn an_overloaded_model_is_waited_for_up_to_five_minutes() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| {
+            let t = st.thread_mut(&id).unwrap();
+            (t.provider, t.model) = (Provider::Claude, "claude-opus-5-6".into());
+            begin_turn(t, "go".into());
+        });
+        let why = "API Error: Repeated 529 Overloaded errors";
+        for _ in 0..OVERLOAD_WAITS {
+            assert_eq!(core.schedule_retry(&id, 1, why).map(|r| r.2), Some(Duration::from_secs(30)));
+        }
+        assert_eq!(core.lock().thread(&id).unwrap().overload.waiting, Some(OverloadWait::Model));
+        assert_eq!(last_notice(&core, &id), "Opus 5.6 is overloaded. Trying again in 30 s.");
+        assert_eq!(core.schedule_retry(&id, 1, why), None);
+
+        core.retry_now(&id);
+        assert!(core.await_retry(&id, 1, "go".into(), vec![], Duration::from_secs(30)).is_some());
+        core.end_turn(&id, 1, TurnEnd::Completed(None));
+        assert_eq!(last_notice(&core, &id), "Opus 5.6 is overloaded. Recovered on retry 10");
+        assert_eq!(core.lock().thread(&id).unwrap().overload, Overload::default());
+    }
+
+    #[test]
+    fn a_backup_model_answers_one_turn_and_the_chosen_model_returns() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| {
+            st.settings.overload_backup = true;
+            let t = st.thread_mut(&id).unwrap();
+            (t.provider, t.model, t.effort) = (Provider::Claude, "claude-opus-5-6".into(), Some("high".into()));
+            begin_turn(t, "go".into());
+        });
+        let why = "API Error: 529 overloaded_error";
+        let running = || {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            (t.run_model().to_string(), t.model.clone(), t.overload.waiting)
+        };
+        assert_eq!(core.schedule_retry(&id, 1, why).map(|r| r.2), Some(Duration::ZERO));
+        assert_eq!(running(), ("claude-sonnet-5-6".into(), "claude-opus-5-6".into(), None));
+        assert_eq!(last_notice(&core, &id), "Opus 5.6 is overloaded. Sonnet 5.6 is answering this turn.");
+
+        let both = "Opus 5.6 and Sonnet 5.6 are both overloaded. Trying again in 30 s.";
+        for _ in 0..OVERLOAD_WAITS {
+            assert_eq!(core.schedule_retry(&id, 1, why).map(|r| r.2), Some(Duration::from_secs(30)));
+            assert_eq!(running(), ("claude-sonnet-5-6".into(), "claude-opus-5-6".into(), Some(OverloadWait::Both)));
+            assert_eq!(last_notice(&core, &id), both);
+        }
+        assert_eq!(core.schedule_retry(&id, 1, why), None);
+
+        core.end_turn(&id, 1, TurnEnd::Completed(None));
+        assert_eq!(running(), ("claude-opus-5-6".into(), "claude-opus-5-6".into(), None));
+        assert_eq!(last_notice(&core, &id), "Opus 5.6 and Sonnet 5.6 are both overloaded. Sonnet 5.6 answered on retry 11");
+
+        core.edit(&id, |t| {
+            begin_turn(t, "again".into());
+        });
+        core.schedule_retry(&id, 2, why).unwrap();
+        core.end_turn(&id, 2, TurnEnd::Completed(None));
+        assert_eq!(running(), ("claude-opus-5-6".into(), "claude-opus-5-6".into(), None));
+        assert_eq!(last_notice(&core, &id), "Opus 5.6 is overloaded. Sonnet 5.6 is answering this turn.");
+    }
+
+    #[test]
+    fn a_fatal_error_that_mentions_overload_is_not_waited_for() {
+        assert!(overloaded("API Error: Repeated 529 Overloaded errors"));
+        for why in [
+            "API Error: 400 invalid_request_error: the text \"overloaded\" is not allowed",
+            "401 Unauthorized after 529 Overloaded",
+            "You are signed out because the server was overloaded",
+        ] {
+            assert!(!overloaded(why), "{why}");
+        }
     }
 
     #[test]
