@@ -12,6 +12,57 @@ pub fn reveal(ctx: &egui::Context, started: Instant, duration_ms: u64) -> f32 {
     egui::emath::easing::cubic_out(t)
 }
 
+/// How far an overlay has faded in: 140 ms to open, 120 ms to leave, then 0. Call it every frame, open or not.
+pub(super) fn presence(ctx: &egui::Context, id: egui::Id, open: bool) -> f32 {
+    let duration = if ctx.global_style().animation_time == 0.0 { 0.0 } else if open { 0.14 } else { 0.12 };
+    let shown = ctx.animate_bool_with_time(id.with("presence"), open, duration);
+    if !open
+        && shown > 0.0
+        && let Some(field) = ctx.memory(|m| m.focused())
+        && ctx.read_response(field).is_some_and(|r| r.layer_id.id == id)
+    {
+        ctx.memory_mut(|m| m.surrender_focus(field));
+    }
+    egui::emath::easing::cubic_out(shown)
+}
+
+/// A modal that keeps drawing while it leaves, when it no longer blocks what is under it and answers `None`.
+pub(super) fn fading_modal(ctx: &egui::Context, id: egui::Id, frame: Frame, shown: f32, open: bool, content: impl FnOnce(&mut Ui)) -> Option<egui::ModalResponse<()>> {
+    let area = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, (1.0 - shown) * 8.0)).fade_in(false);
+    let backdrop = Color32::from_black_alpha((100.0 * shown).round() as u8);
+    let frame = frame.multiply_with_opacity(shown);
+    let content = |ui: &mut Ui| {
+        ui.set_opacity(shown);
+        content(ui);
+    };
+    if open {
+        return Some(egui::Modal::new(id).area(area).backdrop_color(backdrop).frame(frame).show(ctx, content));
+    }
+    area.interactable(false).show(ctx, |ui| {
+        ui.painter().rect_filled(ctx.content_rect(), 0, backdrop);
+        // Takes the id egui's own modal gives its backdrop, so the content keeps its ids, and with them its scroll position.
+        ui.skip_ahead_auto_ids(1);
+        ui.scope(|ui| frame.show(ui, content));
+    });
+    None
+}
+
+/// The dimmed backdrop of an overlay; true when it was clicked.
+pub(super) fn scrim(ctx: &egui::Context, id: &str, shown: f32, open: bool) -> bool {
+    let rect = ctx.content_rect();
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .fade_in(false)
+        .interactable(open)
+        .show(ctx, |ui| {
+            let (_, resp) = ui.allocate_exact_size(rect.size(), Sense::click());
+            ui.painter().rect_filled(rect, 0, Color32::from_black_alpha((54.0 * shown).round() as u8));
+            resp.clicked()
+        })
+        .inner
+}
+
 /// Opacity of a breathing mark: 0.45 to 1 and back, 1.6 s each way. Asks for repaints, so call it only while something is busy.
 pub fn breathe(ctx: &egui::Context) -> f32 {
     if ctx.global_style().animation_time == 0.0 {
@@ -263,17 +314,16 @@ pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, resp.enabled(), *on, label));
     let t = if ui.style().animation_time == 0.0 { u8::from(*on) as f32 } else { ui.ctx().animate_bool(resp.id, *on) };
-    let track = if *on { p().text } else { p().tint };
-    ui.painter().rect_filled(rect, 11, track);
+    ui.painter().rect_filled(rect, 11, p().tint.lerp_to_gamma(p().text, t));
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, if *on { p().page } else { p().muted });
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, p().muted.lerp_to_gamma(p().page, t));
     if resp.has_focus() {
         ui.painter().rect_stroke(rect.expand(2.0), 13, Stroke::new(2.0, p().text), egui::StrokeKind::Outside);
     }
     resp.clicked()
 }
 
-/// A segmented control: a `tint` track with a `raised` pill that slides to the chosen option; true when the value changed.
+/// A segmented control: a `tint` track with a lighter pill that slides to the chosen option; true when the value changed.
 pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     segmented(ui, value, options, None)
 }
@@ -321,7 +371,7 @@ pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, option
             px = ui.ctx().animate_value_with_time(resp.id, px, duration);
             pw = ui.ctx().animate_value_with_time(resp.id.with("w"), pw, duration);
         }
-        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, height - 6.0)), 8, p().raised);
+        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, height - 6.0)), 8, p().pill());
     }
     for (i, (v, label)) in options.iter().enumerate() {
         hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, *label));
@@ -351,7 +401,7 @@ pub(super) fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
 
 /// One settings row: label (and an optional quiet line under it) left, controls right.
 pub(super) fn text_field(edit: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
-    edit.margin(egui::Margin::symmetric(10, 8)).background_color(p().tint)
+    edit.margin(egui::Margin::symmetric(12, 8)).background_color(p().tint)
 }
 
 pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
@@ -377,7 +427,9 @@ pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), righ
             });
             let rest = ui.available_width();
             centred(ui, rest, Layout::top_down(Align::Max), |ui| {
-                ui.with_layout(controls_layout, right);
+                // One control high: given more, the layout would centre a combo box in the space below too.
+                let size = egui::vec2(rest, ui.spacing().interact_size.y);
+                ui.allocate_ui_with_layout(size, controls_layout, right);
             });
         });
         ui.add_space(12.0);
@@ -400,12 +452,15 @@ fn centred(ui: &mut Ui, width: f32, layout: Layout, f: impl FnOnce(&mut Ui)) {
 }
 
 pub(super) fn label_with_note(ui: &mut Ui, label: &str, note: &str) {
+    if note.is_empty() {
+        // Added straight to the row: a nested column would start at the row's top, above the control's middle.
+        ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap());
+        return;
+    }
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap());
-        if !note.is_empty() {
-            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p().faint)).wrap());
-        }
+        ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p().faint)).wrap());
     });
 }
 
@@ -658,5 +713,26 @@ mod label_tests {
         assert_eq!(label("mcp__leo__leo_run").0, "Leo tools");
         assert_eq!(label("Preparing Bash…"), ("Run".into(), "…".into()));
         assert_eq!(tool_icon("Preparing Bash…"), tool_icon("Bash ls"));
+    }
+
+    #[test]
+    fn an_overlay_fades_out_and_is_instant_with_reduced_motion() {
+        let fade = |motion: f32| {
+            let ctx = egui::Context::default();
+            ctx.all_styles_mut(|style| style.animation_time = motion);
+            let mut time = 0.0;
+            [true, true, true, true, true, true, false, false, false, false, false, false].map(|open| {
+                time += 0.04;
+                let mut shown = 0.0;
+                let input = egui::RawInput { time: Some(time), predicted_dt: 0.04, ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| shown = presence(ui.ctx(), egui::Id::new("overlay"), open));
+                out.textures_delta.clear();
+                shown
+            })
+        };
+        let moving = fade(0.1);
+        assert_eq!((moving[5], moving[11]), (1.0, 0.0), "{moving:?}");
+        assert!(moving[6..].iter().any(|&shown| shown > 0.0 && shown < 1.0), "{moving:?}");
+        assert!(fade(0.0).iter().all(|&shown| shown == 0.0 || shown == 1.0));
     }
 }
