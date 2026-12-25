@@ -30,8 +30,10 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 const WAIT: Duration = Duration::from_millis(500);
 const HELPER: &str = "leo-tailnet";
 const PREFACE_CAP: usize = 128;
+const FOLDER_CAP: usize = 500;
+const NAME_CAP: usize = 100;
 const RESTART_AFTER: Duration = Duration::from_secs(30);
-const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'";
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reach {
@@ -46,6 +48,7 @@ pub struct Remote {
     reach: Mutex<Reach>,
     token_hash: Mutex<Option<String>>,
     run: String,
+    home: PathBuf,
     sent: Mutex<VecDeque<String>>,
     seen: Mutex<Option<Instant>>,
 }
@@ -57,6 +60,7 @@ impl Remote {
             reach: Mutex::new(Reach::Off),
             token_hash: Mutex::new(token_hash),
             run: uuid::Uuid::new_v4().simple().to_string(),
+            home: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
             sent: Mutex::default(),
             seen: Mutex::default(),
         }
@@ -102,6 +106,11 @@ impl Remote {
         }
         sent.push_back(key);
         true
+    }
+
+    fn repeated(&self, scope: &str, body: &Value) -> bool {
+        let key = body["id"].as_str().filter(|k| !k.is_empty() && k.len() <= 64);
+        key.is_some_and(|key| !self.first_time(format!("{scope} {key}")))
     }
 
     fn set_reach(&self, reach: Reach) -> bool {
@@ -455,10 +464,16 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         ("GET", [""]) => Some(("text/html; charset=utf-8", include_str!("remote/page.html"))),
         ("GET", ["app.js"]) => Some(("text/javascript; charset=utf-8", include_str!("remote/app.js"))),
         ("GET", ["style.css"]) => Some(("text/css; charset=utf-8", include_str!("remote/style.css"))),
+        ("GET", ["claude.svg"]) => Some(("image/svg+xml", include_str!("../assets/claude.svg"))),
+        ("GET", ["openai.svg"]) => Some(("image/svg+xml", include_str!("../assets/openai.svg"))),
+        ("GET", ["agy.svg"]) => Some(("image/svg+xml", include_str!("../assets/agy.svg"))),
         _ => None,
     };
     if let Some((kind, body)) = file {
         return (200, kind, body.into());
+    }
+    if request.method == "GET" && parts == ["art.json"] {
+        return answer(200, crate::ui::web_art());
     }
     let Some(remote) = core.remote.get().filter(|r| r.accepts(&request.token)) else { return answer(401, json!({})) };
     let first = remote.seen.lock().unwrap().replace(Instant::now()).is_none();
@@ -471,10 +486,17 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
             Some(found) => answer(200, found),
             None => answer(404, json!({})),
         },
-        ("POST", ["api", "threads", id, action @ ..]) => {
+        ("POST", ["api", rest @ ..]) => {
             let body = if request.body.is_empty() { Ok(Value::Null) } else { serde_json::from_slice(&request.body).map_err(|_| 400) };
-            let outcome = body.and_then(|body| act(core, remote, id, action, &body, peer));
-            answer(outcome.err().unwrap_or(202), json!({}))
+            let outcome = body.and_then(|body| match rest {
+                ["threads", id, action @ ..] => act(core, remote, id, action, &body, peer).map(|()| (202, json!({}))),
+                ["projects", id, "threads"] => begin(core, remote, id, &body, peer).map(|made| (200, made)),
+                ["projects"] => add_project(core, &remote.home, &body, peer).map(|made| (200, made)),
+                ["folders"] => folders(&remote.home, &body).map(|found| (200, found)),
+                _ => Err(404),
+            });
+            let (code, out) = outcome.unwrap_or_else(|code| (code, json!({})));
+            answer(code, out)
         }
         _ => answer(404, json!({})),
     }
@@ -488,29 +510,39 @@ fn visible<'a>(state: &'a State, id: &str) -> Option<&'a Thread> {
     state.thread(id).filter(|t| shown(state, t))
 }
 
-fn summary(state: &State, t: &Thread) -> Value {
+fn summary(t: &Thread) -> Value {
+    let captain = t.captain.as_ref();
+    let (art, who) = captain.map_or_else(|| (t.name.clone(), call_sign(&t.name)), |c| (c.sprite.clone(), c.name.clone()));
     json!({
         "id": t.id,
         "parent": t.parent,
-        "project": state.place(t).map(|(name, _)| name),
+        "home": captain.and_then(|c| c.home.as_deref()),
+        "project": t.project,
         "title": if t.title.is_empty() { &t.name } else { &t.title },
         "provider": t.provider.short_label(),
+        "engine": t.provider.name(),
         "status": t.status,
+        "art": art.split(' ').next(),
+        "who": who,
+        "captain": captain.filter(|_| State::is_captain_lead(t)).map(|c| json!({"name": c.name, "role": c.role, "chief": c.chief})),
     })
 }
 
 fn opened(state: &State, t: &Thread) -> Value {
     let workers = state.descendants(&t.id).iter().filter(|w| state.thread(w).is_some_and(Thread::busy)).count();
-    let mut out = summary(state, t);
+    let mut out = summary(t);
     out["busy"] = json!(t.busy() || t.harness.measuring);
     out["workers"] = json!(workers);
     out["queue"] = json!(t.queue);
+    out["crew"] = state.crew(&t.id).filter(|c| shown(state, c)).map(summary).collect();
     out
 }
 
 fn listing(state: &State) -> Value {
-    let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(|t| summary(state, t)).collect();
-    json!({"api": 1, "threads": threads})
+    let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(summary).collect();
+    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": p.name})).collect();
+    let providers: Vec<Value> = Provider::ALL.into_iter().filter(|p| state.settings.prefs(*p).enabled).map(|p| json!({"id": p.name(), "label": p.label()})).collect();
+    json!({"api": 1, "threads": threads, "projects": projects, "providers": providers, "provider": state.settings.provider().name()})
 }
 
 fn waiting(i: &Item) -> bool {
@@ -592,15 +624,11 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
     };
     let name = match action {
         ["messages"] => {
-            let text = body["text"].as_str().map(str::trim).filter(|t| !t.is_empty() && t.len() <= MESSAGE_CAP).ok_or(400u16)?;
-            if text.starts_with("/leo:") {
-                return Err(400);
-            }
+            let text = message_text(body)?;
             if !provider_on {
                 return Err(409);
             }
-            let key = body["id"].as_str().filter(|k| !k.is_empty() && k.len() <= 64);
-            if key.is_some_and(|key| !remote.first_time(format!("{id} {key}"))) {
+            if remote.repeated(id, body) {
                 return Ok(());
             }
             core.send(id, text);
@@ -643,6 +671,100 @@ fn decide(core: &Arc<Core>, id: &str, item: &str, body: &Value) -> Result<(), u1
     if applied { Ok(()) } else { Err(409) }
 }
 
+fn message_text(body: &Value) -> Result<&str, u16> {
+    let text = body["text"].as_str().map(str::trim);
+    text.filter(|t| !t.is_empty() && t.len() <= MESSAGE_CAP && !t.starts_with("/leo:")).ok_or(400)
+}
+
+fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: IpAddr) -> Result<Value, u16> {
+    let (provider, model, effort, text) = {
+        let state = core.lock();
+        state.project(project).filter(|p| !p.archived).ok_or(404u16)?;
+        let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
+        let text = message_text(body)?;
+        let settings = &state.settings;
+        let prefs = settings.prefs(provider);
+        if !prefs.enabled {
+            return Err(409);
+        }
+        let (model, effort) = if provider == settings.model_provider() {
+            (settings.model.clone(), Some(settings.effort.clone()))
+        } else {
+            let model = if prefs.model.is_empty() { "default".into() } else { prefs.model.clone() };
+            (model, (!prefs.effort.is_empty()).then(|| prefs.effort.clone()))
+        };
+        (provider, model, effort, text)
+    };
+    if remote.repeated(&format!("new {project}"), body) {
+        return Ok(json!({}));
+    }
+    let id = core.new_thread(project, provider, &model, None);
+    core.edit(&id, |t| t.effort = effort);
+    core.send(&id, text);
+    core.log_event("remote", &id, json!({"action": "new thread", "peer": peer.to_string()}));
+    Ok(json!({"thread": id}))
+}
+
+fn reachable(inside: &Path) -> bool {
+    let library = inside.iter().next().is_some_and(|top| top.eq_ignore_ascii_case("Library"));
+    !library && inside.iter().all(|part| !part.to_string_lossy().starts_with('.'))
+}
+
+fn within(home: &Path, path: &Path) -> Result<(PathBuf, PathBuf), u16> {
+    let home = home.canonicalize().map_err(|_| 404u16)?;
+    let real = home.join(path).canonicalize().map_err(|_| 404u16)?;
+    let inside = real.strip_prefix(&home).map_err(|_| 403u16)?.to_path_buf();
+    if !real.is_dir() || !reachable(&inside) {
+        return Err(403);
+    }
+    Ok((real, inside))
+}
+
+fn folders(home: &Path, body: &Value) -> Result<Value, u16> {
+    let (real, inside) = within(home, Path::new(body["path"].as_str().unwrap_or_default()))?;
+    let path = inside.to_str().ok_or(403u16)?;
+    let mut names: Vec<String> = std::fs::read_dir(&real)
+        .map_err(|_| 403u16)?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| !kind.is_file()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.') && within(home, &inside.join(name)).is_ok())
+        .collect();
+    names.sort_by_cached_key(|name| name.to_lowercase());
+    let more = names.len() > FOLDER_CAP;
+    names.truncate(FOLDER_CAP);
+    Ok(json!({"path": path, "folders": names, "add": !path.is_empty(), "more": more}))
+}
+
+fn add_project(core: &Core, home: &Path, body: &Value, peer: IpAddr) -> Result<Value, u16> {
+    let (real, inside) = within(home, Path::new(body["path"].as_str().unwrap_or_default()))?;
+    let folder = match &body["name"] {
+        Value::Null if inside.as_os_str().is_empty() => return Err(403),
+        Value::Null => real,
+        name => {
+            let plain = |n: &&str| !n.is_empty() && n.len() <= NAME_CAP && !n.starts_with('.') && !n.contains('/') && !n.chars().any(char::is_control);
+            let name = name.as_str().filter(plain).ok_or(400u16)?;
+            if !reachable(&inside.join(name)) {
+                return Err(403);
+            }
+            let dest = real.join(name);
+            if dest.symlink_metadata().is_ok() {
+                return Err(409);
+            }
+            crate::git::new_project(&dest, &Default::default()).map_err(|_| 500u16)?;
+            dest
+        }
+    };
+    let known: Vec<String> = core.lock().projects.iter().map(|p| p.path.clone()).collect();
+    let path = match known.into_iter().find(|p| Path::new(p).canonicalize().is_ok_and(|real| real == folder)) {
+        Some(path) => path,
+        None => folder.to_str().ok_or(400u16)?.to_string(),
+    };
+    let project = core.open_project(&path);
+    core.log_event("remote", "", json!({"action": "add project", "project": project, "peer": peer.to_string()}));
+    Ok(json!({"project": project}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,7 +797,10 @@ mod tests {
             let dir = TestDir::new();
             let (core, id) = thread(&dir);
             core.update(|st| st.settings.remote = true);
-            let _ = core.remote.set(Remote::load(&core));
+            let mut remote = Remote::load(&core);
+            remote.home = dir.0.join("home");
+            std::fs::create_dir_all(&remote.home).unwrap();
+            let _ = core.remote.set(remote);
             let token = core.remote.get().unwrap().new_token(&core).unwrap();
             let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
             tcp.set_nonblocking(true).unwrap();
@@ -723,6 +848,11 @@ mod tests {
         fn post(&self, path: &str, body: Value) -> u16 {
             let body = if body.is_null() { String::new() } else { body.to_string() };
             self.request("POST", &format!("/api/threads/{}/{path}", self.id), &self.token, &body).0
+        }
+
+        fn send(&self, path: &str, body: Value) -> (u16, Value) {
+            let (code, out) = self.request("POST", path, &self.token, &body.to_string());
+            (code, serde_json::from_str(&out).unwrap_or(Value::Null))
         }
 
         fn ask(&self, mut approval: Item) -> String {
@@ -926,6 +1056,8 @@ mod tests {
         r.core.edit(&worker, |t| t.status = Status::Running);
         let read = r.read();
         assert_eq!((read["thread"]["busy"].as_bool(), read["thread"]["workers"].as_u64()), (Some(false), Some(1)));
+        let crew = &read["thread"]["crew"][0];
+        assert_eq!((crew["id"].as_str(), crew["engine"].as_str(), crew["status"].as_str()), (Some(worker.as_str()), Some("codex"), Some("Running")));
         assert_eq!(r.post("stop", Value::Null), 202);
         assert_ne!(r.core.lock().thread(&worker).unwrap().status, Status::Running);
     }
@@ -1028,6 +1160,102 @@ mod tests {
         old.settings.remote = true;
         std::fs::write(dir.0.join("state.json.bak"), serde_json::to_vec(&old).unwrap()).unwrap();
         assert!(!crate::store::Store::open(dir.0.clone()).load().settings.remote);
+    }
+
+    #[test]
+    fn starting_browsing_and_adding_all_need_the_token_and_the_art_is_served() {
+        let r = Running::new();
+        for path in ["/api/projects/x/threads", "/api/folders", "/api/projects"] {
+            assert_eq!(r.request("POST", path, "", "{}").0, 401, "{path}");
+            assert_eq!(r.request("POST", path, "wrong", "{}").0, 401, "{path}");
+        }
+        let (code, art) = r.get("/art.json");
+        assert_eq!(code, 200);
+        assert!(art["leo"]["rows"].is_array() && art["bee"]["colors"].is_object());
+        for logo in ["/claude.svg", "/openai.svg", "/agy.svg"] {
+            assert_eq!(r.request("GET", logo, "", "").0, 200, "{logo}");
+        }
+    }
+
+    #[test]
+    fn a_phone_starts_a_thread_once_and_only_where_it_may() {
+        let r = Running::new();
+        r.core.update(|st| {
+            st.settings.claude.path = "/usr/bin/false".into();
+            st.settings.codex.path = "/usr/bin/false".into();
+        });
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let start = |project: &str, body: Value| r.send(&format!("/api/projects/{project}/threads"), body);
+        assert_eq!(start("nope", json!({"provider": "codex", "text": "hi"})).0, 404);
+        for text in ["  ".into(), "/leo:goal off".into(), "x".repeat(MESSAGE_CAP + 1)] {
+            assert_eq!(start(&project, json!({"provider": "codex", "text": text})).0, 400);
+        }
+        assert_eq!(start(&project, json!({"provider": "nope", "text": "hi"})).0, 400);
+        assert_eq!(start(&project, json!({"provider": "agy", "text": "hi"})).0, 409);
+        assert_eq!(r.core.lock().threads.len(), 1);
+        let body = json!({"provider": "claude", "text": " fix it ", "id": "a"});
+        let (code, made) = start(&project, body.clone());
+        assert_eq!(code, 200);
+        let claude = made["thread"].as_str().unwrap().to_string();
+        assert_eq!(start(&project, body), (200, json!({})));
+        let (code, made) = start(&project, json!({"provider": "codex", "text": "and this"}));
+        assert_eq!(code, 200);
+        let codex = made["thread"].as_str().unwrap().to_string();
+        {
+            let state = r.core.lock();
+            assert_eq!(state.threads.len(), 3);
+            let t = state.thread(&claude).unwrap();
+            assert_eq!((t.provider, &t.model, t.effort.as_deref()), (Provider::Claude, &state.settings.model, Some("high")));
+            assert_eq!(t.items[0].text, "fix it");
+            let t = state.thread(&codex).unwrap();
+            assert_eq!((t.provider, t.model.as_str(), t.effort.as_deref()), (Provider::Codex, "default", None));
+        }
+        r.core.cancel(&claude);
+        r.core.cancel(&codex);
+        r.core.update(|st| st.settings.claude.enabled = false);
+        let (code, made) = start(&project, json!({"provider": "codex", "text": "without claude"}));
+        assert_eq!(code, 200);
+        let other = made["thread"].as_str().unwrap().to_string();
+        assert_eq!(r.core.lock().thread(&other).unwrap().model, "default");
+        r.core.cancel(&other);
+        r.core.set_project_archived(&project, true);
+        assert_eq!(start(&project, json!({"provider": "codex", "text": "hi"})).0, 404);
+    }
+
+    #[test]
+    fn folders_and_new_projects_never_leave_home() {
+        use std::os::unix::fs::symlink;
+        let r = Running::new();
+        let home = r.core.remote.get().unwrap().home.clone();
+        for folder in ["code/app", ".ssh", "Library/Keys"] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        let outside = r._dir.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, home.join("out")).unwrap();
+        symlink(home.join(".ssh"), home.join("keys")).unwrap();
+        let (code, found) = r.send("/api/folders", json!({"path": ""}));
+        assert_eq!((code, &found["folders"], found["add"].as_bool()), (200, &json!(["code"]), Some(false)));
+        for path in ["..", "code/../..", "/etc", outside.to_str().unwrap(), "out", "keys", ".ssh", "Library", "library/Keys"] {
+            for (endpoint, body) in [("/api/folders", json!({"path": path})), ("/api/projects", json!({"path": path})), ("/api/projects", json!({"path": path, "name": "new"}))] {
+                assert!(matches!(r.send(endpoint, body).0, 403 | 404), "{endpoint} {path}");
+            }
+        }
+        assert!(!outside.join("new").exists() && !home.join(".ssh/new").exists());
+        assert_eq!(r.send("/api/projects", json!({"path": ""})).0, 403);
+        for name in ["", ".git", "a/b", "..", "a\nb", &"x".repeat(NAME_CAP + 1)] {
+            assert_eq!(r.send("/api/projects", json!({"path": "code", "name": name})).0, 400, "{name:?}");
+        }
+        assert_eq!(r.send("/api/projects", json!({"path": "", "name": "Library"})).0, 403);
+        assert_eq!(r.send("/api/projects", json!({"path": "", "name": "code"})).0, 409);
+        let (code, opened) = r.send("/api/projects", json!({"path": "code/app"}));
+        assert_eq!(code, 200);
+        assert_eq!(r.send("/api/projects", json!({"path": "code/app"})), (200, opened));
+        let (code, made) = r.send("/api/projects", json!({"path": "code", "name": "fresh"}));
+        assert_eq!(code, 200);
+        assert!(home.join("code/fresh/.git").is_dir());
+        let listed = r.get("/api/threads").1;
+        assert!(listed["projects"].as_array().unwrap().iter().any(|p| p["id"] == made["project"] && p["name"] == "fresh"));
     }
 
     #[test]

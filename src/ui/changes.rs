@@ -6,10 +6,53 @@ use std::time::SystemTime;
 
 const MAX_EDIT_BYTES: u64 = 1 << 20;
 const LARGE_EDIT_BYTES: usize = 200 * 1024;
+pub(super) const OVERLAY_BELOW: f32 = 900.0;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(450);
 const AUTOSAVE_FOLLOWUP: Duration = Duration::from_millis(250);
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 const SAVED_BADGE_SECS: u64 = 2;
+
+type Picked = ((Option<String>, String, usize), usize, usize, String, egui::Pos2);
+
+fn picked_id() -> egui::Id {
+    egui::Id::new("editor-selection")
+}
+
+fn quote(path: &str, from: usize, to: usize, code: &str) -> String {
+    let longest = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat((longest + 1).max(3));
+    let lines = if from == to { format!("line {from}") } else { format!("lines {from}-{to}") };
+    format!("`{path}` {lines}:\n{fence}\n{}\n{fence}\n", code.trim_end())
+}
+
+fn file_mark(name: &str) -> (&'static str, Color32) {
+    let lower = name.to_ascii_lowercase();
+    let extension = lower.rsplit_once('.').map_or("", |(_, extension)| extension);
+    match (lower.as_str(), extension) {
+        ("claude.md", _) => (icon::ASTERISK, p().orange),
+        (".gitignore" | ".gitattributes" | ".gitmodules", _) => (icon::GIT_BRANCH, p().bad),
+        (_, "rs") => (icon::FILE_RS, p().orange),
+        (_, "md" | "mdx") => (icon::FILE_MD, p().good),
+        (_, "sh" | "bash" | "zsh" | "fish") => (icon::TERMINAL, p().good),
+        (_, "py") => (icon::FILE_PY, p().link),
+        (_, "ts") => (icon::FILE_TS, p().link),
+        (_, "tsx") => (icon::FILE_TSX, p().link),
+        (_, "jsx") => (icon::FILE_JSX, p().link),
+        (_, "go" | "c" | "h" | "cpp" | "hpp") => (icon::FILE_CODE, p().link),
+        (_, "js" | "mjs" | "cjs") => (icon::FILE_JS, p().warn),
+        (_, "json" | "jsonl") => (icon::BRACKETS_CURLY, p().warn),
+        (_, "html") => (icon::FILE_HTML, p().orange),
+        (_, "swift" | "kt" | "java" | "rb") => (icon::FILE_CODE, p().orange),
+        (_, "css" | "scss") => (icon::FILE_CSS, p().merged),
+        (_, "yml" | "yaml") => (icon::GEAR_SIX, p().merged),
+        (_, "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico") => (icon::IMAGE, p().merged),
+        (_, "toml" | "ini" | "conf") => (icon::GEAR, p().muted),
+        (_, "lock") => (icon::LOCK, p().faint),
+        (_, "txt") => (icon::FILE_TEXT, p().muted),
+        _ if lower.starts_with("license") => (icon::FILE_TEXT, p().muted),
+        _ => (icon::FILE, p().faint),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileSig {
@@ -1016,7 +1059,8 @@ impl App {
                         ui.label(ico(icon::FOLDER).size(14.0).color(p().muted));
                         ui.add(egui::Label::new(RichText::new(&name).color(p().text)).truncate());
                     } else {
-                        ui.label(ico(icon::FILE_CODE).size(14.0).color(p().faint));
+                        let (glyph, color) = file_mark(&name);
+                        ui.label(ico(glyph).size(14.0).color(color));
                         ui.add(egui::Label::new(RichText::new(&name).color(if active { p().text } else { p().muted })).truncate());
                         if let Some(&st) = git_status.get(&full) {
                             let color = match st {
@@ -1273,6 +1317,17 @@ impl App {
                             number += usize::from(starts_line);
                         }
                         changed = output.response.changed();
+                        if let Some(range) = output.cursor_range.filter(|r| !r.is_empty())
+                            && (output.response.drag_stopped() || output.response.clicked())
+                            && let Some(at) = ui.input(|i| i.pointer.interact_pos())
+                        {
+                            let [a, b] = range.sorted_cursors().map(|c| usize::from(c.index));
+                            let code: String = self.editor.buffer.chars().skip(a).take(b - a).collect();
+                            let line = |index| super::syntax::cursor_line_col(&self.editor.buffer, index).0;
+                            let source = (self.editor.root.clone(), open_path.clone(), self.editor.buffer_rev);
+                            let picked: Picked = (source, line(a), line(b.saturating_sub(1).max(a)), code, at);
+                            ui.data_mut(|d| d.insert_temp(picked_id(), picked));
+                        }
                         if let Some(cr) = output.cursor_range {
                             self.editor.cursor_pos = super::syntax::cursor_line_col(&self.editor.buffer, cr.primary.index.into());
                         }
@@ -1280,6 +1335,7 @@ impl App {
                 });
             });
         }
+        self.selection_menu(ctx, &open_path, changed);
         if changed {
             self.editor.buffer_rev = self.editor.buffer_rev.wrapping_add(1);
             self.editor.lines_dirty = true;
@@ -1334,6 +1390,48 @@ impl App {
         }
     }
 
+    fn selection_menu(&mut self, ctx: &egui::Context, open_path: &str, edited: bool) {
+        let Some((source, from, to, code, at)) = ctx.data(|d| d.get_temp::<Picked>(picked_id())) else { return };
+        let (mut ask, mut copy) = (false, false);
+        let area = egui::Area::new(picked_id())
+            .order(egui::Order::Foreground)
+            .fixed_pos(at + egui::vec2(-24.0, -48.0))
+            .constrain_to(ctx.content_rect().shrink(8.0))
+            .show(ctx, |ui| {
+                card(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(pop()).inner_margin(4).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ask = ui.add(egui::Button::new((ico(icon::CHAT_CIRCLE).color(p().link), RichText::new("Ask in chat").color(p().text))).frame_when_inactive(false)).clicked();
+                        copy = ui.add(egui::Button::new((ico(icon::COPY).color(p().muted), RichText::new("Copy").color(p().text))).frame_when_inactive(false)).clicked();
+                    });
+                });
+            });
+        let elsewhere = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !area.response.rect.contains(at)));
+        if ask {
+            let quoted = quote(&source.1, from, to, &code);
+            if !self.draft.is_empty() {
+                self.draft.push_str("\n\n");
+            }
+            self.draft.push_str(&quoted);
+            if let Some(owner) = self.draft_key() {
+                composer::cursor_to_end(ctx, composer::draft_id().with(owner), &self.draft);
+            }
+            self.editor.expanded = false;
+            if ctx.viewport_rect().width() < OVERLAY_BELOW {
+                self.show_changes = false;
+            }
+            self.focus_composer = true;
+        }
+        if copy {
+            ctx.copy_text(code);
+            self.toast_as(Tone::Good, "Copied");
+        }
+        let stale = source != (self.editor.root.clone(), open_path.to_string(), self.editor.buffer_rev);
+        let typed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
+        if ask || copy || elsewhere || edited || stale || typed {
+            ctx.data_mut(|d| d.remove::<Picked>(picked_id()));
+        }
+    }
+
     fn code_content(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let root = self.git_dir();
@@ -1344,7 +1442,7 @@ impl App {
         }
         if self.editor.expanded {
             if !self.editor.tree_hidden {
-                egui::Panel::right("code-explorer-panel")
+                egui::Panel::left("code-explorer-panel")
                     .resizable(true)
                     .default_size(260.0)
                     .size_range(160.0..=380.0)
@@ -1584,9 +1682,7 @@ impl App {
     }
 
     fn surface_bar(&mut self, ui: &mut Ui) {
-        if self.editor.expanded && self.sidebar_hidden {
-            self.sidebar_toggle(ui);
-        }
+        ui.set_row_height(32.0);
         let mut close = None;
         for surface in self.editor.opened.clone() {
             let (name, _, hot) = surface.describe();
@@ -1684,15 +1780,20 @@ impl App {
                 None => groups.push((dir, vec![f])),
             }
         }
-        Frame::new().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| ui.horizontal(|ui| {
-            let buttons = match (self.editor.tab, self.editor.expanded) {
-                (RightTab::Changes, _) => 100.0,
-                (_, true) => 68.0,
-                _ => 32.0,
-            };
-            let bar = egui::vec2((ui.available_width() - buttons).max(80.0), 28.0);
+        Frame::new().inner_margin(Margin { left: 16, right: 20, top: 10, bottom: 10 }).show(ui, |ui| ui.horizontal_top(|ui| {
+            if self.editor.expanded && self.sidebar_hidden {
+                let lead = (sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0);
+                ui.allocate_ui_with_layout(egui::vec2(lead + 24.0, 32.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.add_space(lead);
+                    self.sidebar_toggle(ui);
+                });
+            }
+            let covered = super::thread::under_toggles(ui);
+            let buttons = 36.0 + covered + if self.editor.tab == RightTab::Changes { 68.0 } else { 0.0 };
+            let bar = egui::vec2((ui.available_width() - buttons).max(80.0), 32.0);
             ui.allocate_ui_with_layout(bar, Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| self.surface_bar(ui));
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(covered);
                 let (glyph, tip) = if self.editor.expanded { (icon::ARROWS_IN_SIMPLE, "Back to thread") } else { (icon::ARROWS_OUT_SIMPLE, "Full view") };
                 let full = ui.add(egui::Button::new(ico(glyph).color(p().muted)).frame(false));
                 full.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
@@ -1701,9 +1802,6 @@ impl App {
                 if full.clicked() {
                     self.editor.expanded = !self.editor.expanded;
                     ui.ctx().request_repaint();
-                }
-                if self.editor.expanded && toggle_button(ui, icon::TERMINAL_WINDOW, "Terminal", "", self.show_terminal).clicked() {
-                    self.toggle_terminal();
                 }
                 if self.editor.tab == RightTab::Changes {
                     let refresh = egui::Button::new(ico(icon::ARROW_CLOCKWISE).color(p().muted)).frame(false);
@@ -2543,6 +2641,16 @@ mod tests {
         app.editor.lines_dirty = true;
         app.editor.count_lines();
         assert_eq!(app.editor.line_count, 1);
+    }
+
+    #[test]
+    fn a_selection_is_quoted_with_its_place_and_file_types_have_their_own_colors() {
+        assert_eq!(quote("src/a.rs", 3, 3, "let x = 1;\n"), "`src/a.rs` line 3:\n```\nlet x = 1;\n```\n");
+        assert_eq!(quote("a.md", 1, 2, "```\ncode"), "`a.md` lines 1-2:\n````\n```\ncode\n````\n");
+        assert!(quote("a.md", 1, 1, "````").starts_with("`a.md` line 1:\n`````\n"));
+        assert_eq!(file_mark("Main.RS"), (icon::FILE_RS, p().orange));
+        assert_eq!(file_mark("CLAUDE.md"), (icon::ASTERISK, p().orange));
+        assert_eq!(file_mark("LICENSE"), (icon::FILE_TEXT, p().muted));
     }
 
     #[test]

@@ -115,6 +115,14 @@ fn find(name: &str) -> &'static Sprite {
     lookup(name).unwrap_or(&SPRITES[4])
 }
 
+pub(crate) fn web_art() -> serde_json::Value {
+    let art = SPRITES.iter().chain(&ANIMALS).map(|s| {
+        let colors: serde_json::Map<_, _> = s.colors.iter().map(|(c, rgb)| (c.to_string(), format!("#{rgb:06x}").into())).collect();
+        (s.name.to_string(), serde_json::json!({ "colors": colors, "rows": s.rows }))
+    });
+    serde_json::Value::Object(art.collect())
+}
+
 pub(super) fn has(name: &str) -> bool {
     lookup(name).is_some()
 }

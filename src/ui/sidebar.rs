@@ -95,6 +95,12 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
     outcome
 }
 
+/// Where the sidebar toggle sits, shown or hidden: after the traffic lights, which leave in full screen.
+pub(super) fn toggle_x(ui: &Ui) -> f32 {
+    let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+    if full || !cfg!(target_os = "macos") { 20.0 } else { 84.0 }
+}
+
 impl App {
     pub(super) fn setup_modal(&mut self, ctx: &egui::Context) {
         let id = egui::Id::new(SETUP);
@@ -221,11 +227,11 @@ impl App {
                 let working = self.core.lock().threads.iter().any(|t| t.busy());
                 let ink = if working { p().text.gamma_multiply(breathe(ui.ctx())) } else { p().text };
                 // The head shares the 52px top bar with the traffic lights, which leave in full screen.
-                let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                let lead = toggle_x(ui) - 8.0;
                 let (head, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), Sense::click_and_drag());
                 window_drag(ui, &resp);
                 let mut head_ui = ui.new_child(egui::UiBuilder::new().max_rect(head).layout(Layout::left_to_right(Align::Center)));
-                head_ui.add_space(if full || !cfg!(target_os = "macos") { 8.0 } else { 76.0 });
+                head_ui.add_space(lead);
                 head_ui.spacing_mut().item_spacing.x = 6.0;
                 // The toggle leads the row, right after the traffic lights, as in macOS sidebar apps.
                 self.sidebar_toggle(&mut head_ui);
