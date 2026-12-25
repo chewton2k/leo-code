@@ -81,7 +81,10 @@ pub fn model_label(st: &State, id: &str) -> String {
 pub fn effort_label(effort: &str) -> String {
     match effort {
         "xhigh" => "XHigh".into(),
-        e => e[..1].to_uppercase() + &e[1..],
+        e => {
+            let mut rest = e.chars();
+            rest.next().into_iter().flat_map(char::to_uppercase).collect::<String>() + rest.as_str()
+        }
     }
 }
 
@@ -1415,6 +1418,13 @@ pub fn truncate(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn effort_labels_accept_any_saved_text() {
+        for (effort, label) in [("high", "High"), ("xhigh", "XHigh"), ("", ""), ("élevé", "Élevé")] {
+            assert_eq!(super::effort_label(effort), label);
+        }
+    }
+
     #[test]
     fn a_finished_sub_agent_takes_its_running_children_with_it() {
         use super::{Helper, HelperStatus};

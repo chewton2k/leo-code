@@ -5,13 +5,15 @@ use std::io::{self, Error, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 pub const RELEASES: &str = "https://github.com/chewton2k/leo-code/releases/latest";
 const PUBLIC_KEY_HEX: &str = "fb9d8d2a5a99f5c6ea8e72302b6a3a1d16d8fe26c5db5200ecb354e5358bf524";
 const ASSET: &str = "leo-aarch64-apple-darwin.app.tar.gz";
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 const PREVIOUS_APP: &str = "Leo Code (previous).app";
+const RUN_LIMIT: Duration = Duration::from_secs(150);
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
@@ -53,12 +55,16 @@ fn verified(key: &[u8], signature: &[u8], bytes: &[u8]) -> bool {
 }
 
 fn run(command: &mut Command) -> io::Result<Vec<u8>> {
-    let output = command.output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::other(format!("{}: {} {}", command.get_program().to_string_lossy(), output.status, stderr.trim())));
+    run_within(command, RUN_LIMIT)
+}
+
+fn run_within(command: &mut Command, limit: Duration) -> io::Result<Vec<u8>> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let (status, stdout, stderr) = crate::env::run_capped(command, limit, 1 << 20).map_err(|e| Error::new(e.kind(), format!("{program}: {e}")))?;
+    if !status.success() {
+        return Err(Error::other(format!("{program}: {status} {}", String::from_utf8_lossy(&stderr).trim())));
     }
-    Ok(output.stdout)
+    Ok(stdout)
 }
 
 fn curl(url: &str, seconds: u32, limit: u64) -> Command {
@@ -196,7 +202,7 @@ pub fn check(auto_install: impl Fn() -> bool) -> io::Result<Outcome> {
     if fs::metadata(&archive)?.len() > MAX_ARCHIVE {
         return Err(Error::other("Update archive is too large"));
     }
-    let hash = run(Command::new("/usr/bin/shasum").args(["-a", "256"]).stdin(Stdio::from(fs::File::open(&archive)?)))?;
+    let hash = run(Command::new("/usr/bin/shasum").args(["-a", "256", ASSET]).current_dir(&stage.0))?;
     if String::from_utf8_lossy(&hash).split_whitespace().next() != Some(manifest.sha256.as_str()) {
         return Err(Error::other("Update archive SHA-256 mismatch"));
     }
@@ -243,6 +249,18 @@ mod tests {
         for invalid in ["1.2", "1.2.3.4", "1.2.3-rc.1", "1.02.3", "1.+2.3"] {
             assert_eq!(version(invalid), None);
         }
+    }
+
+    #[test]
+    fn a_hung_update_step_fails_and_its_files_are_removed() {
+        let stage = std::env::temp_dir().join(format!("leo-update-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&stage).unwrap();
+        let started = std::time::Instant::now();
+        let step = |stage: Staging| run_within(Command::new("/bin/sleep").arg("6").current_dir(&stage.0), Duration::from_millis(200));
+        assert_eq!(step(Staging(stage.clone())).unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!stage.exists());
+        assert_eq!(run(Command::new("/bin/echo").arg("ok")).unwrap(), b"ok\n");
     }
 
     #[test]
