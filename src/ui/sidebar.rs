@@ -832,6 +832,9 @@ impl App {
                 if t.archived {
                     ui.label(RichText::new("archived").size(12.0).color(p().faint));
                 }
+                if unread {
+                    dot(ui, p().agent).on_hover_text("Unread");
+                }
                 if t.muted {
                     ui.label(ico(icon::BELL_SLASH).size(12.0).color(p().faint)).on_hover_text("Notifications muted");
                 }
