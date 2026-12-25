@@ -1,7 +1,7 @@
 use super::sprites::Sprite;
 
 /// One portrait per thread name in `state::NAMES`, in the same order.
-pub(super) const ANIMALS: [Sprite; 30] = [
+pub(super) const ANIMALS: [Sprite; 48] = [
     Sprite {
         name: "octopus",
         eye_socket: 'O',
@@ -181,5 +181,113 @@ pub(super) const ANIMALS: [Sprite; 30] = [
         eye_socket: 'O',
         colors: &[('O', 0xe8a860), ('W', 0xf6f2e9), ('P', 0xe39a9a), ('E', 0x1c1712)],
         rows: &["............", "..OO....OO..", ".OPPO..OPPO.", ".OOOOOOOOOO.", ".OOOOWWOOOO.", ".OEOOWWOOEO.", "OOOOWWWWOOOO", "OWWWWPPWWWWO", "OWWWWWWWWWWO", ".OWWWWWWWWO.", "..PP....PP..", "............"],
+    },
+    Sprite {
+        name: "fox",
+        eye_socket: 'O',
+        colors: &[('O', 0xe8823a), ('W', 0xf6f2e9), ('K', 0x6a4a3a), ('E', 0x1c1712)],
+        rows: &["............", ".K........K.", ".OO......OO.", ".OOO....OOO.", ".OOOOOOOOOO.", ".OOOOOOOOOO.", ".OEOOOOOOEO.", "WOOOOOOOOOOW", ".WWOOOOOOWW.", "..WWWEEWWW..", "....WWWW....", "............"],
+    },
+    Sprite {
+        name: "owl",
+        eye_socket: 'W',
+        colors: &[('B', 0x9c6b43), ('L', 0xd9b48a), ('W', 0xf6f2e9), ('E', 0x1c1712), ('Y', 0xf0b23c)],
+        rows: &["............", ".BB......BB.", ".BBBBBBBBBB.", ".BWWWBBWWWB.", ".BWEWBBWEWB.", ".BWWWYYWWWB.", ".BBBBYYBBBB.", "BBLLLLLLLLBB", "BBLBLLLLBLBB", ".BLLLLLLLLB.", "...YY..YY...", "............"],
+    },
+    Sprite {
+        name: "lion",
+        eye_socket: 'F',
+        colors: &[('M', 0xb5651d), ('F', 0xf0bc5a), ('W', 0xf6f2e9), ('E', 0x1c1712), ('N', 0x5c3218)],
+        rows: &["............", "...MMMMMM...", ".MMMMMMMMMM.", ".MMFFFFFFMM.", "MMFFFFFFFFMM", "MMFEFFFFEFMM", "MMFFFNNFFFMM", "MMFFWNNWFFMM", ".MMFWWWWFMM.", ".MMMFFFFMMM.", "...MMMMMM...", "............"],
+    },
+    Sprite {
+        name: "raccoon",
+        eye_socket: 'K',
+        colors: &[('G', 0x98a0ad), ('K', 0x4a4e58), ('W', 0xf6f2e9), ('E', 0xf6f2e9), ('N', 0x1c1712)],
+        rows: &["............", ".GG......GG.", ".GKG....GKG.", ".GGGGGGGGGG.", "GWWWGGGGWWWG", "GKKKKGGKKKKG", "GKEKKWWKKEKG", ".WKKWWWWKKW.", "..WWWNNWWW..", "...WWWWWW...", "............", "............"],
+    },
+    Sprite {
+        name: "hedgehog",
+        eye_socket: 'F',
+        colors: &[('S', 0x8a6a50), ('F', 0xe8c9a0), ('E', 0x1c1712), ('N', 0x4a3428)],
+        rows: &["............", "............", "...S.S.S....", "..SSSSSSS.S.", ".SSSSSSSSSS.", "SSSSFFSSSSSS", "SSFFFFFSSSS.", "SFFEFFFSSSSS", "NFFFFFFSSSS.", ".FFFFFSSSS..", "..F..F..FF..", "............"],
+    },
+    Sprite {
+        name: "duck",
+        eye_socket: 'Y',
+        colors: &[('Y', 0xf5d547), ('G', 0xd4a92e), ('O', 0xf09040), ('E', 0x1c1712)],
+        rows: &["............", "....YYY.....", "...YYYYY....", "..YYEYYY....", "OOOYYYYY....", ".OOYYYY.....", "....YYY...Y.", "...YYYYYYYY.", "..YYYGGGYYY.", "..YYYYYYYY..", "....O..O....", "...OO.OO...."],
+    },
+    Sprite {
+        name: "crab",
+        eye_socket: 'R',
+        colors: &[('R', 0xe0604a), ('W', 0xf6f2e9), ('E', 0xf6f2e9)],
+        rows: &["............", ".RR......RR.", "R..R....R..R", "RRR.E..E.RRR", ".RR.R..R.RR.", "..RRRRRRRR..", ".RRRRRRRRRR.", "RRRRRWWRRRRR", ".RRRRRRRRRR.", "R.RRRRRRRR.R", "R..R....R..R", "............"],
+    },
+    Sprite {
+        name: "jellyfish",
+        eye_socket: 'V',
+        colors: &[('V', 0xb58cf0), ('L', 0xd9c4fa), ('E', 0x1c1712)],
+        rows: &["............", "....VVVV....", "..VVLLVVVV..", ".VVLVVVVVVV.", ".VVEVVVVEVV.", ".VVVVVVVVVV.", ".VVVVVVVVVV.", "..L.L..L.L..", "..L..L.L..L.", "...L.L..L.L.", "..L..L...L..", "............"],
+    },
+    Sprite {
+        name: "bat",
+        eye_socket: 'P',
+        colors: &[('P', 0x8a6fc0), ('D', 0x5c4a86), ('W', 0xf6f2e9), ('E', 0xf0c84a)],
+        rows: &["............", "...P....P...", "...PP..PP...", "P..PPPPPP..P", "PP.PEPPEP.PP", "PPPPPPPPPPPP", "PDPPPWWPPPDP", "PDDPPPPPPDDP", "P.D.PPPP.D.P", ".....PP.....", "............", "............"],
+    },
+    Sprite {
+        name: "cow",
+        eye_socket: 'W',
+        colors: &[('W', 0xeeecea), ('K', 0x565664), ('P', 0xe8a8b0), ('H', 0xd9c79a), ('E', 0x1c1712), ('N', 0x8a4a55)],
+        rows: &["............", ".H........H.", ".HH......HH.", "KK.WWWWWW.KK", ".KKWKKWWWKK.", "..WKKKWWWW..", "..WEKWWWEW..", "..WWWWWWWW..", ".PPPPPPPPPP.", ".PPNPPPPNPP.", "..PPPPPPPP..", "............"],
+    },
+    Sprite {
+        name: "axolotl",
+        eye_socket: 'P',
+        colors: &[('P', 0xf5b0c0), ('G', 0xd9627f), ('M', 0x8a3a50), ('E', 0x1c1712)],
+        rows: &["............", ".G........G.", "G.G.PPPP.G.G", ".GGPPPPPPGG.", "GGPPPPPPPPGG", ".GPEPPPPEPG.", "GGPPPPPPPPGG", "..PPMMMMPP..", "...PPPPPP...", "..PP....PP..", "............", "............"],
+    },
+    Sprite {
+        name: "deer",
+        eye_socket: 'B',
+        colors: &[('B', 0xc48a55), ('A', 0xd9c79a), ('W', 0xf6f2e9), ('E', 0x1c1712), ('N', 0x3a2a20)],
+        rows: &["A.A......A.A", "AAA......AAA", ".AA......AA.", "..A.BBBB.A..", "BB.BBBBBB.BB", ".BBBBBBBBBB.", "...BEBBEB...", "...BBBBBB...", "...BWWWWB...", "....WNNW....", ".....WW.....", "............"],
+    },
+    Sprite {
+        name: "shark",
+        eye_socket: 'S',
+        colors: &[('S', 0x8fa3b8), ('W', 0xf6f2e9), ('K', 0x56667a), ('E', 0x1c1712)],
+        rows: &["............", "......S.....", ".....SS.....", "....SSS....S", "..SSSSSSS.SS", ".SSSSSSSSSS.", "SSESSSSSSSS.", "SSSSSSSSSSS.", "WWKWKWSSS.SS", ".WWWWWWW...S", "....S.......", "............"],
+    },
+    Sprite {
+        name: "zebra",
+        eye_socket: 'W',
+        colors: &[('W', 0xeeecea), ('K', 0x565664), ('D', 0x8a8f9c), ('E', 0x1c1712), ('N', 0x1c1712)],
+        rows: &["............", ".K........K.", ".WW..KK..WW.", "..WWKKKKWW..", "..WKKWWKKW..", "..WWWWWWWW..", "..KEWWWWEK..", "..KKWWWWKK..", "...WWWWWW...", "...DDDDDD...", "....DNND....", "............"],
+    },
+    Sprite {
+        name: "mouse",
+        eye_socket: 'G',
+        colors: &[('G', 0xb9b3c4), ('P', 0xeba0ac), ('E', 0x1c1712)],
+        rows: &[".GGG....GGG.", "GPPPG..GPPPG", "GPPPG..GPPPG", "GPPPGGGGPPPG", ".GGGGGGGGGG.", "..GGGGGGGG..", "..GEGGGGEG..", "..GGGGGGGG..", "...GGPPGG...", "....GGGG....", "............", "............"],
+    },
+    Sprite {
+        name: "parrot",
+        eye_socket: 'W',
+        colors: &[('R', 0xe0503c), ('Y', 0xf0c84a), ('B', 0x4a8fd8), ('G', 0x5fb860), ('W', 0xf6f2e9), ('E', 0x1c1712)],
+        rows: &["............", "....RRRR....", "...RRRRRR...", "..RWWRRRRR..", "..RWERRRRR..", "YYYRRRRRRR..", "YY.RRRGGRR..", ".Y..RGGGGR..", "....RGGGBB..", ".....RRBBB..", "......Y.BB..", ".........B.."],
+    },
+    Sprite {
+        name: "sloth",
+        eye_socket: 'K',
+        colors: &[('B', 0xa58a6a), ('F', 0xe6d3b0), ('K', 0x5c4632), ('E', 0xf6f2e9), ('N', 0x2a201a)],
+        rows: &["............", "....BBBB....", "..BBBBBBBB..", ".BBFFFFFFBB.", ".BFFFFFFFFB.", ".BKKFFFFKKB.", ".BKEKFFKEKB.", ".BFKKNNKKFB.", ".BFFFFFFFFB.", "..BFFKKFFB..", "...BBBBBB...", "............"],
+    },
+    Sprite {
+        name: "flamingo",
+        eye_socket: 'F',
+        colors: &[('F', 0xf27fa0), ('W', 0xf6f2e9), ('K', 0x56667a), ('E', 0x1c1712)],
+        rows: &["............", "...FFF......", "..FEFFF.....", ".WWFFFF.....", "KK..FFF.....", "....FF......", "...FF.......", "...FFFFFFF..", "....FFFFFFF.", ".....FFFF...", "......F.....", ".....FF....."],
     },
 ];
