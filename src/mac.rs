@@ -316,18 +316,24 @@ mod imp {
     static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// The person can change the permission in System Settings, so read it again after they come back.
+    pub fn recheck_notifications() {
+        ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     unsafe fn ask(center: &objc2::runtime::AnyObject) {
         use objc2::msg_send;
         use objc2::runtime::{AnyObject, Bool};
-        static ASK: std::sync::Once = std::sync::Once::new();
-        ASK.call_once(|| {
+        if !ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let done = block2::RcBlock::new(|granted: Bool, _: *mut AnyObject| {
                 ALLOWED.store(granted.as_bool(), std::sync::atomic::Ordering::SeqCst);
                 DENIED.store(!granted.as_bool(), std::sync::atomic::Ordering::SeqCst);
             });
             // UNAuthorizationOptionSound | UNAuthorizationOptionAlert
             let _: () = unsafe { msg_send![center, requestAuthorizationWithOptions: 6usize, completionHandler: &*done] };
-        });
+        }
     }
 
     pub fn notifications_denied() -> bool {
@@ -426,6 +432,7 @@ mod imp {
     pub fn notifications_denied() -> bool {
         false
     }
+    pub fn recheck_notifications() {}
 }
 
 fn stays_in_the_page(scheme: &str) -> bool {
