@@ -216,7 +216,10 @@ fn glob_matches(pat: &[u8], name: &[u8]) -> bool {
         None => name.is_empty(),
         // Like the shell, a wildcard never matches a leading dot: `*` is not `.git`.
         Some((b'*' | b'?' | b'[', _)) if name.first() == Some(&b'.') && pat.first() != Some(&b'.') => false,
-        Some((b'*', rest)) => (0..=name.len()).any(|i| glob_matches(rest, &name[i..])),
+        Some((b'*', rest)) => {
+            let rest = &rest[rest.iter().take_while(|&&c| c == b'*').count()..];
+            (0..=name.len()).any(|i| glob_matches(rest, &name[i..]))
+        }
         Some((b'?', rest)) => !name.is_empty() && glob_matches(rest, &name[1..]),
         Some((b'[', rest)) => {
             let Some(end) = rest.iter().skip(1).position(|&c| c == b']').map(|i| i + 1) else { return name.first() == Some(&b'[') && glob_matches(rest, &name[1..]) };
@@ -1418,6 +1421,15 @@ mod tests {
         for (pat, name, want) in [("hooks", "hooks", true), ("hook?", "hooks", true), ("?ooks", "hooks", true), ("[h]ooks", "hooks", true), ("[a-i]ooks", "hooks", true), ("[!h]ooks", "hooks", false), ("*", "config", true), ("*", ".git", false), (".*", ".git", true), (".ss?", ".ssh", true), ("c*g", "config", true), ("hooks", "config", false), ("h*s", "heads", true), ("refs", "hooks", false)] {
             assert_eq!(glob_matches(pat.as_bytes(), name.as_bytes()), want, "{pat} {name}");
         }
+    }
+
+    #[test]
+    fn a_long_run_of_stars_is_judged_quickly() {
+        let started = std::time::Instant::now();
+        let stars = "*".repeat(200_000);
+        assert_eq!(judge_command(&format!("cat .{stars}0"), "/p"), Verdict::Allow);
+        assert_eq!(kind(judge_command(&format!("cat .s{stars}h"), "/p")), kind(judge_command("cat .s*h", "/p")));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     #[test]
