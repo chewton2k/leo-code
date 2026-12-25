@@ -251,12 +251,14 @@ pub fn install(ctx: &egui::Context) {
         ("inter", &include_bytes!("../assets/fonts/Inter-Regular.ttf")[..]),
         ("inter-medium", &include_bytes!("../assets/fonts/Inter-Medium.ttf")[..]),
         ("jbmono", &include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")[..]),
+        ("leo-agent", &include_bytes!("../assets/fonts/LeoAgent.ttf")[..]),
     ] {
         fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
     }
     // Icons get their own family: Phosphor maps letters too, and Inter has its own private-use glyphs.
     fonts.font_data.insert("phosphor".into(), Arc::new(egui_phosphor::Variant::Regular.font_data()));
-    fonts.families.insert(FontFamily::Name("icons".into()), vec!["phosphor".into()]);
+    // leo-agent redraws Phosphor's robot, so it has to come first.
+    fonts.families.insert(FontFamily::Name("icons".into()), vec!["leo-agent".into(), "phosphor".into()]);
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "inter".into());
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "jbmono".into());
     let mut prose_code = fonts.families[&FontFamily::Monospace].clone();
