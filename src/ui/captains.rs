@@ -143,6 +143,7 @@ impl App {
         self.show_agents = false;
         self.show_settings = false;
         self.compare = None;
+        self.opening = None;
         self.thread = None;
         self.composing = false;
         self.captain_form = Some(form);

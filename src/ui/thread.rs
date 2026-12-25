@@ -24,6 +24,8 @@ const FIND_EDIT: &str = "thread-find-edit";
 /// Temp data: (item id, frames spent scrolling) while a match is being scrolled to.
 const FIND_JUMP: &str = "thread-find-jump";
 const SCROLL_SHIFT: &str = "transcript-scroll-shift";
+/// Temp data: true from opening a thread until its first frame has settled.
+const SETTLING: &str = "transcript-settling";
 const SCROLL_STUCK: &str = "transcript-stuck-to-end";
 /// Temp data: (item id, time) of the match to flash.
 const FIND_HIT: &str = "thread-find-hit";
@@ -84,16 +86,26 @@ fn find_step(at: usize, len: usize, back: bool) -> usize {
     }
 }
 
+/// Fades in, so a transcript that loads within a frame or two never flashes it.
+fn loading_line(ui: &mut Ui) {
+    let since = ui.data(|d| d.get_temp::<f64>(egui::Id::new("arrive-open"))).unwrap_or(0.0);
+    let shown = ((ui.input(|i| i.time) - since) as f32 / ui.style().animation_time).min(1.0);
+    if shown < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    ui.label(RichText::new("Loading transcript…").color(p().muted.gamma_multiply(shown)));
+}
+
 fn toggles_id() -> egui::Id {
     egui::Id::new("window-toggles")
 }
 
-/// How much of this bar's right end the window toggles cover.
+/// How much of this bar's right end the window toggles cover, with a gap beside them.
 pub(super) fn under_toggles(ui: &Ui) -> f32 {
     let toggles = ui.ctx().memory(|m| m.area_rect(toggles_id()));
     // A sliding side panel reaches past the window; counting that would widen its header and stall the slide.
     let right = ui.max_rect().right().min(ui.ctx().content_rect().right());
-    toggles.filter(|t| t.y_range().intersects(ui.max_rect().y_range())).map_or(0.0, |t| (right - t.left()).max(0.0))
+    toggles.filter(|t| t.y_range().intersects(ui.max_rect().y_range())).map_or(0.0, |t| (right - t.left() + 8.0).max(0.0))
 }
 
 impl App {
@@ -191,7 +203,10 @@ impl App {
             }
             // Items already on screen when a thread opens do not fade in.
             let now = ui.input(|i| i.time);
-            ui.data_mut(|d| d.insert_temp(egui::Id::new("arrive-open"), now));
+            ui.data_mut(|d| {
+                d.insert_temp(egui::Id::new("arrive-open"), now);
+                d.insert_temp(egui::Id::new(SETTLING), true);
+            });
             self.core.set_focus(self.thread.as_deref());
         }
         self.transcript_loads.retain(|_, slot| slot.lock().unwrap().is_none());
@@ -243,7 +258,7 @@ impl App {
                 column_beside(ui, covered, |ui| {
                     ui.add_space(24.0);
                     match thread {
-                        Some(t) if !t.loaded => { ui.label(RichText::new("Loading transcript…").color(p().muted)); }
+                        Some(t) if !t.loaded => loading_line(ui),
                         Some(t) if !t.items.is_empty() || t.busy() => self.transcript(ui, t),
                         _ => self.empty_state(ui),
                     }
@@ -289,9 +304,19 @@ impl App {
         // Stick-to-bottom and clamping move the offset after this frame was drawn at the old one; when the content
         // changed size, draw once more, or a shrink leaves the view blank until the next input.
         let size_id = ui.make_persistent_id(("transcript-size", thread_id));
-        if ui.data(|d| d.get_temp::<f32>(size_id)) != Some(scroll.content_size.y) {
+        let resized = ui.data(|d| d.get_temp::<f32>(size_id)) != Some(scroll.content_size.y);
+        if resized {
             ui.data_mut(|d| d.insert_temp(size_id, scroll.content_size.y));
             ui.ctx().request_repaint();
+        }
+        // The first frame of a thread is drawn again until its end holds still, so it is never seen on its way there.
+        if thread.is_some_and(|t| t.loaded) && ui.data(|d| d.get_temp(egui::Id::new(SETTLING)).unwrap_or(false)) {
+            if resized {
+                ui.ctx().request_discard("a thread opens at its end");
+            }
+            if !ui.ctx().will_discard() {
+                ui.data_mut(|d| d.remove::<bool>(egui::Id::new(SETTLING)));
+            }
         }
         if thread.is_some() && viewport.height() >= 36.0 && scroll.content_size.y - viewport.height() - scroll.state.offset.y > 2.0 {
             let size = egui::vec2(viewport.width().min(126.0), 26.0);
@@ -1443,7 +1468,8 @@ impl App {
         }
         let background = || format!("{tasks} background task{}", if tasks == 1 { "" } else { "s" });
         let tool = t.items.iter().rev().take_while(|i| i.kind != Kind::User).find(|i| i.kind == Kind::Tool && !i.done);
-        let tool_id = tool.map(|i| i.id.as_str());
+        let waiting = t.status == Status::WaitingApproval;
+        let tool_id = if waiting { Some("waiting") } else { tool.map(|i| i.id.as_str()) };
         let timer = ui.make_persistent_id(("working-timer", &t.id));
         let start = ui.data_mut(|d| {
             if let Some((turn, id, start)) = d.get_temp::<(u64, Option<String>, Instant)>(timer)
@@ -1458,12 +1484,12 @@ impl App {
         });
         let step = if !t.busy() {
             "Waiting".into()
-        } else if let Some(tool) = tool {
+        } else if let Some(tool) = tool.filter(|_| !waiting) {
             working_step(tool.text.lines().next().unwrap_or(""))
         } else {
             match t.status {
                 Status::WaitingApproval if t.items.iter().any(|i| i.text == QUESTION && matches!(i.kind, Kind::Approval { answer: None, .. })) => "Waiting for your answer",
-                Status::WaitingApproval => "Waiting for approval",
+                Status::WaitingApproval => "Waiting for your approval",
                 Status::Stopping => "Stopping",
                 _ => "Working",
             }
@@ -1570,6 +1596,7 @@ impl App {
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.0;
+            let (reason, command) = split_reason(&item.detail);
             ui.horizontal(|ui| {
                 ui.label(ico(icon::SHIELD_CHECK).color(p().muted));
                 ui.label(RichText::new(&item.text).color(p().text));
@@ -1582,11 +1609,17 @@ impl App {
                     });
                 }
             });
-            if !item.detail.is_empty() {
+            if let Some(reason) = reason {
+                ui.add_space(-6.0);
+                Frame::new().inner_margin(Margin { left: 23, ..Default::default() }).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(p().muted)).wrap());
+                });
+            }
+            if !command.is_empty() {
                 let fill = if waiting { p().code_bg } else { p().page };
-                Frame::new().fill(fill).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                Frame::new().fill(fill).corner_radius(10).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(&item.detail).font(mono(13.0)).color(p().text)).wrap());
+                    ui.add(egui::Label::new(RichText::new(command).font(mono(13.0)).color(p().text)).wrap());
                 });
             }
             match answer {
@@ -1670,6 +1703,10 @@ impl App {
             });
             if let Some((_, text, detail)) = &pending {
                 ui.add(egui::Label::new(RichText::new(text).color(p().text)).truncate());
+                let (reason, detail) = split_reason(detail);
+                if let Some(reason) = reason {
+                    ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(p().muted)).wrap());
+                }
                 // The person approves what will run, so the full command or paths show here too.
                 if !detail.is_empty() {
                     ui.add(egui::Label::new(RichText::new(detail).font(mono(13.0)).color(p().text)).wrap());
@@ -2071,6 +2108,14 @@ fn home_summary(running: usize, needs: usize) -> String {
         line += &format!(" {} {} you.", cap(word(needs)), if needs == 1 { "needs" } else { "need" });
     }
     line
+}
+
+/// Why an approval is needed, which leads its detail on a line of its own, and what it is for.
+pub(super) fn split_reason(detail: &str) -> (Option<&str>, &str) {
+    match detail.split_once('\n') {
+        Some((reason, rest)) if reason.starts_with(crate::claude::NEEDS_APPROVAL) => (Some(reason), rest),
+        _ => (None, detail),
+    }
 }
 
 fn working_step(summary: &str) -> String {
@@ -3193,5 +3238,32 @@ mod tests {
         app.side_chat_send();
         assert_eq!(app.side_draft, "look at this");
         assert!(core.lock().thread(&side).unwrap().items.iter().all(|i| i.kind != Kind::User));
+    }
+
+    #[test]
+    fn an_approval_reads_its_reason_apart_from_the_command() {
+        let detail = format!("{}deletes files\nrm -rf a\nrm -rf b", crate::claude::NEEDS_APPROVAL);
+        assert_eq!(split_reason(&detail), (Some("Needs approval because it deletes files"), "rm -rf a\nrm -rf b"));
+        assert_eq!(split_reason("echo one\necho two"), (None, "echo one\necho two"));
+    }
+
+    #[test]
+    fn the_loading_line_is_whole_at_once_with_reduced_motion() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        for (now, since) in [(1.0, 1.0), (1.5, 1.0)] {
+            let input = egui::RawInput { time: Some(now), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.data_mut(|d| d.insert_temp(egui::Id::new("arrive-open"), since));
+                loading_line(ui);
+            });
+            out.textures_delta.clear();
+            let ink = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.sections[0].format.color),
+                _ => None,
+            });
+            assert_eq!(ink, Some(p().muted), "{now} {since}");
+        }
     }
 }
