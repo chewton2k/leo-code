@@ -11,12 +11,15 @@ pub(super) enum Mode {
 
 type Entry = (Cmd, String, String);
 
+const PALETTE_TOP: f32 = 96.0;
+/// Everything in the palette around its rows, and the gap kept below it.
+const PALETTE_REST: f32 = 196.0;
+
 pub(super) struct Palette {
     pub mode: Mode,
     query: String,
     sel: usize,
     root: Option<String>,
-    opened: Instant,
     changed: Instant,
     job: Option<(Instant, Job<Vec<Entry>>)>,
     results: Option<Vec<Entry>>,
@@ -24,8 +27,7 @@ pub(super) struct Palette {
 
 impl Palette {
     pub fn new(mode: Mode) -> Self {
-        let now = Instant::now();
-        Self { mode, query: String::new(), sel: 0, root: None, opened: now, changed: now, job: None, results: None }
+        Self { mode, query: String::new(), sel: 0, root: None, changed: Instant::now(), job: None, results: None }
     }
 
     fn search(&mut self, ctx: &egui::Context, root: Option<String>, edited: bool) -> &'static str {
@@ -78,6 +80,7 @@ fn references(mode: Mode, root: &str, query: &str) -> Vec<Entry> {
     }).collect()
 }
 
+#[derive(Clone)]
 enum Cmd {
     Search(Mode),
     Insert(String),
@@ -200,8 +203,20 @@ impl App {
         }
     }
 
+    pub(super) fn close_palette(&mut self) {
+        if let Some(palette) = self.palette.take() {
+            self.palette_leaving = Some(palette);
+        }
+    }
+
     pub(super) fn palette_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut palette) = self.palette.take() else { return };
+        let layer = egui::Id::new("palette");
+        let open = self.palette.is_some();
+        let progress = presence(ctx, layer, open);
+        if open || progress == 0.0 {
+            self.palette_leaving = None;
+        }
+        let Some(mut palette) = self.palette.take().or_else(|| self.palette_leaving.take()) else { return };
         let hint = match palette.mode {
             Mode::Threads => "Find a thread, project or draft",
             Mode::Commands => "Search actions, projects and threads",
@@ -217,21 +232,12 @@ impl App {
         };
         let mut run = None;
         let mut close = false;
-        let progress = reveal(ctx, palette.opened, 140);
-        let scrim_alpha = (54.0 * progress).round() as u8;
-        let scrim_rect = ctx.content_rect();
-        // Interactive scrim at Order::Middle so clicking outside never clicks through to controls underneath.
-        let scrim = egui::Area::new(egui::Id::new("palette-scrim"))
-            .order(egui::Order::Middle)
-            .fixed_pos(scrim_rect.min)
-            .show(ctx, |ui| {
-                let (_, resp) = ui.allocate_exact_size(scrim_rect.size(), Sense::click());
-                ui.painter().rect_filled(scrim_rect, 0, Color32::from_black_alpha(scrim_alpha));
-                resp
-            })
-            .inner;
-        let y_offset = 96.0 - (1.0 - progress) * 10.0;
-        let area = egui::Area::new(egui::Id::new("palette"))
+        let backdrop = scrim(ctx, "palette-scrim", progress, open);
+        let window = ctx.content_rect().height();
+        let top = PALETTE_TOP.min(window * 0.12);
+        let y_offset = top - (1.0 - progress) * 10.0;
+        let area = egui::Area::new(layer)
+            .interactable(open)
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, y_offset))
             .fade_in(false)
@@ -248,18 +254,20 @@ impl App {
                     ui.add_space(10.0);
                     // Taken before the text field sees them: it would otherwise move its cursor or drop focus.
                     let (down, up, enter) = ui.ctx().input_mut(|i| {
-                        (i.consume_key(M::NONE, Key::ArrowDown), i.consume_key(M::NONE, Key::ArrowUp), i.consume_key(M::NONE, Key::Enter))
-                    });
+                        open.then(|| (i.consume_key(M::NONE, Key::ArrowDown), i.consume_key(M::NONE, Key::ArrowUp), i.consume_key(M::NONE, Key::Enter)))
+                    }).unwrap_or_default();
                     // Same field as the sidebar filter: tinted, padded, a hairline instead of a bright ring when focused.
                     let pad = ((32.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
                     let edit = ui.scope(|ui| {
                         ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, p().line);
                         ui.add(
                             egui::TextEdit::singleline(&mut palette.query).id(input_id).hint_text(hint).background_color(p().tint)
-                                .margin(egui::Margin::symmetric(10, pad)).desired_width(f32::INFINITY),
+                                .margin(egui::Margin::symmetric(12, pad)).desired_width(f32::INFINITY),
                         )
                     }).inner;
-                    ui.memory_mut(|m| m.request_focus(input_id));
+                    if open {
+                        ui.memory_mut(|m| m.request_focus(input_id));
+                    }
                     let reset_scroll = palette.results.is_none() || edit.changed();
                     let none_yet = "No threads yet.";
                     let empty = if matches!(palette.mode, Mode::Commands | Mode::Threads) {
@@ -289,7 +297,7 @@ impl App {
                         ui.add_space(8.0);
                     }
                     let mut pick = enter.then_some(sel);
-                    let height = (items.len() as f32 * (32.0 + ui.spacing().item_spacing.y)).min((ctx.content_rect().height() - 240.0).clamp(80.0, 360.0));
+                    let height = (items.len() as f32 * (32.0 + ui.spacing().item_spacing.y)).min((window - top - PALETTE_REST).clamp(80.0, 360.0));
                     let scroll = egui::ScrollArea::vertical().id_salt(heading).min_scrolled_height(height).max_height(height).auto_shrink([false, true]);
                     let scroll = if reset_scroll { scroll.vertical_scroll_offset(0.0) } else { scroll };
                     let moved = !up && !down && !enter && !edit.changed() && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
@@ -305,10 +313,11 @@ impl App {
                             let r = row(ui, label, i == sel, 0.0, |ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if !project.is_empty() {
-                                        ui.add_sized(
-                                            [ui.available_width() * 0.34, 18.0],
-                                            egui::Label::new(RichText::new(project).size(12.0).color(p().muted)).truncate(),
-                                        );
+                                        let size = egui::vec2(ui.available_width() * 0.34, 18.0);
+                                        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                                            ui.set_min_size(size);
+                                            ui.add(egui::Label::new(RichText::new(project).size(12.0).color(p().muted)).truncate());
+                                        });
                                     }
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         ui.add(egui::Label::new(RichText::new(label).color(p().text)).truncate());
@@ -339,16 +348,24 @@ impl App {
                         });
                     }
                     if let Some(i) = pick.filter(|i| *i < items.len()) {
-                        run = palette.results.as_mut().map(|rows| rows.remove(i).0);
+                        run = palette.results.as_ref().map(|rows| rows[i].0.clone());
                     }
                 });
             });
-        let outside = scrim.clicked()
+        if !open {
+            self.palette_leaving = Some(palette);
+            return;
+        }
+        let outside = backdrop
             || ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| !area.response.rect.contains(pos)));
         if let Some(cmd) = run {
+            self.palette_leaving = Some(palette);
             self.run_palette(cmd);
         } else if !outside && !close {
             self.palette = Some(palette);
+        } else {
+            self.palette_leaving = Some(palette);
+            ctx.request_repaint();
         }
     }
 }

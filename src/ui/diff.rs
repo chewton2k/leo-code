@@ -369,7 +369,7 @@ impl Notes {
                 egui::TextEdit::singleline(&mut d.note)
                     .hint_text(RichText::new("Comment · Enter adds, Esc cancels").color(p().muted))
                     .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(10, 8)),
+                    .margin(Margin::symmetric(12, 8)),
             );
             if std::mem::take(&mut d.fresh) {
                 edit.request_focus();
