@@ -1,8 +1,19 @@
 "use strict";
 
 const byId = (id) => document.getElementById(id);
+const headerEl = byId("header");
 const content = byId("content");
+const tabbar = byId("tabbar");
+const tabIndicator = byId("tab-indicator");
+const agentsDot = byId("agents-dot");
+const composeFab = byId("compose-fab");
+const headerActions = byId("header-actions");
+const addProjectBtn = byId("add-project-btn");
+const stopBtn = byId("stop");
+const pillDivider = byId("pill-divider");
+const chatNewBtn = byId("chat-new-btn");
 const composer = byId("composer");
+const composerBox = byId("composer-box");
 const message = byId("message");
 const attachInput = byId("attach-input");
 const attachBtn = byId("attach-btn");
@@ -15,10 +26,15 @@ const noteText = byId("note-text");
 const noteClose = byId("note-close");
 const pickerEl = byId("picker");
 const pickerBackdrop = byId("picker-backdrop");
-const pickerTabs = byId("picker-tabs");
+const pickerRail = byId("picker-rail");
+const pickerHeading = byId("picker-heading");
 const pickerSearch = byId("picker-search");
 const pickerModels = byId("picker-models");
-const pickerEfforts = byId("picker-efforts");
+const pickerOptions = byId("picker-options");
+const pickerEffort = byId("picker-effort");
+const projectSheet = byId("project-sheet");
+const projectBackdrop = byId("project-backdrop");
+const projectList = byId("project-list");
 const skyEl = byId("sky");
 
 const picked = new Map();
@@ -32,13 +48,56 @@ const pendingFiles = new Map();
 const newChoices = new Map();
 const projectIcons = new Map();
 const seenItemIds = new Set();
-const labels = { Idle: "Idle", Running: "Working", WaitingApproval: "Needs you", Stopping: "Stopping", Failed: "Failed", Cancelled: "Stopped" };
+const pendingModelQueue = new Map();
+const optimisticModels = new Map();
+
+const STATUS_LABELS = {
+  Idle: "Idle",
+  Running: "Working",
+  WaitingApproval: "Needs you",
+  Stopping: "Stopping",
+  Failed: "Failed",
+  Cancelled: "Stopped",
+};
+const AGENT_GROUPS = [
+  { key: "needs", heading: "Needs your attention", muted: false, icon: "warning" },
+  { key: "working", heading: "Working", muted: false, icon: "working" },
+  { key: "failed", heading: "Failed", muted: false, icon: "xcircle" },
+  { key: "stopping", heading: "Stopping", muted: false, icon: "stopcircle" },
+  { key: "finished", heading: "Finished", muted: true, icon: "checkcircle" },
+  { key: "cancelled", heading: "Cancelled", muted: true, icon: "stop" },
+  { key: "idle", heading: "Idle", muted: true, icon: "circle" },
+];
+const TAB_INDEX = { home: 0, agents: 1, usage: 2 };
 const SVG = "http://www.w3.org/2000/svg";
-const FOLDER = "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z";
-const CHEVRON = "M9 5l7 7-7 7";
+const PATHS = {
+  folder: ["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"],
+  folderPlus: ["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M12 10.5v5", "M9.5 13h5"],
+  chevron: ["M9 5l7 7-7 7"],
+  chevronDown: ["M6 9l6 6 6-6"],
+  check: ["M5 12.5l4.5 4.5L19 7.5"],
+  star: ["M12 2.8l2.8 5.7 6.3.9-4.55 4.4 1.07 6.26L12 17.1l-5.62 2.96 1.07-6.26L2.9 9.4l6.3-.9z"],
+  wrench: ["M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"],
+  warning: ["M12 9v4", "M12 17h.01", "M10.3 3.9L1.8 18.2A2 2 0 0 0 3.5 21h17a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0z"],
+  working: ["M21 12a9 9 0 1 1-6.2-8.55"],
+  xcircle: ["M15 9l-6 6", "M9 9l6 6"],
+  stopcircle: ["M9 9h6v6H9z"],
+  checkcircle: ["M8.5 12.5l2.5 2.5 4.5-5"],
+  stop: ["M7 7h10v10H7z"],
+  refresh: ["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"],
+  gauge: ["M12 14l4-4", "M3.34 19a10 10 0 1 1 17.32 0"],
+  cube: ["M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z", "M12 12l8-4.5", "M12 12v9", "M12 12L4 7.5"],
+};
 const MAX_FILES = 4;
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 10 * 1024 * 1024;
+const LOW_PLAN_PERCENT = 10;
+const LEO_ONLY = "Commands starting with /leo: only work on your Mac.";
+const OFF = "That provider is turned off in Settings on your Mac.";
+const WALLED_FILE = "Walled threads cannot read non-image attachments.";
 const darkMedia = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+const measureCanvas = document.createElement("canvas");
+const measureCtx = measureCanvas.getContext("2d");
 
 let token = stored();
 let view = { name: "home", arg: "" };
@@ -61,11 +120,13 @@ let currentSky = "";
 let skyScene = "";
 let skyBlobUrl = "";
 let pickerOpen = false;
+let projectSheetOpen = false;
 let pickerTab = "";
 let pickerQuery = "";
 let catalogLoaded = false;
 let seededThread = "";
 let pendingSig = "";
+let usageCache = null;
 
 function stored() {
   try {
@@ -81,8 +142,6 @@ function keep(value) {
   } catch {}
 }
 
-const LEO_ONLY = "Commands starting with /leo: only work on your Mac.";
-const OFF = "That provider is turned off in Settings on your Mac.";
 const tooLong = (text) => new TextEncoder().encode(text).length > 32000;
 
 function draftKey() {
@@ -119,9 +178,12 @@ function shape(tag, attributes) {
   return node;
 }
 
-function glyph(path) {
-  const svg = shape("svg", { class: "glyph", viewBox: "0 0 24 24", "aria-hidden": "true" });
-  svg.append(shape("path", { d: path }));
+function icon(name, cls) {
+  const svg = shape("svg", { class: cls || "glyph", viewBox: "0 0 24 24", "aria-hidden": "true" });
+  if (name === "xcircle" || name === "stopcircle" || name === "checkcircle" || name === "circle") {
+    svg.append(shape("circle", { cx: 12, cy: 12, r: 9 }));
+  }
+  for (const d of PATHS[name] || []) svg.append(shape("path", { d }));
   return svg;
 }
 
@@ -132,11 +194,18 @@ function loadingSkeleton() {
   return box;
 }
 
-function stateCard(title, body, iconNode) {
+function stateCard(title, body, iconNode, extra) {
   const card = el("div", "state-card");
   if (iconNode) card.append(iconNode);
   card.append(el("h3", "", title), el("p", "", body));
+  if (extra) card.append(extra);
   return card;
+}
+
+function stateIcon(name) {
+  const wrap = el("div", "state-icon");
+  wrap.append(icon(name, ""));
+  return wrap;
 }
 
 function animateOnce(node, cls) {
@@ -162,7 +231,9 @@ function sprite(name) {
 
 const logo = (engine) => el("span", "logo " + engine);
 
-function mark(thread, status) {
+const providerDisplayName = (prov) => (prov?.id === "agy" ? "Antigravity" : prov?.short || prov?.label || prov?.id || "");
+
+function mark(thread, status, group) {
   const node = el("span", "agent");
   node.setAttribute("aria-hidden", "true");
   const portrait = sprite(thread.art);
@@ -174,20 +245,31 @@ function mark(thread, status) {
     node.append(logo(thread.engine));
   }
   const dot = el("span", "dot");
-  dot.dataset.status = status;
+  if (group) dot.dataset.group = group;
+  else dot.dataset.status = status;
   node.append(dot);
   return node;
 }
 
 function subtitle(text) {
   byId("subtitle").textContent = text;
+  content.classList.toggle("has-subtitle", Boolean(text) && isTabView(view.name));
+}
+
+function isTabView(name) {
+  return name === "home" || name === "agents" || name === "usage";
 }
 
 function summary(threads) {
-  const running = threads.filter((t) => t.status === "Running").length;
-  const waiting = threads.filter((t) => t.status === "WaitingApproval").length;
-  const line = running ? `${running} agent${running > 1 ? "s" : ""} running.` : "Nothing running.";
-  return waiting ? `${line} ${waiting} need${waiting > 1 ? "" : "s"} you.` : line;
+  const running = threads.filter((t) => t.status === "Running" || t.group === "working").length;
+  const waiting = threads.filter((t) => t.status === "WaitingApproval" || t.group === "needs").length;
+  const line = running ? `${running} agent${running > 1 ? "s" : ""} working` : "Nothing running";
+  return waiting ? `${line} · ${waiting} need${waiting > 1 ? "" : "s"} you` : line;
+}
+
+function syncAgentsDot(threads) {
+  const active = threads.some((t) => t.status === "Running" || t.status === "WaitingApproval" || t.group === "working" || t.group === "needs");
+  agentsDot.hidden = !active;
 }
 
 function tile(name) {
@@ -316,6 +398,8 @@ function defaultChoiceFor(projectId) {
 
 function currentChoice() {
   if (view.name === "new") return defaultChoiceFor(view.arg);
+  const opt = current && optimisticModels.get(current);
+  if (opt) return opt;
   if (activeThread) {
     return {
       provider: activeThread.engine,
@@ -345,6 +429,35 @@ function labelForEffort(providerId, effortId, fallback) {
   return effortId[0].toUpperCase() + effortId.slice(1);
 }
 
+function shouldExpandComposer() {
+  const key = draftKey();
+  const list = key ? pendingFiles.get(key) || [] : [];
+  if (list.length > 0) return true;
+  const text = message.value;
+  if (!text) return false;
+  if (text.includes("\n")) return true;
+  const boxWidth = composerBox.clientWidth || Math.min(window.innerWidth - 24, 656);
+  const avail = Math.max(80, boxWidth - 166);
+  if (measureCtx) {
+    const cs = getComputedStyle(message);
+    measureCtx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+    return measureCtx.measureText(text).width > avail;
+  }
+  return text.length > Math.floor(avail / 9);
+}
+
+function syncComposerLayout() {
+  const expanded = shouldExpandComposer();
+  composerBox.classList.toggle("is-expanded", expanded);
+  composerBox.classList.toggle("is-pill", !expanded);
+  if (expanded) {
+    message.style.height = "auto";
+    message.style.height = Math.max(44, Math.min(message.scrollHeight, 168)) + "px";
+  } else {
+    message.style.height = "";
+  }
+}
+
 function updateComposerControls() {
   const key = draftKey();
   const visible = Boolean(key);
@@ -366,11 +479,14 @@ function updateComposerControls() {
   const list = pendingFiles.get(key) || [];
   const uploading = list.some((f) => f.uploading);
   const isSending = sending.has("send" + key);
-  composerHint.textContent = current && busy ? "Change model after this turn" : uploading ? "Uploading attachment…" : isSending ? "Sending…" : "";
+  const hint = current && busy ? "Change model after this turn" : uploading ? "Uploading attachment…" : isSending ? "Sending…" : "";
+  composerHint.textContent = hint;
+  composerHint.hidden = !hint;
   sendBtn.classList.toggle("is-sending", isSending);
   sendBtn.disabled = uploading || isSending;
   attachBtn.disabled = list.length >= MAX_FILES;
   renderPendingFiles(key);
+  syncComposerLayout();
 }
 
 function formatBytes(bytes) {
@@ -419,7 +535,21 @@ function removePendingFile(key, localId) {
   updateComposerControls();
 }
 
-function clearPendingFiles(key) {
+function clearSentFiles(key, sentLocalIds) {
+  const list = pendingFiles.get(key) || [];
+  const kept = [];
+  for (const file of list) {
+    if (sentLocalIds.has(file.localId)) {
+      if (file.previewUrl) URL.revokeObjectURL(file.previewUrl);
+    } else {
+      kept.push(file);
+    }
+  }
+  if (kept.length) pendingFiles.set(key, kept);
+  else pendingFiles.delete(key);
+}
+
+function clearAllPendingFiles(key) {
   const list = pendingFiles.get(key) || [];
   for (const file of list) {
     if (file.previewUrl) URL.revokeObjectURL(file.previewUrl);
@@ -438,7 +568,14 @@ async function uploadSelectedFiles(files) {
   }
   const chosen = [...files].slice(0, room);
   if (files.length > room) note(`Only the first ${MAX_FILES} files were added.`);
+  let totalBytes = list.reduce((sum, f) => sum + (f.size || 0), 0);
+  const walled = Boolean(current && activeThread?.walled);
   for (const file of chosen) {
+    const isImage = Boolean(file.type && file.type.startsWith("image/") && file.type !== "image/svg+xml");
+    if (walled && !isImage) {
+      note(WALLED_FILE, "error");
+      continue;
+    }
     if (file.size === 0) {
       note(`${file.name || "That file"} is empty.`, "error");
       continue;
@@ -447,13 +584,17 @@ async function uploadSelectedFiles(files) {
       note(`${file.name || "That file"} is over 5 MB.`, "error");
       continue;
     }
+    if (totalBytes + file.size > MAX_TOTAL_BYTES) {
+      note("Attachments cannot exceed 10 MB per message.", "error");
+      continue;
+    }
+    totalBytes += file.size;
     const localId = Date.now().toString(36) + Math.random().toString(36).slice(2);
-    const isImage = file.type && file.type.startsWith("image/") && file.type !== "image/svg+xml";
     const entry = {
       localId,
       name: file.name || "attachment",
       size: file.size,
-      image: Boolean(isImage),
+      image: isImage,
       previewUrl: isImage ? URL.createObjectURL(file) : "",
       id: "",
       uploading: true,
@@ -462,12 +603,14 @@ async function uploadSelectedFiles(files) {
     pendingFiles.set(key, list);
     updateComposerControls();
     try {
+      const headers = {
+        Authorization: "Bearer " + token,
+        "X-File-Name": encodeURIComponent(entry.name),
+      };
+      if (current) headers["X-Thread-Id"] = current;
       const response = await fetch("/api/attachments", {
         method: "POST",
-        headers: {
-          Authorization: "Bearer " + token,
-          "X-File-Name": encodeURIComponent(entry.name),
-        },
+        headers,
         body: file,
         signal: AbortSignal.timeout(30000),
       });
@@ -478,10 +621,11 @@ async function uploadSelectedFiles(files) {
       entry.name = saved.name || entry.name;
       entry.image = Boolean(saved.image);
       entry.uploading = false;
-      note("");
     } catch (error) {
+      totalBytes -= file.size;
       removePendingFile(key, localId);
       if (error === 413) note(`${entry.name} is over 5 MB.`, "error");
+      else if (error === 403) note(WALLED_FILE, "error");
       else if (error === 400) note(`${entry.name} is not a supported file type.`, "error");
       else note(`Could not upload ${entry.name}. Try again.`, "error");
       continue;
@@ -490,15 +634,11 @@ async function uploadSelectedFiles(files) {
   }
 }
 
-function resizeTextarea() {
-  message.style.height = "auto";
-  message.style.height = Math.max(44, Math.min(message.scrollHeight, 168)) + "px";
-}
-
 function closePicker(returnFocus) {
   if (!pickerOpen) return;
   pickerOpen = false;
-  pickerEl.classList.remove("is-open");
+  pickerEl.style.transform = "";
+  pickerEl.classList.remove("is-open", "is-dragging");
   pickerBackdrop.classList.remove("is-open");
   pickerEl.setAttribute("aria-hidden", "true");
   pickerBackdrop.setAttribute("aria-hidden", "true");
@@ -506,9 +646,77 @@ function closePicker(returnFocus) {
   if (returnFocus) modelChip.focus();
 }
 
+function closeProjectSheet() {
+  if (!projectSheetOpen) return;
+  projectSheetOpen = false;
+  projectSheet.style.transform = "";
+  projectSheet.classList.remove("is-open", "is-dragging");
+  projectBackdrop.classList.remove("is-open");
+  projectSheet.setAttribute("aria-hidden", "true");
+  projectBackdrop.setAttribute("aria-hidden", "true");
+}
+
+function openProjectSheet() {
+  if (!projectsCache.length) return go("add", 1);
+  if (projectsCache.length === 1) return go("new=" + projectsCache[0].id);
+  const card = el("div", "group");
+  for (const project of projectsCache) {
+    const row = button("", "row chooser-row", () => {
+      closeProjectSheet();
+      go("new=" + project.id);
+    });
+    row.append(projectMark(project), el("span", "name", project.name), icon("chevron", "row-chevron"));
+    card.append(row);
+  }
+  const addRow = button("", "row chooser-row", () => {
+    closeProjectSheet();
+    go("add", 1);
+  });
+  addRow.append(icon("folderPlus", "glyph"), el("span", "name", "Add project"), icon("chevron", "row-chevron"));
+  card.append(addRow);
+  projectList.replaceChildren(card);
+  projectSheetOpen = true;
+  projectSheet.setAttribute("aria-hidden", "false");
+  projectBackdrop.setAttribute("aria-hidden", "false");
+  projectSheet.classList.add("is-open");
+  projectBackdrop.classList.add("is-open");
+}
+
+function bindSheetDrag(sheetEl, closeFn) {
+  const grab = sheetEl.querySelector(".sheet-grab");
+  if (!grab) return;
+  let startY = 0;
+  let delta = 0;
+  let dragging = false;
+  grab.addEventListener("pointerdown", (e) => {
+    startY = e.clientY;
+    delta = 0;
+    dragging = true;
+    sheetEl.classList.add("is-dragging");
+    grab.setPointerCapture(e.pointerId);
+  });
+  grab.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    delta = Math.max(0, e.clientY - startY);
+    sheetEl.style.transform = `translateY(${delta}px)`;
+  });
+  const end = () => {
+    if (!dragging) return;
+    dragging = false;
+    sheetEl.classList.remove("is-dragging");
+    sheetEl.style.transform = "";
+    if (delta > 84) closeFn();
+  };
+  grab.addEventListener("pointerup", end);
+  grab.addEventListener("pointercancel", end);
+}
+
+bindSheetDrag(pickerEl, () => closePicker(true));
+bindSheetDrag(projectSheet, closeProjectSheet);
+
 async function openPicker() {
   if (current && activeThread?.busy) return;
-  if (token) {
+  if (token && !catalogLoaded) {
     try {
       const data = await api("/api/threads");
       storeCatalog(data);
@@ -529,16 +737,50 @@ async function openPicker() {
   pickerBackdrop.classList.add("is-open");
   modelChip.setAttribute("aria-expanded", "true");
   renderPicker();
+  if (token) {
+    api("/api/threads").then((data) => {
+      if (data) {
+        storeCatalog(data);
+        if (pickerOpen) renderPicker();
+      }
+    }).catch(() => {});
+  }
 }
 
-async function applyModelChoice(providerId, modelId, effortId) {
+async function flushModelQueue(threadId) {
+  const key = "model" + threadId;
+  if (sending.has(key)) return;
+  const next = pendingModelQueue.get(threadId);
+  if (!next) return;
+  pendingModelQueue.delete(threadId);
+  const body = { provider: next.provider, model: next.model };
+  if (next.effort) body.effort = next.effort;
+  const done = await act(threadId, "model", body, key, {
+    400: "That model or effort is not available.",
+    403: "Global captains and their jobs cannot use Antigravity.",
+    409: "Change the model after this turn finishes.",
+  });
+  if (pendingModelQueue.has(threadId)) {
+    flushModelQueue(threadId);
+    return;
+  }
+  optimisticModels.delete(threadId);
+  if (!done && current === threadId) {
+    updateComposerControls();
+    if (pickerOpen) renderPicker();
+  }
+}
+
+function applyModelChoice(providerId, modelId, effortId) {
   const prov = providerInfo(providerId);
   if (!prov) return;
   const effort = prov.efforts.some((e) => e.id === effortId)
     ? effortId
-    : prov.efforts.some((e) => e.id === "high")
-      ? "high"
-      : prov.efforts[0]?.id || "";
+    : prov.defaultEffort && prov.efforts.some((e) => e.id === prov.defaultEffort)
+      ? prov.defaultEffort
+      : prov.efforts.some((e) => e.id === "high")
+        ? "high"
+        : prov.efforts[0]?.id || "";
   if (view.name === "new") {
     newChoices.set(view.arg, { provider: providerId, model: modelId, effort });
     updateComposerControls();
@@ -546,17 +788,31 @@ async function applyModelChoice(providerId, modelId, effortId) {
     return;
   }
   if (!current) return;
-  const body = { provider: providerId, model: modelId };
-  if (effort) body.effort = effort;
-  const done = await act(current, "model", body, "model" + current, {
-    400: "That model or effort is not available.",
-    403: "Global captains and their jobs cannot use Antigravity.",
-    409: "Change the model after this turn finishes.",
-  });
-  if (done) {
-    updateComposerControls();
-    renderPicker();
+  const threadId = current;
+  optimisticModels.set(threadId, { provider: providerId, model: modelId, effort });
+  pendingModelQueue.set(threadId, { provider: providerId, model: modelId, effort });
+  updateComposerControls();
+  renderPicker();
+  flushModelQueue(threadId);
+}
+
+async function toggleFavorite(prov, model) {
+  const isFav = catalog.favorites.includes(model.id);
+  const nextFav = !isFav;
+  const prev = [...catalog.favorites];
+  catalog.favorites = nextFav
+    ? (catalog.favorites.includes(model.id) ? catalog.favorites : [...catalog.favorites, model.id])
+    : catalog.favorites.filter((id) => id !== model.id);
+  renderPicker();
+  try {
+    const out = await api("/api/favorites", { provider: prov.id, model: model.id, favorite: nextFav });
+    if (Array.isArray(out?.favorites)) catalog.favorites = out.favorites;
+  } catch (error) {
+    catalog.favorites = prev;
+    if (error === 401) return signedOut();
+    note("Could not update favorites. Try again.", "error");
   }
+  if (pickerOpen) renderPicker();
 }
 
 function renderPicker() {
@@ -566,38 +822,52 @@ function renderPicker() {
   const searching = pickerQuery.trim().length > 0;
   const query = pickerQuery.trim().toLowerCase();
 
-  const tabs = [];
-  if (catalog.favorites.length) {
-    const fav = button("Favorites", "picker-tab", () => {
-      pickerTab = "favorites";
-      pickerQuery = "";
-      pickerSearch.value = "";
-      renderPicker();
-    });
-    fav.setAttribute("role", "tab");
-    fav.setAttribute("aria-selected", String(!searching && pickerTab === "favorites"));
-    tabs.push(fav);
-  }
+  const railButtons = [];
+  const favBtn = button("", "rail-btn fav-rail", () => {
+    pickerTab = "favorites";
+    pickerQuery = "";
+    pickerSearch.value = "";
+    renderPicker();
+  });
+  favBtn.setAttribute("role", "tab");
+  favBtn.setAttribute("aria-label", "Favorites");
+  favBtn.setAttribute("aria-selected", String(!searching && pickerTab === "favorites"));
+  favBtn.append(icon("star", ""));
+  railButtons.push(favBtn);
+
   for (const prov of providers) {
-    const tab = button("", "picker-tab", () => {
+    const tab = button("", "rail-btn", () => {
       pickerTab = prov.id;
       pickerQuery = "";
       pickerSearch.value = "";
       renderPicker();
     });
     tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-label", prov.label || prov.short || prov.id);
     tab.setAttribute("aria-selected", String(!searching && pickerTab === prov.id));
-    tab.append(logo(prov.id), prov.short || prov.label);
-    tabs.push(tab);
+    tab.append(logo(prov.id));
+    railButtons.push(tab);
   }
-  pickerTabs.replaceChildren(...tabs);
+  pickerRail.replaceChildren(...railButtons);
+
+  pickerHeading.replaceChildren();
+  if (searching) {
+    pickerHeading.append(el("span", "", "Results"));
+  } else if (pickerTab === "favorites") {
+    pickerHeading.append(icon("star", ""), el("span", "", "Favorites"));
+  } else {
+    const headingProv = providerInfo(pickerTab) || providers[0];
+    if (headingProv) {
+      pickerHeading.append(logo(headingProv.id), el("span", "", providerDisplayName(headingProv)));
+    }
+  }
 
   const rows = [];
   for (const prov of providers) {
     const list = prov.models.length ? prov.models : prov.id === "codex" ? [{ id: "default", label: "Default" }] : [];
     for (const model of list) {
       const match = searching
-        ? model.label.toLowerCase().includes(query) || (prov.short || "").toLowerCase().includes(query) || (prov.label || "").toLowerCase().includes(query)
+        ? model.label.toLowerCase().includes(query) || model.id.toLowerCase().includes(query) || (prov.short || "").toLowerCase().includes(query) || (prov.label || "").toLowerCase().includes(query)
         : pickerTab === "favorites"
           ? catalog.favorites.includes(model.id)
           : pickerTab === prov.id;
@@ -610,42 +880,57 @@ function renderPicker() {
     const why = searching
       ? "No model matches."
       : pickerTab === "favorites"
-        ? "Star a model on your Mac to keep it here."
+        ? "Tap the star on a model to keep it here."
         : "Loading models on your Mac.";
     pickerModels.replaceChildren(el("p", "hint", why));
   } else {
     pickerModels.replaceChildren(
       ...rows.map(({ prov, model }) => {
         const selected = choice.provider === prov.id && choice.model === model.id;
-        const row = button("", "picker-model", () => applyModelChoice(prov.id, model.id, choice.effort));
-        row.setAttribute("aria-pressed", String(selected));
-        row.append(logo(prov.id), el("span", "picker-model-name", model.label));
-        if (searching || pickerTab === "favorites") row.append(el("span", "picker-model-tag", prov.short || prov.id));
-        return row;
+        const fav = catalog.favorites.includes(model.id);
+        const wrap = el("div", selected ? "picker-model-row is-selected" : "picker-model-row");
+        const pick = button("", "picker-model-pick", () => applyModelChoice(prov.id, model.id, choice.effort));
+        pick.setAttribute("aria-pressed", String(selected));
+        if (searching || pickerTab === "favorites") pick.append(logo(prov.id));
+        pick.append(el("span", "picker-model-name", model.label));
+        if (prov.defaultModel === model.id) pick.append(el("span", "picker-badge", "Default"));
+        if (selected) pick.append(icon("check", "picker-check"));
+        const star = button("", "picker-star", (e) => {
+          e.stopPropagation();
+          toggleFavorite(prov, model);
+        });
+        star.setAttribute("aria-pressed", String(fav));
+        star.setAttribute("aria-label", fav ? `Remove ${model.label} from favorites` : `Add ${model.label} to favorites`);
+        star.append(icon("star", ""));
+        wrap.append(pick, star);
+        return wrap;
       }),
     );
   }
 
   const activeProv = providerInfo(choice.provider) || providers.find((p) => p.id === pickerTab) || providers[0];
-  if (!activeProv) {
-    pickerEfforts.replaceChildren();
+  if (!activeProv || !activeProv.efforts?.length) {
+    pickerOptions.hidden = true;
+    pickerEffort.replaceChildren();
     return;
   }
-  const activeEffort = choice.effort || activeProv.defaultEffort || (activeProv.efforts.some((e) => e.id === "high") ? "high" : "");
-  const activeModel = choice.model || activeProv.defaultModel || activeProv.models[0]?.id || "default";
-  pickerEfforts.replaceChildren(
+  pickerOptions.hidden = false;
+  const activeEffort = activeProv.efforts.some((e) => e.id === choice.effort)
+    ? choice.effort
+    : activeProv.defaultEffort && activeProv.efforts.some((e) => e.id === activeProv.defaultEffort)
+      ? activeProv.defaultEffort
+      : activeProv.efforts.some((e) => e.id === "high")
+        ? "high"
+        : activeProv.efforts[0]?.id || "";
+  pickerEffort.replaceChildren(
     ...activeProv.efforts.map((effort) => {
-      const selected = activeEffort === effort.id;
-      const btn = button("", "picker-effort", async () => {
-        await applyModelChoice(activeProv.id, activeModel, effort.id);
-        closePicker(true);
-      });
-      btn.setAttribute("aria-pressed", String(selected));
-      btn.append(el("span", "", effort.label));
-      if (!selected && activeProv.defaultEffort === effort.id) btn.append(el("span", "picker-default", "Default"));
-      return btn;
+      const opt = el("option", "", effort.label);
+      opt.value = effort.id;
+      opt.selected = activeEffort === effort.id;
+      return opt;
     }),
   );
+  pickerEffort.value = activeEffort;
 }
 
 function inline(node, text) {
@@ -758,12 +1043,35 @@ function reply(item, body, control) {
   act(current, "approvals/" + item.id, body, item.id, { 409: "That was already answered or has expired." });
 }
 
-function agentRow(thread, depth, name, meta, status) {
-  const node = button("", "row depth" + Math.min(depth, 2), () => go("t=" + thread.id));
+function sectionLabel(text, opts) {
+  const wrap = el("div", "section-label");
+  if (opts?.group) wrap.dataset.group = opts.group;
+  const left = el("span", "section-label-left");
+  if (opts?.iconName) left.append(icon(opts.iconName, "section-icon"));
+  left.append(el("span", "", text));
+  if (opts?.count !== undefined) left.append(el("span", "section-count", String(opts.count)));
+  wrap.append(left);
+  if (opts?.right) wrap.append(opts.right);
+  return wrap;
+}
+
+function agentRow(thread, depth, name, meta, status, opts) {
+  const cls = ["row"];
+  if (depth > 0) cls.push("depth" + Math.min(depth, 2));
+  if (opts?.muted) cls.push("is-muted");
+  const node = button("", cls.join(" "), () => go("t=" + thread.id));
   node.dataset.status = status;
+  if (opts?.group) node.dataset.group = opts.group;
   const label = el("span", "label");
-  label.append(el("span", "name", name), el("span", "meta", meta.filter(Boolean).join(" · ")));
-  node.append(mark(thread, status), label);
+  label.append(el("span", "name", name));
+  const metaLine = meta.filter(Boolean).join(" · ");
+  if (metaLine) label.append(el("span", "meta meta-clip", metaLine));
+  if (opts?.activity) label.append(el("span", "activity-line", opts.activity));
+  node.append(mark(thread, status, opts?.group), label);
+  const trailing = el("span", "row-trailing");
+  if (opts?.trailing) trailing.append(el("span", "row-status", opts.trailing));
+  trailing.append(icon("chevron", "row-chevron"));
+  node.append(trailing);
   return node;
 }
 
@@ -772,13 +1080,6 @@ function captainStatus(lead, threads) {
   if (crew.some((t) => t.status === "WaitingApproval")) return "WaitingApproval";
   if (crew.some((t) => t.status === "Running" || t.status === "Stopping")) return "Running";
   return lead.status === "Failed" ? "Failed" : "Idle";
-}
-
-function heading(text, action) {
-  const node = el("div", "heading");
-  node.append(el("h2", "", text));
-  if (action) node.append(action);
-  return node;
 }
 
 function draw(data, nodes) {
@@ -792,6 +1093,7 @@ function draw(data, nodes) {
 
 function showHome(data) {
   storeCatalog(data);
+  syncAgentsDot(data.threads);
   if (data.background) syncSky(data.background);
   subtitle(summary(data.threads));
   draw(data, () => {
@@ -800,40 +1102,194 @@ function showHome(data) {
     const leadOf = (t) => [t.parent, t.home].find((id) => ids.has(id));
     const names = new Map(projects.map((p) => [p.id, p.name]));
     const under = (id, depth) => threads.filter((t) => leadOf(t) === id).flatMap((t) => [[t, depth], ...under(t.id, depth + 1)]);
-    const worker = ([t, depth], where) => agentRow(t, depth, t.title, [where && names.get(t.project), t.provider, labels[t.status]], t.status);
+    const worker = ([t, depth], where) =>
+      agentRow(t, depth, t.title, [where && names.get(t.project), t.provider, t.statusLabel || STATUS_LABELS[t.status]], t.status);
 
     const captains = el("section", "block");
-    captains.append(heading("Captains"));
+    captains.append(sectionLabel("Captains"));
     const leads = threads.filter((t) => t.captain).sort((a, b) => b.captain.chief - a.captain.chief);
-    for (const lead of leads) {
-      const status = captainStatus(lead, threads);
+    if (leads.length) {
+      for (const lead of leads) {
+        const status = captainStatus(lead, threads);
+        const card = el("div", "group");
+        card.append(
+          agentRow(lead, 0, lead.captain.name, [lead.captain.role, STATUS_LABELS[status]], status),
+          ...under(lead.id, 1).map((found) => worker(found, true)),
+        );
+        captains.append(card);
+      }
+    } else {
       const card = el("div", "group");
-      card.append(agentRow(lead, 0, lead.captain.name, [lead.captain.role, labels[status]], status), ...under(lead.id, 1).map((found) => worker(found, true)));
+      card.append(el("div", "quiet-row", "No captains yet. Create one on your Mac."));
       captains.append(card);
     }
-    if (!leads.length) captains.append(el("p", "empty-box", "No captains yet. Create one on your Mac."));
 
     const section = el("section", "block");
-    section.append(heading("Projects", button("Add project", "small", () => go("add", 1))));
+    section.append(sectionLabel("Projects"));
+    if (!projects.length) {
+      const card = el("div", "group");
+      card.append(el("p", "hint", "No projects yet. Tap Add project to start an agent."));
+      section.append(card);
+    }
     for (const project of projects) {
       const card = el("div", "group");
       card.dataset.project = project.id;
       const head = el("div", "project");
-      const start = button("New thread", "small", () => go("new=" + project.id));
-      start.setAttribute("aria-label", "New thread in " + project.name);
-      head.append(projectMark(project), el("h3", "", project.name), start);
-      card.append(head);
       const roots = threads.filter((t) => !t.captain && t.project === project.id && !leadOf(t));
-      for (const root of roots) card.append(...[[root, 0], ...under(root.id, 1)].map((found) => worker(found)));
+      const start = button("", "project-add", () => go("new=" + project.id));
+      start.setAttribute("aria-label", "New thread in " + project.name);
+      start.append(shape("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }));
+      start.lastChild.append(shape("path", { d: "M12 5v14M5 12h14" }));
+      head.append(projectMark(project), el("h3", "", project.name));
+      if (roots.length) head.append(el("span", "project-count", String(roots.length)));
+      head.append(start);
+      card.append(head);
+      for (const root of roots) {
+        card.append(...[[root, 0], ...under(root.id, 1)].map((found) => worker(found)));
+      }
       if (!roots.length) card.append(el("p", "hint", "No threads yet."));
       section.append(card);
     }
-    if (!projects.length) section.append(el("p", "empty-box", "No projects yet. Add one to start an agent."));
     return [captains, section];
   });
   const card = [...content.querySelectorAll("[data-project]")].find((node) => node.dataset.project === reveal);
-  if (card) content.scrollTop = card.offsetTop - content.offsetTop - 16;
+  if (card) content.scrollTop = Math.max(0, card.offsetTop - 108);
   reveal = "";
+}
+
+function showAgents(data) {
+  storeCatalog(data);
+  syncAgentsDot(data.threads);
+  if (data.background) syncSky(data.background);
+  const { threads, projects } = data;
+  const active = threads.filter((t) => t.group === "needs" || t.group === "working").length;
+  subtitle(threads.length ? (active ? `${active} active · ${threads.length} total` : `${threads.length} total · all quiet`) : "All quiet");
+  draw(data, () => {
+    if (!threads.length) {
+      return [stateCard("Quiet desk right now", "Agent activity across your projects will appear here.", stateIcon("cube"))];
+    }
+    const names = new Map(projects.map((p) => [p.id, p.name]));
+    const blocks = [];
+    for (const def of AGENT_GROUPS) {
+      const rows = threads
+        .filter((t) => (t.group || "idle") === def.key)
+        .sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
+      if (!rows.length) continue;
+      const section = el("section", "block");
+      section.append(sectionLabel(def.heading, { group: def.key, iconName: def.icon, count: rows.length }));
+      const card = el("div", "group");
+      for (const t of rows) {
+        const meta = [names.get(t.project), t.provider];
+        if (t.stepsTotal) meta.push(`${t.stepsDone || 0}/${t.stepsTotal} steps`);
+        if (t.queueCount) meta.push(`${t.queueCount} queued`);
+        if (t.contextPercent) meta.push(`${t.contextPercent}% context`);
+        card.append(
+          agentRow(t, 0, t.captain?.name || t.title, meta, t.status, {
+            group: def.key,
+            muted: def.muted,
+            activity: t.activity || "",
+            trailing: t.statusLabel || STATUS_LABELS[t.status] || "",
+          }),
+        );
+      }
+      section.append(card);
+      blocks.push(section);
+    }
+    return blocks;
+  });
+}
+
+function formatDuration(secs) {
+  const s = Math.max(0, Math.round(secs));
+  if (s < 60) return "soon";
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return h > 0 ? `${d}d ${h}h` : `${d}d`;
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  return `${m}m`;
+}
+
+function paceText(remaining, paceLeft) {
+  if (paceLeft === null || paceLeft === undefined) return "";
+  const diff = remaining - paceLeft;
+  if (diff < -4) return "Ahead of pace";
+  if (diff > 4) return "Under pace";
+  return "On pace";
+}
+
+function showUsage(data) {
+  usageCache = data;
+  const providers = Array.isArray(data?.providers) ? data.providers : [];
+  const hasAny = providers.some((p) => Array.isArray(p.limits) && p.limits.length > 0);
+  const now = typeof data?.now === "number" ? data.now : Math.floor(Date.now() / 1000);
+  subtitle("Plan limits");
+  draw(data, () => {
+    if (!hasAny) {
+      const pills = providers.length ? el("div", "provider-pills") : null;
+      if (pills) {
+        for (const p of providers) {
+          const pill = el("span", "provider-pill");
+          pill.append(logo(p.id), el("span", "", providerDisplayName(p)));
+          pills.append(pill);
+        }
+      }
+      const copy = providers.length
+        ? "Plan limits appear here after Claude, Codex, or Antigravity runs on your Mac."
+        : "Enable a provider in Settings on your Mac to see its plan limits.";
+      return [stateCard("No limit data yet", copy, stateIcon("gauge"), pills)];
+    }
+    return providers.map((prov) => {
+      const card = el("section", "usage-card");
+      const head = el("div", "usage-head");
+      head.append(logo(prov.id), el("h3", "", providerDisplayName(prov)));
+      card.append(head);
+      if (!prov.limits?.length) {
+        card.append(el("p", "usage-empty-line", "No limit data yet."));
+        return card;
+      }
+      for (const win of prov.limits) {
+        const rem = Math.max(0, Math.min(100, Number(win.remaining) || 0));
+        const used = Math.max(0, Math.round(100 - rem));
+        const low = rem <= LOW_PLAN_PERCENT;
+        const wrap = el("div", "usage-window");
+        const top = el("div", "usage-row");
+        top.append(
+          el("span", "usage-label", win.label || win.window || "Plan"),
+          el("span", low ? "usage-pct is-low" : "usage-pct", `${Math.round(rem)}% left`),
+        );
+        const track = el("div", "usage-track");
+        const fill = el("div", `usage-fill ${prov.id}${low ? " is-low" : ""}`);
+        fill.style.width = `${rem}%`;
+        track.append(fill);
+        if (typeof win.paceLeft === "number") {
+          const markEl = el("span", "usage-pace-mark");
+          markEl.style.left = `${Math.max(0, Math.min(100, win.paceLeft))}%`;
+          track.append(markEl);
+        }
+        wrap.append(top, track);
+        const resetAt = typeof win.resetsAt === "number" ? win.resetsAt : null;
+        const pace = paceText(rem, win.paceLeft);
+        if (resetAt !== null || pace) {
+          const meta = el("div", "usage-meta");
+          if (resetAt !== null) {
+            const left = resetAt - now;
+            const dur = formatDuration(left);
+            const resetCopy = dur === "soon" ? "Resets soon" : used > 0 ? `+${used}% in ${dur}` : `Resets in ${dur}`;
+            const resetEl = el("span", "usage-reset");
+            resetEl.append(icon("refresh", ""), el("span", "", resetCopy));
+            meta.append(resetEl);
+          } else {
+            meta.append(el("span"));
+          }
+          if (pace) meta.append(el("span", "usage-pace", pace));
+          wrap.append(meta);
+        }
+        card.append(wrap);
+      }
+      return card;
+    });
+  });
 }
 
 async function submit(key, control, path, body, refused, done) {
@@ -903,12 +1359,12 @@ function showAdd(found) {
     }
 
     const list = el("section", "block");
-    list.append(heading("Folders"));
+    list.append(sectionLabel("Folders"));
     const card = el("div", "group");
     for (const name of found.folders) {
       const path = found.path ? found.path + "/" + name : name;
       const row = button("", "row folder", () => go("add=" + encodeURIComponent(path), (history.state?.add || 0) + 1));
-      row.append(glyph(FOLDER), el("span", "name", name), glyph(CHEVRON));
+      row.append(icon("folder", "glyph"), el("span", "name", name), icon("chevron", "row-chevron"));
       card.append(row);
     }
     if (!found.folders.length) card.append(el("p", "hint", "No folders in here."));
@@ -928,7 +1384,7 @@ function showAdd(found) {
     });
     const field = el("label", "field");
     field.append(el("span", "", "New empty project in this folder"), name);
-    const create = el("button", "", "Create project");
+    const create = el("button", "primary", "Create project");
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       const value = name.value.trim();
@@ -974,19 +1430,19 @@ function questions(card, item) {
     card.append(el("strong", "", question.question));
     const choices = el("div", "choices");
     const marks = [];
-    const mark = () => marks.forEach(([choice, label]) => choice.setAttribute("aria-pressed", chosen[index].includes(label)));
+    const sync = () => marks.forEach(([choice, label]) => choice.setAttribute("aria-pressed", chosen[index].includes(label)));
     for (const [label, description] of question.options) {
       const choice = button(label, "choice", () => {
         const on = chosen[index].includes(label);
         if (question.multi) chosen[index] = on ? chosen[index].filter((c) => c !== label) : [...chosen[index], label];
         else chosen[index] = on ? [] : [label];
-        mark();
+        sync();
       });
       if (description) choice.append(el("small", "", description));
       marks.push([choice, label]);
       choices.append(choice);
     }
-    mark();
+    sync();
     const own = el("input", "");
     const slot = item.id + index;
     own.placeholder = "Or type an answer";
@@ -1034,7 +1490,7 @@ function toolSummary(run) {
   return line ? line[0].toUpperCase() + line.slice(1) : "Ran tool";
 }
 
-function toolNode(item) {
+function toolNode(item, insideGroup) {
   const firstLine = (item.text || "").split("\n")[0];
   if (item.detail || item.diff) {
     const fold = el("details", item.failed ? "tool-item failed" : "tool-item");
@@ -1051,7 +1507,8 @@ function toolNode(item) {
       wasOpen = fold.open;
     });
     const head = el("summary");
-    head.append(el("span", "tool-label", firstLine));
+    if (!insideGroup) head.append(icon("wrench", "tool-ico"));
+    head.append(el("span", "tool-label", firstLine), icon("chevronDown", "tool-chevron"));
     fold.append(head, pre);
     return fold;
   }
@@ -1063,7 +1520,7 @@ function toolGroup(run) {
   const hasFailed = run.some((i) => i.failed);
   const fold = el("details", hasFailed ? "tool-group has-failed" : "tool-group");
   const list = el("div", "tool-list");
-  for (const item of run) list.append(toolNode(item));
+  for (const item of run) list.append(toolNode(item, true));
   fold.open = unfolded.has(groupKey);
   let wasOpen = fold.open;
   fold.addEventListener("toggle", () => {
@@ -1075,7 +1532,9 @@ function toolGroup(run) {
     }
     wasOpen = fold.open;
   });
-  fold.append(el("summary", "", toolSummary(run)), list);
+  const head = el("summary");
+  head.append(icon("wrench", "tool-ico"), el("span", "tool-summary-text", toolSummary(run)), icon("chevronDown", "tool-chevron"));
+  fold.append(head, list);
   return fold;
 }
 
@@ -1086,7 +1545,7 @@ function entry(item) {
     const child = button("", "child", () => go("t=" + item.thread));
     const agent = item.agent;
     child.append(agent ? mark(agent, agent.status) : el("span", "status-dot"), el("span", "name", item.text));
-    if (agent) child.append(el("span", "state", labels[agent.status] || agent.status));
+    if (agent) child.append(el("span", "state", STATUS_LABELS[agent.status] || agent.status));
     return child;
   }
   const pictures = item.attachments ? ` [${item.attachments} image${item.attachments > 1 ? "s" : ""}]` : "";
@@ -1095,12 +1554,14 @@ function entry(item) {
   return el("div", item.kind, item.text + pictures);
 }
 
-// Attached files reach the agent as @paths; show each as a chip, not the path on the Mac.
+// Attached files reach the agent as @"path" or @path (or legacy bare "path"); render chips instead of Mac paths.
 function userBubble(item) {
   const files = [];
   const text = item.text
-    .replace(/@(?:"[^"\n]*\/attachments\/[^"\n]*"|[^\s"]*\/attachments\/\S+)/g, (path) => {
-      files.push(path.replace(/"$/, "").split(".").pop().toUpperCase() + " file");
+    .replace(/@"([^"\n]*\/attachments\/[^"\n]*)"|@([^\s"]*\/attachments\/\S+)|"([^"\n]*\/attachments\/[^"\n]*)"/g, (_, q, bare, legacy) => {
+      const path = q || bare || legacy || "";
+      const ext = path.replace(/[",.;:)]+$/, "").split(".").pop();
+      files.push((ext || "FILE").toUpperCase() + " file");
       return "";
     })
     .trim();
@@ -1138,7 +1599,8 @@ function showThread(data) {
   activeThread = thread;
   if (data.background) syncSky(data.background);
   byId("title").textContent = thread.captain?.name || thread.title;
-  subtitle(`${thread.provider} · ${labels[thread.status] || thread.status}`);
+  const projName = projectsCache.find((p) => p.id === thread.project)?.name;
+  subtitle([projName, thread.provider, thread.statusLabel || STATUS_LABELS[thread.status] || thread.status].filter(Boolean).join(" · "));
   const face = JSON.stringify([current, thread.art, thread.engine, thread.status]);
   if (byId("agent").dataset.face !== face) {
     byId("agent").dataset.face = face;
@@ -1146,8 +1608,12 @@ function showThread(data) {
   }
   byId("agent").hidden = false;
   workers = thread.workers;
-  byId("stop").hidden = !thread.busy && !workers;
-  byId("stop").disabled = sending.has("stop" + current);
+  const showStop = Boolean(thread.busy || workers);
+  stopBtn.hidden = !showStop;
+  stopBtn.disabled = sending.has("stop" + current);
+  pillDivider.hidden = !showStop;
+  chatNewBtn.hidden = false;
+  headerActions.hidden = false;
   updateComposerControls();
   if (pickerOpen) renderPicker();
   if (data.items) {
@@ -1196,11 +1662,19 @@ function showThread(data) {
   if (atEnd) content.scrollTop = content.scrollHeight;
 }
 
-const screens = { home: showHome, thread: showThread, new: showNew, add: showAdd };
+const screens = {
+  home: showHome,
+  agents: showAgents,
+  usage: showUsage,
+  thread: showThread,
+  new: showNew,
+  add: showAdd,
+};
 
 function fetched(at) {
   if (at.name === "thread") return api(`/api/threads/${at.arg}?rev=${rev}`);
   if (at.name === "add") return api("/api/folders", { path: at.arg });
+  if (at.name === "usage") return api("/api/usage");
   return api("/api/threads");
 }
 
@@ -1210,10 +1684,12 @@ async function poll() {
   const at = view;
   try {
     art ||= await api("/art.json");
-    if (at.name === "thread" && !catalogLoaded) {
+    if ((at.name === "thread" || at.name === "usage") && !catalogLoaded) {
       api("/api/threads").then((list) => {
         if (list) {
           storeCatalog(list);
+          syncAgentsDot(list.threads || []);
+          if (list.background) syncSky(list.background);
           updateComposerControls();
         }
       }).catch(() => {});
@@ -1258,7 +1734,7 @@ function revokeAllMedia() {
     if (cached.url) URL.revokeObjectURL(cached.url);
   }
   projectIcons.clear();
-  for (const key of [...pendingFiles.keys()]) clearPendingFiles(key);
+  for (const key of [...pendingFiles.keys()]) clearAllPendingFiles(key);
 }
 
 function signedOut() {
@@ -1266,6 +1742,7 @@ function signedOut() {
   round += 1;
   token = "";
   closePicker(false);
+  closeProjectSheet();
   revokeAllMedia();
   content.replaceChildren(
     stateCard(
@@ -1276,7 +1753,8 @@ function signedOut() {
   shown = "";
   activeThread = null;
   composer.hidden = true;
-  byId("stop").hidden = true;
+  tabbar.hidden = true;
+  headerActions.hidden = true;
   note("");
 }
 
@@ -1284,7 +1762,21 @@ function parse(hash) {
   if (hash.get("t")) return { name: "thread", arg: encodeURIComponent(hash.get("t")) };
   if (hash.get("new")) return { name: "new", arg: hash.get("new") };
   if (hash.has("add")) return { name: "add", arg: hash.get("add") };
+  const tab = hash.get("tab");
+  if (tab === "agents" || tab === "usage") return { name: tab, arg: "" };
   return { name: "home", arg: "" };
+}
+
+function syncTabs(name) {
+  const show = isTabView(name) && Boolean(token);
+  tabbar.hidden = !show;
+  if (!show) return;
+  const idx = TAB_INDEX[name] ?? 0;
+  tabIndicator.style.setProperty("--tab-index", String(idx));
+  tabbar.style.setProperty("--tab-index", String(idx));
+  for (const btn of tabbar.querySelectorAll(".tab-btn")) {
+    btn.setAttribute("aria-selected", String(btn.dataset.tab === name));
+  }
 }
 
 function route() {
@@ -1295,6 +1787,7 @@ function route() {
     history.replaceState(null, "", "/");
   }
   closePicker(false);
+  closeProjectSheet();
   if (shown && view.name !== "thread") scrolled.set(view.name + view.arg, content.scrollTop);
   view = parse(new URLSearchParams(location.hash.slice(1)));
   current = view.name === "thread" ? view.arg : "";
@@ -1306,12 +1799,18 @@ function route() {
   items = [];
   built.clear();
   failures = 0;
-  content.classList.toggle("chat", view.name === "thread" || view.name === "new");
+  const tabView = isTabView(view.name);
+  const chatView = view.name === "thread" || view.name === "new";
+  headerEl.dataset.mode = tabView ? "tab" : chatView ? "chat" : "sub";
+  headerEl.classList.remove("is-scrolled");
+  content.classList.toggle("chat", chatView);
+  content.classList.toggle("sub", view.name === "add");
   content.classList.remove("screen-enter");
   void content.offsetWidth;
   content.classList.add("screen-enter");
   if (token) {
-    content.replaceChildren(loadingSkeleton());
+    if (view.name === "usage" && usageCache) showUsage(usageCache);
+    else content.replaceChildren(loadingSkeleton());
     note("");
   } else {
     content.replaceChildren(
@@ -1324,14 +1823,23 @@ function route() {
   }
   const key = draftKey();
   message.value = unsent.get(key) || "";
-  resizeTextarea();
-  byId("back").hidden = view.name === "home";
-  byId("mark").style.display = view.name === "home" ? "" : "none";
+  byId("back").hidden = tabView;
   byId("agent").hidden = true;
   byId("agent").dataset.face = "";
   subtitle("");
-  byId("stop").hidden = true;
-  byId("title").textContent = { home: "Leo Code", thread: "", new: "New thread", add: "Add project" }[view.name];
+  addProjectBtn.hidden = !(view.name === "home" && token);
+  stopBtn.hidden = true;
+  pillDivider.hidden = true;
+  chatNewBtn.hidden = true;
+  headerActions.hidden = !(view.name === "home" && token);
+  byId("title").textContent = {
+    home: "Threads",
+    agents: "Agents",
+    usage: "Usage",
+    thread: "",
+    new: "New thread",
+    add: "Add project",
+  }[view.name];
   if (view.name === "new") {
     const project = projectsCache.find((p) => p.id === view.arg);
     if (project) {
@@ -1340,6 +1848,7 @@ function route() {
       byId("agent").hidden = false;
     }
   }
+  syncTabs(view.name);
   updateComposerControls();
   if (token) poll();
 }
@@ -1354,22 +1863,47 @@ function replace(hash) {
   route();
 }
 
+content.addEventListener("scroll", () => {
+  headerEl.classList.toggle("is-scrolled", content.scrollTop > 8);
+}, { passive: true });
+
+for (const btn of tabbar.querySelectorAll(".tab-btn")) {
+  btn.addEventListener("click", () => {
+    const target = btn.dataset.tab;
+    if (!target || view.name === target) return;
+    replace(target === "home" ? "" : "tab=" + target);
+  });
+}
+
+composeFab.addEventListener("click", () => openProjectSheet());
+addProjectBtn.addEventListener("click", () => go("add", 1));
+chatNewBtn.addEventListener("click", () => {
+  if (activeThread?.project) go("new=" + activeThread.project);
+  else openProjectSheet();
+});
+
 // A redraw under a finger or a held mouse button drops the tap.
 window.addEventListener("pointerdown", () => (held = true), true);
 for (const name of ["pointerup", "pointercancel", "blur"]) {
   window.addEventListener(name, () => setTimeout(() => (held = false)), name !== "blur");
 }
 window.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && pickerOpen) closePicker(true);
+  if (event.key === "Escape") {
+    if (pickerOpen) closePicker(true);
+    else if (projectSheetOpen) closeProjectSheet();
+  }
+});
+window.addEventListener("resize", () => {
+  if (!composer.hidden) syncComposerLayout();
 });
 noteClose.addEventListener("click", () => note(""));
 byId("back").addEventListener("click", () => {
   if (history.state?.depth > 0) history.back();
   else replace("");
 });
-byId("stop").addEventListener("click", () => {
+stopBtn.addEventListener("click", () => {
   if (workers && !confirm(`Stop this agent and its ${workers} working agent${workers > 1 ? "s" : ""}?`)) return;
-  byId("stop").disabled = true;
+  stopBtn.disabled = true;
   act(current, "stop", {}, "stop" + current, {});
 });
 attachBtn.addEventListener("click", () => attachInput.click());
@@ -1380,9 +1914,21 @@ attachInput.addEventListener("change", () => {
 modelChip.addEventListener("click", () => (pickerOpen ? closePicker(true) : openPicker()));
 byId("picker-close").addEventListener("click", () => closePicker(true));
 pickerBackdrop.addEventListener("click", () => closePicker(true));
+byId("project-close").addEventListener("click", closeProjectSheet);
+projectBackdrop.addEventListener("click", closeProjectSheet);
 pickerSearch.addEventListener("input", () => {
   pickerQuery = pickerSearch.value;
   renderPicker();
+});
+pickerEffort.addEventListener("change", () => {
+  const providers = allowedProviders();
+  const choice = currentChoice();
+  const prov = providerInfo(choice.provider) || providers.find((p) => p.id === pickerTab) || providers[0];
+  if (!prov) return;
+  const model = choice.provider === prov.id && choice.model
+    ? choice.model
+    : prov.defaultModel || prov.models[0]?.id || "default";
+  applyModelChoice(prov.id, model, pickerEffort.value);
 });
 composer.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -1391,6 +1937,7 @@ composer.addEventListener("submit", async (event) => {
   const text = message.value.trim();
   const files = pendingFiles.get(key) || [];
   if (files.some((f) => f.uploading)) return;
+  const sentLocalIds = new Set(files.map((f) => f.localId));
   const attachments = files.map((f) => f.id).filter(Boolean);
   if (!text && !attachments.length) return;
   if (tooLong(text)) return note("That message is too long to send from here.", "error");
@@ -1408,11 +1955,11 @@ composer.addEventListener("submit", async (event) => {
       const made = await api(`/api/projects/${encodeURIComponent(projectId)}/threads`, body);
       draft = null;
       unsent.delete(key);
-      clearPendingFiles(key);
+      clearSentFiles(key, sentLocalIds);
       sending.delete("send" + key);
       if (view.name === "new" && view.arg === projectId) {
         message.value = "";
-        resizeTextarea();
+        syncComposerLayout();
         replace(made.thread ? "t=" + made.thread : "");
       }
       return;
@@ -1431,17 +1978,22 @@ composer.addEventListener("submit", async (event) => {
   const body = { text, id: draftId(thread, text, attachments) };
   if (attachments.length) body.attachments = attachments;
   sendBtn.disabled = true;
-  const sent = await act(thread, "messages", body, "send" + thread, { 400: LEO_ONLY, 409: OFF, 413: "Attachments exceed the size limit." });
+  const sent = await act(thread, "messages", body, "send" + thread, {
+    400: LEO_ONLY,
+    403: WALLED_FILE,
+    409: OFF,
+    413: "Attachments exceed the size limit.",
+  });
   updateComposerControls();
   if (!sent) return;
   draft = null;
-  clearPendingFiles(thread);
+  clearSentFiles(thread, sentLocalIds);
   const kept = current === thread ? message.value : unsent.get(thread) || "";
   if (kept.trim() === text) {
     unsent.delete(thread);
     if (current === thread) {
       message.value = "";
-      resizeTextarea();
+      syncComposerLayout();
     }
   }
   updateComposerControls();
@@ -1450,7 +2002,7 @@ message.addEventListener("input", () => {
   const key = draftKey();
   if (key) unsent.set(key, message.value);
   if (!message.value) draft = null;
-  resizeTextarea();
+  syncComposerLayout();
 });
 window.addEventListener("popstate", route);
 document.addEventListener("visibilitychange", () => {

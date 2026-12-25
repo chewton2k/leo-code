@@ -62,6 +62,7 @@ struct UploadedFile {
     path: PathBuf,
     image: bool,
     size: usize,
+    sent: bool,
 }
 
 type Icons = HashMap<String, (Instant, Option<Arc<Vec<u8>>>)>;
@@ -386,6 +387,7 @@ struct Request {
     query: String,
     token: String,
     file_name: String,
+    thread_id: String,
     body: Vec<u8>,
 }
 
@@ -408,12 +410,10 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: IpAddr) {
         Ok((mut request, mut body, length)) => {
             if !core.lock().settings.remote {
                 answer(403, json!({}))
+            } else if request.path.starts_with("/api/") && !core.remote.get().is_some_and(|r| r.accepts(&request.token)) {
+                answer(401, json!({}))
             } else if is_upload(&request) {
-                // Authenticate before reading a larger upload body from an untrusted peer.
-                let allowed = core.remote.get().is_some_and(|r| r.accepts(&request.token));
-                if !allowed {
-                    answer(401, json!({}))
-                } else if length == 0 {
+                if length == 0 {
                     answer(400, json!({}))
                 } else if length > ATTACHMENT_FILE_CAP {
                     answer(413, json!({}))
@@ -508,7 +508,7 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
         return Err(400);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let (mut token, mut file_name, mut length) = (String::new(), String::new(), 0);
+    let (mut token, mut file_name, mut thread_id, mut length) = (String::new(), String::new(), String::new(), 0);
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
         let value = value.trim();
@@ -516,13 +516,15 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
             token = value.strip_prefix("Bearer ").unwrap_or_default().to_string();
         } else if name.eq_ignore_ascii_case("x-file-name") {
             file_name = value.chars().take(256).collect();
+        } else if name.eq_ignore_ascii_case("x-thread-id") {
+            thread_id = value.chars().take(128).collect();
         } else if name.eq_ignore_ascii_case("content-length") {
             length = value.parse::<usize>().map_err(|_| 413u16)?;
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(400);
         }
     }
-    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, file_name, body: vec![] }, length))
+    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, file_name, thread_id, body: vec![] }, length))
 }
 
 fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
@@ -552,6 +554,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
     }
     match (request.method.as_str(), parts.as_slice()) {
         ("GET", ["api", "threads"]) => answer(200, listing(&core.lock())),
+        ("GET", ["api", "usage"]) => answer(200, usage_json(&core.lock())),
         ("GET", ["api", "threads", id]) => match transcript(core, remote, id, request.query.strip_prefix("rev=")) {
             Some(found) => answer(200, found),
             None => answer(404, json!({})),
@@ -574,6 +577,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
                 ["threads", id, action @ ..] => act(core, remote, id, action, &body, peer).map(|()| (202, json!({}))),
                 ["projects", id, "threads"] => begin(core, remote, id, &body, peer).map(|made| (200, made)),
                 ["projects"] => add_project(core, &remote.home, &body, peer).map(|made| (200, made)),
+                ["favorites"] => set_favorite(core, &body, peer).map(|out| (200, out)),
                 ["folders"] => folders(&remote.home, &body).map(|found| (200, found)),
                 _ => Err(404),
             });
@@ -692,7 +696,7 @@ fn detect_attachment(bytes: &[u8], raw_name: &str) -> Option<(&'static str, bool
     if let Some(ext) = ext.as_deref()
         && let Some(&allowed) = TEXT_EXTS.iter().find(|&&item| item == ext)
     {
-        return Some((allowed, false));
+        return std::str::from_utf8(bytes).ok().map(|_| (allowed, false));
     }
     std::str::from_utf8(bytes).ok().map(|_| ("txt", false))
 }
@@ -705,16 +709,23 @@ fn upload_attachment(core: &Core, remote: &Remote, request: &Request, peer: IpAd
         return Err(413);
     }
     let (ext, image) = detect_attachment(&request.body, &request.file_name).ok_or(400u16)?;
+    if !image && !request.thread_id.is_empty() && core.lock().thread(&request.thread_id).is_some_and(|t| t.walled) {
+        return Err(403);
+    }
     let name = clean_file_name(&request.file_name, ext);
     let path = crate::store::Store::save_attachment_as(core.store.dir(), &request.body, ext).map_err(|_| 500u16)?;
     let id = path.file_name().and_then(|n| n.to_str()).ok_or(500u16)?.to_string();
-    let entry = UploadedFile { path, image, size: request.body.len() };
-    {
+    let entry = UploadedFile { path, image, size: request.body.len(), sent: false };
+    let evicted = {
         let mut uploads = remote.uploads.lock().unwrap();
-        if uploads.len() >= UPLOAD_CACHE_CAP {
-            uploads.pop_front();
-        }
+        let evicted = (uploads.len() >= UPLOAD_CACHE_CAP).then(|| uploads.pop_front()).flatten();
         uploads.push_back((id.clone(), entry));
+        evicted
+    };
+    if let Some((_, old)) = evicted
+        && !old.sent
+    {
+        let _ = std::fs::remove_file(old.path);
     }
     core.log_event("remote", "", json!({"action": "upload", "image": image, "size": request.body.len(), "peer": peer.to_string()}));
     Ok(json!({"id": id, "name": name, "image": image, "size": request.body.len()}))
@@ -723,9 +734,19 @@ fn upload_attachment(core: &Core, remote: &Remote, request: &Request, peer: IpAd
 fn file_ref(path: &Path) -> String {
     let text = path.to_string_lossy();
     if text.chars().any(char::is_whitespace) {
-        Value::String(text.into_owned()).to_string()
+        format!("@{}", Value::String(text.into_owned()))
     } else {
         format!("@{text}")
+    }
+}
+
+fn mark_uploads_sent(remote: &Remote, body: &Value) {
+    let Some(list) = body.get("attachments").and_then(Value::as_array) else { return };
+    let mut uploads = remote.uploads.lock().unwrap();
+    for id in list.iter().filter_map(Value::as_str) {
+        if let Some((_, file)) = uploads.iter_mut().find(|(saved, _)| saved == id) {
+            file.sent = true;
+        }
     }
 }
 
@@ -844,6 +865,8 @@ fn validate_choice(state: &State, provider: Provider, model: Option<&str>, effor
 fn summary(state: &State, t: &Thread) -> Value {
     let captain = t.captain.as_ref();
     let (art, who) = captain.map_or_else(|| (t.name.clone(), call_sign(&t.name)), |c| (c.sprite.clone(), c.name.clone()));
+    let (group, status_label) = crate::ui::agent_classify(t);
+    let progress = t.harness.progress();
     json!({
         "id": t.id,
         "parent": t.parent,
@@ -858,10 +881,83 @@ fn summary(state: &State, t: &Thread) -> Value {
         "effortLabel": t.effort.as_deref().map(effort_label),
         "walled": t.walled,
         "status": t.status,
+        "group": group.key(),
+        "groupLabel": group.heading(),
+        "statusLabel": status_label,
+        "activity": crate::ui::agent_activity(t),
+        "lastActive": t.last_active,
+        "stepsDone": progress.map(|(done, _)| done),
+        "stepsTotal": progress.map(|(_, total)| total),
+        "queueCount": t.queue.len(),
+        "contextPercent": (t.context_tokens > 0).then(|| t.context_percent()),
         "art": art.split(' ').next(),
         "who": who,
         "captain": captain.filter(|_| State::is_captain_lead(t)).map(|c| json!({"name": c.name, "role": c.role, "chief": c.chief})),
     })
+}
+
+fn usage_json(state: &State) -> Value {
+    let now = crate::core::unix_now();
+    let providers: Vec<Value> = Provider::ALL
+        .into_iter()
+        .filter(|&p| state.settings.prefs(p).enabled)
+        .map(|p| {
+            let limits: Vec<Value> = crate::ui::plan_limits(state, p)
+                .into_iter()
+                .map(|(window, remaining, reset)| {
+                    let label = match window.as_str() {
+                        "5h" => "Session",
+                        "7d" => "Weekly",
+                        other => other,
+                    };
+                    let pace_left = crate::ui::even_pace_left(&window, reset, now);
+                    json!({
+                        "window": window,
+                        "label": label,
+                        "remaining": remaining,
+                        "resetsAt": reset,
+                        "paceLeft": pace_left,
+                    })
+                })
+                .collect();
+            json!({
+                "id": p.name(),
+                "label": p.label(),
+                "short": p.short_label(),
+                "limits": limits,
+            })
+        })
+        .collect();
+    json!({ "now": now, "providers": providers })
+}
+
+fn set_favorite(core: &Core, body: &Value, peer: IpAddr) -> Result<Value, u16> {
+    let (model, favorite) = {
+        let state = core.lock();
+        let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
+        let model = body["model"].as_str().ok_or(400u16)?;
+        let favorite = body["favorite"].as_bool().ok_or(400u16)?;
+        if !state.settings.prefs(provider).enabled {
+            return Err(409);
+        }
+        let models = valid_models(&state, provider);
+        if !models.iter().any(|(id, _)| id == model) {
+            return Err(400);
+        }
+        (model.to_string(), favorite)
+    };
+    core.update(|st| {
+        if favorite {
+            if !st.settings.favorite_models.iter().any(|m| m == &model) {
+                st.settings.favorite_models.push(model.clone());
+            }
+        } else {
+            st.settings.favorite_models.retain(|m| m != &model);
+        }
+    });
+    let favorites = core.lock().settings.favorite_models.clone();
+    core.log_event("remote", "", json!({"action": "favorite", "model": model, "favorite": favorite, "peer": peer.to_string()}));
+    Ok(json!({ "favorites": favorites }))
 }
 
 fn opened(state: &State, t: &Thread) -> Value {
@@ -995,14 +1091,17 @@ fn transcript(core: &Core, remote: &Remote, id: &str, since: Option<&str>) -> Op
 }
 
 fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Value, peer: IpAddr) -> Result<(), u16> {
-    let provider_on = {
+    let (provider_on, walled) = {
         let state = core.lock();
         let t = visible(&state, id).ok_or(404u16)?;
-        state.settings.prefs(t.provider).enabled
+        (state.settings.prefs(t.provider).enabled, t.walled)
     };
     let name = match action {
         ["messages"] => {
             let (images, refs) = resolve_attachments(core, remote, body)?;
+            if walled && !refs.is_empty() {
+                return Err(403);
+            }
             let text = compose_message(body, &refs, !images.is_empty())?;
             if !provider_on {
                 return Err(409);
@@ -1010,6 +1109,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             if remote.repeated(id, body) {
                 return Ok(());
             }
+            mark_uploads_sent(remote, body);
             core.send_with(id, &text, images);
             "message"
         }
@@ -1028,7 +1128,9 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 let (model, effort) = validate_choice(&state, provider, Some(model), body.get("effort"), true)?;
                 (provider, model, effort)
             };
-            core.set_model(id, provider, &model, effort.as_deref());
+            if !core.set_model(id, provider, &model, effort.as_deref()) {
+                return Err(409);
+            }
             core.log_event("remote", id, json!({"action": "model", "provider": provider.name(), "model": model, "effort": effort, "peer": peer.to_string()}));
             return Ok(());
         }
@@ -1110,6 +1212,7 @@ fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: I
     if remote.repeated(&format!("new {project}"), body) {
         return Ok(json!({}));
     }
+    mark_uploads_sent(remote, body);
     let id = core.new_thread(project, provider, &model, None);
     core.edit(&id, |t| t.effort = effort);
     core.send_with(&id, &text, images);
@@ -1787,8 +1890,9 @@ mod tests {
     #[test]
     fn project_icons_and_sky_require_token_and_respect_archive() {
         let r = Running::new();
-        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
-        let path = PathBuf::from(r.core.lock().project(&project).unwrap().path.clone());
+        let path = r._dir.0.join("icon-project");
+        std::fs::create_dir_all(&path).unwrap();
+        let project = r.core.open_project(path.to_str().unwrap());
         assert_eq!(r.request("GET", &format!("/api/projects/{project}/icon"), "", "").0, 401);
         assert_eq!(r.request("GET", &format!("/api/projects/{project}/icon"), &r.token, "").0, 404);
         std::fs::create_dir_all(path.join("assets")).unwrap();
@@ -1824,6 +1928,163 @@ mod tests {
         codex_ok.done = true;
         codex_ok.detail = "ok\nexit 0".into();
         assert_eq!(item(Provider::Codex, &codex_ok)["failed"], false);
+    }
+
+    #[test]
+    fn usage_requires_token_and_reports_only_real_limits() {
+        let r = Running::new();
+        assert_eq!(r.request("GET", "/api/usage", "", "").0, 401);
+        assert_eq!(r.request("GET", "/api/usage", "wrong", "").0, 401);
+
+        let (code, empty) = r.get("/api/usage");
+        assert_eq!(code, 200);
+        let providers = empty["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 2);
+        assert!(providers.iter().all(|p| p["limits"].as_array().unwrap().is_empty()));
+
+        let now = crate::core::unix_now();
+        let future_5h = now + 2 * 3600;
+        let future_7d = now + 3 * 86_400;
+        r.core.update(|st| {
+            st.settings.agy.enabled = true;
+            st.settings.codex.enabled = false;
+            st.claude_limits = vec![
+                ("five_hour".into(), 29.0, Some(future_5h)),
+                ("seven_day".into(), 44.0, Some(future_7d)),
+            ];
+            st.codex_limits = Some(Limits { used_percent: 80.0, window_mins: Some(300), resets_at: Some(future_5h) });
+            st.agy_limits = vec![("Session".into(), 10.0, Some(future_5h))];
+        });
+
+        let (code, data) = r.get("/api/usage");
+        assert_eq!(code, 200);
+        let providers = data["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 2);
+        assert!(providers.iter().all(|p| p["id"] != "codex"));
+        let claude = providers.iter().find(|p| p["id"] == "claude").unwrap();
+        assert_eq!(claude["limits"][0]["label"], "Session");
+        assert_eq!(claude["limits"][0]["remaining"], 71.0);
+        assert!(claude["limits"][0]["paceLeft"].as_f64().is_some());
+        assert_eq!(claude["limits"][1]["label"], "Weekly");
+        assert_eq!(claude["limits"][1]["remaining"], 56.0);
+        let agy = providers.iter().find(|p| p["id"] == "agy").unwrap();
+        assert_eq!(agy["limits"][0]["remaining"], 90.0);
+    }
+
+    #[test]
+    fn favorites_requires_token_validates_catalog_and_updates_settings() {
+        let r = Running::new();
+        assert_eq!(r.request("POST", "/api/favorites", "", r#"{"provider":"claude","model":"claude-sonnet-5-6","favorite":true}"#).0, 401);
+        assert_eq!(r.send("/api/favorites", json!({"provider": "nope", "model": "x", "favorite": true})).0, 400);
+        assert_eq!(r.send("/api/favorites", json!({"provider": "claude", "model": "not-real", "favorite": true})).0, 400);
+        assert_eq!(r.send("/api/favorites", json!({"provider": "claude", "model": "claude-sonnet-5-6"})).0, 400);
+        assert_eq!(r.send("/api/favorites", json!({"provider": "agy", "model": "gemini-helium", "favorite": true})).0, 409);
+
+        let (code, out) = r.send("/api/favorites", json!({"provider": "claude", "model": "claude-sonnet-5-6", "favorite": true}));
+        assert_eq!(code, 200);
+        assert_eq!(out["favorites"], json!(["claude-sonnet-5-6"]));
+        assert_eq!(r.send("/api/favorites", json!({"provider": "claude", "model": "claude-sonnet-5-6", "favorite": true})).1["favorites"], json!(["claude-sonnet-5-6"]));
+        assert_eq!(r.core.lock().settings.favorite_models, vec!["claude-sonnet-5-6"]);
+
+        r.core.update(|st| st.codex_models = vec![("gpt-test".into(), "GPT Test".into())]);
+        let (code, out) = r.send("/api/favorites", json!({"provider": "codex", "model": "gpt-test", "favorite": true}));
+        assert_eq!(code, 200);
+        assert_eq!(out["favorites"], json!(["claude-sonnet-5-6", "gpt-test"]));
+
+        let (code, out) = r.send("/api/favorites", json!({"provider": "claude", "model": "claude-sonnet-5-6", "favorite": false}));
+        assert_eq!(code, 200);
+        assert_eq!(out["favorites"], json!(["gpt-test"]));
+        assert_eq!(r.core.lock().settings.favorite_models, vec!["gpt-test"]);
+    }
+
+    #[test]
+    fn thread_listing_includes_desktop_agent_classification() {
+        let r = Running::new();
+        r.core.edit(&r.id, |t| {
+            t.status = Status::Idle;
+            t.final_text = Some("All green".into());
+            t.harness.plan = vec![Step { text: "Test".into(), status: StepStatus::Done }];
+            t.queue.push("Next".into());
+            t.context_window = 100;
+            t.context_tokens = 42;
+        });
+        let listed = r.get("/api/threads").1;
+        let t = &listed["threads"][0];
+        assert_eq!(t["group"], "finished");
+        assert_eq!(t["groupLabel"], "Finished");
+        assert_eq!(t["statusLabel"], "Result ready");
+        assert_eq!(t["activity"], "All green");
+        assert_eq!(t["stepsDone"], 1);
+        assert_eq!(t["stepsTotal"], 1);
+        assert_eq!(t["queueCount"], 1);
+        assert_eq!(t["contextPercent"], 42);
+    }
+
+    #[test]
+    fn oversized_api_requests_check_token_before_body_or_413() {
+        let r = Running::new();
+        assert_eq!(
+            r.raw(&format!("POST /api/threads/{}/messages HTTP/1.1\r\nHost: leo\r\nContent-Length: {}\r\n\r\n", r.id, BODY_CAP + 1)).0,
+            401
+        );
+        assert_eq!(
+            r.raw(&format!("POST /api/threads/{}/messages HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n", r.id, r.token, BODY_CAP + 1)).0,
+            413
+        );
+    }
+
+    #[test]
+    fn file_ref_keeps_leading_at_for_spaced_paths_and_rejects_binary_text_ext() {
+        let spaced = Path::new("/Users/me/Application Support/leo-code/attachments/a.md");
+        assert_eq!(file_ref(spaced), r#"@"/Users/me/Application Support/leo-code/attachments/a.md""#);
+        let plain = Path::new("/tmp/leo/attachments/a.md");
+        assert_eq!(file_ref(plain), "@/tmp/leo/attachments/a.md");
+        assert!(detect_attachment(&[0xff, 0xfe, 0x00, 0x01], "fake.md").is_none());
+        assert_eq!(detect_attachment(b"# hello", "ok.md"), Some(("md", false)));
+    }
+
+    #[test]
+    fn walled_threads_refuse_non_image_attachments_and_eviction_removes_unsent_files() {
+        let r = Running::new();
+        r.core.edit(&r.id, |t| t.walled = true);
+        let upload = |thread: &str, name: &str, bytes: &[u8]| {
+            let mut stream = r.connect();
+            let head = format!(
+                "POST /api/attachments HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {}\r\nX-File-Name: {name}\r\nX-Thread-Id: {thread}\r\nContent-Length: {}\r\n\r\n",
+                r.token, bytes.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(bytes);
+            let mut out = vec![];
+            let _ = stream.read_to_end(&mut out);
+            let out = String::from_utf8_lossy(&out);
+            let code = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+            let body = out.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str::<Value>(b).ok()).unwrap_or(Value::Null);
+            (code, body)
+        };
+        assert_eq!(upload(&r.id, "secret.md", b"note").0, 403);
+        let (code, up) = upload("", "notes.md", b"note");
+        assert_eq!(code, 200);
+        let id = up["id"].as_str().unwrap().to_string();
+        assert_eq!(r.post("messages", json!({"text": "read", "attachments": [id]})), 403);
+
+        let unsent_path = r.core.store.dir().join("attachments").join(&id);
+        assert!(unsent_path.exists());
+        let (code, sent_up) = upload("", "kept.md", b"keep");
+        assert_eq!(code, 200);
+        let sent_id = sent_up["id"].as_str().unwrap().to_string();
+        let sent_path = r.core.store.dir().join("attachments").join(&sent_id);
+        r.core.edit(&r.id, |t| {
+            t.walled = false;
+            t.status = Status::Running;
+        });
+        assert_eq!(r.post("messages", json!({"text": "keep", "attachments": [sent_id]})), 202);
+        for n in 0..UPLOAD_CACHE_CAP {
+            let (c, _) = upload("", &format!("f{n}.txt"), b"x");
+            assert_eq!(c, 200);
+        }
+        assert!(!unsent_path.exists(), "evicted unsent upload should be deleted");
+        assert!(sent_path.exists(), "evicted sent upload must remain on disk");
     }
 
     #[test]

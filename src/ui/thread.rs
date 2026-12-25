@@ -71,7 +71,9 @@ fn toggles_id() -> egui::Id {
 /// How much of this bar's right end the window toggles cover.
 pub(super) fn under_toggles(ui: &Ui) -> f32 {
     let toggles = ui.ctx().memory(|m| m.area_rect(toggles_id()));
-    toggles.filter(|t| t.y_range().intersects(ui.max_rect().y_range())).map_or(0.0, |t| (ui.max_rect().right() - t.left()).max(0.0))
+    // A sliding side panel reaches past the window; counting that would widen its header and stall the slide.
+    let right = ui.max_rect().right().min(ui.ctx().content_rect().right());
+    toggles.filter(|t| t.y_range().intersects(ui.max_rect().y_range())).map_or(0.0, |t| (right - t.left()).max(0.0))
 }
 
 impl App {
@@ -497,7 +499,7 @@ impl App {
                             } else if let Some(t) = t.filter(|t| !t.name.is_empty()) {
                                 agent_mark(ui, &face(t), t.provider, None);
                                 if title_width >= 320.0 {
-                                    ui.label(tag(&call_sign(&t.name)));
+                                    ui.label(RichText::new(call_sign(&t.name)).font(medium(15.0)).color(p().muted));
                                 }
                             }
                             let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
@@ -2092,7 +2094,7 @@ pub(super) fn plan_rows(ui: &mut Ui, limits: Vec<(String, f64, Option<i64>)>) {
     }
 }
 
-fn even_pace_left(window: &str, reset: Option<i64>, now: i64) -> Option<f64> {
+pub(crate) fn even_pace_left(window: &str, reset: Option<i64>, now: i64) -> Option<f64> {
     let length = match window {
         "5h" => 5 * 3600,
         w if w.starts_with("7d") || w.starts_with("seven day") => 7 * 86_400,

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 mod agents;
+pub(crate) use agents::{activity as agent_activity, classify as agent_classify};
 mod avatar;
 pub(crate) use avatar::find as project_icon;
 mod captains;
@@ -37,6 +38,7 @@ mod sprites;
 pub(crate) use sprites::web_art;
 mod syntax;
 mod thread;
+pub(crate) use thread::even_pace_left;
 mod toast;
 mod usage;
 mod widgets;
@@ -1114,6 +1116,11 @@ impl eframe::App for App {
         let editor_workspace = self.editor.expanded && self.show_changes && !self.page_open();
         let overlay = ctx.viewport_rect().width() < changes::OVERLAY_BELOW;
         let was_changes = self.show_changes;
+        // The full view has no slide of its own; without this, closing it first snaps to a narrow panel.
+        if self.editor.expanded && !self.show_changes {
+            ctx.animate_bool_with_time(egui::Id::new("changes").with("animation"), false, 0.0);
+        }
+        let room = ui.available_width();
         if !editor_workspace && !self.page_open() && !overlay {
             self.changes_panel(ui);
         }
@@ -1137,10 +1144,12 @@ impl eframe::App for App {
             } else {
                 let full = ui.max_rect();
                 let on_thread = self.thread.is_some() && !self.page_open();
-                self.side.fits = full.width() >= details::CARD_NEEDS;
+                // Once the side panel is closing, judge by the room it leaves, so the card slides in with it instead of popping in halfway.
+                self.side.fits = if self.show_changes { full.width() } else { room } >= details::CARD_NEEDS;
                 let card = !self.page_open() && self.side.fits && !self.show_changes && self.core.lock().settings.details_card;
                 if !self.page_open() {
-                    let column = full.width() - if card { details::CARD_WIDTH } else { 0.0 };
+                    let shown = ctx.animate_bool_responsive(egui::Id::new("overview-card").with("animation"), card);
+                    let column = full.width() - details::CARD_WIDTH * shown;
                     let reading = on_thread.then(|| (full.left() + column / 2.0, (column - 40.0).clamp(0.0, 760.0)));
                     sky::paint(ui, full, &background, reading);
                 }

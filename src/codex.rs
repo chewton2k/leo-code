@@ -451,20 +451,64 @@ pub fn compact(core: &Arc<Core>, id: &str, number: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Files named as `@path` in `text` that exist under `cwd`, one prompt line. Claude expands these itself; Codex does not.
+/// Files named as `@path` or `@"path with spaces"` in `text` that exist under `cwd`, one prompt line. Claude expands these itself; Codex does not.
 fn mentioned_files(text: &str, cwd: &str) -> Option<String> {
     let mut found: Vec<String> = vec![];
-    for word in text.split_whitespace().filter_map(|w| w.strip_prefix('@')) {
-        let word = word.trim_end_matches([',', ';', ':', ')', '!', '?', '"', '\'']);
-        let path = std::path::Path::new(cwd).join(word.strip_prefix("~/").map_or(word.into(), |r| format!("{}/{r}", std::env::var("HOME").unwrap_or_default())));
-        let hit = [path.clone(), path.to_string_lossy().trim_end_matches('.').into()].into_iter().find(|p| !word.is_empty() && p.exists());
-        if let Some(p) = hit.map(|p| p.to_string_lossy().into_owned())
-            && !found.contains(&p)
-        {
-            found.push(p);
+    let mut rest = text;
+    let mut at_boundary = true;
+    while !rest.is_empty() {
+        if at_boundary && let Some(after) = rest.strip_prefix("@\"") {
+            let (raw, tail) = parse_quoted_mention(after);
+            let word = raw.unwrap_or_default();
+            push_existing_mention(&mut found, cwd, &word);
+            rest = tail;
+            at_boundary = false;
+            continue;
         }
+        if at_boundary && let Some(after) = rest.strip_prefix('@') {
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            let word = after[..end].trim_end_matches([',', ';', ':', ')', '!', '?', '"', '\'']);
+            push_existing_mention(&mut found, cwd, word);
+            rest = &after[end..];
+            at_boundary = false;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        at_boundary = ch.is_whitespace();
+        rest = &rest[ch.len_utf8()..];
     }
     (!found.is_empty()).then(|| format!("Files the user referenced: {}", found.join(", ")))
+}
+
+fn parse_quoted_mention(after_quote: &str) -> (Option<String>, &str) {
+    let mut escaped = false;
+    for (idx, ch) in after_quote.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            let slice = format!("\"{}\"", &after_quote[..idx]);
+            let decoded = serde_json::from_str::<String>(&slice).ok();
+            return (decoded, &after_quote[idx + 1..]);
+        }
+    }
+    (None, "")
+}
+
+fn push_existing_mention(found: &mut Vec<String>, cwd: &str, word: &str) {
+    if word.is_empty() {
+        return;
+    }
+    let path = std::path::Path::new(cwd).join(word.strip_prefix("~/").map_or(word.into(), |r| format!("{}/{r}", std::env::var("HOME").unwrap_or_default())));
+    let hit = [path.clone(), path.to_string_lossy().trim_end_matches('.').into()].into_iter().find(|p| p.exists());
+    if let Some(p) = hit.map(|p| p.to_string_lossy().into_owned())
+        && !found.contains(&p)
+    {
+        found.push(p);
+    }
 }
 
 /// The `turn/start` input items: the text, any skill the message names, then one local image per file.
@@ -1552,6 +1596,12 @@ mod tests {
         assert_eq!(turn_input("", None, &["/a/b.png".into()]), json!([{"type": "localImage", "path": "/a/b.png"}]));
         assert_eq!(mentioned_files("read @note.txt, and @note.txt. also @gone.rs", &root), Some(format!("Files the user referenced: {file}")));
         assert_eq!(mentioned_files(&format!("see @{file}."), "/nowhere"), Some(format!("Files the user referenced: {file}")));
+        let spaced_dir = dir.0.join("Application Support").join("leo-code");
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+        let spaced_file = spaced_dir.join("notes.md");
+        std::fs::write(&spaced_file, b"hi").unwrap();
+        let quoted = format!("check @{}, and again @{}", serde_json::Value::String(spaced_file.to_string_lossy().into_owned()), serde_json::Value::String(spaced_file.to_string_lossy().into_owned()));
+        assert_eq!(mentioned_files(&quoted, "/nowhere"), Some(format!("Files the user referenced: {}", spaced_file.display())));
         assert_eq!(mentioned_files("mail me@home.com", &root), None);
         let listed = json!({"data": [{"cwd": "/p", "errors": [], "skills": [
             {"name": "off", "enabled": false, "path": "/s/off/SKILL.md"}, {"name": "x", "enabled": true, "path": "/s/x/SKILL.md"}]}]});

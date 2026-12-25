@@ -32,16 +32,21 @@ pub(super) enum ProjectIcon {
 }
 
 pub(crate) fn find(root: &Path) -> Option<egui::ColorImage> {
-    FILES.iter().find_map(|name| load(&root.join(name)))
+    let real_root = std::fs::canonicalize(root).ok()?;
+    FILES.iter().find_map(|name| load(&real_root, &real_root.join(name)))
 }
 
-fn load(path: &Path) -> Option<egui::ColorImage> {
-    let meta = std::fs::metadata(path).ok()?;
+fn load(root: &Path, path: &Path) -> Option<egui::ColorImage> {
+    let real = std::fs::canonicalize(path).ok()?;
+    if !real.starts_with(root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&real).ok()?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    if path.extension().is_some_and(|extension| extension == "svg") {
+    let bytes = std::fs::read(&real).ok()?;
+    if real.extension().is_some_and(|extension| extension == "svg") {
         return vector(&bytes);
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
@@ -152,5 +157,17 @@ mod tests {
         assert_eq!(tile_color("leo-code"), tile_color("leo-code"));
         assert_eq!(letter("-leo"), "L");
         assert_eq!(letter("--"), "?");
+    }
+
+    #[test]
+    fn an_icon_symlink_cannot_leave_the_project_folder() {
+        let dir = Temp(std::env::temp_dir().join(format!("leo-icon-{}", uuid::Uuid::new_v4())));
+        let outside = Temp(std::env::temp_dir().join(format!("leo-icon-out-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::create_dir_all(&outside.0).unwrap();
+        let target = outside.0.join("secret.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 255, 0, 255])).save(&target).unwrap();
+        std::os::unix::fs::symlink(&target, dir.0.join("icon.png")).unwrap();
+        assert!(find(&dir.0).is_none());
     }
 }

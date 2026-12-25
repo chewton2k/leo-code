@@ -469,7 +469,7 @@ fn meter(ui: &Ui, rect: egui::Rect, percent: f64, color: Color32) {
 }
 
 /// The plan windows a provider last reported: (short label, percent remaining, reset time).
-pub(super) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, Option<i64>)> {
+pub(crate) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, Option<i64>)> {
     // Treat an elapsed window as replenished until the next report.
     let now = crate::core::unix_now();
     let remaining = |used, reset: Option<i64>| if reset.is_some_and(|at| at <= now) { 100.0 } else { remaining_percent(used) };

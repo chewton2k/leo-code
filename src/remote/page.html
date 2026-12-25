@@ -4,56 +4,96 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#08090d" media="(prefers-color-scheme: dark)">
-<meta name="theme-color" content="#f0eee8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b0c11" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#faf9f6" media="(prefers-color-scheme: light)">
 <title>Leo Code</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <img id="sky" alt="" aria-hidden="true" hidden>
-<header>
-<button id="back" class="icon" type="button" aria-label="Back" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
-<svg id="mark" viewBox="0 0 100 100" aria-hidden="true"><path d="M50 17.4C55.4 17.3 61.1 21.3 66.6 24.2C72.1 27.1 80.7 30 82.9 35C85 40 80.6 47.9 79.5 54.2C78.4 60.6 79.7 68.3 76.4 72.9C73 77.4 65.1 80.8 59.3 81.7C53.5 82.6 47.6 79.9 41.7 78.4C35.7 76.9 27.3 76.7 23.9 72.6C20.4 68.6 21.7 60.3 20.9 54.2C20.1 48.1 17.1 40.8 19.3 36C21.5 31.1 28.8 28 33.9 25C39 21.9 44.6 17.6 50 17.4Z"/><circle cx="80" cy="84" r="4"/><circle cx="88" cy="74" r="2.4"/></svg>
+<header id="header" data-mode="tab">
+<button id="back" class="round-glass" type="button" aria-label="Back" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
 <span id="agent" hidden></span>
 <div id="heading">
-<h1 id="title">Leo Code</h1>
+<h1 id="title">Threads</h1>
 <p id="subtitle"></p>
 </div>
-<button id="stop" type="button" hidden>Stop</button>
+<div id="header-actions" class="header-pill" hidden>
+<button id="add-project-btn" class="pill-btn" type="button" aria-label="Add project" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10.5v5M9.5 13h5"/></svg></button>
+<button id="stop" class="pill-btn stop-btn" type="button" aria-label="Stop" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg><span class="stop-label">Stop</span></button>
+<span id="pill-divider" class="pill-divider" aria-hidden="true" hidden></span>
+<button id="chat-new-btn" class="pill-btn" type="button" aria-label="New thread" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
+</div>
 </header>
 <div id="note" role="status" aria-live="polite" hidden>
 <span id="note-text"></span>
 <button id="note-close" type="button" aria-label="Dismiss notice"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
 </div>
 <main id="content"></main>
+<nav id="tabbar" class="tabbar" aria-label="Navigation" hidden>
+<div class="tab-pill" role="tablist">
+<span id="tab-indicator" aria-hidden="true"></span>
+<button class="tab-btn" type="button" role="tab" data-tab="home" aria-selected="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z"/></svg><span>Threads</span></button>
+<button class="tab-btn" type="button" role="tab" data-tab="agents" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg><span>Agents</span><span id="agents-dot" class="tab-dot" hidden></span></button>
+<button class="tab-btn" type="button" role="tab" data-tab="usage" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20v-7M12 20V5M19 20v-10"/></svg><span>Usage</span></button>
+</div>
+<button id="compose-fab" class="compose-fab" type="button" aria-label="New thread"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/><path d="M18.5 2.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg></button>
+</nav>
 <form id="composer" hidden>
 <div class="composer-inner">
+<p id="composer-hint" hidden></p>
 <div id="pending-files" hidden></div>
-<div class="box">
-<textarea id="message" rows="1" placeholder="Message" aria-label="Message"></textarea>
-<div class="composer-bar">
-<button id="attach-btn" class="tool-btn" type="button" aria-label="Attach images or files"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
+<div id="composer-box" class="box is-pill">
+<button id="attach-btn" class="composer-icon" type="button" aria-label="Attach images or files"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
 <input id="attach-input" type="file" multiple hidden>
+<textarea id="message" rows="1" placeholder="Message" aria-label="Message"></textarea>
+<div class="composer-controls">
 <button id="model-chip" type="button" aria-haspopup="dialog" aria-expanded="false"></button>
-<span id="composer-hint"></span>
 <button id="send-btn" type="submit" aria-label="Send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
 </div>
 </div>
 </div>
 </form>
-<div id="picker-backdrop" aria-hidden="true"></div>
-<div id="picker" class="picker" role="dialog" aria-modal="true" aria-label="Choose model" aria-hidden="true">
-<div class="sheet-handle" aria-hidden="true"></div>
+<div id="picker-backdrop" class="sheet-backdrop" aria-hidden="true"></div>
+<div id="picker" class="sheet picker" role="dialog" aria-modal="true" aria-label="Choose model" aria-hidden="true">
+<div class="sheet-grab" data-dismiss="picker"><div class="sheet-handle" aria-hidden="true"></div></div>
+<div class="picker-body">
+<div id="picker-rail" class="picker-rail" role="tablist" aria-orientation="vertical" aria-label="Providers"></div>
+<div class="picker-main">
 <div class="picker-head">
-<div id="picker-tabs" class="picker-tabs" role="tablist"></div>
-<button id="picker-close" class="picker-close" type="button" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+<div id="picker-heading" class="picker-heading"></div>
+<button id="picker-close" class="sheet-close" type="button" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
 </div>
-<input id="picker-search" type="search" placeholder="Search models" autocomplete="off" autocapitalize="none" aria-label="Search models">
+<div class="picker-scroll">
 <div id="picker-models" class="picker-models"></div>
-<div class="picker-effort-wrap">
-<span class="picker-label">Reasoning</span>
-<div id="picker-efforts" class="picker-efforts"></div>
+<div id="picker-options" class="picker-options" hidden>
+<span class="picker-section-label">Options</span>
+<div class="options-card">
+<label class="option-row" for="picker-effort">
+<span>Reasoning</span>
+<span class="select-wrap">
+<select id="picker-effort" aria-label="Reasoning"></select>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 9l4-4 4 4M8 15l4 4 4-4"/></svg>
+</span>
+</label>
 </div>
+</div>
+</div>
+</div>
+</div>
+<div class="picker-search-wrap">
+<svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+<input id="picker-search" type="search" placeholder="Find a model" autocomplete="off" autocapitalize="none" aria-label="Find a model">
+</div>
+</div>
+<div id="project-backdrop" class="sheet-backdrop" aria-hidden="true"></div>
+<div id="project-sheet" class="sheet project-sheet" role="dialog" aria-modal="true" aria-label="Choose project" aria-hidden="true">
+<div class="sheet-grab" data-dismiss="project"><div class="sheet-handle" aria-hidden="true"></div></div>
+<div class="sheet-head">
+<h2>New thread</h2>
+<button id="project-close" class="sheet-close" type="button" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+</div>
+<div id="project-list" class="sheet-scroll"></div>
 </div>
 <script src="/app.js"></script>
 </body>

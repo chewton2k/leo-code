@@ -5,7 +5,7 @@ const TITLE_INSET: f32 = 36.0;
 const ROW_HEIGHT: f32 = 52.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AgentGroup {
+pub(crate) enum AgentGroup {
     NeedsAttention,
     Working,
     Failed,
@@ -30,7 +30,19 @@ impl AgentGroup {
         self as usize
     }
 
-    fn heading(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            AgentGroup::NeedsAttention => "needs",
+            AgentGroup::Working => "working",
+            AgentGroup::Failed => "failed",
+            AgentGroup::Stopping => "stopping",
+            AgentGroup::Finished => "finished",
+            AgentGroup::Cancelled => "cancelled",
+            AgentGroup::Idle => "idle",
+        }
+    }
+
+    pub(crate) fn heading(self) -> &'static str {
         match self {
             AgentGroup::NeedsAttention => "Needs your attention",
             AgentGroup::Working => "Working",
@@ -69,7 +81,7 @@ impl AgentGroup {
     }
 }
 
-fn classify(t: &Thread) -> (AgentGroup, &'static str) {
+pub(crate) fn classify(t: &Thread) -> (AgentGroup, &'static str) {
     match t.status {
         Status::WaitingApproval => (AgentGroup::NeedsAttention, "Approval needed"),
         Status::Running => (AgentGroup::Working, "Working"),
@@ -97,7 +109,7 @@ struct AgentRow {
     unread: bool,
 }
 
-pub(super) fn activity(t: &Thread) -> String {
+pub(crate) fn activity(t: &Thread) -> String {
     if t.worktree_pending {
         return if t.busy() { "Preparing worktree" } else { "Worktree unavailable" }.into();
     }

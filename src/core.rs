@@ -1781,23 +1781,28 @@ impl Core {
     }
 
     /// Move an idle or failed thread to another provider; a failed thread's last message is sent again there.
-    pub fn switch_provider(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) {
+    pub fn switch_provider(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> bool {
         self.ensure_loaded(thread);
-        if let Some((text, images)) = self.apply_switch(thread, provider, model, effort)
+        let Some(resend) = self.apply_switch(thread, provider, model, effort) else { return false };
+        if let Some((text, images)) = resend
             && let Some(start) = self.prepare_send(thread, &text, images)
         {
             self.launch_turn(thread, start);
         }
+        true
     }
 
     /// Change an idle thread's model or effort. The same provider keeps its session (Claude restarts
     /// its process with the new flags on the next send); another provider starts over with a handoff.
-    pub fn set_model(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) {
+    pub fn set_model(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> bool {
         if !self.lock().thread(thread).is_some_and(|t| t.provider == provider) {
             return self.switch_provider(thread, provider, model, effort);
         }
         self.update(|st| {
-            let Some(t) = st.thread_mut_if(thread, |t| !t.busy()) else { return };
+            let Some(t) = st.thread_mut_if(thread, |t| !t.busy() && !(t.walled && provider == Provider::Agy)) else { return false };
+            if t.provider != provider {
+                return false;
+            }
             (t.model, t.effort, t.context_window) = (model.into(), effort.map(str::to_string), 0);
             if t.turn > 0 || !t.items.is_empty() {
                 t.items.push(Item::new(Kind::Notice, format!("Next turn uses {model} · {}", effort.unwrap_or("default effort"))));
@@ -1805,15 +1810,20 @@ impl Core {
             self.kill_agent(thread);
             self.save_thread(t);
             self.store.save_meta(st);
-        });
+            true
+        })
     }
 
-    /// The state change of `switch_provider`; returns the request to resend.
-    fn apply_switch(&self, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> Option<(String, Vec<String>)> {
+    /// The state change of `switch_provider`; `None` means refused, `Some(resend)` means applied.
+    fn apply_switch(&self, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> Option<Option<(String, Vec<String>)>> {
         self.update(|st| {
             let enabled = st.settings.prefs(provider).enabled;
-            let t = st.thread_mut_if(thread, |t| !t.busy())?;
-            let name = if provider == Provider::Claude { "Claude" } else { "Codex" };
+            let t = st.thread_mut_if(thread, |t| !t.busy() && !(t.walled && provider == Provider::Agy))?;
+            let name = match provider {
+                Provider::Claude => "Claude",
+                Provider::Codex => "Codex",
+                Provider::Agy => "Antigravity",
+            };
             if !enabled {
                 t.items.push(Item::new(Kind::Notice, format!("{name} is turned off in Settings")));
                 self.save_thread(t);
@@ -1832,7 +1842,7 @@ impl Core {
             self.kill_agent(thread);
             self.save_thread(t);
             self.store.save_meta(st);
-            resend
+            Some(resend)
         })
     }
 
@@ -5214,7 +5224,7 @@ pub(crate) mod tests {
             t.session = Some("old".into());
         });
         let resend = core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", Some("medium"));
-        assert_eq!(resend, Some(("fix it".into(), vec!["shot.png".into()])));
+        assert_eq!(resend, Some(Some(("fix it".into(), vec!["shot.png".into()]))));
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert_eq!((t.provider, t.model.as_str(), t.effort.as_deref(), t.session.clone()), (Provider::Claude, "claude-sonnet-5-6", Some("medium"), None));
@@ -5516,11 +5526,20 @@ pub(crate) mod tests {
         core.set_model(&id, Provider::Codex, "gpt-y", None);
         assert_eq!(core.lock().thread(&id).unwrap().model, "gpt-x", "a busy thread keeps its model");
         core.edit(&id, |t| t.status = Status::Idle);
-        core.set_model(&id, Provider::Claude, "default", None);
-        let st = core.lock();
-        let t = st.thread(&id).unwrap();
-        assert_eq!((t.provider, t.session.as_deref()), (Provider::Claude, None));
-        assert!(t.handoff.is_some());
+        assert!(core.set_model(&id, Provider::Claude, "default", None));
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.provider, t.session.as_deref()), (Provider::Claude, None));
+            assert!(t.handoff.is_some());
+        }
+        core.update(|st| st.settings.agy.enabled = true);
+        core.edit(&id, |t| t.walled = true);
+        assert!(!core.set_model(&id, Provider::Agy, "gemini-helium", None));
+        assert_eq!(core.lock().thread(&id).unwrap().provider, Provider::Claude);
+        core.edit(&id, |t| t.walled = false);
+        assert!(core.set_model(&id, Provider::Agy, "gemini-helium", None));
+        assert_eq!(core.lock().thread(&id).unwrap().items.last().unwrap().text, "Continuing with Antigravity");
     }
 
     #[test]
@@ -5698,7 +5717,7 @@ pub(crate) mod tests {
         assert!(start.2.starts_with(ask) && start.2.contains("parser-rule"), "{}", start.2);
         assert_eq!(core.lock().thread(&id).unwrap().items.last().unwrap().text, ask);
         core.edit(&id, |t| t.status = Status::Idle);
-        assert_eq!(core.apply_switch(&id, Provider::Claude, "m", None), None);
+        assert_eq!(core.apply_switch(&id, Provider::Claude, "m", None), Some(None));
         let retry = core.prepare_send(&id, ask, vec![]).unwrap();
         assert!(retry.2.contains("parser-rule"), "a switch before any reply keeps them: {}", retry.2);
         core.edit(&id, |t| {
@@ -5717,7 +5736,7 @@ pub(crate) mod tests {
             t.touched_paths.push("src/lib.rs".into());
         });
         for (provider, from) in [(Provider::Claude, "Codex"), (Provider::Codex, "Claude")] {
-            assert_eq!(core.apply_switch(&id, provider, "m", None), None);
+            assert_eq!(core.apply_switch(&id, provider, "m", None), Some(None));
             let carried = core.lock().thread(&id).unwrap().handoff.clone().unwrap();
             assert!(carried.contains(&format!("with {from}")) && carried.contains("fix the parser") && carried.contains("src/lib.rs"));
             let start = core.update(|st| {
