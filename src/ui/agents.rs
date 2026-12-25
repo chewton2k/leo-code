@@ -189,17 +189,19 @@ impl App {
             return;
         }
         let sections = agent_sections(&self.core.lock(), &self.seen_turn);
+        let toggle = egui::Rect::from_min_size(egui::pos2(sidebar::toggle_x(ui), ui.cursor().top() + 14.0), egui::vec2(24.0, 24.0));
         column(ui, |ui| {
             ui.set_height(52.0);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 if self.sidebar_hidden {
-                    ui.add_space((sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0));
-                    self.sidebar_toggle(ui);
-                    ui.add_space(6.0);
+                    ui.add_space((toggle.right() + 10.0 - ui.cursor().left()).max(0.0));
                 }
                 ui.label(RichText::new("Agents").font(medium(14.0)).color(p().text));
             });
         });
+        if self.sidebar_hidden {
+            self.sidebar_toggle(&mut ui.new_child(egui::UiBuilder::new().max_rect(toggle)));
+        }
         if sections.iter().all(Vec::is_empty) {
             Frame::new().inner_margin(Margin::symmetric(24, 8)).show(ui, |ui| {
                 ui.add_space((ui.available_height() * 0.28).max(32.0));

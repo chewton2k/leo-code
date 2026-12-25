@@ -1671,7 +1671,10 @@ impl App {
                 ui.set_clip_rect(bounds);
                 ui.set_min_size(size);
                 ui.set_max_size(size);
-                Frame::new().fill(p().raised).shadow(lift()).show(ui, |ui| self.changes_content(ui));
+                Frame::new().fill(p().raised).shadow(lift()).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    self.changes_content(ui);
+                });
             });
     }
 
