@@ -1,6 +1,8 @@
 use super::*;
+use crate::chats::{self, Chat};
 use crate::git::{self, Source};
 use egui::Modifiers as M;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -16,6 +18,7 @@ enum Step {
     Name,
     Address,
     GitHub,
+    Chats,
     Folder(Then),
 }
 
@@ -25,6 +28,7 @@ enum Choice {
     Paste(Source, String),
     Project(String),
     Enter(String),
+    Chat(usize),
 }
 
 pub(super) struct Import {
@@ -34,6 +38,76 @@ pub(super) struct Import {
     error: Option<String>,
     listing: Option<(PathBuf, Job<Listed>)>,
     cursor_to_end: bool,
+    chats: Chats,
+}
+
+/// A chosen chat with the folder to open for it and its messages, or `None` if it cannot be taken in.
+type Read = (Chat, Option<(String, Vec<Item>)>);
+
+#[derive(Default)]
+struct Chats {
+    looking: Option<Job<Listing>>,
+    found: Listing,
+    ticked: HashSet<String>,
+    reading: Option<Job<Vec<Read>>>,
+    arrowed: bool,
+}
+
+#[derive(Default)]
+struct Listing {
+    chats: Vec<Chat>,
+    unreadable: usize,
+    gone: HashSet<String>,
+}
+
+/// Leo's own data and the walled captain homes, which no imported thread may work in.
+fn private(data: &Path) -> [PathBuf; 2] {
+    [data.with_extension("captains"), data.to_path_buf()]
+}
+
+/// The project already open on this folder, however either path is written.
+fn same_project(real: &Path, known: &[String]) -> Option<String> {
+    known.iter().find(|known| std::fs::canonicalize(known).is_ok_and(|known| known == real)).cloned()
+}
+
+/// Resolves the folder now rather than at the scan, and opens what it resolves to.
+fn read_chats(chosen: Vec<Chat>, data: &Path, known: Vec<String>) -> Vec<Read> {
+    let read = |chat: &Chat| {
+        let real = std::fs::canonicalize(&chat.cwd).ok().filter(|real| real.is_dir() && !chats::within(real, &private(data)))?;
+        let folder = same_project(&real, &known).unwrap_or_else(|| real.to_string_lossy().into_owned());
+        Some((folder, chats::history(chat)?))
+    };
+    chosen
+        .into_iter()
+        .map(|chat| {
+            let taken = read(&chat);
+            (chat, taken)
+        })
+        .collect()
+}
+
+fn find_chats(data: PathBuf) -> Listing {
+    let found = chats::find(&chats::Homes::from_env(), &private(&data));
+    let gone = found.chats.iter().filter(|chat| !Path::new(&chat.cwd).is_dir()).map(|chat| chat.session.clone()).collect();
+    Listing { chats: found.chats, unreadable: found.unreadable, gone }
+}
+
+impl Listing {
+    fn rows(&self, needle: &str, current: Option<&str>) -> Vec<usize> {
+        let mut folders: Vec<&str> = vec![];
+        for chat in &self.chats {
+            if !folders.contains(&chat.cwd.as_str()) {
+                folders.push(&chat.cwd);
+            }
+        }
+        folders.sort_by_key(|folder| Some(*folder) != current);
+        let matches = |chat: &Chat| [&chat.title, &chat.cwd].into_iter().any(|text| text.to_lowercase().contains(needle));
+        folders.iter().flat_map(|folder| (0..self.chats.len()).filter(|&n| self.chats[n].cwd == *folder && matches(&self.chats[n]))).collect()
+    }
+}
+
+fn counted(count: usize) -> String {
+    format!("{count} chat{}", if count == 1 { "" } else { "s" })
 }
 
 pub(super) struct Cloning {
@@ -57,7 +131,8 @@ impl Cloning {
 type Listed = Result<Vec<String>, String>;
 
 const FIELD: &str = "import-query";
-const SOURCES: [(&str, &str, &str); 4] = [
+const SOURCES: [(&str, &str, &str); 5] = [
+    (icon::TERMINAL_WINDOW, "Terminal chats", "Claude Code and Codex, from this Mac"),
     (icon::GIT_BRANCH, "New project", "Start a new Git repository from a name"),
     (icon::FOLDER_PLUS, "Local folder", "Browse a folder on disk"),
     (icon::LINK, "Git URL", "Clone from a remote address"),
@@ -67,7 +142,7 @@ const SHORTCUT_KEYS: [Key; 5] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key
 
 impl Import {
     pub(super) fn new() -> Self {
-        Self { step: Step::Start, query: String::new(), sel: 0, error: None, listing: None, cursor_to_end: false }
+        Self { step: Step::Start, query: String::new(), sel: 0, error: None, listing: None, cursor_to_end: false, chats: Chats::default() }
     }
 
     fn show(&mut self, step: Step, query: String) {
@@ -184,10 +259,12 @@ impl App {
 
     fn register_project(&mut self, path: &Path) -> String {
         let tidy: PathBuf = path.components().collect();
-        let real = std::fs::canonicalize(&tidy).ok();
-        let known: Vec<String> = self.core.lock().projects.iter().map(|project| project.path.clone()).collect();
-        let same = known.into_iter().find(|known| real.is_some() && std::fs::canonicalize(known).ok() == real);
+        let same = std::fs::canonicalize(&tidy).ok().and_then(|real| same_project(&real, &self.project_paths()));
         self.core.open_project(&same.unwrap_or_else(|| tidy.to_string_lossy().into_owned()))
+    }
+
+    fn project_paths(&self) -> Vec<String> {
+        self.core.lock().projects.iter().map(|project| project.path.clone()).collect()
     }
 
     fn add_project(&mut self, path: &Path) {
@@ -278,6 +355,144 @@ impl App {
         Ok(())
     }
 
+    fn held_sessions(&self) -> HashSet<String> {
+        self.core.lock().threads.iter().flat_map(|t| [t.session.clone(), t.imported.clone()]).flatten().collect()
+    }
+
+    fn add_chats(&mut self, read: Vec<Read>) {
+        let (mut added, mut failed) = (0, 0);
+        let mut held = self.held_sessions();
+        for (chat, read) in read.into_iter().rev() {
+            let Some((folder, items)) = read else {
+                failed += 1;
+                continue;
+            };
+            if !held.insert(chat.session.clone()) {
+                continue;
+            }
+            let project = self.core.open_project(&folder);
+            added += usize::from(self.core.import_chat(&project, &chat, items).is_some());
+            if self.project.is_none() {
+                self.select_project(project);
+            }
+        }
+        match failed {
+            0 => self.toast_as(Tone::Good, format!("Imported {}", counted(added))),
+            _ => self.toast_as(Tone::Warn, format!("Imported {}. {} could not be read", counted(added), counted(failed))),
+        }
+    }
+
+    fn chat_rows(&mut self, ui: &mut Ui, import: &mut Import, choices: &[Choice], projects: &[Project], moved: bool) -> Option<usize> {
+        let quiet = |ui: &mut Ui, text: &str| ui.label(RichText::new(text).color(p().muted));
+        if import.chats.looking.is_some() {
+            Frame::new().inner_margin(8).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    blot(ui, 14.0, p().agent);
+                    quiet(ui, "Looking for chats…");
+                });
+            });
+            return None;
+        }
+        let chats = &import.chats.found.chats;
+        let unreadable = import.chats.found.unreadable;
+        if unreadable > 0 {
+            Frame::new().inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
+                let which = if chats.is_empty() { "" } else { " The rest are listed." };
+                ui.add(egui::Label::new(RichText::new(format!("{} could not be read.{which}", counted(unreadable))).color(p().bad)).wrap());
+            });
+        }
+        if chats.is_empty() {
+            Frame::new().inner_margin(Margin::symmetric(8, 24)).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("No terminal chats found").color(p().text));
+                    quiet(ui, "Ones you start with claude or codex show here.");
+                });
+            });
+            return None;
+        }
+        if choices.is_empty() {
+            Frame::new().inner_margin(8).show(ui, |ui| quiet(ui, "No matches"));
+        }
+        let held = self.held_sessions();
+        let gone = &import.chats.found.gone;
+        let free = |n: usize| !held.contains(&chats[n].session) && !gone.contains(&chats[n].session);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let show_cursor = import.chats.arrowed || !import.query.is_empty();
+        let (mut picked, mut folder, mut first, mut every) = (None, "", true, None);
+        for (i, choice) in choices.iter().enumerate() {
+            let &Choice::Chat(n) = choice else { continue };
+            let chat = &chats[n];
+            if folder != chat.cwd {
+                folder = &chat.cwd;
+                let project = projects.iter().find(|p| p.path.trim_end_matches('/') == folder.trim_end_matches('/'));
+                let name = project.map(|p| p.name.clone()).unwrap_or_else(|| Path::new(folder).file_name().map_or(folder.into(), |n| n.to_string_lossy().into_owned()));
+                let group: Vec<usize> = choices.iter().filter_map(|c| match c { Choice::Chat(n) if chats[*n].cwd == folder && free(*n) => Some(*n), _ => None }).collect();
+                let all = !group.is_empty() && group.iter().all(|&n| import.chats.ticked.contains(&chats[n].session));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(name).size(12.0).color(p().faint));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        let button = ui.add_enabled(!group.is_empty(), egui::Button::new(tag(if all { "Clear" } else { "Choose all" })).frame(false));
+                        if std::mem::take(&mut first) {
+                            self.hot.insert("chat-all", button.rect);
+                        }
+                        if button.clicked() {
+                            every = Some((group, all));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
+            let why = if held.contains(&chat.session) { Some("Already a thread") } else if gone.contains(&chat.session) { Some("Folder is gone") } else { None };
+            let ticked = why.is_none() && import.chats.ticked.contains(&chat.session);
+            let about = why.map_or_else(|| {
+                let more = if chat.partial { "+" } else { "" };
+                format!("{} · {}{more} message{}", history::age(now, chat.at), chat.messages, if chat.messages == 1 { "" } else { "s" })
+            }, str::to_string);
+            let cursor = show_cursor && i == import.sel;
+            let response = ui.scope(|ui| {
+                if why.is_some() {
+                    ui.multiply_opacity(0.5);
+                }
+                row_of(ui, 44.0, &chat.title, ticked || cursor, 0.0, |ui| {
+                    ui.add_sized([20.0, 18.0], provider_logo(chat.provider, 14.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ticked {
+                            ui.label(ico(icon::CHECK).color(p().text));
+                        }
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add_space(5.0);
+                            ui.add(egui::Label::new(RichText::new(&chat.title).color(p().text)).truncate());
+                            ui.add(egui::Label::new(RichText::new(about).size(12.0).color(p().faint)).truncate());
+                        });
+                    });
+                })
+            }).inner;
+            if n == 0 {
+                self.hot.insert("chat-first", response.rect);
+            }
+            if cursor && moved {
+                response.scroll_to_me(None);
+            }
+            if response.clicked() {
+                picked = Some(i);
+            }
+        }
+        if let Some((group, all)) = every {
+            for n in group {
+                if all {
+                    import.chats.ticked.remove(&chats[n].session);
+                } else {
+                    import.chats.ticked.insert(chats[n].session.clone());
+                }
+            }
+        }
+        picked
+    }
+
     pub(super) fn import_ui(&mut self, ctx: &egui::Context) {
         let Some(mut import) = self.import.take() else { return };
         let home = std::env::var("HOME").unwrap_or_default();
@@ -295,7 +510,7 @@ impl App {
         let mut action = "";
         match &import.step {
             Step::Start => {
-                let steps = [Step::Name, Step::Folder(Then::Add), Step::Address, Step::GitHub];
+                let steps = [Step::Chats, Step::Name, Step::Folder(Then::Add), Step::Address, Step::GitHub];
                 match git::pasted_source(&import.query) {
                     Some(Ok((source, name))) => choices.push(Choice::Paste(source, name)),
                     Some(Err(e)) => note = Some(e),
@@ -320,6 +535,20 @@ impl App {
                     Ok((source, name)) => enter_step = Some(Step::Folder(Then::Clone(source, name))),
                     Err(e) if !needle.is_empty() => note = Some(e),
                     Err(_) => note = Some("Paste the repository, then choose where to clone it".into()),
+                }
+            }
+            Step::Chats => {
+                hint = "Search terminal chats";
+                if let Some(found) = import.chats.looking.as_ref().and_then(|job| job.lock().unwrap_or_else(|e| e.into_inner()).take()) {
+                    (import.chats.found, import.chats.looking) = (found, None);
+                }
+                if let Some(read) = import.chats.reading.as_ref().and_then(|job| job.lock().unwrap_or_else(|e| e.into_inner()).take()) {
+                    self.add_chats(read);
+                    return;
+                }
+                let folder = current.as_ref().and_then(|id| projects.iter().find(|p| p.id == *id)).map(|p| p.path.as_str());
+                if import.chats.looking.is_none() {
+                    choices.extend(import.chats.found.rows(&needle, folder).into_iter().map(Choice::Chat));
                 }
             }
             Step::Folder(then) => {
@@ -362,6 +591,7 @@ impl App {
                 jump = SHORTCUT_KEYS.iter().position(|key| i.consume_key(M::COMMAND, *key));
             }
         });
+        import.chats.arrowed |= down || up;
         if count > 0 {
             if down { import.sel = (import.sel + 1) % count; }
             if up { import.sel = (import.sel + count - 1) % count; }
@@ -418,12 +648,17 @@ impl App {
             Frame::new().inner_margin(8).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt(("import-rows", std::mem::discriminant(&import.step))).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
+                    if import.step == Step::Chats {
+                        picked = self.chat_rows(ui, &mut import, &choices, &projects, down || up);
+                        return;
+                    }
                     let mut heading = "";
                     for (i, choice) in choices.iter().enumerate() {
                         let title = match choice {
                             Choice::Go(_) | Choice::Paste(..) => "Sources",
                             Choice::Project(_) => "Projects",
                             Choice::Enter(_) => "Folders",
+                            Choice::Chat(_) => continue,
                         };
                         if title != heading {
                             heading = title;
@@ -437,14 +672,14 @@ impl App {
                         let selected = i == import.sel;
                         let response = match choice {
                             Choice::Go(step) => {
-                                let at = [Step::Name, Step::Folder(Then::Add), Step::Address, Step::GitHub].iter().position(|s| s == step).unwrap_or(0);
+                                let at = [Step::Chats, Step::Name, Step::Folder(Then::Add), Step::Address, Step::GitHub].iter().position(|s| s == step).unwrap_or(0);
                                 let (glyph, name, about) = SOURCES[at];
                                 let response = row_of(ui, 34.0, name, selected, 0.0, |ui| {
                                     ui.add_sized([20.0, 18.0], egui::Label::new(ico(glyph).color(p().muted)));
                                     ui.label(RichText::new(name).color(p().text));
                                     ui.add(egui::Label::new(RichText::new(about).size(12.0).color(p().faint)).truncate());
                                 });
-                                self.hot.insert(["import-new", "import-folder", "import-url", "import-github"][at], response.rect);
+                                self.hot.insert(["import-chats", "import-new", "import-folder", "import-url", "import-github"][at], response.rect);
                                 response
                             }
                             Choice::Project(id) => {
@@ -476,6 +711,7 @@ impl App {
                                 ui.add_sized([20.0, 18.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().muted)));
                                 ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
                             }),
+                            Choice::Chat(_) => continue,
                         };
                         if selected && (down || up) {
                             response.scroll_to_me(None);
@@ -500,6 +736,24 @@ impl App {
                     }
                 });
             });
+            if import.step == Step::Chats && import.chats.looking.is_none() && !import.chats.found.chats.is_empty() {
+                let line = ui.cursor();
+                ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
+                Frame::new().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let ticked = import.chats.ticked.len();
+                        let busy = import.chats.reading.is_some();
+                        let label = if busy { "Importing…".into() } else if ticked == 0 { "Import".into() } else { format!("Import {ticked}") };
+                        let button = ui.add_enabled(ticked > 0 && !busy, primary_button(&label));
+                        self.hot.insert("chat-import", button.rect);
+                        confirm |= button.clicked();
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let about = if ticked == 0 { "Choose at least one" } else { "They carry on where they stopped" };
+                            ui.label(RichText::new(about).size(12.0).color(p().faint));
+                        });
+                    });
+                });
+            }
             if matches!(import.step, Step::Folder(_)) {
                 let line = ui.cursor();
                 ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
@@ -539,12 +793,19 @@ impl App {
             return;
         }
         if back {
+            import.chats = Chats::default();
             match &import.step {
                 Step::Folder(_) if parent_path(&import.query).is_some() => {
                     let up = parent_path(&import.query).unwrap_or("~/").to_string();
                     import.show(import.step.clone(), up);
                 }
                 _ => import.show(Step::Start, String::new()),
+            }
+        } else if confirm && import.step == Step::Chats {
+            let chosen: Vec<Chat> = import.chats.found.chats.iter().filter(|chat| import.chats.ticked.contains(&chat.session)).cloned().collect();
+            if !chosen.is_empty() && import.chats.reading.is_none() {
+                let (data, known) = (self.core.store.dir().to_path_buf(), self.project_paths());
+                import.chats.reading = Some(spawn_job(ctx, move || read_chats(chosen, &data, known)));
             }
         } else if confirm && let Step::Folder(then) = import.step.clone() {
             let folder = expand(&import.query, &home);
@@ -556,6 +817,10 @@ impl App {
             match choice {
                 Choice::Go(step) => {
                     let query = if matches!(step, Step::Folder(_)) { self.start_folder(&home) } else { String::new() };
+                    if step == Step::Chats {
+                        let data = self.core.store.dir().to_path_buf();
+                        import.chats = Chats { looking: Some(spawn_job(ctx, move || find_chats(data))), ..Default::default() };
+                    }
                     import.show(step, query);
                 }
                 Choice::Project(id) => {
@@ -570,6 +835,14 @@ impl App {
                 Choice::Enter(name) => {
                     let query = format!("{}{name}/", split_path(&import.query).0);
                     import.show(import.step.clone(), query);
+                }
+                Choice::Chat(n) => {
+                    let held = self.held_sessions();
+                    if let Some(chat) = import.chats.found.chats.get(n).filter(|chat| !held.contains(&chat.session) && !import.chats.found.gone.contains(&chat.session))
+                        && !import.chats.ticked.remove(&chat.session)
+                    {
+                        import.chats.ticked.insert(chat.session.clone());
+                    }
                 }
             }
         } else if enter && let Some(step) = enter_step {
@@ -633,6 +906,41 @@ mod tests {
     }
 
     #[test]
+    fn an_imported_chat_becomes_one_thread_on_its_borrowed_session() {
+        let dir = crate::core::tests::TestDir::new();
+        let folder = dir.0.join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        chats::tests::claude_chat(&dir, chats::tests::CLAUDE, folder.to_str().unwrap(), "cli");
+        let mut app = app(&dir);
+        let data = dir.0.join("data");
+        let read = || read_chats(chats::find(&chats::tests::homes(&dir), &[]).chats, &data, vec![]);
+        app.add_chats(read());
+        app.add_chats(read());
+        assert!(app.held_sessions().contains(chats::tests::CLAUDE));
+        let thread = {
+            let st = app.core.lock();
+            assert_eq!((st.projects.len(), st.threads.len()), (1, 1));
+            let t = &st.threads[0];
+            assert_eq!(st.projects[0].path, folder.canonicalize().unwrap().to_str().unwrap());
+            assert_eq!((t.title.as_str(), t.cwd.as_deref()), ("Move the made-up billing", None));
+            assert!(t.on_borrowed_session());
+            t.id.clone()
+        };
+        app.core.store.flush();
+        assert_eq!(app.core.store.read_items(&thread).len(), 2);
+    }
+
+    #[test]
+    fn chats_list_the_current_folder_first_and_filter_by_title_or_folder() {
+        let chat = |cwd: &str, title: &str| Chat { provider: Provider::Codex, session: title.into(), path: PathBuf::new(), cwd: cwd.into(), title: title.into(), model: "default".into(), messages: 1, partial: false, at: 0 };
+        let listing = Listing { chats: vec![chat("/a", "Alpha"), chat("/b", "Beta"), chat("/a", "Gamma")], ..Default::default() };
+        assert_eq!(listing.rows("", None), [0, 2, 1]);
+        assert_eq!(listing.rows("", Some("/b")), [1, 0, 2]);
+        assert_eq!(listing.rows("gam", None), [2]);
+        assert_eq!(listing.rows("/b", None), [1]);
+    }
+
+    #[test]
     fn a_folder_is_one_project_however_its_path_is_written() {
         let dir = crate::core::tests::TestDir::new();
         let folder = dir.0.join("work");
@@ -662,5 +970,38 @@ mod tests {
         app.poll_cloning();
         assert!(app.project == selected && app.show_settings && app.cloning.is_none());
         assert_eq!(app.core.lock().projects.len(), 2);
+    }
+
+    #[test]
+    fn a_folder_swapped_into_a_captain_home_after_the_scan_is_not_opened() {
+        let dir = crate::core::tests::TestDir::new();
+        let folder = dir.0.join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        chats::tests::claude_chat(&dir, chats::tests::CLAUDE, folder.to_str().unwrap(), "cli");
+        let mut app = app(&dir);
+        let found = chats::find(&chats::tests::homes(&dir), &[]).chats;
+        let home = app.core.store.captain_home("one");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&home, &folder).unwrap();
+        app.add_chats(read_chats(found, app.core.store.dir(), vec![]));
+        let st = app.core.lock();
+        assert_eq!((st.projects.len(), st.threads.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_chat_that_is_already_a_thread_leaves_its_project_archived() {
+        let dir = crate::core::tests::TestDir::new();
+        let folder = dir.0.join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        chats::tests::claude_chat(&dir, chats::tests::CLAUDE, folder.to_str().unwrap(), "cli");
+        let mut app = app(&dir);
+        let data = dir.0.join("data");
+        let read = || read_chats(chats::find(&chats::tests::homes(&dir), &[]).chats, &data, vec![]);
+        app.add_chats(read());
+        let project = app.project.clone().unwrap();
+        app.core.set_project_archived(&project, true);
+        app.add_chats(read());
+        assert!(app.core.lock().projects[0].archived);
     }
 }

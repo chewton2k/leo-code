@@ -444,6 +444,10 @@ pub struct Thread {
     pub status: Status,
     /// Claude session id or Codex thread id, used to resume.
     pub session: Option<String>,
+    /// The terminal chat this thread was imported from. While `session` still names it, the next
+    /// turn forks it so the original transcript is never written to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported: Option<String>,
     #[serde(default)]
     pub depth: u8,
     #[serde(default)]
@@ -564,6 +568,10 @@ pub struct Helper {
 }
 
 impl Thread {
+    pub fn on_borrowed_session(&self) -> bool {
+        self.session.is_some() && self.session == self.imported
+    }
+
     /// Returns whether an agent just ended, which is when it is worth saving.
     pub fn see_helper(&mut self, mut seen: Helper, mut status: Option<HelperStatus>) -> bool {
         use HelperStatus::{Running, Stopped};
@@ -710,6 +718,7 @@ impl Thread {
             tier: self.tier.clone(),
             status: self.status,
             session: self.session.clone(),
+            imported: self.imported.clone(),
             depth: self.depth,
             final_text: None,
             last_turn_stopped: self.last_turn_stopped,
@@ -1568,6 +1577,7 @@ mod tests {
             tier: None,
             status,
             session: None,
+            imported: None,
             depth: 0,
             final_text: None,
             last_turn_stopped: false,
@@ -1688,6 +1698,7 @@ mod tests {
                 tier: None,
                 status: Status::Idle,
                 session: None,
+                imported: None,
                 depth: 0,
                 final_text: None,
                 last_turn_stopped: false,
