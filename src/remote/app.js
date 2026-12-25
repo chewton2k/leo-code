@@ -2662,7 +2662,7 @@ function showThread(data) {
     content.scrollTop = content.scrollHeight;
     pinnedToBottom = true;
     const question = isInitial && !locked && items.findLast((item) => item.waiting && item.questions && !item.locked);
-    const top = question ? built.get(question.id).node.offsetTop - 108 : Infinity;
+    const top = question ? Math.max(0, built.get(question.id).node.offsetTop - 108) : Infinity;
     if (top < content.scrollTop) {
       content.scrollTop = top;
       pinnedToBottom = false;
