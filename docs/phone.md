@@ -1,6 +1,6 @@
 # Phone access
 
-Leo ships with [Tailscale](https://tailscale.com) built in, so the Mac needs nothing else installed. Install the Tailscale app on your phone and sign in. In Leo, turn on **Settings → Phone**, press **Sign in to Tailscale** once, then **Pair a phone** and scan the code with the phone's camera (the link is also copied). Opening the address without that link shows nothing. You can read your agents and captains, see project icons and the desktop sky background, send messages with attached images or files, switch provider, model, and reasoning effort, stop agents, approve or deny commands, start new threads as a chat, and open or create projects. Consecutive tool steps fold into a compact summary line that expands on tap. Approvals need **Command approvals** set to **Ask first**.
+Leo ships with [Tailscale](https://tailscale.com) built in, so the Mac needs nothing else installed. Install the Tailscale app on your phone and sign in. In Leo, turn on **Settings → Phone**, press **Sign in to Tailscale** once, then **Pair a phone** and scan the code with the phone's camera (the link is also copied). Opening the address without that link shows nothing. You can read your agents and captains, see project icons and the desktop sky background, send messages with attached images or files, switch provider, model, and reasoning effort, stop agents, approve or deny commands, start new threads as a chat, open or create projects, and see and change some settings. Consecutive tool steps fold into a compact summary line that expands on tap. Approvals need **Command approvals** set to **Ask first**.
 
 The Mac joins your tailnet as its own device named `leo-<computer name>`. Remove it in the Tailscale admin console when you no longer want it.
 
@@ -8,20 +8,26 @@ It is off by default. When on, a bundled helper listens on that device, port 474
 
 The Mac must be awake. macOS may ask you to allow incoming connections.
 
+## Settings
+
+The **Settings** tab changes these on the Mac: reading and layout, notifications, the default model and effort, favorites, reply style, auto-continue, and the sidebar's sort and row fields. It can switch **Command approvals** to **Ask first**, never to **Run freely**. Everything else is view only. **Appearance** changes the phone page only; it follows the Mac's theme, background and reduce motion until you change them there.
+
 ## Who gets in
 
 - Only devices on your tailnet can reach it.
 - Every `/api/` request needs `Authorization: Bearer <token>`. The pairing link carries the token after `#`. **Pair a phone** signs out every phone paired so far.
 - Leo keeps only a fingerprint of the token on disk. It blocks commands naming the folder that holds it when the agent has to ask Leo first. Codex runs commands inside its sandbox without asking, and the check reads command text, so it is not a sandbox of its own.
 - The link stays on the clipboard until you copy something else, where any program on the Mac can read it.
-- Anyone holding the link on your tailnet can read your chats, upload attachments (images or text/code/PDF files up to 5 MB each, 4 files / 10 MB per message), send messages, change models on idle threads, approve commands and start agents. They can also see folder names in your home folder and make any of those folders a project, then have an agent work there. Hidden folders and `Library` are refused.
+- Anyone holding the link on your tailnet can read your chats, upload attachments (images or text/code/PDF files up to 5 MB each, 4 files / 10 MB per message), send messages, change models on idle threads, change the settings listed above, approve commands and start agents. They can also see folder names in your home folder and make any of those folders a project, then have an agent work there. Hidden folders and `Library` are refused.
 - Walled threads (global captains and their jobs) stay walled, reject changing their model to Antigravity, and cannot read non-image attachments because the data directory is a denied folder. Uploading or sending a non-image attachment on a walled thread is refused with `403`.
 
 ## API
 
 | Request | Body | Result |
 | --- | --- | --- |
-| `GET /api/threads` | | `{api: 1, threads, projects: [{id, name}], providers: [{id, label, short, models: [{id, label}], efforts: [{id, label}], defaultModel, defaultEffort}], favorites, provider, defaultModel, defaultEffort, background}`. A thread is `{id, parent, home, project, title, provider, engine, model, modelLabel, effort, effortLabel, walled, status, group, groupLabel, statusLabel, activity, lastActive, stepsDone, stepsTotal, queueCount, contextPercent, art, who, captain}`; `project` is a project id |
+| `GET /api/threads` | | `{api: 1, threads, projects: [{id, name}], providers: [{id, label, short, models: [{id, label}], efforts: [{id, label}], defaultModel, defaultEffort}], favorites, provider, defaultModel, defaultEffort, background, theme, reduceMotion}`. A thread is `{id, parent, home, project, title, provider, engine, model, modelLabel, effort, effortLabel, walled, status, group, groupLabel, statusLabel, activity, lastActive, stepsDone, stepsTotal, queueCount, contextPercent, art, who, captain}`; `project` is a project id |
+| `GET /api/settings` | | `{theme, background, reduceMotion, groups: [{label, screens: [{id, title, summary, footer, rows}]}]}`. A row with a `field` can be changed; the others are view only. No pairing token, CLI path, setup command or profile text is sent |
+| `PATCH /api/settings` | `{"field": "notify", "value": false, "was": true}` | the same as `GET`, after saving. Only fields `GET` offers are accepted, with one of the offered values; `autonomous` only takes `false`; `model` takes `{provider, model, effort}`. `403` for any other field, `400` for a bad value, `409` when `was` no longer matches |
 | `GET /api/usage` | | `{now, providers: [{id, label, short, limits: [{window, label, remaining, resetsAt, paceLeft}]}]}`. Enabled providers and their last reported plan limits only (empty `limits` when none have been reported yet) |
 | `POST /api/favorites` | `{"provider": "claude", "model": "…", "favorite": true}` | `{favorites}`; validates provider and model against the enabled catalog and updates the desktop's `settings.favorite_models` list |
 | `GET /api/threads/{id}?rev=…` | | `{thread, rev, items, background}`; `items` is null when `rev` has not changed. `thread` adds `busy`, `workers`, `queue` and `crew` (its workers and jobs) |

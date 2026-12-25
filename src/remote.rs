@@ -1,3 +1,5 @@
+mod settings;
+
 use crate::core::Core;
 use crate::state::*;
 use serde_json::{Value, json};
@@ -78,6 +80,7 @@ pub struct Remote {
     icons: Mutex<Icons>,
     skies: Mutex<Skies>,
     seen: Mutex<Option<Instant>>,
+    storage: Mutex<(Option<Instant>, Option<settings::Usage>)>,
 }
 
 impl Remote {
@@ -93,6 +96,7 @@ impl Remote {
             icons: Mutex::default(),
             skies: Mutex::default(),
             seen: Mutex::default(),
+            storage: Mutex::default(),
         }
     }
 
@@ -555,6 +559,14 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
     match (request.method.as_str(), parts.as_slice()) {
         ("GET", ["api", "threads"]) => answer(200, listing(&core.lock())),
         ("GET", ["api", "usage"]) => answer(200, usage_json(&core.lock())),
+        ("GET", ["api", "settings"]) => answer(200, settings::read(core, remote)),
+        ("PATCH", ["api", "settings"]) => {
+            let body = serde_json::from_slice(&request.body).map_err(|_| 400);
+            match body.and_then(|body| settings::change(core, remote, &body, peer)) {
+                Ok(out) => answer(200, out),
+                Err(code) => answer(code, json!({})),
+            }
+        }
         ("GET", ["api", "threads", id]) => match transcript(core, remote, id, request.query.strip_prefix("rev=")) {
             Some(found) => answer(200, found),
             None => answer(404, json!({})),
@@ -954,6 +966,7 @@ fn set_favorite(core: &Core, body: &Value, peer: IpAddr) -> Result<Value, u16> {
         } else {
             st.settings.favorite_models.retain(|m| m != &model);
         }
+        core.store.save_meta(st);
     });
     let favorites = core.lock().settings.favorite_models.clone();
     core.log_event("remote", "", json!({"action": "favorite", "model": model, "favorite": favorite, "peer": peer.to_string()}));
@@ -983,6 +996,8 @@ fn listing(state: &State) -> Value {
         "defaultModel": state.settings.model,
         "defaultEffort": state.settings.effort,
         "background": crate::ui::sky_scene(&state.settings.background),
+        "theme": state.settings.theme,
+        "reduceMotion": state.settings.reduce_motion,
     })
 }
 
@@ -1367,7 +1382,11 @@ mod tests {
         }
 
         fn send(&self, path: &str, body: Value) -> (u16, Value) {
-            let (code, out) = self.request("POST", path, &self.token, &body.to_string());
+            self.send_with("POST", path, body)
+        }
+
+        fn send_with(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+            let (code, out) = self.request(method, path, &self.token, &body.to_string());
             (code, serde_json::from_str(&out).unwrap_or(Value::Null))
         }
 
@@ -2086,6 +2105,161 @@ mod tests {
         }
         assert!(!unsent_path.exists(), "evicted unsent upload should be deleted");
         assert!(sent_path.exists(), "evicted sent upload must remain on disk");
+    }
+
+    fn patch(r: &Running, body: Value) -> (u16, Value) {
+        r.send_with("PATCH", "/api/settings", body)
+    }
+
+    fn settings_row(read: &Value, field: &str) -> Value {
+        read["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|g| g["screens"].as_array().into_iter().flatten())
+            .flat_map(|s| s["rows"].as_array().into_iter().flatten())
+            .find(|row| row["field"] == field)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn the_settings_read_model_shows_no_secret_path_or_command() {
+        let r = Running::new();
+        r.core.update(|st| {
+            st.settings.claude.path = "/secret/bin/claude".into();
+            st.settings.codex.path = "/secret/bin/codex".into();
+            st.settings.agy.path = "/secret/bin/agy".into();
+            st.projects[0].setup = "curl secret-setup".into();
+            st.settings.profiles.push(Profile { name: "p".into(), instructions: "secret instructions".into(), ..Default::default() });
+        });
+        for token in ["", "wrong"] {
+            assert_eq!(r.request("GET", "/api/settings", token, "").0, 401);
+            assert_eq!(r.request("PATCH", "/api/settings", token, r#"{"field":"notify","value":false}"#).0, 401);
+        }
+        assert!(r.core.lock().settings.notify);
+        r.core.edit(&r.id, |t| {
+            t.title = "shelved".into();
+            t.archived = true;
+        });
+        let (code, body) = r.request("GET", "/api/settings", &r.token, "");
+        assert_eq!(code, 200);
+        let hash = r.core.store.read_secret(TOKEN_FILE).unwrap();
+        for secret in [r.token.as_str(), hash.as_str(), "/secret/bin", "secret-setup", "secret instructions"] {
+            assert!(!body.contains(secret), "{secret}");
+        }
+        let read: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((read["theme"].as_str(), read["reduceMotion"].as_bool()), (Some("system"), Some(false)));
+        assert_eq!(settings_row(&read, "autonomous")["value"], true);
+        assert!(body.contains("shelved"));
+        r.core.update(|st| st.settings.remote = false);
+        assert_eq!(r.request("PATCH", "/api/settings", &r.token, r#"{"field":"notify","value":false}"#).0, 403);
+        assert!(r.core.lock().settings.notify);
+    }
+
+    #[test]
+    fn a_phone_changes_only_allowed_settings_and_they_are_saved() {
+        let r = Running::new();
+        let read = r.get("/api/settings").1;
+        let changes = [
+            ("ui_zoom", json!(1.1)),
+            ("transcript_font", json!("newsreader")),
+            ("transcript_size", json!(16)),
+            ("chat_width", json!(640)),
+            ("send_on_enter", json!(true)),
+            ("steer_mid_turn", json!(true)),
+            ("notify", json!(false)),
+            ("notify_sound", json!(true)),
+            ("sound_name", json!("Ping")),
+            ("notify_finished", json!(false)),
+            ("notify_approval", json!(false)),
+            ("notify_failed", json!(false)),
+            ("terse_replies", json!(false)),
+            ("auto_continue", json!(false)),
+            ("sidebar_sort", json!("Status")),
+            ("row_status", json!(false)),
+            ("row_plan", json!(false)),
+            ("row_branch", json!(true)),
+        ];
+        for (field, value) in &changes {
+            let was = settings_row(&read, field)["value"].clone();
+            let (code, out) = patch(&r, json!({"field": field, "value": value, "was": was}));
+            assert_eq!(code, 200, "{field}");
+            let now = settings_row(&out, field)["value"].clone();
+            assert!(now.as_f64().map_or(now == *value, |n| (n - value.as_f64().unwrap()).abs() < 0.001), "{field}: {now}");
+        }
+        assert_eq!(patch(&r, json!({"field": "model", "value": {"provider": "claude", "model": "claude-sonnet-5-6", "effort": "low"}})).0, 200);
+        r.core.store.flush();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(r.core.store.dir().join("state.json")).unwrap()).unwrap();
+        let kept = &saved["settings"];
+        assert_eq!((kept["model"].as_str(), kept["effort"].as_str(), kept["sound_name"].as_str()), (Some("claude-sonnet-5-6"), Some("low"), Some("Ping")));
+        assert_eq!((kept["row_branch"].as_bool(), kept["sidebar_sort"].as_str(), kept["chat_width"].as_f64()), (Some(true), Some("Status"), Some(640.0)));
+    }
+
+    #[test]
+    fn every_other_setting_is_refused_and_bad_or_stale_values_change_nothing() {
+        let r = Running::new();
+        let allowed = [
+            "ui_zoom", "transcript_font", "transcript_size", "chat_width", "send_on_enter", "steer_mid_turn", "notify", "notify_sound", "sound_name",
+            "notify_finished", "notify_approval", "notify_failed", "model", "terse_replies", "auto_continue", "sidebar_sort", "row_status", "row_plan",
+            "row_branch", "autonomous",
+        ];
+        let before = r.core.lock().settings.clone();
+        let all = serde_json::to_value(&before).unwrap();
+        let mut refused: Vec<&str> = all.as_object().unwrap().keys().map(String::as_str).filter(|k| !allowed.contains(k)).collect();
+        for locked in ["theme", "background", "reduce_motion", "remote", "computer_use", "max_procs", "profiles", "claude", "codex", "agy"] {
+            assert!(refused.contains(&locked), "{locked}");
+        }
+        refused.extend(["token", "projects", "setup", "walled", "claude.path", ""]);
+        for field in refused {
+            for value in [json!(true), json!(false), json!("x"), all[field].clone()] {
+                assert_eq!(patch(&r, json!({"field": field, "value": value})).0, 403, "{field}");
+            }
+        }
+        for value in [json!(true), json!(null), json!("false"), json!(0)] {
+            assert_eq!(patch(&r, json!({"field": "autonomous", "value": value})).0, 403, "{value}");
+        }
+        for (field, value) in [
+            ("ui_zoom", json!(3.0)),
+            ("transcript_font", json!("comic")),
+            ("sound_name", json!("../../secret")),
+            ("sidebar_sort", json!("Random")),
+            ("notify", json!("yes")),
+            ("model", json!({"provider": "claude", "model": "nope"})),
+            ("model", json!({"provider": "claude", "model": "claude-opus-5-6", "effort": "ultra"})),
+            ("model", json!("claude-opus-5-6")),
+        ] {
+            assert_eq!(patch(&r, json!({"field": field, "value": value})).0, 400, "{field} {value}");
+        }
+        assert_eq!(patch(&r, json!({"field": "model", "value": {"provider": "agy", "model": "gemini-helium"}})).0, 409);
+        assert_eq!(patch(&r, json!({"field": "notify", "value": false, "was": false})).0, 409);
+        assert_eq!(patch(&r, json!({"field": "autonomous", "value": false, "was": false})).0, 409);
+        let stale = json!({"provider": "claude", "model": "gone", "effort": "low"});
+        assert_eq!(patch(&r, json!({"field": "model", "value": {"provider": "claude", "model": "claude-sonnet-5-6"}, "was": stale})).0, 409);
+        assert_eq!(patch(&r, json!({"value": false})).0, 400);
+        assert_eq!(r.request("PATCH", "/api/settings", &r.token, "nonsense").0, 400);
+        assert_eq!(r.request("POST", "/api/settings", &r.token, r#"{"field":"notify","value":false}"#).0, 404);
+        assert_eq!(r.core.lock().settings, before);
+    }
+
+    #[test]
+    fn a_phone_can_tighten_approvals_but_never_loosen_them() {
+        let r = Running::new();
+        let (code, out) = patch(&r, json!({"field": "autonomous", "value": false}));
+        assert_eq!(code, 200);
+        assert!(!r.core.lock().settings.autonomous);
+        assert!(settings_row(&out, "autonomous").is_null(), "nothing left to change from the phone");
+        assert_eq!(patch(&r, json!({"field": "autonomous", "value": false})).0, 403);
+        assert_eq!(patch(&r, json!({"field": "autonomous", "value": true})).0, 403);
+        assert!(!r.core.lock().settings.autonomous);
+
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        r.core.set_project_overrides(&project, Overrides { autonomous: Some(true), ..Default::default() });
+        assert!(r.core.lock().auto_approves(&r.id));
+        assert_eq!(settings_row(&r.get("/api/settings").1, "autonomous")["value"], true);
+        assert_eq!(patch(&r, json!({"field": "autonomous", "value": false, "was": true})).0, 200);
+        assert!(!r.core.lock().auto_approves(&r.id));
+        assert_eq!(r.core.lock().project(&project).unwrap().overrides.autonomous, None);
     }
 
     #[test]
