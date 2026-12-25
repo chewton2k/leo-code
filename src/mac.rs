@@ -301,6 +301,28 @@ mod imp {
         pub fn failed(&self) -> bool {
             !self.loading() && unsafe { self.view.URL() }.is_none()
         }
+
+        pub fn address(&self) -> Option<String> {
+            let url = unsafe { self.view.URL().and_then(|url| url.absoluteString()) };
+            url.map(|url| url.to_string())
+        }
+
+        /// Runs in a world of its own, which the page's scripts cannot see, call or answer for.
+        pub fn run(&self, script: &str, answers: std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+            use objc2::runtime::AnyObject;
+            let done = block2::RcBlock::new(move |value: *mut AnyObject, _error: *mut objc2_foundation::NSError| {
+                // WebKit calls back on the main thread with a live object or null.
+                let Some(value) = (unsafe { value.as_ref() }) else { return };
+                let is_text: bool = unsafe { objc2::msg_send![value, isKindOfClass: NSString::class()] };
+                if is_text {
+                    answers.borrow_mut().push(unsafe { &*(value as *const AnyObject).cast::<NSString>() }.to_string());
+                }
+            });
+            unsafe {
+                let world = objc2_web_kit::WKContentWorld::worldWithName(&NSString::from_str("leo-point"));
+                self.view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(&NSString::from_str(script), None, &world, Some(&done));
+            }
+        }
     }
 
     impl Drop for WebView {

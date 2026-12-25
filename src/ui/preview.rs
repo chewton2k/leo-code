@@ -1,6 +1,13 @@
 use super::*;
 use crate::mac::WebView;
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
+
+const POINT: &str = include_str!("point.js");
+const ANSWER_LIMIT: usize = 16 * 1024;
+const ASK_EVERY: Duration = Duration::from_millis(100);
+const LOAD_HIDDEN_FOR: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -53,11 +60,49 @@ pub(super) struct Preview {
     spot: Option<egui::Rect>,
     view: Option<WebView>,
     typing_in_page: bool,
+    loading_since: Option<Instant>,
+    ready: bool,
+    point: Pointing,
+    pick_button: Option<egui::Rect>,
+}
+
+#[derive(Default)]
+struct Pointing {
+    on: bool,
+    answers: Rc<RefCell<Vec<String>>>,
+    picks: Vec<Pick>,
+    painted: Option<String>,
+    asked: Option<Instant>,
+}
+
+struct Pick {
+    page: String,
+    selector: String,
+    chip: String,
+    quoted: String,
+}
+
+impl Pick {
+    fn cited(&self, draft: &str, pastes: &HashMap<String, String>) -> bool {
+        pastes.get(&self.chip) == Some(&self.quoted) && composer::cited(draft, pastes, &self.chip).is_some()
+    }
+}
+
+fn plain(text: &str, limit: usize) -> String {
+    let hidden = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let kept: String = text.chars().filter(|&c| !hidden(c)).map(|c| if c == '`' { '\'' } else { c }).take(limit).collect();
+    kept.trim().to_owned()
+}
+
+fn elements(answer: &str) -> Vec<(String, String)> {
+    let found: Vec<(String, String)> = if answer.len() <= ANSWER_LIMIT { serde_json::from_str(answer).unwrap_or_default() } else { vec![] };
+    found.iter().take(20).map(|(what, selector)| (plain(what, 80), plain(selector, 200))).filter(|(what, selector)| !what.is_empty() && !selector.is_empty()).collect()
 }
 
 impl Preview {
     pub(super) fn open(&mut self, target: Target) {
-        self.view = None;
+        self.drop_view();
+        (self.ready, self.loading_since) = (false, None);
         self.note = None;
         self.address = match &target {
             Target::Url(url) => url.clone(),
@@ -71,13 +116,59 @@ impl Preview {
         self.target = Some(target);
     }
 
+    fn drop_view(&mut self) {
+        self.view = None;
+        self.point.on = false;
+        self.point.painted = None;
+        self.point.answers = Default::default();
+    }
+
+    pub(super) fn stop_pointing(&mut self) {
+        self.point.on = false;
+    }
+
+    fn take_elements(&mut self) -> Vec<(String, String)> {
+        let answers = std::mem::take(&mut *self.point.answers.borrow_mut());
+        if !self.point.on {
+            return vec![];
+        }
+        answers.iter().flat_map(|answer| elements(answer)).collect()
+    }
+
+    fn page(&self) -> String {
+        let address = match &self.target {
+            Some(Target::File(path)) => path.to_string_lossy().into_owned(),
+            Some(Target::Url(url)) => self.view.as_ref().and_then(WebView::address).unwrap_or_else(|| url.clone()),
+            None => String::new(),
+        };
+        plain(address.split(['?', '#']).next().unwrap_or_default(), 200)
+    }
+
+    fn mark(&mut self, ctx: &egui::Context, selectors: &[String]) {
+        let Some(view) = self.view.as_ref().filter(|_| self.ready) else { return };
+        let idle = !self.point.on && selectors.is_empty();
+        if idle && self.point.painted.is_none() {
+            return;
+        }
+        let Ok(selectors) = serde_json::to_string(selectors) else { return };
+        let script = format!("window.leoPoint.sync({}, {selectors})", self.point.on);
+        let due = self.point.on && self.point.asked.is_none_or(|at| at.elapsed() >= ASK_EVERY);
+        if due || self.point.painted.as_ref() != Some(&script) {
+            view.run(&format!("{POINT}\n{script}"), self.point.answers.clone());
+            (self.point.painted, self.point.asked) = ((!idle).then_some(script), Some(Instant::now()));
+        }
+        if self.point.on {
+            ctx.request_repaint_after(ASK_EVERY);
+        }
+    }
+
     pub(super) fn start_frame(&mut self) {
         self.spot = None;
     }
 
     pub(super) fn settle(&mut self, ctx: &egui::Context) {
         let Some(spot) = self.spot else {
-            self.view = None;
+            self.drop_view();
             return;
         };
         if covered(ctx, spot) {
@@ -101,6 +192,21 @@ impl Preview {
         };
         let zoom = ctx.zoom_factor();
         view.place([spot.min.x, spot.min.y, spot.width(), spot.height()].map(|side| side * zoom));
+        if view.failed() {
+            self.drop_view();
+            self.note = Some("Could not load this page. Is the server running?".into());
+            ctx.request_repaint();
+            return;
+        }
+        if !self.ready {
+            if view.loading() && self.loading_since.get_or_insert_with(Instant::now).elapsed() < LOAD_HIDDEN_FOR {
+                view.hide();
+                ctx.request_repaint_after(ASK_EVERY);
+                return;
+            }
+            self.ready = true;
+            ctx.request_repaint();
+        }
         let focused = view.focused();
         let wanted_elsewhere = focused && self.typing_in_page && ctx.egui_wants_keyboard_input();
         if wanted_elsewhere {
@@ -112,10 +218,6 @@ impl Preview {
         self.typing_in_page = focused && !wanted_elsewhere;
         if view.loading() {
             ctx.request_repaint_after(Duration::from_millis(200));
-        } else if view.failed() {
-            self.view = None;
-            self.note = Some("Could not load this page. Is the server running?".into());
-            ctx.request_repaint();
         }
     }
 
@@ -133,6 +235,15 @@ impl Preview {
                     };
                     outside = button(ui, icon::ARROW_SQUARE_OUT, "Open in browser");
                     reload = button(ui, icon::ARROW_CLOCKWISE, "Reload preview");
+                    let on = self.point.on;
+                    let about = "Point at something to comment on it";
+                    let glyph = ico(icon::CURSOR_CLICK).color(if on { p().text } else { p().muted });
+                    let pick = ui.add_enabled(self.view.is_some() && self.ready, egui::Button::new(glyph).selected(on).frame(on)).on_hover_text(about);
+                    pick.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, pick.enabled(), on, about));
+                    self.pick_button = Some(pick.rect);
+                    if pick.clicked() {
+                        self.point.on = !on;
+                    }
                     let field = egui::TextEdit::singleline(&mut self.address)
                         .hint_text("localhost:3000 or an .html file")
                         .margin(Margin::symmetric(10, 6))
@@ -159,9 +270,27 @@ impl Preview {
         let message = self.note.as_deref().or_else(|| self.target.is_none().then_some("Show a local server or an HTML file beside the thread."));
         match message {
             Some(message) => {
-                Frame::new().inner_margin(16).show(ui, |ui| ui.add(egui::Label::new(RichText::new(message).color(p().muted)).wrap()));
+                let mut retry = false;
+                Frame::new().inner_margin(16).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(message).color(p().muted)).wrap());
+                    if self.note.is_some() && self.target.is_some() {
+                        retry = ui.button("Try again").clicked();
+                    }
+                });
+                if retry && let Some(target) = self.target.clone() {
+                    self.open(target);
+                }
             }
             None => {
+                if !self.ready {
+                    let shown = self.address.trim_start_matches("http://").trim_start_matches("https://");
+                    Frame::new().inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            blot(ui, 14.0, p().agent);
+                            ui.add(egui::Label::new(RichText::new(format!("Loading {shown}…")).color(p().muted)).truncate());
+                        });
+                    });
+                }
                 let mut spot = ui.available_rect_before_wrap();
                 spot.min.x += 8.0;
                 ui.allocate_rect(spot, Sense::hover());
@@ -186,6 +315,50 @@ impl App {
     pub(super) fn preview_content(&mut self, ui: &mut Ui) {
         let folder = self.git_dir().map(PathBuf::from);
         self.preview.content(ui, folder.as_deref());
+        if let Some(rect) = self.preview.pick_button {
+            self.hot.insert("preview-point", rect);
+        }
+        self.point_at_preview(ui.ctx());
+    }
+
+    fn point_at_preview(&mut self, ctx: &egui::Context) {
+        let found = self.preview.take_elements();
+        let page = self.preview.page();
+        let picked = !found.is_empty();
+        for (what, selector) in found {
+            self.cite_element(&page, what, selector);
+        }
+        if picked {
+            if let Some(view) = &self.preview.view {
+                view.release_focus();
+            }
+            self.focus_composer = true;
+            if let Some(key) = self.draft_key() {
+                composer::cursor_to_end(ctx, composer::draft_id().with(key), &self.draft);
+            }
+            if ctx.viewport_rect().width() < changes::OVERLAY_BELOW {
+                self.show_changes = false;
+            }
+            ctx.request_repaint();
+        }
+        let live: Vec<String> = self.preview.point.picks.iter().filter(|pick| pick.page == page && pick.cited(&self.draft, &self.pastes)).map(|pick| pick.selector.clone()).collect();
+        self.preview.mark(ctx, &live);
+    }
+
+    fn cite_element(&mut self, page: &str, what: String, selector: String) {
+        let picks = &mut self.preview.point.picks;
+        if let Some(at) = picks.iter().position(|pick| pick.page == page && pick.selector == selector && pick.cited(&self.draft, &self.pastes)) {
+            let pick = picks.remove(at);
+            composer::remove_cite(&mut self.draft, &mut self.pastes, &pick.chip);
+            return;
+        }
+        let text = format!("`{what}`\non the previewed page `{page}` at `{selector}`");
+        let Some(chip) = composer::insert_cite(&mut self.draft, &mut self.pastes, &text) else { return };
+        let quoted = self.pastes.get(&chip).cloned().unwrap_or_default();
+        picks.push(Pick { page: page.to_owned(), selector, chip, quoted });
+        if picks.len() > 50 {
+            picks.remove(0);
+        }
     }
 
     pub(super) fn preview_file(&mut self, path: PathBuf) {
@@ -252,6 +425,43 @@ mod tests {
         assert!(over, "{layers:?}");
         assert!(!covered_by("menu", egui::pos2(10.0, 10.0)).0);
         assert!(!covered_by("changes-overlay", egui::pos2(450.0, 150.0)).0);
+    }
+
+    #[test]
+    fn what_a_page_says_is_capped_and_taken_only_while_pointing() {
+        let long = "a".repeat(500);
+        let answer = serde_json::to_string(&[("Save button", "#save"), ("`x`\n\u{202e}y", long.as_str()), ("", "p")]).unwrap();
+        let found = elements(&answer);
+        assert_eq!(found, [("Save button".to_owned(), "#save".to_owned()), ("'x'y".to_owned(), "a".repeat(200))]);
+        assert!(elements("not json").is_empty());
+        assert!(elements(&serde_json::to_string(&[("a".repeat(ANSWER_LIMIT), "p")]).unwrap()).is_empty());
+        let mut preview = Preview::default();
+        preview.point.answers.borrow_mut().push(answer.clone());
+        assert!(preview.take_elements().is_empty());
+        preview.point.on = true;
+        assert!(preview.take_elements().is_empty());
+        preview.point.answers.borrow_mut().push(answer);
+        assert_eq!(preview.take_elements().len(), 2);
+    }
+
+    #[test]
+    fn pointing_at_an_element_again_takes_its_citation_back() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let point = |app: &mut App, what: &str, selector: &str| app.cite_element("http://localhost:3000/", what.into(), selector.into());
+        app.draft = "Make these wider".into();
+        point(&mut app, "Save button", "#save");
+        point(&mut app, "Save button", "#other");
+        let sent = composer::expand_pastes(&app.draft, &app.pastes);
+        assert!(sent.starts_with("Make these wider\n\n> `Save button`\n> on the previewed page `http://localhost:3000/` at `#save`"), "{sent}");
+        assert!(sent.contains("`#other`"));
+        point(&mut app, "Save button", "#save");
+        let sent = composer::expand_pastes(&app.draft, &app.pastes);
+        assert!(!sent.contains("`#save`") && sent.contains("`#other`"), "{sent}");
+        point(&mut app, "Save button", "#other");
+        assert_eq!((app.draft.as_str(), app.pastes.len()), ("Make these wider\n\n", 0));
     }
 
     #[test]
