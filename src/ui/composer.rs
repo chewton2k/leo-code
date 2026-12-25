@@ -933,9 +933,9 @@ impl App {
             (overrides.autonomous, overrides.branch_prefix.filter(|_| worktree))
         };
         let approvals = approvals.map(|auto| if auto { "Run freely" } else { "Ask first" }.to_string());
-        for (name, text, tip) in [
-            ("approvals-pill", approvals, "Approval mode set in this project's settings"),
-            ("branch-pill", prefix.map(|prefix| format!("{prefix}…")), "Branch prefix set in this project's settings"),
+        for (name, mark, text, tip) in [
+            ("approvals-pill", icon::SHIELD_CHECK, approvals, "Approval mode set in this project's settings"),
+            ("branch-pill", icon::GIT_BRANCH, prefix, "Branch prefix set in this project's settings"),
         ] {
             let Some(text) = text else { continue };
             if ui.available_width() < 64.0 {
@@ -945,7 +945,13 @@ impl App {
                 .fill(p().tint)
                 .corner_radius(8)
                 .inner_margin(Margin::symmetric(8, 3))
-                .show(ui, |ui| ui.add(egui::Label::new(tag(&text)).truncate().selectable(false)));
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.add(egui::Label::new(ico(mark).size(12.0).color(p().muted)).selectable(false));
+                        ui.add(egui::Label::new(tag(&text)).truncate().selectable(false));
+                    });
+                });
             self.hot.insert(name, pill.response.rect);
             pill.response.on_hover_text(tip);
         }

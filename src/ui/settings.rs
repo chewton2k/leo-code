@@ -35,22 +35,21 @@ fn override_lead(ui: &mut Ui, title: &str, id: (&str, &str), on: bool, notes: im
     let shown = ui.ctx().animate_bool_responsive(egui::Id::new(("override", id)), on);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        ui.horizontal_wrapped(|ui| {
+        let reset = ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(title).color(p().text));
-            if on {
-                ui.multiply_opacity(shown);
-                Frame::new().fill(p().link.gamma_multiply(0.14)).corner_radius(6).inner_margin(Margin::symmetric(6, 1)).show(ui, |ui| {
-                    ui.label(RichText::new("Override").size(11.0).color(p().link));
-                });
+            if !on {
+                return false;
             }
-        });
+            ui.multiply_opacity(shown);
+            Frame::new().fill(p().link.gamma_multiply(0.14)).corner_radius(6).inner_margin(Margin::symmetric(6, 1)).show(ui, |ui| {
+                ui.label(RichText::new("Override").size(11.0).color(p().link));
+            });
+            let reset = (ico(icon::ARROW_COUNTER_CLOCKWISE).size(12.0).color(p().muted), RichText::new("Reset").size(12.0).color(p().muted));
+            ui.add(egui::Button::new(reset).frame_when_inactive(false)).on_hover_text("Use the global default").clicked()
+        })
+        .inner;
         notes(ui);
-        if !on {
-            return false;
-        }
-        ui.multiply_opacity(shown);
-        let reset = (ico(icon::ARROW_COUNTER_CLOCKWISE).size(12.0).color(p().muted), RichText::new("Reset").size(12.0).color(p().muted));
-        ui.add(egui::Button::new(reset).frame_when_inactive(false)).on_hover_text("Use the global default").clicked()
+        reset
     })
     .inner
 }
@@ -1006,8 +1005,13 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 ui.allocate_ui_with_layout(egui::vec2(list, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(list);
-                    ui.add_space(24.0);
-                    self.project_list(ui, &projects, &selected.id);
+                    let key = egui::Id::new("settings-project-list");
+                    let top = ui.cursor().top();
+                    let height = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(f32::INFINITY);
+                    let stuck = if height < ui.clip_rect().height() { (ui.clip_rect().top() - top).max(0.0) } else { 0.0 };
+                    ui.add_space(stuck + 24.0);
+                    let shown = ui.scope(|ui| self.project_list(ui, &projects, &selected.id)).response.rect.height();
+                    ui.data_mut(|d| d.insert_temp(key, shown + 24.0));
                 });
                 ui.vertical(|ui| self.project_detail(ui, selected));
             });
@@ -1099,7 +1103,7 @@ impl App {
                         let _ = Command::new("open").arg("-R").arg(path).status();
                     });
                 }
-                let remove = ui.button(RichText::new("Remove from leo…").color(p().danger));
+                let remove = ui.button(RichText::new("Remove project…").color(p().danger));
                 self.hot.insert("projects-remove", remove.rect);
                 if remove.clicked() {
                     ui.data_mut(|data| data.insert_temp(egui::Id::new(sidebar::REMOVE), project.id.clone()));
