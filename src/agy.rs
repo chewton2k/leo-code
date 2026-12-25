@@ -711,8 +711,12 @@ pub fn interrupt(core: &Core, id: &str, turn: u64) {
     }
 }
 
-pub fn answer(_core: &Core, _id: &str, _turn: u64, _request: &str, _allow: bool) {}
-pub fn answer_question(_core: &Core, _id: &str, _turn: u64, _request: &str, _asked: &[Question], _answers: &[Vec<String>]) {}
+pub fn answer(_core: &Core, _id: &str, _turn: u64, _request: &str, _allow: bool) -> bool {
+    false
+}
+pub fn answer_question(_core: &Core, _id: &str, _turn: u64, _request: &str, _asked: &[Question], _answers: &[Vec<String>]) -> bool {
+    false
+}
 
 pub fn start_reaper(core: &Arc<Core>) {
     let weak = Arc::downgrade(core);

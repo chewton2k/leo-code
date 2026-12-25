@@ -704,23 +704,20 @@ fn interrupt_turn(srv: &Arc<Server>, id: &str, number: u64, requested: bool) {
 
 const TOOL_CALL: &str = "tool:";
 
-pub fn answer(srv: &Server, request: &str, allow: bool) {
+pub fn answer(srv: &Server, request: &str, allow: bool) -> bool {
     let (id, field) = request.strip_prefix(TOOL_CALL).map_or((request, "decision"), |id| (id, "action"));
-    if let Ok(id) = serde_json::from_str::<Value>(id) {
-        let verdict = if allow { "accept" } else { "decline" };
-        let mut result = json!({field: verdict});
-        if field == "action" {
-            result["content"] = json!({});
-        }
-        let _ = srv.write(&json!({"id": id, "result": result}));
+    let Ok(id) = serde_json::from_str::<Value>(id) else { return false };
+    let verdict = if allow { "accept" } else { "decline" };
+    let mut result = json!({field: verdict});
+    if field == "action" {
+        result["content"] = json!({});
     }
+    srv.write(&json!({"id": id, "result": result})).is_ok()
 }
 
 /// Answer `item/tool/requestUserInput`: each question's chosen labels or typed text, keyed by its id.
-pub fn answer_question(srv: &Server, request: &str, asked: &[Question], answers: &[Vec<String>]) {
-    if let Ok(id) = serde_json::from_str::<Value>(request) {
-        let _ = srv.write(&json!({"id": id, "result": question_response(asked, answers)}));
-    }
+pub fn answer_question(srv: &Server, request: &str, asked: &[Question], answers: &[Vec<String>]) -> bool {
+    serde_json::from_str::<Value>(request).is_ok_and(|id| srv.write(&json!({"id": id, "result": question_response(asked, answers)})).is_ok())
 }
 
 fn question_response(asked: &[Question], answers: &[Vec<String>]) -> Value {
@@ -1515,7 +1512,9 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 (verdict, t.is_none_or(|t| t.status == Status::Stopping))
             };
             match verdict {
-                crate::gate::Verdict::Allow => answer(srv, &request, !stopping),
+                crate::gate::Verdict::Allow => {
+                    answer(srv, &request, !stopping);
+                }
                 crate::gate::Verdict::Block(_) | crate::gate::Verdict::Ask(_) => {
                     let mut presented = false;
                     core.edit_turn(id, number, |t| {

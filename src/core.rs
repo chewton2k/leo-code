@@ -2934,11 +2934,17 @@ impl Core {
         if let Some((how, rule)) = logged {
             self.log_event("approval", thread, json!({"how": how, "rule": rule}));
         }
-        let applied = target.is_some();
-        if let Some(target) = target {
-            self.send_answer(thread, target, asked, allow, server);
+        let Some(target) = target else { return false };
+        let delivered = self.send_answer(thread, target, asked, allow, server);
+        if !delivered {
+            self.edit(thread, |t| {
+                if let Some(Item { kind: Kind::Approval { answer, .. }, .. }) = t.item_mut(item) {
+                    *answer = Some(false);
+                }
+                t.items.push(Item::new(Kind::Notice, "Approval expired"));
+            });
         }
-        applied
+        delivered
     }
 
     /// Save one thread's transcript and the metadata now, so a crash mid-turn loses little.
@@ -4841,6 +4847,23 @@ pub(crate) mod tests {
             t.items.push(approval);
         });
         core.answer_approval(&id, &item_id, true, None);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(matches!(t.items[0].kind, Kind::Approval { answer: Some(false), .. }));
+        assert_eq!(t.items[1].text, "Approval expired");
+    }
+
+    #[test]
+    fn an_approval_claude_never_received_expires() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let approval = Item::new(Kind::Approval { request: "ask".into(), answer: None }, "Run command");
+        let item_id = approval.id.clone();
+        core.edit(&id, |t| {
+            (t.provider, t.turn, t.status) = (Provider::Claude, 1, Status::WaitingApproval);
+            t.items.push(approval);
+        });
+        assert!(!core.answer_approval(&id, &item_id, true, None));
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(matches!(t.items[0].kind, Kind::Approval { answer: Some(false), .. }));

@@ -1461,8 +1461,8 @@ mod tests {
             item
         }
 
-        fn claude(&self) {
-            self.core.update(|st| st.thread_mut(&self.id).unwrap().provider = Provider::Claude);
+        fn claude(&self) -> std::io::PipeReader {
+            crate::claude::tests::asking_proc(&self.core, &self.id, &["0", "1", "2"])
         }
     }
 
@@ -1694,7 +1694,7 @@ mod tests {
     #[test]
     fn a_waiting_command_is_sent_whole_and_is_answered_once() {
         let r = Running::new();
-        r.claude();
+        let _agent = r.claude();
         let long = format!("{}; rm -rf ~ (outside the sandbox)", "true && ".repeat(1000));
         let asked = r.ask(command(&long));
         assert_eq!(r.read()["items"][0]["detail"], long.as_str());
@@ -1721,7 +1721,7 @@ mod tests {
     #[test]
     fn a_question_takes_answers_or_a_skip_but_never_allow() {
         let r = Running::new();
-        r.claude();
+        let _agent = r.claude();
         let asked = r.ask(question());
         assert_eq!(r.read()["items"][0]["questions"][0]["question"], "Which?");
         let path = format!("approvals/{asked}");
@@ -1732,6 +1732,7 @@ mod tests {
         assert_eq!(r.core.lock().thread(&r.id).unwrap().items[0].detail, "- Which?: A");
         let mut second = question();
         second.id = "second".into();
+        second.kind = Kind::Approval { request: "2".into(), answer: None };
         r.ask(second);
         assert_eq!(r.post("approvals/second", json!({"allow": false})), 202);
         assert!(r.core.lock().thread(&r.id).unwrap().items.iter().any(|i| i.id == "second" && matches!(i.kind, Kind::Approval { answer: Some(false), .. })));
