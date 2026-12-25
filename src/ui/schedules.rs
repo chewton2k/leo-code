@@ -117,7 +117,7 @@ fn next_runs(cadence: Cadence, now: i64) -> Vec<i64> {
 }
 
 fn eligible<'a>(st: &'a State, project: &'a str) -> impl Iterator<Item = &'a Thread> {
-    st.threads.iter().filter(move |t| t.project == project && t.parent.is_none() && t.captain.is_none() && !t.walled && !t.archived)
+    st.threads.iter().filter(move |t| t.project == project && t.parent.is_none() && !t.is_side_chat() && t.captain.is_none() && !t.walled && !t.archived)
 }
 
 pub(super) fn attention(st: &State) -> (usize, usize) {

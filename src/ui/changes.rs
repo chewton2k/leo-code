@@ -109,10 +109,11 @@ pub(super) enum RightTab {
     Agents,
     Pulls,
     Usage,
+    SideChat,
 }
 
 impl RightTab {
-    const SURFACES: [Self; 8] = [Self::Code, Self::Changes, Self::Terminal, Self::Preview, Self::Agents, Self::Pulls, Self::Usage, Self::Overview];
+    const SURFACES: [Self; 9] = [Self::SideChat, Self::Code, Self::Changes, Self::Terminal, Self::Preview, Self::Agents, Self::Pulls, Self::Usage, Self::Overview];
 
     fn describe(self) -> (&'static str, &'static str, &'static str) {
         match self {
@@ -125,6 +126,7 @@ impl RightTab {
             Self::Agents => ("Agents", icon::ROBOT, "tab-agents"),
             Self::Pulls => ("Pull requests", icon::GIT_PULL_REQUEST, "tab-pulls"),
             Self::Usage => ("Usage", icon::CHART_BAR, "tab-usage"),
+            Self::SideChat => ("Side chat", icon::CHAT_CIRCLE_TEXT, "tab-side-chat"),
         }
     }
 }
@@ -1774,6 +1776,10 @@ impl App {
                 if response.clicked() {
                     self.editor.tab = surface;
                     self.shells.grab = surface == RightTab::Terminal;
+                    if surface == RightTab::SideChat {
+                        self.side_opened_at = Some(Instant::now());
+                        self.side_focus_composer = true;
+                    }
                     ui.ctx().request_repaint();
                 }
             }
@@ -1808,7 +1814,11 @@ impl App {
                 }
                 let covered = super::thread::under_toggles(ui);
                 let covered = if covered > 0.0 { covered + 8.0 } else { 0.0 };
-                let buttons = 36.0 + covered + if self.editor.tab == RightTab::Changes { 68.0 } else { 0.0 };
+                let buttons = covered + match self.editor.tab {
+                    RightTab::SideChat => 0.0,
+                    RightTab::Changes => 104.0,
+                    _ => 36.0,
+                };
                 let name = self.editor.tab.describe().0;
                 let pill = ui.painter().layout_no_wrap(name.to_string(), medium(13.0), p().text).size().x + 72.0;
                 let stacked = ui.available_width() - buttons < pill;
@@ -1857,6 +1867,11 @@ impl App {
             RightTab::Launcher => {
                 self.changes = changes;
                 self.launcher(ui);
+                return;
+            }
+            RightTab::SideChat => {
+                self.changes = changes;
+                self.side_chat_content(ui);
                 return;
             }
             RightTab::Agents | RightTab::Pulls | RightTab::Usage => {
@@ -1948,6 +1963,9 @@ impl App {
     }
 
     fn header_buttons(&mut self, ui: &mut Ui, folders: &BTreeSet<&str>, store: egui::Id) {
+        if self.editor.tab == RightTab::SideChat {
+            return;
+        }
         let (glyph, tip) = if self.editor.expanded { (icon::ARROWS_IN_SIMPLE, "Back to thread") } else { (icon::ARROWS_OUT_SIMPLE, "Full view") };
         let full = ui.add(egui::Button::new(ico(glyph).color(p().muted)).frame(false));
         full.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));

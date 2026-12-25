@@ -99,10 +99,15 @@ impl App {
     }
 
     fn picker_panel(&mut self, ui: &mut Ui, id: egui::Id, approvals: bool) {
-        let (models, settings) = {
+        let (mut models, mut settings, walled) = {
             let st = self.core.lock();
-            (catalog(&st), st.settings.clone())
+            let walled = !self.show_settings && self.thread.as_ref().is_some_and(|id| st.thread(id).is_some_and(|t| t.walled));
+            (catalog(&st), st.settings.clone(), walled)
         };
+        if walled {
+            models.retain(|(provider, ..)| *provider != Provider::Agy);
+            settings.agy.enabled = false;
+        }
         let mut view: View = ui.data(|d| d.get_temp(id)).unwrap_or_default();
         menu_rows(ui);
         ui.set_width(WIDTH);
@@ -136,7 +141,6 @@ impl App {
                 if area.inner {
                     self.change_settings(|s| s.autonomous = autonomous);
                 }
-                let walled = !self.show_settings && self.thread.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(|t| t.walled));
                 let project = self.project.as_ref().filter(|_| !self.show_settings && !walled).and_then(|id| self.core.lock().project(id)?.overrides.autonomous);
                 let note = match project {
                     Some(true) => "This project runs freely",

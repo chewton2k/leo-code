@@ -262,7 +262,7 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
     let mut past: Vec<Past> = st
         .threads
         .iter()
-        .filter(|t| t.parent.is_none() && (t.archived || !(t.busy() || t.status == Status::WaitingApproval)))
+        .filter(|t| t.parent.is_none() && !t.is_side_chat() && (t.archived || !(t.busy() || t.status == Status::WaitingApproval)))
         .filter_map(|t| {
             let (place, closed) = st.place(t)?;
             let reply = t.final_text.as_deref().unwrap_or_default();
