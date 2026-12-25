@@ -3,12 +3,16 @@ use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 const LINE: u64 = 4 << 20;
 const HEAD: u64 = 1 << 20;
 const BYTES: u64 = 48 << 20;
+// shortcut: a compressed chat over this is reported unreadable, because its latest messages
+// cannot be reached without unpacking all of it; raise it if real chats get that big.
+const ZIPPED: u64 = 512 << 20;
 const KEPT: usize = 200;
 const TEXT: usize = 20_000;
 const LISTED: usize = 200;
@@ -171,7 +175,7 @@ fn each_line(mut from: impl BufRead, mut budget: u64, mut each: impl FnMut(&[u8]
         }
         budget = budget.saturating_sub(read);
         if read == LINE && line.last() != Some(&b'\n') {
-            budget = budget.saturating_sub(from.skip_until(b'\n')? as u64);
+            budget = budget.saturating_sub((&mut from).take(budget).skip_until(b'\n')? as u64);
         } else if !each(&line) {
             return Ok(true);
         }
@@ -188,15 +192,19 @@ impl Drop for Unzip {
     }
 }
 
+/// Refuses links, and never waits on a pipe put where a file was.
+fn plain_file(path: &Path) -> Option<File> {
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
 fn open(path: &Path) -> Option<(Box<dyn BufRead>, Option<Unzip>)> {
-    if !path.metadata().ok()?.is_file() {
-        return None;
-    }
+    let file = plain_file(path)?;
     if path.extension().is_none_or(|ext| ext != "zst") {
-        return Some((Box::new(BufReader::new(File::open(path).ok()?)), None));
+        return Some((Box::new(BufReader::new(file)), None));
     }
     let zstd = crate::env::resolve("zstd", "")?;
-    let mut child = Command::new(zstd).args(["-dcq", "--"]).arg(path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child = Command::new(zstd).arg("-dcq").stdin(file).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let out = child.stdout.take()?;
     Some((Box::new(BufReader::new(out)), Some(Unzip(child))))
 }
@@ -216,11 +224,16 @@ fn read(path: &Path, provider: Provider) -> Option<Transcript> {
         }
         true
     };
-    let (mut lines, _unzip) = open(path)?;
+    let (mut lines, unzip) = open(path)?;
     let size = path.metadata().ok()?.len();
-    let whole = if size > BYTES && _unzip.is_none() {
+    let whole = if unzip.is_some() {
+        if !each_line(&mut lines, ZIPPED, &mut take).ok()? {
+            return None;
+        }
+        true
+    } else if size > BYTES {
         each_line(&mut lines, HEAD, &mut take).ok()?;
-        let mut file = File::open(path).ok()?;
+        let mut file = plain_file(path)?;
         file.seek(SeekFrom::Start(size - BYTES)).ok()?;
         let mut tail = BufReader::new(file);
         tail.skip_until(b'\n').ok()?;
@@ -259,6 +272,19 @@ fn entries(dir: &Path) -> impl Iterator<Item = (PathBuf, std::fs::FileType)> {
     std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|entry| Some((entry.path(), entry.file_type().ok()?)))
 }
 
+/// Threads hold session ids as the providers write them and compare them as text.
+fn canonical_id(text: &str) -> bool {
+    uuid::Uuid::parse_str(text).is_ok_and(|id| id.hyphenated().to_string() == text)
+}
+
+/// Whether `folder` is or leads into one of `private`, however either path is written.
+pub fn within(folder: &Path, private: &[PathBuf]) -> bool {
+    let same = |path: &Path| path.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
+    let held: Vec<_> = private.iter().filter_map(|path| same(path)).collect();
+    let real = folder.canonicalize();
+    private.iter().any(|path| folder.starts_with(path)) || real.is_ok_and(|real| real.ancestors().any(|part| same(part).is_some_and(|id| held.contains(&id))))
+}
+
 struct Candidate {
     provider: Provider,
     session: String,
@@ -275,7 +301,7 @@ fn claude_candidates(home: &Path, unreadable: &mut usize) -> Vec<Candidate> {
         }
         for (path, _) in entries(&folder) {
             let Some(session) = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(".jsonl")) else { continue };
-            if uuid::Uuid::parse_str(session).is_err() {
+            if !canonical_id(session) {
                 continue;
             }
             let session = session.to_owned();
@@ -314,12 +340,13 @@ fn codex_candidates(home: &Path, unreadable: &mut usize) -> Vec<Candidate> {
     for path in paths {
         let mut meta = Value::Null;
         head(&path, |line| {
-            if line["type"] == "session_meta" {
+            let header = line["type"] == "session_meta";
+            if header {
                 meta = line["payload"].clone();
             }
-            true
+            header
         });
-        let session = meta["id"].as_str().filter(|id| uuid::Uuid::parse_str(id).is_ok());
+        let session = meta["id"].as_str().filter(|id| canonical_id(id));
         let (Some(session), Some(cwd)) = (session, meta["cwd"].as_str()) else {
             *unreadable += 1;
             continue;
@@ -369,7 +396,7 @@ pub fn find(homes: &Homes, skip: &[PathBuf]) -> Found {
         let cwd = if candidate.cwd.is_empty() { std::mem::take(&mut transcript.cwd) } else { candidate.cwd };
         let messages = transcript.said().count;
         let folder = Path::new(&cwd);
-        if messages == 0 || !folder.is_absolute() || skip.iter().any(|skipped| folder.starts_with(skipped)) {
+        if messages == 0 || !folder.is_absolute() || within(folder, skip) {
             continue;
         }
         let first = std::mem::take(&mut transcript.said().first);
@@ -377,7 +404,8 @@ pub fn find(homes: &Homes, skip: &[PathBuf]) -> Found {
             .into_iter()
             .find(|title| !title.is_empty())
             .unwrap_or_else(|| "Terminal chat".into());
-        let named = !transcript.model.is_empty() && transcript.model.len() <= 80 && transcript.model.chars().all(|c| c.is_ascii_alphanumeric() || "-._[]".contains(c));
+        let model = &transcript.model;
+        let named = model.len() <= 80 && model.starts_with(|c: char| c.is_ascii_alphanumeric()) && model.chars().all(|c| c.is_ascii_alphanumeric() || "-._[]".contains(c));
         chats.push(Chat {
             provider: candidate.provider,
             session: candidate.session,
@@ -517,5 +545,83 @@ pub(crate) mod tests {
         assert_eq!((found.chats[0].messages, found.chats[0].title.as_str()), (KEPT + 5, "message 0"));
         let items = history(&found.chats[0]).unwrap();
         assert_eq!((items.len(), items[0].kind.clone(), items[1].text.as_str()), (KEPT + 1, Kind::Notice, "message 5"));
+    }
+
+    #[test]
+    fn an_endless_line_costs_no_more_than_the_budget() {
+        let mut source = std::io::repeat(b'a').take(16 * LINE);
+        each_line(BufReader::new(&mut source), HEAD, |_| true).unwrap();
+        assert!(source.limit() >= 16 * LINE - LINE - HEAD - (64 << 10), "read {}", 16 * LINE - source.limit());
+    }
+
+    #[test]
+    fn a_linked_transcript_is_not_followed() {
+        let dir = TestDir::new();
+        let path = claude_chat(&dir, CLAUDE, "/work/orbit", "cli");
+        let elsewhere = dir.0.join("elsewhere.jsonl");
+        std::fs::rename(&path, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        assert!(find(&homes(&dir), &[]).chats.is_empty());
+    }
+
+    #[test]
+    fn a_line_before_the_session_header_does_not_hide_a_codex_chat() {
+        let dir = TestDir::new();
+        let path = codex_chat(&dir, CODEX, "/work/orbit", "codex-tui", json!("cli"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{{\"type\":\"note\"}}\n{text}")).unwrap();
+        assert_eq!(find(&homes(&dir), &[]).chats.len(), 1);
+    }
+
+    #[test]
+    fn a_folder_that_leads_into_a_private_one_is_left_out_however_it_is_written() {
+        let dir = TestDir::new();
+        let private = dir.0.join("Private");
+        std::fs::create_dir_all(private.join("captain")).unwrap();
+        std::fs::create_dir_all(dir.0.join("work")).unwrap();
+        std::os::unix::fs::symlink(&private, dir.0.join("link")).unwrap();
+        let written = [dir.0.join("link/captain"), dir.0.join("work/../Private/captain"), dir.0.join("private/captain"), private.canonicalize().unwrap()];
+        for (n, folder) in written.iter().filter(|folder| folder.is_dir()).enumerate() {
+            claude_chat(&dir, &format!("{n}0000000-0000-4000-8000-000000000000"), folder.to_str().unwrap(), "cli");
+        }
+        let found = find(&homes(&dir), std::slice::from_ref(&private));
+        assert_eq!(found.chats.iter().map(|chat| chat.cwd.as_str()).collect::<Vec<_>>(), [""; 0]);
+    }
+
+    #[test]
+    fn a_long_compressed_chat_still_ends_with_its_latest_message() {
+        let dir = TestDir::new();
+        let Some(zstd) = crate::env::resolve("zstd", "") else { return };
+        let path = codex_chat(&dir, CODEX, "/work/orbit", "codex-tui", json!("cli"));
+        let mut text = std::fs::read(&path).unwrap();
+        let filler = vec![b'a'; LINE as usize + 1];
+        for _ in 0..BYTES / LINE + 1 {
+            text.extend_from_slice(&filler);
+            text.push(b'\n');
+        }
+        let latest = json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "Text", "text": "latest"}]}}});
+        text.extend_from_slice(format!("{latest}\n").as_bytes());
+        std::fs::write(&path, text).unwrap();
+        assert!(Command::new(zstd).args(["-q", "--rm"]).arg(&path).status().unwrap().success());
+        let found = find(&homes(&dir), &[]);
+        assert_eq!(history(&found.chats[0]).unwrap().last().unwrap().text, "latest");
+    }
+
+    #[test]
+    fn a_model_that_reads_as_a_flag_is_not_passed_on() {
+        let dir = TestDir::new();
+        let path = claude_chat(&dir, CLAUDE, "/work/orbit", "cli");
+        let text = std::fs::read_to_string(&path).unwrap().replace("claude-opus-5-6", "--debug");
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(find(&homes(&dir), &[]).chats[0].model, "default");
+    }
+
+    #[test]
+    fn a_session_id_is_only_taken_in_the_form_the_providers_write() {
+        let dir = TestDir::new();
+        let id = "abcdefab-cdef-4bcd-8fab-abcdefabcdef";
+        codex_chat(&dir, &id.to_uppercase(), "/work/orbit", "codex-tui", json!("cli"));
+        claude_chat(&dir, &format!("urn:uuid:{id}"), "/work/orbit", "cli");
+        assert!(find(&homes(&dir), &[]).chats.is_empty());
     }
 }

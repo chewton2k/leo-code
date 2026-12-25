@@ -41,7 +41,8 @@ pub(super) struct Import {
     chats: Chats,
 }
 
-type Read = (Chat, Option<Vec<Item>>);
+/// A chosen chat with the folder to open for it and its messages, or `None` if it cannot be taken in.
+type Read = (Chat, Option<(String, Vec<Item>)>);
 
 #[derive(Default)]
 struct Chats {
@@ -59,9 +60,34 @@ struct Listing {
     gone: HashSet<String>,
 }
 
+/// Leo's own data and the walled captain homes, which no imported thread may work in.
+fn private(data: &Path) -> [PathBuf; 2] {
+    [data.with_extension("captains"), data.to_path_buf()]
+}
+
+/// The project already open on this folder, however either path is written.
+fn same_project(real: &Path, known: &[String]) -> Option<String> {
+    known.iter().find(|known| std::fs::canonicalize(known).is_ok_and(|known| known == real)).cloned()
+}
+
+/// Resolves the folder now rather than at the scan, and opens what it resolves to.
+fn read_chats(chosen: Vec<Chat>, data: &Path, known: Vec<String>) -> Vec<Read> {
+    let read = |chat: &Chat| {
+        let real = std::fs::canonicalize(&chat.cwd).ok().filter(|real| real.is_dir() && !chats::within(real, &private(data)))?;
+        let folder = same_project(&real, &known).unwrap_or_else(|| real.to_string_lossy().into_owned());
+        Some((folder, chats::history(chat)?))
+    };
+    chosen
+        .into_iter()
+        .map(|chat| {
+            let taken = read(&chat);
+            (chat, taken)
+        })
+        .collect()
+}
+
 fn find_chats(data: PathBuf) -> Listing {
-    let skip = [data.with_extension("captains"), data];
-    let found = chats::find(&chats::Homes::from_env(), &skip);
+    let found = chats::find(&chats::Homes::from_env(), &private(&data));
     let gone = found.chats.iter().filter(|chat| !Path::new(&chat.cwd).is_dir()).map(|chat| chat.session.clone()).collect();
     Listing { chats: found.chats, unreadable: found.unreadable, gone }
 }
@@ -233,10 +259,12 @@ impl App {
 
     fn register_project(&mut self, path: &Path) -> String {
         let tidy: PathBuf = path.components().collect();
-        let real = std::fs::canonicalize(&tidy).ok();
-        let known: Vec<String> = self.core.lock().projects.iter().map(|project| project.path.clone()).collect();
-        let same = known.into_iter().find(|known| real.is_some() && std::fs::canonicalize(known).ok() == real);
+        let same = std::fs::canonicalize(&tidy).ok().and_then(|real| same_project(&real, &self.project_paths()));
         self.core.open_project(&same.unwrap_or_else(|| tidy.to_string_lossy().into_owned()))
+    }
+
+    fn project_paths(&self) -> Vec<String> {
+        self.core.lock().projects.iter().map(|project| project.path.clone()).collect()
     }
 
     fn add_project(&mut self, path: &Path) {
@@ -333,13 +361,16 @@ impl App {
 
     fn add_chats(&mut self, read: Vec<Read>) {
         let (mut added, mut failed) = (0, 0);
-        for (chat, items) in read.into_iter().rev() {
-            let Some(items) = items else {
+        let mut held = self.held_sessions();
+        for (chat, read) in read.into_iter().rev() {
+            let Some((folder, items)) = read else {
                 failed += 1;
                 continue;
             };
-            let project = self.register_project(Path::new(&chat.cwd));
-            self.core.set_project_archived(&project, false);
+            if !held.insert(chat.session.clone()) {
+                continue;
+            }
+            let project = self.core.open_project(&folder);
             added += usize::from(self.core.import_chat(&project, &chat, items).is_some());
             if self.project.is_none() {
                 self.select_project(project);
@@ -773,7 +804,8 @@ impl App {
         } else if confirm && import.step == Step::Chats {
             let chosen: Vec<Chat> = import.chats.found.chats.iter().filter(|chat| import.chats.ticked.contains(&chat.session)).cloned().collect();
             if !chosen.is_empty() && import.chats.reading.is_none() {
-                import.chats.reading = Some(spawn_job(ctx, move || chosen.into_iter().map(|chat| (chat.clone(), chats::history(&chat))).collect()));
+                let (data, known) = (self.core.store.dir().to_path_buf(), self.project_paths());
+                import.chats.reading = Some(spawn_job(ctx, move || read_chats(chosen, &data, known)));
             }
         } else if confirm && let Step::Folder(then) = import.step.clone() {
             let folder = expand(&import.query, &home);
@@ -880,7 +912,8 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         chats::tests::claude_chat(&dir, chats::tests::CLAUDE, folder.to_str().unwrap(), "cli");
         let mut app = app(&dir);
-        let read = || chats::find(&chats::tests::homes(&dir), &[]).chats.into_iter().map(|chat| (chat.clone(), chats::history(&chat))).collect::<Vec<_>>();
+        let data = dir.0.join("data");
+        let read = || read_chats(chats::find(&chats::tests::homes(&dir), &[]).chats, &data, vec![]);
         app.add_chats(read());
         app.add_chats(read());
         assert!(app.held_sessions().contains(chats::tests::CLAUDE));
@@ -888,7 +921,7 @@ mod tests {
             let st = app.core.lock();
             assert_eq!((st.projects.len(), st.threads.len()), (1, 1));
             let t = &st.threads[0];
-            assert_eq!(st.projects[0].path, folder.to_str().unwrap());
+            assert_eq!(st.projects[0].path, folder.canonicalize().unwrap().to_str().unwrap());
             assert_eq!((t.title.as_str(), t.cwd.as_deref()), ("Move the made-up billing", None));
             assert!(t.on_borrowed_session());
             t.id.clone()
@@ -937,5 +970,38 @@ mod tests {
         app.poll_cloning();
         assert!(app.project == selected && app.show_settings && app.cloning.is_none());
         assert_eq!(app.core.lock().projects.len(), 2);
+    }
+
+    #[test]
+    fn a_folder_swapped_into_a_captain_home_after_the_scan_is_not_opened() {
+        let dir = crate::core::tests::TestDir::new();
+        let folder = dir.0.join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        chats::tests::claude_chat(&dir, chats::tests::CLAUDE, folder.to_str().unwrap(), "cli");
+        let mut app = app(&dir);
+        let found = chats::find(&chats::tests::homes(&dir), &[]).chats;
+        let home = app.core.store.captain_home("one");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&home, &folder).unwrap();
+        app.add_chats(read_chats(found, app.core.store.dir(), vec![]));
+        let st = app.core.lock();
+        assert_eq!((st.projects.len(), st.threads.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_chat_that_is_already_a_thread_leaves_its_project_archived() {
+        let dir = crate::core::tests::TestDir::new();
+        let folder = dir.0.join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        chats::tests::claude_chat(&dir, chats::tests::CLAUDE, folder.to_str().unwrap(), "cli");
+        let mut app = app(&dir);
+        let data = dir.0.join("data");
+        let read = || read_chats(chats::find(&chats::tests::homes(&dir), &[]).chats, &data, vec![]);
+        app.add_chats(read());
+        let project = app.project.clone().unwrap();
+        app.core.set_project_archived(&project, true);
+        app.add_chats(read());
+        assert!(app.core.lock().projects[0].archived);
     }
 }
