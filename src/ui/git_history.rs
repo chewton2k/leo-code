@@ -382,7 +382,7 @@ fn message_rest(commit: &Commit) -> String {
 }
 
 impl GitHistory {
-    fn poll(&mut self, ctx: &egui::Context, dir: Option<String>, project: String) {
+    fn poll(&mut self, ctx: &egui::Context, dir: Option<String>, project: String, every: Duration) {
         if self.dir != dir {
             *self = GitHistory {
                 dir,
@@ -432,7 +432,7 @@ impl GitHistory {
         }
         let away = ctx.input(|i| i.viewport().focused == Some(false));
         if self.job.is_none() && (!away || self.read_at.is_none()) {
-            let delay = self.read_at.map_or(Duration::ZERO, |at| READ_EVERY.saturating_sub(at.elapsed()));
+            let delay = self.read_at.map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()));
             if delay.is_zero() {
                 let limit = PAGE * (self.pages + 1);
                 let known = self.graph.clone();
@@ -1038,7 +1038,7 @@ impl App {
     pub(super) fn git_history_content(&mut self, ui: &mut Ui) {
         let mut state = std::mem::take(&mut self.git_history);
         let mut hot = std::mem::take(&mut self.hot);
-        state.poll(ui.ctx(), self.git_dir(), self.project.clone().unwrap_or_default());
+        state.poll(ui.ctx(), self.git_dir(), self.project.clone().unwrap_or_default(), self.git_every(READ_EVERY));
         let act = self.git_history_ui(ui, &mut state, &mut hot);
         (self.git_history, self.hot) = (state, hot);
         match act {
