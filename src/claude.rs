@@ -555,6 +555,12 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             }
             _ if !active => continue,
             Ev::Session(s) => {
+                if core.lock().thread(id).is_some_and(|t| t.on_borrowed_session() && t.imported.as_ref() == Some(&s)) {
+                    core.claude.lock().unwrap().remove(id);
+                    kill_group(proc.pid);
+                    core.end_turn(id, turn, TurnEnd::Failed("Claude did not copy the terminal chat, so this turn was stopped".into()));
+                    return;
+                }
                 if core.edit_turn(id, turn, |t| {
                     if t.session.as_ref() != Some(&s) {
                         *proc.background.lock().unwrap() = BackgroundTasks::default();
@@ -2031,5 +2037,16 @@ mod tests {
         assert_eq!(events(&tool("TaskUpdate", json!({"taskId": "2", "status": "completed"}))), vec![Ev::PlanSet("2".into(), StepStatus::Done)]);
         assert!(matches!(&events(&tool("TaskUpdate", json!({"taskId": "2", "status": "deleted"})))[..], [Ev::ToolUse { .. }]));
         assert!(matches!(&events(&tool("Bash", json!({"command": "ls"})))[..], [Ev::ToolUse { name, .. }] if name == "Bash"));
+    }
+
+    #[test]
+    fn a_fork_that_names_the_terminal_chat_itself_stops_the_turn() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (proc, _reader) = live_proc(&core, &id, true);
+        core.edit(&id, |t| (t.session, t.imported) = (Some("original".into()), Some("original".into())));
+        handle(&core, &id, &proc, &json!({"type": "system", "subtype": "init", "session_id": "original"}));
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Failed);
+        assert!(core.claude.lock().unwrap().get(&id).is_none());
     }
 }
