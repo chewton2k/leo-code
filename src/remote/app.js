@@ -45,6 +45,9 @@ const pickerEffort = byId("picker-effort");
 const projectSheet = byId("project-sheet");
 const projectBackdrop = byId("project-backdrop");
 const projectList = byId("project-list");
+const infoSheetEl = byId("info-sheet");
+const infoBackdrop = byId("info-backdrop");
+const infoBody = byId("info-body");
 const skyEl = byId("sky");
 const filterBtn = byId("filter-btn");
 const searchBtn = byId("search-btn");
@@ -53,6 +56,7 @@ const noteRetry = byId("note-retry");
 const picked = new Map();
 const typed = new Map();
 const unfolded = new Set();
+const foldedTools = new Set();
 const promotedGroups = new Set();
 const sending = new Set();
 const unsent = new Map();
@@ -88,9 +92,28 @@ const AGENT_GROUPS = [
   { key: "idle", heading: "Idle", muted: true, icon: "circle" },
 ];
 const TAB_INDEX = { home: 0, agents: 1, history: 1, usage: 2, settings: 3, setting: 3 };
-const SCENES = [["constellation", "Constellation"], ["galaxy", "Galaxy"], ["moonrise", "Moonrise"]];
+const SCENES = [["constellation", "Constellation"], ["galaxy", "Galaxy"], ["moonrise", "Moonrise"], ["bamboo", "Bamboo"], ["temple", "Temple"], ["none", "Plain"]];
 const THEMES = [["system", "Auto"], ["light", "Light"], ["dark", "Dark"]];
-const ACCENTS = [["", "Default"], ["teal", "Teal"], ["green", "Green"], ["purple", "Purple"], ["orange", "Orange"], ["rose", "Rose"]];
+const ACCENTS = [
+  ["default", "Default", "#e6e8f0", "#544738"],
+  ["blue", "Blue", "#93a8ff", "#1d5fa8"],
+  ["green", "Green", "#7fd1a0", "#1f6e43"],
+  ["violet", "Violet", "#b79cff", "#6643b5"],
+  ["amber", "Amber", "#e8b45a", "#8a5400"],
+  ["rose", "Rose", "#f09ab0", "#a83858"],
+];
+const THEME_PRESETS = [
+  ["night", "Night sky", "constellation", "default"],
+  ["bamboo", "Bamboo", "bamboo", "green"],
+  ["temple", "Temple", "temple", "amber"],
+  ["moonrise", "Moonrise", "moonrise", "blue"],
+  ["galaxy", "Galaxy", "galaxy", "violet"],
+  ["plain", "Plain", "none", "default"],
+];
+const STRENGTHS = [["subtle", "Subtle"], ["normal", "Normal"], ["bright", "Bright"]];
+const CODE_SIZES = [["s", "Small", 12], ["m", "Medium", 13], ["l", "Large", 15]];
+const SORTS = [["recent", "Recent"], ["newest", "Newest"], ["az", "A to Z"], ["status", "Status"]];
+const SWIPES = [["archive", "Archive"], ["stop", "Stop"], ["off", "Off"]];
 const OFFLINE = "Offline. Showing the last synced settings. Edits pause until your Mac reconnects.";
 const SVG = "http://www.w3.org/2000/svg";
 const PATHS = {
@@ -111,6 +134,22 @@ const PATHS = {
   gauge: ["M12 14l4-4", "M3.34 19a10 10 0 1 1 17.32 0"],
   lock: ["M7 11V8a5 5 0 0 1 10 0v3", "M5 11h14v10H5z"],
   cube: ["M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z", "M12 12l8-4.5", "M12 12v9", "M12 12L4 7.5"],
+  plug: ["M9 3v5", "M15 3v5", "M6.5 8h11v3a5.5 5.5 0 0 1-11 0z", "M12 16.5V21"],
+  palette: ["M12 3.5a8.5 8.5 0 1 0 0 17c1.4 0 1.9-1 1.5-2-.6-1.5.3-2.7 1.8-2.7h2.2c1.8 0 3-1.3 3-3.3 0-5-3.8-9-8.5-9z", "M8 11h.01", "M11 7.8h.01", "M15.5 8.8h.01"],
+  chat: ["M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z"],
+  rows: ["M4 6h16", "M4 12h11", "M4 18h7"],
+  bell: ["M6 16.5V11a6 6 0 1 1 12 0v5.5l1.5 1.5h-15z", "M10 20.8h4"],
+  sliders: ["M4 7h9", "M19 7h1", "M4 17h1", "M11 17h9", "M16 4.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z", "M8 14.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"],
+  file: ["M6 3.5h8l4.5 4.5v12.5H6z", "M14 3.5V8h4.5", "M9 13h6", "M9 16.5h6"],
+  shield: ["M12 3.2l7.5 2.6v5.7c0 4.5-3.1 7.7-7.5 9.3-4.4-1.6-7.5-4.8-7.5-9.3V5.8z", "M8.8 12l2.3 2.3 4.2-4.4"],
+  disk: ["M5.5 5.5h13L21 13v4.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5V13z", "M3 13h18", "M7 16.2h.01", "M10 16.2h.01"],
+  archive: ["M3.5 4.5h17V9h-17z", "M5 9v9a1.8 1.8 0 0 0 1.8 1.8h10.4A1.8 1.8 0 0 0 19 18V9", "M10 13h4"],
+  info: ["M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z", "M12 11v5", "M12 8h.01"],
+  copy: ["M8.5 8.5h11v11h-11z", "M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"],
+  branch: ["M7 3.3a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M7 16.3a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M17 6.3a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M7 7.7v8.6", "M17 10.7c0 3.3-4 3.3-10 3.8"],
+  pr: ["M6.5 3.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M6.5 15.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M17.5 15.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M6.5 8.2v7.6", "M17.5 15.8V9.5a3 3 0 0 0-3-3H12", "M14 4l-2.5 2.5L14 9"],
+  phone: ["M7 2.8h10a2.4 2.4 0 0 1 2.4 2.4v13.6a2.4 2.4 0 0 1-2.4 2.4H7a2.4 2.4 0 0 1-2.4-2.4V5.2A2.4 2.4 0 0 1 7 2.8z", "M10.8 18.2h2.4"],
+  dots: ["M6 12h.01", "M12 12h.01", "M18 12h.01"],
 };
 const MAX_FILES = 4;
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -147,6 +186,7 @@ let skyScene = "";
 let skyBlobUrl = "";
 let pickerOpen = false;
 let projectSheetOpen = false;
+let infoSheetOpen = false;
 let pickerTab = "";
 let pickerQuery = "";
 let lastPickerSig = "";
@@ -170,6 +210,8 @@ let query = "";
 let editableOnly = false;
 let macLook = recall("leo-look-mac");
 let myLook = recall("leo-look");
+let myChat = recall("leo-chat");
+let myRows = recall("leo-rows");
 const saving = new Map();
 let flushingSettings = false;
 let lastAlert = null;
@@ -214,44 +256,135 @@ function store(key, value) {
 }
 
 function look() {
+  const validAccent = (id) => (ACCENTS.some(([k]) => k === id) ? id : "");
   return {
     theme: myLook.theme || macLook.theme || "system",
-    accent: myLook.accent || "",
-    background: myLook.background || macLook.background || "",
+    accent: validAccent(myLook.accent) || validAccent(macLook.accent) || "default",
+    background: myLook.background || macLook.background || "constellation",
+    strength: myLook.strength || macLook.strength || "normal",
+    textSize: Number(myLook.textSize) || 16,
+    codeSize: myLook.codeSize || "m",
+    codeWrap: Boolean(myLook.codeWrap),
+    tools: myLook.tools || "folded",
+    clock: myLook.clock || "12",
     motion: myLook.motion ?? macLook.motion ?? false,
   };
 }
 
+function chatPrefs() {
+  return {
+    run: myChat.run === "queue" || myChat.run === "steer"
+      ? myChat.run
+      : macLook.steerMidTurn ? "steer" : "queue",
+    openAtLast: myChat.openAtLast !== false,
+    shrinkPhotos: myChat.shrinkPhotos !== false,
+  };
+}
+
+function rowPrefs() {
+  return {
+    model: myRows.model !== false,
+    branch: myRows.branch !== false,
+    plan: Boolean(myRows.plan),
+    height: myRows.height === "same" ? "same" : "fit",
+    sort: SORTS.some(([k]) => k === myRows.sort) ? myRows.sort : "recent",
+    swipe: SWIPES.some(([k]) => k === myRows.swipe) ? myRows.swipe : "archive",
+  };
+}
+
+function currentPresetId() {
+  const mine = look();
+  const found = THEME_PRESETS.find(([, , bg, acc]) => bg === mine.background && acc === mine.accent);
+  return found ? found[0] : "";
+}
+
 const isDark = () => look().theme === "dark" || (look().theme === "system" && Boolean(darkMedia?.matches));
 
+function accentColor(id) {
+  const found = ACCENTS.find(([k]) => k === id) || ACCENTS[0];
+  return isDark() ? found[2] : found[3];
+}
+
+function skyOpacityFor(strength) {
+  if (isDark()) return { subtle: "0.28", normal: "0.6", bright: "1" }[strength] || "0.6";
+  return { subtle: "0.1", normal: "0.2", bright: "0.36" }[strength] || "0.2";
+}
+
 function applyLook() {
-  const { theme, accent, motion } = look();
+  const { theme, accent, strength, textSize, codeSize, codeWrap, motion } = look();
   const scheme = theme === "dark" ? "all" : theme === "light" ? "not all" : "(prefers-color-scheme: dark)";
   for (const rule of themeRules) if (rule.media.mediaText !== scheme) rule.media.mediaText = scheme;
   const still = motion ? "all" : "(prefers-reduced-motion: reduce)";
   for (const rule of motionRules) if (rule.media.mediaText !== still) rule.media.mediaText = still;
   const root = document.documentElement;
   root.style.colorScheme = isDark() ? "dark" : "light";
-  if (accent) root.dataset.accent = accent;
+  if (accent && accent !== "default") root.dataset.accent = accent;
   else delete root.dataset.accent;
+  root.dataset.codeWrap = codeWrap ? "on" : "off";
+  root.style.setProperty("--text-size", `${Math.min(22, Math.max(13, textSize))}px`);
+  const cs = CODE_SIZES.find(([k]) => k === codeSize)?.[2] || 13;
+  root.style.setProperty("--code-size", `${cs}px`);
+  root.style.setProperty("--sky-opacity", skyOpacityFor(strength));
   for (const meta of document.querySelectorAll('meta[name="theme-color"]')) meta.content = isDark() ? "#0b0c11" : "#faf9f6";
   if (skyScene && token) syncSky(skyScene);
 }
 
 function followMac(data) {
-  if (!data.theme) return;
-  const next = { theme: data.theme, background: data.background, motion: Boolean(data.reduceMotion) };
+  if (!data.theme && typeof data.steerMidTurn !== "boolean") return;
+  const next = {
+    theme: data.theme || macLook.theme || "system",
+    background: data.background || macLook.background || "constellation",
+    strength: data.backgroundStrength || macLook.strength || "normal",
+    accent: data.accent || macLook.accent || "default",
+    motion: data.theme ? Boolean(data.reduceMotion) : Boolean(macLook.motion),
+    steerMidTurn: typeof data.steerMidTurn === "boolean" ? data.steerMidTurn : Boolean(macLook.steerMidTurn),
+  };
   if (JSON.stringify(next) === JSON.stringify(macLook)) return;
   macLook = next;
   store("leo-look-mac", next);
   applyLook();
 }
 
-function setLook(key, value) {
-  myLook = key ? { ...myLook, [key]: value } : {};
+function setLook(patch) {
+  myLook = patch ? { ...myLook, ...patch } : {};
   store("leo-look", myLook);
   applyLook();
-  paintSettings();
+}
+
+function setChat(patch) {
+  myChat = patch ? { ...myChat, ...patch } : {};
+  store("leo-chat", myChat);
+}
+
+function setRows(patch) {
+  myRows = patch ? { ...myRows, ...patch } : {};
+  store("leo-rows", myRows);
+}
+
+function savedBytes() {
+  let bytes = 0;
+  for (const key of ["leo-look", "leo-chat", "leo-rows"]) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw) bytes += new TextEncoder().encode(raw).length;
+    } catch {}
+  }
+  return bytes;
+}
+
+function formatSavedSize(bytes) {
+  if (bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function formatClock(unixSecs) {
+  const d = new Date(unixSecs * 1000);
+  const h = d.getHours();
+  const m = String(d.getMinutes()).padStart(2, "0");
+  if (look().clock === "24") return `${String(h).padStart(2, "0")}:${m}`;
+  const hr = h % 12 || 12;
+  return `${hr}:${m} ${h < 12 ? "AM" : "PM"}`;
 }
 
 function isStandalone() {
@@ -903,6 +1036,7 @@ async function syncSky(scene) {
   currentSky = key;
   if (chosen === "none") {
     skyEl.hidden = true;
+    skyEl.removeAttribute("src");
     return;
   }
   try {
@@ -1229,6 +1363,38 @@ function clearAllPendingFiles(key) {
   pendingFiles.delete(key);
 }
 
+async function shrinkImage(file) {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const longest = Math.max(bitmap.width, bitmap.height);
+    if (longest <= 2000 && file.size <= MAX_FILE_BYTES) {
+      bitmap.close?.();
+      return file;
+    }
+    const scale = longest > 2000 ? 2000 / longest : 1;
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      bitmap.close?.();
+      return file;
+    }
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close?.();
+    const outType = file.type === "image/png" && file.size <= MAX_FILE_BYTES ? "image/png" : "image/jpeg";
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, outType, 0.86));
+    if (!blob || (blob.size >= file.size && longest <= 2000)) return file;
+    const base = (file.name || "photo").replace(/\.[^.]+$/, "");
+    const ext = outType === "image/png" ? "png" : "jpg";
+    return new File([blob], `${base}.${ext}`, { type: outType });
+  } catch {
+    return file;
+  }
+}
+
 async function uploadSelectedFiles(files) {
   const key = draftKey();
   if (!key || !files.length) return;
@@ -1252,15 +1418,6 @@ async function uploadSelectedFiles(files) {
       note(`${file.name || "That file"} is empty.`, "error");
       continue;
     }
-    if (file.size > MAX_FILE_BYTES) {
-      note(`${file.name || "That file"} is over 5 MB.`, "error");
-      continue;
-    }
-    if (totalBytes + file.size > MAX_TOTAL_BYTES) {
-      note("Attachments cannot exceed 10 MB per message.", "error");
-      continue;
-    }
-    totalBytes += file.size;
     const localId = Date.now().toString(36) + Math.random().toString(36).slice(2);
     const entry = {
       localId,
@@ -1271,9 +1428,44 @@ async function uploadSelectedFiles(files) {
       id: "",
       uploading: true,
     };
-    list.push(entry);
-    pendingFiles.set(key, list);
+    const currentList = pendingFiles.get(key) || [];
+    currentList.push(entry);
+    pendingFiles.set(key, currentList);
     updateComposerControls(true);
+    let payload = file;
+    if (isImage && chatPrefs().shrinkPhotos && file.type !== "image/gif") {
+      payload = await shrinkImage(file);
+    }
+    if (!(pendingFiles.get(key) || []).some((f) => f.localId === localId)) {
+      continue;
+    }
+    if (payload.size === 0) {
+      removePendingFile(key, localId);
+      updateComposerControls(false);
+      note(`${file.name || "That file"} is empty.`, "error");
+      continue;
+    }
+    if (payload.size > MAX_FILE_BYTES) {
+      removePendingFile(key, localId);
+      updateComposerControls(false);
+      note(`${file.name || "That file"} is over 5 MB.`, "error");
+      continue;
+    }
+    if (totalBytes + payload.size > MAX_TOTAL_BYTES) {
+      removePendingFile(key, localId);
+      updateComposerControls(false);
+      note("Attachments cannot exceed 10 MB per message.", "error");
+      continue;
+    }
+    totalBytes += payload.size;
+    if (payload !== file) {
+      const oldPreview = entry.previewUrl;
+      entry.name = payload.name || entry.name;
+      entry.size = payload.size;
+      if (isImage) entry.previewUrl = URL.createObjectURL(payload);
+      if (oldPreview) URL.revokeObjectURL(oldPreview);
+      updateComposerControls(false);
+    }
     try {
       const headers = {
         "X-File-Name": encodeURIComponent(entry.name),
@@ -1282,7 +1474,7 @@ async function uploadSelectedFiles(files) {
       const response = await authed("/api/attachments", {
         method: "POST",
         headers,
-        body: file,
+        body: payload,
         signal: AbortSignal.timeout(30000),
       });
       if (response.status === 401) return signedOut();
@@ -1293,8 +1485,9 @@ async function uploadSelectedFiles(files) {
       entry.image = Boolean(saved.image);
       entry.uploading = false;
     } catch (error) {
-      totalBytes -= file.size;
+      totalBytes -= payload.size;
       removePendingFile(key, localId);
+      updateComposerControls(false);
       if (error === 413) note(`${entry.name} is over 5 MB.`, "error");
       else if (error === 403) note(WALLED_FILE, "error");
       else if (error === 400) note(`${entry.name} is not a supported file type.`, "error");
@@ -1337,6 +1530,32 @@ function closePicker(returnFocus) {
     target.focus({ preventScroll: true });
   }
   lastFocusedBeforeSheet = null;
+}
+
+function openInfoSheet(contentNodes, label) {
+  lastFocusedBeforeSheet = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  infoSheetOpen = true;
+  infoSheetEl.setAttribute("aria-label", label || "Details");
+  infoBody.replaceChildren(...contentNodes);
+  infoBackdrop.classList.add("is-open");
+  infoBackdrop.setAttribute("aria-hidden", "false");
+  infoSheetEl.classList.add("is-open");
+  infoSheetEl.setAttribute("aria-hidden", "false");
+  setBackgroundInert(true);
+  requestAnimationFrame(() => focusInsideSheet(infoSheetEl));
+}
+
+function closeInfoSheet(returnFocus = true) {
+  if (!infoSheetOpen) return;
+  infoSheetOpen = false;
+  infoBackdrop.classList.remove("is-open");
+  infoBackdrop.setAttribute("aria-hidden", "true");
+  infoSheetEl.classList.remove("is-open");
+  infoSheetEl.setAttribute("aria-hidden", "true");
+  if (!pickerOpen && !projectSheetOpen) setBackgroundInert(false);
+  if (returnFocus && lastFocusedBeforeSheet?.isConnected) {
+    lastFocusedBeforeSheet.focus({ preventScroll: true });
+  }
 }
 
 function closeProjectSheet(returnFocus = true) {
@@ -1439,6 +1658,8 @@ function bindSheetDrag(sheetEl, backdropEl, closeFn) {
 
 bindSheetDrag(pickerEl, pickerBackdrop, () => closePicker(true));
 bindSheetDrag(projectSheet, projectBackdrop, () => closeProjectSheet(true));
+bindSheetDrag(infoSheetEl, infoBackdrop, () => closeInfoSheet(true));
+infoBackdrop.addEventListener("click", () => closeInfoSheet(true));
 
 async function openPicker() {
   if (current && activeThread?.busy) return;
@@ -1811,9 +2032,10 @@ function markdown(text) {
   return root;
 }
 
-function note(text, tone, retry) {
+function note(text, tone, retry, actionLabel) {
   clearTimeout(noteClearTimer);
   noteRetry.hidden = !retry;
+  noteRetry.textContent = actionLabel || "Retry";
   noteRetry.onclick = retry || null;
   if (text) {
     noteText.textContent = text;
@@ -1855,10 +2077,13 @@ async function api(path, body, method) {
 
 async function act(thread, action, body, key, refused) {
   if (sending.has(key)) return false;
+  const resetView = Boolean(current && thread === current);
   sending.add(key);
   updateComposerControls(false);
-  shown = current;
-  rev = "";
+  if (resetView) {
+    shown = current;
+    rev = "";
+  }
   let done = true;
   try {
     await api(`/api/threads/${thread}/${action}`, body);
@@ -1873,8 +2098,10 @@ async function act(thread, action, body, key, refused) {
   sending.delete(key);
   built.delete(key);
   updateComposerControls(false);
-  shown = current;
-  rev = "";
+  if (resetView && current === thread) {
+    shown = current;
+    rev = "";
+  }
   poll();
   return done;
 }
@@ -1896,10 +2123,159 @@ function sectionLabel(text, opts) {
   return wrap;
 }
 
+function sortThreadsList(list) {
+  const mode = rowPrefs().sort;
+  const copy = [...list];
+  if (mode === "newest") return copy;
+  if (mode === "az") {
+    return copy.sort((a, b) => (a.title || "").localeCompare(b.title || "", undefined, { sensitivity: "base" }));
+  }
+  if (mode === "status") {
+    const rank = { needs: 0, working: 1, failed: 2, finished: 3, idle: 4 };
+    return copy.sort((a, b) => {
+      const d = (rank[a.group] ?? 4) - (rank[b.group] ?? 4);
+      return d || (b.lastActive || 0) - (a.lastActive || 0);
+    });
+  }
+  return copy.sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
+}
+
+function rowBits(thread) {
+  const prefs = rowPrefs();
+  const bits = [];
+  if (prefs.branch && thread.branch) {
+    const b = el("span");
+    b.append(icon("branch"), el("span", "", thread.branch));
+    bits.push(b);
+  }
+  if (prefs.plan && thread.stepsTotal) {
+    bits.push(el("span", "", `${thread.stepsDone || 0} of ${thread.stepsTotal}`));
+  }
+  if (!bits.length) return null;
+  const wrap = el("span", "row-bits");
+  wrap.append(...bits);
+  return wrap;
+}
+
+function runSwipeAction(thread, mode) {
+  if (mode === "stop") {
+    if (thread.status !== "Running" && thread.status !== "WaitingApproval") {
+      note("That thread is not running.");
+      noteClearTimer = setTimeout(() => note(""), 1800);
+      return;
+    }
+    act(thread.id, "stop", {}, "stop" + thread.id, {});
+    note("Stopping agent…");
+    noteClearTimer = setTimeout(() => note(""), 2000);
+    return;
+  }
+  if (mode === "archive") {
+    authed(`/api/threads/${encodeURIComponent(thread.id)}/archive`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    }).then((res) => {
+      if (res.status === 401) return signedOut();
+      if (!res.ok) return note("Could not archive that thread.", "error");
+      note("Archived thread", "good", async () => {
+        note("");
+        try {
+          const back = await authed(`/api/threads/${encodeURIComponent(thread.id)}/unarchive`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          });
+          if (back.status === 401) return signedOut();
+          if (!back.ok) return note("Could not undo archiving that thread.", "error");
+          poll();
+        } catch {
+          note("Could not undo archiving that thread.", "error");
+        }
+      }, "Undo");
+      noteClearTimer = setTimeout(() => note(""), 5000);
+      poll();
+    }).catch(() => note("Could not archive that thread.", "error"));
+  }
+}
+
+function attachSwipe(node, thread) {
+  const mode = rowPrefs().swipe;
+  if (mode === "off" || thread.archived || thread.closed) return node;
+  if (mode === "archive" && (thread.parent || thread.captain)) return node;
+  if (mode === "stop" && thread.status !== "Running" && thread.status !== "WaitingApproval") return node;
+  const wrap = el("div", "swipe-wrap");
+  const action = el("div", mode === "stop" ? "swipe-action is-stop" : "swipe-action", mode === "stop" ? "Stop" : "Archive");
+  action.setAttribute("aria-hidden", "true");
+  wrap.append(action, node);
+  let startX = 0;
+  let startY = 0;
+  let dragging = false;
+  let locked = false;
+  let dx = 0;
+  let swiped = false;
+  const stopDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    wrap.classList.remove("is-swiping");
+    const cancelled = e.type === "pointercancel";
+    if (locked) swiped = true;
+    if (!cancelled && dx <= -76) {
+      node.style.transform = reducedMotion() ? "" : "translateX(-100%)";
+      setTimeout(() => {
+        node.style.transform = "";
+        runSwipeAction(thread, mode);
+      }, reducedMotion() ? 0 : 140);
+    } else {
+      node.style.transform = "";
+    }
+    dx = 0;
+    locked = false;
+  };
+  node.addEventListener("pointerdown", (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    startX = e.clientX;
+    startY = e.clientY;
+    dx = 0;
+    dragging = true;
+    locked = false;
+    swiped = false;
+  });
+  node.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const mx = e.clientX - startX;
+    const my = e.clientY - startY;
+    if (!locked) {
+      if (Math.abs(mx) < 8 && Math.abs(my) < 8) return;
+      if (Math.abs(my) > Math.abs(mx) || mx > 0) {
+        dragging = false;
+        return;
+      }
+      locked = true;
+      wrap.classList.add("is-swiping");
+      node.setPointerCapture?.(e.pointerId);
+    }
+    dx = Math.max(-140, Math.min(0, mx));
+    node.style.transform = `translateX(${dx}px)`;
+  });
+  node.addEventListener("pointerup", stopDrag);
+  node.addEventListener("pointercancel", stopDrag);
+  node.addEventListener("click", (e) => {
+    if (swiped) {
+      swiped = false;
+      if (e.detail !== 0) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    }
+  }, true);
+  return wrap;
+}
+
 function agentRow(thread, depth, name, meta, status, opts) {
   const cls = ["row"];
   if (depth > 0) cls.push("depth" + Math.min(depth, 2));
   if (opts?.muted) cls.push("is-muted");
+  if (rowPrefs().height === "same") cls.push("is-same");
   const node = button("", cls.join(" "), () => go("t=" + thread.id));
   node.dataset.status = status;
   if (opts?.group) node.dataset.group = opts.group;
@@ -1908,12 +2284,14 @@ function agentRow(thread, depth, name, meta, status, opts) {
   const metaLine = meta.filter(Boolean).join(" · ");
   if (metaLine) label.append(el("span", "meta meta-clip", metaLine));
   if (opts?.activity) label.append(el("span", "activity-line", opts.activity));
+  const bits = opts?.showBits ? rowBits(thread) : null;
+  if (bits) label.append(bits);
   node.append(mark(thread, status, opts?.group), label);
   const trailing = el("span", "row-trailing");
   if (opts?.trailing) trailing.append(el("span", "row-status", opts.trailing));
   trailing.append(icon("chevron", "row-chevron"));
   node.append(trailing);
-  return node;
+  return opts?.swipeable ? attachSwipe(node, thread) : node;
 }
 
 function captainStatus(lead, threads) {
@@ -1940,6 +2318,7 @@ function showHome(data) {
   syncAgentsDot(data.threads);
   if (data.background) syncSky(data.background);
   subtitle(summary(data.threads));
+  const prefs = rowPrefs();
   draw(data, () => {
     const { threads, projects } = data;
     const ids = new Set(threads.map((t) => t.id));
@@ -1947,7 +2326,14 @@ function showHome(data) {
     const names = new Map(projects.map((p) => [p.id, p.name]));
     const under = (id, depth) => threads.filter((t) => leadOf(t) === id).flatMap((t) => [[t, depth], ...under(t.id, depth + 1)]);
     const worker = ([t, depth], where) =>
-      agentRow(t, depth, t.title, [where && names.get(t.project), t.provider, t.statusLabel || STATUS_LABELS[t.status]], t.status);
+      agentRow(
+        t,
+        depth,
+        t.title,
+        [where && names.get(t.project), prefs.model && (t.modelLabel || t.provider), t.statusLabel || STATUS_LABELS[t.status]],
+        t.status,
+        { showBits: true, swipeable: true },
+      );
 
     const captains = el("section", "block");
     captains.append(sectionLabel("Captains"));
@@ -1979,7 +2365,7 @@ function showHome(data) {
       const card = el("div", "group");
       card.dataset.project = project.id;
       const head = el("div", "project");
-      const roots = threads.filter((t) => !t.captain && t.project === project.id && !leadOf(t));
+      const roots = sortThreadsList(threads.filter((t) => !t.captain && t.project === project.id && !leadOf(t)));
       const start = button("", "project-add", () => go("new=" + project.id));
       start.setAttribute("aria-label", "New thread in " + project.name);
       start.append(shape("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }));
@@ -2025,8 +2411,9 @@ function showAgents(data) {
       section.append(sectionLabel(def.heading, { group: def.key, iconName: def.icon, count: rows.length }));
       const card = el("div", "group");
       for (const t of rows) {
-        const meta = [names.get(t.project), t.provider];
-        if (t.stepsTotal) meta.push(`${t.stepsDone || 0}/${t.stepsTotal} steps`);
+        const prefs = rowPrefs();
+        const meta = [names.get(t.project), prefs.model && (t.modelLabel || t.provider)];
+        if (t.stepsTotal && !prefs.plan) meta.push(`${t.stepsDone || 0}/${t.stepsTotal} steps`);
         if (t.queueCount) meta.push(`${t.queueCount} queued`);
         if (t.contextPercent) meta.push(`${t.contextPercent}% context`);
         card.append(
@@ -2035,6 +2422,8 @@ function showAgents(data) {
             muted: def.muted,
             activity: t.activity || "",
             trailing: t.statusLabel || STATUS_LABELS[t.status] || "",
+            showBits: true,
+            swipeable: true,
           }),
         );
       }
@@ -2221,8 +2610,11 @@ function usageResetCopy(win, now) {
   const used = Math.max(0, Math.round(100 - rem));
   const resetAt = typeof win.resetsAt === "number" ? win.resetsAt : null;
   if (resetAt === null) return "";
-  const dur = formatDuration(resetAt - now);
-  return dur === "soon" ? "Resets soon" : used > 0 ? `+${used}% in ${dur}` : `Resets in ${dur}`;
+  const left = resetAt - now;
+  const dur = formatDuration(left);
+  if (dur === "soon") return "Resets soon";
+  if (left > 0 && left < 86400) return used > 0 ? `+${used}% in ${dur} (${formatClock(resetAt)})` : `Resets ${formatClock(resetAt)}`;
+  return used > 0 ? `+${used}% in ${dur}` : `Resets in ${dur}`;
 }
 
 function showUsage(data) {
@@ -2333,32 +2725,444 @@ function showUsage(data) {
   }
 }
 
-function settingsScreens() {
-  const groups = settingsData.groups.map((group) => ({ label: group.label, screens: [...group.screens] }));
-  const mine = look();
-  const forced = Boolean(motionMedia?.matches);
-  const appearance = {
-    id: "appearance",
-    title: "Appearance",
-    summary: THEMES.find(([value]) => value === mine.theme)?.[1] || "Auto",
-    footer: "Changes this phone only. Your Mac stays as it is.",
-    rows: [
-      { local: "theme", label: "Theme", value: mine.theme, options: THEMES },
-      { local: "accent", label: "Accent color", value: mine.accent, options: ACCENTS, swatches: true },
-      { local: "background", label: "Background", value: mine.background, options: SCENES },
-      { local: "motion", label: "Reduce motion", note: forced ? "Set by this phone's settings" : "", value: forced || mine.motion, fixed: forced },
-      { local: "", action: "reset", label: "Match my Mac", note: Object.keys(myLook).length ? "" : "Following your Mac", fixed: !Object.keys(myLook).length },
-    ],
+const SKY_SCALE = 1.5;
+const SKY_BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+function skyHash(x, y) {
+  let n = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263);
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+}
+
+function skyNoise(x, y) {
+  const i = Math.floor(x), j = Math.floor(y), f = x - i, g = y - j;
+  const u = f * f * (3 - 2 * f), v = g * g * (3 - 2 * g);
+  return skyHash(i, j) * (1 - u) * (1 - v)
+    + skyHash(i + 1, j) * u * (1 - v)
+    + skyHash(i, j + 1) * (1 - u) * v
+    + skyHash(i + 1, j + 1) * u * v;
+}
+
+function skyFbm(x, y) {
+  return skyNoise(x, y) * 0.55 + skyNoise(x * 2.1, y * 2.1) * 0.3 + skyNoise(x * 4.3, y * 4.3) * 0.15;
+}
+
+function skyClamp(v) {
+  return Math.max(0, Math.min(1, v));
+}
+
+function skyCanvasOf(W, H) {
+  const a = new Float32Array(W * H);
+  const set = (x, y, v) => {
+    x = Math.round(x);
+    y = Math.round(y);
+    if (x >= 0 && y >= 0 && x < W && y < H) a[y * W + x] = Math.max(a[y * W + x], skyClamp(v));
   };
-  const second = groups.find((group) => !group.label);
-  second.screens.unshift(appearance);
-  return groups;
+  const c = {
+    W, H, a, set,
+    dot: (x, y, v) => set(x * SKY_SCALE, y * SKY_SCALE, v),
+    star(x, y, s) {
+      x = Math.round(x * SKY_SCALE);
+      y = Math.round(y * SKY_SCALE);
+      s = Math.round(s * SKY_SCALE);
+      for (const [i, j] of [[0, 0], [1, 0], [0, 1], [1, 1]]) set(x + i, y + j, 1);
+      for (let k = 1; k <= s; k++) {
+        for (const [i, j] of [[k, 0], [-k, 0], [0, k], [0, -k]]) set(x + i, y + j, 1 - k / (s + 1));
+      }
+    },
+    stars(w, h, seed, keep) {
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          if (skyHash(x + seed, y + seed * 3) > 0.995 && keep(x, y)) c.dot(x, y, 0.18 + 0.55 * skyHash(y, x) * (y / h));
+        }
+      }
+    },
+    dither(value) {
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const v = value(x / SKY_SCALE, y / SKY_SCALE);
+          if (v > (SKY_BAYER[(y & 3) * 4 + (x & 3)] + 0.5) / 16) set(x, y, v > 0.8 ? 0.88 : v > 0.45 ? 0.6 : 0.4);
+        }
+      }
+    },
+  };
+  return c;
+}
+
+const SKY_SCENES = {
+  constellation(c, w, h) {
+    const P = [[0.8, 0.88, 4], [0.77, 0.62, 2], [0.67, 0.46, 3], [0.72, 0.22, 2], [0.87, 0.06, 1], [0.96, 0.18, 2], [0.34, 0.4, 3], [0.34, 0.7, 2], [0.02, 0.68, 3]];
+    const L = [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [2, 6], [6, 8], [8, 7], [7, 0], [6, 7]];
+    const left = w * 0.05, bw = Math.min(w * 0.52, 156), top = h * 0.57, bh = h * 0.27;
+    const at = (i) => [left + P[i][0] * bw, top + P[i][1] * bh];
+    c.dither((x, y) => skyClamp((skyFbm(x / 17, y / 17) - 0.34) * 1.5) * Math.exp(-(((y - (h * 0.8 - (x - w * 0.4) * 0.28)) / (h * 0.11)) ** 2)) * 0.75);
+    c.stars(w, h, 7, () => true);
+    for (const [a, b] of L) {
+      const [x1, y1] = at(a), [x2, y2] = at(b), n = Math.hypot(x2 - x1, y2 - y1);
+      for (let k = 4; k < n - 3; k += 2.5) c.dot(x1 + (x2 - x1) * k / n, y1 + (y2 - y1) * k / n, 0.6);
+    }
+    P.forEach((s, i) => c.star(...at(i), s[2]));
+  },
+  galaxy(c, w, h) {
+    const cx = w * 0.37, cy = h * 0.72, R = Math.min(w * 0.21, 64), s = Math.sin(-0.32), o = Math.cos(-0.32);
+    c.dither((x, y) => {
+      const dx = x - cx, dy = y - cy, u = dx * o - dy * s, v = (dx * s + dy * o) * 2.1;
+      const r = Math.hypot(u, v);
+      const arm = Math.pow(skyClamp(0.5 + 0.5 * Math.cos(2 * Math.atan2(v, u) - 7.5 * Math.log(r + 7))), 3.5);
+      return skyClamp(Math.exp(-r / R) * (0.07 + 1.5 * arm * skyClamp(r / 9)) * (0.45 + 1.1 * skyFbm(x / 4, y / 4)) + 0.95 * Math.exp(-r * r / 34));
+    });
+    c.stars(w, h, 4, () => true);
+    c.star(w * 0.09, h * 0.62, 2);
+    c.star(w * 0.62, h * 0.84, 1);
+  },
+  moonrise(c, w, h) {
+    const cx = w * 0.36, cy = h * 0.66, R = Math.min(w * 0.1, 28), hz = h * 0.755;
+    c.dither((x, y) => {
+      if (y < hz) {
+        const d = Math.hypot(x - cx, y - cy);
+        if (d < R) {
+          const lit = skyClamp(1.05 - Math.hypot(x - cx + R * 0.35, y - cy + R * 0.35) / (R * 2.6));
+          return skyClamp(lit - 0.5 * skyClamp((skyFbm(x / 4.5, y / 4.5) - 0.56) * 3));
+        }
+        return 0.42 * Math.exp(-(d - R) / 9);
+      }
+      if (y - hz < 1) return 0.5;
+      const depth = (y - hz) / (h - hz);
+      const near = skyClamp(1 - Math.abs(x - cx) / (R * (0.7 + depth * 1.9)));
+      const wave = skyNoise(x / (4 + depth * 9), y / 1.3);
+      return skyClamp((wave - 0.46) * 3) * near * (1 - depth * 0.45) + skyClamp((skyNoise(x / 11, y / 1.6) - 0.62) * 1.4) * 0.3;
+    });
+    c.stars(w, hz - 4, 2, (x, y) => Math.hypot(x - cx, y - cy) > R + 6);
+  },
+  bamboo(c, w, h) {
+    c.dither((x, y) => skyClamp((skyFbm(x / 22, y / 9) - 0.3) * 1.3) * skyClamp((y - h * 0.78) / (h * 0.22)) * 0.5);
+    const stalks = [[0.035, 3.6, 0.5, 0], [0.09, 1.8, 0.26, 0.03], [0.15, 2.8, 0.4, -0.02], [0.23, 1.2, 0.18, 0.015], [0.77, 1.2, 0.18, -0.015], [0.84, 3.2, 0.46, 0.025], [0.9, 1.8, 0.26, -0.025], [0.965, 4, 0.54, 0]];
+    const blade = (x, y, dx, dy, len, ink) => {
+      const m = Math.hypot(dx, dy);
+      for (let t = 0; t < len; t += 0.45) {
+        const f = t / len, half = Math.pow(Math.sin(Math.PI * Math.min(1, f * 0.92 + 0.05)), 1.4) * 1.05;
+        const px = x + dx / m * t, py = y + dy / m * t + f * f * len * 0.22;
+        for (let d = -half; d <= half; d += 0.5) c.dot(px - dy / m * d, py + dx / m * d, ink * (d < 0 ? 1.15 : 0.8));
+      }
+    };
+    stalks.forEach(([px, wide, ink, lean], n) => {
+      const base = w * px, joint = 19 + skyHash(n, 3) * 9, top = h * (0.01 + skyHash(n, 7) * 0.14);
+      const at = (y) => base + lean * (h - y);
+      for (let y = top; y < h; y += 1 / SKY_SCALE) {
+        const gap = ((h - y) + skyHash(n, 1) * joint) % joint;
+        if (gap < 0.9) continue;
+        const node = gap < 1.9, half = wide / 2 + (node ? 0.5 : 0);
+        for (let d = -half; d <= half; d += 1 / SKY_SCALE) c.dot(at(y) + d, y, node ? ink + 0.22 : ink * (d < -half * 0.3 ? 1.15 : d > half * 0.4 ? 0.6 : 0.9));
+      }
+      for (let y = top + joint * 0.3, k = 0; y < h * 0.55; y += joint * 0.85, k++) {
+        const side = (k + n) % 2 ? 1 : -1, sx = at(y), reach = 5 + skyHash(n, k) * 5;
+        const tx = sx + side * reach, ty = y - reach * 0.45;
+        for (let t = 0; t <= 1; t += 0.06) c.dot(sx + (tx - sx) * t, y + (ty - y) * t, ink * 0.9);
+        [[1, 0.15], [0.85, 0.75], [0.35, 1], [1, -0.3]].slice(0, 3 + (skyHash(k, n) > 0.5 ? 1 : 0)).forEach(([dx, dy], i) => {
+          blade(tx, ty, side * dx, dy, 8 + skyHash(n + i, k) * 7, ink * 1.05);
+        });
+      }
+    });
+    c.stars(w, h * 0.9, 11, (x) => x > w * 0.3 && x < w * 0.7);
+  },
+  temple(c, w, h) {
+    const ground = h * 0.86, cx = w * 0.8, unit = Math.min(w * 0.0042, h * 0.0058);
+    const ridge = (x, base, amp, seed) => base - skyFbm(x / 34 + seed, seed) * amp;
+    c.dither((x, y) => {
+      const far = ridge(x, h * 0.82, h * 0.3, 3), near = ridge(x, h * 0.93, h * 0.16, 9);
+      if (y > near) return 0.2 + 0.12 * skyClamp((y - near) / 20);
+      if (y > far) return 0.12;
+      return 0;
+    });
+    for (let x = 0; x < w; x += 1 / SKY_SCALE) {
+      c.dot(x, ridge(x, h * 0.82, h * 0.3, 3), 0.3);
+      c.dot(x, ridge(x, h * 0.93, h * 0.16, 9), 0.42);
+    }
+    const box = (x0, y0, x1, y1, v) => {
+      for (let y = y0; y < y1; y += 1 / SKY_SCALE) for (let x = x0; x < x1; x += 1 / SKY_SCALE) c.dot(x, y, v);
+    };
+    const roof = (y, half, rise) => {
+      for (let x = -half; x <= half; x += 1 / SKY_SCALE) {
+        const t = Math.abs(x) / half;
+        const lip = y - Math.pow(t, 4) * rise * 0.8;
+        const topy = y - rise * (1 - Math.pow(t, 0.55)) - Math.pow(t, 4) * rise * 0.8;
+        for (let q = topy; q <= lip; q += 1 / SKY_SCALE) c.dot(cx + x, q, 0.5);
+        c.dot(cx + x, lip, 0.95);
+        c.dot(cx + x, topy, 0.75);
+      }
+    };
+    let y = ground;
+    box(cx - 30 * unit, y - 5 * unit, cx + 30 * unit, y, 0.42);
+    y -= 5 * unit;
+    [[19, 34, 19], [15, 28, 15], [12, 23, 13], [9, 18, 11]].forEach(([half, eave, tall], i) => {
+      box(cx - half * unit, y - tall * unit, cx + half * unit, y, 0.3);
+      for (const s of [-0.55, 0, 0.55]) {
+        box(cx + s * half * unit - 1.3 * unit, y - tall * unit * 0.62, cx + s * half * unit + 1.3 * unit, y - tall * unit * 0.2, i === 0 && s === 0 ? 1 : 0.82);
+      }
+      y -= tall * unit;
+      roof(y, eave * unit, 8 * unit);
+      y -= 7 * unit;
+    });
+    box(cx - 0.6, y - 20 * unit, cx + 0.6, y, 0.85);
+    for (let k = 0; k < 4; k++) box(cx - (4 - k) * unit, y - (4 + k * 4) * unit, cx + (4 - k) * unit, y - (3 + k * 4) * unit, 0.8);
+    const gx = w * 0.17, g = unit * 1.15;
+    box(gx - 13 * g, ground - 30 * g, gx - 10 * g, ground, 0.55);
+    box(gx + 10 * g, ground - 30 * g, gx + 13 * g, ground, 0.55);
+    box(gx - 16 * g, ground - 24 * g, gx + 16 * g, ground - 21.5 * g, 0.55);
+    for (let x = -20 * g; x <= 20 * g; x += 1 / SKY_SCALE) {
+      const lift = Math.pow(Math.abs(x) / (20 * g), 3) * 4 * g;
+      for (let q = 0; q < 3 * g; q += 1 / SKY_SCALE) c.dot(gx + x, ground - 33 * g - lift + q, q < 1 ? 0.95 : 0.55);
+    }
+    const mx = w * 0.55, my = h * 0.22, R = Math.min(w * 0.045, h * 0.075);
+    c.dither((x, y) => {
+      const d = Math.hypot(x - mx, y - my);
+      return d < R ? skyClamp(0.95 - Math.hypot(x - mx + R * 0.4, y - my + R * 0.4) / (R * 4)) : 0.3 * Math.exp(-(d - R) / 6) * (d < R * 3 ? 1 : 0);
+    });
+    c.stars(w, h * 0.6, 5, (x, y) => Math.hypot(x - mx, y - my) > R + 5 && Math.abs(x - cx) > 36 * unit);
+  },
+};
+
+function drawSkyThumb(canvas, scene, w, h, strength) {
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  if (!ctx || !SKY_SCENES[scene]) return;
+  const c = skyCanvasOf(w, h);
+  SKY_SCENES[scene](c, w / SKY_SCALE, h / SKY_SCALE);
+  const img = ctx.createImageData(w, h);
+  const ink = isDark() ? [176, 192, 228] : [79, 63, 27];
+  for (let i = 0; i < c.a.length; i++) {
+    const o = i * 4;
+    img.data[o] = ink[0];
+    img.data[o + 1] = ink[1];
+    img.data[o + 2] = ink[2];
+    img.data[o + 3] = Math.round(c.a[i] * 255 * strength);
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+function sIcon(name, cls) {
+  return icon(name, cls || "s-ico");
+}
+
+function sHeading(text) {
+  return el("div", "s-heading", text);
+}
+
+function sFoot(text) {
+  return el("p", "s-foot", text);
+}
+
+function sChevron() {
+  return icon("chevron", "s-chev");
+}
+
+function sLabel(title, noteText) {
+  const wrap = el("span", "s-lbl");
+  wrap.append(el("b", "", title));
+  if (noteText) wrap.append(el("small", "", noteText));
+  return wrap;
+}
+
+function sNavRow(iconName, title, valueText, onClick, noteText) {
+  const row = button("", "s-row", onClick);
+  if (iconName) row.append(sIcon(iconName));
+  row.append(sLabel(title, noteText));
+  if (valueText !== undefined && valueText !== "") row.append(el("span", "s-val", valueText));
+  row.append(sChevron());
+  return row;
+}
+
+function sToggleRow(title, noteText, checked, onChange, opts) {
+  const row = button("", "s-row", () => {
+    const next = row.getAttribute("aria-checked") !== "true";
+    row.setAttribute("aria-checked", String(next));
+    onChange(next);
+  });
+  row.setAttribute("role", "switch");
+  row.setAttribute("aria-checked", String(Boolean(checked)));
+  row.setAttribute("aria-label", title);
+  if (opts?.disabled) row.disabled = true;
+  if (opts?.icon) row.append(sIcon(opts.icon));
+  row.append(sLabel(title, noteText));
+  const sw = el("span", "s-switch");
+  sw.append(el("i"));
+  row.append(sw);
+  return row;
+}
+
+function sSeg(options, currentValue, onChange) {
+  const at = Math.max(0, options.findIndex(([k]) => k === currentValue));
+  const group = el("div", "s-seg");
+  group.setAttribute("role", "radiogroup");
+  group.style.setProperty("--n", String(options.length));
+  group.style.setProperty("--at", String(at));
+  const pill = el("i");
+  group.append(pill);
+  const buttons = options.map(([val, label], i) => {
+    const b = button(label, "", () => {
+      buttons.forEach((other, idx) => other.setAttribute("aria-checked", String(idx === i)));
+      group.style.setProperty("--at", String(i));
+      onChange(val);
+    });
+    b.setAttribute("role", "radio");
+    b.setAttribute("aria-checked", String(i === at));
+    return b;
+  });
+  group.append(...buttons);
+  group.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const idx = buttons.indexOf(document.activeElement);
+    if (idx < 0) return;
+    e.preventDefault();
+    const next = buttons[(idx + (e.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length];
+    next.focus();
+    next.click();
+  });
+  return group;
+}
+
+function sStack(title, noteText, control, trailing) {
+  const wrap = el("div", "s-stack");
+  if (trailing) {
+    const head = el("div", "s-stack-head");
+    head.append(sLabel(title, noteText), trailing);
+    wrap.append(head, control);
+  } else {
+    wrap.append(sLabel(title, noteText), control);
+  }
+  return wrap;
+}
+
+function sCheckIcon() {
+  const tick = el("span", "s-tick");
+  tick.append(icon("check"));
+  return tick;
+}
+
+function miniPhone(cls) {
+  const box = el("div", "s-miniphone " + cls);
+  box.append(el("u"), el("s"), el("s"), el("em"));
+  return box;
+}
+
+function sFact(label, valueText, locked, noteText) {
+  const row = el("div", "s-row");
+  row.append(sLabel(label, noteText));
+  const val = el("span", "s-val");
+  val.append(el("span", "", valueText));
+  if (locked) val.append(icon("lock", "s-lock-ico"));
+  row.append(val);
+  return row;
+}
+
+function macScreenById(id) {
+  if (!settingsData?.groups) return null;
+  for (const group of settingsData.groups) {
+    for (const screen of group.screens) {
+      if (screen.id === id) return screen;
+    }
+  }
+  return null;
+}
+
+function settingsScreens() {
+  const mine = look();
+  const chat = chatPrefs();
+  const rows = rowPrefs();
+  const enabledCount = (settingsData?.providers || []).filter((pr) => pr.enabled).length;
+  const provSummary = enabledCount ? `${enabledCount} on` : macScreenById("providers")?.summary || "";
+  const pushSummary = notifyState() === "subscribed" ? "On" : notifyState() === "denied" ? "Blocked" : "Off";
+  const sortLabel = SORTS.find(([k]) => k === rows.sort)?.[1] || "Recent";
+  const version = settingsData?.version ? `v${settingsData.version}` : macScreenById("about")?.summary || "";
+
+  const macModel = macScreenById("defaults");
+  const macReading = macScreenById("reading");
+  const macPerms = macScreenById("permissions");
+  const macProjects = macScreenById("projects");
+  const macRows = macScreenById("rows");
+  const macStorage = macScreenById("storage");
+  const macNotify = macScreenById("notifications");
+  const macPhone = macScreenById("phone");
+  const macArchived = macScreenById("archived");
+
+  const phoneScreens = [
+    {
+      id: "appearance",
+      title: "Appearance",
+      summary: THEMES.find(([k]) => k === mine.theme)?.[1] || "Auto",
+      editable: true,
+      searchTerms: "Color scheme Auto Light Dark Themes Night sky Bamboo Temple Moonrise Galaxy Plain Accent color Background strength Text size Code size Wrap long lines Tool activity Times 12-hour 24-hour Reduce motion Match my Mac",
+      custom: true,
+    },
+    {
+      id: "chat",
+      title: "Chat",
+      summary: chat.run === "steer" ? "Steer" : "Queue",
+      editable: true,
+      searchTerms: "Queue Steer While an agent is working Hold send Open at your last message Shrink large photos 2000 px",
+      custom: true,
+    },
+    {
+      id: "phone-rows",
+      title: "Thread rows",
+      summary: sortLabel,
+      editable: true,
+      searchTerms: "Model Branch Plan progress Row height Fit each Same height Sort by Recent Newest A to Z Status Swipe left Archive Stop Off",
+      custom: true,
+    },
+    {
+      id: "phone-notifications",
+      title: "Notifications",
+      summary: pushSummary,
+      editable: true,
+      searchTerms: "Notifications alerts approval finished failed Home Screen push",
+      custom: true,
+    },
+  ];
+
+  const connections = [
+    {
+      id: "providers",
+      title: "Providers",
+      summary: provSummary,
+      editable: false,
+      searchTerms: "Providers Claude Codex Antigravity sign in priority",
+      custom: true,
+    },
+  ];
+  if (macPhone) connections.push(macPhone);
+
+  const onThisMac = [macModel, macReading, macPerms, macProjects, macRows, macStorage, macNotify].filter(Boolean);
+  const bottom = [];
+  if (macArchived) bottom.push(macArchived);
+  bottom.push({
+    id: "about",
+    title: "About",
+    summary: version,
+    editable: false,
+    searchTerms: "About Version Reset phone settings Saved on this phone Copy diagnostics Sign out Data and privacy Open source licenses",
+    custom: true,
+  });
+
+  const hidden = [
+    { id: "privacy", title: "Data and privacy", summary: "", editable: false, searchTerms: "Data privacy Tailscale transcripts logs", custom: true, hidden: true },
+    { id: "licenses", title: "Open source licenses", summary: "", editable: false, searchTerms: "Open source licenses crates Apache MIT", custom: true, hidden: true },
+  ];
+
+  return [
+    { label: "Connections", screens: connections },
+    { label: "This phone", screens: phoneScreens },
+    { label: "On this Mac", screens: onThisMac },
+    { label: "", screens: bottom },
+    { label: "", screens: hidden, hidden: true },
+  ];
 }
 
 const allScreens = () => (settingsData ? settingsScreens().flatMap((group) => group.screens) : []);
 const editable = (row) => Boolean(row.field || row.local !== undefined || row.action);
-const canChange = (screen) => screen.rows.some(editable);
-const settingsRow = (field) => allScreens().flatMap((screen) => screen.rows).find((row) => row.field === field);
+const canChange = (screen) => (screen.editable !== undefined ? screen.editable : (screen.rows || []).some(editable));
+const settingsRow = (field) => allScreens().flatMap((screen) => screen.rows || []).find((row) => row.field === field);
 
 const sameValue = (a, b) => (a && typeof a === "object"
   ? Object.keys({ ...a, ...b }).every((key) => a[key] === b?.[key])
@@ -2431,22 +3235,12 @@ function settingRow(first) {
   const text = settingLabel(row.label);
   const value = el("span", "setting-value");
   const current = () => (saving.has(row.field) ? saving.get(row.field) : row.value);
-  const change = (next) => (row.field ? saveSetting(row.field, next) : setLook(row.local, next));
+  const change = (next) => (row.field ? saveSetting(row.field, next) : setLook({ [row.local]: next }));
   const locked = () => Boolean(row.fixed || (row.field && offline));
   let node;
   let update = () => {};
 
-  if (row.screen) {
-    node = button("", "row setting", () => go("s=" + row.screen));
-    node.append(text.label, value);
-    if (row.lock) node.append(icon("lock", "setting-lock"));
-    node.append(chevron());
-    update = () => (value.textContent = row.value);
-  } else if (row.action === "reset") {
-    node = button("", "row setting", () => setLook(""));
-    node.append(text.label);
-    update = () => (node.disabled = locked());
-  } else if (row.action === "favorites" || row.field === "model") {
+  if (row.action === "favorites" || row.field === "model") {
     node = button("", "row setting", async () => {
       await openPicker();
       if (row.action === "favorites") {
@@ -2457,24 +3251,25 @@ function settingRow(first) {
     node.append(text.label, value, chevron());
     update = () => {
       const chosen = current();
-      value.textContent = row.action ? row.value : saving.has(row.field) ? `${labelForModel(chosen.provider, chosen.model)} · ${labelForEffort(chosen.provider, chosen.effort)}` : row.text;
-      node.disabled = offline;
+      value.textContent = row.action ? row.value : `${labelForModel(chosen.provider, chosen.model)} · ${labelForEffort(chosen.provider, chosen.effort)}`;
+      node.disabled = locked();
     };
   } else if (row.options) {
     node = el("div", "row setting stacked");
-    const group = el("div", row.swatches ? "swatches" : "segments");
-    group.setAttribute("role", "group");
-    const picks = row.options.map(([choice, name]) => {
-      const pick = button(row.swatches ? "" : name, row.swatches ? "swatch " + (choice || "default") : "segment", () => change(choice));
-      if (row.swatches) pick.setAttribute("aria-label", name);
-      group.append(pick);
-      return pick;
+    const list = el("div", "segments");
+    list.setAttribute("role", "group");
+    const picks = row.options.map(([option, label]) => {
+      const pick = button(label, "segment", () => {
+        change(option);
+        paintSettings();
+      });
+      list.append(pick);
+      return [option, pick];
     });
-    node.append(text.label, group);
+    node.append(text.label, list);
     update = () => {
-      group.setAttribute("aria-label", row.label);
-      picks.forEach((pick, at) => {
-        pick.setAttribute("aria-pressed", String(row.options[at][0] === current()));
+      picks.forEach(([option, pick]) => {
+        pick.setAttribute("aria-pressed", String(sameValue(option, current())));
         pick.disabled = locked();
       });
     };
@@ -2502,60 +3297,687 @@ function settingRow(first) {
   return { node, set };
 }
 
-function settingsList() {
+const SCREEN_ICONS = {
+  providers: "plug",
+  phone: "phone",
+  appearance: "palette",
+  chat: "chat",
+  "phone-rows": "rows",
+  "phone-notifications": "bell",
+  defaults: "sliders",
+  reading: "file",
+  permissions: "shield",
+  projects: "folder",
+  rows: "rows",
+  storage: "disk",
+  notifications: "bell",
+  archived: "archive",
+  about: "info",
+};
+
+function renderSettingsHome() {
   const needle = searching ? query.trim().toLowerCase() : "";
-  const found = [];
+  const blocks = [];
+  if (searching) blocks.push(searchField);
   for (const group of settingsScreens()) {
+    if (group.hidden) continue;
     const rows = [];
     for (const screen of group.screens) {
       if (editableOnly && !canChange(screen)) continue;
-      const hits = needle ? screen.rows.filter((row) => `${row.label} ${row.note || ""}`.toLowerCase().includes(needle)) : [];
-      if (needle && !hits.length && !screen.title.toLowerCase().includes(needle)) continue;
-      rows.push({
-        screen: screen.id,
-        label: screen.title,
-        note: needle ? hits.slice(0, 3).map((row) => row.label).join(", ") : canChange(screen) ? "" : "View on phone",
-        value: screen.summary,
-        lock: !canChange(screen),
-      });
+      const haystack = `${screen.title} ${screen.searchTerms || ""} ${(screen.rows || []).map((r) => `${r.label} ${r.note || ""}`).join(" ")}`.toLowerCase();
+      if (needle && !haystack.includes(needle)) continue;
+      const hitNote = needle && screen.rows
+        ? screen.rows.filter((r) => `${r.label} ${r.note || ""}`.toLowerCase().includes(needle)).slice(0, 3).map((r) => r.label).join(", ")
+        : "";
+      rows.push(sNavRow(SCREEN_ICONS[screen.id] || "info", screen.title, screen.summary, () => go("s=" + screen.id), hitNote));
     }
-    if (rows.length) found.push({ label: needle ? "" : group.label, rows, footer: "" });
+    if (!rows.length) continue;
+    const block = el("section", "s-block");
+    if (group.label && !needle) block.append(sHeading(group.label));
+    const card = el("div", "s-group");
+    card.append(...rows);
+    block.append(card);
+    blocks.push(block);
   }
-  return found;
+  if (blocks.length === (searching ? 1 : 0)) {
+    const clear = button("Clear", "", () => {
+      query = searchField.value = "";
+      editableOnly = false;
+      syncSearch();
+      paintSettings();
+    });
+    blocks.push(stateCard("No settings match", query ? `Nothing matches “${query}”.` : "Nothing to change here.", null, clear));
+  }
+  return blocks;
+}
+
+function renderAppearanceScreen() {
+  const mine = look();
+  const forced = Boolean(motionMedia?.matches);
+  const blocks = [];
+
+  const schemeBlock = el("section", "s-block");
+  schemeBlock.append(sHeading("Color scheme"));
+  const schemeGrid = el("div", "s-grid3");
+  schemeGrid.setAttribute("role", "radiogroup");
+  schemeGrid.setAttribute("aria-label", "Color scheme");
+  const schemeCards = [];
+  for (const [val, label] of THEMES) {
+    const card = button("", "s-pick", () => {
+      setLook({ theme: val });
+      schemeCards.forEach(([v, node]) => node.setAttribute("aria-checked", String(v === val)));
+      paintSettings();
+    });
+    card.setAttribute("role", "radio");
+    card.setAttribute("aria-checked", String(mine.theme === val));
+    if (val === "system") {
+      const split = el("div", "s-split");
+      split.append(miniPhone("m-light"), miniPhone("m-dark"));
+      card.append(split);
+    } else {
+      card.append(miniPhone(val === "light" ? "m-light" : "m-dark"));
+    }
+    card.append(el("span", "s-cap", label));
+    schemeCards.push([val, card]);
+    schemeGrid.append(card);
+  }
+  schemeBlock.append(schemeGrid);
+  blocks.push(schemeBlock);
+
+  const themeBlock = el("section", "s-block");
+  themeBlock.append(sHeading("Themes"));
+  const themeGrid = el("div", "s-grid2");
+  themeGrid.setAttribute("role", "radiogroup");
+  themeGrid.setAttribute("aria-label", "Themes");
+  const activePreset = currentPresetId();
+  const swatchButtons = [];
+  const themeCards = [];
+  for (const [id, label, scene, accId] of THEME_PRESETS) {
+    const card = button("", "s-pick s-scene", () => {
+      setLook({ background: scene, accent: accId });
+      themeCards.forEach(([tid, node]) => node.setAttribute("aria-checked", String(tid === id)));
+      swatchButtons.forEach(([aid, node]) => node.setAttribute("aria-checked", String(aid === accId)));
+    });
+    card.setAttribute("role", "radio");
+    card.setAttribute("aria-checked", String(activePreset === id));
+    if (scene === "none") {
+      card.append(el("span", "s-plain"));
+    } else {
+      const canvas = el("canvas");
+      drawSkyThumb(canvas, scene, 176, 110, 0.95);
+      card.append(canvas);
+    }
+    const cap = el("span", "s-cap");
+    const chip = el("i", "s-chip");
+    chip.style.background = accentColor(accId);
+    cap.append(el("span", "", label), chip);
+    card.append(cap);
+    themeCards.push([id, card]);
+    themeGrid.append(card);
+  }
+  themeBlock.append(themeGrid, sFoot("A theme sets the background and accent together. Change either one below."));
+  blocks.push(themeBlock);
+
+  const detailsBlock = el("section", "s-block");
+  detailsBlock.append(sHeading("Details"));
+  const detailsCard = el("div", "s-group");
+  const swatches = el("div", "s-swatches");
+  swatches.setAttribute("role", "radiogroup");
+  swatches.setAttribute("aria-label", "Accent color");
+  for (const [id, label] of ACCENTS) {
+    const sw = button("", "", () => {
+      setLook({ accent: id });
+      swatchButtons.forEach(([aid, node]) => node.setAttribute("aria-checked", String(aid === id)));
+      const preset = currentPresetId();
+      themeCards.forEach(([tid, node]) => node.setAttribute("aria-checked", String(tid === preset)));
+    });
+    sw.setAttribute("role", "radio");
+    sw.setAttribute("aria-label", label);
+    sw.setAttribute("aria-checked", String(mine.accent === id));
+    sw.style.background = accentColor(id);
+    swatchButtons.push([id, sw]);
+    swatches.append(sw);
+  }
+  detailsCard.append(
+    sStack("Accent color", "", swatches),
+    sStack("Background strength", "", sSeg(STRENGTHS, mine.strength, (val) => setLook({ strength: val }))),
+  );
+  detailsBlock.append(detailsCard);
+  blocks.push(detailsBlock);
+
+  const textBlock = el("section", "s-block");
+  textBlock.append(sHeading("Text"));
+  const textCard = el("div", "s-group");
+  const sample = el("div", "s-demo", "Both panel tests pass, and the saved width survives a restart.");
+  sample.style.fontSize = `${mine.textSize}px`;
+  const ptv = el("span", "s-val", `${mine.textSize} px`);
+  const rangeWrap = el("div", "s-range");
+  const slider = el("input");
+  slider.type = "range";
+  slider.min = "13";
+  slider.max = "22";
+  slider.value = String(mine.textSize);
+  slider.setAttribute("aria-label", "Text size");
+  slider.style.setProperty("--p", `${((mine.textSize - 13) / 9) * 100}%`);
+  slider.addEventListener("input", () => {
+    const sz = Number(slider.value);
+    slider.style.setProperty("--p", `${((sz - 13) / 9) * 100}%`);
+    ptv.textContent = `${sz} px`;
+    sample.style.fontSize = `${sz}px`;
+    setLook({ textSize: sz });
+  });
+  rangeWrap.append(el("span", "", "A"), slider, el("span", "", "A"));
+  textCard.append(sample, sStack("Text size", "", rangeWrap, ptv));
+  textBlock.append(textCard);
+  blocks.push(textBlock);
+
+  const codeBlock = el("section", "s-block");
+  codeBlock.append(sHeading("Code and tools"));
+  const codeCard = el("div", "s-group");
+  const codePreview = el("div", mine.codeWrap ? "s-codebox is-wrap" : "s-codebox");
+  const cs = CODE_SIZES.find(([k]) => k === mine.codeSize)?.[2] || 13;
+  codePreview.style.setProperty("--cs", `${cs}px`);
+  const codeLine = (num, cls, parts) => {
+    const row = el("div", cls);
+    row.append(el("span", "", num));
+    const p = el("p");
+    for (const part of parts) {
+      if (typeof part === "string") p.append(document.createTextNode(part));
+      else p.append(el("i", part[0], part[1]));
+    }
+    row.append(p);
+    return row;
+  };
+  codePreview.append(
+    codeLine("41", "", [["k", "fn"], " ", ["f", "wait"], "(tries: u32) -> Duration {"]),
+    codeLine("42", "del", ["  Duration::from_secs(1 << tries)"]),
+    codeLine("42", "add", ["  Duration::from_secs((1 << tries).min(30)) + jitter()"]),
+    codeLine("43", "", ["}"]),
+  );
+  codeCard.append(
+    codePreview,
+    sStack("Code size", "", sSeg(CODE_SIZES.map(([k, l]) => [k, l]), mine.codeSize, (val) => {
+      const next = CODE_SIZES.find(([k]) => k === val)?.[2] || 13;
+      codePreview.style.setProperty("--cs", `${next}px`);
+      setLook({ codeSize: val });
+    })),
+    sToggleRow("Wrap long lines", "", mine.codeWrap, (on) => {
+      codePreview.classList.toggle("is-wrap", on);
+      setLook({ codeWrap: on });
+    }),
+    sStack("Tool activity", "Whether commands and edits start open", sSeg([["folded", "Folded"], ["open", "Open"]], mine.tools, (val) => {
+      foldedTools.clear();
+      setLook({ tools: val });
+    })),
+  );
+  codeBlock.append(codeCard);
+  blocks.push(codeBlock);
+
+  const moreBlock = el("section", "s-block");
+  moreBlock.append(sHeading("More"));
+  const moreCard = el("div", "s-group");
+  moreCard.append(
+    sStack("Times", "", sSeg([["12", "12-hour"], ["24", "24-hour"]], mine.clock, (val) => setLook({ clock: val }))),
+    sToggleRow("Reduce motion", forced ? "Set by this phone's settings" : "", forced || mine.motion, (on) => setLook({ motion: on }), { disabled: forced }),
+  );
+  moreBlock.append(moreCard);
+  blocks.push(moreBlock);
+
+  const resetWrap = el("section", "s-block");
+  resetWrap.style.marginTop = "22px";
+  const resetBtn = button("Match my Mac", "s-btn is-card", () => {
+    setLook(null);
+    paintSettings();
+    note("Following your Mac", "good");
+    noteClearTimer = setTimeout(() => note(""), 1800);
+  });
+  resetWrap.append(resetBtn, sFoot("Changes this phone only. Your Mac stays as it is."));
+  blocks.push(resetWrap);
+
+  return blocks;
+}
+
+function renderChatScreen() {
+  const prefs = chatPrefs();
+  const blocks = [];
+
+  const runBlock = el("section", "s-block");
+  runBlock.append(sHeading("While an agent is working"));
+  const radioCard = el("div", "s-group s-radio");
+  radioCard.setAttribute("role", "radiogroup");
+  radioCard.setAttribute("aria-label", "While an agent is working");
+  const items = [
+    ["queue", "Queue", "Your message waits and runs when the current turn ends."],
+    ["steer", "Steer", "Your message reaches the agent after its current step."],
+  ];
+  const buttons = items.map(([val, title, desc]) => {
+    const row = button("", "s-row", () => {
+      setChat({ run: val });
+      buttons.forEach(([v, b]) => b.setAttribute("aria-checked", String(v === val)));
+    });
+    row.setAttribute("role", "radio");
+    row.setAttribute("aria-checked", String(prefs.run === val));
+    row.append(sLabel(title, desc), sCheckIcon());
+    radioCard.append(row);
+    return [val, row];
+  });
+  runBlock.append(radioCard, sFoot("Hold the send button to use the other one for a single message."));
+  blocks.push(runBlock);
+
+  const openBlock = el("section", "s-block");
+  openBlock.append(sHeading("Opening threads"));
+  const openCard = el("div", "s-group");
+  openCard.append(sToggleRow(
+    "Open at your last message",
+    "Your message sits at the top with the reply below it, instead of jumping to the end.",
+    prefs.openAtLast,
+    (on) => setChat({ openAtLast: on }),
+  ));
+  openBlock.append(openCard);
+  blocks.push(openBlock);
+
+  const mediaBlock = el("section", "s-block");
+  mediaBlock.append(sHeading("Photos and files"));
+  const mediaCard = el("div", "s-group");
+  mediaCard.append(sToggleRow(
+    "Shrink large photos",
+    "Scales photos to 2000 px before sending. When off, photos over 5 MB are refused.",
+    prefs.shrinkPhotos,
+    (on) => setChat({ shrinkPhotos: on }),
+  ));
+  mediaBlock.append(mediaCard, sFoot("Saved on this phone."));
+  blocks.push(mediaBlock);
+
+  return blocks;
+}
+
+const PREVIEW_ROWS = [
+  { art: "octopus", engine: "claude", title: "Cap retry backoff at 30s", project: "leo-code", model: "Opus 5.6", branch: "t3/retry-cap", status: "Working", tone: "c-agent", age: "4 m", plan: "3 of 5" },
+  { art: "turtle", engine: "codex", title: "Speed up the texture bake", project: "render-farm", model: "GPT-5.6", branch: "leo/bake", status: "Needs you", tone: "c-agent", age: "now", plan: "" },
+  { art: "bee", engine: "claude", title: "Compare two bench runs", project: "leo-bench", model: "Sonnet 5.6", branch: "main", status: "Finished", tone: "c-good", age: "22 m", plan: "4 of 4" },
+];
+
+function previewThreadRow(t, prefs) {
+  const row = el("div", "s-t");
+  const face = el("span", "face");
+  const pic = sprite(t.art);
+  if (pic) face.append(pic);
+  const badge = el("span", "badge");
+  badge.append(logo(t.engine));
+  face.append(badge);
+  const lbl = sLabel(t.title, prefs.model ? `${t.project} · ${t.model}` : t.project);
+  const side = el("span", "s-side");
+  side.append(el("span", "", t.age), el("b", t.tone, t.status));
+  row.append(face, lbl, side);
+  const bits = [];
+  if (prefs.branch) {
+    const b = el("span");
+    b.append(icon("branch"), el("span", "", t.branch));
+    bits.push(b);
+  }
+  if (prefs.plan && t.plan) {
+    bits.push(el("span", "", t.plan));
+  }
+  if (bits.length) {
+    const bitWrap = el("span", "s-bits");
+    bitWrap.append(...bits);
+    row.append(bitWrap);
+  }
+  return row;
+}
+
+function renderThreadRowsScreen() {
+  const prefs = rowPrefs();
+  const blocks = [];
+
+  const previewCard = el("div", prefs.height === "same" ? "s-group s-preview is-same" : "s-group s-preview");
+  previewCard.style.marginTop = "8px";
+  const updatePreview = () => {
+    const next = rowPrefs();
+    previewCard.classList.toggle("is-same", next.height === "same");
+    previewCard.replaceChildren(...PREVIEW_ROWS.map((t) => previewThreadRow(t, next)));
+  };
+  updatePreview();
+  blocks.push(previewCard);
+
+  const showBlock = el("section", "s-block");
+  showBlock.append(sHeading("Show in each row"));
+  const showCard = el("div", "s-group");
+  showCard.append(
+    sToggleRow("Model", "", prefs.model, (on) => { setRows({ model: on }); updatePreview(); }, { icon: "cube" }),
+    sToggleRow("Branch", "", prefs.branch, (on) => { setRows({ branch: on }); updatePreview(); }, { icon: "branch" }),
+    sToggleRow("Plan progress", "", prefs.plan, (on) => { setRows({ plan: on }); updatePreview(); }, { icon: "rows" }),
+  );
+  showBlock.append(showCard);
+  blocks.push(showBlock);
+
+  const heightBlock = el("section", "s-block");
+  heightBlock.append(sHeading("Row height"));
+  const heightGrid = el("div", "s-grid2");
+  heightGrid.setAttribute("role", "radiogroup");
+  heightGrid.setAttribute("aria-label", "Row height");
+  const heightCards = [];
+  for (const [val, label, eq] of [["fit", "Fit each", false], ["same", "Same height", true]]) {
+    const card = button("", "s-pick", () => {
+      setRows({ height: val });
+      heightCards.forEach(([v, n]) => n.setAttribute("aria-checked", String(v === val)));
+      updatePreview();
+    });
+    card.setAttribute("role", "radio");
+    card.setAttribute("aria-checked", String(prefs.height === val));
+    const lines = el("div", eq ? "s-lines is-eq" : "s-lines");
+    const row1 = el("div");
+    for (const w of ["45%", "88%", "64%"]) { const u = el("u"); u.style.width = w; row1.append(u); }
+    const row2 = el("div");
+    const u2 = el("u"); u2.style.width = "80%"; row2.append(u2);
+    const row3 = el("div");
+    for (const w of ["45%", "80%"]) { const u = el("u"); u.style.width = w; row3.append(u); }
+    lines.append(row1, row2, row3);
+    const cap = el("span", "s-cap");
+    cap.append(sCheckIcon(), el("span", "", label));
+    card.append(lines, cap);
+    heightCards.push([val, card]);
+    heightGrid.append(card);
+  }
+  heightBlock.append(heightGrid);
+  blocks.push(heightBlock);
+
+  const gestureBlock = el("section", "s-block");
+  gestureBlock.append(sHeading("Order and gestures"));
+  const gestureCard = el("div", "s-group");
+  gestureCard.append(
+    sStack("Sort by", "", sSeg(SORTS, prefs.sort, (val) => setRows({ sort: val }))),
+    sStack("Swipe left", "A full swipe runs it. Archive can be undone.", sSeg(SWIPES, prefs.swipe, (val) => setRows({ swipe: val }))),
+  );
+  gestureBlock.append(gestureCard, sFoot("Changes this phone only. The Mac sidebar keeps its own rows."));
+  blocks.push(gestureBlock);
+
+  return blocks;
+}
+
+function openProviderSheet(prov) {
+  const head = el("div", "info-sheet-head");
+  const tileBox = el("span", "s-tile");
+  tileBox.append(logo(prov.id));
+  const titleWrap = el("span", "s-lbl");
+  titleWrap.append(el("h2", "", prov.label || prov.short || prov.id), el("small", "", "On this Mac"));
+  head.append(tileBox, titleWrap);
+
+  const card = el("div", "s-group");
+  card.append(
+    sFact("Used for new work", prov.enabled ? "On" : "Off", true),
+    sFact("Sign-in", "Set on the Mac", true),
+    sFact("Auto-switch on limit", prov.autoSwitch ? "On" : "Off", true),
+  );
+  const foot = sFoot("Change these on your Mac. The default model is in Model & defaults.");
+  foot.style.marginBottom = "18px";
+  const done = button("Done", "s-btn", () => closeInfoSheet(true));
+  openInfoSheet([head, card, foot, done], prov.label || "Provider");
+}
+
+function renderProvidersScreen() {
+  const list = settingsData?.providers || [];
+  const block = el("section", "s-block");
+  block.append(sHeading("On this Mac"));
+  const card = el("div", "s-group");
+  const ord = ["First choice", "Second choice", "Third choice"];
+  for (const prov of list) {
+    const row = button("", "s-row", () => openProviderSheet(prov));
+    const tileBox = el("span", "s-tile");
+    tileBox.append(logo(prov.id));
+    const lbl = el("span", "s-lbl");
+    lbl.append(el("b", "", prov.label || prov.short || prov.id));
+    const st = el("small", "s-st");
+    st.append(el("i", prov.enabled ? "s-dot is-on" : "s-dot is-off"), el("span", "", `${prov.enabled ? "On" : "Off"} · ${ord[(prov.priority || 1) - 1] || `Priority ${prov.priority}`}`));
+    lbl.append(st);
+    row.append(tileBox, lbl, sIcon("dots", "s-ico is-dots"));
+    card.append(row);
+  }
+  if (!list.length) card.append(el("p", "hint", "No providers reported."));
+  block.append(card, sFoot("Change providers and sign in on your Mac."));
+  return [block];
+}
+
+async function signOutPhone() {
+  let pushFailed = false;
+  let endpoint = pushState.endpoint;
+  try {
+    const registration = await navigator.serviceWorker?.getRegistration();
+    const subscription = await registration?.pushManager?.getSubscription();
+    if (subscription) {
+      endpoint = endpoint || subscription.endpoint || "";
+      await subscription.unsubscribe();
+    }
+  } catch {
+    pushFailed = true;
+  }
+  if (endpoint) {
+    try {
+      await api("/api/push/unsubscribe", { endpoint });
+    } catch (error) {
+      if (error !== 401) pushFailed = true;
+    }
+  }
+  signedOut("manual");
+  if (pushFailed) {
+    note("Signed out, but could not turn off push notifications. Pair again on your Mac to clear them.", "error");
+  }
+}
+
+function openSignOutSheet() {
+  const title = el("h2", "", "Sign out this phone?");
+  const sub = el("p", "info-sheet-sub", "You will need a new pairing code from your Mac to get back in.");
+  const keepBtn = button("Stay signed in", "s-btn", () => closeInfoSheet(true));
+  const confirmBtn = button("Sign out", "s-btn is-killmain", async () => {
+    confirmBtn.disabled = true;
+    keepBtn.disabled = true;
+    confirmBtn.textContent = "Signing out…";
+    await signOutPhone();
+  });
+  openInfoSheet([title, sub, confirmBtn, keepBtn], "Sign out");
+}
+
+function openResetPhoneSheet(onDone) {
+  const title = el("h2", "", "Reset phone settings?");
+  const sub = el("p", "info-sheet-sub", "Clears look, chat and thread-row settings saved on this phone. You will stay signed in and your Mac stays as it is.");
+  const confirmBtn = button("Reset settings", "s-btn is-killmain", () => {
+    closeInfoSheet(false);
+    setLook(null);
+    setChat(null);
+    setRows(null);
+    onDone();
+    note("Cleared. Following your Mac again.", "good");
+    noteClearTimer = setTimeout(() => note(""), 2000);
+  });
+  const keepBtn = button("Cancel", "s-btn", () => closeInfoSheet(true));
+  openInfoSheet([title, sub, confirmBtn, keepBtn], "Reset phone settings");
+}
+
+function renderAboutScreen() {
+  const version = settingsData?.version || "0.0.0";
+  const blocks = [];
+
+  const hero = el("div", "s-hero");
+  const markTile = el("span", "s-tile");
+  const blot = shape("svg", { viewBox: "17 14 74 74", "aria-hidden": "true" });
+  blot.append(
+    shape("path", { fill: "currentColor", d: BLOT }),
+    shape("circle", { fill: "currentColor", cx: "80", cy: "84", r: "4" }),
+    shape("circle", { fill: "currentColor", cx: "88", cy: "74", r: "2.4" }),
+  );
+  markTile.append(blot);
+  hero.append(markTile, el("h2", "", "Leo Code"), el("span", "s-st", `Version ${version}`));
+  blocks.push(hero);
+
+  const phoneBlock = el("section", "s-block");
+  phoneBlock.append(sHeading("This phone"));
+  const phoneCard = el("div", "s-group");
+  const savedVal = el("span", "s-val", formatSavedSize(savedBytes()));
+  const savedRow = button("", "s-row", () => openResetPhoneSheet(() => {
+    savedVal.textContent = "0 B";
+  }));
+  savedRow.append(sIcon("disk"), sLabel("Reset phone settings", "Saved on this phone · look, chat and rows"), savedVal, chevron());
+
+  const diagRow = button("", "s-row", async () => {
+    const info = [
+      `Leo Code: ${version}`,
+      `Phone API: ${settingsData?.api || 1}`,
+      `Online: ${offline ? "no" : "yes"}`,
+      `Scheme: ${isDark() ? "dark" : "light"} (${look().theme})`,
+      `Accent: ${look().accent}`,
+      `Background: ${look().background} (${look().strength})`,
+      `Notifications: ${notifyState()}`,
+      `Viewport: ${window.innerWidth}x${window.innerHeight}`,
+      `Standalone: ${isStandalone() ? "yes" : "no"}`,
+    ].join("\n");
+    try {
+      await navigator.clipboard.writeText(info);
+      note("Diagnostics copied. No prompts or tokens.", "good");
+    } catch {
+      note("Could not copy diagnostics.", "error");
+    }
+    noteClearTimer = setTimeout(() => note(""), 2200);
+  });
+  diagRow.append(sIcon("copy"), sLabel("Copy diagnostics", "Versions and connection state, never prompts or tokens"));
+
+  const outRow = sNavRow("lock", "Sign out this phone", "", openSignOutSheet);
+  phoneCard.append(savedRow, diagRow, outRow);
+  phoneBlock.append(phoneCard);
+  blocks.push(phoneBlock);
+
+  const leoBlock = el("section", "s-block");
+  leoBlock.append(sHeading("Leo Code"));
+  const leoCard = el("div", "s-group");
+  leoCard.append(
+    sNavRow("shield", "Data and privacy", "", () => go("s=privacy")),
+    sNavRow("file", "Open source licenses", "", () => go("s=licenses")),
+  );
+  leoBlock.append(leoCard);
+  blocks.push(leoBlock);
+
+  return blocks;
+}
+
+function renderPrivacyScreen() {
+  const card = el("div", "s-group");
+  const prose = el("div", "s-prose");
+  for (const [lead, body] of [
+    ["On your Mac", "Transcripts, project metadata, settings and logs stay in Leo's data folder on your Mac."],
+    ["Phone access", "Off until you turn it on. When enabled, a bundled Tailscale helper relays connections over your tailnet to loopback. No pairing token is stored in plain text on disk."],
+    ["Notifications", "Optional push alerts carry the kind, thread title and at most 120 characters of detail, encrypted for this phone. Walled threads send the title only."],
+    ["Saved on this phone", "Look, chat and thread-row preferences live in this browser only and never alter settings on your Mac."],
+    ["Providers", "Claude Code, Codex and Antigravity send task context to their providers using the accounts signed in on your Mac."],
+  ]) {
+    const p = el("p");
+    p.append(el("b", "", lead + ": "), document.createTextNode(body));
+    prose.append(p);
+  }
+  card.append(prose);
+  return [card];
+}
+
+function renderLicensesScreen() {
+  const card = el("div", "s-group");
+  const items = [
+    ["Leo Code", "Apache-2.0"],
+    ["eframe / egui", "MIT OR Apache-2.0"],
+    ["serde / serde_json", "MIT OR Apache-2.0"],
+    ["tiny_http", "MIT OR Apache-2.0"],
+    ["rquickjs", "MIT"],
+    ["egui_commonmark", "MIT"],
+    ["egui-phosphor", "MIT"],
+    ["resvg", "MPL-2.0"],
+    ["image", "MIT OR Apache-2.0"],
+    ["egui_term", "MIT"],
+    ["ed25519-compact", "ISC"],
+    ["qrcode", "MIT OR Apache-2.0"],
+    ["tailscale.com (tsnet)", "BSD-3-Clause"],
+  ];
+  for (const [name, lic] of items) card.append(sFact(name, lic, false));
+  return [card];
 }
 
 function paintSettings() {
   if (!settingsData || (view.name !== "settings" && view.name !== "setting")) return;
-  let sections;
   if (view.name === "settings") {
-    sections = settingsList();
-  } else {
-    const screen = allScreens().find((found) => found.id === view.arg);
-    if (!screen) return replace("tab=settings");
-    byId("title").textContent = screen.title;
-    sections = [{ label: "", rows: screen.rows, footer: screen.footer }];
+    const top = searching ? "search" : "list";
+    const summaries = settingsScreens()
+      .filter((g) => !g.hidden)
+      .flatMap((g) => g.screens.map((s) => `${s.id}=${s.summary || ""}`));
+    const sig = "settings-home:" + top + ":" + query + ":" + editableOnly + ":" + summaries.join("|");
+    if (sig === shown) return;
+    const focused = document.activeElement === searchField;
+    const fresh = !shown;
+    shown = sig;
+    settingsViews = [];
+    place(renderSettingsHome());
+    if (focused) searchField.focus({ preventScroll: true });
+    if (fresh) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
+    return;
   }
-  const top = view.name === "settings" && searching ? [searchField] : [];
-  const alerts = view.name === "settings" && !searching && !editableOnly;
-  const signature = "settings:" + top.length + (alerts ? notifySignature() : "") + JSON.stringify(sections.map((section) => [
+
+  const screen = allScreens().find((found) => found.id === view.arg);
+  if (!screen) return replace("tab=settings");
+  byId("title").textContent = screen.title;
+
+  if (screen.id === "phone-notifications") {
+    const sig = "phone-notifications:" + notifySignature();
+    if (sig === shown) {
+      syncPushSwitches();
+      return;
+    }
+    shown = sig;
+    settingsViews = [];
+    place(notifyBlocks());
+    syncPushSwitches();
+    return;
+  }
+
+  const customRenderers = {
+    appearance: renderAppearanceScreen,
+    chat: renderChatScreen,
+    "phone-rows": renderThreadRowsScreen,
+    providers: renderProvidersScreen,
+    about: renderAboutScreen,
+    privacy: renderPrivacyScreen,
+    licenses: renderLicensesScreen,
+  };
+
+  if (customRenderers[screen.id]) {
+    const extra = screen.id === "appearance"
+      ? `${isDark()}:${JSON.stringify(look())}`
+      : screen.id === "chat"
+        ? chatPrefs().run
+        : screen.id === "providers"
+          ? JSON.stringify(settingsData.providers || [])
+          : "";
+    const sig = "custom:" + screen.id + ":" + extra;
+    if (sig === shown) return;
+    const fresh = !shown;
+    shown = sig;
+    settingsViews = [];
+    place(customRenderers[screen.id]());
+    if (fresh) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
+    return;
+  }
+
+  const sections = [{ label: "", rows: screen.rows || [], footer: screen.footer || "" }];
+  const signature = "mac-settings:" + screen.id + ":" + JSON.stringify(sections.map((section) => [
     section.label,
-    section.rows.map((row) => [row.screen, row.field, row.local, row.action, row.lock, Boolean(row.options), typeof row.value, row.options ? row.options : row.screen || row.field || row.local ? "" : row.label]),
+    section.rows.map((row) => [row.screen, row.field, row.local, row.action, row.lock, Boolean(row.options), typeof row.value, row.options ? row.options : row.field ? "" : row.label]),
   ]));
   if (signature === shown) {
     let at = 0;
     for (const section of sections) {
       for (const row of section.rows) settingsViews[at++].set(row);
     }
-    syncPushSwitches();
     return;
   }
-  const focused = document.activeElement === searchField;
   const fresh = !shown;
   shown = signature;
   settingsViews = [];
   const blocks = sections.map((section) => {
     const block = el("section", "block");
-    if (section.label) block.append(sectionLabel(section.label));
     const card = el("div", "group");
     for (const row of section.rows) {
       const made = settingRow(row);
@@ -2567,18 +3989,7 @@ function paintSettings() {
     if (section.footer) block.append(el("p", "setting-footer", section.footer));
     return block;
   });
-  if (!blocks.length) {
-    const clear = button("Clear", "", () => {
-      query = searchField.value = "";
-      editableOnly = false;
-      syncSearch();
-      paintSettings();
-    });
-    blocks.push(stateCard("No settings match", query ? `Nothing matches “${query}”.` : "Nothing to change here.", null, clear));
-  }
-  place([...top, ...(alerts ? notifyBlocks() : []), ...blocks]);
-  syncPushSwitches();
-  if (focused) searchField.focus({ preventScroll: true });
+  place(blocks);
   if (fresh) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
 }
 
@@ -2821,6 +4232,7 @@ function bindDisclosure(fold, head, key, body, startOpen, onCloseExtra) {
     const opening = fold.dataset.open !== "true";
     if (opening) {
       unfolded.add(key);
+      foldedTools.delete(key);
       fold.open = true;
       head.setAttribute("aria-expanded", "true");
       if (reducedMotion()) {
@@ -2835,6 +4247,7 @@ function bindDisclosure(fold, head, key, body, startOpen, onCloseExtra) {
       }
     } else {
       unfolded.delete(key);
+      foldedTools.add(key);
       if (onCloseExtra) onCloseExtra();
       fold.dataset.open = "false";
       head.setAttribute("aria-expanded", "false");
@@ -2862,7 +4275,8 @@ function toolNode(item, insideGroup) {
     const inner = el("div", "tool-collapse-inner");
     inner.append(el("pre", "", item.diff || item.detail));
     body.append(inner);
-    bindDisclosure(fold, head, item.id, body, unfolded.has(item.id));
+    const startOpen = unfolded.has(item.id) || (look().tools === "open" && !foldedTools.has(item.id));
+    bindDisclosure(fold, head, item.id, body, startOpen);
     fold.append(head, body);
     return fold;
   }
@@ -2885,7 +4299,8 @@ function toolGroup(run) {
   for (const item of run) list.append(toolNode(item, true));
   inner.append(list);
   body.append(inner);
-  bindDisclosure(fold, head, groupKey, body, unfolded.has(groupKey));
+  const startOpen = unfolded.has(groupKey) || (look().tools === "open" && !foldedTools.has(groupKey));
+  bindDisclosure(fold, head, groupKey, body, startOpen);
   fold.append(head, body);
   return fold;
 }
@@ -3077,7 +4492,9 @@ function showThread(data) {
     content.scrollTop = content.scrollHeight;
     pinnedToBottom = true;
     const question = isInitial && !locked && items.findLast((item) => item.waiting && item.questions && !item.locked);
-    const top = question ? Math.max(0, built.get(question.id).node.offsetTop - 108) : Infinity;
+    const lastUser = isInitial && !question && chatPrefs().openAtLast && items.findLast((item) => item.kind === "user");
+    const target = question || lastUser;
+    const top = target && built.get(target.id) ? Math.max(0, built.get(target.id).node.offsetTop - 108) : Infinity;
     if (top < content.scrollTop) {
       content.scrollTop = top;
       pinnedToBottom = false;
@@ -3128,7 +4545,7 @@ async function poll() {
         updateComposerControls(false);
       }).catch(() => {});
     }
-    if (at.name === "settings" && !pushState.publicKey) refreshPushState();
+    if ((at.name === "settings" || (at.name === "setting" && at.arg === "phone-notifications")) && !pushState.publicKey) refreshPushState();
     const data = await fetched(at);
     if (mine !== round) return;
     if (failures) note("");
@@ -3180,13 +4597,13 @@ function revokeAllMedia() {
   for (const key of [...pendingFiles.keys()]) clearAllPendingFiles(key);
 }
 
-function signedOut() {
+function signedOut(reason) {
   let saved = "";
   try {
     saved = localStorage.getItem("leo-token") || "";
   } catch {}
   pushState.busy = false;
-  if (saved && saved !== token) {
+  if (reason !== "manual" && saved && saved !== token) {
     token = saved;
     pushState.loaded = false;
     pushState.subscribed = false;
@@ -3203,12 +4620,14 @@ function signedOut() {
   dismissBanner();
   pushState.subscribed = false;
   pushState.endpoint = "";
+  closeInfoSheet(false);
   closePicker(false);
   closeProjectSheet(false);
   revokeAllMedia();
-  content.replaceChildren(
-    pairCard("Phone signed out", "This link no longer works. On your Mac, choose Pair a phone, then scan the code or paste the link below."),
-  );
+  const body = reason === "manual"
+    ? "You signed out of this phone. On your Mac, choose Pair a phone to get back in, then scan the code or paste the link below."
+    : "This link no longer works. On your Mac, choose Pair a phone, then scan the code or paste the link below.";
+  content.replaceChildren(pairCard("Phone signed out", body));
   shown = "";
   activeThread = null;
   setComposerVisible(false);
@@ -3230,7 +4649,7 @@ function parse(hash) {
 }
 
 function syncTabs(name) {
-  const show = (isTabView(name) || name === "setting") && Boolean(token);
+  const show = isTabView(name) && Boolean(token);
   setTabbarVisible(show);
   if (!show) return;
   const idx = TAB_INDEX[name] ?? 0;
@@ -3256,6 +4675,7 @@ function route() {
     keep(token);
     history.replaceState(null, "", "/");
   }
+  closeInfoSheet(false);
   closePicker(false);
   closeProjectSheet(false);
   if (shown && view.name !== "thread") scrolled.set(view.name + view.arg, content.scrollTop);
@@ -3279,7 +4699,7 @@ function route() {
   headerEl.classList.remove("is-scrolled");
   content.classList.toggle("chat", chatView);
   content.classList.toggle("sub", view.name === "add" || view.name === "setting");
-  content.classList.toggle("tabbed", view.name === "setting");
+  content.classList.remove("tabbed");
   applyNavAnimation(navDir);
   navDir = "";
 
@@ -3345,7 +4765,7 @@ function route() {
   updateComposerControls(false);
   if (token) {
     ensureSW();
-    if (!pushState.loaded || view.name === "settings") refreshPushState();
+    if (!pushState.loaded || view.name === "settings" || (view.name === "setting" && view.arg === "phone-notifications")) refreshPushState();
     poll();
   }
 }
@@ -3407,6 +4827,7 @@ for (const name of ["pointerup", "pointercancel", "blur"]) {
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if (bannerCurrent) dismissBanner();
+    else if (infoSheetOpen) closeInfoSheet(true);
     else if (pickerOpen) closePicker(true);
     else if (projectSheetOpen) closeProjectSheet(true);
     else if (view.name === "setting") byId("back").click();
@@ -3459,6 +4880,32 @@ unarchiveBtn.addEventListener("click", () => {
   unarchiveBtn.disabled = true;
   act(current, "unarchive", {}, "unarchive" + current, {});
 });
+let sendHoldTimer = 0;
+let sendAltMode = "";
+sendBtn.addEventListener("pointerdown", (event) => {
+  if (view.name !== "thread" || !activeThread?.busy || sendBtn.disabled) return;
+  if (event.button !== undefined && event.button !== 0) return;
+  clearTimeout(sendHoldTimer);
+  sendAltMode = "";
+  sendHoldTimer = setTimeout(() => {
+    const other = chatPrefs().run === "steer" ? "queue" : "steer";
+    sendAltMode = other;
+    sendBtn.classList.add("is-alt-mode");
+    note(other === "steer" ? "Release to steer this message" : "Release to queue this message");
+  }, 420);
+});
+for (const ev of ["pointerup", "pointercancel", "pointerleave"]) {
+  sendBtn.addEventListener(ev, () => {
+    clearTimeout(sendHoldTimer);
+    sendBtn.classList.remove("is-alt-mode");
+    if (ev !== "pointerup" || sendBtn.disabled) {
+      const hadAlt = Boolean(sendAltMode);
+      sendAltMode = "";
+      if (hadAlt) note("");
+    }
+  });
+}
+
 attachBtn.addEventListener("click", () => attachInput.click());
 attachInput.addEventListener("change", () => {
   if (attachInput.files?.length) uploadSelectedFiles(attachInput.files);
@@ -3485,18 +4932,32 @@ pickerEffort.addEventListener("change", () => {
 });
 composer.addEventListener("submit", async (event) => {
   event.preventDefault();
+  const altMode = sendAltMode;
+  clearTimeout(sendHoldTimer);
+  sendAltMode = "";
+  sendBtn.classList.remove("is-alt-mode");
   const key = draftKey();
-  if (!key) return;
+  if (!key) {
+    if (altMode) note("");
+    return;
+  }
   const text = message.value.trim();
   const files = pendingFiles.get(key) || [];
-  if (files.some((f) => f.uploading)) return;
+  if (files.some((f) => f.uploading)) {
+    if (altMode) note("");
+    return;
+  }
   const sentLocalIds = new Set(files.map((f) => f.localId));
   const sentLabels = files.map((f) => (f.image ? "Image" : f.name));
   const attachments = files.map((f) => f.id).filter(Boolean);
-  if (!text && !attachments.length) return;
+  if (!text && !attachments.length) {
+    if (altMode) note("");
+    return;
+  }
   if (tooLong(text)) return note("That message is too long to send from here.", "error");
 
   if (view.name === "new") {
+    if (altMode) note("");
     const projectId = view.arg;
     const choice = defaultChoiceFor(projectId);
     if (!choice.provider) return note(OFF, "error");
@@ -3530,8 +4991,20 @@ composer.addEventListener("submit", async (event) => {
 
   const thread = current;
   const reqId = draftId(thread, text, attachments);
-  const body = { text, id: reqId };
+  const sendMode = altMode || chatPrefs().run;
+  const hasImages = files.some((f) => f.image);
+  const effectiveMode = sendMode === "steer" && hasImages ? "queue" : sendMode;
+  const body = { text, id: reqId, mode: effectiveMode };
   if (attachments.length) body.attachments = attachments;
+  if (altMode) {
+    const msg = effectiveMode === "steer"
+      ? "Sent as Steer"
+      : sendMode === "steer" && hasImages
+        ? "Queued (messages with images cannot steer)"
+        : "Sent as Queue";
+    note(msg, "good");
+    noteClearTimer = setTimeout(() => note(""), 2200);
+  }
   const savedDraftText = message.value;
   const outItem = {
     id: reqId,
