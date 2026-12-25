@@ -134,6 +134,19 @@ fn e2e_claude_captain_remembers_in_a_new_session() {
 
 #[test]
 #[ignore]
+fn e2e_agy_shows_its_sub_agents_plan_and_edits() {
+    let e = env();
+    e.core.update(|st| st.settings.agy.enabled = true);
+    let (_, th) = run(&e, Provider::Agy, "gemini-4-hydrogen-low", "Record a 2 step plan with your task list tool. Create notes.txt containing the word alpha. Start one sub-agent asking it to reply with the single word pong, and wait for it. Mark both steps done, then reply with its word.");
+    assert_ok(&th, "pong");
+    assert!(th.session.is_some());
+    assert!(!th.helpers.is_empty() && th.helpers.iter().all(|h| h.status == HelperStatus::Done), "{:?}", th.helpers);
+    assert!(!th.harness.plan.is_empty(), "{:?}", th.items.iter().map(|i| &i.text).collect::<Vec<_>>());
+    assert!(th.items.iter().any(|i| i.kind == Kind::Tool && i.text.starts_with("Write ") && i.text.ends_with("notes.txt")));
+}
+
+#[test]
+#[ignore]
 fn e2e_codex_streams() {
     let e = env();
     let (_, th) = run(&e, Provider::Codex, "default", "Reply with exactly the word: pong");

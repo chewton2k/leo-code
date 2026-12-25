@@ -156,15 +156,19 @@ pub fn events(v: &Value) -> Vec<AgyEv> {
                     if done {
                         out.push(AgyEv::TextDone { id });
                     }
-                    let (input, cached, _) = tokens(&body["usage"]);
+                    // Per step, because the totals in `result` cover the whole conversation, resumes included.
+                    let (input, cached, output) = tokens(&body["usage"]);
                     if input.saturating_add(cached) > 0 {
                         out.push(AgyEv::Context(input.saturating_add(cached)));
                     }
+                    if done && (input > 0 || cached > 0 || output > 0) {
+                        out.push(AgyEv::Usage { input, cached, output });
+                    }
                 }
-                Some("tool") => {
+                Some("tool" | "subagent") => {
                     let info = &body["tool_info"];
                     let name = body["tool_name"].as_str().or_else(|| info["name"].as_str()).unwrap_or("tool");
-                    let params = &info["parameters"];
+                    let params = if info["parameters"].is_null() { &body["subagent_info"] } else { &info["parameters"] };
                     out.push(AgyEv::ToolUse { id: id.clone(), name: name.to_string(), input: params.clone() });
                     if name == "update_steps" {
                         out.extend(plan(&params["steps"]).map(AgyEv::Plan));
@@ -189,10 +193,6 @@ pub fn events(v: &Value) -> Vec<AgyEv> {
             }
         }
         "result" => {
-            let (input, cached, output) = tokens(&body["usage"]);
-            if input > 0 || cached > 0 || output > 0 {
-                out.push(AgyEv::Usage { input, cached, output });
-            }
             let ok = body["status"] == "SUCCESS";
             let text = body[if ok { "response" } else { "error" }].as_str().unwrap_or("").to_string();
             out.push(AgyEv::Result { ok, text });
@@ -222,6 +222,7 @@ fn shared_tool<'a>(name: &'a str, input: &Value) -> (&'a str, Value) {
         "read_file" => ("Read", json!({"file_path": input["Path"]})),
         "edit_file" => ("Edit", json!({"file_path": input["Path"], "old_string": input["Target"], "new_string": input["Replacement"]})),
         "write_file" => ("Write", json!({"file_path": input["Path"], "content": input["Content"]})),
+        "invoke_subagent" => ("Agent", json!({"description": input["subagents"][0]["role"]})),
         _ => (name, input.clone()),
     }
 }
@@ -263,7 +264,7 @@ fn helpers(step: &str, body: &Value) -> Vec<(Helper, Option<HelperStatus>)> {
             seen.push((Helper { id, name, model, ..Default::default() }, None));
         }
     }
-    for found in [&body["subagent_info"], &info["subagent_info"]].into_iter().flat_map(one_or_many) {
+    for found in [&body["subagent_info"], &info["subagent_info"]].into_iter().flat_map(|v| one_or_many(v.get("subagents").unwrap_or(v))) {
         let id = first_text(found, &CONVERSATION);
         if id.is_empty() {
             continue;
@@ -465,7 +466,6 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     let proc_out = proc.clone();
     std::thread::spawn(move || {
         let mut answered = 0;
-        let mut counted = (0, 0, 0);
         let mut last_step = 0;
         let reader = BufReader::new(stdout);
         for line in reader.lines() {
@@ -552,11 +552,10 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                         core_out.edit_turn(&tid, cur_turn, |t| t.context_tokens = size);
                     }
                     AgyEv::Usage { input, cached, output } => {
-                        let (was_input, was_cached, was_output) = std::mem::replace(&mut counted, (input, cached, output));
                         core_out.edit_turn(&tid, cur_turn, |t| {
-                            t.usage.input = t.usage.input.saturating_add(input.saturating_sub(was_input));
-                            t.usage.cached = t.usage.cached.saturating_add(cached.saturating_sub(was_cached));
-                            t.usage.output = t.usage.output.saturating_add(output.saturating_sub(was_output));
+                            t.usage.input = t.usage.input.saturating_add(input);
+                            t.usage.cached = t.usage.cached.saturating_add(cached);
+                            t.usage.output = t.usage.output.saturating_add(output);
                         });
                     }
                     AgyEv::Plan(steps) => {
@@ -759,6 +758,41 @@ read line
     }
 
     #[test]
+    fn a_recorded_agy_session_shows_its_sub_agent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::core::tests::TestDir::new();
+        let (core, id) = crate::core::tests::thread(&dir);
+        let fake = dir.0.join("agy");
+        let recorded = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy_subagent.jsonl");
+        std::fs::write(&fake, format!("#!/bin/sh\nread line\ncat '{recorded}'\nread line\n")).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(|st| {
+            st.settings.agy.path = fake.display().to_string();
+            let t = st.thread_mut(&id).unwrap();
+            (t.provider, t.status, t.turn) = (Provider::Agy, Status::Running, 1);
+        });
+        send(&core, &id, 1, "go", &[]).unwrap();
+        assert!(core.wait_until(Duration::from_secs(20), |st| st.thread(&id).is_some_and(|t| t.status == Status::Idle)));
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!(t.helpers.iter().map(|h| (h.name.as_str(), h.status)).collect::<Vec<_>>(), [("Ping Responder", HelperStatus::Done)]);
+            assert_eq!((t.usage.input, t.usage.cached, t.usage.output), (24416, 35275, 214));
+            assert!(t.items.iter().any(|i| i.kind == Kind::Tool && i.text == "Agent Ping Responder" && i.done), "{:?}", t.items.iter().map(|i| &i.text).collect::<Vec<_>>());
+        }
+        interrupt(&core, &id, 1);
+    }
+
+    #[test]
+    fn a_recorded_agy_plan_and_edit_are_parsed() {
+        let seen: Vec<AgyEv> = include_str!("../tests/fixtures/agy_plan.jsonl").lines().flat_map(|line| events(&serde_json::from_str(line).unwrap())).collect();
+        let last = seen.iter().rev().find_map(|ev| match ev { AgyEv::Plan(steps) => Some(steps), _ => None }).unwrap();
+        assert_eq!((last.len(), last.iter().all(|s| s.status == StepStatus::Done)), (3, true));
+        assert_eq!(seen.iter().filter(|ev| **ev == AgyEv::Edited("/repo/notes.txt".into())).count(), 2);
+        assert!(matches!(seen.last(), Some(AgyEv::Result { ok: true, .. })));
+    }
+
+    #[test]
     fn agy_plans_and_edits_are_read_like_other_agents() {
         let call = |name: &str, params: Value| events(&json!({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": name, "tool_info": {"parameters": params}}}));
         let steps = json!({"steps": [{"title": "Read", "status": "done"}, {"title": "Fix", "status": "in_progress"}, {"title": "Test", "status": "pending"}]});
@@ -921,13 +955,14 @@ read line
             AgyEv::TextDelta { id: "agy-s-1-2".into(), text: "hello".into() },
             AgyEv::TextDone { id: "agy-s-1-2".into() },
             AgyEv::Context(160),
+            AgyEv::Usage { input: 120, cached: 40, output: 0 },
         ]);
         let tool = step("tool", json!({"tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "ls"}, "error": {"message": "denied"}}}));
         assert!(tool.contains(&AgyEv::ToolUse { id: "agy-s-1-2".into(), name: "run_command".into(), input: json!({"CommandLine": "ls"}) }));
         assert!(tool.contains(&AgyEv::ToolResult { id: "agy-s-1-2".into(), output: "denied".into(), error: true }));
 
         let done = json!({"event": "result", "result": {"status": "SUCCESS", "response": "done", "usage": {"input_tokens": 5, "output_tokens": 2}}});
-        assert_eq!(events(&done), vec![AgyEv::Usage { input: 5, cached: 0, output: 2 }, AgyEv::Result { ok: true, text: "done".into() }]);
+        assert_eq!(events(&done), vec![AgyEv::Result { ok: true, text: "done".into() }]);
 
         let captured: Vec<AgyEv> = include_str!("../tests/fixtures/agy_quota.jsonl").lines().flat_map(|line| events(&serde_json::from_str(line).unwrap())).collect();
         let Some(AgyEv::Result { ok: false, text }) = captured.last() else { panic!("{captured:?}") };
