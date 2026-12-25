@@ -837,6 +837,60 @@ pub fn add_worktree(repo: &str, name: &str, prefix: &str) -> Result<(String, Str
     Ok((path, branch))
 }
 
+/// Where leo keeps a pull request that comes from a fork, by number.
+pub const FORK_BRANCH: &str = "leo/pr-";
+
+fn has_branch(repo: &str, branch: &str) -> bool {
+    git_timed(repo, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")], READ_TIMEOUT).is_ok()
+}
+
+/// `name`, or `name-spare` when a worktree or branch already took it.
+pub fn free_name(repo: &str, name: &str, prefix: &str, spare: &str) -> String {
+    let taken = Path::new(repo).join(".leo/worktrees").join(name).exists() || has_branch(repo, &format!("{prefix}{name}"));
+    if taken { format!("{name}-{spare}") } else { name.to_string() }
+}
+
+/// A worktree on pull request `from`'s own branch; a branch that is already here keeps its commits.
+pub fn add_pull_worktree(repo: &str, name: &str, from: &crate::state::BranchFrom) -> Result<(String, String), String> {
+    let (branch, number) = (from.name.as_str(), from.pull.ok_or("not a pull request")?);
+    git_timed(repo, &["check-ref-format", "--branch", branch], READ_TIMEOUT).map_err(|_| format!("{branch:?} is not a usable branch name"))?;
+    let (_, owner, project) = crate::github::repo_of(&from.url).ok_or("unreadable pull request link")?;
+    let remotes = git_timed(repo, &["remote", "-v"], READ_TIMEOUT)?;
+    let ours = |url: &str| url.trim_end_matches('/').trim_end_matches(".git").to_lowercase().ends_with(&format!("{owner}/{project}").to_lowercase());
+    let remote = remotes.lines().find_map(|l| l.split_once('\t').filter(|(_, url)| ours(url.split(' ').next().unwrap_or_default()))).map_or("origin", |(name, _)| name);
+    let here = has_branch(repo, branch);
+    let head = format!("refs/pull/{number}/head");
+    if from.fork {
+        let fetched = git(repo, &["fetch", remote, &format!("{head}:refs/heads/{branch}")]);
+        if !here {
+            fetched?;
+        }
+        // The same settings `gh pr checkout` writes, so gh finds the pull request from this branch.
+        git(repo, &["config", &format!("branch.{branch}.remote"), remote])?;
+        git(repo, &["config", &format!("branch.{branch}.merge"), &head])?;
+    } else {
+        git(repo, &["fetch", remote, &format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}")])?;
+    }
+    let exclude = git(repo, &["rev-parse", "--git-path", "info/exclude"]).map(|p| Path::new(repo).join(p.trim()))?;
+    exclude_worktrees(&exclude).map_err(|e| format!("could not update .git/info/exclude: {e}"))?;
+    let path = format!("{}/.leo/worktrees/{name}", repo.trim_end_matches('/'));
+    let upstream = format!("{remote}/{branch}");
+    if here || from.fork {
+        git(repo, &["worktree", "add", "--", &path, branch])?;
+        if !from.fork {
+            // Commits made here and not pushed yet stay; the agent sees both sides.
+            let _ = git(&path, &["merge", "--ff-only", &upstream]);
+        }
+    } else {
+        git(repo, &["worktree", "add", "--track", "-b", branch, "--", &path, &upstream])?;
+    }
+    if let Err(error) = record_branch(repo, &path, branch) {
+        let _ = remove_worktree(repo, &path);
+        return Err(error);
+    }
+    Ok((path, branch.to_string()))
+}
+
 const BRANCH: &str = "leo-branch";
 
 fn record_branch(repo: &str, path: &str, branch: &str) -> Result<(), String> {
@@ -1747,6 +1801,55 @@ mod pr_tests {
         assert!(!failed.can_merge() && failed.count(CheckState::Failed) == 1);
         assert!(!parse_pr(r#"{"number":3,"state":"MERGED"}"#).unwrap().can_merge());
         assert!(parse_pr("{}").is_err());
+    }
+}
+
+#[cfg(test)]
+mod pull_worktree_tests {
+    use super::*;
+    use crate::state::BranchFrom;
+
+    #[test]
+    fn a_pull_request_opens_on_its_own_branch_and_keeps_local_commits() {
+        let dir = crate::core::tests::TestDir::new();
+        let at = |p: &str| dir.0.join(p).to_string_lossy().into_owned();
+        std::fs::create_dir_all(at("orbit")).unwrap();
+        let run = |cwd: &str, args: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+            let out = Command::new("git").args(id).args(args).current_dir(cwd).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let (bare, seed, repo) = (at("orbit/web.git"), at("seed"), at("repo"));
+        run(&at(""), &["init", "-q", "--bare", "-b", "main", &bare]);
+        run(&at(""), &["init", "-q", "-b", "main", &seed]);
+        run(&seed, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        run(&seed, &["push", "-q", &bare, "main"]);
+        run(&at(""), &["clone", "-q", &bare, &repo]);
+        run(&seed, &["commit", "-q", "--allow-empty", "-m", "fix"]);
+        run(&seed, &["push", "-q", &bare, "HEAD:fix/uploads", "HEAD:refs/pull/42/head"]);
+        let fix = run(&seed, &["rev-parse", "HEAD"]);
+        let from = |name: &str, fork| BranchFrom { name: name.into(), pull: Some(42), fork, url: "https://github.com/orbit/web/pull/42".into() };
+
+        let (path, branch) = add_pull_worktree(&repo, "pr-42", &from("fix/uploads", false)).unwrap();
+        assert_eq!((branch.as_str(), run(&path, &["rev-parse", "HEAD"])), ("fix/uploads", fix.clone()));
+        assert_eq!(run(&path, &["rev-parse", "--abbrev-ref", "@{u}"]), "origin/fix/uploads");
+        assert_eq!(managed_worktree(&repo, &path).as_deref(), Some("fix/uploads"));
+        assert!(add_pull_worktree(&repo, "again", &from("fix/uploads", false)).is_err(), "already open in another worktree");
+        run(&path, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        let mine = run(&path, &["rev-parse", "HEAD"]);
+        remove_worktree(&repo, &path).unwrap();
+        let (path, _) = add_pull_worktree(&repo, "pr-42", &from("fix/uploads", false)).unwrap();
+        assert_eq!(run(&path, &["rev-parse", "HEAD"]), mine);
+
+        let (path, _) = add_pull_worktree(&repo, &free_name(&repo, "pr-42", "", "ab12"), &from("leo/pr-42", true)).unwrap();
+        assert!(path.ends_with("/pr-42-ab12"));
+        assert_eq!(run(&path, &["rev-parse", "HEAD"]), fix);
+        assert_eq!(run(&repo, &["config", "branch.leo/pr-42.merge"]), "refs/pull/42/head");
+        for bad in ["--upload-pack=x", "a b", "a..b", ""] {
+            assert!(add_pull_worktree(&repo, "bad", &from(bad, false)).is_err(), "{bad:?}");
+        }
+        assert_eq!(free_name(&repo, "57-login-loops", "leo/", "ab12"), "57-login-loops");
     }
 }
 

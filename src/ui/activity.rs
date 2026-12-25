@@ -19,8 +19,9 @@ fn pr_links(text: &str) -> impl Iterator<Item = String> + '_ {
 fn thread_links(items: &[Item]) -> Vec<String> {
     let mut links: Vec<String> = vec![];
     for item in items {
+        let said = crate::github::shown(&item.text);
         let text = match item.kind {
-            Kind::Assistant | Kind::User => &item.text,
+            Kind::Assistant | Kind::User => said.as_ref(),
             // The row shows only a command's first line; the detail holds all of it.
             Kind::Tool if item.text.contains("gh pr create") || item.detail.contains("gh pr create") => &item.detail,
             _ => continue,

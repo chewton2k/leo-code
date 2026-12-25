@@ -1,0 +1,238 @@
+use super::*;
+use crate::github::{self, Entry, Listing, Picked};
+
+const FIELD: &str = "issues-query";
+const BODY: f32 = 236.0;
+
+pub(super) struct Issues {
+    project: String,
+    dir: String,
+    query: String,
+    sel: usize,
+    job: Option<Job<Result<Listing, String>>>,
+    list: Option<Result<Listing, String>>,
+    picking: Option<(Entry, Job<Result<Picked, String>>)>,
+    /// The pick GitHub did not give, and why.
+    failed: Option<(Entry, String)>,
+}
+
+fn take<T>(job: &Job<T>) -> Option<T> {
+    job.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn matches(entry: &Entry, needle: &str) -> bool {
+    needle.is_empty() || entry.title.to_lowercase().contains(needle) || format!("#{}", entry.number).contains(needle) || entry.tag.to_lowercase().contains(needle)
+}
+
+fn starter(pull: bool) -> &'static str {
+    if pull { "Pick this up and get it ready to merge." } else { "Find the cause and fix it." }
+}
+
+impl App {
+    /// The pick a new thread in this project starts from.
+    pub(super) fn picked(&self) -> Option<&Picked> {
+        self.picked.get(self.project.as_ref().filter(|_| self.thread.is_none())?)
+    }
+
+    pub(super) fn issues_button(&mut self, ui: &mut Ui) {
+        let tip = "Start from an issue or pull request";
+        let button = egui::Button::selectable(self.picked().is_some(), ico(icon::GITHUB_LOGO)).min_size(egui::vec2(28.0, 28.0));
+        let open = ui.add(button).on_hover_text(tip);
+        open.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+        self.hot.insert("issues", open.rect);
+        if open.clicked()
+            && let (Some(project), Some(dir)) = (self.project.clone(), self.project_path())
+        {
+            self.open_issues(ui.ctx(), project, dir);
+        }
+    }
+
+    fn open_issues(&mut self, ctx: &egui::Context, project: String, dir: String) {
+        let cwd = dir.clone();
+        let job = Some(spawn_job(ctx, move || github::list(&cwd)));
+        self.issues = Some(Issues { project, dir, query: String::new(), sel: 0, job, list: None, picking: None, failed: None });
+    }
+
+    /// The pick above the message, with a way to drop it.
+    pub(super) fn picked_row(&mut self, ui: &mut Ui) {
+        let Some((pull, block)) = self.picked().map(|p| (p.from.pull.is_some(), p.block.clone())) else { return };
+        let title = github::parts(&block).into_iter().find_map(|p| if let github::Part::Data { title, .. } = p { Some(title.to_string()) } else { None }).unwrap_or_default();
+        let mut drop = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(ico(if pull { icon::GIT_PULL_REQUEST } else { icon::CIRCLE }).color(p().link));
+            let width = (ui.available_width() - 34.0).max(0.0);
+            ui.allocate_ui_with_layout(egui::vec2(0.0, 28.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_max_width(width);
+                ui.add(egui::Label::new(RichText::new(&title).color(p().link)).truncate());
+            });
+            let button = egui::Button::new(ico(icon::X).color(p().muted)).frame_when_inactive(false);
+            let remove = ui.add(button).on_hover_text("Remove");
+            remove.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Remove {title}")));
+            drop = remove.clicked();
+        });
+        if drop && let Some(project) = &self.project {
+            self.picked.remove(project);
+            if self.draft == starter(pull) {
+                self.draft.clear();
+            }
+        }
+    }
+
+    /// The branch a pick will work on, in place of "Try two".
+    pub(super) fn picked_branch(&self) -> Option<String> {
+        let (from, project) = (&self.picked()?.from, self.project.as_ref()?);
+        Some(if from.pull.is_some() { from.name.clone() } else { format!("{}{}", self.core.lock().branch_prefix(project), from.name) })
+    }
+
+    fn take_pick(&mut self, project: String, picked: Picked) {
+        if self.draft.trim().is_empty() || self.draft == starter(true) || self.draft == starter(false) {
+            self.draft = starter(picked.from.pull.is_some()).into();
+        }
+        self.picked.insert(project, picked);
+        (self.worktree, self.second, self.focus_composer) = (true, None, true);
+    }
+
+    pub(super) fn issues_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut issues) = self.issues.take() else { return };
+        if let Some(list) = issues.job.as_ref().and_then(take) {
+            (issues.list, issues.job) = (Some(list), None);
+        }
+        if let Some((entry, result)) = issues.picking.as_ref().and_then(|(entry, job)| Some((entry.clone(), take(job)?))) {
+            issues.picking = None;
+            match result {
+                Ok(picked) => return self.take_pick(issues.project, picked),
+                Err(why) => issues.failed = Some((entry, why)),
+            }
+        }
+        let listing = issues.list.as_ref().and_then(|l| l.as_ref().ok()).cloned().unwrap_or_default();
+        let needle = issues.query.trim().to_lowercase();
+        let (mut rows, mut refused) = (vec![], None);
+        match github::pasted(&issues.query, &listing.url) {
+            Some(Ok(link)) => rows.push(listing.entries.iter().find(|e| e.url == link.url).cloned().unwrap_or(link)),
+            Some(Err(why)) => refused = Some(why),
+            None => rows.extend(listing.entries.iter().filter(|e| matches(e, &needle)).cloned()),
+        }
+        let count = rows.len();
+        let (mut down, mut up, mut enter, mut leave) = (false, false, false, false);
+        ctx.input_mut(|i| {
+            enter = i.consume_key(egui::Modifiers::NONE, Key::Enter);
+            down = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown);
+            up = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp);
+            leave = i.consume_key(egui::Modifiers::NONE, Key::Escape);
+        });
+        if count > 0 {
+            issues.sel = (issues.sel + usize::from(down) + if up { count - 1 } else { 0 }) % count;
+        }
+        let mut chosen = rows.get(issues.sel).filter(|_| enter).cloned();
+        let (mut sign_in, mut again) = (false, false);
+        let width = (ctx.content_rect().width() - 80.0).clamp(280.0, 560.0);
+        let height = (ctx.content_rect().height() - 320.0).clamp(BODY, 400.0);
+        let frame = Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(16).shadow(pop());
+        let id = egui::Id::new("issues");
+        let area = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 96.0));
+        let modal = egui::Modal::new(id).area(area).frame(frame).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            Frame::new().inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+                let field = egui::TextEdit::singleline(&mut issues.query).id(egui::Id::new(FIELD)).hint_text("Search, or paste a link");
+                let edit = ui.add(field.frame(egui::Frame::NONE).margin(Margin::symmetric(4, 6)).desired_width(f32::INFINITY));
+                if ui.memory(|m| m.focused().is_none()) {
+                    edit.request_focus();
+                }
+                if edit.changed() {
+                    (issues.sel, issues.failed) = (0, None);
+                }
+            });
+            let line = ui.cursor();
+            ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
+            Frame::new().inner_margin(8).show(ui, |ui| {
+                ui.set_min_height(BODY);
+                let quiet = |ui: &mut Ui, text: &str| {
+                    Frame::new().inner_margin(Margin::symmetric(8, 8)).show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).color(p().muted)).wrap()));
+                };
+                let failed = issues.failed.as_ref().map(|(_, why)| why.clone()).or_else(|| issues.list.as_ref().and_then(|l| l.as_ref().err().cloned()));
+                if let Some(why) = failed {
+                    Frame::new().inner_margin(Margin { left: 4, right: 4, top: 12, bottom: 0 }).show(ui, |ui| {
+                        error_card(ui, &why, |ui| {
+                            if why == github::SIGNED_OUT {
+                                sign_in = ui.button("Sign in from the terminal").clicked();
+                            } else {
+                                again = ui.button("Try again").clicked();
+                            }
+                        });
+                    });
+                } else if let Some((entry, _)) = &issues.picking {
+                    quiet(ui, &format!("Reading #{}…", entry.number));
+                } else if issues.list.is_none() {
+                    let name = self.core.lock().project(&issues.project).map(|p| p.name.clone()).unwrap_or_default();
+                    quiet(ui, &format!("Reading issues from {name}…"));
+                } else if let Some(why) = &refused {
+                    quiet(ui, why);
+                } else if listing.entries.is_empty() && needle.is_empty() {
+                    ui.add_space(56.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(format!("Nothing open in {}", listing.repo)).font(medium(14.0)).color(p().text));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Paste a link to use a closed one.").color(p().muted));
+                    });
+                } else if rows.is_empty() {
+                    quiet(ui, "No matches");
+                } else {
+                    egui::ScrollArea::vertical().id_salt("issue-rows").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let mut heading = None;
+                        for (i, entry) in rows.iter().enumerate() {
+                            if heading != Some(entry.pull) {
+                                heading = Some(entry.pull);
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new(if entry.pull { "Pull requests" } else { "Issues" }).size(12.0).color(p().muted));
+                                });
+                                ui.add_space(4.0);
+                            }
+                            let row = row_of(ui, 34.0, &entry.title, i == issues.sel, 0.0, |ui| {
+                                ui.label(if entry.pull { ico(icon::GIT_PULL_REQUEST).color(p().link) } else { ico(icon::CIRCLE).color(p().good) });
+                                ui.label(RichText::new(format!("#{}", entry.number)).font(mono(12.0)).color(p().muted));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(&entry.tag).size(12.0).color(p().muted));
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(egui::Label::new(RichText::new(&entry.title).color(p().text)).truncate());
+                                    });
+                                });
+                            });
+                            if i == 0 {
+                                self.hot.insert("issue-first", row.rect);
+                            }
+                            if i == issues.sel && (down || up) {
+                                row.scroll_to_me(None);
+                            }
+                            if row.clicked() {
+                                chosen = Some(entry.clone());
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        if again {
+            match issues.failed.take() {
+                Some((entry, _)) => chosen = Some(entry),
+                None => return self.open_issues(ctx, issues.project, issues.dir),
+            }
+        }
+        if let Some(entry) = chosen.filter(|_| issues.picking.is_none()) {
+            let (cwd, wanted) = (issues.dir.clone(), entry.clone());
+            issues.picking = Some((entry, spawn_job(ctx, move || github::pick(&cwd, &wanted))));
+            issues.failed = None;
+        }
+        if sign_in {
+            (self.terminal_cmd, self.show_terminal, self.terminal_wants_focus) = (Some("gh auth login".into()), true, true);
+            return;
+        }
+        if !leave && !modal.backdrop_response.clicked() {
+            self.issues = Some(issues);
+        }
+    }
+}

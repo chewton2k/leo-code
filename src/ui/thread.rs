@@ -1320,7 +1320,8 @@ impl App {
     }
 
     fn recall(&mut self, text: &str) {
-        if !self.draft.starts_with(text) {
+        let text = &composer::fold_data(text, &mut self.pastes);
+        if !self.draft.starts_with(text.as_str()) {
             self.draft = if self.draft.trim().is_empty() { text.to_string() } else { format!("{text}\n\n{}", self.draft) };
         }
         self.focus_composer = true;

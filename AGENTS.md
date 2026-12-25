@@ -54,6 +54,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/preview.rs` | the Preview tab: a local server or HTML file in a native web view (`src/mac.rs`) |
 | `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
 | `src/ui/import.rs` | ⌘O picker: new project, local folder, clone and its progress |
+| `src/ui/issues.rs` | starting a thread from a GitHub issue or pull request: the picker and the pick above the message |
 | `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows and the create form |
 | `src/ui/sprites.rs` | pixel-art captain and crew characters |
 | `src/ui/animals.rs` | the pixel portrait for each thread's animal name |

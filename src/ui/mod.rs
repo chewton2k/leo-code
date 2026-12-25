@@ -25,6 +25,7 @@ pub(crate) use history::past_matches;
 mod schedules;
 mod keys;
 mod import;
+mod issues;
 mod media;
 mod palette;
 mod picker;
@@ -154,6 +155,9 @@ pub struct App {
     /// Command palette: (query, selected row) while open.
     palette: Option<palette::Palette>,
     import: Option<import::Import>,
+    issues: Option<issues::Issues>,
+    /// Project -> the issue or pull request its next thread starts from.
+    picked: HashMap<String, crate::github::Picked>,
     cloning: Option<import::Cloning>,
     sidebar_hidden: bool,
     zoom: f32,
@@ -363,6 +367,8 @@ impl App {
             show_shortcuts: false,
             palette: None,
             import: None,
+            issues: None,
+            picked: HashMap::new(),
             cloning: None,
             sidebar_hidden: false,
             seen_turn,
@@ -681,6 +687,8 @@ impl App {
             self.send_both(&project, second, &text, images);
             return;
         }
+        let picked = self.project.as_ref().filter(|_| self.thread.is_none()).and_then(|p| self.picked.remove(p));
+        let text = picked.as_ref().map_or_else(|| text.clone(), |p| format!("{}\n\n{text}", p.block));
         let id = match &self.thread {
             Some(t) => t.clone(),
             None => {
@@ -689,6 +697,10 @@ impl App {
                 self.core.edit(&t, |x| {
                     x.effort = Some(effort);
                     x.worktree_pending = self.worktree;
+                    if let Some(picked) = picked {
+                        x.title = picked.title;
+                        x.harness.from = self.worktree.then_some(picked.from);
+                    }
                 });
                 self.thread = Some(t.clone());
                 t
@@ -1282,6 +1294,7 @@ impl eframe::App for App {
         self.palette_ui(&ctx);
         self.poll_cloning();
         self.import_ui(&ctx);
+        self.issues_ui(&ctx);
         self.sidebar(ui);
         self.sync_draft();
         let bare = (self.show_agents && (self.history || self.schedules)) || self.compare.is_some() || self.captain_form.is_some();

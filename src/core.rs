@@ -1979,8 +1979,22 @@ impl Core {
         Ok((path, branch))
     }
 
+    fn add_worktree_from(&self, project: &str, repo: &str, thread: &str, from: &BranchFrom) -> Result<(String, String), String> {
+        let spare = &thread[..thread.len().min(4)];
+        let Some(number) = from.pull else {
+            let prefix = self.lock().branch_prefix(project).to_string();
+            return self.add_worktree(project, repo, &crate::git::free_name(repo, &from.name, &prefix, spare));
+        };
+        let (path, branch) = crate::git::add_pull_worktree(repo, &crate::git::free_name(repo, &format!("pr-{number}"), "", spare), from)?;
+        self.update(|st| {
+            st.worktree_branches.insert(path.clone(), branch.clone());
+            self.store.save_meta(st);
+        });
+        Ok((path, branch))
+    }
+
     fn prepare_worktree(&self, thread: &str, turn: u64) -> bool {
-        let (project, repo, name) = {
+        let (project, repo, name, from) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.turn == turn && t.status == Status::Running) else { return false };
             if !t.worktree_pending {
@@ -1988,9 +2002,13 @@ impl Core {
             }
             let Some(project) = st.project(&t.project) else { return false };
             let name = worktree_name(&t.name, thread);
-            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") })
+            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") }, t.harness.from.clone())
         };
-        let (path, branch) = match self.add_worktree(&project, &repo, &name) {
+        let added = match &from {
+            Some(from) => self.add_worktree_from(&project, &repo, thread, from),
+            None => self.add_worktree(&project, &repo, &name),
+        };
+        let (path, branch) = match added {
             Ok(pair) => pair,
             Err(error) => {
                 self.finish_turn(thread, turn, TurnEnd::Failed(format!("Could not create worktree. Fix the Git error and retry.\n{error}")));
@@ -2009,7 +2027,10 @@ impl Core {
         });
         if !attached && self.lock().thread(thread).is_none_or(|t| t.cwd.as_deref() != Some(path.as_str())) {
             let _ = crate::git::remove_worktree(&repo, &path);
-            let _ = Command::new("git").args(["-C", &repo, "branch", "-D", "--", &branch]).output();
+            // A pull request's branch may have been here before and hold commits.
+            if from.is_none_or(|from| from.pull.is_none()) {
+                let _ = Command::new("git").args(["-C", &repo, "branch", "-D", "--", &branch]).output();
+            }
         }
         attached
     }
@@ -2084,7 +2105,8 @@ impl Core {
             let (Some(project), Some(path)) = (st.project(&t.project), &t.cwd) else { return true };
             (project.path.clone(), path.clone(), project.setup.clone())
         };
-        if crate::git::managed_worktree(&repo, &path).is_none() {
+        // A stranger wrote the code on a fork's branch: it gets neither this Mac's .env files nor a command run on its own.
+        if crate::git::managed_worktree(&repo, &path).is_none_or(|branch| branch.starts_with(crate::git::FORK_BRANCH)) {
             return true;
         }
         let wanted = || {

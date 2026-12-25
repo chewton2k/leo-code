@@ -396,6 +396,18 @@ pub struct Harness {
     pub jobs: Vec<String>,
     #[serde(default, skip_serializing_if = "PullWatch::is_off")]
     pub pull: PullWatch,
+    /// The issue or pull request this thread's worktree is made for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<BranchFrom>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BranchFrom {
+    /// The pull request's own branch, or the name after the project's prefix for an issue.
+    pub name: String,
+    pub pull: Option<u64>,
+    pub fork: bool,
+    pub url: String,
 }
 
 /// A fix leo asked for: the turn it began with, and the branch that turn must not touch.
