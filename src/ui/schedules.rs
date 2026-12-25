@@ -6,7 +6,7 @@ use crate::state::{Cadence, Schedule, WEEK, WEEKDAYS};
 use egui::{Button, Label};
 
 const CARD_GAP: f32 = 12.0;
-const WIDE: f32 = 520.0;
+const WIDE: f32 = 680.0;
 const FORM_WIDTH: f32 = 520.0;
 const HOURS: [u32; 6] = [1, 2, 4, 6, 12, 24];
 const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -689,6 +689,8 @@ impl App {
         field(ui, "Send to");
         choice(ui, &mut form.same_thread, &[(false, "New thread"), (true, "Same thread")]);
         if form.same_thread {
+            ui.add_space(4.0);
+            ui.add(Label::new(RichText::new("If that thread has moved to another provider, it keeps its own model.").size(12.0).color(p().faint)).wrap());
             ui.add_space(8.0);
             if threads.is_empty() {
                 ui.label(RichText::new("This project has no thread to send to yet.").size(12.0).color(p().warn));

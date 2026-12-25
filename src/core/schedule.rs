@@ -61,9 +61,13 @@ fn realign(s: &mut Schedule, now: i64) -> bool {
 
 fn unqueue_prompt(st: &mut State, s: &Schedule) {
     for id in [&s.target, &s.last_thread_id].into_iter().flatten() {
-        let Some(t) = st.thread_mut_if(id, |t| t.queue.contains(&s.prompt)) else { continue };
+        let retrying = |t: &Thread| t.resume_text.as_deref() == Some(s.prompt.as_str());
+        let Some(t) = st.thread_mut_if(id, |t| t.queue.contains(&s.prompt) || retrying(t)) else { continue };
         while let Some(at) = t.queue.iter().position(|q| *q == s.prompt) {
             t.queue_take(at);
+        }
+        if retrying(t) {
+            (t.resume_at, t.resume_text) = (None, None);
         }
     }
 }
@@ -112,10 +116,16 @@ impl Core {
                 id.as_ref().is_some_and(|id| threads.iter().any(|t| &t.id == id && (t.busy() || t.resume_at.is_some())))
             };
             let mut room = st.settings.max_procs.saturating_sub(st.threads.iter().filter(|t| t.busy()).count());
+            let working: Vec<String> = st
+                .schedules
+                .iter()
+                .filter_map(|s| s.last_thread_id.clone())
+                .filter(|id| st.working(id) || st.thread(id).is_some_and(|t| t.resume_at.is_some()))
+                .collect();
             for s in st.schedules.iter_mut().filter(|s| s.enabled) {
                 changed |= realign(s, now);
                 let Some(slot) = s.next_at.filter(|at| *at <= now) else { continue };
-                let skip = s.target.is_none() && busy(&st.threads, &s.last_thread_id);
+                let skip = s.target.is_none() && s.last_thread_id.as_ref().is_some_and(|id| working.contains(id));
                 if !skip && !busy(&st.threads, &s.target) {
                     if room == 0 {
                         continue;
@@ -145,16 +155,17 @@ impl Core {
     }
 
     fn dispatch(self: &Arc<Self>, id: &str, now: i64) -> Option<(String, TurnStart)> {
-        let (s, project, enabled, target) = {
+        let (s, project, provider, enabled, target) = {
             let st = self.lock();
             let s = st.schedules.iter().find(|s| s.id == id && s.enabled)?.clone();
             let project = st.project(&s.project).map(|p| (p.path.clone(), p.archived));
-            let target = s.target.as_ref().and_then(|t| st.thread(t)).filter(|t| !t.archived).map(|t| {
+            let target = s.target.as_ref().and_then(|t| st.thread(t)).map(|t| {
                 let usable = t.project == s.project && t.parent.is_none() && t.captain.is_none() && !t.walled;
-                (t.id.clone(), usable)
+                (t.id.clone(), usable, t.archived, t.provider)
             });
-            let enabled = st.settings.prefs(s.provider).enabled;
-            (s, project, enabled, target)
+            let provider = target.as_ref().map_or(s.provider, |t| t.3);
+            let enabled = st.settings.prefs(provider).enabled;
+            (s, project, provider, enabled, target)
         };
         let why = match &project {
             None => Some("The project was removed, so this is paused.".to_string()),
@@ -162,8 +173,9 @@ impl Core {
             Some((path, _)) if !std::path::Path::new(path).is_dir() => {
                 Some("The project folder is missing, so this is paused. Turn it on again once the folder is back.".to_string())
             }
-            _ if !enabled => Some(format!("{} is turned off in Settings, so this is paused.", s.provider.short_label())),
-            _ if target.as_ref().is_some_and(|(_, usable)| !usable) => Some("That thread can no longer take scheduled runs, so this is paused.".to_string()),
+            _ if !enabled => Some(format!("{} is turned off in Settings, so this is paused.", provider.short_label())),
+            _ if target.as_ref().is_some_and(|t| t.2) => Some("That thread is archived, so this is paused.".to_string()),
+            _ if target.as_ref().is_some_and(|t| !t.1) => Some("That thread can no longer take scheduled runs, so this is paused.".to_string()),
             _ => None,
         };
         if let Some(why) = why {
@@ -172,7 +184,7 @@ impl Core {
         }
         let effort = s.effort.clone();
         let thread = match target {
-            Some((thread, _)) => thread,
+            Some((thread, ..)) => thread,
             None => {
                 let thread = self.new_thread(&s.project, s.provider, &s.model, None);
                 self.edit(&thread, |t| {
@@ -187,18 +199,15 @@ impl Core {
         self.ensure_loaded(&thread);
         let queued = self.update(|st| {
             let Some(t) = st.thread_mut_if(&thread, |t| t.busy() || t.resume_at.is_some()) else { return false };
-            if !t.queue.contains(&s.prompt) {
+            if !t.queue.contains(&s.prompt) && t.resume_text.as_deref() != Some(s.prompt.as_str()) {
                 t.queue_insert(t.queue.len(), s.prompt.clone(), vec![]);
             }
             true
         });
         if !queued {
             self.update(|st| unqueue_prompt(st, &Schedule { target: Some(thread.clone()), ..s.clone() }));
-            let same = self.lock().thread(&thread).is_some_and(|t| t.provider == s.provider && t.model == s.model && t.effort == s.effort);
-            if !same && self.lock().thread(&thread).is_some_and(|t| t.provider == s.provider) {
+            if self.lock().thread(&thread).is_some_and(|t| t.provider == s.provider && (t.model != s.model || t.effort != s.effort)) {
                 self.set_model(&thread, s.provider, &s.model, s.effort.as_deref());
-            } else if !same {
-                let _ = self.apply_switch(&thread, s.provider, &s.model, s.effort.as_deref());
             }
         }
         self.update(|st| {
@@ -246,10 +255,11 @@ impl Core {
             s.note.clear();
             if let Some(at) = old {
                 let old = st.schedules[at].clone();
-                if old.prompt != s.prompt || old.target != s.target {
+                if old.prompt != s.prompt || old.target != s.target || old.project != s.project {
                     unqueue_prompt(st, &old);
                 }
-                (s.last_run_at, s.last_thread_id, s.missed_at) = (old.last_run_at, old.last_thread_id, old.missed_at);
+                (s.last_run_at, s.last_thread_id, s.missed_at) =
+                    if old.project == s.project { (old.last_run_at, old.last_thread_id, old.missed_at) } else { (None, None, None) };
                 s.last_slot = old.last_slot.filter(|_| old.cadence == s.cadence);
                 s.enabled = old.enabled;
                 if !old.enabled {
@@ -503,6 +513,32 @@ mod tests {
         assert_eq!(core.lock().threads.len(), 1);
         core.enable_schedule("s", false, slot + 3700);
         assert!(core.lock().thread(&id).unwrap().queue.is_empty());
+    }
+
+    #[test]
+    fn a_run_waiting_on_a_usage_limit_is_not_queued_again_and_pausing_disarms_it() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let id = core.new_thread(&project, Provider::Claude, "claude-sonnet-5-6", None);
+        let slot = create(&core, schedule(&project, Cadence::Hours(1), Some(&id)), 1_800_000_000);
+        core.edit(&id, |t| (t.status, t.resume_at, t.resume_text) = (Status::Failed, Some(slot + 9000), Some("look around".into())));
+        assert!(core.fire_due(slot).is_empty());
+        assert!(core.lock().thread(&id).unwrap().queue.is_empty());
+        core.enable_schedule("s", false, slot + 10);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!((t.resume_at, t.resume_text.as_deref()), (None, None));
+    }
+
+    #[test]
+    fn an_archived_thread_pauses_the_schedule_instead_of_being_replaced() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let id = core.new_thread(&project, Provider::Claude, "claude-sonnet-5-6", None);
+        core.edit(&id, |t| t.archived = true);
+        let slot = create(&core, schedule(&project, Cadence::Hours(1), Some(&id)), 1_800_000_000);
+        assert!(core.fire_due(slot).is_empty());
+        assert_eq!((get(&core).enabled, get(&core).target, core.lock().threads.len()), (false, Some(id), 1));
     }
 
     #[test]

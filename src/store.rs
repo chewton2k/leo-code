@@ -405,7 +405,7 @@ impl Store {
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let Some(mut state) = backup() else { return State::default() };
-                state.settings.remote = false;
+                distrust_restored(&mut state);
                 state.notice = Some("Your saved state was missing. Leo restored the last good copy.".into());
                 return state;
             }
@@ -427,7 +427,7 @@ impl Store {
         let backup = backup();
         let recovery = if backup.is_some() { "leo restored the last good copy." } else { "leo started fresh." };
         let mut st = backup.unwrap_or_default();
-        st.settings.remote = false;
+        distrust_restored(&mut st);
         st.notice = Some(format!("{notice} {recovery}"));
         st
     }
@@ -766,6 +766,14 @@ fn prune_logs(dir: &Path) {
     }
 }
 
+fn distrust_restored(st: &mut State) {
+    st.settings.remote = false;
+    for s in st.schedules.iter_mut().filter(|s| s.enabled) {
+        (s.enabled, s.missed_at) = (false, None);
+        s.note = "Restored from a backup, so this is paused. Check it before turning it on.".into();
+    }
+}
+
 fn prune_state_backups(dir: &Path) {
     let old = Duration::from_secs(BACKUP_DAYS * 86400);
     let mut backups: Vec<(SystemTime, PathBuf)> = fs::read_dir(dir)
@@ -1012,6 +1020,8 @@ mod tests {
         let store = open(&dir);
         let mut st = State::default();
         st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], muted: false });
+        let schedule = serde_json::json!({"id": "s", "name": "n", "project": "p", "prompt": "go", "enabled": true, "cadence": {"Hours": 1}, "provider": "claude", "model": "m"});
+        st.schedules.push(serde_json::from_value(schedule).unwrap());
         store.save_meta(&st);
         store.flush();
         store.save_meta(&st); // second write leaves a .bak of the first
@@ -1020,6 +1030,7 @@ mod tests {
         let back = store.load();
         store.flush();
         assert_eq!(back.projects.len(), 1, "restored from backup");
+        assert!(!back.schedules[0].enabled && !back.schedules[0].note.is_empty(), "a restored schedule must not run on its own");
         assert!(back.notice.as_deref().unwrap_or("").contains("damaged"));
         assert!(fs::read_dir(&store.dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("state.damaged-")));
     }
