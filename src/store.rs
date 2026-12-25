@@ -28,7 +28,7 @@ enum Job {
     Remove(PathBuf),
     SweepAttachments(HashSet<std::ffi::OsString>),
     Prune,
-    Flush(mpsc::Sender<()>),
+    Flush(mpsc::Sender<bool>),
 }
 
 /// Bounded-growth writer queue: a new `Write` or `Remove` immediately drops older pending
@@ -268,7 +268,7 @@ impl Store {
                             continue;
                         }
                         Job::Flush(done) => {
-                            let _ = done.send(());
+                            let _ = done.send(!failed.contains(&root.join("state.json")));
                             continue;
                         }
                     };
@@ -327,9 +327,13 @@ impl Store {
 
     /// Wait until every queued write is on disk.
     pub fn flush(&self) {
+        self.state_saved();
+    }
+
+    pub(crate) fn state_saved(&self) -> bool {
         let (done, wait) = mpsc::channel();
         self.tx.send(Job::Flush(done));
-        let _ = wait.recv();
+        wait.recv().unwrap_or(false) && !self.meta_blocked.load(Ordering::Relaxed)
     }
 
     /// Queue periodic log and recovery-backup pruning on the background writer thread.

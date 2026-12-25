@@ -182,7 +182,7 @@ fn paint_status_pill(ui: &Ui, rect: egui::Rect, pill: PillLayout) {
     ui.painter().galley(egui::pos2(text_x, text_y), pill.text, pill.text_color);
 }
 
-fn status_pill(ui: &mut Ui, glyph: &str, label: &str, color: Color32, compact: bool) -> egui::Response {
+pub(super) fn status_pill(ui: &mut Ui, glyph: &str, label: &str, color: Color32, compact: bool) -> egui::Response {
     let pill = layout_status_pill(ui, glyph, label, color, compact);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(pill.width, pill.height), Sense::hover());
     paint_status_pill(ui, rect, pill);
