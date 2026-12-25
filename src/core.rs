@@ -1148,6 +1148,23 @@ impl Core {
         })
     }
 
+    /// A thread that carries on a terminal chat, or `None` when a thread already holds that session.
+    pub fn import_chat(&self, project: &str, chat: &crate::chats::Chat, items: Vec<Item>) -> Option<String> {
+        self.update(|st| {
+            let held = |t: &Thread| [&t.session, &t.imported].into_iter().any(|s| s.as_deref() == Some(chat.session.as_str()));
+            if st.threads.iter().any(held) {
+                return None;
+            }
+            let t = blank_thread(st, project, chat.provider, &chat.model, None);
+            (t.title, t.session, t.imported) = (chat.title.clone(), Some(chat.session.clone()), Some(chat.session.clone()));
+            (t.items, t.last_active) = (items, unix_now());
+            let id = t.id.clone();
+            self.store.save_items(&id, &t.items);
+            self.store.save_meta(st);
+            Some(id)
+        })
+    }
+
     pub fn new_captain(&self, project: &str, provider: Provider, model: &str, effort: Option<String>, captain: Captain) -> String {
         let in_repo = self.lock().project(project).is_some_and(|p| std::path::Path::new(&p.path).ancestors().any(|d| d.join(".git").exists()));
         let id = self.new_thread(project, provider, model, None);
@@ -3111,6 +3128,7 @@ fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model:
         tier: None,
         status: Status::Idle,
         session: None,
+        imported: None,
         depth,
         final_text: None,
         last_turn_stopped: false,

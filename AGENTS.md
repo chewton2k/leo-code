@@ -37,6 +37,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/mac.rs` | macOS application hiding and window controls |
 | `src/e2e.rs` | ignored real-provider integration tests and routing evals |
 | `src/store.rs` | `state.json` + `threads/<id>.jsonl`, atomic writes |
+| `src/chats.rs` | reads Claude Code and Codex terminal chats from disk, read-only, for import |
 | `src/skills.rs` | `/` menu entries: Claude and Codex skills, commands and enabled plugins, cached off the UI thread |
 | `src/git.rs` | changes panel data, staging and discarding hunks, commit, PR via `gh` |
 | `src/terminal.rs` | egui_term drawer |
@@ -50,7 +51,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/composer.rs` | composer |
 | `src/ui/picker.rs` | model, effort and approvals picker, favorite models |
 | `src/ui/media.rs` | pictures and HTML mockups shown inside replies |
-| `src/ui/preview.rs` | the Preview tab: a local server or HTML file in a native web view (`src/mac.rs`) |
+| `src/ui/preview.rs` | the Preview tab: a local server or HTML file in a native web view (`src/mac.rs`); pointing at its elements (`src/ui/point.js`) |
 | `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
 | `src/ui/import.rs` | ⌘O picker: new project, local folder, clone and its progress |
 | `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows and the create form |
