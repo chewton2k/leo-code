@@ -1022,11 +1022,12 @@ pub fn check_fix(repo: &str, dir: &str, pr: &Pr) -> Result<(), String> {
     Ok(())
 }
 
-/// Commit what a fix left in `dir` on top of `from`, the pull request's commit when the fix began; `None` when nothing changed.
+/// Commit what a fix left in `dir` on top of `from`, the pull request's commit when the fix began, and give the commit
+/// and the files it changes; `None` when nothing changed.
 /// Runs nothing the agent could have written: no hooks, file monitors, submodules or filters of the repository.
 /// Never a change to `.github`, which would run with the repository's own secrets, to agent settings, which run
 /// programs on the machines that open them, or to `.gitignore`, which keeps local secrets out of this commit.
-pub fn commit_fix(repo: &str, dir: &str, pr: &Pr, from: &str) -> Result<Option<String>, String> {
+pub fn commit_fix(repo: &str, dir: &str, pr: &Pr, from: &str) -> Result<Option<(String, Vec<String>)>, String> {
     if from.is_empty() || pr.head != from {
         return Err(format!("#{} changed on GitHub meanwhile", pr.number));
     }
@@ -1067,19 +1068,15 @@ pub fn commit_fix(repo: &str, dir: &str, pr: &Pr, from: &str) -> Result<Option<S
     let made = run(&["commit-tree", tree.trim(), "-p", from, "-m", "Address failed checks and review comments"])?.trim().to_string();
     run(&["update-ref", &format!("refs/heads/{}", pr.branch), &made, from])?;
     git_timed_at(&top, &["read-tree", &made], ACTION_TIMEOUT, Some(&git_dir), None)?;
-    Ok(Some(made))
+    Ok(Some((made, changed.split_terminator('\0').map(str::to_string).collect())))
 }
 
-/// Push `made`, a commit from `commit_fix`, from the project's own repository. Never forced.
-pub fn push_fix(repo: &str, pr: &Pr, made: &str) -> Result<(), String> {
+/// The command that pushes `made`, a commit from `commit_fix`, for the person to run.
+/// It runs no hooks: the project can keep them in a folder the fix could have written.
+pub fn push_command(repo: &str, pr: &Pr, made: &str) -> Result<String, String> {
     let remote = remote_of(repo, &pr.url, "(push)")?;
-    let run = |args: &[&str]| git_timed(repo, &[&["--no-replace-objects"], args].concat(), ACTION_TIMEOUT);
-    let default = run(&["ls-remote", "--symref", "--", &remote, "HEAD"])?;
-    let default = default.lines().find_map(|line| line.strip_prefix("ref: refs/heads/")?.strip_suffix("\tHEAD")).ok_or("GitHub did not say which branch is the default")?;
-    if default == pr.branch {
-        return Err(format!("{default} is the repository's default branch"));
-    }
-    run(&["push", "--no-verify", "--recurse-submodules=no", "--no-follow-tags", "--", &remote, &format!("{made}:refs/heads/{}", pr.branch)]).map(drop)
+    let [repo, remote, what] = [repo, &remote, &format!("{made}:refs/heads/{}", pr.branch)].map(crate::compact::quote);
+    Ok(format!("git -C {repo} -c core.hooksPath=/dev/null push --recurse-submodules=no {remote} {what}"))
 }
 
 /// A project can keep its hooks in a tracked folder, and then a pull request brings its own.

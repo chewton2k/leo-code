@@ -418,8 +418,8 @@ pub struct BranchFrom {
 #[serde(default)]
 pub struct Fixing {
     pub turn: u64,
-    /// The pull request's commit when it began, until leo has committed and pushed what the agent changed.
-    pub push: Option<String>,
+    /// The pull request's commit when it began, until leo has committed what the agent changed.
+    pub from: Option<String>,
 }
 
 /// What the person asked leo to do about pull request `number` of this thread.
@@ -440,11 +440,13 @@ pub struct PullWatch {
     pub merge_head: String,
     pub merge_base: String,
     pub fixing: Option<Fixing>,
+    /// The pull request's commit leo last committed a fix on; automatic fixing waits there until it is pushed.
+    pub committed: String,
 }
 
 impl Default for PullWatch {
     fn default() -> Self {
-        Self { number: 0, fix: false, cap: 3, tries: 0, stopped: false, tried_head: String::new(), tried_comments: vec![], merge: false, merge_head: String::new(), merge_base: String::new(), fixing: None }
+        Self { number: 0, fix: false, cap: 3, tries: 0, stopped: false, tried_head: String::new(), tried_comments: vec![], merge: false, merge_head: String::new(), merge_base: String::new(), fixing: None, committed: String::new() }
     }
 }
 
@@ -744,9 +746,9 @@ impl Thread {
         provider != Provider::Agy || !self.walled && !self.fixing()
     }
 
-    /// Whether a finished fix has yet to be pushed.
-    pub fn unpushed(&self) -> bool {
-        self.harness.pull.fixing.as_ref().is_some_and(|f| f.push.is_some()) && self.status == Status::Idle && !self.last_turn_stopped
+    /// Whether a finished fix has yet to be committed.
+    pub fn uncommitted(&self) -> bool {
+        self.harness.pull.fixing.as_ref().is_some_and(|f| f.from.is_some()) && self.status == Status::Idle && !self.last_turn_stopped
     }
 
     pub fn is_worker(&self) -> bool {
@@ -1396,7 +1398,7 @@ fn carve(wall: std::path::PathBuf, keep: &[std::path::PathBuf], walls: &mut Vec<
     }
 }
 
-/// Credentials under the home folder. A fix has no network, but what it reads could end up in the commit leo pushes.
+/// Credentials under the home folder. A fix has no network, but what it reads could end up in the commit the person pushes.
 const SECRETS: [&str; 15] = [
     ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker/config.json", ".config/gcloud", ".config/gh", ".netrc", ".git-credentials",
     ".npmrc", ".cargo/credentials.toml", ".codex/auth.json", ".claude/.credentials.json", "Library/Keychains",

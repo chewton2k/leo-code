@@ -1573,13 +1573,13 @@ impl Core {
         if let Some(c) = &t.captain {
             t.ask_push = !c.push || text.starts_with(JOB_PREFIX);
         }
-        // A retried fix still carries strangers' text, and a finished one is still to be pushed.
-        if !t.is_worker() && !t.unpushed() && !crate::github::has_data(&text) && t.harness.pull.fixing.as_ref().is_some_and(|f| f.turn <= t.turn) {
+        // A retried fix still carries strangers' text, and a finished one is still to be committed.
+        if !t.is_worker() && !t.uncommitted() && !crate::github::has_data(&text) && t.harness.pull.fixing.as_ref().is_some_and(|f| f.turn <= t.turn) {
             lift_fix(t);
         }
-        // Sent again after its guard was lifted, a fix request still carries what strangers wrote. leo pushes nothing for it.
+        // Sent again after its guard was lifted, a fix request still carries what strangers wrote. leo commits nothing for it.
         if !t.fixing() && crate::github::is_fix(&text) {
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, push: None });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, from: None });
         }
         let start = begin_turn_with(t, text, images);
         if compact {
@@ -3519,8 +3519,8 @@ fn rebuilt_context(t: &Thread) -> String {
 /// Ends a fix's guard. Its session read strangers' text, so what follows starts a new one without that text or the replies to it.
 fn lift_fix(t: &mut Thread) {
     let Some(fix) = t.harness.pull.fixing.take() else { return };
-    let said = if fix.push.is_some() {
-        format!("The fix for #{} did not finish, so leo did not push it. Its changes are still in this folder.", t.harness.pull.number)
+    let said = if fix.from.is_some() {
+        format!("The fix for #{} did not finish, so leo did not commit it. Its changes are still in this folder.", t.harness.pull.number)
     } else {
         "The fix is over, so the agent starts fresh without what it read or said during it.".into()
     };
@@ -4735,7 +4735,7 @@ pub(crate) mod tests {
             st.settings.provider_order = vec![Provider::Claude, Provider::Agy, Provider::Codex];
             let t = st.thread_mut(&lead).unwrap();
             t.provider = Provider::Claude;
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, push: None });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None });
             begin_turn(t, "fix it".into());
         });
         assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Codex);

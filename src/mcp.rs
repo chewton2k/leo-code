@@ -3180,7 +3180,7 @@ mod tests {
         c.update(|st| (st.settings.task_routing, st.settings.agy.enabled) = (true, true));
         let ask = |more: &str| run_with(&c, &lead, &format!("return leo.delegate({{task: '{TASK}', pack: false{more}}})"), RUN_LIMIT, |_, _, _| {});
         let before = ask(", key: 'a'").unwrap();
-        c.edit(&lead, |t| t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, push: None }));
+        c.edit(&lead, |t| t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None }));
         ask(", provider: 'agy'").unwrap();
         assert!(!ask(", key: 'a'").unwrap().contains(&before), "a worker from before the fix has no guard");
         let made: Vec<Provider> = c.lock().children(&lead).filter(|t| t.fixing()).map(|t| t.provider).collect();

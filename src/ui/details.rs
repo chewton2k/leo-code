@@ -177,7 +177,7 @@ impl App {
         ctx.request_repaint_after(LOAD_EVERY);
         let busy = self.thread.as_ref().is_some_and(|id| {
             let st = self.core.lock();
-            st.working(id) || st.thread(id).is_some_and(Thread::unpushed)
+            st.working(id) || st.thread(id).is_some_and(Thread::uncommitted)
         });
         if std::mem::replace(&mut self.side.busy, busy) && !busy {
             self.side.git_at = None;
@@ -370,8 +370,8 @@ impl App {
         let watch = thread.as_ref().map(|t| t.harness.pull.of(pr.number)).unwrap_or_default();
         let run = thread.as_ref().map(|t| self.core.pull_run(&t.id)).unwrap_or_default();
         let busy = thread.as_ref().is_some_and(|t| self.core.lock().working(&t.id));
-        let pushing = thread.as_ref().is_some_and(Thread::unpushed);
-        let fixing = run.preparing || pushing || busy && watch.fixing.is_some();
+        let committing = thread.as_ref().is_some_and(Thread::uncommitted);
+        let fixing = run.preparing || committing || busy && watch.fixing.is_some();
         let open = pr.state == "OPEN";
         let broken = open && (pr.count(CheckState::Failed) > 0 || pr.changes_requested && !pr.open_comments(false).is_empty());
         let pending = open && pr.count(CheckState::Pending) > 0;
@@ -389,7 +389,7 @@ impl App {
             |ui| {
                 let tag = |ui: &mut Ui, text: &str, color| ui.label(RichText::new(text).size(SMALL).color(color));
                 if fixing {
-                    let text = if pushing && !busy { "Pushing…".into() } else if watch.fix && watch.tries > 0 { format!("Try {} of {}", watch.tries, watch.cap) } else { "Fixing…".into() };
+                    let text = if committing && !busy { "Committing…".into() } else if watch.fix && watch.tries > 0 { format!("Try {} of {}", watch.tries, watch.cap) } else { "Fixing…".into() };
                     tag(ui, &text, p().agent);
                 } else if merging {
                     tag(ui, "Merging…", color);
@@ -397,7 +397,7 @@ impl App {
                     tag(ui, "Conflicts", p().bad);
                 } else if broken && thread.is_some() {
                     let button = egui::Button::new(RichText::new("Fix").color(p().text)).fill(p().tint);
-                    let button = ui.add_enabled(!busy, button).on_hover_text("Send the failing logs and open comments to this thread").on_disabled_hover_text("Waiting for the agent to finish");
+                    let button = ui.add_enabled(!busy, button).on_hover_text("Send the failing logs and open comments to this thread. leo commits the fix and you push it").on_disabled_hover_text("Waiting for the agent to finish");
                     self.hot.insert("pr-fix", button.rect);
                     if button.clicked() {
                         fix = Some(true);
@@ -515,10 +515,10 @@ impl App {
         ui.add_space(10.0);
         let mut fix = watch.fix;
         if alone {
-            let toggled = switch_row(ui, "Fix automatically", "When a check fails or a review asks for changes", &mut fix);
+            let toggled = switch_row(ui, "Fix automatically", "Commits a fix when a check fails or a review asks for changes. You push it", &mut fix);
             self.hot.insert("pr-auto", toggled.rect);
             if fix != watch.fix {
-                self.core.set_pull_watch(&t.id, pr.number, |w| (w.fix, w.tries, w.stopped, w.tried_head, w.tried_comments) = (fix, 0, false, String::new(), vec![]));
+                self.core.set_pull_watch(&t.id, pr.number, |w| (w.fix, w.tries, w.stopped, w.tried_head, w.tried_comments, w.committed) = (fix, 0, false, String::new(), vec![], String::new()));
             }
         }
         if alone && fix {

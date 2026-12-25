@@ -994,7 +994,7 @@ fn read_only(cmd: &str) -> bool {
 /// `judge` plus the rules of the thread's role: leads delegate only through leo, scouts only read.
 const PUBLISHES: &str = "pushes or changes a pull request, which this captain asks about first";
 
-const LEAVES: &str = "reaches past this folder while leo fixes a pull request; just edit the files here, and leo commits and pushes them when you finish";
+const LEAVES: &str = "reaches past this folder while leo fixes a pull request; just edit the files here, and leo commits them when you finish";
 
 /// While leo fixes a pull request, the text that started the turn came from strangers. Its sandbox has no network,
 /// so this only has to keep the agent inside it: every tool or command leo does not know to stay there is refused.
