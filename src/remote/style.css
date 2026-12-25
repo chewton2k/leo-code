@@ -1714,6 +1714,36 @@ pre code {
 
 /* State cards & skeletons */
 
+.landing {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  margin: auto;
+  padding: 24px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.landing .blot {
+  width: 48px;
+  height: 48px;
+  fill: var(--text);
+}
+
+.landing h3 {
+  margin: 14px 0 0;
+  font-size: 22px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+}
+
+.landing p {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 15px;
+}
+
 .state-card {
   display: flex;
   flex-direction: column;
@@ -1728,14 +1758,6 @@ pre code {
   border-radius: 22px;
   box-shadow: 0 4px 18px var(--shadow);
   text-align: center;
-}
-
-.state-card .tile,
-.state-card .project-icon {
-  width: 46px;
-  height: 46px;
-  border-radius: 13px;
-  font-size: 20px;
 }
 
 .state-icon {
