@@ -110,6 +110,10 @@ pub struct App {
     composing: bool,
     /// The next new thread gets its own git worktree and branch.
     worktree: bool,
+    seeded_choice: Option<(String, Option<composer::Choice>)>,
+    seeded_worktree: Option<(String, Option<bool>)>,
+    own_choice: Option<composer::Choice>,
+    own_worktree: Option<bool>,
     /// ⌃O: thinking rows and expanded tool output. Per session, not a setting.
     details: bool,
     draft: String,
@@ -305,6 +309,10 @@ impl App {
             thread,
             composing: false,
             worktree: false,
+            seeded_choice: None,
+            seeded_worktree: None,
+            own_choice: None,
+            own_worktree: None,
             details: false,
             draft: String::new(),
             drafts: Default::default(),
@@ -415,6 +423,7 @@ impl App {
         self.show_agents = false;
         self.show_settings = false;
         (self.compare, self.captain_form) = (None, None);
+        self.unseed();
         self.project = Some(id);
         self.thread = None;
         self.composing = false;
@@ -448,6 +457,7 @@ impl App {
             self.terminal = None;
         }
         drop(st);
+        self.unseed();
         self.show_agents = false;
         self.show_settings = false;
         self.thread = None;
@@ -464,6 +474,7 @@ impl App {
         if self.thread.is_none() && self.project.as_deref() == Some("") {
             self.project = self.core.lock().projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
         }
+        self.seed_defaults();
         if self.draft_key() == self.draft_owner.as_deref() {
             return;
         }
@@ -477,6 +488,52 @@ impl App {
         self.draft_owner = owner;
         self.image_previews.clear();
         self.shown_files.clear();
+    }
+
+    fn seed_defaults(&mut self) {
+        if self.thread.is_some() {
+            return;
+        }
+        let project = self.project.clone().unwrap_or_default();
+        let (choice, worktree) = {
+            let st = self.core.lock();
+            let worktree = st.project(&project).and_then(|p| p.overrides.worktree);
+            ((project.clone(), st.model_override(&project).cloned()), (project.clone(), worktree))
+        };
+        if self.seeded_choice.as_ref() != Some(&choice) {
+            self.unseed_choice();
+            if let Some(over) = choice.1.clone() {
+                self.own_choice = Some((self.provider, std::mem::take(&mut self.model), std::mem::take(&mut self.effort)));
+                (self.provider, self.model, self.effort) = over;
+            }
+            self.seeded_choice = Some(choice);
+        }
+        if self.seeded_worktree.as_ref() != Some(&worktree) {
+            self.unseed_worktree();
+            if let Some(over) = worktree.1 {
+                self.own_worktree = Some(std::mem::replace(&mut self.worktree, over));
+            }
+            self.seeded_worktree = Some(worktree);
+        }
+    }
+
+    fn unseed(&mut self) {
+        self.unseed_choice();
+        self.unseed_worktree();
+    }
+
+    fn unseed_choice(&mut self) {
+        if let Some(choice) = self.own_choice.take() {
+            (self.provider, self.model, self.effort) = choice;
+        }
+        self.seeded_choice = None;
+    }
+
+    fn unseed_worktree(&mut self) {
+        if let Some(worktree) = self.own_worktree.take() {
+            self.worktree = worktree;
+        }
+        self.seeded_worktree = None;
     }
 
     fn clear_draft(&mut self) {
@@ -1149,7 +1206,6 @@ impl eframe::App for App {
             self.providers = Default::default();
         }
         self.settings_modal(&ctx);
-        self.setup_modal(&ctx);
         self.removal_modal(&ctx);
         if let Some(text) = self.diag.take_copy() {
             ctx.copy_text(text);
@@ -1727,6 +1783,48 @@ mod tests {
         assert!(app.editor.tab == RightTab::Launcher);
         app.set_panel(false);
         assert!(!app.show_changes);
+    }
+
+    #[test]
+    fn a_new_thread_starts_with_the_projects_defaults_and_your_own_choice_comes_back() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = Core::new(store, || {});
+        let (plain, set) = (core.open_project("/tmp/leo-plain"), core.open_project("/tmp/leo-set"));
+        let choice = (Provider::Codex, "gpt-w".to_string(), "low".to_string());
+        core.set_project_overrides(&set, Overrides { model: Some(choice.clone()), worktree: Some(true), ..Default::default() });
+        let mut app = App::new(core, lock, Default::default());
+        app.select_project(plain.clone());
+        app.sync_draft();
+        app.model = "mine".into();
+        let own = (app.provider, app.model.clone(), app.effort.clone(), app.worktree);
+
+        app.select_project(set.clone());
+        app.sync_draft();
+        assert_eq!((app.provider, app.model.clone(), app.effort.clone(), app.worktree), (choice.0, choice.1.clone(), choice.2.clone(), true));
+
+        app.model = "picked".into();
+        app.sync_draft();
+        assert_eq!(app.model, "picked");
+        app.new_thread();
+        app.sync_draft();
+        assert_eq!(app.model, "gpt-w");
+
+        app.worktree = false;
+        let other = (choice.0, "gpt-x".to_string(), "low".to_string());
+        app.core.set_project_overrides(&set, Overrides { model: Some(other), worktree: Some(true), ..Default::default() });
+        app.sync_draft();
+        assert_eq!((app.model.as_str(), app.worktree), ("gpt-x", false), "a new model default leaves your Local choice alone");
+        app.model = "picked".into();
+        let model = app.core.lock().model_override(&set).cloned();
+        app.core.set_project_overrides(&set, Overrides { model, ..Default::default() });
+        app.sync_draft();
+        assert_eq!(app.model, "picked", "a new worktree default leaves your model alone");
+
+        app.select_project(plain);
+        app.sync_draft();
+        assert_eq!((app.provider, app.model.clone(), app.effort.clone(), app.worktree), own);
     }
 
     #[test]

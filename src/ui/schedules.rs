@@ -570,7 +570,8 @@ impl App {
             let mut threads: Vec<&Thread> = eligible(&st, &form.project).collect();
             threads.sort_by_key(|t| std::cmp::Reverse(t.last_active));
             let threads: Vec<(String, String, Choice)> = threads.iter().map(|t| (t.id.clone(), t.title.clone(), shown_choice(t))).collect();
-            (projects, threads, st.settings.autonomous)
+            let autonomous = st.project(&form.project).and_then(|p| p.overrides.autonomous).unwrap_or(st.settings.autonomous);
+            (projects, threads, autonomous)
         };
         if form.target.as_ref().is_some_and(|id| threads.iter().all(|(t, ..)| t != id)) {
             form.target = None;
