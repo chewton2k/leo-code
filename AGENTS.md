@@ -33,6 +33,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/graph.rs` | built-in repository index, symbol queries, relevance ranking, repo maps |
 | `src/machine.rs` | this computer's name, CPU, memory and disk |
 | `src/env.rs` | login-shell PATH and executable resolution |
+| `src/draft.rs` | commit messages and pull request text written by the provider's small model |
 | `src/driver.rs` | scripted UI input, checks, reports and screenshots for user tests |
 | `src/mac.rs` | macOS application hiding and window controls |
 | `src/e2e.rs` | ignored real-provider integration tests and routing evals |

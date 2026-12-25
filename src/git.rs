@@ -1137,12 +1137,30 @@ pub fn worktree_state(repo: &str, path: &str) -> Result<(bool, usize), String> {
     worktree_counts(repo, path).map(|(dirty, ahead)| (dirty > 0, ahead))
 }
 
-pub fn create_pr(cwd: &str) -> Result<String, String> {
+/// The branch pull requests go into, when the clone knows it.
+pub fn base_branch(cwd: &str) -> Option<String> {
+    let base = git_timed(cwd, &["rev-parse", "--abbrev-ref", "origin/HEAD"], READ_TIMEOUT).ok()?;
+    base.trim().strip_prefix("origin/").filter(|b| !b.is_empty() && *b != "HEAD").map(str::to_string)
+}
+
+/// Commit messages and diff of this branch since it left the default branch.
+pub fn branch_work(cwd: &str) -> Result<(String, String), String> {
+    let range = format!("{}..HEAD", merge_base(cwd)?);
+    let log = git_timed(cwd, &["log", "-n", "50", "--no-color", "--format=- %s%n%b", &range], READ_TIMEOUT)?;
+    if log.trim().is_empty() {
+        return Err("This branch has no commits of its own yet".into());
+    }
+    Ok((log.chars().take(8000).collect(), git_timed(cwd, &["diff", "--no-color", &range, "--", ".", ":(exclude,glob)**/.env*"], READ_TIMEOUT)?))
+}
+
+pub fn create_pr(cwd: &str, title: &str, body: &str, base: Option<&str>) -> Result<String, String> {
+    if base.is_some() && current_branch(cwd).as_deref() == base {
+        return Err(format!("This folder is on {}. A pull request needs its own branch.", base.unwrap_or_default()));
+    }
     git(cwd, &["push", "-u", "origin", "HEAD"])?;
-    let mut command = Command::new("gh");
-    command.args(["pr", "create", "--fill"]).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0");
-    let out = timed(command, cwd, "gh pr create", ACTION_TIMEOUT, None)?;
-    Ok(String::from_utf8_lossy(&out).trim().to_string())
+    let mut args = vec!["pr".to_string(), "create".into(), format!("--title={title}"), format!("--body={body}")];
+    args.extend(base.map(|b| format!("--base={b}")));
+    gh(cwd, &args.iter().map(String::as_str).collect::<Vec<_>>(), ACTION_TIMEOUT)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

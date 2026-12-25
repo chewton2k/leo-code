@@ -40,7 +40,21 @@ pub fn lines_lossy(mut reader: impl std::io::BufRead) -> impl Iterator<Item = St
 /// (first 64 KB); the rest is read and dropped so the child never blocks on a full pipe. Past `limit` the whole group
 /// is killed and the error kind is `TimedOut`.
 pub fn run_capped(cmd: &mut Command, limit: Duration, max_bytes: usize) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn()?;
+    run_with(cmd.stdin(Stdio::null()), None, limit, max_bytes)
+}
+
+/// `run_capped` with `input` on stdin.
+pub fn run_fed(cmd: &mut Command, input: &[u8], limit: Duration, max_bytes: usize) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    run_with(cmd.stdin(Stdio::piped()), Some(input.to_vec()), limit, max_bytes)
+}
+
+fn run_with(cmd: &mut Command, input: Option<Vec<u8>>, limit: Duration, max_bytes: usize) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn()?;
+    if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = std::io::Write::write_all(&mut pipe, &input);
+        });
+    }
     let (out, out_reader) = drain(child.stdout.take().expect("stdout is piped"), max_bytes);
     let (err, err_reader) = drain(child.stderr.take().expect("stderr is piped"), max_bytes.min(1 << 16));
     let end = Instant::now() + limit;

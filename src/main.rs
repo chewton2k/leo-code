@@ -5,6 +5,7 @@ mod codex;
 mod compact;
 mod computer;
 mod core;
+mod draft;
 mod driver;
 #[cfg(test)]
 mod e2e;

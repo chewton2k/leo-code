@@ -121,6 +121,10 @@ impl App {
         self.side.git.pr.clone()
     }
 
+    pub(super) fn side_totals(&self) -> Option<(usize, usize)> {
+        self.side.git.totals
+    }
+
     pub(super) fn pulls_loading(&self) -> bool {
         self.side.dir.is_some() && !self.side.git.loaded
     }

@@ -656,6 +656,16 @@ fn write_editable_file(root: &str, rel: &str, expected: Option<&str>, text: &str
     Ok(std::fs::metadata(&path).ok().map(|m| file_sig(&m)))
 }
 
+pub(super) type Drafted = Result<(String, String), String>;
+
+#[derive(Clone, Default)]
+pub(super) struct PrForm {
+    title: String,
+    body: String,
+    base: Option<String>,
+    base_job: Option<Job<Option<String>>>,
+}
+
 impl App {
     pub(super) fn save_editor_recovery(&mut self) {
         if let Err(error) = self.editor.persist_recovery(&self.core.store) {
@@ -1494,6 +1504,7 @@ impl App {
             (self.review.confirm, self.review.error, self.review.outdated) = (None, None, false);
         }
         self.finish_review();
+        self.finish_draft(ctx);
         if let Some((path, result)) = self
             .changes_job
             .as_ref()
@@ -1525,9 +1536,18 @@ impl App {
             if self.git_project.as_ref() == Some(path) {
                 self.changes_at = None;
             }
+            if message.is_none() && !self.bringing && result.is_ok() {
+                self.pr_forms.remove(&owner);
+                self.refresh_side();
+            }
             self.git_note = Some((owner, result));
             self.git_job = None;
             self.bringing = false;
+        }
+
+        // The Changes view says whether this branch has a pull request already.
+        if self.show_changes && !self.show_settings && self.editor.tab == RightTab::Changes && !self.first_frame {
+            self.poll_side(ctx);
         }
 
         // Polling git spawns several processes; skip it while the window is in the background. A refresh is
@@ -1579,6 +1599,7 @@ impl App {
                 self.commit_msg.clear();
             }
             self.git_note = None;
+            let form = self.pr_forms.get(&notes_id(&self.git_project, &self.git_thread)).cloned().unwrap_or_default();
             let commit = message.clone();
             // Discard a refresh that started before this Git action.
             self.changes_at = None;
@@ -1589,7 +1610,7 @@ impl App {
                 spawn_job(ctx, move || match (commit, staged) {
                     (Some(message), Some((root, shown))) => crate::git::commit_staged(&root, &message, &shown),
                     (Some(message), None) => crate::git::commit(&cwd, &message, &paths),
-                    (None, _) => crate::git::create_pr(&cwd),
+                    (None, _) => crate::git::create_pr(&cwd, form.title.trim(), form.body.trim(), form.base.as_deref()),
                 }),
             ));
         }
@@ -1938,12 +1959,20 @@ impl App {
                 }
                 return;
             }
-            if files.is_empty() && staged.is_empty() {
+            let settled = matches!(changes, Some(Ok(_))) && self.git_thread.is_some();
+            if files.is_empty() && staged.is_empty() && settled {
+                let pr = self.branch_pr().filter(|pr| pr.state == "OPEN");
+                if !self.side_totals().is_some_and(|(added, removed)| added + removed > 0) {
+                    super::activity::empty(ui, "No changes in this thread", "Edits show here as the agent makes them.");
+                } else {
+                    let next = pr.map_or("Create a pull request when you are ready.".into(), |pr| format!("Pull request #{} is open.", pr.number));
+                    super::activity::empty(ui, "Everything is committed", &next);
+                }
+            } else if files.is_empty() && staged.is_empty() {
                 let (text, color) = match &changes {
                     Some(Err(e)) => (e.as_str(), p().muted),
                     None if self.git_project.is_none() && self.git_thread.is_some() => ("Worktree unavailable", p().muted),
                     None if self.changes_job.is_some() => ("Checking for changes…", p().faint),
-                    _ if self.git_thread.is_some() => ("No changes in this thread", p().faint),
                     _ => ("No changes", p().faint),
                 };
                 Frame::new().inner_margin(16).show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).color(color)).wrap()));
@@ -2324,6 +2353,136 @@ impl App {
         expanded
     }
 
+    /// The provider that writes this thread's drafts: its own, when it can.
+    fn drafter(&self) -> Option<Provider> {
+        let st = self.core.lock();
+        let provider = self.git_thread.as_ref().and_then(|id| st.thread(id)).map_or_else(|| st.settings.provider(), |t| t.provider);
+        (provider != Provider::Agy && st.settings.prefs(provider).enabled).then_some(provider)
+    }
+
+    fn start_draft(&mut self, ctx: &egui::Context, owner: egui::Id, diff: Option<String>) {
+        let (Some(provider), Some(cwd), None) = (self.drafter(), self.git_project.clone(), &self.draft_job) else { return };
+        self.draft_error = None;
+        let (core, for_pull) = (self.core.clone(), diff.is_none());
+        self.draft_job = Some((owner, for_pull, spawn_job(ctx, move || {
+            let text = match &diff {
+                Some(diff) => crate::draft::commit(&core, provider, diff).map(|title| (title, String::new())),
+                None => crate::draft::pull(&core, provider, &cwd),
+            };
+            let what = provider.short_label();
+            text.map_err(|why| {
+                core.log_event("draft", "", serde_json::json!({"provider": what, "error": crate::github::one_line(&why, 300)}));
+                if why.contains("no commits") { format!("{why}.") } else { format!("Could not write a draft. {what} did not answer.") }
+            })
+        })));
+    }
+
+    fn finish_draft(&mut self, ctx: &egui::Context) {
+        let Some((owner, for_pull, result)) = self.draft_job.as_ref().and_then(|(owner, pull, job)| Some((*owner, *pull, job.lock().unwrap_or_else(|e| e.into_inner()).take()?))) else {
+            return;
+        };
+        self.draft_job = None;
+        match result {
+            Err(why) => self.draft_error = Some((owner, why)),
+            Ok((title, body)) if for_pull => {
+                // Words typed while it was writing stay.
+                if let Some(form) = self.pr_forms.get_mut(&owner).filter(|f| f.title.is_empty() && f.body.is_empty()) {
+                    (form.title, form.body) = (title, body);
+                }
+            }
+            Ok((title, _)) if owner == notes_id(&self.git_project, &self.git_thread) => self.commit_msg = title,
+            Ok((title, _)) => {
+                ctx.data_mut(|d| d.insert_temp(owner.with("commit"), title));
+            }
+        }
+    }
+
+    fn draft_failure(&mut self, ui: &mut Ui, owner: egui::Id) -> bool {
+        let Some((_, why)) = self.draft_error.clone().filter(|(of, _)| *of == owner) else { return false };
+        let mut again = false;
+        error_card(ui, &why, |ui| again = ui.button("Try again").clicked());
+        again
+    }
+
+    fn pr_form(&mut self, ui: &mut Ui, owner: egui::Id) {
+        if let Some(form) = self.pr_forms.get_mut(&owner)
+            && let Some(base) = form.base_job.as_ref().and_then(|job| job.lock().unwrap_or_else(|e| e.into_inner()).take())
+        {
+            (form.base, form.base_job) = (base, None);
+        }
+        if self.draft_failure(ui, owner) {
+            self.start_draft(ui.ctx(), owner, None);
+        }
+        let writing = self.draft_job.as_ref().is_some_and(|(of, pull, _)| *of == owner && *pull);
+        let creating = self.git_job.as_ref().is_some_and(|(_, of, msg, _)| *of == owner && msg.is_none());
+        let idle = self.git_job.is_none() && !self.review.busy();
+        let Some(form) = self.pr_forms.get_mut(&owner) else { return };
+        let heading = form.base.as_ref().map_or("New pull request".into(), |base| format!("New pull request into {base}"));
+        ui.label(RichText::new(heading).size(12.0).color(p().muted));
+        let hint = |text: &str| RichText::new(if writing { "Writing…" } else { text }).color(p().muted);
+        let title = egui::TextEdit::singleline(&mut form.title).id(owner.with("pr-title")).hint_text(hint("Title"));
+        let title = ui.add(title.background_color(p().tint).desired_width(f32::INFINITY).margin(Margin::symmetric(12, 8)));
+        self.hot.insert("pr-title", title.rect);
+        let body = egui::TextEdit::multiline(&mut form.body).id(owner.with("pr-body")).hint_text(hint("Description")).desired_rows(4);
+        egui::ScrollArea::vertical().id_salt("pr-body").max_height(180.0).show(ui, |ui| {
+            ui.add(body.background_color(p().tint).desired_width(f32::INFINITY).margin(Margin::symmetric(12, 8)));
+        });
+        let ready = idle && !form.title.trim().is_empty();
+        ui.horizontal(|ui| {
+            let create = ui.add_enabled(ready, primary_button(if creating { "Creating PR…" } else { "Create PR" }));
+            let create = create.on_disabled_hover_text(if idle { "Write a title first" } else { "Waiting for Git" });
+            self.hot.insert("pr-create", create.rect);
+            if create.clicked() {
+                self.start_git_action(ui.ctx(), None, vec![], None);
+            }
+            if ui.add_enabled(!creating, egui::Button::new("Cancel").min_size(egui::vec2(0.0, 28.0))).clicked() {
+                self.pr_forms.remove(&owner);
+                self.draft_error = None;
+            }
+        });
+    }
+
+    fn git_result(&self, ui: &mut Ui, store: egui::Id) {
+        if let Some((owner, note)) = &self.git_note
+            && *owner == store
+        {
+            let (text, color) = match note {
+                Ok(t) => (t.as_str(), p().muted),
+                Err(e) => (e.as_str(), p().danger),
+            };
+            egui::ScrollArea::vertical().max_height(88.0).min_scrolled_height(0.0).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).selectable(true).wrap());
+            });
+        }
+    }
+
+    fn commit_field(&mut self, ui: &mut Ui, owner: egui::Id, view: &crate::git::ChangeView) {
+        let staged = !view.staged.is_empty();
+        let nothing = !staged && view.committable.is_empty();
+        let drafter = self.drafter();
+        let writing = self.draft_job.as_ref().is_some_and(|(of, pull, _)| *of == owner && !*pull);
+        let mut draft = self.draft_failure(ui, owner);
+        Frame::new().fill(p().tint).corner_radius(8).inner_margin(Margin { left: 12, right: 4, top: 3, bottom: 3 }).show(ui, |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
+                let button = egui::Button::new("Draft").frame_when_inactive(false).min_size(egui::vec2(0.0, 28.0));
+                let button = ui
+                    .add_enabled(!nothing && self.draft_job.is_none() && self.git_job.is_none() && drafter.is_some(), button)
+                    .on_hover_text("Write this from the diff")
+                    .on_disabled_hover_text(if drafter.is_none() { "This thread's provider cannot write drafts" } else if nothing { "No changes to describe" } else { "Waiting for the last draft or Git" });
+                self.hot.insert("draft-commit", button.rect);
+                draft |= button.clicked();
+                let hint = if writing { "Writing…" } else { "Commit message" };
+                let edit = egui::TextEdit::singleline(&mut self.commit_msg).id(owner.with("commit-edit")).hint_text(RichText::new(hint).color(p().muted));
+                ui.add(edit.frame(Frame::NONE).interactive(!writing).desired_width(ui.available_width()));
+            });
+        });
+        if draft {
+            self.commit_msg.clear();
+            let diff = if staged { crate::draft::diff_text(view.staged.iter()) } else { crate::draft::diff_text(view.files.iter().filter(|f| view.committable.contains(&f.path))) };
+            self.start_draft(ui.ctx(), owner, Some(diff));
+        }
+    }
+
     fn changes_footer(&mut self, ui: &mut Ui, view: &crate::git::ChangeView) {
         let (files, committable) = (view.files.as_slice(), view.committable.as_slice());
         let staged = view.staged.len();
@@ -2336,15 +2495,13 @@ impl App {
                 ui.set_max_height((available.height() - margin.sum().y - ui.spacing().interact_size.y).max(0.0));
                 let r = ui.max_rect();
                 ui.painter().hline(available.x_range(), r.top() - f32::from(margin.top), Stroke::new(1.0, p().line));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.commit_msg)
-                        .id(notes_id(&self.git_project, &self.git_thread).with("commit-edit"))
-                        .hint_text(RichText::new("Commit message").color(p().muted))
-                        .background_color(p().tint)
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(12, 8)),
-                );
                 let store = notes_id(&self.git_project, &self.git_thread);
+                if self.pr_forms.contains_key(&store) {
+                    self.pr_form(ui, store);
+                    self.git_result(ui, store);
+                    return;
+                }
+                self.commit_field(ui, store, view);
                 let notes = ui.data(|d| d.get_temp::<Vec<DiffNote>>(store)).unwrap_or_default();
                 let (other, enabled) = {
                     let st = self.core.lock();
@@ -2399,8 +2556,16 @@ impl App {
                     }
                     let label = if pending == Some(false) && !self.bringing { "Creating PR…" } else { "Create PR" };
                     let pr = egui::Button::new((ico(icon::GITHUB_LOGO).color(p().link), label));
-                    if ui.add_enabled(idle, pr).clicked() {
-                        self.start_git_action(ui.ctx(), None, vec![], None);
+                    let open = self.branch_pr().filter(|pr| pr.state == "OPEN");
+                    let pr = ui.add_enabled(idle && open.is_none(), pr);
+                    let pr = pr.on_disabled_hover_text(open.map_or("Waiting for Git".into(), |pr| format!("Pull request #{} is open", pr.number)));
+                    self.hot.insert("create-pr", pr.rect);
+                    if pr.clicked()
+                        && let Some(cwd) = self.git_project.clone()
+                    {
+                        let base_job = Some(spawn_job(ui.ctx(), move || crate::git::base_branch(&cwd)));
+                        self.pr_forms.insert(store, PrForm { base_job, ..Default::default() });
+                        self.start_draft(ui.ctx(), store, None);
                     }
                 });
                 self.bring_controls(ui, store);
@@ -2432,17 +2597,7 @@ impl App {
                     };
                     self.send_to_focused_or_new(&prompt, other, false);
                 }
-                if let Some((owner, note)) = &self.git_note
-                    && *owner == store
-                {
-                    let (text, color) = match note {
-                        Ok(t) => (t.as_str(), p().muted),
-                        Err(e) => (e.as_str(), p().danger),
-                    };
-                    egui::ScrollArea::vertical().max_height(88.0).min_scrolled_height(0.0).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).selectable(true).wrap());
-                    });
-                }
+                self.git_result(ui, store);
             },
         );
         if (footer.response.rect.bottom() - available.bottom()).abs() > 0.5 {
