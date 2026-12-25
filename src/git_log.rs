@@ -19,6 +19,8 @@ pub struct Commit {
     pub committed: i64,
     pub subject: String,
     pub body: String,
+    /// A shallow clone ends here: git leaves out the parents, so what changed is unknown.
+    pub cut: bool,
 }
 
 impl Commit {
@@ -44,6 +46,8 @@ pub enum RefKind {
 pub struct Ref {
     pub kind: RefKind,
     pub name: String,
+    /// The name without its remote.
+    pub branch: String,
     pub commit: String,
 }
 
@@ -59,6 +63,8 @@ pub struct Refs {
     pub head: Option<String>,
     pub branch: Option<String>,
     pub default: Option<DefaultBranch>,
+    /// Where a shallow clone's history ends.
+    pub shallow: HashSet<String>,
     pub key: String,
 }
 
@@ -86,10 +92,6 @@ pub enum Trouble {
     Failed(String),
 }
 
-pub fn branch_name(remote_ref: &str) -> &str {
-    remote_ref.split_once('/').map_or(remote_ref, |(_, name)| name)
-}
-
 fn read_refs(cwd: &str) -> Result<Refs, String> {
     let raw = git_timed(
         cwd,
@@ -97,7 +99,7 @@ fn read_refs(cwd: &str) -> Result<Refs, String> {
             "for-each-ref",
             "--sort=version:refname",
             "--sort=creatordate",
-            "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)",
+            "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(objecttype)%(*objecttype)",
             "refs/heads",
             "refs/remotes",
             "refs/tags",
@@ -110,21 +112,31 @@ fn read_refs(cwd: &str) -> Result<Refs, String> {
         Err(e) => return Err(e),
     };
     let branch = git_timed(cwd, &["branch", "--show-current"], READ_TIMEOUT)?.trim().to_owned();
+    let shallow = git_timed(cwd, &["rev-parse", "--git-path", "shallow"], READ_TIMEOUT)?;
+    let shallow = std::fs::read_to_string(std::path::Path::new(cwd).join(shallow.trim_end())).unwrap_or_default();
+    let remotes = git_timed(cwd, &["remote"], READ_TIMEOUT)?;
     let mut remote_heads = vec![];
     let mut list = vec![];
     for line in raw.lines() {
         let fields: Vec<&str> = line.split('\0').collect();
-        let [name, object, peeled, target] = fields[..] else { continue };
+        let [name, object, peeled, target, kind] = fields[..] else { continue };
+        if !kind.ends_with("commit") {
+            continue;
+        }
         let commit = if peeled.is_empty() { object } else { peeled }.to_owned();
         if let Some(name) = name.strip_prefix("refs/remotes/") {
             match name.strip_suffix("/HEAD").filter(|_| !target.is_empty()) {
-                Some(remote) => remote_heads.push((remote == "origin", target.rsplit_once(&format!("/{remote}/")).map_or(target, |(_, b)| b).to_owned(), commit)),
-                None => list.push(Ref { kind: RefKind::Remote, name: name.into(), commit }),
+                Some(remote) => remote_heads.push((remote == "origin", target.strip_prefix(&format!("refs/remotes/{remote}/")).unwrap_or(target).to_owned(), commit)),
+                None => {
+                    let known = remotes.lines().filter_map(|r| name.strip_prefix(r)?.strip_prefix('/')).min_by_key(|b| b.len());
+                    let branch = known.or(name.split_once('/').map(|(_, b)| b)).unwrap_or(name).into();
+                    list.push(Ref { kind: RefKind::Remote, name: name.into(), branch, commit });
+                }
             }
         } else if let Some(name) = name.strip_prefix("refs/heads/") {
-            list.push(Ref { kind: RefKind::Local, name: name.into(), commit });
+            list.push(Ref { kind: RefKind::Local, name: name.into(), branch: name.into(), commit });
         } else if let Some(name) = name.strip_prefix("refs/tags/") {
-            list.push(Ref { kind: RefKind::Tag, name: name.into(), commit });
+            list.push(Ref { kind: RefKind::Tag, name: name.into(), branch: name.into(), commit });
         }
     }
     let named = |kind, name: &str| list.iter().find(|r: &&Ref| r.kind == kind && r.name == name);
@@ -139,13 +151,11 @@ fn read_refs(cwd: &str) -> Result<Refs, String> {
                 .into_iter()
                 .find_map(|(kind, name)| named(kind, name))
                 .or(if let [only] = locals[..] { Some(only) } else { None })
-                .map(|r| DefaultBranch {
-                    name: if r.kind == RefKind::Remote { branch_name(&r.name) } else { &r.name }.to_owned(),
-                    commit: r.commit.clone(),
-                })
+                .map(|r| DefaultBranch { name: r.branch.clone(), commit: r.commit.clone() })
         });
-    let key = format!("{raw}\0{head:?}\0{branch}");
-    Ok(Refs { list, head, branch: Some(branch).filter(|b| !b.is_empty()), default, key })
+    let key = format!("{raw}\0{head:?}\0{branch}\0{shallow}\0{remotes}");
+    let shallow = shallow.lines().map(str::to_owned).collect();
+    Ok(Refs { list, head, branch: Some(branch).filter(|b| !b.is_empty()), default, shallow, key })
 }
 
 /// The newest `limit` commits on any branch, remote branch, tag or HEAD, children always before their parents.
@@ -185,6 +195,9 @@ pub fn read(cwd: &str, limit: usize, known: Option<&Arc<Log>>) -> Result<Arc<Log
     log.commits = parse_log(&raw);
     log.more = log.commits.len() > limit;
     log.commits.truncate(limit);
+    for commit in &mut log.commits {
+        commit.cut = log.refs.shallow.contains(&commit.hash);
+    }
     Ok(Arc::new(log))
 }
 
@@ -203,6 +216,7 @@ fn parse_log(raw: &str) -> Vec<Commit> {
             committed: f[5].parse().unwrap_or(0),
             subject: f[6].into(),
             body: f[7].trim_end().into(),
+            cut: false,
         })
         .collect()
 }
@@ -358,7 +372,7 @@ impl Graph {
 
         let mut tips: Vec<(&str, Vec<usize>)> = vec![];
         for r in refs.list.iter().filter(|r| r.kind != RefKind::Tag) {
-            let name = if r.kind == RefKind::Remote { branch_name(&r.name) } else { &r.name };
+            let name = r.branch.as_str();
             let Some(i) = at(&r.commit).filter(|&i| !landed[i]) else { continue };
             match tips.iter_mut().find(|(n, _)| *n == name) {
                 Some((_, found)) => found.push(i),
@@ -394,7 +408,7 @@ impl Graph {
                 let base: Vec<usize> = refs
                     .list
                     .iter()
-                    .filter(|r| (r.kind == RefKind::Remote && branch_name(&r.name) == base) || (r.kind == RefKind::Local && r.name == *base))
+                    .filter(|r| r.kind != RefKind::Tag && r.branch == *base)
                     .filter_map(|r| at(&r.commit))
                     .collect();
                 // Without the base branch only the head itself is known to belong to the pull request.
@@ -525,6 +539,14 @@ pub struct Row {
     pub below: Vec<Line>,
 }
 
+impl Row {
+    /// The lines that run on below this row, one for each lane. A line that joins a lane comes after the one it joins.
+    pub fn rails(&self) -> impl Iterator<Item = &Line> {
+        let mut lanes = HashSet::new();
+        self.below.iter().filter(move |l| lanes.insert(l.to))
+    }
+}
+
 pub struct Layout<'a> {
     pub rows: Vec<Row>,
     pub lanes: usize,
@@ -602,6 +624,9 @@ pub struct Detail {
 }
 
 pub fn detail(cwd: &str, commit: &Commit) -> Result<Detail, String> {
+    if commit.cut {
+        return Err("This shallow clone ends at this commit, so git cannot tell what it changed.".into());
+    }
     let base = match commit.parents.first() {
         Some(parent) => parent.clone(),
         None => git_timed(cwd, &["hash-object", "-t", "tree", "/dev/null"], READ_TIMEOUT)?.trim().to_owned(),
@@ -706,6 +731,14 @@ mod tests {
 
     fn check(nodes: &[Node], first: Option<&str>) {
         let drawn = layout(nodes, first);
+        for pair in drawn.rows.windows(2) {
+            let mut beside: Vec<Line> = pair[0].rails().copied().collect();
+            beside.sort_by_key(|l| l.to);
+            let mut next = pair[1].above.clone();
+            next.sort_by_key(|l| l.from);
+            let what = |l: &Line| (l.source, l.dashed, l.side);
+            assert_eq!(beside.iter().map(|l| (l.to, what(l))).collect::<Vec<_>>(), next.iter().map(|l| (l.from, what(l))).collect::<Vec<_>>());
+        }
         for (node, ends) in nodes.iter().zip(traced(nodes, &drawn)) {
             assert_eq!(ends, node.parents, "parents of {}", node.id);
         }
@@ -1031,6 +1064,55 @@ mod tests {
         assert_eq!(uncommitted(&repo.cwd), Some(2));
         repo.commit("second");
         assert_eq!(read(&repo.cwd, PAGE, Some(&log)).unwrap().commits.len(), 2);
+    }
+
+    #[test]
+    fn the_end_of_a_shallow_clone_is_not_taken_for_the_first_commit() {
+        let mut repo = Repo::busy();
+        repo.git(&["switch", "-q", "main"]);
+        let shallow = format!("{}/../shallow", repo.cwd);
+        repo.git(&["clone", "-q", "--depth", "2", &format!("file://{}", repo.cwd), &shallow]);
+        let graph = Graph::new(read(&shallow, PAGE, None).unwrap(), Default::default());
+        assert_eq!(graph.commits().len(), 2);
+        assert_eq!(detail(&shallow, &graph.commits()[0]).unwrap().files.len(), 1);
+        let end = detail(&shallow, &graph.commits()[1]);
+        assert!(end.as_ref().is_err_and(|e| e.contains("shallow")), "{:?}", end.map(|d| d.files.len()));
+    }
+
+    #[test]
+    fn a_nul_inside_a_commit_does_not_shift_the_ones_after_it() {
+        let mut repo = Repo::new();
+        let first = repo.commit("first");
+        let tree = repo.git(&["rev-parse", "HEAD^{tree}"]);
+        let raw = format!("{}/raw", repo.cwd);
+        for who in ["Bo", "B\0o"] {
+            std::fs::write(&raw, format!("tree {tree}\nparent {first}\nauthor {who} <a@a> 1700009999 +0000\ncommitter A <a@a> 1700009999 +0000\n\nsub\0ject\n\nbo\0dy\n")).unwrap();
+            let odd = repo.git(&["hash-object", "-t", "commit", "-w", "--literally", &raw]);
+            repo.git(&["update-ref", "refs/heads/odd", &odd]);
+            let log = read(&repo.cwd, PAGE, None).unwrap();
+            let seen: Vec<(&str, &str)> = log.commits.iter().map(|c| (c.hash.as_str(), c.subject.as_str())).collect();
+            assert_eq!(seen, [(odd.as_str(), "sub"), (first.as_str(), "first")]);
+        }
+    }
+
+    #[test]
+    fn branch_names_keep_their_slashes_and_only_commit_tags_count() {
+        let mut repo = Repo::new();
+        repo.commit("first");
+        let blob = repo.git(&["rev-parse", "HEAD:first"]);
+        repo.git(&["tag", "a-file", &blob]);
+        repo.git(&["remote", "add", "team/fork", "/nowhere"]);
+        repo.git(&["update-ref", "refs/remotes/team/fork/fix", "main"]);
+        repo.git(&["update-ref", "refs/remotes/origin/feat/origin/next", "main"]);
+        repo.git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feat/origin/next"]);
+        let log = read(&repo.cwd, PAGE, None).unwrap();
+        assert_eq!(log.refs.default.as_ref().unwrap().name, "feat/origin/next");
+        assert!(!log.refs.tagged());
+        repo.on("later", "main");
+        let tip = repo.commit("later");
+        repo.git(&["update-ref", "refs/remotes/team/fork/fix", &tip]);
+        repo.git(&["branch", "-q", "-m", "later", "fix"]);
+        assert_eq!(info(&repo.graph(PAGE, vec![]), "later").branches, ["fix"]);
     }
 
     #[test]

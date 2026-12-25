@@ -1,6 +1,6 @@
 use super::*;
 use crate::git::Pull;
-use crate::git_log::{self, Commit, Detail, Graph, Line, Log, PAGE, RefKind, Row, Status, Trouble, View, branch_name};
+use crate::git_log::{self, Commit, Detail, Graph, Line, Log, PAGE, RefKind, Row, Status, Trouble, View};
 use egui::collapsing_header::CollapsingState;
 
 const READ_EVERY: Duration = Duration::from_secs(3);
@@ -174,8 +174,7 @@ impl Canvas<'_> {
     }
 
     fn rails(&self, painter: &egui::Painter, r: usize, rect: egui::Rect) {
-        let mut lanes = HashSet::new();
-        for line in self.view.rows[r].below.iter().rev().filter(|l| lanes.insert(l.to)) {
+        for line in self.view.rows[r].rails() {
             self.line(painter, &Line { from: line.to, ..*line }, rect.top(), rect.bottom());
         }
     }
@@ -196,11 +195,15 @@ fn state_text(graph: &Graph, i: usize) -> String {
     let main = refs.default.as_ref().map_or("", |d| d.name.as_str());
     let pull = info.pull.map(|k| &graph.pulls[k]);
     let branches = listed(&info.branches);
+    let shallow = !refs.shallow.is_empty();
     let place = match (info.status, info.number) {
-        (Status::Main, number) if commits[i].parents.len() > 1 && !info.branches.is_empty() => {
+        (Status::Main, number) if commits[i].parents.len() > 1 => {
+            let hashes: Vec<String> = commits[i].parents[1..].iter().map(|p| p.chars().take(7).collect()).collect();
+            let branches = if info.branches.is_empty() { listed(&hashes) } else { branches };
             format!("Merged {branches} into {main}{}.", number.map_or(String::new(), |n| format!(" through #{n}")))
         }
         (Status::Main, Some(n)) => format!("Landed on {main} through #{n}."),
+        (Status::Main, None) if commits[i].cut => format!("On {main}, where this shallow clone ends."),
         (Status::Main, None) => format!("Committed on {main}."),
         (Status::Merged, number) => match (info.via, pull, number) {
             (Some(_), _, Some(n)) if info.branches.is_empty() => format!("In {main} through #{n}."),
@@ -217,6 +220,7 @@ fn state_text(graph: &Graph, i: usize) -> String {
                         format!("Pull request #{} was {how} into {} as {}, so this commit itself is not there.", pull.number, pull.base, m.short)
                     }
                     Some(m) => format!("Pull request #{} was merged into {} as {}.", pull.number, pull.base, m.short),
+                    None if graph.log.more || shallow => format!("Pull request #{} was merged into {}.", pull.number, pull.base),
                     None => format!("Pull request #{} is merged into {} on GitHub. That merge has not been fetched here.", pull.number, pull.base),
                 }
             }
@@ -228,13 +232,14 @@ fn state_text(graph: &Graph, i: usize) -> String {
         }
         (Status::Unpushed, _) => format!("On {branches}, not on any remote."),
         (Status::Other, _) if main.is_empty() => format!("On {branches}."),
+        (Status::Other, _) if shallow => format!("On {branches}, not in the part of {main} this shallow clone has."),
         (Status::Other, _) => format!("On {branches}, not in {main}."),
     };
     let closed = pull.filter(|p| p.state == "CLOSED").map(|p| format!(" Pull request #{} was closed without merging.", p.number));
     let landed = info.status == Status::Main || info.via.is_some();
     let released = match &info.released {
         Some(tag) => format!(" Released in {tag}."),
-        None if landed && refs.tagged() => " Not released yet.".into(),
+        None if landed && refs.tagged() && !shallow => " Not released yet.".into(),
         None => String::new(),
     };
     format!("{place}{}{released}", closed.unwrap_or_default())
@@ -250,7 +255,7 @@ fn chips_of(graph: &Graph, i: usize) -> Vec<Chip> {
     }
     for local in here.iter().filter(|r| r.kind == RefKind::Local) {
         let current = checked_out && refs.branch.as_ref() == Some(&local.name);
-        let remotes = here.iter().filter(|r| r.kind == RefKind::Remote && branch_name(&r.name) == local.name).map(|r| r.name.clone());
+        let remotes = here.iter().filter(|r| r.kind == RefKind::Remote && r.branch == local.name).map(|r| r.name.clone());
         let mut tip = std::iter::once(local.name.clone()).chain(remotes).collect::<Vec<_>>().join(" and ");
         if current {
             tip.push_str(". Checked out here");
@@ -270,7 +275,7 @@ fn chips_of(graph: &Graph, i: usize) -> Vec<Chip> {
         chips.insert(chips.len().min(1), Chip { glyph, text, color, border: color, filled: false, tip: tip.into() });
     }
     for remote in here.iter().filter(|r| r.kind == RefKind::Remote) {
-        if !here.iter().any(|r| r.kind == RefKind::Local && r.name == branch_name(&remote.name)) {
+        if !here.iter().any(|r| r.kind == RefKind::Local && r.name == remote.branch) {
             chips.push(Chip { glyph: icon::GIT_BRANCH, text: remote.name.clone(), color: p().muted, border: p().line, filled: false, tip: remote.name.clone() });
         }
     }
@@ -394,11 +399,17 @@ impl GitHistory {
             self.read_at = Some(Instant::now());
             self.dirty = dirty;
             match result {
-                Ok(graph) => (self.graph, self.trouble) = (Some(graph), None),
+                Ok(graph) => {
+                    if graph.log.limit < PAGE * (self.pages + 1) {
+                        self.read_at = None;
+                    }
+                    (self.graph, self.trouble) = (Some(graph), None);
+                }
                 Err(trouble) => {
                     if trouble == Trouble::NotRepo {
                         self.graph = None;
                     }
+                    self.pages = self.graph.as_ref().map_or(0, |g| (g.log.limit / PAGE).saturating_sub(1));
                     self.trouble = Some(trouble);
                 }
             }
@@ -439,7 +450,7 @@ impl GitHistory {
             }
         }
         let due = self.pulls.get(&project).is_none_or(|(at, _)| !away && at.elapsed() > PULLS_EVERY);
-        if due && self.pulls_job.is_none() && self.graph.as_ref().is_some_and(|g| g.log.refs.remote()) {
+        if due && self.pulls_job.as_ref().is_none_or(|(owner, _)| *owner != project) && self.graph.as_ref().is_some_and(|g| g.log.refs.remote()) {
             let dir = self.dir.clone().unwrap_or_default();
             self.pulls_job = Some((project, spawn_job(ctx, move || crate::git::pulls(&dir))));
         }
@@ -511,6 +522,7 @@ impl GitHistory {
             }
             if before != (self.only_default, self.fold) {
                 self.changed_at = Some(Instant::now());
+                ui.ctx().request_repaint();
             }
             ui.add_space(4.0);
         }
@@ -671,7 +683,8 @@ impl GitHistory {
                         self.read_at = None;
                     }
                 } else {
-                    quiet(ui, &format!("All {} loaded", plural(count, "commit")));
+                    let all = if graph.log.refs.shallow.is_empty() { "All " } else { "This is a shallow clone: " };
+                    quiet(ui, &format!("{all}{} loaded", plural(count, "commit")));
                 }
                 ui.add_space(20.0);
             });
@@ -810,7 +823,8 @@ impl GitHistory {
             Some(Err(error)) => drop(ui.add(egui::Label::new(RichText::new(format!("Could not read the files. {error}")).size(12.0).color(p().danger)).wrap())),
             Some(Ok(detail)) => {
                 let merged = |ui: &mut Ui| {
-                    section_title(ui, &format!("{} merged here", plural(detail.merged_total, "commit")));
+                    let one = if graph.log.refs.shallow.is_empty() { "commit" } else { "downloaded commit" };
+                    section_title(ui, &format!("{} merged here", plural(detail.merged_total, one)));
                     for (hash, subject) in detail.merged.iter().take(LISTED) {
                         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(hash).font(mono(12.0)).color(p().faint));
@@ -1077,12 +1091,12 @@ impl App {
             activity::empty(ui, "No commits yet", &body);
             return None;
         }
-        Frame::new().inner_margin(pad).show(ui, |ui| state.toolbar(ui, &graph, hot));
         let limited = graph.log.refs.default.is_some();
         let shape = (state.only_default && limited, state.fold && limited, state.dirty > 0);
         if state.view.as_ref().is_none_or(|(g, s, _)| *s != shape || !Arc::ptr_eq(g, &graph)) {
             state.view = Some((graph.clone(), shape, graph.view(shape.0, shape.1, shape.2)));
         }
+        Frame::new().inner_margin(pad).show(ui, |ui| state.toolbar(ui, &graph, hot));
         let (kept, shape, view) = state.view.take()?;
         Frame::new().inner_margin(pad).show(ui, |ui| {
             state.legend(ui, &graph, &view, ground);
@@ -1124,7 +1138,7 @@ mod tests {
     }
 
     fn refs(list: &[(RefKind, &str, &str)]) -> git_log::Refs {
-        let list: Vec<_> = list.iter().map(|&(kind, name, commit)| git_log::Ref { kind, name: name.into(), commit: commit.into() }).collect();
+        let list: Vec<_> = list.iter().map(|&(kind, name, commit)| git_log::Ref { kind, name: name.into(), branch: name.trim_start_matches("origin/").into(), commit: commit.into() }).collect();
         let main = list.iter().find(|r| r.name == "origin/main").unwrap().commit.clone();
         git_log::Refs { list, default: Some(git_log::DefaultBranch { name: "main".into(), commit: main }), ..Default::default() }
     }
@@ -1266,6 +1280,83 @@ mod tests {
         p.key(Key::Enter);
         p.click("git-history-first");
         assert_eq!(p.open(), None);
+    }
+
+    #[test]
+    fn a_merge_that_names_no_branch_is_still_a_merge() {
+        let main = || refs(&[(RefKind::Remote, "origin/main", "m")]);
+        let commits: &[(&str, &[&str], &str)] = &[("m", &["r", "a", "b"], "Bring it all in"), ("a", &["r"], "A"), ("b", &["r"], "B"), ("r", &[], "Root")];
+        assert_eq!(state_text(&graph(commits, main(), vec![]), 0), "Merged a and b into main.");
+    }
+
+    #[test]
+    fn a_shallow_clone_claims_nothing_about_what_it_lacks() {
+        let mut refs = refs(&[(RefKind::Remote, "origin/main", "m"), (RefKind::Remote, "origin/fix", "f"), (RefKind::Tag, "v1", "f")]);
+        refs.shallow = ["m".to_owned()].into();
+        let commit = |hash: &str, cut| Commit { hash: hash.into(), cut, ..Default::default() };
+        let log = Log { commits: vec![commit("f", false), commit("m", true)], refs, ..Default::default() };
+        let graph = Graph::new(Arc::new(log), Default::default());
+        assert_eq!(state_text(&graph, 0), "On fix, not in the part of main this shallow clone has. Released in v1.");
+        assert_eq!(state_text(&graph, 1), "On main, where this shallow clone ends.");
+    }
+
+    #[test]
+    fn a_merge_older_than_the_loaded_page_is_not_called_unfetched() {
+        let refs = refs(&[(RefKind::Remote, "origin/main", "m"), (RefKind::Remote, "origin/fix", "f")]);
+        let pull = Pull { number: 9, state: "MERGED".into(), branch: "fix".into(), base: "main".into(), head: "f".into(), merge: Some("old".into()), ..Default::default() };
+        let commit = |hash: &str| Commit { hash: hash.into(), ..Default::default() };
+        let log = Log { commits: vec![commit("f"), commit("m")], more: true, refs, ..Default::default() };
+        assert_eq!(state_text(&Graph::new(Arc::new(log), Arc::new(vec![pull])), 0), "Pull request #9 was merged into main.");
+    }
+
+    fn small(n: usize) -> Arc<Graph> {
+        let commits: Vec<Commit> = (0..n).map(|i| Commit { hash: format!("h{i}"), subject: "Add it".into(), ..Default::default() }).collect();
+        Arc::new(Graph::new(Arc::new(Log { commits, limit: PAGE, ..Default::default() }), Default::default()))
+    }
+
+    #[test]
+    fn searching_while_the_history_shrinks_stays_on_the_new_commits() {
+        let mut p = panel(&["one", "two", "three"]);
+        p.wait(|s| s.graph.is_some());
+        p.app.git_history.query = "one".into();
+        p.frame(vec![]);
+        p.ctx.memory_mut(|m| m.request_focus(egui::Id::new("git-history-search")));
+        p.app.git_history.query = "add".into();
+        p.app.git_history.view = Some((small(3), (false, false, false), small(3).view(false, false, false)));
+        p.app.git_history.graph = Some(small(1));
+        p.app.git_history.read_at = Some(Instant::now());
+        p.key(Key::Enter);
+        p.app.git_history.view = Some((small(3), (false, false, false), git_log::View { commits: vec![Some(2)], ..small(1).view(false, false, false) }));
+        p.ctx.memory_mut(|m| m.request_focus(egui::Id::new("git-history-search")));
+        p.key(Key::Enter);
+    }
+
+    #[test]
+    fn loading_more_recovers_from_a_failed_read_and_does_not_wait_out_an_older_one() {
+        let mut p = panel(&["one"]);
+        p.wait(|s| s.graph.is_some());
+        let done = |result| Some(Arc::new(std::sync::Mutex::new(Some((result, 0)))));
+        let state = &mut p.app.git_history;
+        (state.graph, state.pages) = (Some(small(PAGE)), 1);
+        state.job = done(Ok(small(PAGE)));
+        p.frame(vec![]);
+        assert!(p.app.git_history.job.is_some(), "the larger read starts at once");
+        p.app.git_history.job = done(Err(Trouble::Failed("no".into())));
+        p.frame(vec![]);
+        assert_eq!(p.app.git_history.pages, 0, "the button can be pressed again");
+    }
+
+    #[test]
+    fn another_projects_pull_requests_do_not_hold_up_this_one() {
+        let mut p = panel(&["one"]);
+        p.wait(|s| s.graph.is_some());
+        let refs = refs(&[(RefKind::Remote, "origin/main", "h0")]);
+        let log = Log { commits: small(1).commits().to_vec(), refs, limit: PAGE, ..Default::default() };
+        p.app.git_history.graph = Some(Arc::new(Graph::new(Arc::new(log), Default::default())));
+        p.app.git_history.read_at = Some(Instant::now());
+        p.app.git_history.pulls_job = Some(("elsewhere".into(), Job::default()));
+        p.frame(vec![]);
+        assert_eq!(p.app.git_history.pulls_job.as_ref().unwrap().0, p.app.project.clone().unwrap());
     }
 
     #[test]

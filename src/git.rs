@@ -90,6 +90,36 @@ pub fn can_auto_stage_or_commit(cwd: &str) -> bool {
     }
 }
 
+/// Comparing files with the index runs `filter.*` commands. An agent can write the repository's own config, so a
+/// read uses only what the person's config says, which keeps a global Git LFS working.
+pub(crate) fn personal_filters(command: &mut Command, cwd: &str, git_dir: Option<&Path>, limit: Duration) -> Result<(), String> {
+    const KEYS: &str = r"^(filter\..+\.(clean|process|required)|lfs\.extension\..+\.clean)$";
+    let found = match git_timed_at(cwd, &["config", "--show-scope", "-z", "--get-regexp", KEYS], limit, git_dir, None) {
+        Err(e) if e.is_empty() => return Ok(()),
+        found => found?,
+    };
+    if found.contains(char::REPLACEMENT_CHARACTER) {
+        return Err("This repository's git config names a filter that is not UTF-8".into());
+    }
+    let mut filters: HashMap<&str, (bool, Option<&str>)> = HashMap::new();
+    for [scope, entry] in found.split('\0').collect::<Vec<_>>().as_chunks::<2>().0 {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+        let filter = filters.entry(key).or_default();
+        if matches!(*scope, "local" | "worktree") {
+            filter.0 = true;
+        } else {
+            filter.1 = Some(value);
+        }
+    }
+    for (n, (key, (_, personal))) in filters.into_iter().filter(|(_, (own, _))| *own).enumerate() {
+        // Git LFS fails on an extension without a command.
+        let off = if key.starts_with("lfs.") { "cat" } else { "" };
+        // Unlike `-c`, this takes a filter name that contains `=`.
+        command.arg(format!("--config-env={key}=LEO_FILTER_{n}")).env(format!("LEO_FILTER_{n}"), personal.unwrap_or(off));
+    }
+    Ok(())
+}
+
 /// Run Git with a deadline.
 pub(crate) fn git_timed(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String> {
     git_timed_at(cwd, args, limit, None, None)
@@ -118,6 +148,9 @@ fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path
     }
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
+    }
+    if matches!(subcommand, "status" | "diff") {
+        personal_filters(&mut command, cwd, git_dir, limit)?;
     }
     command.arg(subcommand);
     if subcommand == "diff" {
@@ -343,6 +376,7 @@ pub fn commit(cwd: &str, message: &str, paths: &[String]) -> Result<String, Stri
 
 pub(crate) fn diff_bytes(root: &str, from: &[&str], paths: &[&str], limit: Duration) -> Result<(Vec<u8>, bool), String> {
     let mut command = Command::new("git");
+    personal_filters(&mut command, root, None, limit)?;
     command
         .args(["--no-optional-locks", "--literal-pathspecs", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false"])
         .args(["-c", "core.hooksPath=/dev/null", "-c", "diff.suppressBlankEmpty=false", "diff", "--no-ext-diff", "--no-textconv"])
@@ -1985,6 +2019,35 @@ mod tests {
             git(cwd, &["config", "--local", key, value]).unwrap();
         }
         path
+    }
+
+    #[test]
+    fn reading_changes_runs_the_persons_filters_but_not_the_repositorys() {
+        let dir = TestDir::new();
+        let path = repo(&dir);
+        let cwd = path.to_str().unwrap();
+        committed(&path, &[(".gitattributes", b"*.x filter=a=b\n*.y filter=mine\n"), ("f.x", b"old\n"), ("f.y", b"old\n")]);
+        let ran = |name: &str| dir.0.join(name).exists();
+        let clean = |name: &str| format!("touch '{}'; cat", dir.0.join(name).display());
+        for (key, value) in [("filter.a=b.clean", clean("theirs")), ("filter.a=b.required", "true".into()), ("filter.mine.clean", clean("swapped")), ("lfs.extension.e.clean", clean("theirs"))] {
+            git(cwd, &["config", "--local", key, &value]).unwrap();
+        }
+        let personal = dir.file("personal", b"");
+        git(cwd, &["config", "--file", &personal, "filter.mine.clean", &clean("mine")]).unwrap();
+        for name in ["f.x", "f.y"] {
+            std::fs::write(path.join(name), "new\n").unwrap();
+        }
+        let mut read = Command::new("git");
+        read.env("GIT_CONFIG_GLOBAL", &personal);
+        personal_filters(&mut read, cwd, None, READ_TIMEOUT).unwrap();
+        assert!(read.get_envs().any(|(_, value)| value == Some("cat".as_ref())), "the Git LFS extension is switched off");
+        assert!(read.args(["diff"]).current_dir(cwd).output().unwrap().status.success());
+        assert!(!ran("theirs") && !ran("swapped"), "the repository's filter ran");
+
+        assert_eq!(changes(cwd).unwrap().len(), 2);
+        assert_eq!(crate::git_log::uncommitted(cwd), Some(2));
+        diff_bytes(cwd, &["HEAD"], &[], READ_TIMEOUT).unwrap();
+        assert!(!ran("theirs") && !ran("swapped"), "the repository's filter ran");
     }
 
     fn initial_commit(cwd: &str) {
