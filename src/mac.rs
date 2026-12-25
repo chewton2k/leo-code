@@ -313,16 +313,45 @@ mod imp {
     #[link(name = "UserNotifications", kind = "framework")]
     unsafe extern "C" {}
 
+    static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    unsafe fn ask(center: &objc2::runtime::AnyObject) {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyObject, Bool};
+        static ASK: std::sync::Once = std::sync::Once::new();
+        ASK.call_once(|| {
+            let done = block2::RcBlock::new(|granted: Bool, _: *mut AnyObject| {
+                ALLOWED.store(granted.as_bool(), std::sync::atomic::Ordering::SeqCst);
+                DENIED.store(!granted.as_bool(), std::sync::atomic::Ordering::SeqCst);
+            });
+            // UNAuthorizationOptionSound | UNAuthorizationOptionAlert
+            let _: () = unsafe { msg_send![center, requestAuthorizationWithOptions: 6usize, completionHandler: &*done] };
+        });
+    }
+
+    pub fn notifications_denied() -> bool {
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject};
+        use objc2::{class, msg_send_id};
+        unsafe {
+            let bundle: Retained<AnyObject> = msg_send_id![class!(NSBundle), mainBundle];
+            let bundled: Option<Retained<NSString>> = msg_send_id![&*bundle, bundleIdentifier];
+            if let (Some(_), Some(center)) = (bundled, AnyClass::get("UNUserNotificationCenter")) {
+                let center: Retained<AnyObject> = msg_send_id![center, currentNotificationCenter];
+                ask(&center);
+            }
+        }
+        DENIED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// A notification posted by Leo Code itself, so clicking it opens Leo. False outside the app
     /// bundle (`cargo run`), and until the person has allowed notifications, so the caller falls back.
     pub fn notify(title: &str, body: &str) -> bool {
         use objc2::rc::Retained;
-        use objc2::runtime::{AnyClass, AnyObject, Bool};
+        use objc2::runtime::{AnyClass, AnyObject};
         use objc2::{class, msg_send, msg_send_id};
-        use std::sync::Once;
 
-        static ASK: Once = Once::new();
-        static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         unsafe {
             let bundle: Retained<AnyObject> = msg_send_id![class!(NSBundle), mainBundle];
             let bundled: Option<Retained<NSString>> = msg_send_id![&*bundle, bundleIdentifier];
@@ -335,11 +364,7 @@ mod imp {
                 return false;
             };
             let center: Retained<AnyObject> = msg_send_id![center, currentNotificationCenter];
-            ASK.call_once(|| {
-                let done = block2::RcBlock::new(|granted: Bool, _: *mut AnyObject| ALLOWED.store(granted.as_bool(), std::sync::atomic::Ordering::SeqCst));
-                // UNAuthorizationOptionSound | UNAuthorizationOptionAlert
-                let _: () = msg_send![&*center, requestAuthorizationWithOptions: 6usize, completionHandler: &*done];
-            });
+            ask(&center);
             // The answer arrives asynchronously; until it says yes, the caller's fallback shows the notification.
             if !ALLOWED.load(std::sync::atomic::Ordering::SeqCst) {
                 return false;
@@ -396,6 +421,9 @@ mod imp {
     }
     pub fn set_badge(_: Option<&str>) {}
     pub fn notify(_: &str, _: &str) -> bool {
+        false
+    }
+    pub fn notifications_denied() -> bool {
         false
     }
 }

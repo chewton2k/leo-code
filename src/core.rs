@@ -1134,7 +1134,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![] });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], muted: false });
             self.store.save_meta(st);
             id
         })
@@ -1168,6 +1168,9 @@ impl Core {
                 archived: false,
                 queue: vec![],
                 queue_images: vec![],
+                pinned: false,
+                muted: false,
+                unread: false,
                 last_active: 0,
                 context_tokens: 0,
                 context_window: 0,
@@ -2557,6 +2560,24 @@ impl Core {
         self.update(|st| {
             if let Some(t) = st.thread_mut(thread) {
                 t.title = title.to_string();
+            }
+            self.store.save_meta(st);
+        });
+    }
+
+    pub fn set_thread(&self, thread: &str, change: impl FnOnce(&mut Thread)) {
+        self.update(|st| {
+            if let Some(t) = st.thread_mut(thread) {
+                change(t);
+            }
+            self.store.save_meta(st);
+        });
+    }
+
+    pub fn set_project_muted(&self, project: &str, muted: bool) {
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.muted = muted;
             }
             self.store.save_meta(st);
         });

@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const SETTINGS_TABS: [(&str, &str, &str, &str); 8] = [
-    (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue"),
+    (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch"),
-    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
+    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
-    (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky reduce motion color"),
+    (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky reduce motion color zoom scale transcript font size chat width reading"),
     (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone"),
     (icon::DEVICE_MOBILE, "Phone", "tab-phone", "tailscale remote access phone pairing link token connect built-in sign in"),
 ];
@@ -744,9 +744,126 @@ impl App {
         }
     }
 
+    fn notification_settings(&mut self, ui: &mut Ui, next: &mut crate::state::Settings) {
+        let mut test = false;
+        section(ui, "Notifications", |ui| {
+            setting(ui, true, |ui| label_with_note(ui, "Notify me", "System banners while Leo Code is in the background"), |ui| {
+                switch(ui, "Notify me", &mut next.notify);
+            });
+            ui.add_enabled_ui(next.notify, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                setting(ui, false, |ui| label_with_note(ui, "Play sound", "A macOS tone with each banner"), |ui| {
+                    switch(ui, "Play sound", &mut next.notify_sound);
+                });
+                setting(ui, false, |ui| label_with_note(ui, "Sound", ""), |ui| {
+                    test = ui.button("Test").clicked();
+                    choice(ui, &mut next.sound_name, &SOUNDS.map(|(file, label)| (file.to_string(), label)));
+                });
+                for (label, note, on) in [
+                    ("Agent finishes", "A turn ended with a reply ready", &mut next.notify_finished),
+                    ("Needs approval", "An agent paused to ask a question or for approval", &mut next.notify_approval),
+                    ("Agent fails", "An error, crash, or a limit with no fallback", &mut next.notify_failed),
+                ] {
+                    setting(ui, false, |ui| label_with_note(ui, label, note), |ui| {
+                        switch(ui, label, on);
+                    });
+                }
+            });
+        });
+        if next.notify && crate::mac::notifications_denied() {
+            ui.add_space(12.0);
+            card(p().raised).stroke(Stroke::new(1.0, p().warn)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                label_with_note(ui, "macOS notifications are off for Leo Code", "Banners will not appear until they are allowed in System Settings.");
+                ui.add_space(4.0);
+                if ui.button("Open System Settings").clicked() {
+                    std::thread::spawn(|| {
+                        let _ = Command::new("open").arg("x-apple.systempreferences:com.apple.preference.notifications").status();
+                    });
+                }
+            });
+        }
+        if test {
+            play_sound(&next.sound_name);
+            let label = SOUNDS.iter().find(|(file, _)| *file == next.sound_name).map_or(SOUNDS[0].1, |(_, label)| label);
+            self.toast(format!("Sound preview: {label}"));
+        }
+    }
+
+    fn reading_settings(&mut self, ui: &mut Ui, next: &mut crate::state::Settings) {
+        section(ui, "Reading & scale", |ui| {
+            setting(ui, true, |ui| label_with_note(ui, "Interface zoom", "Scales the sidebar, panels and pages"), |ui| {
+                choice(ui, &mut next.ui_zoom, &[(0.9, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")]);
+            });
+            setting(ui, false, |ui| label_with_note(ui, "Transcript font", "Messages, replies and the composer"), |ui| {
+                choice(ui, &mut next.transcript_font, &TRANSCRIPT_FONTS.map(|(key, label)| (key.to_string(), label)));
+            });
+            setting(ui, false, |ui| label_with_note(ui, "Font size", "The default is 14 px"), |ui| {
+                choice(ui, &mut next.transcript_size, &[(13.0, "13"), (14.0, "14"), (15.0, "15"), (16.0, "16"), (18.0, "18")]);
+            });
+            setting(ui, false, |ui| label_with_note(ui, "Chat width", "The widest the transcript column gets"), |ui| {
+                choice(ui, &mut next.chat_width, &[(640.0, "640"), (DEFAULT_CHAT_WIDTH, "760"), (WIDE_CHAT, "Wide")]);
+            });
+        });
+        let target = if next.chat_width < DEFAULT_CHAT_WIDTH { 0.72 } else if next.chat_width == DEFAULT_CHAT_WIDTH { 0.86 } else { 1.0 };
+        let share = ui.ctx().animate_value_with_time(egui::Id::new("reading-preview-width"), target, ui.style().animation_time * 1.5);
+        ui.add_space(12.0);
+        let full = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.add_space(full * (1.0 - share) / 2.0);
+            card(p().page).stroke(Stroke::new(1.0, p().line)).show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width((full * share - 34.0).max(0.0));
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        Frame::new().fill(p().prompt).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new("Tighten the retry backoff to cap at 30s.").font(writing(15.0)).color(p().text)).wrap());
+                        });
+                    });
+                    ui.label(tag("Live preview"));
+                    let reply = "Capped exponential backoff at 30s and kept jitter under 2s, so retries never bunch up on reset.";
+                    ui.add(egui::Label::new(RichText::new(reply).font(voice(15.5)).color(p().text)).wrap());
+                });
+            });
+        });
+        let defaults = crate::state::Settings::default();
+        let changed = next.ui_zoom != defaults.ui_zoom
+            || next.transcript_font != defaults.transcript_font
+            || next.transcript_size != defaults.transcript_size
+            || next.chat_width != defaults.chat_width;
+        let id = egui::Id::new("reading-reset");
+        let asking = changed && ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        if changed {
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                let mut ask = asking;
+                if asking {
+                    ui.label(RichText::new("Reset zoom, font, size and width?").color(p().muted));
+                    if ui.button("Cancel").clicked() {
+                        ask = false;
+                    }
+                    if ui.button("Reset").clicked() {
+                        next.ui_zoom = defaults.ui_zoom;
+                        next.transcript_font = defaults.transcript_font.clone();
+                        next.transcript_size = defaults.transcript_size;
+                        next.chat_width = defaults.chat_width;
+                        ask = false;
+                    }
+                } else if ui.button("Reset to defaults").clicked() {
+                    ask = true;
+                }
+                if ask != asking {
+                    ui.data_mut(|d| d.insert_temp(id, ask));
+                    ui.ctx().request_repaint();
+                }
+            });
+        }
+    }
+
     fn appearance_page(&mut self, ui: &mut Ui) {
         let saved = self.core.lock().settings.clone();
         let mut next = saved.clone();
+        self.reading_settings(ui, &mut next);
         section(ui, "Color scheme", |ui| {
             ui.add_space(14.0);
             ui.horizontal_wrapped(|ui| {
@@ -889,10 +1006,14 @@ impl App {
             (None, None) => RichText::new("Click a shortcut to change it.").color(p().faint),
         };
         ui.label(note);
+        let send_on_enter = self.core.lock().settings.send_on_enter;
         let shown: Vec<_> = SHORTCUTS
             .iter()
             .map(|(bound, what)| match bound {
-                Bound::Fixed(keys) => (None, keys.to_string(), *what),
+                Bound::Fixed(keys) => {
+                    let (keys, what) = super::keys::shown(keys, what, send_on_enter);
+                    (None, keys.to_string(), what)
+                }
                 Bound::Set(action, ..) => (Some(*action), self.keys.label(*action), *what),
             })
             .filter(|(_, keys, what)| what.to_lowercase().contains(&needle) || keys.to_lowercase().contains(&needle))
@@ -1432,6 +1553,12 @@ impl App {
             egui::ScrollArea::vertical().id_salt(("settings-scroll", tab)).auto_shrink(false).show(ui, |ui| {
                 column(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
+                    let id = egui::Id::new("settings-tab-shown");
+                    let since = ui.data(|d| d.get_temp::<(usize, Instant)>(id)).filter(|(shown, _)| *shown == tab).map_or_else(Instant::now, |(_, since)| since);
+                    ui.data_mut(|d| d.insert_temp(id, (tab, since)));
+                    let settled = reveal(ui.ctx(), since, 150);
+                    ui.multiply_opacity(settled);
+                    ui.add_space((1.0 - settled) * 6.0);
                     match tab {
                         0 => {
                 let saved = self.core.lock().settings.clone();
@@ -1442,6 +1569,25 @@ impl App {
                     std::mem::replace(&mut self.effort, saved.effort.clone()),
                 );
                 self.provider = saved.provider();
+                let mut sending = saved.clone();
+                section(ui, "Sending", |ui| {
+                    let note = if sending.send_on_enter { "↵ sends; ⇧↵ inserts a new line" } else { "↵ inserts a new line; ⌘↵ sends" };
+                    setting(ui, true, |ui| label_with_note(ui, "Send message with", note), |ui| {
+                        choice(ui, &mut sending.send_on_enter, &[(false, "⌘↵"), (true, "Enter")]);
+                    });
+                    let note = match (sending.steer_mid_turn, sending.send_on_enter) {
+                        (false, _) => "Messages wait in the queue until the current turn ends",
+                        (true, true) => "Messages reach the agent after its current step; ⌘↵ queues instead",
+                        (true, false) => "⌘↵ sends into the running turn; ↵ still queues",
+                    };
+                    setting(ui, false, |ui| label_with_note(ui, "While agent is working", note), |ui| {
+                        choice(ui, &mut sending.steer_mid_turn, &[(false, "Queue"), (true, "Steer")]);
+                    });
+                });
+                if sending != saved {
+                    let current = self.core.lock().settings.clone();
+                    self.core.save_settings(crate::state::Settings { send_on_enter: sending.send_on_enter, steer_mid_turn: sending.steer_mid_turn, ..current });
+                }
                 section(ui, "New threads", |ui| {
                     setting(
                         ui,
@@ -1492,11 +1638,9 @@ impl App {
                         switch(ui, "Let agents use this Mac", &mut next.computer_use);
                     });
                 });
+                self.notification_settings(ui, &mut next);
                 section(ui, "While agents work", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Notify me", "When an agent finishes or needs you while leo is in the background"), |ui| {
-                        switch(ui, "Notify me", &mut next.notify);
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Keep the Mac awake", "Only while an agent is working, so long runs aren't cut off by sleep"), |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Keep the Mac awake", "Only while an agent is working, so long runs aren't cut off by sleep"), |ui| {
                         switch(ui, "Keep the Mac awake", &mut next.keep_awake);
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Close idle agents after", "Frees their memory; the next message picks up where they left off. Codex closes after 2 min"), |ui| {

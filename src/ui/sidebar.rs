@@ -98,7 +98,7 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
 /// Where the sidebar toggle sits, shown or hidden: after the traffic lights, which leave in full screen.
 pub(super) fn toggle_x(ui: &Ui) -> f32 {
     let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
-    if full || !cfg!(target_os = "macos") { 20.0 } else { 84.0 }
+    if full || !cfg!(target_os = "macos") { 20.0 } else { 84.0 / ui.ctx().zoom_factor().min(1.0) }
 }
 
 impl App {
@@ -186,6 +186,47 @@ fn agent_counts(lead: &str, threads: &[Thread]) -> (usize, usize) {
     })
 }
 
+pub(super) fn arrange(leads: Vec<&Thread>, sort: SidebarSort, unread: impl Fn(&Thread) -> bool) -> Vec<&Thread> {
+    let mut sorted = leads.clone();
+    match sort {
+        SidebarSort::Created => {}
+        SidebarSort::Recent => sorted.sort_by_key(|t| std::cmp::Reverse(if t.busy() { i64::MAX } else { t.last_active })),
+        SidebarSort::Alphabetical => sorted.sort_by_cached_key(|t| t.title.to_lowercase()),
+        SidebarSort::Status => sorted.sort_by_key(|t| match t.status {
+            Status::WaitingApproval => 0,
+            Status::Failed => 1,
+            Status::Running | Status::Stopping => 2,
+            _ if unread(t) => 3,
+            _ => 4,
+        }),
+    }
+    sorted.sort_by_key(|t| !t.pinned);
+    let mut out: Vec<&Thread> = Vec::with_capacity(sorted.len());
+    for t in sorted {
+        if t.pair.is_none() {
+            out.push(t);
+        } else if !out.iter().any(|seen| seen.id == t.id) {
+            out.extend(leads.iter().rev().copied().filter(|other| other.pair == t.pair && other.pinned == t.pinned));
+        }
+    }
+    out
+}
+
+fn worktree_branch(t: &Thread) -> Option<String> {
+    let (_, name) = t.cwd.as_deref()?.split_once("/.leo/worktrees/")?;
+    Some(format!("leo/{}", name.split('/').next()?))
+}
+
+fn menu_heading(ui: &mut Ui, text: &str) {
+    Frame::new().inner_margin(Margin { left: 10, right: 10, top: 4, bottom: 0 }).show(ui, |ui| ui.label(tag(text)));
+}
+
+fn menu_check(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
+    let response = ui.add(egui::Button::new(label).right_text(ico(if on { icon::CHECK } else { "" }).color(p().text)));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label));
+    response
+}
+
 fn is_older(t: &Thread, now: i64) -> bool {
     !t.busy() && t.last_active > 0 && t.last_active <= now.saturating_sub(OLDER_SECS)
 }
@@ -213,8 +254,42 @@ impl App {
         }
     }
 
-    fn thread_unread(&self, t: &Thread) -> bool {
-        !t.busy() && t.status != Status::Cancelled && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or_default()
+    pub(super) fn thread_unread(&self, t: &Thread) -> bool {
+        t.unread || (!t.busy() && t.status != Status::Cancelled && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or_default())
+    }
+
+    fn view_menu(&mut self, ui: &mut Ui) {
+        let button = ui.add(egui::Button::new(ico(icon::SLIDERS_HORIZONTAL).color(p().muted)).frame_when_inactive(false).min_size(egui::vec2(28.0, 32.0)));
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Sort and display"));
+        let button = button.on_hover_text("Sort and display");
+        self.hot.insert("sidebar-view", button.rect);
+        egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            menu_rows(ui);
+            ui.set_min_width(220.0);
+            let saved = self.core.lock().settings.clone();
+            let mut next = saved.clone();
+            menu_heading(ui, "Sort threads by");
+            for (sort, label) in [
+                (SidebarSort::Recent, "Recent activity"),
+                (SidebarSort::Created, "Newest created"),
+                (SidebarSort::Alphabetical, "Alphabetical"),
+                (SidebarSort::Status, "Status (needs you first)"),
+            ] {
+                if menu_check(ui, label, next.sidebar_sort == sort).clicked() {
+                    next.sidebar_sort = sort;
+                }
+            }
+            ui.separator();
+            menu_heading(ui, "Show on each row");
+            for (label, on) in [("Status word", &mut next.row_status), ("Plan progress", &mut next.row_plan), ("Worktree branch", &mut next.row_branch)] {
+                if menu_check(ui, label, *on).clicked() {
+                    *on = !*on;
+                }
+            }
+            if next != saved {
+                self.core.save_settings(next);
+            }
+        });
     }
 
     pub(super) fn sidebar(&mut self, ui: &mut Ui) {
@@ -321,12 +396,17 @@ impl App {
                 // Leave room on the right for the match count.
                 let pad = ((32.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
                 let margin = Margin { left: 8, right: if filter.is_empty() { 8 } else { 76 }, top: pad, bottom: pad };
-                let edit = ui.add(egui::TextEdit::singleline(&mut filter)
+                let row_size = egui::vec2(ui.available_width(), 32.0);
+                let edit = ui.allocate_ui_with_layout(row_size, Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    self.view_menu(ui);
+                    ui.add(egui::TextEdit::singleline(&mut filter)
                         .id(edit_id)
                         .hint_text("Filter threads and projects")
                         .background_color(p().tint)
                         .margin(margin)
-                        .desired_width(f32::INFINITY));
+                        .desired_width(f32::INFINITY))
+                }).inner;
                 if edit.changed() {
                     ui.data_mut(|data| data.remove::<(String, String)>(rename_id));
                 }
@@ -367,6 +447,10 @@ impl App {
                     );
                 }
                 ui.data_mut(|data| data.insert_temp(filter_id, filter));
+                {
+                    let st = self.core.lock();
+                    self.row_fields = (st.settings.row_status, st.settings.row_plan, st.settings.row_branch);
+                }
                 let collapsed_id = egui::Id::new(COLLAPSED);
                 let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
                 let signed_in = self.signed_in();
@@ -494,7 +578,15 @@ impl App {
                 ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                     ui.set_min_size(size);
                     let color = if selected_project || hovered { p().text } else { p().muted };
-                    ui.add(egui::Label::new(RichText::new(&proj.name).size(14.0).color(color)).truncate().selectable(false));
+                    let name = egui::Label::new(RichText::new(&proj.name).size(14.0).color(color)).truncate().selectable(false);
+                    if proj.muted {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(ico(icon::BELL_SLASH).size(12.0).color(p().faint)).on_hover_text("Notifications muted");
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(name));
+                        });
+                    } else {
+                        ui.add(name);
+                    }
                 });
                 None
             };
@@ -540,6 +632,10 @@ impl App {
                     rename = true;
                     ui.close();
                 }
+                if ui.button(if proj.muted { "Unmute notifications" } else { "Mute notifications" }).clicked() {
+                    self.core.set_project_muted(&proj.id, !proj.muted);
+                    ui.close();
+                }
                 if ui.button("Worktree setup…").clicked() {
                     ui.data_mut(|data| data.insert_temp(egui::Id::new(SETUP), (proj.id.clone(), proj.setup.clone())));
                     ui.close();
@@ -577,12 +673,9 @@ impl App {
             return;
         }
         let archived_leads = all.iter().filter(|t| t.project == proj.id && t.parent.is_none() && t.archived).count();
-        let mut leads: Vec<_> = project_threads.into_iter().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).rev().collect();
-        for i in 1..leads.len() {
-            if leads[i].pair.is_some() && leads[i].pair == leads[i - 1].pair {
-                leads.swap(i - 1, i);
-            }
-        }
+        let leads = project_threads.into_iter().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).rev().collect();
+        let sort = self.core.lock().settings.sidebar_sort;
+        let leads = arrange(leads, sort, |t| self.thread_unread(t));
         if leads.is_empty() {
             let empty_msg = if archived_leads > 0 && !filtering {
                 format!("No active threads · {archived_leads} in History")
@@ -598,9 +691,22 @@ impl App {
         let stale = |t: &Thread| {
             !filtering && is_older(t, now) && self.thread.as_deref() != Some(t.id.as_str()) && !self.thread_unread(t) && agent_counts(&t.id, all) == (0, 0)
         };
+        let (pinned, leads): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| t.pinned);
         let (older, recent): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| {
             stale(t) && all.iter().filter(|x| x.id != t.id && t.pair.is_some() && x.pair == t.pair).all(&stale)
         });
+        if !pinned.is_empty() {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.add_space(8.0);
+                ui.label(ico(icon::PUSH_PIN).size(12.0).color(p().faint));
+                ui.label(RichText::new("Pinned").size(11.5).color(p().faint));
+            });
+            self.thread_rows(ui, &pinned, all);
+            if !recent.is_empty() {
+                let (gap, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::hover());
+                ui.painter().hline(gap.shrink2(egui::vec2(8.0, 0.0)).x_range(), gap.center().y, Stroke::new(1.0, p().line));
+            }
+        }
         self.thread_rows(ui, &recent, all);
         if !older.is_empty() {
             egui::CollapsingHeader::new(RichText::new(format!("Show {} older", older.len())).size(12.0).color(p().muted))
@@ -662,7 +768,9 @@ impl App {
         let mut title_rect = None;
         let mut edit = None;
         let mut archive = false;
-        let unread = !t.archived && !selected && self.thread_unread(t);
+        let unread = !t.archived && (t.unread || (!selected && self.thread_unread(t)));
+        let (show_status, show_plan, show_branch) = self.row_fields;
+        let branch = show_branch.then(|| worktree_branch(t)).flatten();
         let (working, waiting) = agent_counts(&t.id, all);
         let word = match t.status {
             _ if t.archived => None,
@@ -680,6 +788,10 @@ impl App {
         };
         // The word is for wide rows only; narrower rows keep the dot and a tooltip.
         let wide = ui.available_width() >= 240.0;
+        let opacity = ui.opacity();
+        if let Some((_, at)) = self.pinned_at.as_ref().filter(|(id, _)| id == &t.id) {
+            ui.multiply_opacity(0.25 + 0.75 * reveal(ui.ctx(), *at, 150));
+        }
         let resp = row(ui, &t.title, selected, if paired { 16.0 } else { 0.0 }, |ui| {
             if draft.is_none() && !ui.is_rect_visible(ui.max_rect()) {
                 return;
@@ -692,7 +804,7 @@ impl App {
             };
             if let Some((word, color)) = word {
                 // "Needs you" is the one status that asks for action, so it always pairs colour with text.
-                if wide || t.status == Status::WaitingApproval {
+                if (show_status && wide) || t.status == Status::WaitingApproval {
                     ui.label(RichText::new(word).size(12.0).color(color));
                 } else {
                     mark.on_hover_text(word);
@@ -720,14 +832,26 @@ impl App {
                 if t.archived {
                     ui.label(RichText::new("archived").size(12.0).color(p().faint));
                 }
+                if t.muted {
+                    ui.label(ico(icon::BELL_SLASH).size(12.0).color(p().faint)).on_hover_text("Notifications muted");
+                }
+                if t.pinned {
+                    ui.label(ico(icon::PUSH_PIN).size(12.0).color(p().faint)).on_hover_text("Pinned");
+                }
                 for (count, glyph, color, what) in [(waiting, icon::WARNING, p().agent, "need you"), (working, icon::CIRCLE_NOTCH, p().muted, "working")] {
                     if count > 0 {
                         ui.label(RichText::new(count.to_string()).size(12.0).color(color)).on_hover_text(format!("Agents {what}: {count}"));
                         ui.label(ico(glyph).size(12.0).color(color));
                     }
                 }
-                if let Some((done, total)) = t.harness.progress().filter(|(done, total)| t.busy() || done < total) {
+                if let Some((done, total)) = t.harness.progress().filter(|(done, total)| show_plan && (t.busy() || done < total)) {
                     ui.label(RichText::new(format!("{done}/{total}")).size(12.0).color(p().faint)).on_hover_text("Plan steps done");
+                }
+                if let Some(branch) = branch.as_ref().filter(|_| ui.available_width() >= 140.0) {
+                    let size = egui::vec2((ui.available_width() * 0.4).min(96.0), 20.0);
+                    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(branch).font(mono(11.0)).color(p().faint)).truncate()).on_hover_text(branch);
+                    });
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if let Some(title) = &mut draft {
@@ -740,6 +864,7 @@ impl App {
                 });
             });
         });
+        ui.set_opacity(opacity);
         if let Some((edit, title)) = edit.zip(draft) {
             if edit.lost_focus() {
                 if ui.input(|input| input.key_pressed(Key::Enter)) {
@@ -760,6 +885,24 @@ impl App {
             }
             if ui.button("Rename").clicked() {
                 rename = true;
+                ui.close();
+            }
+            if ui.button(if t.pinned { "Unpin" } else { "Pin to top" }).clicked() {
+                self.pinned_at = Some((t.id.clone(), Instant::now()));
+                self.core.set_thread(&t.id, |t| t.pinned = !t.pinned);
+                ui.close();
+            }
+            if ui.button(if unread { "Mark as read" } else { "Mark as unread" }).clicked() {
+                if unread {
+                    self.seen_turn.insert(t.id.clone(), t.turn);
+                } else {
+                    self.seen_turn.remove(&t.id);
+                }
+                self.core.set_thread(&t.id, |t| t.unread = !unread);
+                ui.close();
+            }
+            if ui.button(if t.muted { "Unmute notifications" } else { "Mute notifications" }).clicked() {
+                self.core.set_thread(&t.id, |t| t.muted = !t.muted);
                 ui.close();
             }
             if ui.button(if t.archived { "Unarchive" } else { "Archive" }).clicked() {
@@ -789,6 +932,44 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_sort_with_pinned_first_and_pairs_together() {
+        let thread = |title: &str, last_active: i64| {
+            let value = serde_json::json!({
+                "id": title, "name": title, "project": "p", "parent": null, "title": title, "provider": "claude", "model": "default",
+                "effort": "high", "cwd": null, "tier": null, "status": "Idle", "session": null, "depth": 0, "final_text": null,
+                "last_active": last_active,
+            });
+            serde_json::from_value::<Thread>(value).unwrap()
+        };
+        let (mut newest, mut middle, oldest) = (thread("b", 1), thread("c", 3), thread("a", 2));
+        assert!(!oldest.pinned && !oldest.muted && !oldest.unread);
+        middle.status = Status::WaitingApproval;
+        let titles = |list: Vec<&Thread>| list.iter().map(|t| t.title.clone()).collect::<String>();
+        let order = |all: &[&Thread], sort| titles(arrange(all.to_vec(), sort, |_| false));
+        let all = [&newest, &middle, &oldest];
+        assert_eq!(order(&all, SidebarSort::Created), "bca");
+        assert_eq!(order(&all, SidebarSort::Recent), "cab");
+        assert_eq!(order(&all, SidebarSort::Alphabetical), "abc");
+        assert_eq!(order(&all, SidebarSort::Status), "cba");
+        let mut pinned = oldest.clone();
+        pinned.pinned = true;
+        assert_eq!(order(&[&newest, &middle, &pinned], SidebarSort::Created), "abc");
+        newest.pair = Some("x".into());
+        let mut partner = oldest.clone();
+        partner.pair = Some("x".into());
+        assert_eq!(order(&[&newest, &middle, &partner], SidebarSort::Created), "abc");
+    }
+
+    #[test]
+    fn old_settings_keep_todays_behavior() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s, Settings::default());
+        assert!(!s.send_on_enter && !s.steer_mid_turn && !s.notify_sound && s.notify_finished && s.notify_approval && s.notify_failed);
+        assert_eq!((s.ui_zoom, s.transcript_font.as_str(), s.transcript_size, s.chat_width), (1.0, "inter", 14.0, 760.0));
+        assert_eq!((s.sidebar_sort, s.row_status, s.row_plan, s.row_branch), (SidebarSort::Created, true, true, false));
+    }
 
     #[test]
     fn sidebar_draws_only_rows_in_view_and_keeps_their_place() {
@@ -881,7 +1062,7 @@ mod tests {
         ];
         let threads = threads.each_ref();
         assert_eq!(matching_threads(&threads, &[], "bUiLd"), HashSet::from(["root", "worker", "nested"]));
-        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![] };
+        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], muted: false };
         assert_eq!(matching_threads(&threads, &[project], "acm").len(), 4);
     }
 }
