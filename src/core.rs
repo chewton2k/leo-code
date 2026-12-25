@@ -102,7 +102,7 @@ fn turn_opening(items: &[Item]) -> Option<usize> {
 const PLAN_NOTICE: &str = "Plan updated (";
 pub(crate) const MEASURING: &str = "Measuring…";
 /// A `Goal` whose check is a read-only reviewer's PASS or FAIL instead of a command's number.
-const REVIEW: &str = "review";
+pub(crate) const REVIEW: &str = "review";
 const RECHECK: &str = "Your confidence went";
 const REPLY: &str = "[leo] Reply to the person with a short summary now; do no more work.";
 /// Automatic turns allowed since the person last wrote.
@@ -288,7 +288,7 @@ fn parse_goal(arg: &str) -> Option<(bool, Option<f64>, String)> {
 }
 
 /// `HH:MM [mission]` as (unix deadline, mission); a time already past today means tomorrow.
-fn parse_until(arg: &str, now: i64) -> Option<(i64, String)> {
+pub(crate) fn parse_until(arg: &str, now: i64) -> Option<(i64, String)> {
     let arg = arg.trim();
     let (time, mission) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
     let (hour, min) = time.split_once(':')?;
@@ -3564,7 +3564,7 @@ fn reset_label(at: i64) -> String {
     format!("{day}{}", crate::theme::format_time(tm.tm_hour, tm.tm_min, true))
 }
 
-fn local_tm(at: i64) -> libc::tm {
+pub(crate) fn local_tm(at: i64) -> libc::tm {
     // SAFETY: localtime_r only writes the zeroed struct it is given.
     unsafe {
         let mut tm = std::mem::zeroed();

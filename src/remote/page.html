@@ -25,6 +25,7 @@
 <div id="header-actions" class="header-pill" hidden>
 <button id="filter-btn" class="pill-btn" type="button" aria-label="Show only settings you can change here" aria-pressed="false" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg></button>
 <button id="add-project-btn" class="pill-btn" type="button" aria-label="Add project" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10.5v5M9.5 13h5"/></svg></button>
+<button id="changes-btn" class="pill-btn changes-pill" type="button" aria-label="Changes and pull request" hidden></button>
 <button id="stop" class="pill-btn stop-btn" type="button" aria-label="Stop" title="Stop" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
 <span id="pill-divider" class="pill-divider" aria-hidden="true" hidden></span>
 <button id="search-btn" class="pill-btn" type="button" aria-label="Search settings" aria-expanded="false" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg></button>
@@ -74,6 +75,16 @@
 </div>
 </form>
 <div id="readonly" class="readonly-bar" aria-hidden="true"><span id="readonly-text"></span><button id="unarchive" type="button">Unarchive</button></div>
+<div id="changes-bar" class="readonly-bar" aria-hidden="true"><span id="changes-bar-text"></span><button id="changes-bar-btn" type="button"></button></div>
+<div id="action-backdrop" class="sheet-backdrop" aria-hidden="true"></div>
+<div id="action-sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="action-title" aria-hidden="true">
+<div class="sheet-grab" data-dismiss="action"><div class="sheet-handle" aria-hidden="true"></div></div>
+<div class="sheet-head">
+<h2 id="action-title"></h2>
+<button id="action-close" class="sheet-close" type="button" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+</div>
+<div id="action-body" class="sheet-scroll sheet-stack"></div>
+</div>
 <div id="picker-backdrop" class="sheet-backdrop" aria-hidden="true"></div>
 <div id="picker" class="sheet picker" role="dialog" aria-modal="true" aria-label="Choose model" aria-hidden="true">
 <div class="sheet-grab" data-dismiss="picker"><div class="sheet-handle" aria-hidden="true"></div></div>
