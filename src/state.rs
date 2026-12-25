@@ -438,6 +438,8 @@ pub struct Thread {
     pub cwd: Option<String>,
     #[serde(default)]
     pub worktree_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base: Option<String>,
     /// Delegation tier this worker was started at, if any.
     #[serde(default)]
     pub tier: Option<String>,
@@ -715,6 +717,7 @@ impl Thread {
             effort: self.effort.clone(),
             cwd: self.cwd.clone(),
             worktree_pending: self.worktree_pending,
+            worktree_base: self.worktree_base.clone(),
             tier: self.tier.clone(),
             status: self.status,
             session: self.session.clone(),
@@ -766,6 +769,7 @@ pub const WEEKDAYS: u8 = 0b011_1110;
 pub enum Cadence {
     At { days: u8, hour: u8, min: u8 },
     Hours(u32),
+    Once { at: i64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -794,6 +798,20 @@ pub struct Schedule {
     pub missed_at: Option<i64>,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub worktree: bool,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub only_if: Option<String>,
+    #[serde(default)]
+    pub checking: Option<i64>,
+}
+
+impl Schedule {
+    pub fn spent(&self) -> bool {
+        matches!(self.cadence, Cadence::Once { at } if self.last_slot == Some(at))
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1560,6 +1578,7 @@ mod tests {
             effort: None,
             cwd: None,
             worktree_pending: false,
+            worktree_base: None,
             tier: None,
             status,
             session: None,
@@ -1681,6 +1700,7 @@ mod tests {
                 effort: None,
                 cwd: None,
                 worktree_pending: false,
+                worktree_base: None,
                 tier: None,
                 status: Status::Idle,
                 session: None,

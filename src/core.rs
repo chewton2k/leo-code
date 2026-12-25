@@ -1972,9 +1972,9 @@ impl Core {
         })
     }
 
-    pub(crate) fn add_worktree(&self, project: &str, repo: &str, name: &str) -> Result<(String, String), String> {
+    pub(crate) fn add_worktree(&self, project: &str, repo: &str, name: &str, base: Option<&str>) -> Result<(String, String), String> {
         let prefix = self.lock().branch_prefix(project).to_string();
-        let (path, branch) = crate::git::add_worktree(repo, name, &prefix)?;
+        let (path, branch) = crate::git::add_worktree_from(repo, name, &prefix, base)?;
         if prefix != BRANCH_PREFIX || self.lock().worktree_branches.contains_key(&path) {
             self.update(|st| {
                 if prefix == BRANCH_PREFIX {
@@ -1989,7 +1989,7 @@ impl Core {
     }
 
     fn prepare_worktree(&self, thread: &str, turn: u64) -> bool {
-        let (project, repo, name) = {
+        let (project, repo, name, base) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.turn == turn && t.status == Status::Running) else { return false };
             if !t.worktree_pending {
@@ -1997,9 +1997,9 @@ impl Core {
             }
             let Some(project) = st.project(&t.project) else { return false };
             let name = worktree_name(&t.name, thread);
-            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") })
+            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") }, t.worktree_base.clone())
         };
-        let (path, branch) = match self.add_worktree(&project, &repo, &name) {
+        let (path, branch) = match self.add_worktree(&project, &repo, &name, base.as_deref()) {
             Ok(pair) => pair,
             Err(error) => {
                 self.finish_turn(thread, turn, TurnEnd::Failed(format!("Could not create worktree. Fix the Git error and retry.\n{error}")));
@@ -3125,6 +3125,7 @@ fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model:
         effort: None,
         cwd: None,
         worktree_pending: false,
+        worktree_base: None,
         tier: None,
         status: Status::Idle,
         session: None,
@@ -3688,30 +3689,39 @@ pub fn kill_group(pid: u32) {
     });
 }
 
-/// Signal the group, wait briefly for the leader to exit while it still reserves its pid,
-/// escalate to SIGKILL only if needed, then reap.
+/// Signal the group, wait briefly for the leader and then its children to exit while the unreaped
+/// leader still reserves its pid, escalate to SIGKILL only if needed, then reap.
 pub fn kill_group_and_wait(child: &mut Child) -> Option<i32> {
     let pid = child.id();
     if pid > 1 && pid <= i32::MAX as u32 {
         unsafe {
             libc::kill(-(pid as i32), libc::SIGTERM);
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.code(),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-                Ok(None) => {
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGKILL);
-                    }
-                    break;
-                }
-                Err(_) => break,
+        let mut deadline = Instant::now() + Duration::from_secs(5);
+        let mut left = false;
+        while let Some(exited) = exited_unreaped(pid) {
+            if exited && !left {
+                (left, deadline) = (true, deadline.min(Instant::now() + Duration::from_secs(1)));
             }
+            if exited && unsafe { libc::kill(-(pid as i32), 0) } != 0 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
     child.wait().ok().and_then(|s| s.code())
+}
+
+fn exited_unreaped(pid: u32) -> Option<bool> {
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    let found = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    (found == 0).then(|| unsafe { info.si_pid() } != 0)
 }
 
 /// Mark every item finished and expire approvals nobody answered, so a stale card can never
@@ -6177,6 +6187,23 @@ pub(crate) mod tests {
         let t = st.thread(&id).unwrap();
         assert!(t.harness.goal.is_none());
         assert!(t.items.iter().any(|i| i.text.starts_with("Review passed · iteration 2/10. Stopped: goal met")));
+    }
+
+    #[test]
+    fn a_timed_out_command_takes_a_child_that_ignores_sigterm_with_it() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let command = "sh -c 'trap \"\" TERM; echo $$ > pid; exec sleep 30' & wait";
+        let folder = dir.0.to_string_lossy();
+        let ran = run_shell(command, &folder, &[], true, Duration::from_secs(3), |_| {}, || false);
+        let (why, said) = ran.unwrap_err();
+        assert!(why.starts_with("timed out"), "{why}: {said}");
+        let pid: i32 = std::fs::read_to_string(dir.0.join("pid")).unwrap().trim().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "{pid} is still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

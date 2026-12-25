@@ -907,6 +907,7 @@ read line
             effort: Some("high".into()),
             cwd: None,
             worktree_pending: false,
+            worktree_base: None,
             tier: None,
             status: Status::Idle,
             session: Some("conv-42".into()),
