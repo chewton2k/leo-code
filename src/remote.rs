@@ -2252,6 +2252,14 @@ mod tests {
         assert_eq!(patch(&r, json!({"field": "autonomous", "value": false})).0, 403);
         assert_eq!(patch(&r, json!({"field": "autonomous", "value": true})).0, 403);
         assert!(!r.core.lock().settings.autonomous);
+
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        r.core.set_project_overrides(&project, Overrides { autonomous: Some(true), ..Default::default() });
+        assert!(r.core.lock().auto_approves(&r.id));
+        assert_eq!(settings_row(&r.get("/api/settings").1, "autonomous")["value"], true);
+        assert_eq!(patch(&r, json!({"field": "autonomous", "value": false, "was": true})).0, 200);
+        assert!(!r.core.lock().auto_approves(&r.id));
+        assert_eq!(r.core.lock().project(&project).unwrap().overrides.autonomous, None);
     }
 
     #[test]

@@ -129,8 +129,17 @@ fn groups(state: &State, facts: &Facts) -> Value {
         toggle("auto_continue", "Auto-continue plans", "Nudge an agent that stops with open steps"),
     ];
 
-    let approvals = if settings.autonomous {
-        choice("autonomous", "Command approvals", "You can switch to Ask first here. Only your Mac can turn Run freely back on.", vec![(json!(false), "Ask first"), (json!(true), "Run freely")])
+    let freed = state.projects.iter().filter(|p| p.overrides.autonomous == Some(true)).count();
+    let runs = match (settings.autonomous, freed) {
+        (true, _) => "Run freely".to_string(),
+        (false, 0) => "Ask first".to_string(),
+        (false, 1) => "Run freely in 1 project".to_string(),
+        (false, n) => format!("Run freely in {n} projects"),
+    };
+    let approvals = if settings.autonomous || freed > 0 {
+        let mut row = choice("autonomous", "Command approvals", "Ask first covers every project. Only your Mac can turn Run freely back on.", vec![(json!(false), "Ask first"), (json!(true), "Run freely")]);
+        row["value"] = json!(true);
+        row
     } else {
         locked("Command approvals", "Ask first")
     };
@@ -206,7 +215,7 @@ fn groups(state: &State, facts: &Facts) -> Value {
         ]},
         {"label": "Agents", "screens": [
             screen("defaults", "Model & defaults", model, "", defaults),
-            screen("permissions", "Permissions", if settings.autonomous { "Run freely" } else { "Ask first" }, "Your phone cannot loosen what agents can do.", permissions),
+            screen("permissions", "Permissions", runs, "Your phone cannot loosen what agents can do.", permissions),
         ]},
         {"label": "Code", "screens": [
             screen("projects", "Projects", state.projects.len().to_string(), "Add and configure projects on your Mac.", projects),
@@ -272,6 +281,11 @@ fn apply(state: &mut State, field: &str, value: &Value, was: Option<&Value>) -> 
     let mut all = serde_json::to_value(&state.settings).map_err(|_| 500u16)?;
     all[field] = allowed.clone();
     state.settings = serde_json::from_value(all).map_err(|_| 400u16)?;
+    if field == "autonomous" {
+        for project in &mut state.projects {
+            project.overrides.autonomous = project.overrides.autonomous.filter(|&freely| !freely);
+        }
+    }
     Ok(allowed.clone())
 }
 
