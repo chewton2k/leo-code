@@ -2,7 +2,14 @@
   if (Object.hasOwn(window, "leoPoint")) return;
   const state = { on: false, hover: null, picked: [], hits: [], was: new Map() };
   const KINDS = { a: "link", button: "button", h1: "heading", h2: "heading", h3: "heading", h4: "heading", h5: "heading", h6: "heading", img: "image", input: "field", textarea: "field", select: "menu", label: "label", li: "list item", p: "text", td: "cell", th: "column heading" };
-  const short = (text) => String(text || "").replace(/\s+/g, " ").trim().slice(0, 60);
+  const short = (text) => String(text || "").slice(0, 600).replace(/\s+/g, " ").trim().slice(0, 60);
+  const here = () => {
+    try {
+      return (location.protocol === "file:" ? decodeURIComponent(location.pathname) : location.origin + location.pathname).slice(0, 200);
+    } catch {
+      return "";
+    }
+  };
   const describe = (element) => {
     const input = element.localName === "input";
     const type = input ? element.type : "";
@@ -34,7 +41,9 @@
   const paint = () => {
     const want = new Map();
     if (state.on && state.hover) want.set(state.hover, "#58a6ff");
-    for (const query of state.picked) {
+    const page = here();
+    for (const [on, query] of state.picked) {
+      if (on !== page) continue;
       try {
         const element = document.querySelector(query);
         if (element) want.set(element, "#0969da");
@@ -66,7 +75,7 @@
   window.addEventListener("click", (event) => {
     if (!hold(event)) return;
     const element = target(event);
-    if (element && state.hits.length < 20) state.hits.push([describe(element), selector(element)]);
+    if (element && state.hits.length < 20) state.hits.push([describe(element), selector(element), here()]);
   }, true);
   window.addEventListener("mouseover", (event) => {
     if (!state.on || !event.isTrusted) return;
@@ -87,7 +96,7 @@
       state.on = on;
       state.picked = picked;
       paint();
-      return JSON.stringify(state.hits.splice(0));
+      return JSON.stringify({ at: here(), hits: state.hits.splice(0) });
     },
   };
 })();

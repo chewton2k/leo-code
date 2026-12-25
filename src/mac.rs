@@ -277,14 +277,19 @@ mod imp {
             }
         }
 
-        pub fn place(&mut self, rect: [f32; 4]) {
+        /// Sizes the view, and shows it unless `show` is off.
+        pub fn place(&mut self, rect: [f32; 4], show: bool) {
             let Some(content) = (unsafe { self.view.superview() }) else { return };
             let [left, top, width, height] = rect.map(f64::from);
             let y = if content.isFlipped() { top } else { content.bounds().size.height - top - height };
             let frame = NSRect::new(NSPoint::new(left, y), NSSize::new(width, height));
             unsafe { self.view.setFrame(frame) };
-            self.view.setHidden(false);
-            self.shown = true;
+            if show {
+                self.view.setHidden(false);
+                self.shown = true;
+            } else {
+                self.hide();
+            }
         }
 
         pub fn hide(&mut self) {
@@ -313,13 +318,12 @@ mod imp {
         /// Runs in a world of its own, which the page's scripts cannot see, call or answer for.
         pub fn run(&self, script: &str, answers: std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
             use objc2::runtime::AnyObject;
+            // Every call is answered, empty on failure, so the caller knows it is no longer in flight.
             let done = block2::RcBlock::new(move |value: *mut AnyObject, _error: *mut objc2_foundation::NSError| {
                 // WebKit calls back on the main thread with a live object or null.
-                let Some(value) = (unsafe { value.as_ref() }) else { return };
-                let is_text: bool = unsafe { objc2::msg_send![value, isKindOfClass: NSString::class()] };
-                if is_text {
-                    answers.borrow_mut().push(unsafe { &*(value as *const AnyObject).cast::<NSString>() }.to_string());
-                }
+                let text = unsafe { value.as_ref() }.filter(|value| unsafe { objc2::msg_send![*value, isKindOfClass: NSString::class()] });
+                let text = text.map(|value| unsafe { &*(value as *const AnyObject).cast::<NSString>() }.to_string());
+                answers.borrow_mut().push(text.unwrap_or_default());
             });
             unsafe {
                 self.view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(&NSString::from_str(script), None, &self.world, Some(&done));
@@ -467,7 +471,7 @@ mod imp {
         pub fn file(_: &std::path::Path) -> Option<Self> {
             None
         }
-        pub fn place(&mut self, _: [f32; 4]) {}
+        pub fn place(&mut self, _: [f32; 4], _: bool) {}
         pub fn hide(&mut self) {}
         pub fn focused(&self) -> bool {
             false

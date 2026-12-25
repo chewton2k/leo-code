@@ -73,6 +73,19 @@ struct Pointing {
     picks: Vec<Pick>,
     painted: Option<String>,
     asked: Option<Instant>,
+    waiting: bool,
+    origin: Option<String>,
+}
+
+impl Pointing {
+    fn due(&mut self, key: &str, hidden: bool) -> bool {
+        let poll = self.on && !hidden && !self.waiting && self.asked.is_none_or(|at| at.elapsed() >= ASK_EVERY);
+        if !poll && self.painted.as_deref() == Some(key) {
+            return false;
+        }
+        (self.asked, self.waiting) = (Some(Instant::now()), true);
+        true
+    }
 }
 
 struct Pick {
@@ -89,14 +102,45 @@ impl Pick {
 }
 
 fn plain(text: &str, limit: usize) -> String {
-    let hidden = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    // Unicode's control and default-ignorable characters, tag characters included.
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+    };
     let kept: String = text.chars().filter(|&c| !hidden(c)).map(|c| if c == '`' { '\'' } else { c }).take(limit).collect();
     kept.trim().to_owned()
 }
 
-fn elements(answer: &str) -> Vec<(String, String)> {
-    let found: Vec<(String, String)> = if answer.len() <= ANSWER_LIMIT { serde_json::from_str(answer).unwrap_or_default() } else { vec![] };
-    found.iter().take(20).map(|(what, selector)| (plain(what, 80), plain(selector, 200))).filter(|(what, selector)| !what.is_empty() && !selector.is_empty()).collect()
+/// What the page script reports: where it is now, and each click with the page it was made on.
+#[derive(serde::Deserialize)]
+struct Answer {
+    at: String,
+    hits: Vec<(String, String, String)>,
+}
+
+fn elements(answer: &str) -> Option<Answer> {
+    if answer.len() > ANSWER_LIMIT {
+        return None;
+    }
+    let Answer { at, hits } = serde_json::from_str(answer).ok()?;
+    let hits = hits
+        .iter()
+        .take(20)
+        .map(|(what, selector, page)| (plain(what, 80), plain(selector, 200), plain(page, 200)))
+        .filter(|(what, selector, page)| !what.is_empty() && !selector.is_empty() && !page.is_empty())
+        .collect();
+    Some(Answer { at: plain(&at, 200), hits })
+}
+
+/// The part of a reported page that must not change while pointing. Files share one.
+fn origin(page: &str) -> &str {
+    if page.starts_with('/') {
+        return "";
+    }
+    let Some(host) = page.find("://").map(|at| at + 3) else { return page };
+    &page[..page[host..].find('/').map_or(page.len(), |end| host + end)]
 }
 
 impl Preview {
@@ -121,43 +165,49 @@ impl Preview {
         self.point.on = false;
         self.point.painted = None;
         self.point.answers = Default::default();
+        (self.point.waiting, self.point.origin) = (false, None);
     }
 
     pub(super) fn stop_pointing(&mut self) {
         self.point.on = false;
     }
 
-    fn take_elements(&mut self) -> Vec<(String, String)> {
+    fn take_elements(&mut self) -> Vec<(String, String, String)> {
         let answers = std::mem::take(&mut *self.point.answers.borrow_mut());
+        if !answers.is_empty() {
+            self.point.waiting = false;
+        }
         if !self.point.on {
+            self.point.origin = None;
             return vec![];
         }
-        answers.iter().flat_map(|answer| elements(answer)).collect()
+        let mut found = vec![];
+        for Answer { at, hits } in answers.iter().filter_map(|answer| elements(answer)) {
+            let started = self.point.origin.get_or_insert_with(|| origin(&at).to_owned());
+            if std::iter::once(&at).chain(hits.iter().map(|hit| &hit.2)).any(|page| origin(page) != started) {
+                self.point.on = false;
+                return vec![];
+            }
+            found.extend(hits);
+        }
+        found
     }
 
-    fn page(&self) -> String {
-        let address = match &self.target {
-            Some(Target::File(path)) => path.to_string_lossy().into_owned(),
-            Some(Target::Url(url)) => self.view.as_ref().and_then(WebView::address).unwrap_or_else(|| url.clone()),
-            None => String::new(),
-        };
-        plain(address.split(['?', '#']).next().unwrap_or_default(), 200)
-    }
-
-    fn mark(&mut self, ctx: &egui::Context, selectors: &[String]) {
+    fn mark(&mut self, ctx: &egui::Context, picked: &[(String, String)]) {
         let Some(view) = self.view.as_ref().filter(|_| self.ready) else { return };
-        let idle = !self.point.on && selectors.is_empty();
+        let idle = !self.point.on && picked.is_empty();
         if idle && self.point.painted.is_none() {
             return;
         }
-        let Ok(selectors) = serde_json::to_string(selectors) else { return };
-        let script = format!("window.leoPoint.sync({}, {selectors})", self.point.on);
-        let due = self.point.on && self.point.asked.is_none_or(|at| at.elapsed() >= ASK_EVERY);
-        if due || self.point.painted.as_ref() != Some(&script) {
+        let Ok(picked) = serde_json::to_string(picked) else { return };
+        let script = format!("window.leoPoint.sync({}, {picked})", self.point.on);
+        let key = format!("{}\n{script}", view.address().unwrap_or_default());
+        let hidden = self.spot.is_some_and(|spot| covered(ctx, spot));
+        if self.point.due(&key, hidden) {
             view.run(&format!("{POINT}\n{script}"), self.point.answers.clone());
-            (self.point.painted, self.point.asked) = ((!idle).then_some(script), Some(Instant::now()));
+            self.point.painted = (!idle).then_some(key);
         }
-        if self.point.on {
+        if self.point.on && !hidden {
             ctx.request_repaint_after(ASK_EVERY);
         }
     }
@@ -191,19 +241,19 @@ impl Preview {
             return;
         };
         let zoom = ctx.zoom_factor();
-        view.place([spot.min.x, spot.min.y, spot.width(), spot.height()].map(|side| side * zoom));
+        let loading = !self.ready && view.loading() && self.loading_since.get_or_insert_with(Instant::now).elapsed() < LOAD_HIDDEN_FOR;
+        view.place([spot.min.x, spot.min.y, spot.width(), spot.height()].map(|side| side * zoom), !loading);
         if view.failed() {
             self.drop_view();
             self.note = Some("Could not load this page. Is the server running?".into());
             ctx.request_repaint();
             return;
         }
+        if loading {
+            ctx.request_repaint_after(ASK_EVERY);
+            return;
+        }
         if !self.ready {
-            if view.loading() && self.loading_since.get_or_insert_with(Instant::now).elapsed() < LOAD_HIDDEN_FOR {
-                view.hide();
-                ctx.request_repaint_after(ASK_EVERY);
-                return;
-            }
             self.ready = true;
             ctx.request_repaint();
         }
@@ -320,9 +370,8 @@ impl App {
 
     fn point_at_preview(&mut self, ctx: &egui::Context) {
         let found = self.preview.take_elements();
-        let page = self.preview.page();
         let picked = !found.is_empty();
-        for (what, selector) in found {
+        for (what, selector, page) in found {
             self.cite_element(&page, what, selector);
         }
         if picked {
@@ -338,7 +387,7 @@ impl App {
             }
             ctx.request_repaint();
         }
-        let live: Vec<String> = self.preview.point.picks.iter().filter(|pick| pick.page == page && pick.cited(&self.draft, &self.pastes)).map(|pick| pick.selector.clone()).collect();
+        let live: Vec<(String, String)> = self.preview.point.picks.iter().filter(|pick| pick.cited(&self.draft, &self.pastes)).map(|pick| (pick.page.clone(), pick.selector.clone())).collect();
         self.preview.mark(ctx, &live);
     }
 
@@ -424,21 +473,48 @@ mod tests {
         assert!(!covered_by("changes-overlay", egui::pos2(450.0, 150.0)).0);
     }
 
+    fn answer(at: &str, hits: &[(&str, &str, &str)]) -> String {
+        serde_json::json!({"at": at, "hits": hits}).to_string()
+    }
+
     #[test]
     fn what_a_page_says_is_capped_and_taken_only_while_pointing() {
         let long = "a".repeat(500);
-        let answer = serde_json::to_string(&[("Save button", "#save"), ("`x`\n\u{202e}y", long.as_str()), ("", "p")]).unwrap();
-        let found = elements(&answer);
-        assert_eq!(found, [("Save button".to_owned(), "#save".to_owned()), ("'x'y".to_owned(), "a".repeat(200))]);
-        assert!(elements("not json").is_empty());
-        assert!(elements(&serde_json::to_string(&[("a".repeat(ANSWER_LIMIT), "p")]).unwrap()).is_empty());
+        let said = answer("/a.html", &[("Save button", "#save", "/a.html"), ("`x`\n\u{202e}y", long.as_str(), "/a.html"), ("", "p", "/a.html")]);
+        let hits = elements(&said).unwrap().hits;
+        assert_eq!(hits.iter().map(|hit| (hit.0.as_str(), hit.1.len())).collect::<Vec<_>>(), [("Save button", 5), ("'x'y", 200)]);
+        assert!(elements("not json").is_none() && elements("").is_none());
+        assert!(elements(&answer("/a", &[(&"a".repeat(ANSWER_LIMIT), "p", "/a")])).is_none());
         let mut preview = Preview::default();
-        preview.point.answers.borrow_mut().push(answer.clone());
+        preview.point.answers.borrow_mut().push(said.clone());
         assert!(preview.take_elements().is_empty());
         preview.point.on = true;
-        assert!(preview.take_elements().is_empty());
-        preview.point.answers.borrow_mut().push(answer);
+        preview.point.answers.borrow_mut().push(said);
         assert_eq!(preview.take_elements().len(), 2);
+    }
+
+    #[test]
+    fn a_click_keeps_its_own_page_and_another_origin_ends_pointing() {
+        let mut preview = Preview::default();
+        preview.point.on = true;
+        preview.point.answers.borrow_mut().push(answer("http://localhost:3000/b", &[("Save", "#save", "http://localhost:3000/a")]));
+        assert_eq!(preview.take_elements()[0].2, "http://localhost:3000/a");
+        preview.point.answers.borrow_mut().push(answer("http://localhost:3001/", &[("Pay", "#pay", "http://localhost:3001/")]));
+        assert!(preview.take_elements().is_empty() && !preview.point.on);
+        assert_eq!(origin("/work/a.html"), origin("/work/b.html"));
+        assert_ne!(origin("http://localhost:3000/"), origin("/work/a.html"));
+    }
+
+    #[test]
+    fn a_page_is_not_asked_again_while_it_is_unanswered_or_hidden() {
+        let mut point = Pointing { on: true, ..Pointing::default() };
+        assert!(point.due("first", false));
+        (point.painted, point.asked) = (Some("first".into()), None);
+        assert!(!point.due("first", false), "asked twice without an answer");
+        point.waiting = false;
+        assert!(!point.due("first", true), "asked while hidden");
+        assert!(point.due("first", false));
+        assert!(point.due("changed", true));
     }
 
     #[test]
@@ -481,5 +557,11 @@ mod tests {
             preview.open(Target::File(path));
             assert!(preview.note.is_some());
         }
+    }
+
+    #[test]
+    fn invisible_characters_never_reach_the_prompt() {
+        let hidden = "\u{e0041}\u{e007f}\u{ad}\u{2060}\u{feff}\u{fe0f}\u{e0100}\u{3164}\u{180e}\u{61c}\u{34f}";
+        assert_eq!(plain(&format!("Sa{hidden}ve"), 80), "Save");
     }
 }
