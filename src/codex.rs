@@ -1148,6 +1148,11 @@ fn helpers(item: &Value) -> Vec<Ev> {
     if seen.is_empty() { vec![] } else { vec![Ev::Helpers(seen)] }
 }
 
+/// A tool call's arguments, kept in the transcript as Claude's are.
+fn call_input(item: &Value) -> String {
+    truncate(&serde_json::to_string_pretty(&item["arguments"]).unwrap_or_default(), 8192)
+}
+
 pub fn events(v: &Value) -> Vec<Ev> {
     let p = &v["params"];
     let item = &p["item"];
@@ -1162,11 +1167,14 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 evs.push(Ev::Edited(changed_path_list(item)));
                 evs
             }
-            "mcpToolCall" => vec![Ev::Started {
-                id,
-                kind: Kind::Tool,
-                text: format!("{}.{}", item["server"].as_str().unwrap_or("mcp"), item["tool"].as_str().unwrap_or("")),
-            }],
+            "mcpToolCall" => vec![
+                Ev::Started {
+                    id: id.clone(),
+                    kind: Kind::Tool,
+                    text: format!("{}.{}", item["server"].as_str().unwrap_or("mcp"), item["tool"].as_str().unwrap_or("")),
+                },
+                Ev::Output { id, text: call_input(item) },
+            ],
             "webSearch" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("Search {}", item["query"].as_str().unwrap_or("")) }],
             "collabAgentToolCall" | "subAgentActivity" => helpers(item),
             _ => vec![],
@@ -1197,7 +1205,10 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 vec![Ev::Started { id: id.clone(), kind: Kind::Thinking, text: summary }, Ev::Completed { id, text: None, detail: None }]
             }
             "fileChange" | "mcpToolCall" | "webSearch" => {
-                let detail = item.get("result").or(item.get("error")).filter(|r| !r.is_null()).map(|r| r.to_string());
+                let mut detail = item.get("result").or(item.get("error")).filter(|r| !r.is_null()).map(|r| r.to_string());
+                if item["type"] == "mcpToolCall" {
+                    detail = detail.map(|result| format!("{}\n\n{result}", call_input(item)));
+                }
                 let mut evs = vec![Ev::Completed { id: id.clone(), text: None, detail }];
                 if item["type"] == "fileChange" {
                     evs.extend(change_diff(&id, item));
@@ -1924,6 +1935,26 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, Ev::Started { kind: Kind::Tool, text, .. } if text == "leo.ping")));
         assert!(evs.iter().any(|e| matches!(e, Ev::Delta { .. })));
         assert!(matches!(evs.last(), Some(Ev::TurnDone { status, final_text: Some(f), .. }) if status == "completed" && f == "banana42"));
+    }
+
+    #[test]
+    fn a_leo_run_script_stays_in_the_transcript() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        core.edit(&id, |t| {
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        for (method, result) in [("item/started", Value::Null), ("item/completed", json!({"content": [{"type": "text", "text": "banana42"}]}))] {
+            let item = json!({"type": "mcpToolCall", "id": "m1", "server": "leo", "tool": "leo_run", "arguments": {"code": "return leo.map()"}, "result": result});
+            for ev in events(&json!({"method": method, "params": {"item": item}})) {
+                apply(&core, &srv, &id, 1, ev);
+            }
+            let detail = core.lock().thread(&id).unwrap().items.last().unwrap().detail.clone();
+            assert!(detail.starts_with('{') && detail.contains("return leo.map()"), "{method}: {detail}");
+            assert_eq!(detail.contains("banana42"), method == "item/completed");
+        }
     }
 
     #[test]

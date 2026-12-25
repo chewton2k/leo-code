@@ -852,7 +852,7 @@ fn context_pack(root: &str, task: &str, found: &Found, stat: &str, memory_hints:
 /// The worker's first message: the task, then the pack when there is one.
 /// The pack rides to the provider as a handoff, so the worker's transcript shows only its task.
 fn pack_note(pack: &str) -> Option<String> {
-    (!pack.is_empty()).then(|| format!("Hints from leo (verify before relying on them):\n{pack}"))
+    (!pack.is_empty()).then(|| format!("Hints from leo (verify before relying on them; in leo_run, leo.symbols, leo.refs, leo.outline and leo.similar search this project):\n{pack}"))
 }
 
 /// Files the task names (matched on path boundaries) plus the top-ranked one, matched against running siblings' packs.
@@ -2555,6 +2555,7 @@ mod tests {
             let (worker, (picked, _, prompt, _)) = started.lock().unwrap().take().unwrap();
             assert_eq!((worker.as_str(), picked), (id.as_str(), provider));
             assert!(prompt.starts_with("Hints from leo") && prompt.contains("src/lib.rs") && prompt.ends_with(TASK), "{prompt}");
+            assert!(["leo.symbols", "leo.refs", "leo.outline", "leo.similar"].iter().all(|call| prompt.contains(call)), "{prompt}");
             assert!(prompt.contains("Report confidence as `confidence: N`") && !prompt.contains("Your acceptance check"), "{prompt}");
             let st = c.lock();
             assert_eq!(st.thread(&id).unwrap().items.last().unwrap().text, TASK);

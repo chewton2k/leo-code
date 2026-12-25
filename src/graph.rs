@@ -175,7 +175,7 @@ fn keyword(mut t: &str, indent: usize) -> Option<(&'static str, &str)> {
             r = &r[i + 5..];
         }
         r = r.trim_start_matches(['&', ' ']);
-    } else if kind == "fn" {
+    } else if kind == "fn" && !r.starts_with('=') {
         let head = r.split('(').next().unwrap_or(r);
         if let Some(i) = head.rfind('.') {
             r = &head[i + 1..];
@@ -185,7 +185,7 @@ fn keyword(mut t: &str, indent: usize) -> Option<(&'static str, &str)> {
     if name.is_empty() {
         return None;
     }
-    if r[name.len()..].starts_with(' ') && (KW.iter().any(|k| k.0 == name) || MODS.contains(&name)) {
+    if r[name.len()..].starts_with(' ') && !r[name.len()..].trim_start().starts_with('=') && (KW.iter().any(|k| k.0 == name) || MODS.contains(&name)) {
         return keyword(r, indent);
     }
     if matches!(kind, "module" | "class" | "namespace") {
@@ -322,12 +322,19 @@ fn typedef<'a>(t: &'a str, ind: usize, after: &[&'a str]) -> Option<&'a str> {
     (!n.is_empty()).then_some(n)
 }
 
-// Module-level constants: Python UPPER_CASE and a typed Go `const`; `go_member` is a line inside a Go `const (` or `var (` block.
+// Module-level constants: Rust `static`, Python UPPER_CASE and a typed Go `const`; `go_member` is a line inside a Go `const (` or `var (` block.
 fn konst<'a>(ext: &str, t: &'a str, ind: usize) -> Option<&'a str> {
     if ind > 0 {
         return None;
     }
     let (n, rest) = match ext {
+        "rs" => {
+            let t = t.strip_prefix("pub").map_or(t, |r| r.trim_start_matches(|c| c != ' ').trim_start());
+            let r = t.strip_prefix("static ")?;
+            let r = r.strip_prefix("mut ").unwrap_or(r);
+            let n = ident(r);
+            return (!n.is_empty() && r[n.len()..].starts_with(':')).then_some(n);
+        }
         "go" => {
             let r = t.strip_prefix("const ")?.trim_start();
             (ident(r), r[ident(r).len()..].trim_start())
@@ -1350,6 +1357,18 @@ mod tests {
         let t = Tmp::new(&[("t.h", "typedef struct {\n    int a;\n} Header;\ntypedef union {\n  int i;\n} U;\ntypedef enum { A, B } Kind;\nunion Raw {\n};\ntypedef int parson_bool_t;\ntypedef struct json_object_t JSON_Object;\ntypedef void (*JSON_Free_Function)(void *);\ntypedef int (*JSON_Num)(double);\ntypedef struct Named {\n} Named;\n")]);
         let want = ["type Header@1", "type U@4", "type Kind@7", "union Raw@8", "type parson_bool_t@10", "type JSON_Object@11", "type JSON_Free_Function@12", "type JSON_Num@13", "struct Named@14"];
         assert_eq!(outl(&t, "t.h"), want);
+    }
+
+    #[test]
+    fn keywords_used_as_variable_names_and_rust_statics() {
+        let t = Tmp::new(&[
+            ("a.rs", "pub static REG: u8 = 0;\nstatic mut COUNT: u32 = 0;\npub(crate) static LOCK: u8 = 1;\nfn f() {\n    static INNER: u8 = 1;\n    let sub = dir.join(\"x\");\n}\n"),
+            ("b.py", "proc = subprocess.Popen(cmd)\nsub = os.path.join(a, b)\n"),
+            ("c.js", "const sub = () => {};\n"),
+        ]);
+        assert_eq!(outl(&t, "a.rs"), ["const REG@1", "const COUNT@2", "const LOCK@3", "fn f@4"]);
+        assert!(outl(&t, "b.py").is_empty());
+        assert_eq!(outl(&t, "c.js"), ["fn sub@1"]);
     }
 
     #[test]
