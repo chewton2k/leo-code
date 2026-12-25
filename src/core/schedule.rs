@@ -125,10 +125,14 @@ impl Core {
 
     fn check_passes(&self, s: &Schedule, command: &str, folder: &str) -> bool {
         let mut group = None;
-        let ran = run_shell(command, folder, &[], true, CHECK_TIMEOUT, |pid| {
-            group = Some(pid);
-            self.add_pid(pid);
-        }, || self.closing.load(Ordering::Acquire));
+        let ran = if fix_in(&self.lock(), folder) {
+            Err(("a pull request fix's changes are in the folder".into(), String::new()))
+        } else {
+            run_shell(command, folder, &[], true, CHECK_TIMEOUT, |pid| {
+                group = Some(pid);
+                self.add_pid(pid);
+            }, || self.closing.load(Ordering::Acquire))
+        };
         if let Some(pid) = group {
             self.remove_pid(pid);
         }
@@ -900,6 +904,17 @@ mod tests {
         let slot = create(&core, Schedule { only_if: Some("touch ran".into()), ..schedule(&project, Cadence::Hours(1), Some(&id)) }, 1_800_000_000);
         assert!(core.fire_due(slot).is_empty());
         assert!(!dir.0.join("ran").exists() && !get(&core).enabled);
+    }
+
+    #[test]
+    fn a_check_never_runs_in_a_folder_a_fix_is_in() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let id = core.new_thread(&project, Provider::Claude, "claude-sonnet-5-6", None);
+        core.edit(&id, |t| t.harness.pull.fixing = Some(Default::default()));
+        let s = schedule(&project, Cadence::Hours(1), None);
+        assert!(!core.check_passes(&s, "touch ran", &dir.0.to_string_lossy()));
+        assert!(!dir.0.join("ran").exists());
     }
 
     #[test]

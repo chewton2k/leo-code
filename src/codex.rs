@@ -576,10 +576,10 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[Strin
         .and_then(|listed| skill_item(text, &listed));
     let prompt = mentioned_files(text, &cwd).map_or(text.to_string(), |files| format!("{text}\n\n{files}"));
     let prompt = if State::starts_fresh_captain(&t) { core.with_journal(id, prompt) } else { prompt };
-    submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images)))
+    submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images), core.runs_foreign_code(id)))
 }
 
-fn turn_params(t: &Thread, codex_id: &str, input: Value) -> Value {
+fn turn_params(t: &Thread, codex_id: &str, input: Value, foreign: bool) -> Value {
     let mut turn = json!({"threadId": codex_id, "input": input, "approvalsReviewer": "user"});
     if let Some(e) = &t.effort {
         turn["effort"] = json!(e);
@@ -589,8 +589,8 @@ fn turn_params(t: &Thread, codex_id: &str, input: Value) -> Value {
         turn["model"] = json!(t.model);
     }
     // The server may still hold the loaded thread with its old sandbox, so a scout asks per turn.
-    // A walled or fixing one keeps its profile, whose hidden paths this would drop.
-    if t.scout && !t.walled && !t.fixing() {
+    // A walled or fixing one, or one among a fork's files, keeps its profile, whose hidden paths this would drop.
+    if t.scout && !t.walled && !t.fixing() && !foreign {
         turn["sandboxPolicy"] = json!({"type": "readOnly"});
     }
     turn
@@ -2513,7 +2513,7 @@ mod tests {
         assert!(denies, "without a denied path Codex runs what its allow rules name outside the sandbox");
         assert_eq!((&params["config"]["web_search"], &params["config"]["projects"]["/tmp"]["trust_level"]), (&json!("disabled"), &json!("untrusted")));
         plain.scout = true;
-        assert!(turn_params(&plain, "s", json!([])).get("sandboxPolicy").is_none(), "it would replace the profile and its denied paths");
+        assert!(turn_params(&plain, "s", json!([]), false).get("sandboxPolicy").is_none(), "it would replace the profile and its denied paths");
         let fix = thread_config(&plain, None, &user);
         assert_eq!((&fix["mcp_servers"]["github"]["enabled"], &fix["features"]["apps"], &fix["features"]["multi_agent"]), (&json!(false), &json!(false), &json!(false)));
     }
@@ -2524,9 +2524,10 @@ mod tests {
         let (core, id) = thread(&dir);
         let mut t = core.lock().thread(&id).unwrap().summary();
         t.effort = Some("high".into());
-        assert_eq!(turn_params(&t, "s", json!([])), json!({"threadId": "s", "input": [], "effort": "high", "approvalsReviewer": "user"}));
+        assert_eq!(turn_params(&t, "s", json!([]), false), json!({"threadId": "s", "input": [], "effort": "high", "approvalsReviewer": "user"}));
         t.scout = true;
-        assert_eq!(turn_params(&t, "s", json!([]))["sandboxPolicy"], json!({"type": "readOnly"}));
+        assert_eq!(turn_params(&t, "s", json!([]), false)["sandboxPolicy"], json!({"type": "readOnly"}));
+        assert!(turn_params(&t, "s", json!([]), true).get("sandboxPolicy").is_none(), "a fork's files keep the profile");
         let hung = format!("{TIMED_OUT}thread/start");
         assert!(crate::core::transient(&hung, None) && !thread_missing(&hung));
     }

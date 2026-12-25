@@ -116,7 +116,7 @@ impl Core {
             if t.harness.jobs.iter().any(|job| st.working(job)) {
                 return None;
             }
-            let report: String = t.harness.jobs.iter().filter_map(|job| st.thread(job)).map(worker_report).collect();
+            let report: String = t.harness.jobs.iter().filter_map(|job| st.thread(job)).map(|c| worker_report(st, c)).collect();
             let t = st.thread_mut(caller)?;
             t.harness.jobs.clear();
             if report.is_empty() {
@@ -141,7 +141,7 @@ impl Core {
             if t.harness.awaiting.is_empty() || st.children(&lead).any(Thread::busy) {
                 return None;
             }
-            let report: String = st.children(&lead).filter(|c| t.harness.awaiting.contains(&c.id)).map(worker_report).collect();
+            let report: String = st.children(&lead).filter(|c| t.harness.awaiting.contains(&c.id)).map(|c| worker_report(st, c)).collect();
             let t = st.thread_mut(&lead)?;
             let start = self.auto_turn(t, format!("{WORKERS_DONE}{report}"));
             self.save_thread(t);
@@ -245,7 +245,7 @@ impl Core {
             let (children_busy, auto_continue) = (!busy_workers.is_empty(), settings.auto_continue);
             // Workers a self-started turn's lead was still waiting on that have finished since.
             let waited = st.thread(thread).map(|t| t.harness.awaiting.clone()).unwrap_or_default();
-            let unheard: String = st.children(thread).filter(|c| !c.busy() && waited.contains(&c.id)).map(worker_report).collect();
+            let unheard: String = st.children(thread).filter(|c| !c.busy() && waited.contains(&c.id)).map(|c| worker_report(st, c)).collect();
             let t = st.thread_mut(thread).unwrap();
             // A provider may report completion while the MCP response is still being written.
             // Its stop acknowledgement or the existing stop timeout finishes the rebuild after the reply.

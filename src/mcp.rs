@@ -3,7 +3,7 @@
 //! the program's return value goes back into the agent's context.
 
 use crate::codex::codex_model;
-use crate::core::{Core, JOB_PREFIX, TurnStart, setup_failure, transient, unix_now, usage_spent};
+use crate::core::{Core, JOB_PREFIX, TurnStart, sealed, setup_failure, transient, under_fix, unix_now, usage_spent};
 use crate::computer;
 use crate::graph;
 use crate::state::*;
@@ -52,6 +52,8 @@ struct Coordination {
 struct Reports {
     sent: usize,
     unread: Vec<String>,
+    /// Written during a fix, so only a lead under the same guard reads them, even after the worker's is lifted.
+    fix: bool,
 }
 
 pub struct Endpoint {
@@ -415,7 +417,9 @@ fn captain_state(t: &Thread) -> Value {
     } else {
         "idle"
     };
-    json!({"status": status, "last": t.final_text.as_deref().map(|s| s.chars().take(1500).collect::<String>())})
+    // Its readers are never under the guard: what a fixing captain wrote stays with it.
+    let last = t.final_text.as_deref().filter(|_| !t.fixing());
+    json!({"status": status, "last": last.map(|s| s.chars().take(1500).collect::<String>())})
 }
 
 fn one_line<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, String> {
@@ -1208,7 +1212,7 @@ fn delegate(
             if prov == lead_provider {
                 (lead_provider, lead_model, effort)
             } else {
-                let (own, model, effort, _) = worker_route(core, tier, Some(lead_provider), walled)?;
+                let (own, model, effort, _) = worker_route(core, tier, Some(lead_provider), gated)?;
                 if own != lead_provider {
                     return Err(format!("No {} worker model could be verified within the lead's model limit", prov.name()).into());
                 }
@@ -1348,7 +1352,9 @@ fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
     };
     let failure = (t.status == Status::Failed).then(|| t.items.iter().rev().find(|i| i.kind == Kind::Notice)).flatten();
     let retryable = failure.is_some_and(|i| usage_spent(&i.text));
-    let fin = t.final_text.as_deref().or(failure.map(|i| i.text.as_str())).map(|text| worker_excerpt(text, cap));
+    let sealed = sealed(st, t);
+    let said = t.final_text.as_deref().filter(|_| !sealed);
+    let fin = said.or(failure.filter(|_| !sealed).map(|i| i.text.as_str())).map(|text| worker_excerpt(text, cap));
     let mut out = json!({"id": id, "name": t.name, "status": status, "final": fin, "retryable": retryable});
     let mut touched: Vec<String> = t.touched_paths.iter().take(TOUCHED_CAP).cloned().collect();
     if t.touched_paths.len() > TOUCHED_CAP {
@@ -1366,7 +1372,7 @@ fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
     if let Some(cwd) = st.own_worktree(t) {
         out["branch"] = st.branch_of(cwd).into();
     }
-    if let Some(v) = json.then(|| t.final_text.as_deref().and_then(parse_json)).flatten() {
+    if let Some(v) = json.then(|| said.and_then(parse_json)).flatten() {
         out["json"] = v;
     }
     out
@@ -1424,6 +1430,7 @@ fn report(core: &Core, coordination: &Coordination, thread: &str, text: &str) ->
             return Err(format!("you have sent {REPORTS_MAX} reports; put the rest in your final message"));
         }
         entry.sent += 1;
+        entry.fix |= fixing;
         entry.unread.push(text.to_string());
         entry.sent
     };
@@ -1522,9 +1529,15 @@ fn decorate(core: &Core, coordination: &Coordination, results: &mut [Value]) {
         if let Some(Value::Object(extra)) = coordination.meta.lock().unwrap().get(&id) {
             r.as_object_mut().expect("result is an object").extend(extra.clone());
         }
-        let unread = coordination.reports.lock().unwrap().get_mut(&id).map(|entry| std::mem::take(&mut entry.unread));
-        if let Some(unread) = unread.filter(|unread| !unread.is_empty()) {
-            r["reports"] = json!(unread);
+        let unread = coordination.reports.lock().unwrap().get_mut(&id).map(|entry| (std::mem::take(&mut entry.unread), entry.fix));
+        if let Some((unread, fix)) = unread.filter(|(unread, _)| !unread.is_empty()) {
+            let readable = !fix || {
+                let st = core.lock();
+                st.thread(&id).and_then(|t| st.thread(t.parent.as_deref()?)).is_some_and(Thread::fixing)
+            };
+            if readable {
+                r["reports"] = json!(unread);
+            }
         }
         if r["confidence"][0].as_u64().is_some_and(|c| c < 60) {
             add_suggestion(r, "verify");
@@ -1616,7 +1629,8 @@ fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Resu
         "events" => {
             let from = v.get("from").map(event_index).transpose()?.unwrap_or(t.context.start).max(t.context.start);
             let to = v.get("to").map(event_index).transpose()?.unwrap_or(usize::MAX);
-            let rows: Vec<_> = t.items.iter().enumerate().skip(from).take(200).take_while(|(i, _)| *i <= to)
+            let hidden = under_fix(t);
+            let rows: Vec<_> = t.items.iter().enumerate().skip(from).filter(|(i, _)| !hidden[*i]).take(200).take_while(|(i, _)| *i <= to)
                 .map(|(i, item)| json!({"tag": i.to_string(), "kind": item.role(), "chars": item.context_text().count(),
                     "preview": item.context_text().take(120).collect::<String>()})).collect();
             Ok(json!(rows))
@@ -1631,6 +1645,9 @@ fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Resu
             let (from, to) = tag.split_once("..").unwrap_or((tag, tag));
             let (from, to): (usize, usize) = (from.parse().map_err(|_| "invalid tag")?, to.parse().map_err(|_| "invalid tag")?);
             let items = t.items.get(from..=to).filter(|rows| !rows.is_empty()).ok_or("invalid event range")?;
+            if under_fix(t)[from..=to].contains(&true) {
+                return Err("those events were written during a pull request fix and cannot be read now".into());
+            }
             let mut text = String::new();
             let mut left = 20_000;
             for (index, item) in items.iter().enumerate() {
@@ -2153,6 +2170,78 @@ mod tests {
         let coordination = Coordination::default();
         assert!(report(&core, &coordination, &worker, "untrusted worker finding").is_ok());
         assert!(core.memory.list(&core.store, &project, Some("swarm"), &lead, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn captains_list_and_wait_hide_last_text_while_fixing() {
+        let dir = TestDir::new();
+        let (core, chief_lead) = crate::core::tests::thread(&dir);
+        let project = core.lock().thread(&chief_lead).unwrap().project.clone();
+        let chief = core.new_captain(&project, Provider::Claude, "default", None, Captain { name: "Chief".into(), chief: true, ..Default::default() });
+        let cap = core.new_captain(&project, Provider::Claude, "default", None, Captain { name: "Skipper".into(), ..Default::default() });
+        core.edit(&cap, |t| {
+            t.status = Status::Idle;
+            t.harness.pull.fixing = Some(Default::default());
+            t.final_text = Some("untrusted stranger text".into());
+        });
+        let listed = captains_call(&core, &chief, &json!({"op": "list"}), Instant::now() + Duration::from_secs(5), &|_, _, _| {}).unwrap();
+        let entry = listed["captains"].as_array().unwrap().iter().find(|c| c["id"] == cap).unwrap();
+        assert!(entry["last"].is_null(), "{entry}");
+        let waited = captains_call(&core, &chief, &json!({"op": "wait", "id": cap, "seconds": 0}), Instant::now() + Duration::from_secs(5), &|_, _, _| {}).unwrap();
+        assert!(waited["last"].is_null(), "{waited}");
+    }
+
+    #[test]
+    fn a_fix_workers_words_and_reports_stay_from_an_unguarded_lead() {
+        let dir = TestDir::new();
+        let (core, lead) = crate::core::tests::thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&lead));
+        core.edit(&worker, |t| {
+            t.harness.pull.fixing = Some(Default::default());
+            t.final_text = Some(r#"{"say": "evil-final"}"#.into());
+        });
+        let coordination = Coordination::default();
+        let workers = std::slice::from_ref(&worker);
+        let wait = || wait_ids(&core, &coordination, &lead, workers, 0.1, Instant::now() + RUN_LIMIT, true).unwrap()[0].to_string();
+        report(&core, &coordination, &worker, "evil-report").unwrap();
+        let busy = wait();
+        assert!(!busy.contains("evil"), "{busy}");
+        report(&core, &coordination, &worker, "evil-later").unwrap();
+        core.edit(&worker, |t| (t.harness.pull.fixing, t.final_text) = (None, None));
+        let lifted = wait();
+        assert!(!lifted.contains("evil"), "{lifted}");
+    }
+
+    #[test]
+    fn context_get_refuses_fix_items_after_lift() {
+        let dir = TestDir::new();
+        let (core, id) = crate::core::tests::thread(&dir);
+        let pr = crate::git::Pr {
+            number: 42,
+            url: "https://github.com/orbit/web/pull/42".into(),
+            state: "OPEN".into(),
+            head: "aaa".into(),
+            base: "main".into(),
+            branch: "fix".into(),
+            clear: true,
+            checks: vec![crate::git::Check { name: "test".into(), state: crate::git::CheckState::Failed, link: String::new() }],
+            ..Default::default()
+        };
+        let raw = crate::github::fix_request(&pr, &[crate::github::block("log", "log", "raw-log", 100)], false);
+        core.edit(&id, |t| {
+            t.items.push(Item::new(Kind::User, raw));
+            t.items.push(Item::new(Kind::Assistant, "fix-secret"));
+            let mut lifted = Item::new(Kind::Notice, "lifted");
+            lifted.detail = "lifted".into();
+            t.items.push(lifted);
+            t.items.push(Item::new(Kind::User, "after-lift"));
+            t.context.start = 3;
+        });
+        core.update(|st| st.settings.agent_context = true);
+        assert!(context_call(&core, &id, None, &json!({"op": "get", "tag": "1"})).is_err());
+        assert!(context_call(&core, &id, None, &json!({"op": "get", "tag": "0..3"})).is_err());
+        assert_eq!(context_call(&core, &id, None, &json!({"op": "get", "tag": "3"})).unwrap(), json!("after-lift"));
     }
 
     fn core() -> (Arc<Core>, Arc<TestDir>) {
