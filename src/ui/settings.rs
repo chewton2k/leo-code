@@ -410,7 +410,7 @@ fn finish_cli_path_edits(ctx: &egui::Context, core: &Core) {
 
 fn cli_path_field(ui: &mut Ui, provider: Provider, saved: &str, hint: &str) {
     ui.with_layout(Layout::top_down(Align::Max), |ui| {
-        let width = ui.available_width().min(200.0);
+        let width = ui.available_width();
         ui.set_width(width);
         let id = cli_path_id(provider);
         let mut edit = ui.ctx().data(|d| d.get_temp::<PathEdit>(id)).unwrap_or_else(|| PathEdit {
@@ -419,6 +419,7 @@ fn cli_path_field(ui: &mut Ui, provider: Provider, saved: &str, hint: &str) {
             check: PathCheck::Editing,
         });
         let response = ui.add(text_field(egui::TextEdit::singleline(&mut edit.draft)).id(id).hint_text(hint.to_string()).desired_width(width));
+        let response = response.on_hover_text(if edit.draft.is_empty() { hint } else { &edit.draft });
         if response.changed() || response.lost_focus() && matches!(edit.check, PathCheck::Invalid) {
             edit.check = PathCheck::Editing;
         }
@@ -800,7 +801,7 @@ impl App {
                     switch(ui, "Play sound", &mut next.notify_sound);
                 });
                 setting(ui, false, |ui| label_with_note(ui, "Sound", ""), |ui| {
-                    test = ui.button("Test").clicked();
+                    test = ui.add(egui::Button::new("Test").min_size(egui::vec2(0.0, 32.0))).clicked();
                     choice(ui, &mut next.sound_name, &SOUNDS.map(|(file, label)| (file.to_string(), label)));
                 });
                 for (label, note, on) in [
@@ -1429,21 +1430,29 @@ impl App {
     }
 
     pub(super) fn settings_modal(&mut self, ctx: &egui::Context) {
-        if !self.show_settings {
+        let layer = egui::Id::new("settings");
+        let open = self.show_settings;
+        let shown = presence(ctx, layer, open);
+        if !open {
             self.settle_setup(ctx);
+            self.settle_profile_name(ctx);
             ctx.data_mut(|d| d.remove::<String>(egui::Id::new(RESET_CONFIRM)));
-            return;
+            if shown == 0.0 {
+                self.settings_search.clear();
+                self.pairing = None;
+                return;
+            }
         }
         let screen = ctx.content_rect().size();
         let size = egui::vec2((screen.x - 48.0).min(1080.0), (screen.y - 64.0).min(760.0));
         let frame = Frame::new().fill(p().page).stroke(Stroke::new(1.0, p().line)).shadow(lift()).corner_radius(16);
-        let close = self.keys.consume(ctx, Action::Settings);
-        let modal = egui::Modal::new(egui::Id::new("settings")).frame(frame).show(ctx, |ui| {
-            if !self.settings_search.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        let close = open && self.keys.consume(ctx, Action::Settings);
+        let modal = fading_modal(ctx, layer, frame, shown, open, |ui| {
+            if !self.settings_search.is_empty() && open && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
                 self.settings_search.clear();
             } else if ui.data(|d| d.get_temp::<String>(egui::Id::new(RESET_CONFIRM))).is_some() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
                 ui.data_mut(|d| d.remove::<String>(egui::Id::new(RESET_CONFIRM)));
-            } else if self.escape_text_edit.is_some() {
+            } else if open && self.escape_text_edit.is_some() {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
             }
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -1453,27 +1462,28 @@ impl App {
             ui.painter().vline(nav.right(), nav.y_range(), Stroke::new(1.0, p().line));
             let mut side = ui.new_child(egui::UiBuilder::new().id_salt("settings-nav").max_rect(nav.shrink(12.0)).layout(Layout::top_down(Align::Min)));
             egui::ScrollArea::vertical().id_salt("settings-nav-scroll").show(&mut side, |ui| self.settings_nav(ui));
-            let body = rect.with_min_x(nav.right() + 1.0);
+            // Ends above the rounded corner, or the scroll fade paints a square one over it.
+            let body = rect.with_min_x(nav.right() + 1.0).with_max_y(rect.bottom() - 16.0);
             let mut page = ui.new_child(egui::UiBuilder::new().id_salt("settings-body").max_rect(body).layout(Layout::top_down(Align::Min)));
             page.set_clip_rect(body);
             self.settings_page(&mut page);
         });
+        let Some(modal) = modal else { return };
         let dismissed_a_menu = modal.any_popup_open && modal.backdrop_response.clicked();
         if close || modal.should_close() && !dismissed_a_menu {
             self.show_settings = false;
         }
-        if !self.show_settings || self.settings_tab != PHONE_TAB {
+        if self.settings_tab != PHONE_TAB {
             self.pairing = None;
         }
-        if !self.show_settings || self.settings_tab != AGENTS_TAB {
+        if self.settings_tab != AGENTS_TAB {
             self.settle_profile_name(ctx);
         }
-        if !self.show_settings || self.settings_tab != PROJECTS_TAB {
+        if self.settings_tab != PROJECTS_TAB {
             self.settle_setup(ctx);
             ctx.data_mut(|d| d.remove::<String>(egui::Id::new(RESET_CONFIRM)));
         }
         if !self.show_settings {
-            self.settings_search.clear();
             ctx.request_repaint();
         }
     }
