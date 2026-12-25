@@ -544,12 +544,12 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[Strin
 
 fn turn_params(t: &Thread, codex_id: &str, input: Value) -> Value {
     let mut turn = json!({"threadId": codex_id, "input": input, "approvalsReviewer": "user"});
-    if let Some(e) = &t.effort {
+    if let Some(e) = t.run_effort() {
         turn["effort"] = json!(e);
     }
     // A model picked mid-thread applies from this turn on, in the same session.
-    if t.model != "default" {
-        turn["model"] = json!(t.model);
+    if t.run_model() != "default" {
+        turn["model"] = json!(t.run_model());
     }
     // The server may still hold the loaded thread with its old sandbox, so a scout asks per turn.
     if t.scout && !t.walled {
@@ -2080,6 +2080,7 @@ mod tests {
             ask_push: false,
             routed_note: None,
             tried_providers: Vec::new(),
+            overload: Default::default(),
             resume_at: None,
             resume_text: None,
             handoff: None,

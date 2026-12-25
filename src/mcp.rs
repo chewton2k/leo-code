@@ -915,10 +915,10 @@ fn names_file(task: &str) -> bool {
     })
 }
 
-const TIERS: [&str; 3] = ["small", "medium", "large"];
+pub(crate) const TIERS: [&str; 3] = ["small", "medium", "large"];
 
 /// The tier of a lead's own model, or None when leo cannot tell ("default" or an unknown id).
-fn lead_rank(provider: Provider, model: &str) -> Option<usize> {
+pub(crate) fn lead_rank(provider: Provider, model: &str) -> Option<usize> {
     let m = model.to_lowercase();
     match provider {
         Provider::Claude => ["haiku", "sonnet", "opus", "fable"].iter().position(|n| m.contains(n)),

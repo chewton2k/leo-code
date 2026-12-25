@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 const SETTINGS_TABS: [(&str, &str, &str, &str); 8] = [
     (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer"),
-    (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch"),
+    (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch overload backup model wait"),
     (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
@@ -511,7 +511,7 @@ impl App {
             (st.settings.clone(), st.codex_models.clone(), st.agy_models.clone())
         };
         let mut next = saved.clone();
-        section(ui, "", |ui| {
+        section(ui, "When a provider can't answer", |ui| {
             setting(
                 ui,
                 true,
@@ -520,6 +520,18 @@ impl App {
                     switch(ui, "Auto-switch on limit", &mut next.auto_switch);
                 },
             );
+            let r = ui.cursor();
+            ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+            ui.add_space(12.0);
+            let note = if next.overload_backup {
+                "The next model down answers that turn, then your model is back. The thread says when."
+            } else {
+                "Leo waits and tries the same model again, for up to 5 minutes."
+            };
+            label_with_note(ui, "When a model is overloaded", note);
+            ui.add_space(8.0);
+            choice_wide(ui, &mut next.overload_backup, &[(false, "Wait and try again"), (true, "Use a backup model")]);
+            ui.add_space(12.0);
         });
         let info = providers.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let needs_refresh = info.as_ref().is_some_and(|info| {

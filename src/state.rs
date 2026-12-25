@@ -501,6 +501,8 @@ pub struct Thread {
     /// Providers already attempted on the current auto-switch chain to prevent ping-pong loops.
     #[serde(skip)]
     pub tried_providers: Vec<Provider>,
+    #[serde(skip)]
+    pub overload: Overload,
     /// Unix seconds at which a usage-limit failure is sent again (`resume_text`); cleared by any new turn.
     #[serde(default)]
     pub resume_at: Option<i64>,
@@ -532,6 +534,18 @@ pub struct Thread {
     pub loaded: bool,
     #[serde(skip)]
     pub touched: Option<std::time::Instant>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Overload {
+    pub backup: Option<(String, String)>,
+    pub waiting: Option<OverloadWait>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OverloadWait {
+    Model,
+    Both,
 }
 
 const HELPERS_KEPT: usize = 200;
@@ -694,6 +708,14 @@ impl Thread {
     pub fn summary(&self) -> Thread {
         Thread { touched_paths: self.touched_paths.iter().take(50).cloned().collect(), ..self.list_entry() }
     }
+    pub fn run_model(&self) -> &str {
+        self.overload.backup.as_ref().map_or(&self.model, |(model, _)| model)
+    }
+
+    pub fn run_effort(&self) -> Option<&String> {
+        self.overload.backup.as_ref().map(|(_, effort)| effort).or(self.effort.as_ref())
+    }
+
     /// The summary without touched paths, for lists drawn every frame.
     pub fn list_entry(&self) -> Thread {
         Thread {
@@ -733,6 +755,7 @@ impl Thread {
             ask_push: self.ask_push,
             routed_note: self.routed_note.clone(),
             tried_providers: Vec::new(),
+            overload: self.overload.clone(),
             resume_at: self.resume_at,
             resume_text: None,
             handoff: None,
@@ -885,6 +908,7 @@ pub struct Settings {
     pub provider_order: Vec<Provider>,
     /// Automatically move to the next enabled provider in `provider_order` when a limit or send error hits.
     pub auto_switch: bool,
+    pub overload_backup: bool,
     /// Lead Claude threads ask for the 1-hour prompt cache instead of 5 minutes.
     pub lead_cache_1h: bool,
     pub agent_context: bool,
@@ -984,6 +1008,7 @@ impl Default for Settings {
             agy: ProviderPrefs { enabled: false, ..ProviderPrefs::default() },
             provider_order: Provider::ALL.to_vec(),
             auto_switch: false,
+            overload_backup: false,
             lead_cache_1h: true,
             agent_context: true,
             computer_use: false,
@@ -1542,6 +1567,7 @@ mod tests {
                 ask_push: false,
                 routed_note: None,
                 tried_providers: Vec::new(),
+                overload: Default::default(),
                 resume_at: None,
                 resume_text: None,
                 handoff: None,
@@ -1601,6 +1627,7 @@ mod tests {
                 ask_push: false,
                 routed_note: None,
                 tried_providers: Vec::new(),
+                overload: Default::default(),
                 resume_at: None,
                 resume_text: None,
                 handoff: None,

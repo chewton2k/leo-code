@@ -19,6 +19,7 @@ pub struct Proc {
     turn: Mutex<ProcTurn>,
     background: Mutex<BackgroundTasks>,
     walls: Vec<std::path::PathBuf>,
+    backup: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -137,8 +138,8 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     ]
     .map(String::from)
     .into();
-    if t.model != "default" {
-        a.extend(["--model".into(), t.model.clone()]);
+    if t.run_model() != "default" {
+        a.extend(["--model".into(), t.run_model().to_string()]);
     }
     if let Some(s) = &t.session {
         a.extend(["--resume".into(), s.clone()]);
@@ -164,7 +165,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if t.walled {
         settings["permissions"]["ask"] = json!(["Bash", "Edit", "Write", "NotebookEdit"]);
     }
-    if let Some(effort) = &t.effort {
+    if let Some(effort) = t.run_effort() {
         a.extend(["--effort".into(), effort.clone()]);
     }
     if let Some(hints) = system_hints(prefs.terse_replies, t.is_worker()) {
@@ -213,7 +214,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
         let walls = st.walls(t, core.store.dir());
-        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls) {
+        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls && p.backup == t.overload.backup) {
             *p.turn.lock().unwrap() = ProcTurn { number: turn, ..ProcTurn::default() };
             return Ok(Some(p.clone()));
         }
@@ -223,6 +224,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         }
         (t.summary(), cwd, st.settings.clone(), walls)
     };
+    let backup = t.overload.backup.clone();
     core.kill_agent(id);
     core.edit(id, Thread::stop_helpers);
     // Every thread gets leo's tools: workers for leo.context, leads also to delegate.
@@ -250,6 +252,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         turn: Mutex::new(ProcTurn { number: turn, ..ProcTurn::default() }),
         background: Mutex::default(),
         walls,
+        backup,
     });
     let registered = {
         let st = core.lock();
@@ -1338,6 +1341,7 @@ mod tests {
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
             walls: vec![],
+            backup: None,
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| (t.provider, t.status, t.turn) = (Provider::Claude, Status::Running, 1));
@@ -1364,6 +1368,7 @@ mod tests {
             turn: Mutex::new(ProcTurn { number: 1, ready: true, interrupt: Some("stop".into()), ..ProcTurn::default() }),
             background: Mutex::default(),
             walls: vec![],
+            backup: None,
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| {
@@ -1550,6 +1555,7 @@ mod tests {
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
             walls: vec![],
+            backup: None,
         };
         core.edit(&id, |t| {
             t.provider = Provider::Claude;
@@ -1603,6 +1609,7 @@ mod tests {
             ask_push: false,
             routed_note: None,
             tried_providers: Vec::new(),
+            overload: Default::default(),
             resume_at: None,
             resume_text: None,
             handoff: None,
@@ -1695,6 +1702,7 @@ mod tests {
             turn: Mutex::new(ProcTurn { number: 1, ready, ..ProcTurn::default() }),
             background: Mutex::default(),
             walls: vec![],
+            backup: None,
         });
         core.claude.lock().unwrap().insert(id.into(), proc.clone());
         core.edit(id, |t| {

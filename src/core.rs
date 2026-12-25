@@ -487,10 +487,33 @@ pub(crate) fn transient(why: &str, reset_in: Option<i64>) -> bool {
         || ["500", "502", "503", "504", "529"].into_iter().any(word)
 }
 
+const OVERLOAD_WAIT: u64 = 30;
+const OVERLOAD_WAITS: usize = 10;
+pub(crate) const OVERLOAD_NOTE: &str = "overload:wait";
+pub(crate) const BACKUP_NOTE: &str = "overload:backup";
+
+fn overloaded(why: &str) -> bool {
+    let low = why.to_lowercase();
+    !usage_spent(&low) && (low.contains("overloaded") || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "529"))
+}
+
+fn end_retry_note(note: &mut Item, outcome: &str) {
+    match [". Retrying in ", ". Trying again in "].iter().find_map(|marker| note.text.find(marker)) {
+        Some(at) => note.text.truncate(at),
+        None if note.detail == BACKUP_NOTE && !outcome.starts_with(". Recovered") => {
+            note.text.truncate(note.text.trim_end_matches('.').len());
+        }
+        None => return,
+    }
+    note.text.push_str(outcome);
+}
+
 /// A turn's automatic retries: how many it has had, their one notice, and whether one is waiting out its backoff.
 struct Retry {
     turn: u64,
     tries: usize,
+    soft: usize,
+    waits: usize,
     notice: String,
     waiting: bool,
 }
@@ -1544,11 +1567,8 @@ impl Core {
             let waiting = self.retried.lock().unwrap().get(thread).filter(|r| r.waiting && r.turn == t.turn && t.status == Status::Running).map(|r| r.notice.clone());
             if let Some(notice) = &waiting {
                 finish_thread(t);
-                if let Some(i) = t.item_mut(notice)
-                    && let Some(at) = i.text.find(". Retrying in ")
-                {
-                    i.text.truncate(at);
-                    i.text.push_str(". Retry cancelled by a new message");
+                if let Some(i) = t.item_mut(notice) {
+                    end_retry_note(i, ". Retry cancelled by a new message");
                 }
             }
             let start = if t.busy() && waiting.is_none() {
@@ -3134,6 +3154,7 @@ fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model:
         ask_push: false,
         routed_note: None,
         tried_providers: Vec::new(),
+        overload: Default::default(),
         resume_at: None,
         resume_text: None,
         handoff: None,
@@ -3513,6 +3534,7 @@ fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.final_text = None;
     (t.resume_at, t.resume_text) = (None, None);
     t.turn += 1;
+    t.overload = Default::default();
     t.context.warned = false;
     t.context.rebuilding = 0;
     (t.harness.edited, t.harness.self_started) = (false, false);
@@ -3699,6 +3721,7 @@ pub fn kill_group_and_wait(child: &mut Child) -> Option<i32> {
 /// Mark every item finished and expire approvals nobody answered, so a stale card can never
 /// send its request id to a later turn or a restarted provider.
 fn finish_thread(t: &mut Thread) {
+    t.overload = Default::default();
     t.last_active = unix_now();
     t.touched = Some(Instant::now());
     // A tool that never got its real tool_use would otherwise stay as a finished "Preparing" row.
@@ -5030,7 +5053,7 @@ pub(crate) mod tests {
         });
         core.begin_steer(&lead, "go faster").unwrap().unwrap();
         core.update(|st| begin_turn(st.thread_mut(&worker).unwrap(), "go".into()));
-        let why = "API Error: 529 overloaded_error (success)";
+        let why = "API Error: 503 service unavailable";
         assert_eq!(core.schedule_retry(&lead, 1, "Usage limit reached: You've hit your limit, resets 3pm"), None);
         assert_eq!(core.schedule_retry(&lead, 1, why), Some((prompt, images, Duration::from_secs(5))));
         core.edit(&lead, |t| {
@@ -5046,7 +5069,7 @@ pub(crate) mod tests {
         let t = st.thread(&lead).unwrap();
         assert_eq!(t.status, Status::Running);
         let notices: Vec<&str> = t.items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.as_str()).collect();
-        assert_eq!(notices, ["Claude error: API Error: 529 overloaded_error (success). Retrying in 60 s (3/3)"]);
+        assert_eq!(notices, ["Claude error: API Error: 503 service unavailable. Retrying in 60 s (3/3)"]);
         drop(st);
 
         let waiting = core.clone();
@@ -5066,11 +5089,69 @@ pub(crate) mod tests {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "go".into()));
-        assert!(core.schedule_retry(&id, 1, "API Error: 529 overloaded").is_some());
+        assert!(core.schedule_retry(&id, 1, "API Error: 503 unavailable").is_some());
         core.end_turn(&id, 1, TurnEnd::Completed(None));
         let st = core.lock();
         let notices: Vec<&str> = st.thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.as_str()).collect();
-        assert_eq!(notices, ["Codex error: API Error: 529 overloaded. Recovered on retry 1"]);
+        assert_eq!(notices, ["Codex error: API Error: 503 unavailable. Recovered on retry 1"]);
+    }
+
+    fn last_notice(core: &Core, id: &str) -> String {
+        core.lock().thread(id).unwrap().items.iter().rev().find(|i| i.kind == Kind::Notice).unwrap().text.clone()
+    }
+
+    #[test]
+    fn an_overloaded_model_is_waited_for_up_to_five_minutes() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| {
+            let t = st.thread_mut(&id).unwrap();
+            (t.provider, t.model) = (Provider::Claude, "claude-opus-5-6".into());
+            begin_turn(t, "go".into());
+        });
+        let why = "API Error: Repeated 529 Overloaded errors";
+        for _ in 0..OVERLOAD_WAITS {
+            assert_eq!(core.schedule_retry(&id, 1, why).map(|r| r.2), Some(Duration::from_secs(30)));
+        }
+        assert_eq!(core.lock().thread(&id).unwrap().overload.waiting, Some(OverloadWait::Model));
+        assert_eq!(last_notice(&core, &id), "Opus 5.6 is overloaded. Trying again in 30 s.");
+        assert_eq!(core.schedule_retry(&id, 1, why), None);
+
+        core.retry_now(&id);
+        assert!(core.await_retry(&id, 1, "go".into(), vec![], Duration::from_secs(30)).is_some());
+        core.end_turn(&id, 1, TurnEnd::Completed(None));
+        assert_eq!(last_notice(&core, &id), "Opus 5.6 is overloaded. Recovered on retry 10");
+        assert_eq!(core.lock().thread(&id).unwrap().overload, Overload::default());
+    }
+
+    #[test]
+    fn a_backup_model_answers_one_turn_and_the_chosen_model_returns() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| {
+            st.settings.overload_backup = true;
+            let t = st.thread_mut(&id).unwrap();
+            (t.provider, t.model, t.effort) = (Provider::Claude, "claude-opus-5-6".into(), Some("high".into()));
+            begin_turn(t, "go".into());
+        });
+        let why = "API Error: 529 overloaded_error";
+        let running = || {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            (t.run_model().to_string(), t.model.clone(), t.overload.waiting)
+        };
+        assert_eq!(core.schedule_retry(&id, 1, why).map(|r| r.2), Some(Duration::ZERO));
+        assert_eq!(running(), ("claude-sonnet-5-6".into(), "claude-opus-5-6".into(), None));
+        assert_eq!(last_notice(&core, &id), "Opus 5.6 is overloaded. Sonnet 5.6 is answering this turn.");
+
+        assert_eq!(core.schedule_retry(&id, 1, why).map(|r| r.2), Some(Duration::from_secs(30)));
+        assert_eq!(running(), ("claude-opus-5-6".into(), "claude-opus-5-6".into(), Some(OverloadWait::Both)));
+        assert_eq!(last_notice(&core, &id), "Opus 5.6 and Sonnet 5.6 are both overloaded. Trying again in 30 s.");
+
+        core.schedule_retry(&id, 1, why).unwrap();
+        core.end_turn(&id, 1, TurnEnd::Completed(None));
+        assert_eq!(running(), ("claude-opus-5-6".into(), "claude-opus-5-6".into(), None));
+        assert_eq!(last_notice(&core, &id), "Opus 5.6 is overloaded. Sonnet 5.6 is answering this turn.");
     }
 
     #[test]

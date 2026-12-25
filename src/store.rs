@@ -1271,6 +1271,7 @@ mod tests {
             ask_push: false,
             routed_note: None,
             tried_providers: Vec::new(),
+            overload: Default::default(),
             resume_at: None,
             resume_text: None,
             handoff: None,

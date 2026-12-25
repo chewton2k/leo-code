@@ -34,9 +34,9 @@ impl AgyProc {
 /// CLI arguments for an Antigravity headless stream-json session.
 pub fn args(t: &Thread, settings: &Settings, leo: Option<&Path>, rules: &Value) -> Vec<String> {
     let mut out: Vec<String> = ["--input-format", "stream-json", "--output-format", "stream-json"].map(String::from).into();
-    let effort = t.effort.as_deref().filter(|e| !e.is_empty() && *e != "default");
-    if !t.model.is_empty() && t.model != "default" {
-        let model = if effort.is_some() { family(&t.model) } else { &t.model };
+    let effort = t.run_effort().map(String::as_str).filter(|e| !e.is_empty() && *e != "default");
+    if !t.run_model().is_empty() && t.run_model() != "default" {
+        let model = if effort.is_some() { family(t.run_model()) } else { t.run_model() };
         out.extend(["--model".into(), model.to_string()]);
     }
     if let Some(effort) = effort {
@@ -933,6 +933,7 @@ read line
             ask_push: false,
             routed_note: None,
             tried_providers: vec![],
+            overload: Default::default(),
             resume_at: None,
             resume_text: None,
             handoff: None,

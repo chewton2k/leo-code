@@ -1517,6 +1517,9 @@ impl eframe::App for App {
                 eprintln!("leo: first frame {:.1} ms after launch", (now.saturating_sub(t0)) as f64 / 1e6);
             }
         }
+        if self.shot.is_some() && ctx.cumulative_frame_nr() % 5 == 0 {
+            eprintln!("DBG pass frame={} discard={}", ctx.cumulative_frame_nr(), ctx.will_discard());
+        }
         self.ui_passes = self.ui_passes.saturating_add(1);
         self.diag.record_ui(started.elapsed());
         self.screenshot(&ctx);
@@ -1589,6 +1592,7 @@ impl App {
             }));
         } else if self.ui_passes >= 3 && ctx.cumulative_frame_nr() >= 30 && self.shot_sent.is_none_or(|at| ctx.cumulative_frame_nr() > at + 60) {
             // A request made in a discarded pass can be lost, so ask again after a second of frames.
+            eprintln!("DBG shot send frame={} discard={}", ctx.cumulative_frame_nr(), ctx.will_discard());
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             self.shot_sent = Some(ctx.cumulative_frame_nr());
             ctx.request_repaint();
