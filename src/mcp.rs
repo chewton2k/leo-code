@@ -1430,7 +1430,11 @@ fn report(core: &Core, coordination: &Coordination, thread: &str, text: &str) ->
             return Err(format!("you have sent {REPORTS_MAX} reports; put the rest in your final message"));
         }
         entry.sent += 1;
-        entry.fix |= fixing;
+        // A lifted worker starts over: what it wrote under the guard goes, and its new reports are read.
+        if entry.fix != fixing {
+            entry.unread.clear();
+            entry.fix = fixing;
+        }
         entry.unread.push(text.to_string());
         entry.sent
     };
@@ -2211,6 +2215,9 @@ mod tests {
         core.edit(&worker, |t| (t.harness.pull.fixing, t.final_text) = (None, None));
         let lifted = wait();
         assert!(!lifted.contains("evil"), "{lifted}");
+        report(&core, &coordination, &worker, "after-the-lift").unwrap();
+        let reused = wait();
+        assert!(reused.contains("after-the-lift") && !reused.contains("evil"), "{reused}");
     }
 
     #[test]

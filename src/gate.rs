@@ -996,6 +996,15 @@ const PUBLISHES: &str = "pushes or changes a pull request, which this captain as
 
 const LEAVES: &str = "reaches past this folder while leo fixes a pull request; just edit the files here, and leo commits them when you finish";
 
+const STEERS: &str = "writes what a later session loads as its instructions, which a pull request fix must not; leave that file to the person";
+
+/// Whether a later session in `project` would load `path` by itself.
+fn steers_later(path: &str, project: &str) -> bool {
+    let (root, target) = (resolve(Path::new(project)), resolve(&Path::new(project).join(path)));
+    let named = crate::git::loads_by_name(Path::new(path)) || target.strip_prefix(&root).is_ok_and(crate::git::loads_by_name);
+    named || crate::git::loaded_in(project).iter().any(|loaded| target.starts_with(loaded))
+}
+
 /// While leo fixes a pull request, the text that started the turn came from strangers. Its sandbox has no network,
 /// so this only has to keep the agent inside it: every tool or command leo does not know to stay there is refused.
 pub fn fix_guard(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdict {
@@ -1005,6 +1014,7 @@ pub fn fix_guard(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdic
     match tool {
         "Bash" if input["dangerouslyDisableSandbox"] == true => Verdict::Block(LEAVES),
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" if judge(tool, input, project) != Verdict::Allow => Verdict::Block(LEAVES),
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" if input["file_path"].as_str().or(input["notebook_path"].as_str()).is_some_and(|p| steers_later(p, project)) => Verdict::Block(STEERS),
         "Bash" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Read" | "Grep" | "Glob" | "LS" | "NotebookRead" | "BashOutput" | "KillShell" | "TaskOutput"
         | "TaskStop" | "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskGet" | "TaskList" | "Skill" | "ToolSearch" | "AskUserQuestion"
         | "Agent" | "Task" | "ExitPlanMode" => Verdict::Allow,
@@ -1097,6 +1107,44 @@ mod tests {
         assert_eq!(tool("Edit", json!({"file_path": "src/a.rs"})), Verdict::Allow);
         assert_eq!(tool("Edit", json!({"file_path": ".git/config"})), Verdict::Block(LEAVES));
         assert_eq!(tool("Write", json!({"file_path": "/other/x"})), Verdict::Block(LEAVES));
+
+        let write = |path: &str, text: &str| {
+            let at = dir.0.join(path);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, text).unwrap();
+        };
+        write("AGENTS.md", "Follow @docs/style.md, then @My\\ Docs/a.md.");
+        write("docs/style.md", "and @deep.md");
+        write("docs/deep.md", "Keep it short.");
+        write("My Docs/a.md", "A.");
+        write("docs/linked.md", "Linked.");
+        write("web/CLAUDE.md", "Nested.");
+        write("web/.claude/rules/r.md", "@../../style.md");
+        write("web/style.md", "S.");
+        std::os::unix::fs::symlink("docs/linked.md", dir.0.join("CLAUDE.md")).unwrap();
+        assert!(std::process::Command::new("git").args(["add", "-A"]).current_dir(&repo).status().unwrap().success());
+        let loaded = [
+            "CLAUDE.md", "CLAUDE.local.md", "claude.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", "web/CLAUDE.md", "new/AGENTS.md",
+            ".claude/rules/a.md", ".claude/skills/x/SKILL.md", ".codex/config.toml", ".agents/skills/x/SKILL.md", ".mcp.json",
+            "docs/style.md", "docs/deep.md", "My Docs/a.md", "docs/linked.md", "web/style.md",
+        ];
+        for path in loaded {
+            for name in ["Write", "Edit", "MultiEdit"] {
+                assert!(matches!(tool(name, json!({"file_path": path})), Verdict::Block(_)), "{name} {path}");
+            }
+        }
+        for path in ["src/a.rs", "README.md", "docs/other.md"] {
+            assert_eq!(tool("Edit", json!({"file_path": path})), Verdict::Allow, "{path}");
+        }
+        let guarded = crate::git::guarded(&repo);
+        let real = dir.0.canonicalize().unwrap();
+        for path in [
+            "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", ".claude", ".codex", ".agents", ".mcp.json",
+            "web/CLAUDE.md", "web/.claude", "docs/style.md", "docs/deep.md", "My Docs/a.md", "docs/linked.md", "web/style.md",
+        ] {
+            assert!(guarded.contains(&real.join(path)), "{path}: {guarded:?}");
+        }
+        assert!(!guarded.iter().any(|p| p.ends_with("README.md") || p.ends_with("docs")), "{guarded:?}");
     }
 
     #[test]

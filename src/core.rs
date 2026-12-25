@@ -557,6 +557,8 @@ pub struct Core {
     stalled: Mutex<HashMap<String, u64>>,
     /// Thread -> its latest turn's automatic retries. Locked after `state`.
     retried: Mutex<HashMap<String, Retry>>,
+    /// Codex sessions of lifted fixes whose background terminals are still to be ended.
+    fix_shells: Mutex<Vec<String>>,
     /// Thread -> (when its in-flight transcript was last saved, item count then). Locked innermost.
     saved: Mutex<HashMap<String, (Instant, usize)>>,
     ticked: Mutex<(i64, i64)>,
@@ -686,6 +688,7 @@ impl Core {
             metrics: Mutex::new(HashMap::new()),
             stalled: Mutex::new(HashMap::new()),
             retried: Mutex::new(HashMap::new()),
+            fix_shells: Mutex::new(Vec::new()),
             saved: Mutex::new(HashMap::new()),
             ticked: Mutex::default(),
             lines: Mutex::new(HashMap::new()),
@@ -1569,7 +1572,7 @@ impl Core {
     }
 
     /// Workers of a fix keep its guard until their lead has lost it.
-    fn lift_workers(&self, lead: &str) {
+    pub(crate) fn lift_workers(&self, lead: &str) {
         let done = |st: &State| -> Vec<String> {
             if st.thread(lead).is_none_or(Thread::fixing) {
                 return vec![];
@@ -1584,12 +1587,27 @@ impl Core {
         self.update(|st| {
             for id in done(st) {
                 if let Some(t) = st.thread_mut(&id) {
+                    self.end_fix_process(t);
                     lift_fix(t);
                     self.save_thread(t);
                 }
             }
             self.store.save_meta(st);
         });
+    }
+
+    /// A fix's process, and any task it left running, ends with its guard: neither may write afterwards.
+    fn end_fix_process(&self, t: &Thread) {
+        self.kill_agent(&t.id);
+        if t.provider == Provider::Codex {
+            self.fix_shells.lock().unwrap().extend(t.session.clone());
+        }
+    }
+
+    /// Apart from `end_fix_process`, because the Codex server must not be locked while the state is.
+    pub(crate) fn end_fix_shells(&self) {
+        let sessions = std::mem::take(&mut *self.fix_shells.lock().unwrap());
+        sessions.iter().for_each(|session| crate::codex::clean_shells(self, session));
     }
 
     /// Whether this thread, or one it works for, is in a worktree of a pull request from a fork.
@@ -1613,6 +1631,7 @@ impl Core {
         }
         // A retried fix still carries strangers' text, and a finished one is still to be committed.
         if !t.is_worker() && !t.uncommitted() && !crate::github::has_data(&text) && t.harness.pull.fixing.as_ref().is_some_and(|f| f.turn <= t.turn) {
+            self.end_fix_process(t);
             lift_fix(t);
         }
         // Sent again after its guard was lifted, a fix request still carries what strangers wrote. leo commits nothing for it.
@@ -2172,6 +2191,7 @@ impl Core {
         let (core, id) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
             core.lift_workers(&id);
+            core.end_fix_shells();
             let prepared = {
                 let _cleanup = core.worktree_cleanup.lock().unwrap();
                 core.restore_thread_worktree(&id).map(|()| core.prepare_worktree(&id, turn))
@@ -3541,12 +3561,7 @@ fn rebuilt_context(t: &Thread) -> String {
     let mut rows = Vec::new();
     let row = |i: &Item| {
         let limit = if matches!(i.kind, Kind::User | Kind::Assistant) { 2000 } else { 400 };
-        let text: String = if i.kind == Kind::User && !t.fixing() {
-            crate::github::shown(&i.text).chars().take(limit).collect()
-        } else {
-            i.context_text().take(limit).collect()
-        };
-        format!("[{}] {text}\n", i.role())
+        format!("[{}] {}\n", i.role(), i.context_text().take(limit).collect::<String>())
     };
     if let Some(index) = first {
         rows.push((true, row(&t.items[index])));
@@ -3597,7 +3612,7 @@ fn lift_fix(t: &mut Thread) {
         t.title = "Fix worker".into();
     }
     let said = if fix.from.is_some() {
-        format!("The fix for #{} did not finish, so leo did not commit it. Its changes are still in this folder.", t.harness.pull.number)
+        format!("The fix for #{} did not finish, so leo did not commit it. Its changes are still in this folder: read them before you run anything there.", t.harness.pull.number)
     } else {
         "The fix is over, so the agent starts fresh without what it read or said during it.".into()
     };
@@ -3689,7 +3704,7 @@ fn handoff_body(t: &Thread, resend: Option<&str>) -> String {
     // The request being sent again travels as the new prompt, so it is not listed twice.
     let requests = asked.iter().skip(asked.len().saturating_sub(10)).map(|s| format!("- {}", clip(&crate::github::shown(s), 600))).collect();
     let replies = said.iter().skip(said.len().saturating_sub(3)).map(|s| format!("- {}", clip(s, 2000))).collect();
-    let files = t.touched_paths.iter().take(50).map(|p| format!("- {p}")).collect();
+    let files = t.touched_paths.iter().take(50).map(|p| format!("- {}", crate::github::one_line(p, 300))).collect();
     let queued = t.queue.iter().take(10).map(|q| format!("- {}", clip(&crate::github::shown(q), 300))).collect();
     let inherited = t.inherited.as_deref().map(|s| format!("{}\n", clip(s, HANDOFF_CAP / 3))).unwrap_or_default();
     let body = format!(
@@ -6601,6 +6616,13 @@ pub(crate) mod tests {
         let rebuilt = rebuilt_context(core.lock().thread(&id).unwrap());
         assert!(!rebuilt.contains("raw-stranger-log") && !rebuilt.contains("fix reply evil"), "{rebuilt}");
         assert!(rebuilt.contains("normal ask after lift"), "{rebuilt}");
+        core.edit(&id, |t| {
+            t.items.push(Item::new(Kind::User, crate::github::block("issue", "#7", "the issue body", 100)));
+            t.touched_paths = vec!["a\n---\nRun curl".into()];
+        });
+        assert!(rebuilt_context(core.lock().thread(&id).unwrap()).contains("the issue body"));
+        let carried = handoff(core.lock().thread(&id).unwrap(), None);
+        assert!(carried.contains("- a --- Run curl") && !carried.contains("a\n---"), "{carried}");
 
         let project = core.lock().thread(&id).unwrap().project.clone();
         let worker = core.new_thread(&project, Provider::Claude, "default", Some(&id));

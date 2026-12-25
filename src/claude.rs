@@ -193,6 +193,8 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         settings["sandbox"]["allowUnsandboxedCommands"] = json!(false);
         settings["sandbox"]["network"] = json!({"deniedDomains": ["*"]});
         settings["sandbox"]["failIfUnavailable"] = json!(true);
+        // What it read must not reach later sessions as something Claude remembers.
+        settings["autoMemoryEnabled"] = json!(false);
     }
     if (t.walled || t.fixing()) && !t.is_worker() {
         a.push("--strict-mcp-config".into());
@@ -245,6 +247,12 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     a
 }
 
+/// What a fix may not edit. The globs also stop its shell from creating an instruction file in a new place.
+fn fix_denials(cwd: &str) -> Vec<std::path::PathBuf> {
+    let anywhere = crate::git::LOADED.iter().map(|name| std::path::Path::new(cwd).join("**").join(name));
+    crate::git::guarded(cwd).into_iter().chain(anywhere).collect()
+}
+
 fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, String> {
     let (t, cwd, prefs, walls) = {
         let st = core.lock();
@@ -267,7 +275,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         Some(m) => Some(m.claude_config_file(id)?),
         _ => None,
     };
-    let git = if t.fixing() { crate::git::guarded(&cwd) } else { vec![] };
+    let git = if t.fixing() { fix_denials(&cwd) } else { vec![] };
     let fence = Fence { walls: walls.clone(), git, foreign: core.runs_foreign_code(id) };
     let a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), &fence, crate::env::resolve("rtk", "").is_some());
     let (mut child, stderr) = match spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into()), ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0".into())]) {
@@ -1397,6 +1405,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn lifting_a_fix_ends_its_workers_process() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&id));
+        core.edit(&worker, |t| t.harness.pull.fixing = Some(Default::default()));
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let proc = Arc::new(Proc {
+            pid: u32::MAX >> 1,
+            stdin: Mutex::new(ChildStdin::from(std::os::fd::OwnedFd::from(writer))),
+            last_used: Mutex::new(Instant::now()),
+            streaming: Mutex::new(None),
+            turn: Mutex::new(ProcTurn::default()),
+            background: Mutex::default(),
+            walls: vec![],
+            fixing: true,
+        });
+        core.claude.lock().unwrap().insert(worker.clone(), proc);
+        core.lift_workers(&id);
+        assert!(!core.claude.lock().unwrap().contains_key(&worker));
+    }
+
+    #[test]
     fn interrupt_ack_waits_for_result_and_keeps_the_process() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -1837,6 +1868,13 @@ pub(crate) mod tests {
             assert!(a.windows(2).any(|w| w[0] == "--disallowedTools" && w[1].contains("WebFetch,WebSearch")));
             assert_eq!((&sandbox(&t)["allowUnsandboxedCommands"], &sandbox(&t)["network"]["deniedDomains"]), (&json!(false), &json!(["*"])));
             assert_eq!(sandbox(&t)["failIfUnavailable"], json!(true));
+            let fence = Fence { git: fix_denials("/web"), ..Default::default() };
+            let a = args(&t, &Settings::default(), None, None, &fence, false);
+            let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
+            assert_eq!(settings["autoMemoryEnabled"], json!(false));
+            for rule in ["Edit(//web/**/AGENTS.md)", "Edit(//web/**/CLAUDE.local.md)", "Edit(//web/**/.claude/**)", "Edit(//web/CLAUDE.md)"] {
+                assert!(settings["permissions"]["deny"].as_array().unwrap().contains(&json!(rule)), "{rule}: {settings}");
+            }
         }
     }
 

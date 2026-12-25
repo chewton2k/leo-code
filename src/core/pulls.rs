@@ -62,7 +62,7 @@ fn committed_notice(repo: &str, dir: &str, pr: &Pr, made: &str, files: &[String]
         named.push_str(&format!(" and {} more", files.len() - 5));
     }
     let mut said = format!(
-        "Committed the fix for #{} as {} on {} in {dir}. It changes {}. leo has not pushed it. Review it in Git history, then ",
+        "Committed the fix for #{} as {} on {} in {dir}. It changes {}. leo has not pushed it. Review it in Git history before you run anything in this folder, then ",
         pr.number,
         made.get(..7).unwrap_or(made),
         pr.branch,
@@ -200,7 +200,7 @@ impl Core {
         };
         let said = match crate::git::commit_fix(&repo, dir, pr, &from) {
             Ok(None) => format!("The fix changed nothing, so #{} is unchanged", pr.number),
-            Err(why) => format!("leo did not commit the fix: {}. Its changes are in {dir}. Read them before you commit or push there, because the fix could have changed a Git hook those commands run.", crate::github::one_line(&why, 300)),
+            Err(why) => format!("leo did not commit the fix: {}. Its changes are in {dir}. Read them before you run, commit or push anything there, because the fix could have changed what those run.", crate::github::one_line(&why, 300)),
             Ok(Some((made, files))) => {
                 // GitHub still has the commit without the fix, which must not be merged in its place.
                 let mut merge = false;
@@ -759,8 +759,8 @@ mod tests {
             run(&rig.folder, &["config", "--worktree", "filter.x.clean", "./tool"]);
         };
         refused("filter", &own_filter, &same);
-        for path in [".claude/settings.json", "web/.codex/config.toml", ".agents/x", ".mcp.json", ".gitignore"] {
-            refused("agent settings or .gitignore", &|rig| rig.write(path), &same);
+        for path in [".claude/settings.json", "web/.codex/config.toml", ".agents/x", ".mcp.json", ".gitignore", "AGENTS.md", "web/CLAUDE.md", "CLAUDE.local.md"] {
+            refused("instructions, or .gitignore", &|rig| rig.write(path), &same);
         }
         let key = |rig: &Rig| std::fs::write(Path::new(&rig.folder).join("key.txt"), "AKIAIOSFODNN7EXAMPLE\n").unwrap();
         refused("secret", &key, &same);

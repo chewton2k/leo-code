@@ -948,7 +948,93 @@ fn submodules(staged: &str) -> impl Iterator<Item = &str> {
     staged.split_terminator('\0').filter(|e| e.starts_with("160000 ")).filter_map(|e| Some(e.split_once('\t')?.1))
 }
 
-/// The Git folders and links a fix may read but not change: through a rewritten one, leo's own reads would run what it names.
+/// What Claude, Codex or Antigravity (or a captain) loads into a new session by itself, by name at any depth.
+pub const LOADED: [&str; 12] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", "CAPTAIN.md", ".claude", ".codex", ".agents", ".agent", ".gemini", ".mcp.json"];
+
+pub fn loads_by_name(path: &Path) -> bool {
+    path.components().any(|part| LOADED.iter().any(|name| part.as_os_str().eq_ignore_ascii_case(name)))
+}
+
+/// What a new session in the repository at `top` loads by itself: the names above, what their links lead to and what
+/// instruction files import with `@path`. `tracked` lists the repository's files.
+fn loaded_files<'a>(top: &Path, tracked: impl Iterator<Item = &'a str>) -> Vec<PathBuf> {
+    let top = top.canonicalize().unwrap_or_else(|_| top.into());
+    let mut found: Vec<PathBuf> = LOADED.iter().map(|name| top.join(name)).collect();
+    let mut queue: Vec<(PathBuf, u8)> = found.iter().map(|path| (path.clone(), 0)).collect();
+    for path in tracked.map(Path::new).filter(|path| loads_by_name(path)) {
+        let named: PathBuf = path.components().take_while(|part| !loads_by_name(Path::new(part))).chain(path.components().find(|part| loads_by_name(Path::new(part)))).collect();
+        found.push(top.join(named));
+        queue.push((top.join(path), 0));
+    }
+    let mut seen = std::collections::HashSet::new();
+    while let Some((path, hops)) = queue.pop() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if let Ok(real) = path.canonicalize()
+            && real != path
+            && real.starts_with(&top)
+        {
+            found.push(real.clone());
+            queue.push((real.clone(), hops));
+        }
+        if path.is_dir() {
+            if !path.ends_with("worktrees") {
+                queue.extend(std::fs::read_dir(&path).into_iter().flatten().flatten().map(|entry| (entry.path(), hops)));
+            }
+            continue;
+        }
+        let instructions = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md"];
+        let reads_imports = hops > 0
+            || path.file_name().is_some_and(|name| instructions.iter().any(|i| name.eq_ignore_ascii_case(i)))
+            || path.components().any(|part| part.as_os_str() == "rules");
+        if !reads_imports || hops > 4 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        for imported in imports(&text) {
+            let mut target = path.parent().unwrap_or(&top).to_path_buf();
+            for part in Path::new(&imported).components() {
+                match part {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => drop(target.pop()),
+                    part => target.push(part),
+                }
+            }
+            if target.starts_with(&top) && !target.is_dir() {
+                found.push(target.clone());
+                queue.push((target, hops + 1));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// The paths after an `@` in an instruction file, without the punctuation that may end a sentence.
+fn imports(text: &str) -> Vec<String> {
+    let joined = text.replace("\\ ", "\0");
+    let words = joined.split_whitespace().filter_map(|word| word.strip_prefix('@'));
+    words
+        .map(|word| {
+            let word = word.split('#').next().unwrap_or_default().replace('\0', " ");
+            word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '*', '_', '`']).to_string()
+        })
+        .filter(|path| !path.is_empty() && !path.starts_with('~'))
+        .collect()
+}
+
+/// `loaded_files` for the repository `cwd` is in.
+pub fn loaded_in(cwd: &str) -> Vec<PathBuf> {
+    let Ok(top) = git_timed(cwd, &["rev-parse", "--show-toplevel"], READ_TIMEOUT) else { return vec![] };
+    let top = top.trim_end_matches('\n');
+    let tracked = git_timed(top, &["ls-files", "-z"], READ_TIMEOUT).unwrap_or_default();
+    loaded_files(Path::new(top), tracked.split_terminator('\0'))
+}
+
+/// What a fix may read but not change: the Git folders and links, through a rewritten one of which leo's own reads
+/// would run what it names, and whatever the next session would load as its instructions.
 pub fn guarded(cwd: &str) -> Vec<PathBuf> {
     let folder = Path::new(cwd).canonicalize().unwrap_or_else(|_| cwd.into());
     let mut paths: Vec<PathBuf> = [crate::state::git_entry(&folder), crate::state::git_common_dir(&folder), Some(folder.join(".git"))].into_iter().flatten().collect();
@@ -963,6 +1049,9 @@ pub fn guarded(cwd: &str) -> Vec<PathBuf> {
         }
     }
     paths = paths.into_iter().map(|p| p.canonicalize().unwrap_or(p)).collect();
+    // Not resolved: a link has to stay as it is, as well as what it leads to.
+    paths.extend(loaded_in(cwd));
+    paths.extend(LOADED.iter().map(|name| folder.join(name)));
     paths.sort();
     paths.dedup();
     paths
@@ -1029,8 +1118,9 @@ pub fn check_fix(repo: &str, dir: &str, pr: &Pr) -> Result<(), String> {
 /// Commit what a fix left in `dir` on top of `from`, the pull request's commit when the fix began, and give the commit
 /// and the files it changes; `None` when nothing changed.
 /// Runs nothing the agent could have written: no hooks, file monitors, submodules or filters of the repository.
-/// Never a change to `.github`, which would run with the repository's own secrets, to agent settings, which run
-/// programs on the machines that open them, or to `.gitignore`, which keeps local secrets out of this commit.
+/// Never a change to `.github`, which would run with the repository's own secrets, to agent settings and instructions,
+/// which run programs or steer agents on the machines that open them, or to `.gitignore`, which keeps local secrets out
+/// of this commit.
 pub fn commit_fix(repo: &str, dir: &str, pr: &Pr, from: &str) -> Result<Option<(String, Vec<String>)>, String> {
     if from.is_empty() || pr.head != from {
         return Err(format!("#{} changed on GitHub meanwhile", pr.number));
@@ -1061,9 +1151,14 @@ pub fn commit_fix(repo: &str, dir: &str, pr: &Pr, from: &str) -> Result<Option<(
     if changed.is_empty() {
         return Ok(None);
     }
-    const OWN: [&str; 6] = [".github", ".claude", ".codex", ".agents", ".mcp.json", ".gitignore"];
-    if changed.split(['\0', '/']).any(|part| OWN.iter().any(|own| part.eq_ignore_ascii_case(own))) {
-        return Err("it changes .github, agent settings or .gitignore, which leo leaves to you".into());
+    let loaded = loaded_files(Path::new(&top), staged.split_terminator('\0').filter_map(|entry| Some(entry.split_once('\t')?.1)));
+    let real = Path::new(&top).canonicalize().unwrap_or_else(|_| top.clone().into());
+    let leaves = |path: &str| {
+        let part = |own: &str| path.split('/').any(|part| part.eq_ignore_ascii_case(own));
+        part(".github") || part(".gitignore") || loads_by_name(Path::new(path)) || loaded.iter().any(|l| real.join(path).starts_with(l))
+    };
+    if changed.split_terminator('\0').any(leaves) {
+        return Err("it changes .github, agent settings or instructions, or .gitignore, which leo leaves to you".into());
     }
     let patch = run(&["diff-tree", "-r", "-p", "-U0", "--text", "--no-renames", from, tree.trim()])?;
     if patch.lines().filter_map(|line| line.strip_prefix('+')).any(crate::memory::looks_secret) {

@@ -326,6 +326,9 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
             config["features"][feature] = json!(false);
         }
         config["web_search"] = json!("disabled");
+        // What it read must not reach later sessions as something Codex remembers.
+        config["features"]["memories"] = json!(false);
+        config["memories"] = json!({"generate_memories": false, "use_memories": false});
     }
     config
 }
@@ -464,6 +467,10 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         t.session = Some(codex_id.clone());
     }) {
         return Ok(None);
+    }
+    // A resumed session was stored before the fix, so its settings alone do not keep it out of Codex's memories.
+    if t.fixing() && t.session.is_some() && srv.request("thread/memoryMode/set", json!({"threadId": codex_id, "mode": "disabled"}), Duration::from_secs(10)).is_err() {
+        core.notice(id, "Codex could not keep this fix out of its memories. Turn Codex memories off if you use them.");
     }
     core.checkpoint(id);
     Ok(Some((srv, t, codex_id)))
@@ -780,6 +787,14 @@ pub(crate) fn refresh_shells(core: &Arc<Core>, id: &str) {
     let listed = srv.request("thread/backgroundTerminals/list", json!({"threadId": session}), Duration::from_secs(10));
     srv.shells.lock().unwrap().insert(id.into(), listed.map(|v| parse_shells(&v)).unwrap_or_default());
     core.update(|_| ());
+}
+
+/// End every background terminal of `session`, without waiting for Codex to answer.
+pub(crate) fn clean_shells(core: &Core, session: &str) {
+    let Some(srv) = core.codex.lock().unwrap().clone() else { return };
+    let request = srv.next.fetch_add(1, Ordering::Relaxed);
+    let message = json!({"id": request, "method": "thread/backgroundTerminals/clean", "params": {"threadId": session}});
+    let _ = write_line(&mut srv.stdin.lock().unwrap_or_else(|e| e.into_inner()), &message);
 }
 
 /// Terminate one background terminal, then re-read the list.
@@ -1539,8 +1554,12 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 ApprovalKind::FileChange { item, root } => {
                     let files = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.files.get(&item).cloned());
                     let verdict = file_verdict(files.as_deref(), root, &project);
-                    if let Some(t) = fixing.as_ref().filter(|_| verdict != Verdict::Allow) {
-                        contained = crate::gate::fix_guard(t, "", &Value::Null, &project);
+                    if let Some(t) = &fixing {
+                        let edited = |path: &String| crate::gate::fix_guard(t, "Edit", &json!({"file_path": path}), &project);
+                        contained = files.iter().flatten().map(edited).fold(contained, Verdict::max);
+                        if verdict != Verdict::Allow {
+                            contained = contained.max(crate::gate::fix_guard(t, "", &Value::Null, &project));
+                        }
                     }
                     let detail = files.into_iter().flatten().chain((!detail.is_empty()).then_some(detail)).collect::<Vec<_>>().join("\n");
                     ("Edit files", truncate(&detail, 8192), verdict, "file edit")
@@ -1759,6 +1778,24 @@ mod tests {
 
     fn active(srv: &Server, session: &str, id: &str, number: u64, request: u64) {
         srv.turns.lock().unwrap().insert(session.into(), ActiveTurn { leo_id: id.into(), number, request, ..ActiveTurn::default() });
+    }
+
+    #[test]
+    fn lifting_a_fix_ends_its_background_terminals() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&id));
+        core.edit(&worker, |t| (t.session, t.harness.pull.fixing) = (Some("fix-session".into()), Some(Default::default())));
+        let (srv, mut reader) = fake_server();
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        core.lift_workers(&id);
+        core.end_fix_shells();
+        core.codex.lock().unwrap().take();
+        drop(srv);
+        let mut written = String::new();
+        reader.read_to_string(&mut written).unwrap();
+        assert!(written.contains("thread/backgroundTerminals/clean") && written.contains("fix-session"), "{written}");
     }
 
     #[test]
@@ -2516,6 +2553,11 @@ mod tests {
         assert!(turn_params(&plain, "s", json!([]), false).get("sandboxPolicy").is_none(), "it would replace the profile and its denied paths");
         let fix = thread_config(&plain, None, &user);
         assert_eq!((&fix["mcp_servers"]["github"]["enabled"], &fix["features"]["apps"], &fix["features"]["multi_agent"]), (&json!(false), &json!(false), &json!(false)));
+        assert_eq!((&fix["features"]["memories"], &fix["memories"]["generate_memories"]), (&json!(false), &json!(false)));
+        for name in ["AGENTS.md", "CLAUDE.md", ".mcp.json"] {
+            let files = params["config"]["permissions"]["leo"]["filesystem"].as_object().unwrap();
+            assert!(files.iter().any(|(path, mode)| path.ends_with(&format!("/web/{name}")) && mode == "read"), "{name}: {files:?}");
+        }
     }
 
     #[test]
