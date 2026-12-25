@@ -195,6 +195,15 @@ pub(super) fn attention(st: &State) -> (usize, usize) {
     (st.schedules.iter().filter(waiting).count(), st.schedules.iter().filter(|s| s.missed_at.is_some()).count())
 }
 
+pub(super) fn badge(ui: &mut Ui, (approvals, missed): (usize, usize)) {
+    let (text, color) = match (approvals, missed) {
+        (0, 0) => return,
+        (0, _) => (missed.to_string(), p().warn),
+        _ => (format!("{approvals}!"), p().agent),
+    };
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(text).font(medium(11.5)).color(color)));
+}
+
 fn card(st: &State, s: &Schedule) -> Card {
     let thread = s.last_thread_id.as_ref().and_then(|id| st.thread(id));
     let busy = thread.is_some_and(Thread::busy);
@@ -485,74 +494,54 @@ impl App {
             let st = self.core.lock();
             (st.schedules.iter().map(|s| card(&st, s)).collect::<Vec<_>>(), st.projects.iter().any(|p| !p.archived))
         };
-        let toggle = egui::Rect::from_min_size(egui::pos2(sidebar::toggle_x(ui), ui.cursor().top() + 14.0), egui::vec2(24.0, 24.0));
-        let header = ui.interact(ui.available_rect_before_wrap().with_max_y(ui.cursor().top() + 52.0), ui.id().with("schedules-drag"), Sense::click_and_drag());
-        window_drag(ui, &header);
-        Frame::new().inner_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
-            ui.set_height(52.0);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if self.sidebar_hidden {
-                    ui.add_space((toggle.right() + 10.0 - ui.cursor().left()).max(0.0));
-                }
-                ui.label(ico(icon::CALENDAR_BLANK).color(p().muted));
-                ui.label(RichText::new("Schedules").font(medium(14.0)).color(p().text));
-            });
-        });
-        let line = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), line, Stroke::new(1.0, p().line));
-        if self.sidebar_hidden {
-            self.sidebar_toggle(&mut ui.new_child(egui::UiBuilder::new().max_rect(toggle)));
+        ui.add_space(20.0);
+        ui.spacing_mut().item_spacing.y = CARD_GAP;
+        for found in cards.iter().filter(|c| c.s.missed_at.is_some()) {
+            self.missed_banner(ui, found);
         }
-        egui::ScrollArea::vertical().id_salt("schedules").auto_shrink(false).show(ui, |ui| {
-            column(ui, |ui| {
-                ui.add_space(20.0);
-                ui.spacing_mut().item_spacing.y = CARD_GAP;
-                for found in cards.iter().filter(|c| c.s.missed_at.is_some()) {
-                    self.missed_banner(ui, found);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Your tasks").font(medium(14.0)).color(p().text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let new = ui.add_enabled_ui(any_project, |ui| action(ui, icon::PLUS, "New task")).inner;
+                self.hot.insert("new-schedule", new.rect);
+                if new.on_disabled_hover_text("Open a project first").clicked() {
+                    self.new_schedule(None);
                 }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Scheduled tasks").font(medium(18.0)).color(p().text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let new = ui.add_enabled_ui(any_project, |ui| action(ui, icon::PLUS, "New task")).inner;
-                        self.hot.insert("new-schedule", new.rect);
-                        if new.on_disabled_hover_text("Open a project first").clicked() {
-                            self.new_schedule(None);
-                        }
-                    });
-                });
-                outline(Margin::ZERO).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    if cards.is_empty() {
-                        self.schedules_empty(ui, any_project);
-                    }
-                    for (at, found) in cards.iter().enumerate() {
-                        if at > 0 {
-                            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p().line));
-                        }
-                        self.schedule_card(ui, found);
-                    }
-                });
-                ui.add_space(20.0);
-                ui.label(RichText::new("Start from an example").font(medium(14.0)).color(p().muted));
-                ui.add_enabled_ui(any_project, |ui| card_row(ui, "templates", |ui, at| self.template_card(ui, at)));
-                ui.add_space(20.0);
-                ui.label(RichText::new("How a run works").font(medium(14.0)).color(p().muted));
-                card_row(ui, "how", |ui, at| {
-                    let (glyph, title, text) = HOW[at];
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(ico(glyph).color(p().muted));
-                        ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
-                    });
-                    ui.add(Label::new(RichText::new(text).size(12.5).color(p().muted)).wrap());
-                });
-                ui.add_space(24.0);
             });
         });
-        self.schedule_form(ui.ctx());
-        self.schedule_dialogs(ui.ctx());
+        outline(Margin::ZERO).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if cards.is_empty() {
+                self.schedules_empty(ui, any_project);
+            }
+            for (at, found) in cards.iter().enumerate() {
+                if at > 0 {
+                    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p().line));
+                }
+                self.schedule_card(ui, found);
+            }
+        });
+        ui.add_space(20.0);
+        ui.label(RichText::new("Start from an example").font(medium(14.0)).color(p().text));
+        ui.add_enabled_ui(any_project, |ui| card_row(ui, "templates", |ui, at| self.template_card(ui, at)));
+        ui.add_space(20.0);
+        ui.label(RichText::new("How a run works").font(medium(14.0)).color(p().text));
+        card_row(ui, "how", |ui, at| {
+            let (glyph, title, text) = HOW[at];
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(ico(glyph).color(p().muted));
+                ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
+            });
+            ui.add(Label::new(RichText::new(text).size(12.5).color(p().muted)).wrap());
+        });
+        ui.add_space(24.0);
+    }
+
+    pub(super) fn schedule_windows(&mut self, ctx: &egui::Context) {
+        self.schedule_form(ctx);
+        self.schedule_dialogs(ctx);
     }
 
     fn missed_banner(&mut self, ui: &mut Ui, found: &Card) {
@@ -1125,5 +1114,34 @@ mod tests {
             assert_eq!(form.cadence(now).is_ok(), fine, "{hours}");
         }
         assert_eq!(next_runs(Cadence::Once { at: now }, now - 60), [now]);
+    }
+
+    #[test]
+    fn escape_closes_the_task_form_before_settings() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, key: Option<(Key, egui::Modifiers)>| {
+            time += 0.03;
+            let events = key.map(|(key, modifiers)| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }).into_iter().collect();
+            let input = egui::RawInput { time: Some(time), predicted_dt: 0.03, events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.settings_modal(ui.ctx())).textures_delta.clear();
+        };
+        app.open_schedules();
+        app.new_schedule(None);
+        for _ in 0..8 {
+            frame(&mut app, None);
+        }
+        frame(&mut app, Some((Key::Comma, egui::Modifiers::COMMAND)));
+        assert!(app.show_settings && app.schedules_page_state.form.is_some());
+        frame(&mut app, Some((Key::Escape, egui::Modifiers::NONE)));
+        assert!(app.show_settings && app.schedules_page_state.form.is_none());
+        frame(&mut app, None);
+        frame(&mut app, Some((Key::Escape, egui::Modifiers::NONE)));
+        assert!(!app.show_settings);
     }
 }
