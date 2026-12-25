@@ -3454,10 +3454,10 @@ fn handoff_body(t: &Thread, resend: Option<&str>) -> String {
     clip(body.trim_end(), HANDOFF_CAP)
 }
 
-/// Local `h:mm` of a unix time.
+/// Local time of day of a unix time.
 pub(crate) fn clock(at: i64) -> String {
     let tm = local_tm(at);
-    format!("{}:{:02}", tm.tm_hour, tm.tm_min)
+    crate::theme::format_time(tm.tm_hour, tm.tm_min, false)
 }
 
 /// Local `6:02 AM` of a unix time, with the weekday when it is more than half a day away.
@@ -5522,7 +5522,7 @@ pub(crate) mod tests {
         let turn = failed_lead(&core, &id, Provider::Claude);
         core.finish_turn(&id, turn, TurnEnd::Failed("Usage limit reached: You've hit your limit, resets 3pm".into()));
         let at = core.lock().thread(&id).unwrap().resume_at.unwrap();
-        assert!(at > now && at <= now + 86_400 + 3600 + 60 && clock(at - 60) == "15:00");
+        assert!(at > now && at <= now + 86_400 + 3600 + 60 && clock(at - 60) == "3:00 pm");
         let turn = failed_lead(&core, &id, Provider::Claude);
         core.finish_turn(&id, turn, TurnEnd::Failed("API Error: 500 broke".into()));
         assert_eq!(core.lock().thread(&id).unwrap().resume_at, None);

@@ -12,6 +12,57 @@ pub fn reveal(ctx: &egui::Context, started: Instant, duration_ms: u64) -> f32 {
     egui::emath::easing::cubic_out(t)
 }
 
+/// How far an overlay has faded in: 140 ms to open, 120 ms to leave, then 0. Call it every frame, open or not.
+pub(super) fn presence(ctx: &egui::Context, id: egui::Id, open: bool) -> f32 {
+    let duration = if ctx.global_style().animation_time == 0.0 { 0.0 } else if open { 0.14 } else { 0.12 };
+    let shown = ctx.animate_bool_with_time(id.with("presence"), open, duration);
+    if !open
+        && shown > 0.0
+        && let Some(field) = ctx.memory(|m| m.focused())
+        && ctx.read_response(field).is_some_and(|r| r.layer_id.id == id)
+    {
+        ctx.memory_mut(|m| m.surrender_focus(field));
+    }
+    egui::emath::easing::cubic_out(shown)
+}
+
+/// A modal that keeps drawing while it leaves, when it no longer blocks what is under it and answers `None`.
+pub(super) fn fading_modal(ctx: &egui::Context, id: egui::Id, frame: Frame, shown: f32, open: bool, content: impl FnOnce(&mut Ui)) -> Option<egui::ModalResponse<()>> {
+    let area = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, (1.0 - shown) * 8.0)).fade_in(false);
+    let backdrop = Color32::from_black_alpha((100.0 * shown).round() as u8);
+    let frame = frame.multiply_with_opacity(shown);
+    let content = |ui: &mut Ui| {
+        ui.set_opacity(shown);
+        content(ui);
+    };
+    if open {
+        return Some(egui::Modal::new(id).area(area).backdrop_color(backdrop).frame(frame).show(ctx, content));
+    }
+    area.interactable(false).show(ctx, |ui| {
+        ui.painter().rect_filled(ctx.content_rect(), 0, backdrop);
+        // Takes the id egui's own modal gives its backdrop, so the content keeps its ids, and with them its scroll position.
+        ui.skip_ahead_auto_ids(1);
+        ui.scope(|ui| frame.show(ui, content));
+    });
+    None
+}
+
+/// The dimmed backdrop of an overlay; true when it was clicked.
+pub(super) fn scrim(ctx: &egui::Context, id: &str, shown: f32, open: bool) -> bool {
+    let rect = ctx.content_rect();
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .fade_in(false)
+        .interactable(open)
+        .show(ctx, |ui| {
+            let (_, resp) = ui.allocate_exact_size(rect.size(), Sense::click());
+            ui.painter().rect_filled(rect, 0, Color32::from_black_alpha((54.0 * shown).round() as u8));
+            resp.clicked()
+        })
+        .inner
+}
+
 /// Opacity of a breathing mark: 0.45 to 1 and back, 1.6 s each way. Asks for repaints, so call it only while something is busy.
 pub fn breathe(ctx: &egui::Context) -> f32 {
     if ctx.global_style().animation_time == 0.0 {
@@ -263,17 +314,16 @@ pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, resp.enabled(), *on, label));
     let t = if ui.style().animation_time == 0.0 { u8::from(*on) as f32 } else { ui.ctx().animate_bool(resp.id, *on) };
-    let track = if *on { p().text } else { p().tint };
-    ui.painter().rect_filled(rect, 11, track);
+    ui.painter().rect_filled(rect, 11, p().tint.lerp_to_gamma(p().text, t));
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, if *on { p().page } else { p().muted });
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, p().muted.lerp_to_gamma(p().page, t));
     if resp.has_focus() {
         ui.painter().rect_stroke(rect.expand(2.0), 13, Stroke::new(2.0, p().text), egui::StrokeKind::Outside);
     }
     resp.clicked()
 }
 
-/// A segmented control: a `tint` track with a `raised` pill that slides to the chosen option; true when the value changed.
+/// A segmented control: a `tint` track with a lighter pill that slides to the chosen option; true when the value changed.
 pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     segmented(ui, value, options, None)
 }
@@ -283,116 +333,71 @@ pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, option
         return false;
     }
     let compact = tooltip.is_some();
-    let pad_x = if compact { 16.0 } else { 20.0 };
-    let base_h = if compact { ui.spacing().interact_size.y } else { 32.0 };
-    let font = medium(13.0);
-    let label_widths: Vec<f32> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap((*l).to_string(), font.clone(), p().muted).size().x).collect();
-    let available = ui.available_width().max(1.0);
-    if compact {
-        let widths: Vec<f32> = label_widths.iter().map(|w| w + pad_x).collect();
-        let total = widths.iter().sum::<f32>() + 6.0;
-        if total <= available {
-            let (track, resp) = ui.allocate_exact_size(egui::vec2(total, base_h), Sense::hover());
-            if let Some(tooltip) = tooltip {
-                resp.clone().on_hover_text(tooltip).on_disabled_hover_text(tooltip);
-            }
-            ui.painter().rect_filled(track, 10, p().tint);
-            let mut changed = false;
-            let mut x = track.left() + 3.0;
-            let mut segs = Vec::with_capacity(options.len());
-            let mut hits = Vec::with_capacity(options.len());
-            for (i, w) in widths.iter().enumerate() {
-                segs.push(egui::Rect::from_min_size(egui::pos2(x, track.top() + 3.0), egui::vec2(*w, base_h - 6.0)));
-                x += w;
-                hits.push(ui.interact(segs[i].with_min_y(track.top()).with_max_y(track.bottom()), resp.id.with(i), Sense::click()));
-                if hits[i].clicked() && *value != options[i].0 {
-                    *value = options[i].0.clone();
-                    changed = true;
+    let height = if compact { ui.spacing().interact_size.y } else { 32.0 };
+    let padding = if compact { 16.0 } else { 24.0 };
+    let mut widths: Vec<f32> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted).size().x + padding).collect();
+    let mut total = widths.iter().sum::<f32>() + 6.0;
+    let mut columns = options.len();
+    if !compact {
+        total = ui.available_width();
+        let widest = widths.iter().copied().fold(1.0, f32::max);
+        let fit = (((total - 6.0) / widest) as usize).clamp(1, options.len());
+        columns = options.len().div_ceil(options.len().div_ceil(fit));
+        widths.fill((total - 6.0).max(1.0) / columns as f32);
+    } else if total > ui.available_width() {
+        let mut changed = false;
+        egui::ComboBox::from_id_salt(ui.next_auto_id())
+            .selected_text(options.iter().find(|(v, _)| v == value).map_or("Choose", |(_, label)| *label))
+            .show_ui(ui, |ui| {
+                for (v, label) in options {
+                    changed |= ui.selectable_value(value, v.clone(), *label).changed();
                 }
-            }
-            if let Some(sel) = options.iter().position(|(v, _)| *v == *value) {
-                let (mut px, mut pw) = (segs[sel].left(), widths[sel]);
-                let duration = ui.style().animation_time;
-                if duration > 0.0 {
-                    px = ui.ctx().animate_value_with_time(resp.id, px, duration);
-                    pw = ui.ctx().animate_value_with_time(resp.id.with("w"), pw, duration);
-                }
-                ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, base_h - 6.0)), 8, p().pill);
-            }
-            for (i, (v, label)) in options.iter().enumerate() {
-                hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, *label));
-                let color = if *v == *value || hits[i].hovered() { p().text } else { p().muted };
-                ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, font.clone(), color);
-                if hits[i].has_focus() {
-                    ui.painter().rect_stroke(segs[i], 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                }
-            }
-            return changed;
-        }
+            });
+        return changed;
     }
-    let inner_w = (available - 6.0).max(1.0);
-    let min_seg = label_widths.iter().copied().fold(0.0_f32, f32::max) + pad_x;
-    let cols = (1..=options.len()).rev().find(|&c| c as f32 * min_seg <= inner_w).unwrap_or(1);
-    let rows = options.len().div_ceil(cols);
-    let seg_w = inner_w / cols as f32;
-    let wrap_w = (seg_w - 8.0).max(1.0);
-    let galleys: Vec<_> = options
-        .iter()
-        .map(|(_, l)| {
-            let mut job = egui::text::LayoutJob::simple((*l).to_string(), font.clone(), p().muted, wrap_w);
-            job.halign = Align::Center;
-            ui.fonts_mut(|f| f.layout_job(job))
-        })
-        .collect();
-    let max_text_h = galleys.iter().map(|g| g.size().y).fold(0.0_f32, f32::max);
-    let seg_h = (base_h - 6.0).max(max_text_h + 10.0);
-    let row_gap = 2.0;
-    let track_h = rows as f32 * seg_h + (rows.saturating_sub(1)) as f32 * row_gap + 6.0;
-    let (track, resp) = ui.allocate_exact_size(egui::vec2(available, track_h), Sense::hover());
+    let rows = options.len().div_ceil(columns);
+    let line = height - 6.0;
+    let (track, resp) = ui.allocate_exact_size(egui::vec2(total, rows as f32 * line + 6.0), Sense::hover());
     if let Some(tooltip) = tooltip {
         resp.clone().on_hover_text(tooltip).on_disabled_hover_text(tooltip);
     }
     ui.painter().rect_filled(track, 10, p().tint);
     let mut changed = false;
-    let mut segs = Vec::with_capacity(options.len());
-    let mut hits = Vec::with_capacity(options.len());
-    for (i, (opt, _)) in options.iter().enumerate() {
-        let row = i / cols;
-        let col = i % cols;
-        let x = track.left() + 3.0 + col as f32 * seg_w;
-        let y = track.top() + 3.0 + row as f32 * (seg_h + row_gap);
-        let seg = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(seg_w, seg_h));
-        segs.push(seg);
-        let hit = ui.interact(seg, resp.id.with(i), Sense::click());
-        if hit.clicked() && value != opt {
-            *value = opt.clone();
+    let mut at = track.min + egui::vec2(3.0, 3.0);
+    let mut segs = vec![];
+    let mut hits = vec![];
+    for (i, w) in widths.iter().enumerate() {
+        if i > 0 && i % columns == 0 {
+            at = egui::pos2(track.left() + 3.0, at.y + line);
+        }
+        segs.push(egui::Rect::from_min_size(at, egui::vec2(*w, line)));
+        at.x += w;
+        let hit = segs[i].expand2(egui::vec2(0.0, if rows == 1 { 3.0 } else { 0.0 }));
+        hits.push(ui.interact(hit, resp.id.with(i), Sense::click()));
+        if hits[i].clicked() && *value != options[i].0 {
+            *value = options[i].0.clone();
             changed = true;
         }
-        hits.push(hit);
     }
     if let Some(sel) = options.iter().position(|(v, _)| *v == *value) {
-        let pill = if rows == 1 && ui.style().animation_time > 0.0 {
-            let duration = ui.style().animation_time;
-            let px = ui.ctx().animate_value_with_time(resp.id, segs[sel].left(), duration);
-            let pw = ui.ctx().animate_value_with_time(resp.id.with("w"), segs[sel].width(), duration);
-            egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, segs[sel].height()))
-        } else {
-            segs[sel]
-        };
-        ui.painter().rect_filled(pill, 8, p().pill);
+        let (mut px, mut pw) = (segs[sel].left(), widths[sel]);
+        let duration = ui.style().animation_time;
+        if duration > 0.0 {
+            px = ui.ctx().animate_value_with_time(resp.id, px, duration);
+            pw = ui.ctx().animate_value_with_time(resp.id.with("w"), pw, duration);
+        }
+        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, line)), 8, p().pill());
     }
     for (i, (v, label)) in options.iter().enumerate() {
         hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, *label));
         let color = if *v == *value || hits[i].hovered() { p().text } else { p().muted };
-        let pos = egui::pos2(segs[i].center().x, segs[i].center().y - galleys[i].size().y / 2.0);
-        ui.painter().galley(pos, galleys[i].clone(), color);
+        ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
         if hits[i].has_focus() {
             ui.painter().rect_stroke(segs[i], 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
         }
     }
     changed
 }
-
 
 /// A titled group of settings: one lifted panel, rows split by hairlines.
 pub(super) fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
@@ -410,7 +415,7 @@ pub(super) fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
 
 /// One settings row: label (and an optional quiet line under it) left, controls right.
 pub(super) fn text_field(edit: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
-    edit.margin(egui::Margin::symmetric(10, 8)).background_color(p().tint)
+    edit.margin(egui::Margin::symmetric(12, 8)).background_color(p().tint)
 }
 
 pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
@@ -436,7 +441,9 @@ pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), righ
             });
             let rest = ui.available_width();
             centred(ui, rest, Layout::top_down(Align::Max), |ui| {
-                ui.with_layout(controls_layout, right);
+                // One control high: given more, the layout would centre a combo box in the space below too.
+                let size = egui::vec2(rest, ui.spacing().interact_size.y);
+                ui.allocate_ui_with_layout(size, controls_layout, right);
             });
         });
         ui.add_space(12.0);
@@ -459,12 +466,15 @@ fn centred(ui: &mut Ui, width: f32, layout: Layout, f: impl FnOnce(&mut Ui)) {
 }
 
 pub(super) fn label_with_note(ui: &mut Ui, label: &str, note: &str) {
+    if note.is_empty() {
+        // Added straight to the row: a nested column would start at the row's top, above the control's middle.
+        ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap());
+        return;
+    }
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap());
-        if !note.is_empty() {
-            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p().faint)).wrap());
-        }
+        ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p().faint)).wrap());
     });
 }
 
@@ -505,7 +515,7 @@ fn span(free: egui::Rangef, covered: f32, max: f32) -> (f32, f32) {
 
 /// A 4px meter: hairline track, muted fill, the bad colour from 90%.
 pub(super) fn usage_bar(ui: &Ui, rect: egui::Rect, percent: f64) {
-    meter(ui, rect, percent, usage_color(percent, p().accent));
+    meter(ui, rect, percent, usage_color(percent, p().meter()));
 }
 
 pub(super) fn usage_color(percent: f64, normal: Color32) -> Color32 {
@@ -524,7 +534,7 @@ pub(super) fn area_menu(ui: &mut Ui, id: egui::Id, area: egui::Rect, contents: i
 pub(super) const LOW_PLAN_PERCENT: f64 = 10.0;
 
 pub(super) fn plan_bar(ui: &Ui, rect: egui::Rect, remaining: f64) {
-    meter(ui, rect, remaining, if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().accent });
+    meter(ui, rect, remaining, if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().meter() });
 }
 
 fn meter(ui: &Ui, rect: egui::Rect, percent: f64, color: Color32) {
@@ -768,5 +778,47 @@ mod label_tests {
         assert_eq!(label("mcp__leo__leo_run").0, "Leo tools");
         assert_eq!(label("Preparing Bash…"), ("Run".into(), "…".into()));
         assert_eq!(tool_icon("Preparing Bash…"), tool_icon("Bash ls"));
+    }
+
+    #[test]
+    fn an_overlay_fades_out_and_is_instant_with_reduced_motion() {
+        let fade = |motion: f32| {
+            let ctx = egui::Context::default();
+            ctx.all_styles_mut(|style| style.animation_time = motion);
+            let mut time = 0.0;
+            [true, true, true, true, true, true, false, false, false, false, false, false].map(|open| {
+                time += 0.04;
+                let mut shown = 0.0;
+                let input = egui::RawInput { time: Some(time), predicted_dt: 0.04, ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| shown = presence(ui.ctx(), egui::Id::new("overlay"), open));
+                out.textures_delta.clear();
+                shown
+            })
+        };
+        let moving = fade(0.1);
+        assert_eq!((moving[5], moving[11]), (1.0, 0.0), "{moving:?}");
+        assert!(moving[6..].iter().any(|&shown| shown > 0.0 && shown < 1.0), "{moving:?}");
+        assert!(fade(0.0).iter().all(|&shown| shown == 0.0 || shown == 1.0));
+    }
+
+    #[test]
+    fn a_setting_centres_its_label_and_its_control() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for height in [22.0, 28.0, 32.0] {
+            let (mut label, mut control) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_width(700.0);
+                    ui.push_id(height as i32, |ui| {
+                        setting(ui, true, |ui| label = ui.label("Label").rect, |ui| {
+                            control = ui.allocate_exact_size(egui::vec2(60.0, height), Sense::hover()).0;
+                        });
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            assert!((label.center().y - control.center().y).abs() <= 0.5, "{height}: {label:?} {control:?}");
+        }
     }
 }

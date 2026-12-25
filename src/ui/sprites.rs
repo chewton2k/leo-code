@@ -176,7 +176,9 @@ mod tests {
                 assert_eq!(row.chars().count(), width, "{}: {row}", art.name);
                 assert!(row.chars().all(|c| c == '.' || cell(art, c, Pose::Still).is_some()), "{}: {row}", art.name);
             }
+            assert!(cell(art, 'E', Pose::Asleep).is_some(), "{}: eye_socket {}", art.name, art.eye_socket);
         }
+        assert_eq!(ANIMALS.iter().map(|s| s.name).collect::<Vec<_>>(), NAMES);
         assert!(PICKS.iter().chain(&HANDS).chain(NAMES).all(|name| find(name).name == *name));
         assert!(has("bee 2") && !has(""));
     }

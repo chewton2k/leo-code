@@ -1336,17 +1336,57 @@ pub const NAMES: &[&str] = &[
     "sheep",
     "bear",
     "hamster",
+    "fox",
+    "owl",
+    "lion",
+    "raccoon",
+    "hedgehog",
+    "duck",
+    "crab",
+    "jellyfish",
+    "bat",
+    "cow",
+    "axolotl",
+    "deer",
+    "shark",
+    "zebra",
+    "mouse",
+    "parrot",
+    "sloth",
+    "flamingo",
 ];
 
-/// First animal not yet used in this project; numbered once all are taken.
+fn is_open(st: &State, t: &Thread) -> bool {
+    !t.archived && !st.project(&t.project).is_some_and(|p| p.archived)
+}
+
 pub fn pick_name(st: &State, project: &str) -> String {
-    let used: Vec<&str> = st.threads.iter().filter(|t| t.project == project).map(|t| t.name.as_str()).collect();
-    let round = used.len() / NAMES.len();
-    NAMES
+    let mut counts = vec![0usize; NAMES.len()];
+    let mut used_in_project = std::collections::HashSet::new();
+    for t in &st.threads {
+        if t.project == project {
+            used_in_project.insert(t.name.as_str());
+        }
+        if is_open(st, t)
+            && let Some(base) = t.name.split(' ').next()
+            && let Some(idx) = NAMES.iter().position(|n| *n == base)
+        {
+            counts[idx] += 1;
+        }
+    }
+    let min = counts.iter().copied().min().unwrap_or(0);
+    let animal = NAMES
         .iter()
-        .map(|n| if round == 0 { n.to_string() } else { format!("{n} {}", round + 1) })
-        .find(|n| !used.contains(&n.as_str()))
-        .unwrap_or_else(|| format!("{} {}", NAMES[0], used.len() + 1))
+        .zip(counts)
+        .find(|(_, count)| *count == min)
+        .map_or(NAMES[0], |(name, _)| *name);
+    if !used_in_project.contains(animal) {
+        return animal.to_string();
+    }
+    (2..)
+        .map(|n| format!("{animal} {n}"))
+        .find(|name| !used_in_project.contains(name.as_str()))
+        .unwrap_or_else(|| format!("{animal} {}", used_in_project.len() + 1))
 }
 
 pub fn truncate(s: &str, max: usize) -> String {
@@ -1513,65 +1553,121 @@ mod tests {
         println!("BENCH refresh 3000-item thread after one delta: full clone {clone:?}, copy_into {incremental:?}");
     }
 
+    fn stub_thread(id: &str, project: &str, name: String, status: Status, archived: bool) -> Thread {
+        Thread {
+            id: id.into(),
+            name,
+            project: project.into(),
+            parent: None,
+            title: String::new(),
+            provider: Provider::Codex,
+            model: "default".into(),
+            effort: None,
+            cwd: None,
+            worktree_pending: false,
+            tier: None,
+            status,
+            session: None,
+            depth: 0,
+            final_text: None,
+            last_turn_stopped: false,
+            usage: Default::default(),
+            turn: 0,
+            archived,
+            queue: vec![],
+            queue_images: vec![],
+            pinned: false,
+            muted: false,
+            unread: false,
+            last_active: 0,
+            context_tokens: 0,
+            context_window: 0,
+            context: Default::default(),
+            touched_paths: vec![],
+            change_trees: Default::default(),
+            scout: false,
+            walled: false,
+            captain: None,
+            ask_push: false,
+            routed_note: None,
+            tried_providers: Vec::new(),
+            resume_at: None,
+            resume_text: None,
+            handoff: None,
+            inherited: None,
+            recall: None,
+            pair: None,
+            side_of: None,
+            harness: Default::default(),
+            helpers: Default::default(),
+            rev: 0,
+            items: vec![],
+            loaded: true,
+            touched: None,
+        }
+    }
+
     #[test]
     fn names_are_unique_per_project() {
         let mut st = State::default();
         for i in 0..NAMES.len() + 2 {
             let name = pick_name(&st, "p");
             assert!(!st.threads.iter().any(|t| t.name == name), "duplicate {name} at {i}");
-            st.threads.push(Thread {
-                id: i.to_string(),
-                name,
-                project: "p".into(),
-                parent: None,
-                title: String::new(),
-                provider: Provider::Codex,
-                model: "default".into(),
-                effort: None,
-                cwd: None,
-                worktree_pending: false,
-                tier: None,
-                status: Status::Idle,
-                session: None,
-                depth: 0,
-                final_text: None,
-                last_turn_stopped: false,
-                usage: Default::default(),
-                turn: 0,
-                archived: false,
-                queue: vec![],
-                queue_images: vec![],
-                pinned: false,
-                muted: false,
-                unread: false,
-                last_active: 0,
-                context_tokens: 0,
-                context_window: 0,
-                context: Default::default(),
-                touched_paths: vec![],
-                change_trees: Default::default(),
-                scout: false,
-                walled: false,
-                captain: None,
-                ask_push: false,
-                routed_note: None,
-                tried_providers: Vec::new(),
-                resume_at: None,
-                resume_text: None,
-                handoff: None,
-                inherited: None,
-                recall: None,
-                pair: None,
-                side_of: None,
-                harness: Default::default(),
-                helpers: Default::default(),
-                rev: 0,
-                items: vec![],
-                loaded: true,
-                touched: None,
-            });
+            st.threads.push(stub_thread(&i.to_string(), "p", name, Status::Idle, false));
         }
-        assert_eq!(pick_name(&st, "other"), NAMES[0]);
+        assert_eq!(pick_name(&st, "other"), NAMES[2]);
+    }
+
+    #[test]
+    fn two_projects_get_distinct_animals() {
+        let mut st = State::default();
+        let first = pick_name(&st, "a");
+        st.threads.push(stub_thread("1", "a", first.clone(), Status::Idle, false));
+        let second = pick_name(&st, "b");
+        st.threads.push(stub_thread("2", "b", second.clone(), Status::Running, false));
+        let third = pick_name(&st, "a");
+        assert_eq!((first.as_str(), second.as_str(), third.as_str()), (NAMES[0], NAMES[1], NAMES[2]));
+    }
+
+    #[test]
+    fn settled_and_archived_threads_free_their_animal() {
+        let project = |id: &str, archived: bool| Project {
+            id: id.into(),
+            name: id.into(),
+            path: "/tmp".into(),
+            archived,
+            setup: String::new(),
+            scripts: vec![],
+            muted: false,
+            overrides: Default::default(),
+        };
+        let mut st = State { projects: vec![project("a", false), project("b", false), project("closed", true)], ..Default::default() };
+        st.threads.push(stub_thread("1", "a", NAMES[0].into(), Status::Idle, true));
+        st.threads.push(stub_thread("2", "closed", NAMES[1].into(), Status::Idle, false));
+        st.threads.push(stub_thread("3", "a", NAMES[2].into(), Status::Failed, false));
+        assert_eq!(pick_name(&st, "b"), NAMES[0]);
+        assert_eq!(pick_name(&st, "a"), format!("{} 2", NAMES[0]));
+        st.threads.push(stub_thread("4", "b", NAMES[0].into(), Status::Idle, false));
+        assert_eq!(pick_name(&st, "b"), NAMES[1]);
+        st.threads.push(stub_thread("5", "a", NAMES[1].into(), Status::Cancelled, false));
+        assert_eq!(pick_name(&st, "b"), NAMES[3]);
+    }
+
+    #[test]
+    fn more_threads_than_animals_repeats_least_used_with_numbering() {
+        let mut st = State::default();
+        for (i, expected) in NAMES.iter().enumerate() {
+            let name = pick_name(&st, "a");
+            assert_eq!(name, *expected);
+            st.threads.push(stub_thread(&i.to_string(), "a", name, Status::Idle, false));
+        }
+        assert_eq!(pick_name(&st, "a"), format!("{} 2", NAMES[0]));
+        let repeated = pick_name(&st, "a");
+        st.threads.push(stub_thread("r1", "a", repeated, Status::Idle, false));
+        assert_eq!(pick_name(&st, "a"), format!("{} 2", NAMES[1]));
+        assert_eq!(pick_name(&st, "b"), NAMES[1]);
+        st.threads.push(stub_thread("r2", "b", pick_name(&st, "b"), Status::Idle, false));
+        assert_eq!(pick_name(&st, "a"), format!("{} 2", NAMES[2]));
     }
 
     #[test]

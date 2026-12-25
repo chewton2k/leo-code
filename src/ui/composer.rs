@@ -409,6 +409,14 @@ fn dashed_outline(ui: &Ui, rect: egui::Rect) {
     ui.painter().extend(egui::Shape::dashed_line(&points, Stroke::new(1.0, p().faint), 4.0, 4.0));
 }
 
+/// The number key that picks an option, filled once it is picked.
+fn digit_key(ui: &mut Ui, digit: usize, on: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(20.0), Sense::hover());
+    let (fill, line, ink) = if on { (p().accent, p().accent, p().on_accent) } else { (p().raised, p().line, p().muted) };
+    ui.painter().rect(rect, 6, fill, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, digit, medium(12.0), ink);
+}
+
 impl App {
     /// Directory and provider the menus read for this thread, or for the new thread being drafted.
     pub(super) fn menu_scope(&self, t: Option<&Thread>) -> (String, Provider) {
@@ -880,14 +888,17 @@ impl App {
             }
             let height = (ui.available_height() * 0.5).max(96.0);
             egui::ScrollArea::vertical().id_salt(("options", step)).max_height(height).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
                 for (n, (label, note)) in q.options.iter().enumerate() {
                     let on = chosen[step].0.contains(label);
                     let back = ui.painter().add(egui::Shape::Noop);
-                    let row = Frame::new().inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
+                    let row = Frame::new().inner_margin(Margin::symmetric(10, 9)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            if n < 9 {
+                                digit_key(ui, n + 1, on);
+                            }
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.add(egui::Label::new(RichText::new(label).font(medium(13.5)).color(p().text)).wrap().selectable(false));
@@ -899,8 +910,11 @@ impl App {
                     });
                     let response = ui.interact(row.response.rect, key.with((step, n)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, label.as_str()));
-                    let fill = row_fill(ui, &response, on);
-                    ui.painter().set(back, egui::Shape::rect_filled(response.rect, 8, fill));
+                    let lit = ui.ctx().animate_bool_responsive(response.id.with("lit"), on || response.hovered() || response.has_focus());
+                    ui.painter().set(back, egui::Shape::rect_filled(response.rect, 8, p().wash.lerp_to_gamma(p().soft(), lit)));
+                    if on {
+                        ui.painter().rect_stroke(response.rect, 8, Stroke::new(1.0, p().faint), egui::StrokeKind::Inside);
+                    }
                     if response.has_focus() {
                         ui.painter().rect_stroke(response.rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
                     }

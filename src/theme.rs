@@ -24,8 +24,6 @@ pub struct Palette {
     pub raised: Color32,
     /// Hover and selected-row fill, user messages.
     pub tint: Color32,
-    /// Selected pill inside a segmented control.
-    pub pill: Color32,
     /// Hover wash for rows and menu items.
     pub wash: Color32,
     pub code_bg: Color32,
@@ -58,7 +56,6 @@ const NIGHT: Palette = Palette {
     page: Color32::from_rgb(0x0b, 0x0c, 0x11),
     raised: Color32::from_rgb(0x17, 0x1a, 0x23),
     tint: Color32::from_rgb(0x1e, 0x21, 0x2b),
-    pill: Color32::from_rgb(0x33, 0x39, 0x49),
     wash: Color32::from_rgba_unmultiplied_const(238, 240, 246, 17),
     code_bg: Color32::from_rgb(0x14, 0x17, 0x20),
     terminal_bg: Color32::from_rgb(0x08, 0x09, 0x0d),
@@ -68,7 +65,7 @@ const NIGHT: Palette = Palette {
     line: Color32::from_rgb(0x25, 0x29, 0x36),
     agent: Color32::from_rgb(0x79, 0xc0, 0xff),
     accent: Color32::from_rgb(0xe6, 0xe8, 0xf0),
-    on_accent: Color32::from_rgb(0x14, 0x16, 0x1d),
+    on_accent: Color32::from_rgb(0x0b, 0x0c, 0x11),
     prompt: Color32::from_rgb(0x1e, 0x21, 0x2b),
     good: Color32::from_rgb(0x3f, 0xb9, 0x50),
     bad: Color32::from_rgb(0xf8, 0x51, 0x49),
@@ -87,7 +84,6 @@ const LIGHT: Palette = Palette {
     page: Color32::from_rgb(0xfa, 0xf9, 0xf6),
     raised: Color32::from_rgb(0xff, 0xff, 0xff),
     tint: Color32::from_rgb(0xec, 0xe9, 0xe2),
-    pill: Color32::from_rgb(0xff, 0xff, 0xff),
     wash: Color32::from_rgba_unmultiplied_const(28, 28, 26, 13),
     code_bg: Color32::from_rgb(0xf1, 0xef, 0xea),
     terminal_bg: Color32::from_rgb(0xf4, 0xf2, 0xec),
@@ -136,7 +132,7 @@ pub const ACCENTS: [Accent; 6] = [
         id: "default",
         label: "Default",
         dark: Color32::from_rgb(0xe6, 0xe8, 0xf0),
-        on_dark: Color32::from_rgb(0x14, 0x16, 0x1d),
+        on_dark: Color32::from_rgb(0x0b, 0x0c, 0x11),
         light: Color32::from_rgb(0x54, 0x47, 0x38),
         on_light: Color32::from_rgb(0xfa, 0xf9, 0xf6),
     },
@@ -310,6 +306,15 @@ pub fn palette(light: bool) -> &'static Palette {
 }
 
 impl Palette {
+    /// The chosen option on a `tint` track: lighter than the track in both appearances.
+    pub fn pill(&self) -> Color32 {
+        if self.dark { self.soft() } else { self.raised }
+    }
+
+    pub fn meter(&self) -> Color32 {
+        if ACCENT.load(Ordering::Relaxed) == 0 { self.muted } else { self.accent }
+    }
+
     /// Ink at a low alpha, for pressed and selected fills.
     pub fn soft(&self) -> Color32 {
         let c = self.accent;
@@ -464,6 +469,8 @@ pub fn install(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Name("medium".into()), medium);
     ctx.set_fonts(fonts);
     egui_extras::install_image_loaders(ctx);
+    // A thread opens at its end, and each pass there measures rows the last one could only estimate.
+    ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
     apply(ctx, ctx.system_theme() == Some(egui::Theme::Light));
 }
 

@@ -2092,15 +2092,15 @@ pre code {
 .box.is-expanded {
   border-radius: 26px;
   padding: 8px 8px 6px;
-  gap: 6px;
+  gap: 10px 6px;
 }
 
 .box.is-expanded #message {
   order: 1;
   flex: 0 0 100%;
   width: 100%;
-  padding: 6px 10px 4px;
-  max-height: 168px;
+  padding: 6px 10px 0;
+  max-height: 174px;
   overflow-y: auto;
   white-space: pre-wrap;
 }
@@ -2881,6 +2881,7 @@ button.row.setting:disabled {
 }
 
 @media (prefers-color-scheme: dark) {
+  .segment[aria-pressed="true"] { background: var(--tab-active); }
   .swatch.default { background: linear-gradient(135deg, #e6e8f0 50%, var(--agent) 50%); }
   :root[data-accent="teal"] { --accent: #5fd0d6; }
   :root[data-accent="green"] { --accent: #6fcf97; }
