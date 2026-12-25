@@ -2084,9 +2084,9 @@ pub(crate) mod tests {
         let (morning, noon) = (at(7, 0), at(12, 0));
         let r = reset_at("Usage limit reached: Claude usage limit reached. Try again at 6:02 AM.", morning).unwrap();
         assert!(r > morning && r - morning < 25 * 3600 && r - morning > 22 * 3600, "past time means tomorrow");
-        assert_eq!(crate::core::clock(r), "6:02");
+        assert_eq!(crate::core::clock(r), "6:02 am");
         let r = reset_at("You've hit your limit, resets 3pm", morning).unwrap();
-        assert_eq!(crate::core::clock(r), "15:00");
+        assert_eq!(crate::core::clock(r), "3:00 pm");
         assert!(r - morning < 9 * 3600);
         assert_eq!(reset_at("resets at 12am", noon), Some(next_local(noon, 0, 0)));
         assert_eq!(reset_at("resets 15:30", morning), Some(next_local(morning, 15, 30)));

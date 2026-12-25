@@ -1103,7 +1103,7 @@ impl App {
                             let color = match st {
                                 'A' | '?' => p().good,
                                 'D' => p().bad,
-                                _ => p().accent,
+                                _ => p().text,
                             };
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(RichText::new(st.to_string()).font(mono(11.0)).color(color));
@@ -1316,7 +1316,7 @@ impl App {
             let wrap = self.editor.wrap;
             let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
                 let width = if wrap { width } else { f32::INFINITY };
-                let job = super::syntax::highlight_job(text.as_str(), lang, mono(12.5), width, &matches_snapshot, active_match);
+                let job = super::syntax::highlight_job(text.as_str(), lang, code_mono(12.5), width, &matches_snapshot, active_match);
                 ui.fonts_mut(|f| f.layout_job(job))
             };
             Frame::new().fill(p().code_bg).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
@@ -1324,14 +1324,14 @@ impl App {
                 scroll.id_salt(("code-editor", &open_path)).auto_shrink(false).show(ui, |ui| {
                     ui.horizontal_top(|ui| {
                         let digits = line_count.max(1).to_string().len();
-                        let gutter = ui.fonts_mut(|f| f.glyph_width(&mono(12.5), '0')) * digits as f32;
+                        let gutter = ui.fonts_mut(|f| f.glyph_width(&code_mono(12.5), '0')) * digits as f32;
                         let (column, _) = ui.allocate_exact_size(egui::vec2(gutter, 0.0), Sense::hover());
                         ui.add_space(12.0);
                         let line_x = column.right() + 6.0;
                         let width = if wrap { ui.available_width() } else { f32::INFINITY };
                         let output = egui::TextEdit::multiline(&mut self.editor.buffer)
                             .code_editor()
-                            .font(mono(12.5))
+                            .font(code_mono(12.5))
                             .layouter(&mut layouter)
                             .frame(Frame::NONE)
                             .margin(Margin::ZERO)
@@ -1348,7 +1348,7 @@ impl App {
                             }
                             if starts_line && top + placed.row.size.y >= clip.top() {
                                 let at = egui::pos2(column.right(), top);
-                                ui.painter().text(at, egui::Align2::RIGHT_TOP, number, mono(12.5), p().faint);
+                                ui.painter().text(at, egui::Align2::RIGHT_TOP, number, code_mono(12.5), p().faint);
                             }
                             starts_line = placed.ends_with_newline;
                             number += usize::from(starts_line);

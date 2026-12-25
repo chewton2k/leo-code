@@ -153,7 +153,7 @@ fn date_field(at: i64) -> String {
 }
 
 fn time_of_day(hour: i32, min: i32) -> String {
-    format!("{}:{min:02} {}", if hour % 12 == 0 { 12 } else { hour % 12 }, if hour < 12 { "am" } else { "pm" })
+    crate::theme::format_time(hour, min, false)
 }
 
 fn date(at: i64) -> String {

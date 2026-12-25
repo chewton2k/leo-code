@@ -259,7 +259,7 @@ fn highlights(lines: &[String], pairs: &[(Option<usize>, Option<usize>)]) -> Has
 }
 
 fn code(line: &str, color: Color32, mark: Option<Range<usize>>) -> LayoutJob {
-    let format = TextFormat::simple(mono(12.0), color);
+    let format = TextFormat::simple(code_mono(12.0), color);
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     let Some(mark) = mark.filter(|m| !m.is_empty() && line.get(m.clone()).is_some()) else {
@@ -390,13 +390,13 @@ impl Notes {
 
 fn number(ui: &Ui, right: f32, y: f32, value: usize) {
     if value > 0 {
-        ui.painter().text(pos2(right, y), egui::Align2::RIGHT_CENTER, value.to_string(), mono(11.0), p().faint);
+        ui.painter().text(pos2(right, y), egui::Align2::RIGHT_CENTER, value.to_string(), code_mono(11.0), p().faint);
     }
 }
 
 fn gutter(file: &FileChange) -> f32 {
     let largest = file.nums.iter().map(|&(old, new)| old.max(new)).max().unwrap_or(0);
-    largest.max(1).to_string().len() as f32 * 7.0 + 10.0
+    largest.max(1).to_string().len() as f32 * (7.0 * code_size(11.0) / 11.0) + 10.0
 }
 
 fn unified(ui: &mut Ui, file: &FileChange, range: Range<usize>, gutter: f32, notes: &mut Notes) {
@@ -435,7 +435,7 @@ fn hatch(ui: &Ui, rect: Rect) {
 fn split(ui: &mut Ui, file: &FileChange, range: Range<usize>, gutter: f32, notes: &mut Notes, view: Rect) {
     let pairs = pairs(&file.lines, range.clone());
     let marks = highlights(&file.lines, &pairs);
-    let advance = ui.fonts_mut(|f| f.glyph_width(&mono(12.0), 'm'));
+    let advance = ui.fonts_mut(|f| f.glyph_width(&code_mono(12.0), 'm'));
     let longest = file.lines[range]
         .iter()
         .map(|l| l.chars().skip(1).map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>())
@@ -446,7 +446,7 @@ fn split(ui: &mut Ui, file: &FileChange, range: Range<usize>, gutter: f32, notes
     let overflow = (longest as f32 * advance + 8.0 - text_width).max(0.0);
     let offset = (view.left() - ui.cursor().left()).max(0.0);
     for (old, new) in pairs {
-        let height = ui.fonts_mut(|f| f.row_height(&mono(12.0))) + 4.0;
+        let height = ui.fonts_mut(|f| f.row_height(&code_mono(12.0))) + 4.0;
         let (slot, _) = ui.allocate_exact_size(vec2(view.width() + overflow, height), Sense::hover());
         let row = Rect::from_min_size(pos2(view.left(), slot.top()), vec2(view.width(), height));
         for (side, idx) in [old, new].into_iter().enumerate() {
@@ -517,7 +517,7 @@ fn hunk_header(ui: &mut Ui, text: &str, file: &FileChange, hunk: &[u8], hunks: &
         }
     }
     bar.with_layout(Layout::left_to_right(Align::Center), |ui| {
-        ui.add(egui::Label::new(RichText::new(text).font(mono(11.5)).color(p().faint)).truncate().show_tooltip_when_elided(false))
+        ui.add(egui::Label::new(RichText::new(text).font(code_mono(11.5)).color(p().faint)).truncate().show_tooltip_when_elided(false))
             .on_hover_text(text);
     });
 }

@@ -489,7 +489,7 @@ fn dashed_outline(ui: &Ui, rect: egui::Rect) {
 /// The number key that picks an option, filled once it is picked.
 fn digit_key(ui: &mut Ui, digit: usize, on: bool) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(20.0), Sense::hover());
-    let (fill, line, ink) = if on { (p().accent, p().accent, p().page) } else { (p().raised, p().line, p().muted) };
+    let (fill, line, ink) = if on { (p().accent, p().accent, p().on_accent) } else { (p().raised, p().line, p().muted) };
     ui.painter().rect(rect, 6, fill, Stroke::new(1.0, line), egui::StrokeKind::Inside);
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, digit, medium(12.0), ink);
 }

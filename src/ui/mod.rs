@@ -202,6 +202,9 @@ pub struct App {
     show_terminal: bool,
     terminal_wants_focus: bool,
     expanded: HashSet<String>,
+    tools_open: bool,
+    tool_toggles: HashMap<String, bool>,
+    compact_sidebar: bool,
     md: egui_commonmark::CommonMarkCache,
     project_icons: HashMap<String, avatar::ProjectIcon>,
     /// The focused thread as of `rev`, re-cloned only when it changes.
@@ -404,6 +407,7 @@ impl App {
             seen_turn,
             zoom: 1.0,
             row_fields: (true, true, false),
+            compact_sidebar: settings.compact_sidebar,
             pinned_at: None,
             toasts: Vec::new(),
             seen_busy: Default::default(),
@@ -439,6 +443,8 @@ impl App {
             show_terminal: false,
             terminal_wants_focus: true,
             expanded: HashSet::new(),
+            tools_open: settings.tools_open,
+            tool_toggles: HashMap::new(),
             md: Default::default(),
             project_icons: HashMap::new(),
             focused: None,
@@ -977,6 +983,7 @@ impl App {
         // The terminal gets its own ⌃O.
         if !terminal_focused && self.keys.consume(ctx, Action::Details) {
             self.details = !self.details;
+            self.tool_toggles.clear();
         }
         if enter && !self.page_open() && !self.show_settings && !terminal_focused
             && ctx.memory(|m| m.focused()).is_none_or(|id| self.draft_key().is_some_and(|key| id == composer::draft_id().with(key)))
@@ -1377,10 +1384,21 @@ impl eframe::App for App {
             crate::mac::recheck_notifications();
         }
         self.follow_default();
-        let (theme, background, reduce_motion, zoom) = {
+        let (theme, background, background_strength, reduce_motion, zoom) = {
             let st = self.core.lock();
             crate::theme::set_reading(&st.settings.transcript_font, st.settings.transcript_size, st.settings.chat_width);
-            (st.settings.theme.clone(), st.settings.background.clone(), st.settings.reduce_motion, st.settings.ui_zoom.clamp(0.5, 2.5))
+            crate::theme::set_accent(&st.settings.accent);
+            crate::theme::set_code_size(&st.settings.code_size);
+            crate::theme::set_clock_24h(st.settings.clock_24h);
+            self.tools_open = st.settings.tools_open;
+            self.compact_sidebar = st.settings.compact_sidebar;
+            (
+                st.settings.theme.clone(),
+                st.settings.background.clone(),
+                st.settings.background_strength.clone(),
+                st.settings.reduce_motion,
+                st.settings.ui_zoom.clamp(0.5, 2.5),
+            )
         };
         if zoom != self.zoom {
             self.zoom = zoom;
@@ -1467,7 +1485,7 @@ impl eframe::App for App {
                     let shown = ctx.animate_bool_responsive(egui::Id::new("overview-card").with("animation"), card);
                     let column = full.width() - details::CARD_WIDTH * shown;
                     let reading = on_thread.then(|| (full.left() + column / 2.0, (column - 40.0).clamp(0.0, crate::theme::chat_width())));
-                    sky::paint(ui, full, &background, reading);
+                    sky::paint(ui, full, &background, &background_strength, reading);
                 }
                 self.side.card = card;
                 self.main(ui, stop_shortcut);

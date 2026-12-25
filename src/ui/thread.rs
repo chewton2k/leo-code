@@ -195,6 +195,7 @@ impl App {
             // A different transcript: drop caches that belonged to the old one.
             self.md = Default::default();
             self.expanded.clear();
+            self.tool_toggles.clear();
             self.child_lines.clear();
             self.find = None;
             self.shown = self.thread.clone();
@@ -854,7 +855,7 @@ impl App {
         ui.style_mut().interaction.selectable_labels = true;
         read_regular(ui);
         ui.spacing_mut().item_spacing.y = 16.0;
-        let cache_id = ui.make_persistent_id(("row-heights", &t.id, self.details));
+        let cache_id = ui.make_persistent_id(("row-heights", &t.id, self.details, self.tools_open, code_size(13.0).to_bits()));
         let mut rows: RowHeights = ui.data_mut(|d| d.remove_temp(cache_id)).unwrap_or_default();
         let width = ui.available_width().round() as u32;
         if rows.width != width {
@@ -1061,8 +1062,9 @@ impl App {
                 Kind::Tool => {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     let open = run.len() < 3 || {
-                        let key = format!("tools:{}:{}", self.details, item.id);
-                        let caret = if self.expanded.contains(&key) != self.details { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+                        let key = format!("tools:{}", item.id);
+                        let is_open = self.tool_open(&key);
+                        let caret = if is_open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
                         let button = egui::Button::new((
                             ico(caret).color(p().muted),
                             RichText::new(activity_summary(t.provider, run)).font(medium(13.0)).color(p().muted).atom_shrink(true),
@@ -1071,7 +1073,7 @@ impl App {
                         .truncate();
                         let response = ui.add(button);
                         self.hot.entry("tool-group-first").or_insert(response.rect);
-                        self.toggle_expanded(&key, response.clicked()) != self.details
+                        self.toggle_tool(&key, response.clicked())
                     };
                     if open {
                         for (k, item) in run.iter().enumerate() {
@@ -1359,9 +1361,23 @@ impl App {
         self.expanded.contains(key)
     }
 
+    pub(super) fn tool_open(&self, key: &str) -> bool {
+        self.tool_toggles.get(key).copied().unwrap_or(self.details || self.tools_open)
+    }
+
+    pub(super) fn toggle_tool(&mut self, key: &str, clicked: bool) -> bool {
+        let open = self.tool_open(key);
+        if clicked {
+            self.tool_toggles.insert(key.to_string(), !open);
+            !open
+        } else {
+            open
+        }
+    }
+
     fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item, old: bool) {
-        let key = format!("tool:{}:{}", self.details, item.id);
-        let open = self.expanded.contains(&key) != self.details;
+        let key = format!("tool:{}", item.id);
+        let open = self.tool_open(&key);
         let ink = arrive(ui, item, p().muted, old);
         let color = if tool_failed(provider, item) {
             p().bad
@@ -1385,7 +1401,7 @@ impl App {
         if glyph == icon::TERMINAL {
             self.hot.entry(if open { "command-open" } else { "command-closed" }).or_insert(resp.rect);
         }
-        self.toggle_expanded(&key, resp.clicked());
+        self.toggle_tool(&key, resp.clicked());
         // With a diff the input JSON is redundant; the output follows it after a blank line.
         let output = if item.diff.is_empty() { item.detail.as_str() } else { item.detail.split_once("\n\n").map_or("", |(_, out)| out) };
         let path = tool_path(&item.text);
@@ -1429,7 +1445,7 @@ impl App {
                         let (fg, bg) = super::changes::diff_colors(line);
                         Frame::new().fill(bg).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.add(egui::Label::new(RichText::new(line).font(mono(13.0)).color(fg)).wrap());
+                            ui.add(egui::Label::new(RichText::new(line).font(code_mono(13.0)).color(fg)).wrap());
                         });
                     }
                 });
@@ -1442,7 +1458,7 @@ impl App {
                 }
                 let key = format!("tool-output:{}", item.id);
                 let show_all = self.expanded.contains(&key);
-                let mut job = egui::text::LayoutJob::simple(output.to_string(), mono(13.0), p().muted, ui.available_width());
+                let mut job = egui::text::LayoutJob::simple(output.to_string(), code_mono(13.0), p().muted, ui.available_width());
                 if !show_all {
                     job.wrap.max_rows = 12;
                 }
@@ -1580,7 +1596,7 @@ impl App {
                             .map(|item| item.detail.as_str()).filter(|output| !output.is_empty())
                         {
                             let tail = output.ceil_char_boundary(output.len().saturating_sub(2048));
-                            ui.add(egui::Label::new(RichText::new(&output[tail..]).font(mono(13.0)).color(p().muted)).wrap());
+                            ui.add(egui::Label::new(RichText::new(&output[tail..]).font(code_mono(13.0)).color(p().muted)).wrap());
                         }
                     }
                 });
@@ -1620,7 +1636,7 @@ impl App {
                 let fill = if waiting { p().code_bg } else { p().page };
                 Frame::new().fill(fill).corner_radius(10).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(command).font(mono(13.0)).color(p().text)).wrap());
+                    ui.add(egui::Label::new(RichText::new(command).font(code_mono(13.0)).color(p().text)).wrap());
                 });
             }
             match answer {
@@ -1710,7 +1726,7 @@ impl App {
                 }
                 // The person approves what will run, so the full command or paths show here too.
                 if !detail.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(detail).font(mono(13.0)).color(p().text)).wrap());
+                    ui.add(egui::Label::new(RichText::new(detail).font(code_mono(13.0)).color(p().text)).wrap());
                 }
                 ui.horizontal(|ui| {
                     let allow = ui.add(primary_button("Allow"));
@@ -1955,7 +1971,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         ui.set_width((available - 36.0).max(0.0));
                         ui.set_min_height(28.0);
                         ui.add_space(5.0);
-                        let font = mono(egui::TextStyle::Monospace.resolve(ui.style()).size);
+                        let font = code_mono(egui::TextStyle::Monospace.resolve(ui.style()).size);
                         let lang = super::syntax::detect(lang);
                         let text = if lang == super::syntax::Lang::Plain || code.len() > HIGHLIGHT_CAP {
                             egui::WidgetText::from(RichText::new(code).font(font).color(p().text))
@@ -2593,6 +2609,21 @@ mod tests {
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(t) if t.galley.text() == &command[2..] && !t.galley.elided
                 && t.galley.rows.len() > 1 && t.galley.rect.width() <= 320.0)));
+    }
+
+    #[test]
+    fn manual_tool_toggles_survive_changing_the_default() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        assert!(!app.tool_open("tool:a") && !app.tool_open("tool:b"));
+        assert!(app.toggle_tool("tool:a", true));
+        app.tools_open = true;
+        assert!(app.tool_open("tool:a") && app.tool_open("tool:b"));
+        assert!(!app.toggle_tool("tool:b", true));
+        app.tools_open = false;
+        assert!(app.tool_open("tool:a") && !app.tool_open("tool:b"));
     }
 
     #[test]
