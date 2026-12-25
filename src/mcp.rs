@@ -546,6 +546,9 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
             core.wait_until(left.min(Duration::from_secs_f64(asked)), |st| {
                 stopped(st) || !st.working(&worker) || st.thread(&worker).is_some_and(|t| t.status == Status::WaitingApproval)
             });
+            if stopped(&core.lock()) {
+                return Err(STOPPED.into());
+            }
             core.ensure_loaded(&worker);
             let (mut state, working, waiting) = {
                 let st = core.lock();
@@ -969,9 +972,10 @@ fn pick_tier(explicit: Option<&str>, task: &str) -> (String, &'static str) {
     let feature = has(&["add", "implement", "build", "create", "support"]);
     let changes = feature || has(&["fix", "change", "update", "refactor", "replace", "remove", "migrate", "move", "delete", "write"]);
     // A rename or a colour change stays plain even when what it touches is about security or design.
-    let plain = !has(&["review", "audit"]) && (first == "rename" || matches!(first, "change" | "update") && has(&["color", "colour"]));
+    let bug = has(&["bug", "bugs"]);
+    let plain = !has(&["review", "audit", "fix"]) && !bug && (first == "rename" || matches!(first, "change" | "update") && has(&["color", "colour"]));
     let hard = lower.contains("unknown cause") || has(&["debug", "debugging", "race", "deadlock", "deadlocks", "intermittent", "bypass"]);
-    let mechanical = !feature && names_file(task) && (matches!(first, "count" | "format") || has(&["rename", "formatting", "typo", "typos"]));
+    let mechanical = !feature && !bug && !(has(&["fix"]) && !has(&["typo", "typos", "formatting"])) && names_file(task) && (matches!(first, "count" | "format") || has(&["rename", "formatting", "typo", "typos"]));
     let looking = !changes
         && (first == "run" && has(&["test", "tests"])
             || matches!(first, "find" | "list" | "search") && (lower.contains("call site") || has(&["callers", "usages", "references"])));
@@ -1199,7 +1203,10 @@ fn delegate(
                 (lead_provider, lead_model, effort)
             } else {
                 let (own, model, effort, _) = worker_route(core, tier, Some(lead_provider), walled)?;
-                let model = if own == lead_provider && allowed(own, &model) { model } else { lead_model };
+                if own != lead_provider {
+                    return Err(format!("No {} worker model could be verified within the lead's model limit", prov.name()).into());
+                }
+                let model = if allowed(own, &model) { model } else { lead_model };
                 (lead_provider, model, effort)
             }
         };
@@ -1488,6 +1495,9 @@ fn wait_ids(
         }
         ready.is_some()
     });
+    if stopped(&core.lock()) {
+        return Err(STOPPED.into());
+    }
     let mut out = ready.unwrap_or_else(|| {
         let st = core.lock();
         new_approval(&st, coordination, ids);
@@ -1962,9 +1972,10 @@ fn run_with(
             "__refs",
             host(Box::new(move |v| {
                 let name = v["name"].as_str().unwrap_or_default();
-                let (hits, left_out, cut) = graph::refs_truncated(&root()?, name, graph_limit(&v));
+                let (hits, left_out, cut, more) = graph::refs_truncated(&root()?, name, graph_limit(&v));
                 if left_out > 0 {
-                    push_log(&l, &format!("leo.refs({name:?}): {left_out} more matches not shown (limit {}, max 100).", hits.len()));
+                    let plus = if more { "+" } else { "" };
+                    push_log(&l, &format!("leo.refs({name:?}): {left_out}{plus} more matches not shown (limit {}, max 100).", hits.len()));
                 }
                 if cut {
                     push_log(&l, "leo.refs reached the scan byte limit. Some files were skipped.");
@@ -2194,7 +2205,7 @@ mod tests {
                 failure: "deadlock waiting on compacting channel".into(),
                 ts: 0,
                 worker: String::new(),
-                passed: None,
+                passed: Some(false),
             },
         );
         let task = "Fix codex handshake timeout during server shutdown and verify all unit tests pass cleanly.";
@@ -2507,6 +2518,31 @@ mod tests {
     }
 
     #[test]
+    fn an_unverified_model_never_falls_back_to_a_spent_or_walled_lead_provider() {
+        let (c, _dir) = core();
+        let later = crate::core::unix_now() + 3600;
+        let spent_lead = parent(&c, 0);
+        c.edit(&spent_lead, |t| t.model = "claude-sonnet-5-6".into());
+        c.update(|st| {
+            st.settings.task_routing = true;
+            st.claude_limits = vec![("five_hour".into(), 100.0, Some(later))];
+        });
+        let err = run(&c, &spent_lead, "return leo.delegate({task: T, tier: 'small', pack: false})").unwrap_err();
+        assert!(err.contains("could be verified"), "{err}");
+        assert_eq!(c.lock().threads.len(), 1);
+
+        let walled_lead = c.new_thread(&c.open_project("/tmp"), Provider::Agy, "gemini-helium", None);
+        c.edit(&walled_lead, |t| t.walled = true);
+        c.update(|st| {
+            st.claude_limits.clear();
+            st.settings.agy.enabled = true;
+        });
+        let err = run(&c, &walled_lead, "return leo.delegate({task: T, tier: 'small', pack: false})").unwrap_err();
+        assert!(err.contains("could be verified"), "{err}");
+        assert_eq!(c.lock().threads.len(), 2);
+    }
+
+    #[test]
     fn leo_exposes_the_code_index() {
         let (c, _dir) = core();
         let repo = repo(&[("src/lib.rs", "pub fn build_index() {}\nfn caller() { build_index(); }\n")]);
@@ -2805,6 +2841,10 @@ mod tests {
             ("Run the tests and fix the failures", "medium"),
             ("Find all call sites of prepare_send", "small"),
             ("Find all call sites of prepare_send and remove them", "medium"),
+            ("Rename the helper and fix the security bug in src/auth.rs", "large"),
+            ("Rename the helper and fix the bug in src/auth.rs", "medium"),
+            ("Fix the typo and the bug in src/a.rs", "medium"),
+            ("Rename the helper and fix the security typo in src/auth.rs", "large"),
         ] {
             assert_eq!(pick_tier(None, task), (tier.to_string(), "suggested"), "{task}");
         }
@@ -3555,6 +3595,39 @@ mod tests {
             wait_to_start(&c, &lead, &idle, Instant::now() + Duration::from_secs(30))
         });
         assert!(stopped.unwrap_err().contains("stopped"));
+    }
+
+    #[test]
+    fn stopping_while_waiting_returns_stopped_without_side_effects() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let worker = worker_of(&c, &lead, &[]);
+        c.edit(&lead, |t| {
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        c.edit(&worker, |t| {
+            t.status = Status::WaitingApproval;
+            t.items.push(Item::new(Kind::Approval { request: "req".into(), answer: None }, "Check this"));
+        });
+        let coordination = Coordination::default();
+        coordination.reports.lock().unwrap().entry(worker.clone()).or_default().unread.push("progress".into());
+        c.edit(&lead, |t| t.status = Status::Stopping);
+        let err = wait_ids(&c, &coordination, &lead, std::slice::from_ref(&worker), 5.0, Instant::now() + RUN_LIMIT, false).unwrap_err();
+        assert_eq!(err, STOPPED);
+        assert!(coordination.approvals.lock().unwrap().is_empty(), "approval was marked seen");
+        assert_eq!(coordination.reports.lock().unwrap()[&worker].unread, ["progress"], "report was drained");
+
+        let chief = captain_in(&c, Captain { name: "Leo".into(), chief: true, ..Default::default() });
+        let hand = captain_in(&c, Captain { name: "Pinch".into(), ..Default::default() });
+        c.edit(&chief, |t| {
+            t.turn = 1;
+            t.status = Status::Stopping;
+            t.harness.jobs.push(hand.clone());
+        });
+        let err = captains_call(&c, &chief, &json!({"op": "wait", "id": hand, "seconds": 5}), Instant::now() + RUN_LIMIT, &|_, _, _| {}).unwrap_err();
+        assert_eq!(err, STOPPED);
+        assert_eq!(c.lock().thread(&chief).unwrap().harness.jobs, [hand], "job was cleared");
     }
 
     #[test]

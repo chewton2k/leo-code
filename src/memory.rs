@@ -925,9 +925,10 @@ impl Memory {
             // Escalate when the baseline tier struggled on similar tasks.
             let at_base: Vec<&&Trajectory> = similar.iter().filter(|t| tier_index(&t.tier) == Some(base_idx)).collect();
             let base_bad = at_base.iter().filter(|t| t.failed()).count();
-            // A run that only finished is no evidence either way.
+            // A run that only finished is no evidence either way; unjudged history needs two bad runs.
             let judged = base_bad + at_base.iter().filter(|t| !t.failed() && t.passed == Some(true)).count();
-            if base_idx + 1 < TIER_NAMES.len() && base_bad > 0 && base_bad * 2 >= judged {
+            let min_bad = if at_base.iter().any(|t| t.passed == Some(false)) { 1 } else { 2 };
+            if base_idx + 1 < TIER_NAMES.len() && base_bad >= min_bad && base_bad * 2 >= judged {
                 return Some(Advice {
                     tier: TIER_NAMES[base_idx + 1].to_string(),
                     direction: "up".into(),
@@ -1140,11 +1141,14 @@ mod tests {
             passed: None,
         };
         mem.record_trajectory(&s, "p", t("medium", false, false, Some(40), "deadlock on shutdown"));
+        mem.record_trajectory(&s, "p", t("medium", true, false, Some(90), ""));
+        assert!(mem.advise_tier(&s, "p", "Refactor codex rpc handshake timeout logic", "medium").is_none(), "one unjudged failure must not escalate");
+        mem.record_trajectory(&s, "p", t("medium", false, true, Some(30), "spiked again"));
         let up = mem.advise_tier(&s, "p", "Refactor codex rpc handshake timeout logic", "medium").unwrap();
         assert_eq!(up.tier, "large");
         assert_eq!(up.direction, "up");
         let hints = mem.context_hints(&s, "p", "codex rpc handshake timeout", "", 400);
-        assert!(hints.contains("deadlock on shutdown"));
+        assert!(hints.contains("spiked again"));
 
         // Separate task with clean small runs recommends stepping down from medium -> small.
         let small_ok = |conf: u32| Trajectory {

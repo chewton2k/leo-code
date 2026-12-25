@@ -6,7 +6,7 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -651,9 +651,14 @@ fn has_word(line: &str, w: &str) -> bool {
     line.match_indices(w).any(|(i, _)| !line[..i].chars().next_back().is_some_and(is_id) && !line[i + w.len()..].chars().next().is_some_and(is_id))
 }
 
-fn scan(base: &Path, c: &[(&String, &Entry)], name: &str, limit: usize) -> (Vec<Hit>, usize) {
+const OVER_CAP: usize = 100;
+
+fn scan(base: &Path, c: &[(&String, &Entry)], name: &str, limit: usize, full: &AtomicBool) -> (Vec<Hit>, usize, bool) {
     let (mut out, mut over) = (Vec::new(), 0);
     for (p, e) in c {
+        if full.load(Relaxed) {
+            return (out, over, true);
+        }
         let Some(text) = read_inside(base, p, MAX_BYTES) else { continue };
         if !text.contains(name) {
             continue;
@@ -662,32 +667,39 @@ fn scan(base: &Path, c: &[(&String, &Entry)], name: &str, limit: usize) -> (Vec<
             if has_word(line, name) && !e.syms.iter().any(|s| s.line as usize == i + 1 && &*s.name == name && s.kind != "impl") {
                 if out.len() < limit {
                     out.push(Hit { path: p.to_string(), line: i + 1, text: line.trim().chars().take(160).collect() });
-                } else {
+                } else if over < OVER_CAP {
                     over += 1;
+                } else {
+                    full.store(true, Relaxed);
+                    return (out, over, true);
                 }
             }
         }
     }
-    (out, over)
+    (out, over, false)
 }
 
-/// At most `limit` hits, how many more were found, and whether the per-call byte cap left files unread.
-pub fn refs_truncated(root: &str, name: &str, limit: usize) -> (Vec<Hit>, usize, bool) {
+/// At most `limit` hits, how many more were found, whether the per-call byte cap left files unread,
+/// and whether overflow counting stopped at `OVER_CAP`.
+pub fn refs_truncated(root: &str, name: &str, limit: usize) -> (Vec<Hit>, usize, bool, bool) {
     if name.is_empty() || limit == 0 {
-        return (vec![], 0, false);
+        return (vec![], 0, false, false);
     }
     with_index(root, |ix, base| {
         let (mut left, mut cut) = (SCAN_BYTES, false);
         let cands: Vec<(&String, &Entry)> = ix.files.iter().filter(|(_, e)| e.text && e.len > 0).take_while(|(_, e)| if e.len > left { cut = true; false } else { left -= e.len; true }).collect();
         let chunk = cands.len().div_ceil(4).max(1);
-        let found: Vec<(Vec<Hit>, usize)> = std::thread::scope(|s| {
-            let hs: Vec<_> = cands.chunks(chunk).map(|c| s.spawn(move || scan(base, c, name, limit))).collect();
+        let full = AtomicBool::new(false);
+        let full_ref = &full;
+        let found: Vec<(Vec<Hit>, usize, bool)> = std::thread::scope(|s| {
+            let hs: Vec<_> = cands.chunks(chunk).map(|c| s.spawn(move || scan(base, c, name, limit, full_ref))).collect();
             hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
         });
-        let total: usize = found.iter().map(|(hits, over)| hits.len() + over).sum();
+        let total: usize = found.iter().map(|(hits, over, _)| hits.len() + over).sum();
+        let more = found.iter().any(|(_, _, capped)| *capped);
         let out: Vec<Hit> = found.into_iter().flat_map(|f| f.0).take(limit).collect();
         let left_out = total - out.len();
-        (out, left_out, cut)
+        (out, if more { left_out.min(OVER_CAP) } else { left_out }, cut, more)
     })
 }
 
@@ -1489,7 +1501,10 @@ mod tests {
         hits.sort();
         assert_eq!(hits, ["a.rs:3:foo();", "a.rs:4:impl T for foo {}", "notes.txt:1:call foo here"]);
         assert_eq!(refs_truncated(t.root(), "foo", 1).0.len(), 1);
-        assert_eq!((refs_truncated(t.root(), "foo", 1).1, refs_truncated(t.root(), "foo", 5).2), (2, false));
+        assert_eq!((refs_truncated(t.root(), "foo", 1).1, refs_truncated(t.root(), "foo", 5).2, refs_truncated(t.root(), "foo", 1).3), (2, false, false));
+        let many = Tmp::new(&[("many.rs", &"foo();\n".repeat(150))]);
+        let (hits, left_out, cut, more) = refs_truncated(many.root(), "foo", 5);
+        assert_eq!((hits.len(), left_out, cut, more), (5, OVER_CAP, false, true));
     }
 
     #[test]

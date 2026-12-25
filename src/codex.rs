@@ -1149,8 +1149,25 @@ fn helpers(item: &Value) -> Vec<Ev> {
 }
 
 /// A tool call's arguments, kept in the transcript as Claude's are.
-fn call_input(item: &Value) -> String {
-    truncate(&serde_json::to_string_pretty(&item["arguments"]).unwrap_or_default(), 8192)
+fn call_input(item: &Value, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let Some(args) = item.get("arguments").filter(|a| !a.is_null()) else { return String::new() };
+    let text = serde_json::to_string_pretty(args).unwrap_or_default();
+    if text.len() <= max {
+        return text;
+    }
+    let mut limit = max;
+    for _ in 0..3 {
+        let cut = truncate(&text, limit);
+        if cut.len() <= max {
+            return cut;
+        }
+        let Some(next) = limit.checked_sub(cut.len() - max) else { return String::new() };
+        limit = next;
+    }
+    String::new()
 }
 
 pub fn events(v: &Value) -> Vec<Ev> {
@@ -1167,14 +1184,18 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 evs.push(Ev::Edited(changed_path_list(item)));
                 evs
             }
-            "mcpToolCall" => vec![
-                Ev::Started {
+            "mcpToolCall" => {
+                let mut evs = vec![Ev::Started {
                     id: id.clone(),
                     kind: Kind::Tool,
                     text: format!("{}.{}", item["server"].as_str().unwrap_or("mcp"), item["tool"].as_str().unwrap_or("")),
-                },
-                Ev::Output { id, text: call_input(item) },
-            ],
+                }];
+                let input = call_input(item, 8192);
+                if !input.is_empty() {
+                    evs.push(Ev::Output { id, text: input });
+                }
+                evs
+            }
             "webSearch" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("Search {}", item["query"].as_str().unwrap_or("")) }],
             "collabAgentToolCall" | "subAgentActivity" => helpers(item),
             _ => vec![],
@@ -1207,7 +1228,10 @@ pub fn events(v: &Value) -> Vec<Ev> {
             "fileChange" | "mcpToolCall" | "webSearch" => {
                 let mut detail = item.get("result").or(item.get("error")).filter(|r| !r.is_null()).map(|r| r.to_string());
                 if item["type"] == "mcpToolCall" {
-                    detail = detail.map(|result| format!("{}\n\n{result}", call_input(item)));
+                    detail = detail.map(|result| {
+                        let input = call_input(item, 8192usize.saturating_sub(result.len() + 2));
+                        if input.is_empty() { result } else { format!("{input}\n\n{result}") }
+                    });
                 }
                 let mut evs = vec![Ev::Completed { id: id.clone(), text: None, detail }];
                 if item["type"] == "fileChange" {
@@ -1955,6 +1979,36 @@ mod tests {
             assert!(detail.starts_with('{') && detail.contains("return leo.map()"), "{method}: {detail}");
             assert_eq!(detail.contains("banana42"), method == "item/completed");
         }
+    }
+
+    #[test]
+    fn mcp_tool_call_budgets_arguments_and_omits_absent_input() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        core.edit(&id, |t| {
+            t.turn = 1;
+            t.status = Status::Running;
+        });
+        let run = |v: Value| {
+            for ev in events(&v) {
+                apply(&core, &srv, &id, 1, ev);
+            }
+        };
+        let big_args = json!({"payload": "x".repeat(9000)});
+        let result = json!({"content": [{"type": "text", "text": "result-marker"}]});
+        run(json!({"method": "item/started", "params": {"item": {"type": "mcpToolCall", "id": "m2", "server": "leo", "tool": "leo_run", "arguments": big_args}}}));
+        run(json!({"method": "item/completed", "params": {"item": {"type": "mcpToolCall", "id": "m2", "server": "leo", "tool": "leo_run", "arguments": big_args, "result": result}}}));
+        let detail_of = |item_id: &str| {
+            core.lock().thread(&id).unwrap().items.iter().find(|i| i.id == item_id).unwrap().detail.clone()
+        };
+        let detail = detail_of("m2");
+        assert!(detail.len() <= 8192 && detail.contains("result-marker"), "len={} detail_end={}", detail.len(), &detail[detail.len().saturating_sub(80)..]);
+
+        run(json!({"method": "item/started", "params": {"item": {"type": "mcpToolCall", "id": "m3", "server": "leo", "tool": "ping"}}}));
+        assert_eq!(detail_of("m3"), "");
+        run(json!({"method": "item/completed", "params": {"item": {"type": "mcpToolCall", "id": "m3", "server": "leo", "tool": "ping", "arguments": null, "error": "boom"}}}));
+        assert_eq!(detail_of("m3"), "\"boom\"");
     }
 
     #[test]
