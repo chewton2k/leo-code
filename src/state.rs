@@ -232,7 +232,12 @@ pub struct Overrides {
     pub model: Option<(Provider, String, String)>,
     pub autonomous: Option<bool>,
     pub worktree: Option<bool>,
+    #[serde(deserialize_with = "kept_branch_prefix")]
     pub branch_prefix: Option<String>,
+}
+
+fn kept_branch_prefix<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(source)?.and_then(|raw| branch_prefix(&raw).ok().flatten()))
 }
 
 impl Overrides {
@@ -1076,11 +1081,15 @@ pub fn thread_dir(st: &State, t: &Thread) -> String {
 impl State {
     /// Workers that run freely never stop to ask; the person's own threads always may.
     pub fn may_ask(&self, thread: &str) -> bool {
-        self.thread(thread).map_or(!self.settings.autonomous, |t| t.parent.is_none() || !self.autonomous(t))
+        self.thread(thread).is_some_and(|t| t.parent.is_none() || !self.autonomous(t))
     }
 
     pub fn autonomous(&self, t: &Thread) -> bool {
-        self.project(&t.project).filter(|_| !t.walled).and_then(|p| p.overrides.autonomous).unwrap_or(self.settings.autonomous)
+        !t.walled && self.project(&t.project).is_some_and(|p| p.overrides.autonomous.unwrap_or(self.settings.autonomous))
+    }
+
+    pub fn auto_approves(&self, thread: &str) -> bool {
+        self.thread(thread).is_some_and(|t| t.status != Status::Stopping && self.autonomous(t))
     }
 
     pub fn model_override(&self, project: &str) -> Option<&(Provider, String, String)> {
@@ -1339,14 +1348,24 @@ mod tests {
         for global in [true, false] {
             st.settings.autonomous = global;
             st.projects[1].overrides.autonomous = None;
-            assert!(["plain", "set", "worker", "walled"].iter().all(|id| runs(&st, id) == global));
+            assert!(["plain", "set", "worker"].iter().all(|id| runs(&st, id) == global));
+            assert!(!runs(&st, "walled") && st.may_ask("walled"), "a walled thread never runs freely");
             st.projects[1].overrides.autonomous = Some(!global);
-            assert_eq!(["plain", "set", "worker", "walled"].map(|id| runs(&st, id)), [global, !global, !global, global]);
+            assert_eq!(["plain", "set", "worker", "walled"].map(|id| runs(&st, id)), [global, !global, !global, false]);
         }
         st.settings.autonomous = false;
         st.projects[1].overrides.autonomous = Some(true);
         assert!(!runs(&st, "walled"), "a project never loosens a walled thread");
         assert!(!st.may_ask("worker") && st.may_ask("set") && st.may_ask("walled"));
+
+        st.settings.autonomous = true;
+        assert!(st.auto_approves("worker") && !st.auto_approves("walled") && !st.auto_approves("gone"));
+        st.threads[2].status = super::Status::Stopping;
+        assert!(!st.auto_approves("worker"));
+        st.threads[2].status = super::Status::Idle;
+        let removed = st.projects.pop().unwrap();
+        assert!(!st.auto_approves("worker") && !runs(&st, "set"), "a removed project approves nothing");
+        st.projects.push(removed);
 
         let choice = (Provider::Codex, "gpt-w".to_string(), "low".to_string());
         st.projects[1].overrides = Overrides { model: Some(choice.clone()), branch_prefix: Some("cs/".into()), ..Default::default() };
@@ -1361,6 +1380,8 @@ mod tests {
         let old: State = serde_json::from_value(serde_json::json!({"projects": [{"id": "p", "name": "p", "path": "/tmp"}], "threads": []})).unwrap();
         assert!(old.projects[0].overrides.is_empty());
         assert!(!serde_json::to_string(&old).unwrap().contains("overrides"));
+        let edited = |prefix: &str| serde_json::from_value::<Overrides>(serde_json::json!({"branch_prefix": prefix})).unwrap().branch_prefix;
+        assert_eq!(["-x", "a b", "", "leo", "cs"].map(edited), [None, None, None, None, Some("cs/".to_string())]);
     }
 
     #[test]
@@ -1381,7 +1402,8 @@ mod tests {
         let thread = |id: &str, parent: Option<&str>| {
             serde_json::from_value::<super::Thread>(serde_json::json!({"id": id, "project": "p", "title": id, "provider": "codex", "model": "default", "status": "Idle", "parent": parent})).unwrap()
         };
-        let mut st = super::State { threads: vec![thread("lead", None), thread("worker", Some("lead"))], ..Default::default() };
+        let project = serde_json::from_value(serde_json::json!({"id": "p", "name": "p", "path": "/tmp"})).unwrap();
+        let mut st = super::State { projects: vec![project], threads: vec![thread("lead", None), thread("worker", Some("lead"))], ..Default::default() };
         st.settings.autonomous = true;
         assert!(st.may_ask("lead") && !st.may_ask("worker") && !st.may_ask("gone"));
         st.settings.autonomous = false;

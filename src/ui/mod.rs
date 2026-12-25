@@ -110,7 +110,8 @@ pub struct App {
     composing: bool,
     /// The next new thread gets its own git worktree and branch.
     worktree: bool,
-    seeded: Option<(String, Option<composer::Choice>, Option<bool>)>,
+    seeded_choice: Option<(String, Option<composer::Choice>)>,
+    seeded_worktree: Option<(String, Option<bool>)>,
     own_choice: Option<composer::Choice>,
     own_worktree: Option<bool>,
     /// ⌃O: thinking rows and expanded tool output. Per session, not a setting.
@@ -308,7 +309,8 @@ impl App {
             thread,
             composing: false,
             worktree: false,
-            seeded: None,
+            seeded_choice: None,
+            seeded_worktree: None,
             own_choice: None,
             own_worktree: None,
             details: false,
@@ -493,33 +495,45 @@ impl App {
             return;
         }
         let project = self.project.clone().unwrap_or_default();
-        let key = {
+        let (choice, worktree) = {
             let st = self.core.lock();
             let worktree = st.project(&project).and_then(|p| p.overrides.worktree);
-            (project.clone(), st.model_override(&project).cloned(), worktree)
+            ((project.clone(), st.model_override(&project).cloned()), (project.clone(), worktree))
         };
-        if self.seeded.as_ref() == Some(&key) {
-            return;
+        if self.seeded_choice.as_ref() != Some(&choice) {
+            self.unseed_choice();
+            if let Some(over) = choice.1.clone() {
+                self.own_choice = Some((self.provider, std::mem::take(&mut self.model), std::mem::take(&mut self.effort)));
+                (self.provider, self.model, self.effort) = over;
+            }
+            self.seeded_choice = Some(choice);
         }
-        self.unseed();
-        if let Some(choice) = key.1.clone() {
-            self.own_choice = Some((self.provider, std::mem::take(&mut self.model), std::mem::take(&mut self.effort)));
-            (self.provider, self.model, self.effort) = choice;
+        if self.seeded_worktree.as_ref() != Some(&worktree) {
+            self.unseed_worktree();
+            if let Some(over) = worktree.1 {
+                self.own_worktree = Some(std::mem::replace(&mut self.worktree, over));
+            }
+            self.seeded_worktree = Some(worktree);
         }
-        if let Some(worktree) = key.2 {
-            self.own_worktree = Some(std::mem::replace(&mut self.worktree, worktree));
-        }
-        self.seeded = Some(key);
     }
 
     fn unseed(&mut self) {
+        self.unseed_choice();
+        self.unseed_worktree();
+    }
+
+    fn unseed_choice(&mut self) {
         if let Some(choice) = self.own_choice.take() {
             (self.provider, self.model, self.effort) = choice;
         }
+        self.seeded_choice = None;
+    }
+
+    fn unseed_worktree(&mut self) {
         if let Some(worktree) = self.own_worktree.take() {
             self.worktree = worktree;
         }
-        self.seeded = None;
+        self.seeded_worktree = None;
     }
 
     fn clear_draft(&mut self) {
@@ -1796,6 +1810,17 @@ mod tests {
         app.new_thread();
         app.sync_draft();
         assert_eq!(app.model, "gpt-w");
+
+        app.worktree = false;
+        let other = (choice.0, "gpt-x".to_string(), "low".to_string());
+        app.core.set_project_overrides(&set, Overrides { model: Some(other), worktree: Some(true), ..Default::default() });
+        app.sync_draft();
+        assert_eq!((app.model.as_str(), app.worktree), ("gpt-x", false), "a new model default leaves your Local choice alone");
+        app.model = "picked".into();
+        let model = app.core.lock().model_override(&set).cloned();
+        app.core.set_project_overrides(&set, Overrides { model, ..Default::default() });
+        app.sync_draft();
+        assert_eq!(app.model, "picked", "a new worktree default leaves your model alone");
 
         app.select_project(plain);
         app.sync_draft();

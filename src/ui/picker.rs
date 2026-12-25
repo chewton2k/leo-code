@@ -136,11 +136,12 @@ impl App {
                 if area.inner {
                     self.change_settings(|s| s.autonomous = autonomous);
                 }
-                let project = self.project.as_ref().filter(|_| !self.show_settings).and_then(|id| self.core.lock().project(id)?.overrides.autonomous);
+                let walled = !self.show_settings && self.thread.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(|t| t.walled));
+                let project = self.project.as_ref().filter(|_| !self.show_settings && !walled).and_then(|id| self.core.lock().project(id)?.overrides.autonomous);
                 let note = match project {
                     Some(true) => "This project runs freely",
                     Some(false) => "This project asks first",
-                    None if autonomous => "Destructive commands are refused",
+                    None if autonomous && !walled => "Destructive commands are refused",
                     None => "Risky commands wait for you",
                 };
                 ui.add(Label::new(RichText::new(note).size(12.0).color(p().faint)).truncate());

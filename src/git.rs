@@ -347,8 +347,12 @@ pub fn add_worktree(repo: &str, name: &str, prefix: &str) -> Result<(String, Str
     let path = format!("{}/.leo/worktrees/{name}", repo.trim_end_matches('/'));
     let branch = format!("{prefix}{name}");
     git(repo, &["worktree", "add", "-b", &branch, "--", &path])?;
-    if prefix != crate::state::BRANCH_PREFIX {
-        record_branch(repo, &path, &branch)?;
+    if prefix != crate::state::BRANCH_PREFIX
+        && let Err(error) = record_branch(repo, &path, &branch)
+    {
+        let _ = remove_worktree(repo, &path);
+        let _ = git(repo, &["branch", "-d", "--", &branch]);
+        return Err(error);
     }
     Ok((path, branch))
 }
@@ -456,7 +460,7 @@ pub(crate) fn managed_worktree(repo: &str, path: &str) -> Option<String> {
         return None;
     }
     let recorded = worktree_git_dir(repo, path).ok().and_then(|dir| std::fs::read_to_string(dir.join(BRANCH)).ok());
-    Some(recorded.unwrap_or(branch))
+    Some(recorded.filter(|name| !name.trim().is_empty()).unwrap_or(branch))
 }
 
 fn managed_branch(repo: &str, path: &str) -> Option<String> {
@@ -1483,6 +1487,27 @@ mod tests {
         restore_worktree(root, &tree, &head, "cs/fox-1").unwrap();
         assert_eq!(managed_worktree(root, &tree).as_deref(), Some("cs/fox-1"));
         assert_eq!(clean_worktree_head(root, &tree), Some(head));
+    }
+
+    #[test]
+    fn a_branch_that_cannot_be_recorded_leaves_no_worktree_and_an_empty_record_is_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let root = dir.to_str().unwrap();
+        initial_commit(root);
+        let (tree, _) = add_worktree(root, "owl-1", "leo/").unwrap();
+        std::fs::write(worktree_git_dir(root, &tree).unwrap().join(BRANCH), "").unwrap();
+        assert_eq!(managed_worktree(root, &tree).as_deref(), Some("leo/owl-1"));
+
+        let hook = dir.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nmkdir \"$(git rev-parse --git-dir)/leo-branch\"\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(root, &["config", "--local", "core.hooksPath", hook.parent().unwrap().to_str().unwrap()]).unwrap();
+        assert!(add_worktree(root, "fox-1", "cs/").unwrap_err().contains("could not record the branch"));
+        assert!(!dir.join(".leo/worktrees/fox-1").exists());
+        assert!(git(root, &["rev-parse", "--verify", "refs/heads/cs/fox-1"]).is_err());
     }
 
     #[test]

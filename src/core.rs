@@ -6269,6 +6269,7 @@ pub(crate) mod tests {
         let branch = core.lock().branch_of(&path);
         assert!(branch.starts_with("cs/"), "{branch}");
         assert_eq!(crate::git::managed_worktree(repo.to_str().unwrap(), &path), Some(branch.clone()));
+        assert_eq!(crate::git::current_branch(&path), Some(branch.clone()));
         drop(core);
         assert_eq!(Core::new(Store::open(dir.0.clone()), || {}).lock().branch_of(&path), branch);
     }

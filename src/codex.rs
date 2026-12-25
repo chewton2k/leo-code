@@ -1428,7 +1428,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let (project, scout, stopping) = {
                 let st = core.lock();
                 let t = st.thread(id);
-                (t.map(|t| thread_dir(&st, t)).unwrap_or_default(), t.is_some_and(|t| t.scout), t.is_some_and(|t| t.status == Status::Stopping))
+                (t.map(|t| thread_dir(&st, t)).unwrap_or_default(), t.is_some_and(|t| t.scout), t.is_none_or(|t| t.status == Status::Stopping))
             };
             if scout {
                 core.log_event("approval", id, json!({"how": "scout"}));
@@ -1468,10 +1468,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     ("Edit files", truncate(&detail, 8192), verdict, "file edit")
                 }
             };
-            let autonomous = {
-                let st = core.lock();
-                st.thread(id).map_or(st.settings.autonomous, |t| !t.walled && st.autonomous(t))
-            };
+            let autonomous = core.lock().auto_approves(id);
             let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
             let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| crate::gate::publish_guard(t, "Bash", &asked.join("\n"))));
             if verdict == Verdict::Allow {
@@ -1507,7 +1504,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 let st = core.lock();
                 let t = st.thread(id);
                 let verdict = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::publish_guard(t, &name, ""));
-                (verdict, t.is_some_and(|t| t.status == Status::Stopping))
+                (verdict, t.is_none_or(|t| t.status == Status::Stopping))
             };
             match verdict {
                 crate::gate::Verdict::Allow => answer(srv, &request, !stopping),

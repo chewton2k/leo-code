@@ -1127,7 +1127,10 @@ impl App {
                     });
                 },
                 |ui| {
-                    let shown = over_model.clone().unwrap_or_else(|| global.clone());
+                    let mut shown = over_model.clone().unwrap_or_else(|| global.clone());
+                    if !shown.0.efforts().contains(&shown.2.as_str()) {
+                        shown.2 = "high".into();
+                    }
                     let mut choice = shown.clone();
                     self.pick_for(ui, &mut choice, false);
                     if let Some(&chip) = self.hot.get("model-chip") {
@@ -1286,7 +1289,9 @@ impl App {
     }
 
     fn settle_setup(&self, ctx: &egui::Context) {
-        if let Some((project, command)) = ctx.data_mut(|d| d.remove_temp::<(String, String)>(egui::Id::new(SETUP_DRAFT))) {
+        let Some((project, command)) = ctx.data_mut(|d| d.remove_temp::<(String, String)>(egui::Id::new(SETUP_DRAFT))) else { return };
+        let changed = self.core.lock().project(&project).is_some_and(|p| p.setup != command.trim());
+        if changed {
             self.core.set_project_setup(&project, &command);
             ctx.data_mut(|d| d.insert_temp(egui::Id::new(SAVED_AT), Instant::now()));
         }
@@ -1919,7 +1924,7 @@ impl App {
                 let picked = (self.provider, std::mem::replace(&mut self.model, draft.1), std::mem::replace(&mut self.effort, draft.2));
                 self.provider = draft.0;
                 if picked.1 != saved.model || picked.2 != saved.effort {
-                    self.unseed();
+                    self.unseed_choice();
                     (self.provider, self.model, self.effort) = picked.clone();
                     let current = self.core.lock().settings.clone();
                     self.core.save_settings(crate::state::Settings { model: picked.1, effort: picked.2, ..current });
@@ -2213,6 +2218,31 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(slot.lock().unwrap().as_ref().unwrap().iter().all(|p| p.path == "/bin/echo"));
+    }
+
+    #[test]
+    fn opening_and_leaving_project_settings_saves_nothing() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = Core::new(store, || {});
+        let project = core.open_project("/tmp/leo-set");
+        let stored = Overrides { model: Some((Provider::Claude, "default".into(), "ultra".into())), ..Default::default() };
+        core.set_project_overrides(&project, stored.clone());
+        core.set_project_setup(&project, "npm ci");
+        let mut app = App::new(core, lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.open_project_settings(&ctx, &project);
+        for _ in 0..3 {
+            let _ = ctx.run_ui(Default::default(), |ui| app.settings_page(ui));
+        }
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(SETUP_DRAFT), (project.clone(), " npm ci ".to_string())));
+        app.settle_setup(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(SETUP_DRAFT), ("gone".to_string(), "make".to_string())));
+        app.settle_setup(&ctx);
+        assert_eq!(app.core.lock().project(&project).unwrap().overrides, stored);
+        assert_eq!(ctx.data(|d| d.get_temp::<Instant>(egui::Id::new(SAVED_AT))), None);
     }
 
     #[test]
