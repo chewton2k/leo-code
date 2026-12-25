@@ -1134,6 +1134,15 @@ pub fn thread_dir(st: &State, t: &Thread) -> String {
 
 impl State {
     /// Workers that run freely never stop to ask; the person's own threads always may.
+    pub fn spent(&self, provider: Provider, now: i64) -> bool {
+        let full = |used: f64, resets_at: Option<i64>| used >= 100.0 && resets_at.is_some_and(|at| at > now);
+        match provider {
+            Provider::Claude => self.claude_limits.iter().any(|(window, used, at)| matches!(window.as_str(), "five_hour" | "seven_day") && full(*used, *at)),
+            Provider::Codex => self.codex_limits.as_ref().is_some_and(|l| full(l.used_percent, l.resets_at)),
+            Provider::Agy => self.agy_limits.iter().any(|(_, used, at)| full(*used, *at)),
+        }
+    }
+
     pub fn may_ask(&self, thread: &str) -> bool {
         self.thread(thread).is_some_and(|t| t.parent.is_none() || !self.autonomous(t))
     }

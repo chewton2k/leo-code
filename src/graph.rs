@@ -2,6 +2,8 @@
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -453,9 +455,26 @@ fn inside(base: &Path, p: &str) -> bool {
     fs::canonicalize(base.join(p)).is_ok_and(|c| c.starts_with(base))
 }
 
+#[cfg(target_os = "macos")]
+const NO_LINKS: i32 = libc::O_NOFOLLOW_ANY;
+// shortcut: only the last component is checked off macOS; walk with openat if leo ships elsewhere.
+#[cfg(not(target_os = "macos"))]
+const NO_LINKS: i32 = libc::O_NOFOLLOW;
+
+// The open itself refuses links, so one swapped in after a path was checked reads nothing. `base` must be canonical.
+pub(crate) fn read_inside(base: &Path, p: &str, max: u64) -> Option<String> {
+    let file = fs::File::options().read(true).custom_flags(NO_LINKS | libc::O_NONBLOCK).open(base.join(p)).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(max).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
 fn load(base: &Path, p: &str, (mtime, len): (SystemTime, u64)) -> Entry {
     let mut e = Entry { mtime, len, text: false, syms: vec![], links: vec![] };
-    let Ok(text) = fs::read_to_string(base.join(p)) else { return e };
+    let Some(text) = read_inside(base, p, MAX_BYTES) else { return e };
     if text.contains('\0') {
         return e;
     }
@@ -553,7 +572,7 @@ fn make(base: &Path, items: Vec<(&str, &Sym)>) -> Vec<Symbol> {
     items
         .into_iter()
         .map(|(p, s)| {
-            let t = text.entry(p).or_insert_with(|| fs::read_to_string(base.join(p)).unwrap_or_default().trim_start_matches('\u{feff}').to_string());
+            let t = text.entry(p).or_insert_with(|| read_inside(base, p, MAX_BYTES).unwrap_or_default().trim_start_matches('\u{feff}').to_string());
             let signature = t.lines().nth(s.line as usize - 1).map(str::trim).filter(|l| l.contains(&*s.name)).map_or(String::new(), |l| l.chars().take(160).collect());
             Symbol { name: s.name.to_string(), kind: s.kind, path: p.to_string(), line: s.line as usize, signature }
         })
@@ -625,40 +644,43 @@ fn has_word(line: &str, w: &str) -> bool {
     line.match_indices(w).any(|(i, _)| !line[..i].chars().next_back().is_some_and(is_id) && !line[i + w.len()..].chars().next().is_some_and(is_id))
 }
 
-fn scan(base: &Path, c: &[(&String, &Entry)], name: &str, limit: usize) -> Vec<Hit> {
-    let mut out = Vec::new();
+fn scan(base: &Path, c: &[(&String, &Entry)], name: &str, limit: usize) -> (Vec<Hit>, usize) {
+    let (mut out, mut over) = (Vec::new(), 0);
     for (p, e) in c {
-        let Ok(text) = fs::read_to_string(base.join(p)) else { continue };
+        let Some(text) = read_inside(base, p, MAX_BYTES) else { continue };
         if !text.contains(name) {
             continue;
         }
         for (i, line) in text.lines().enumerate() {
             if has_word(line, name) && !e.syms.iter().any(|s| s.line as usize == i + 1 && &*s.name == name && s.kind != "impl") {
-                out.push(Hit { path: p.to_string(), line: i + 1, text: line.trim().chars().take(160).collect() });
-                if out.len() >= limit {
-                    return out;
+                if out.len() < limit {
+                    out.push(Hit { path: p.to_string(), line: i + 1, text: line.trim().chars().take(160).collect() });
+                } else {
+                    over += 1;
                 }
             }
         }
     }
-    out
+    (out, over)
 }
 
-/// Hits plus whether the per-call byte cap stopped the scan before every text file was read.
-pub fn refs_truncated(root: &str, name: &str, limit: usize) -> (Vec<Hit>, bool) {
+/// At most `limit` hits, how many more were found, and whether the per-call byte cap left files unread.
+pub fn refs_truncated(root: &str, name: &str, limit: usize) -> (Vec<Hit>, usize, bool) {
     if name.is_empty() || limit == 0 {
-        return (vec![], false);
+        return (vec![], 0, false);
     }
     with_index(root, |ix, base| {
         let (mut left, mut cut) = (SCAN_BYTES, false);
         let cands: Vec<(&String, &Entry)> = ix.files.iter().filter(|(_, e)| e.text && e.len > 0).take_while(|(_, e)| if e.len > left { cut = true; false } else { left -= e.len; true }).collect();
         let chunk = cands.len().div_ceil(4).max(1);
-        let mut out: Vec<Hit> = std::thread::scope(|s| {
+        let found: Vec<(Vec<Hit>, usize)> = std::thread::scope(|s| {
             let hs: Vec<_> = cands.chunks(chunk).map(|c| s.spawn(move || scan(base, c, name, limit))).collect();
-            hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
         });
-        out.truncate(limit);
-        (out, cut)
+        let total: usize = found.iter().map(|(hits, over)| hits.len() + over).sum();
+        let out: Vec<Hit> = found.into_iter().flat_map(|f| f.0).take(limit).collect();
+        let left_out = total - out.len();
+        (out, left_out, cut)
     })
 }
 
@@ -908,7 +930,7 @@ pub fn helpers(root: &str, task: &str, found: &[(String, f32, Vec<Symbol>)]) -> 
                 continue;
             }
             left -= e.len;
-            let Ok(text) = fs::read_to_string(base.join(p)) else { continue };
+            let Some(text) = read_inside(base, p, MAX_BYTES) else { continue };
             for (_, c) in cands.iter_mut() {
                 if c.path != *p && text.contains(&c.name) && text.lines().any(|l| has_word(l, &c.name)) {
                     c.files += 1;
@@ -1001,7 +1023,7 @@ fn file_funcs<'a>(base: &Path, path: &'a str, e: &'a Entry, dict: &mut HashMap<u
     if !e.text || !e.syms.iter().any(|s| matches!(s.kind, "fn" | "method")) {
         return vec![];
     }
-    let Ok(text) = fs::read_to_string(base.join(path)) else { return vec![] };
+    let Some(text) = read_inside(base, path, MAX_BYTES) else { return vec![] };
     let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
     let tests = lines.windows(2).position(|w| w[0].trim() == "#[cfg(test)]" && w[1].trim_start().starts_with("mod ")).map_or(usize::MAX, |i| i + 1);
     let mut out = Vec::new();
@@ -1448,7 +1470,7 @@ mod tests {
         hits.sort();
         assert_eq!(hits, ["a.rs:3:foo();", "a.rs:4:impl T for foo {}", "notes.txt:1:call foo here"]);
         assert_eq!(refs_truncated(t.root(), "foo", 1).0.len(), 1);
-        assert!(!refs_truncated(t.root(), "foo", 5).1);
+        assert_eq!((refs_truncated(t.root(), "foo", 1).1, refs_truncated(t.root(), "foo", 5).2), (2, false));
     }
 
     #[test]
@@ -1511,6 +1533,30 @@ mod tests {
         touch(t.root(), &["link.rs".into(), "ld/in.rs".into()]);
         assert!(outline(t.root(), "ld/in.rs").is_err() && symbols(t.root(), "leaked", 5).is_empty());
         assert_eq!(outline(t.root(), "a.rs").unwrap().len(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_swapped_in_after_indexing_reads_nothing() {
+        use std::os::unix::fs::symlink;
+        let out = Tmp::new(&[("a.rs", "fn one() {} // TOKEN\n"), ("d/b.rs", "fn two() {} // TOKEN\nfn leaked_symbol() {}\n")]);
+        let t = Tmp::new(&[("a.rs", "fn one() {}\n"), ("d/b.rs", "fn two() {}\n")]);
+        assert_eq!(symbols(t.root(), "two", 5).len(), 1);
+        fs::remove_file(t.0.join("a.rs")).unwrap();
+        fs::remove_dir_all(t.0.join("d")).unwrap();
+        symlink(out.0.join("a.rs"), t.0.join("a.rs")).unwrap();
+        symlink(out.0.join("d"), t.0.join("d")).unwrap();
+        assert!(refs_truncated(t.root(), "TOKEN", 5).0.is_empty());
+        for path in ["a.rs", "d/b.rs"] {
+            assert!(outline(t.root(), path).unwrap().iter().all(|s| !s.signature.contains("TOKEN")), "{path}");
+        }
+        let tracked = Tmp::new(&[("d/b.rs", "fn two() {}\n")]);
+        for args in [&["init", "-q"][..], &["add", "."]] {
+            assert!(Command::new("git").arg("-C").arg(&tracked.0).args(args).status().unwrap().success());
+        }
+        fs::remove_dir_all(tracked.0.join("d")).unwrap();
+        symlink(out.0.join("d"), tracked.0.join("d")).unwrap();
+        assert!(symbols(tracked.root(), "leaked", 5).is_empty());
     }
 
     #[test]

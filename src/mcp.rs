@@ -3,7 +3,7 @@
 //! the program's return value goes back into the agent's context.
 
 use crate::codex::codex_model;
-use crate::core::{Core, JOB_PREFIX, TurnStart, transient, usage_spent};
+use crate::core::{Core, JOB_PREFIX, TurnStart, setup_failure, transient, unix_now, usage_spent};
 use crate::computer;
 use crate::graph;
 use crate::state::*;
@@ -540,8 +540,9 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
             };
             let asked = v["seconds"].as_f64().filter(|s| *s >= 0.0).unwrap_or(600.0).min(3600.0);
             let left = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(5));
+            let stopped = stop_check(core, thread);
             core.wait_until(left.min(Duration::from_secs_f64(asked)), |st| {
-                !st.working(&worker) || st.thread(&worker).is_some_and(|t| t.status == Status::WaitingApproval)
+                stopped(st) || !st.working(&worker) || st.thread(&worker).is_some_and(|t| t.status == Status::WaitingApproval)
             });
             core.ensure_loaded(&worker);
             let (mut state, working, waiting) = {
@@ -682,9 +683,13 @@ pub(crate) fn codex_tier_model(core: &Core, tier: &str) -> String {
 
 fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, walled: bool) -> Result<(Provider, String, &'static str, Option<String>), String> {
     let st = core.lock();
-    let enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && !(walled && p == Provider::Agy)).collect();
+    let mut enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && !(walled && p == Provider::Agy)).collect();
     if enabled.is_empty() {
         return Err("delegation is disabled in settings".into());
+    }
+    let now = unix_now();
+    if enabled.iter().any(|&p| !st.spent(p, now)) {
+        enabled.retain(|&p| !st.spent(p, now));
     }
     let forced = match provider {
         Some(p) if enabled.contains(&p) => Some(p),
@@ -700,6 +705,8 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, walled: boo
             "is disabled"
         } else if walled && p == Provider::Agy {
             "cannot stay inside a captain's project"
+        } else if !enabled.contains(&p) {
+            "is at its usage limit"
         } else {
             return None;
         };
@@ -759,8 +766,9 @@ pub(crate) fn added_symbols(dir: &str, paths: &[String]) -> Vec<graph::Symbol> {
         return vec![];
     }
     let mut out = vec![];
+    let Ok(base) = std::fs::canonicalize(dir) else { return out };
     for p in inside_paths(paths) {
-        let Ok(new) = std::fs::read_to_string(std::path::Path::new(dir).join(p)) else { continue };
+        let Some(new) = graph::read_inside(&base, p, u64::MAX) else { continue };
         let old = git_out(dir, &["show", &format!("HEAD:./{p}")]);
         if old.len() < 1 << 16 {
             out.extend(graph::added(p, &old, &new));
@@ -787,8 +795,10 @@ pub(crate) fn bloat(dir: &str, paths: &[String]) -> Value {
     }
     let mut new = vec!["ls-files", "--others", "--exclude-standard", "--"];
     new.extend(safe.iter().copied());
-    for f in git_out(dir, &new).lines() {
-        added += std::fs::read_to_string(std::path::Path::new(dir).join(f)).map_or(0, |t| t.lines().count());
+    if let Ok(base) = std::fs::canonicalize(dir) {
+        for f in git_out(dir, &new).lines() {
+            added += graph::read_inside(&base, f, u64::MAX).map_or(0, |t| t.lines().count());
+        }
     }
     let mut names: Vec<String> = added_symbols(dir, paths).into_iter().map(|s| s.name).collect();
     names.dedup();
@@ -874,7 +884,7 @@ fn prior_workers(st: &State, parent: &str) -> Vec<(String, String)> {
         .filter(|c| !c.busy())
         .filter(|c| {
             let why = c.items.iter().rev().find(|i| i.kind == Kind::Notice).map(|i| i.text.as_str());
-            c.harness.spiked || (c.status == Status::Failed && !why.is_some_and(|w| transient(w, None) || usage_spent(w)))
+            c.harness.spiked || (c.status == Status::Failed && !why.is_some_and(|w| transient(w, None) || setup_failure(w)))
         })
         .filter_map(|c| Some((c.tier.clone()?, c.harness.task.clone())))
         .collect()
@@ -1003,10 +1013,18 @@ fn has_room(st: &State, caller: &str) -> bool {
     st.threads.iter().filter(|t| t.busy()).count() < st.settings.max_procs || !running()
 }
 
+const STOPPED: &str = "this thread was stopped";
+
+/// Whether the turn running on `thread` now has since ended or is being stopped. Never true for an idle thread.
+fn stop_check(core: &Core, thread: &str) -> impl Fn(&State) -> bool + Clone + 'static {
+    let turn = core.lock().thread(thread).filter(|t| t.busy()).map(|t| t.turn);
+    let thread = thread.to_string();
+    move |st| turn.is_some_and(|turn| !st.thread(&thread).is_some_and(|t| t.active_turn(turn) && t.status != Status::Stopping))
+}
+
 fn wait_for_room(core: &Core, caller: &str, deadline: Instant) -> Result<(), HostError> {
     let left = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(5));
-    let turn = core.lock().thread(caller).filter(|t| t.busy() && t.status != Status::Stopping).map(|t| t.turn);
-    let stopped = |st: &State| turn.is_some_and(|turn| !st.thread(caller).is_some_and(|t| t.active_turn(turn) && t.status != Status::Stopping));
+    let stopped = stop_check(core, caller);
     core.wait_until(left, |st| stopped(st) || has_room(st, caller));
     let st = core.lock();
     if stopped(&st) {
@@ -1052,6 +1070,7 @@ fn delegate(
     }
     // A side question is read-only, so its workers are too.
     let scout = scout || core.lock().thread(parent).is_some_and(|p| p.scout);
+    let stopped = stop_check(core, parent);
     let (project_id, repo) = {
         let st = core.lock();
         let proj = st.thread(parent).and_then(|p| st.project(&p.project));
@@ -1088,6 +1107,9 @@ fn delegate(
         let mut keys = coordination.keys.lock().unwrap();
         let (project, siblings, lead_provider, lead_model, lead_effort, fixed, busy_models) = {
             let st = core.lock();
+            if stopped(&st) {
+                return Err(STOPPED.to_string().into());
+            }
             let p = st.thread(parent).ok_or_else(|| "parent thread is gone".to_string())?;
             if p.is_worker() || p.depth >= MAX_DEPTH {
                 return Err(format!("workers cannot delegate further (depth limit {MAX_DEPTH})").into());
@@ -1144,22 +1166,27 @@ fn delegate(
         };
         // A profile's model and effort apply only on the provider it was written for.
         let routed_profile = profile.filter(|p| !fixed && profile_provider(p).is_none_or(|w| w == prov));
-        let allowed = |m: &str| {
-            lead.is_none_or(|rank| model_rank(core, prov, m).is_some_and(|worker| worker <= rank + usize::from(advisor)))
+        let allowed = |p: Provider, m: &str| {
+            lead.is_none_or(|rank| model_rank(core, p, m).is_some_and(|worker| worker <= rank + usize::from(advisor)))
         };
         let profile_model = routed_profile.and_then(|p| p.model.as_deref());
-        let profile_capped = profile_model.is_some_and(|m| !allowed(m));
+        let profile_capped = profile_model.is_some_and(|m| !allowed(prov, m));
         let effort = routed_profile.and_then(|p| p.effort.as_deref()).filter(|e| prov.efforts().contains(e)).unwrap_or(effort);
-        let (prov, model, effort) = if let Some(m) = profile_model.filter(|m| allowed(m)) {
+        let (prov, model, effort) = if let Some(m) = profile_model.filter(|m| allowed(prov, m)) {
             (prov, m.to_string(), effort)
-        } else if allowed(&model) {
+        } else if allowed(prov, &model) {
             (prov, model, effort)
         } else {
             if !core.lock().settings.prefs(lead_provider).enabled || (prov != lead_provider && provider == Some(prov)) {
                 return Err(format!("No {} worker model could be verified within the lead's model limit", prov.name()).into());
             }
-            let effort = if prov == lead_provider { effort } else { route(tier, Some(lead_provider), "default")?.2 };
-            (lead_provider, lead_model, effort)
+            if prov == lead_provider {
+                (lead_provider, lead_model, effort)
+            } else {
+                let (own, model, effort, _) = worker_route(core, tier, Some(lead_provider), walled)?;
+                let model = if own == lead_provider && allowed(own, &model) { model } else { lead_model };
+                (lead_provider, model, effort)
+            }
         };
         if isolate && worktree.is_none() {
             // A checkout can run hooks. Check the key and limits again when it returns.
@@ -1416,7 +1443,11 @@ fn wait_ids(
     let cap = ((RETURN_CAP + 1) / ids.len().max(1)).saturating_sub(1);
     let results = |st: &State| -> Vec<Value> { ids.iter().map(|id| result_of(st, id, cap, json)).collect() };
     let mut ready = None;
+    let stopped = stop_check(core, parent);
     core.wait_until(wait_timeout(seconds, deadline.saturating_duration_since(Instant::now())), |st| {
+        if stopped(st) {
+            return true;
+        }
         let reported = || coordination.reports.lock().unwrap().iter().any(|(id, r)| !r.unread.is_empty() && ids.contains(id));
         if ready.is_none() && (ids.iter().all(|id| st.thread(id).is_none_or(|t| !t.busy())) || new_approval(st, coordination, ids) || reported()) {
             ready = Some(results(st));
@@ -1698,7 +1729,9 @@ fn run_with(
     let rt = Runtime::new().map_err(|e| e.to_string())?;
     rt.set_memory_limit(64 << 20);
     let deadline = Instant::now() + limit;
-    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
+    let stopped = stop_check(core, thread);
+    let (c, halted) = (core.clone(), stopped.clone());
+    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline || halted(&c.lock()))));
     let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
     let logs: Arc<Mutex<Vec<String>>> = Arc::default();
     let coordination = core.mcp.get().map_or_else(Arc::default, |e| e.coordination.clone());
@@ -1709,7 +1742,11 @@ fn run_with(
     ctx.with(|ctx| {
         let g = ctx.globals();
         let host = |f: Box<dyn Fn(Value) -> Result<Value, HostError>>| {
+            let (c, halted) = (core.clone(), stopped.clone());
             Function::new(ctx.clone(), move |arg: String| -> rquickjs::Result<String> {
+                if halted(&c.lock()) {
+                    return Ok(json!({"err": STOPPED, "retryable": false}).to_string());
+                }
                 let v = serde_json::from_str(&arg).unwrap_or(Value::Null);
                 match f(v) {
                     Ok(out) => Ok(json!({"ok": out}).to_string()),
@@ -1875,7 +1912,11 @@ fn run_with(
         g.set(
             "__refs",
             host(Box::new(move |v| {
-                let (hits, cut) = graph::refs_truncated(&root()?, v["name"].as_str().unwrap_or_default(), graph_limit(&v));
+                let name = v["name"].as_str().unwrap_or_default();
+                let (hits, left_out, cut) = graph::refs_truncated(&root()?, name, graph_limit(&v));
+                if left_out > 0 {
+                    push_log(&l, &format!("leo.refs({name:?}): {left_out} more matches not shown (limit {}, max 100).", hits.len()));
+                }
                 if cut {
                     push_log(&l, "leo.refs reached the scan byte limit. Some files were skipped.");
                 }
@@ -2282,6 +2323,115 @@ mod tests {
         let paths: Vec<String> = ["a.rs", "n.rs", "/etc/hosts", "../x"].iter().map(|p| p.to_string()).collect();
         assert_eq!(bloat(dir, &paths), json!({"added_lines": 3, "removed_lines": 1, "added_symbols": ["three", "four", "n"]}));
         assert_eq!(bloat(dir, &["/etc/hosts".to_string()]), json!({}));
+    }
+
+    #[test]
+    fn the_worker_digest_reads_no_link_out_of_the_project() {
+        let out = TestDir::new();
+        std::fs::create_dir_all(&out.0).unwrap();
+        std::fs::write(out.0.join("secret.rs"), "fn one() {}\nfn leaked() {}\n").unwrap();
+        let repo = repo(&[("a.rs", "fn one() {}\n")]);
+        std::fs::remove_file(repo.0.join("a.rs")).unwrap();
+        for name in ["a.rs", "n.rs"] {
+            std::os::unix::fs::symlink(out.0.join("secret.rs"), repo.0.join(name)).unwrap();
+        }
+        let digest = bloat(repo.0.to_str().unwrap(), &["a.rs".into(), "n.rs".into()]);
+        assert_eq!((&digest["added_symbols"], &digest["added_lines"]), (&json!([]), &json!(1)));
+    }
+
+    #[test]
+    fn refs_say_how_many_matches_they_left_out() {
+        let (c, _dir) = core();
+        let repo = repo(&[("a.rs", &format!("fn twice() {{}}\n{}", "twice();\n".repeat(25)))]);
+        let project = c.open_project(repo.0.to_str().unwrap());
+        let t = c.new_thread(&project, Provider::Claude, "default", None);
+        let out = run_briefly(&c, &t, "return leo.refs('twice').length").unwrap();
+        assert!(out.contains("5 more") && out.ends_with("20"), "{out}");
+        assert_eq!(run_briefly(&c, &t, "return leo.refs('twice', 100).length").unwrap(), "25");
+    }
+
+    #[test]
+    fn stopping_a_turn_ends_its_running_script() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let worker = worker_of(&c, &lead, &[]);
+        let waiting = format!("try {{ leo.wait('{worker}', 600) }} catch (e) {{}} try {{ leo.delegate({{task: T, pack: false}}) }} catch (e) {{}} while (true) {{}}");
+        for code in ["while (true) {}", waiting.as_str()] {
+            c.update(|st| {
+                st.thread_mut(&lead).unwrap().status = Status::Running;
+                st.thread_mut(&worker).unwrap().status = Status::Running;
+            });
+            let threads = c.lock().threads.len();
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(200));
+                    c.stop_only(&lead);
+                });
+                let code = format!("const T = '{TASK}';\n{code}");
+                run_with(&c, &lead, &code, Duration::from_secs(40), |_, _, _| {}).unwrap_err();
+            });
+            assert!(started.elapsed() < Duration::from_secs(8), "{code}: {:?}", started.elapsed());
+            assert_eq!(c.lock().threads.len(), threads, "a stopped turn starts no worker");
+        }
+    }
+
+    #[test]
+    fn a_setup_failure_teaches_routing_nothing() {
+        let (c, _dir) = core();
+        c.update(|st| st.settings.task_routing = true);
+        let lead = parent(&c, 0);
+        let project = c.lock().thread(&lead).unwrap().project.clone();
+        for why in [
+            "`codex` was not found on your PATH. Install it and sign in, then send again",
+            "codex is not installed",
+            "Claude is signed out. Sign in from Settings, then send again: 401",
+            "unexpected status 401 Unauthorized",
+        ] {
+            let code = format!("return leo.delegate({{task: '{TASK}', provider: 'claude', pack: false}})");
+            let id = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
+            let turn = c.lock().thread(&id).unwrap().turn;
+            c.end_turn(&id, turn, crate::core::TurnEnd::Failed(why.into()));
+            assert_eq!(c.lock().thread(&id).unwrap().status, Status::Failed, "{why}");
+            assert!(prior_workers(&c.lock(), &lead).is_empty(), "{why}");
+            assert!(c.memory.advise_tier(&c.store, &project, TASK, "small").is_none(), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_provider_at_its_usage_limit_is_not_chosen_for_new_workers() {
+        use Provider::{Claude, Codex};
+        let (c, _dir) = core();
+        c.update(|st| st.settings.task_routing = true);
+        let later = crate::core::unix_now() + 3600;
+        let full = |resets_at| Some(Limits { used_percent: 100.0, window_mins: Some(300), resets_at: Some(resets_at) });
+        let routed = |tier: &str, asked| worker_route(&c, tier, asked, false).map(|(p, _, _, note)| (p, note)).unwrap();
+        c.update(|st| st.codex_limits = full(later));
+        assert_eq!(routed("small", None), (Claude, None));
+        assert_eq!(routed("small", Some(Codex)), (Claude, Some("codex is at its usage limit. Routed this worker to claude.".into())));
+        c.update(|st| st.codex_limits = full(later - 7200));
+        assert_eq!(routed("small", None), (Codex, None), "the window has reset");
+        c.update(|st| st.claude_limits = vec![("seven_day_opus".into(), 100.0, Some(later))]);
+        assert_eq!(routed("large", None), (Claude, None), "one model's window is not the plan");
+        c.update(|st| st.claude_limits = vec![("five_hour".into(), 100.0, Some(later))]);
+        assert_eq!(routed("large", None), (Codex, None));
+        c.update(|st| st.codex_limits = full(later));
+        assert_eq!(routed("small", None), (Codex, None), "with every provider spent the usual pick stands");
+    }
+
+    #[test]
+    fn an_unverified_codex_model_gives_way_to_the_leads_model_for_the_tier() {
+        let (c, _dir) = core();
+        c.update(|st| st.settings.task_routing = true);
+        let lead = parent(&c, 0);
+        c.edit(&lead, |t| t.model = "claude-opus-5-6".into());
+        for (tier, model, effort) in [("small", "claude-haiku-5-5", "medium"), ("large", "claude-opus-5-6", "high")] {
+            let code = format!("return leo.delegate({{task: '{TASK}', tier: '{tier}', pack: false}})");
+            let id = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
+            let st = c.lock();
+            let w = st.thread(&id).unwrap();
+            assert_eq!((w.provider, w.model.as_str(), w.effort.as_deref()), (Provider::Claude, model, Some(effort)), "{tier}");
+        }
     }
 
     #[test]

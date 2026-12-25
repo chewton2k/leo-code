@@ -313,7 +313,7 @@ impl Core {
                 let tier = t.tier.clone().unwrap_or_default();
                 let (ok, failure) = match &end {
                     TurnEnd::Completed(_) => (true, String::new()),
-                    TurnEnd::Failed(why) | TurnEnd::SendFailed(why) if !transient(why, None) && !usage_spent(why) => (false, why.clone()),
+                    TurnEnd::Failed(why) | TurnEnd::SendFailed(why) if !transient(why, None) && !setup_failure(why) => (false, why.clone()),
                     _ => return None,
                 };
                 Some((
