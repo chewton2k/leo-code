@@ -639,6 +639,13 @@ fn project_icon_png(core: &Core, remote: &Remote, project_id: &str) -> Result<Ve
     found.as_deref().cloned().ok_or(404)
 }
 
+pub(crate) fn phone_sky(saved: &str) -> &'static str {
+    match crate::ui::sky_scene(saved) {
+        scene @ ("constellation" | "galaxy" | "moonrise") => scene,
+        _ => "constellation",
+    }
+}
+
 fn sky_png(remote: &Remote, scene: &str, query: &str) -> Result<Vec<u8>, u16> {
     let scene = match scene {
         "constellation" => "constellation",
@@ -1004,7 +1011,7 @@ fn listing(state: &State) -> Value {
         "provider": state.settings.provider().name(),
         "defaultModel": state.settings.model,
         "defaultEffort": state.settings.effort,
-        "background": crate::ui::sky_scene(&state.settings.background),
+        "background": phone_sky(&state.settings.background),
         "theme": state.settings.theme,
         "reduceMotion": state.settings.reduce_motion,
     })
@@ -1121,7 +1128,7 @@ fn transcript(core: &Core, remote: &Remote, id: &str, since: Option<&str>) -> Op
                 "thread": opened(&state, t),
                 "rev": since,
                 "items": null,
-                "background": crate::ui::sky_scene(&state.settings.background),
+                "background": phone_sky(&state.settings.background),
             }));
         }
     }
@@ -1132,7 +1139,7 @@ fn transcript(core: &Core, remote: &Remote, id: &str, since: Option<&str>) -> Op
         (
             opened(&state, t),
             t.provider,
-            crate::ui::sky_scene(&state.settings.background),
+            phone_sky(&state.settings.background),
             revision(t),
             recent(&t.items),
         )
@@ -2023,6 +2030,11 @@ mod tests {
         r.core.update(|st| st.settings.background = "galaxy".into());
         assert_eq!(r.get("/api/threads").1["background"], "galaxy");
         assert_eq!(r.read()["background"], "galaxy");
+        for desktop_only in ["bamboo", "temple", "none"] {
+            r.core.update(|st| st.settings.background = desktop_only.into());
+            assert_eq!(r.get("/api/threads").1["background"], "constellation");
+            assert_eq!(r.read()["background"], "constellation");
+        }
 
         r.core.set_project_archived(&project, true);
         assert_eq!(r.request("GET", &format!("/api/projects/{project}/icon"), &r.token, "").0, 404);

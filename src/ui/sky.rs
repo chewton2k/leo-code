@@ -1,7 +1,16 @@
 use crate::theme::p;
 use eframe::egui::{self, Color32, ColorImage, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 
-pub(super) const SCENES: [(&str, &str); 3] = [("constellation", "Constellation"), ("galaxy", "Galaxy"), ("moonrise", "Moonrise")];
+pub(super) const SCENES: [(&str, &str); 6] = [
+    ("constellation", "Constellation"),
+    ("galaxy", "Galaxy"),
+    ("moonrise", "Moonrise"),
+    ("bamboo", "Bamboo forest"),
+    ("temple", "Temple"),
+    ("none", "None"),
+];
+
+pub(super) const STRENGTHS: [(&str, &str); 3] = [("subtle", "Subtle"), ("normal", "Normal"), ("bright", "Bright")];
 
 const CELL: f32 = 2.0;
 const SCALE: f64 = 1.5;
@@ -12,20 +21,47 @@ pub(crate) fn scene(saved: &str) -> &'static str {
     SCENES.iter().find(|(id, _)| *id == saved).unwrap_or(&SCENES[0]).0
 }
 
-pub(super) fn paint(ui: &mut Ui, rect: Rect, scene: &str, veil: Option<(f32, f32)>) {
+pub(crate) fn strength(saved: &str) -> &'static str {
+    STRENGTHS.iter().find(|(id, _)| *id == saved).unwrap_or(&STRENGTHS[1]).0
+}
+
+fn strength_scale(saved: &str) -> f32 {
+    match strength(saved) {
+        "subtle" => 0.55,
+        "bright" => 1.65,
+        _ => 1.0,
+    }
+}
+
+fn apply_strength(mut image: ColorImage, scale: f32) -> ColorImage {
+    if (scale - 1.0).abs() > f32::EPSILON {
+        for pixel in &mut image.pixels {
+            let a = (f32::from(pixel.a()) * scale).round().clamp(0.0, 255.0) as u8;
+            *pixel = Color32::from_white_alpha(a);
+        }
+    }
+    image
+}
+
+pub(super) fn paint(ui: &mut Ui, rect: Rect, scene: &str, saved_strength: &str, veil: Option<(f32, f32)>) {
     if rect.width() < 1.0 || rect.height() < 1.0 {
         return;
     }
     let scene = self::scene(scene);
+    if scene == "none" {
+        return;
+    }
+    let saved_strength = self::strength(saved_strength);
     let cells = |length: f32| (length / CELL / STEP as f32).ceil() as usize * STEP;
     let size = [cells(rect.width()), cells(rect.height())];
     let id = egui::Id::new("sky");
-    let cached = ui.data(|d| d.get_temp::<(String, [usize; 2], TextureHandle)>(id));
+    let cached = ui.data(|d| d.get_temp::<(String, String, [usize; 2], TextureHandle)>(id));
     let texture = match cached {
-        Some((name, at, texture)) if name == scene && at == size => texture,
+        Some((name, level, at, texture)) if name == scene && level == saved_strength && at == size => texture,
         _ => {
-            let texture = ui.ctx().load_texture("sky", render(scene, size), TextureOptions::NEAREST);
-            ui.data_mut(|d| d.insert_temp(id, (scene.to_string(), size, texture.clone())));
+            let image = apply_strength(render(scene, size), strength_scale(saved_strength));
+            let texture = ui.ctx().load_texture("sky", image, TextureOptions::NEAREST);
+            ui.data_mut(|d| d.insert_temp(id, (scene.to_string(), saved_strength.to_string(), size, texture.clone())));
             texture
         }
     };
@@ -40,6 +76,32 @@ pub(super) fn paint(ui: &mut Ui, rect: Rect, scene: &str, veil: Option<(f32, f32
 
 pub(super) fn thumbnail(ui: &mut Ui, rect: Rect, scene: &str) {
     ui.painter().rect_filled(rect, 8, p().page);
+    if scene == "none" {
+        let stroke = egui::Stroke::new(1.0, p().line);
+        let dash = 5.0;
+        let gap = 4.0;
+        let inset = rect.shrink(6.0);
+        let painter = ui.painter();
+        let draw_dashed = |a: egui::Pos2, b: egui::Pos2| {
+            let dir = b - a;
+            let len = dir.length();
+            if len <= 0.0 {
+                return;
+            }
+            let unit = dir / len;
+            let mut t = 0.0;
+            while t < len {
+                let end = (t + dash).min(len);
+                painter.line_segment([a + unit * t, a + unit * end], stroke);
+                t += dash + gap;
+            }
+        };
+        draw_dashed(inset.left_top(), inset.right_top());
+        draw_dashed(inset.right_top(), inset.right_bottom());
+        draw_dashed(inset.right_bottom(), inset.left_bottom());
+        draw_dashed(inset.left_bottom(), inset.left_top());
+        return;
+    }
     let id = egui::Id::new(("sky-thumbnail", scene));
     let texture = ui.data(|d| d.get_temp::<TextureHandle>(id)).unwrap_or_else(|| {
         let texture = ui.ctx().load_texture("sky-thumbnail", render(scene, [224, 128]), TextureOptions::LINEAR);
@@ -157,6 +219,9 @@ pub(crate) fn render(scene: &str, [width, height]: [usize; 2]) -> ColorImage {
     match scene {
         "galaxy" => galaxy(&mut canvas, w, h),
         "moonrise" => moonrise(&mut canvas, w, h),
+        "bamboo" => bamboo(&mut canvas, w, h),
+        "temple" => temple(&mut canvas, w, h),
+        "none" => {}
         _ => constellation(&mut canvas, w, h),
     }
     let pixels = canvas.alpha.iter().map(|&a| Color32::from_white_alpha(a)).collect();
@@ -236,18 +301,228 @@ fn moonrise(canvas: &mut Canvas, w: f64, h: f64) {
     canvas.stars(w, horizon - 4.0, 2, |x, y| (x - cx).hypot(y - cy) > radius + 6.0);
 }
 
+fn bamboo(canvas: &mut Canvas, w: f64, h: f64) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    canvas.dither(|x, y| ((fbm(x / 22.0, y / 9.0) - 0.3) * 1.3).clamp(0.0, 1.0) * ((y - h * 0.78) / (h * 0.22)).clamp(0.0, 1.0) * 0.5);
+    const STALKS: [(f64, f64, f64, f64); 8] = [
+        (0.035, 3.6, 0.5, 0.0),
+        (0.09, 1.8, 0.26, 0.03),
+        (0.15, 2.8, 0.4, -0.02),
+        (0.23, 1.2, 0.18, 0.015),
+        (0.77, 1.2, 0.18, -0.015),
+        (0.84, 3.2, 0.46, 0.025),
+        (0.90, 1.8, 0.26, -0.025),
+        (0.965, 4.0, 0.54, 0.0),
+    ];
+    let step = 1.0 / SCALE;
+    let blade = |canvas: &mut Canvas, x: f64, y: f64, dx: f64, dy: f64, len: f64, ink: f64| {
+        let m = dx.hypot(dy);
+        if m <= 0.0 {
+            return;
+        }
+        let mut t = 0.0;
+        while t < len {
+            let f = t / len;
+            let half = (std::f64::consts::PI * (f * 0.92 + 0.05).min(1.0)).sin().powf(1.4) * 1.05;
+            let px = x + dx / m * t;
+            let py = y + dy / m * t + f * f * len * 0.22;
+            let mut d = -half;
+            while d <= half {
+                canvas.dot(px - dy / m * d, py + dx / m * d, ink * if d < 0.0 { 1.15 } else { 0.8 });
+                d += 0.5;
+            }
+            t += 0.45;
+        }
+    };
+    const LEAVES: [(f64, f64); 4] = [(1.0, 0.15), (0.85, 0.75), (0.35, 1.0), (1.0, -0.3)];
+    for (n, (px, wide, ink, lean)) in STALKS.iter().enumerate() {
+        let ni = n as i64;
+        let base = w * px;
+        let joint = 19.0 + hash(ni, 3) * 9.0;
+        let top = h * (0.01 + hash(ni, 7) * 0.14);
+        let at = |y: f64| base + lean * (h - y);
+        let mut y = top;
+        while y < h {
+            let gap = ((h - y) + hash(ni, 1) * joint) % joint;
+            if gap >= 0.9 {
+                let node = gap < 1.9;
+                let half = wide / 2.0 + if node { 0.5 } else { 0.0 };
+                let mut d = -half;
+                while d <= half {
+                    let shade = if node {
+                        ink + 0.22
+                    } else if d < -half * 0.3 {
+                        ink * 1.15
+                    } else if d > half * 0.4 {
+                        ink * 0.6
+                    } else {
+                        ink * 0.9
+                    };
+                    canvas.dot(at(y) + d, y, shade);
+                    d += step;
+                }
+            }
+            y += step;
+        }
+        let mut y = top + joint * 0.3;
+        let mut k = 0i64;
+        while y < h * 0.55 {
+            let side = if (k + ni) % 2 != 0 { 1.0 } else { -1.0 };
+            let sx = at(y);
+            let reach = 5.0 + hash(ni, k) * 5.0;
+            let tx = sx + side * reach;
+            let ty = y - reach * 0.45;
+            let mut t = 0.0;
+            while t <= 1.0 {
+                canvas.dot(sx + (tx - sx) * t, y + (ty - y) * t, ink * 0.9);
+                t += 0.06;
+            }
+            let count = 3 + usize::from(hash(k, ni) > 0.5);
+            for (i, &(dx, dy)) in LEAVES.iter().take(count).enumerate() {
+                blade(canvas, tx, ty, side * dx, dy, 8.0 + hash(ni + i as i64, k) * 7.0, ink * 1.05);
+            }
+            y += joint * 0.85;
+            k += 1;
+        }
+    }
+    canvas.stars(w, h * 0.9, 11, |x, _| x > w * 0.3 && x < w * 0.7);
+}
+
+fn temple(canvas: &mut Canvas, w: f64, h: f64) {
+    let ground = h * 0.86;
+    let cx = w * 0.8;
+    let unit = (w * 0.0042).min(h * 0.0058);
+    if unit <= 0.0 {
+        return;
+    }
+    let step = 1.0 / SCALE;
+    let ridge = |x: f64, base: f64, amp: f64, seed: f64| base - fbm(x / 34.0 + seed, seed) * amp;
+    canvas.dither(|x, y| {
+        let far = ridge(x, h * 0.82, h * 0.3, 3.0);
+        let near = ridge(x, h * 0.93, h * 0.16, 9.0);
+        if y > near {
+            0.2 + 0.12 * ((y - near) / 20.0).clamp(0.0, 1.0)
+        } else if y > far {
+            0.12
+        } else {
+            0.0
+        }
+    });
+    let mut x = 0.0;
+    while x < w {
+        canvas.dot(x, ridge(x, h * 0.82, h * 0.3, 3.0), 0.3);
+        canvas.dot(x, ridge(x, h * 0.93, h * 0.16, 9.0), 0.42);
+        x += step;
+    }
+    let draw_box = |canvas: &mut Canvas, x0: f64, y0: f64, x1: f64, y1: f64, v: f64| {
+        let mut y = y0;
+        while y < y1 {
+            let mut x = x0;
+            while x < x1 {
+                canvas.dot(x, y, v);
+                x += step;
+            }
+            y += step;
+        }
+    };
+    let roof = |canvas: &mut Canvas, y: f64, half: f64, rise: f64| {
+        if half <= 0.0 {
+            return;
+        }
+        let mut x = -half;
+        while x <= half {
+            let t = x.abs() / half;
+            let lip = y - t.powi(4) * rise * 0.8;
+            let topy = y - rise * (1.0 - t.powf(0.55)) - t.powi(4) * rise * 0.8;
+            let mut q = topy;
+            while q <= lip {
+                canvas.dot(cx + x, q, 0.5);
+                q += step;
+            }
+            canvas.dot(cx + x, lip, 0.95);
+            canvas.dot(cx + x, topy, 0.75);
+            x += step;
+        }
+    };
+    let mut y = ground;
+    draw_box(canvas, cx - 30.0 * unit, y - 5.0 * unit, cx + 30.0 * unit, y, 0.42);
+    y -= 5.0 * unit;
+    for (i, (half, eave, tall)) in [(19.0, 34.0, 19.0), (15.0, 28.0, 15.0), (12.0, 23.0, 13.0), (9.0, 18.0, 11.0)].into_iter().enumerate() {
+        draw_box(canvas, cx - half * unit, y - tall * unit, cx + half * unit, y, 0.3);
+        for s in [-0.55, 0.0, 0.55] {
+            let ink = if i == 0 && s == 0.0 { 1.0 } else { 0.82 };
+            draw_box(canvas, cx + s * half * unit - 1.3 * unit, y - tall * unit * 0.62, cx + s * half * unit + 1.3 * unit, y - tall * unit * 0.2, ink);
+        }
+        y -= tall * unit;
+        roof(canvas, y, eave * unit, 8.0 * unit);
+        y -= 7.0 * unit;
+    }
+    draw_box(canvas, cx - 0.6, y - 20.0 * unit, cx + 0.6, y, 0.85);
+    for k in 0..4 {
+        let kf = k as f64;
+        draw_box(canvas, cx - (4.0 - kf) * unit, y - (4.0 + kf * 4.0) * unit, cx + (4.0 - kf) * unit, y - (3.0 + kf * 4.0) * unit, 0.8);
+    }
+    let gx = w * 0.17;
+    let g = unit * 1.15;
+    draw_box(canvas, gx - 13.0 * g, ground - 30.0 * g, gx - 10.0 * g, ground, 0.55);
+    draw_box(canvas, gx + 10.0 * g, ground - 30.0 * g, gx + 13.0 * g, ground, 0.55);
+    draw_box(canvas, gx - 16.0 * g, ground - 24.0 * g, gx + 16.0 * g, ground - 21.5 * g, 0.55);
+    let mut x = -20.0 * g;
+    while x <= 20.0 * g {
+        let lift = (x.abs() / (20.0 * g)).powi(3) * 4.0 * g;
+        let mut q = 0.0;
+        while q < 3.0 * g {
+            canvas.dot(gx + x, ground - 33.0 * g - lift + q, if q < 1.0 { 0.95 } else { 0.55 });
+            q += step;
+        }
+        x += step;
+    }
+    let mx = w * 0.55;
+    let my = h * 0.22;
+    let radius = (w * 0.045).min(h * 0.075);
+    canvas.dither(|x, y| {
+        let d = (x - mx).hypot(y - my);
+        if d < radius {
+            (0.95 - (x - mx + radius * 0.4).hypot(y - my + radius * 0.4) / (radius * 4.0)).clamp(0.0, 1.0)
+        } else if d < radius * 3.0 {
+            0.3 * (-(d - radius) / 6.0).exp()
+        } else {
+            0.0
+        }
+    });
+    canvas.stars(w, h * 0.6, 5, |x, y| (x - mx).hypot(y - my) > radius + 5.0 && (x - cx).abs() > 36.0 * unit);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn every_sky_draws_something_distinct_and_leaves_most_of_the_page_clear() {
-        let skies: Vec<ColorImage> = SCENES.iter().map(|(id, _)| render(id, [320, 256])).collect();
-        for sky in &skies {
-            let lit = sky.pixels.iter().filter(|c| c.a() > 0).count();
-            assert!(lit > 300 && lit < sky.pixels.len() / 2, "{lit} lit cells");
+        let drawn: Vec<&str> = SCENES.iter().map(|(id, _)| *id).filter(|id| *id != "none").collect();
+        for size in [[320, 256], [160, 400], [640, 160], [160, 640]] {
+            let skies: Vec<ColorImage> = drawn.iter().map(|id| render(id, size)).collect();
+            for (id, sky) in drawn.iter().zip(&skies) {
+                let lit = sky.pixels.iter().filter(|c| c.a() > 0).count();
+                assert!(lit > 100 && lit < sky.pixels.len() / 2, "{id} at {size:?}: {lit}/{} lit cells", sky.pixels.len());
+            }
+            for i in 0..skies.len() {
+                for j in i + 1..skies.len() {
+                    assert!(skies[i] != skies[j], "{} matched {} at {size:?}", drawn[i], drawn[j]);
+                }
+            }
         }
-        assert!(skies[0] != skies[1] && skies[1] != skies[2] && skies[0] != skies[2]);
-        assert_eq!([scene("none"), scene("aurora"), scene("galaxy")], ["constellation", "constellation", "galaxy"]);
+        assert!(render("none", [320, 256]).pixels.iter().all(|c| c.a() == 0));
+        assert_eq!([scene("none"), scene("bamboo"), scene("temple"), scene("aurora"), scene("galaxy")], ["none", "bamboo", "temple", "constellation", "galaxy"]);
+        assert_eq!([strength("subtle"), strength("normal"), strength("bright"), strength("loud")], ["subtle", "normal", "bright", "normal"]);
+        let base = render("constellation", [160, 128]);
+        let sum = |img: &ColorImage| img.pixels.iter().map(|c| u64::from(c.a())).sum::<u64>();
+        let subtle = apply_strength(base.clone(), strength_scale("subtle"));
+        let normal = apply_strength(base.clone(), strength_scale("normal"));
+        let bright = apply_strength(base.clone(), strength_scale("bright"));
+        assert_eq!(normal, base);
+        assert!(sum(&subtle) < sum(&normal) && sum(&normal) < sum(&bright));
     }
 }

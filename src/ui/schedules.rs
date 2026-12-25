@@ -84,7 +84,7 @@ fn tm(at: i64) -> libc::tm {
 }
 
 fn time_of_day(hour: i32, min: i32) -> String {
-    format!("{}:{min:02} {}", if hour % 12 == 0 { 12 } else { hour % 12 }, if hour < 12 { "am" } else { "pm" })
+    crate::theme::format_time(hour, min, false)
 }
 
 fn date(at: i64) -> String {
@@ -656,7 +656,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for day in (0..7).map(|i| (i + 1) % 7) {
                     let on = form.days & (1 << day) != 0;
-                    let button = Button::new(RichText::new(DAY_NAMES[day]).color(if on { p().page } else { p().muted }))
+                    let button = Button::new(RichText::new(DAY_NAMES[day]).color(if on { p().on_accent } else { p().muted }))
                         .fill(if on { p().accent } else { p().tint })
                         .corner_radius(CornerRadius::same(8))
                         .min_size(egui::vec2(48.0, 30.0));

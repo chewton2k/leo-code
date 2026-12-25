@@ -3464,7 +3464,7 @@ pub(crate) fn clock(at: i64) -> String {
 fn reset_label(at: i64) -> String {
     let tm = local_tm(at);
     let day = if at - unix_now() > 43_200 { ["Sun ", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat "][tm.tm_wday as usize % 7] } else { "" };
-    format!("{day}{}:{:02} {}", (tm.tm_hour + 11) % 12 + 1, tm.tm_min, if tm.tm_hour < 12 { "AM" } else { "PM" })
+    format!("{day}{}", crate::theme::format_time(tm.tm_hour, tm.tm_min, true))
 }
 
 fn local_tm(at: i64) -> libc::tm {

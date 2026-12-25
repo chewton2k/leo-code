@@ -203,7 +203,7 @@ pub(super) fn clock(secs: i64) -> String {
     } else {
         String::new()
     };
-    format!("{day}{}:{:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, tm.tm_min, if h < 12 { "am" } else { "pm" })
+    format!("{day}{}", crate::theme::format_time(h, tm.tm_min, false))
 }
 
 pub(super) const REVIEW_PROMPT: &str = "Review the uncommitted changes in this repository (run `git diff HEAD` and `git status`). List concrete bugs, risky changes and missing tests, most severe first, with file:line. Do not edit files.";
@@ -279,54 +279,113 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
 }
 
 pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: Option<&str>) -> bool {
-    let compact = tooltip.is_some();
-    let height = if compact { ui.spacing().interact_size.y } else { 32.0 };
-    let padding = if compact { 16.0 } else { 24.0 };
-    let galleys: Vec<_> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted)).collect();
-    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + padding).collect();
-    let total = widths.iter().sum::<f32>() + 6.0;
-    if total > ui.available_width() {
-        let mut changed = false;
-        egui::ComboBox::from_id_salt(ui.next_auto_id())
-            .selected_text(options.iter().find(|(v, _)| v == value).map_or("Choose", |(_, label)| *label))
-            .show_ui(ui, |ui| {
-                for (v, label) in options {
-                    changed |= ui.selectable_value(value, v.clone(), *label).changed();
-                }
-            });
-        return changed;
+    if options.is_empty() {
+        return false;
     }
-    let (track, resp) = ui.allocate_exact_size(egui::vec2(total, height), Sense::hover());
+    let compact = tooltip.is_some();
+    let pad_x = if compact { 16.0 } else { 20.0 };
+    let base_h = if compact { ui.spacing().interact_size.y } else { 32.0 };
+    let font = medium(13.0);
+    let label_widths: Vec<f32> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap((*l).to_string(), font.clone(), p().muted).size().x).collect();
+    let available = ui.available_width().max(1.0);
+    if compact {
+        let widths: Vec<f32> = label_widths.iter().map(|w| w + pad_x).collect();
+        let total = widths.iter().sum::<f32>() + 6.0;
+        if total <= available {
+            let (track, resp) = ui.allocate_exact_size(egui::vec2(total, base_h), Sense::hover());
+            if let Some(tooltip) = tooltip {
+                resp.clone().on_hover_text(tooltip).on_disabled_hover_text(tooltip);
+            }
+            ui.painter().rect_filled(track, 10, p().tint);
+            let mut changed = false;
+            let mut x = track.left() + 3.0;
+            let mut segs = Vec::with_capacity(options.len());
+            let mut hits = Vec::with_capacity(options.len());
+            for (i, w) in widths.iter().enumerate() {
+                segs.push(egui::Rect::from_min_size(egui::pos2(x, track.top() + 3.0), egui::vec2(*w, base_h - 6.0)));
+                x += w;
+                hits.push(ui.interact(segs[i].with_min_y(track.top()).with_max_y(track.bottom()), resp.id.with(i), Sense::click()));
+                if hits[i].clicked() && *value != options[i].0 {
+                    *value = options[i].0.clone();
+                    changed = true;
+                }
+            }
+            if let Some(sel) = options.iter().position(|(v, _)| *v == *value) {
+                let (mut px, mut pw) = (segs[sel].left(), widths[sel]);
+                let duration = ui.style().animation_time;
+                if duration > 0.0 {
+                    px = ui.ctx().animate_value_with_time(resp.id, px, duration);
+                    pw = ui.ctx().animate_value_with_time(resp.id.with("w"), pw, duration);
+                }
+                ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, base_h - 6.0)), 8, p().pill);
+            }
+            for (i, (v, label)) in options.iter().enumerate() {
+                hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, *label));
+                let color = if *v == *value || hits[i].hovered() { p().text } else { p().muted };
+                ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, font.clone(), color);
+                if hits[i].has_focus() {
+                    ui.painter().rect_stroke(segs[i], 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                }
+            }
+            return changed;
+        }
+    }
+    let inner_w = (available - 6.0).max(1.0);
+    let min_seg = label_widths.iter().copied().fold(0.0_f32, f32::max) + pad_x;
+    let cols = (1..=options.len()).rev().find(|&c| c as f32 * min_seg <= inner_w).unwrap_or(1);
+    let rows = options.len().div_ceil(cols);
+    let seg_w = inner_w / cols as f32;
+    let wrap_w = (seg_w - 8.0).max(1.0);
+    let galleys: Vec<_> = options
+        .iter()
+        .map(|(_, l)| {
+            let mut job = egui::text::LayoutJob::simple((*l).to_string(), font.clone(), p().muted, wrap_w);
+            job.halign = Align::Center;
+            ui.fonts_mut(|f| f.layout_job(job))
+        })
+        .collect();
+    let max_text_h = galleys.iter().map(|g| g.size().y).fold(0.0_f32, f32::max);
+    let seg_h = (base_h - 6.0).max(max_text_h + 10.0);
+    let row_gap = 2.0;
+    let track_h = rows as f32 * seg_h + (rows.saturating_sub(1)) as f32 * row_gap + 6.0;
+    let (track, resp) = ui.allocate_exact_size(egui::vec2(available, track_h), Sense::hover());
     if let Some(tooltip) = tooltip {
         resp.clone().on_hover_text(tooltip).on_disabled_hover_text(tooltip);
     }
     ui.painter().rect_filled(track, 10, p().tint);
     let mut changed = false;
-    let mut x = track.left() + 3.0;
-    let mut segs = vec![];
-    let mut hits = vec![];
-    for (i, w) in widths.iter().enumerate() {
-        segs.push(egui::Rect::from_min_size(egui::pos2(x, track.top() + 3.0), egui::vec2(*w, height - 6.0)));
-        x += w;
-        hits.push(ui.interact(segs[i].with_min_y(track.top()).with_max_y(track.bottom()), resp.id.with(i), Sense::click()));
-        if hits[i].clicked() && *value != options[i].0 {
-            *value = options[i].0.clone();
+    let mut segs = Vec::with_capacity(options.len());
+    let mut hits = Vec::with_capacity(options.len());
+    for (i, (opt, _)) in options.iter().enumerate() {
+        let row = i / cols;
+        let col = i % cols;
+        let x = track.left() + 3.0 + col as f32 * seg_w;
+        let y = track.top() + 3.0 + row as f32 * (seg_h + row_gap);
+        let seg = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(seg_w, seg_h));
+        segs.push(seg);
+        let hit = ui.interact(seg, resp.id.with(i), Sense::click());
+        if hit.clicked() && value != opt {
+            *value = opt.clone();
             changed = true;
         }
+        hits.push(hit);
     }
     if let Some(sel) = options.iter().position(|(v, _)| *v == *value) {
-        let (mut px, mut pw) = (segs[sel].left(), widths[sel]);
-        let duration = ui.style().animation_time;
-        if duration > 0.0 {
-            px = ui.ctx().animate_value_with_time(resp.id, px, duration);
-            pw = ui.ctx().animate_value_with_time(resp.id.with("w"), pw, duration);
-        }
-        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, height - 6.0)), 8, p().raised);
+        let pill = if rows == 1 && ui.style().animation_time > 0.0 {
+            let duration = ui.style().animation_time;
+            let px = ui.ctx().animate_value_with_time(resp.id, segs[sel].left(), duration);
+            let pw = ui.ctx().animate_value_with_time(resp.id.with("w"), segs[sel].width(), duration);
+            egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, segs[sel].height()))
+        } else {
+            segs[sel]
+        };
+        ui.painter().rect_filled(pill, 8, p().pill);
     }
     for (i, (v, label)) in options.iter().enumerate() {
         hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, *label));
         let color = if *v == *value || hits[i].hovered() { p().text } else { p().muted };
-        ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
+        let pos = egui::pos2(segs[i].center().x, segs[i].center().y - galleys[i].size().y / 2.0);
+        ui.painter().galley(pos, galleys[i].clone(), color);
         if hits[i].has_focus() {
             ui.painter().rect_stroke(segs[i], 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
         }
@@ -446,7 +505,7 @@ fn span(free: egui::Rangef, covered: f32, max: f32) -> (f32, f32) {
 
 /// A 4px meter: hairline track, muted fill, the bad colour from 90%.
 pub(super) fn usage_bar(ui: &Ui, rect: egui::Rect, percent: f64) {
-    meter(ui, rect, percent, usage_color(percent, p().muted));
+    meter(ui, rect, percent, usage_color(percent, p().accent));
 }
 
 pub(super) fn usage_color(percent: f64, normal: Color32) -> Color32 {
@@ -465,7 +524,7 @@ pub(super) fn area_menu(ui: &mut Ui, id: egui::Id, area: egui::Rect, contents: i
 pub(super) const LOW_PLAN_PERCENT: f64 = 10.0;
 
 pub(super) fn plan_bar(ui: &Ui, rect: egui::Rect, remaining: f64) {
-    meter(ui, rect, remaining, if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().muted });
+    meter(ui, rect, remaining, if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().accent });
 }
 
 fn meter(ui: &Ui, rect: egui::Rect, percent: f64, color: Color32) {
@@ -566,7 +625,7 @@ pub(super) fn search_bar(ui: &mut Ui, search_id: egui::Id, query: &mut String, h
 }
 
 pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(p().page))
+    egui::Button::new(RichText::new(text.to_string()).color(p().on_accent))
         .fill(p().accent)
         .corner_radius(CornerRadius::same(8))
         .min_size(egui::vec2(0.0, 28.0))
@@ -600,7 +659,7 @@ fn toggle(ui: &mut Ui, icon: egui::Atom<'static>, text: &str, badge: egui::Widge
 }
 
 pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, enabled: bool) -> egui::Response {
-    let button = egui::Button::new(ico(glyph).color(if primary { p().page } else { p().muted }));
+    let button = egui::Button::new(ico(glyph).color(if primary { p().on_accent } else { p().muted }));
     let button = if primary { button.fill(p().accent) } else { button };
     let response = ui.add_enabled(enabled, button.corner_radius(CornerRadius::same(8)).min_size(egui::vec2(28.0, 28.0)));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
@@ -623,26 +682,28 @@ mod tests {
     }
 
     #[test]
-    fn wide_choices_do_not_cover_the_setting_description() {
+    fn wide_choices_span_full_width_and_wrap_when_narrow() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
-        for width in [340.0, 540.0, 760.0] {
+        for width in [160.0, 340.0, 540.0, 760.0] {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 500.0))),
                 ..Default::default()
             };
-            let mut label = egui::Rect::NOTHING;
             let mut control = egui::Rect::NOTHING;
             let _ = ctx.run_ui(input, |ui| {
-                setting(ui, true, |ui| {
-                    label = ui.add(egui::Label::new("A long settings description with enough text to wrap across multiple lines. ".repeat(2)).wrap()).rect;
-                }, |ui| {
-                    control = ui.scope(|ui| {
+                control = ui
+                    .scope(|ui| {
                         choice(ui, &mut 1, &[(0, "Automatic"), (1, "Medium"), (2, "High"), (3, "Extra high"), (4, "Maximum")]);
-                    }).response.rect;
-                });
+                    })
+                    .response
+                    .rect;
             });
-            assert!(control.is_positive() && !label.intersects(control) && control.right() <= width + 1.0, "{width} {label:?} {control:?}");
+            assert!(control.is_positive() && (control.width() - width).abs() <= 1.0, "{width} {control:?}");
+            assert!(control.right() <= width + 1.0, "{width} {control:?}");
+            if width <= 200.0 {
+                assert!(control.height() > 32.0, "expected wrapping at {width}: {control:?}");
+            }
         }
     }
 

@@ -136,7 +136,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.add(text("Approvals, all threads", p().muted));
                 let mut autonomous = settings.autonomous;
-                let area = ui.scope(|ui| choice(ui, &mut autonomous, &[(false, "Ask first"), (true, "Run freely")]));
+                let area = ui.scope(|ui| segmented(ui, &mut autonomous, &[(false, "Ask first"), (true, "Run freely")], Some("Approvals for all threads")));
                 self.hot.insert("picker-approvals", area.response.rect);
                 if area.inner {
                     self.change_settings(|s| s.autonomous = autonomous);

@@ -442,14 +442,16 @@ impl App {
                     );
                 }
                 ui.data_mut(|data| data.insert_temp(filter_id, filter));
-                {
+                let (show_usage, compact_sidebar) = {
                     let st = self.core.lock();
                     self.row_fields = (st.settings.row_status, st.settings.row_plan, st.settings.row_branch);
-                }
+                    (st.settings.sidebar_usage, st.settings.compact_sidebar)
+                };
+                self.compact_sidebar = compact_sidebar;
                 let collapsed_id = egui::Id::new(COLLAPSED);
                 let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
                 let signed_in = self.signed_in();
-                let limits: Vec<_> = {
+                let limits: Vec<_> = if show_usage {
                     let st = self.core.lock();
                     Provider::ALL.into_iter().zip(signed_in).filter(|(pr, _)| st.settings.prefs(*pr).enabled).flat_map(|(pr, signed_in)| {
                         let mut rows: Vec<_> = plan_limits(&st, pr).into_iter().map(|l| (pr, Some(l))).collect();
@@ -458,6 +460,8 @@ impl App {
                         }
                         rows
                     }).collect()
+                } else {
+                    Vec::new()
                 };
                 let footer = limits.len() as f32 * 24.0 + if limits.is_empty() { 0.0 } else { 4.0 } + 52.0;
                 egui::ScrollArea::vertical().id_salt("projects").max_height((ui.available_height() - footer).max(0.0))
@@ -553,7 +557,7 @@ impl App {
         let mut fold = CollapsingState::load_with_default_open(ui.ctx(), fold_id, !folded);
         fold.set_open(!folded);
         let openness = fold.openness(ui.ctx());
-        let row = row_of(ui, 30.0, &proj.name, here, 0.0, |ui| {
+        let row = row_of(ui, if self.compact_sidebar { 26.0 } else { 30.0 }, &proj.name, here, 0.0, |ui| {
             ui.spacing_mut().interact_size.y = 20.0;
             ui.spacing_mut().item_spacing.x = 4.0;
             let (space, caret) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::click());
@@ -733,7 +737,7 @@ impl App {
         let Some(pair) = t.pair.clone() else { return };
         let selected = !self.show_agents && self.compare.as_ref().is_some_and(|c| c.pair == pair);
         let color = if selected { p().text } else { p().muted };
-        let resp = row(ui, &format!("Compare: {}", t.title), selected, 0.0, |ui| {
+        let resp = row_of(ui, if self.compact_sidebar { 25.0 } else { 32.0 }, &format!("Compare: {}", t.title), selected, 0.0, |ui| {
             ui.add_sized([10.0, 16.0], egui::Label::new(ico(icon::GIT_FORK).size(13.0).color(p().faint)));
             ui.add(egui::Label::new(RichText::new(&t.title).color(color)).truncate());
         });
@@ -752,7 +756,8 @@ impl App {
         let rename_id = egui::Id::new(RENAME);
         let edit_id = rename_id.with(&t.id);
         let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &t.id).map(|(_, title)| title);
-        let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 32.0));
+        let row_h = if self.compact_sidebar { 25.0 } else { 32.0 };
+        let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), row_h));
         if draft.is_none()
             && !ui.is_rect_visible(slot)
             && !ui.memory(|m| m.has_focus(ui.next_auto_id()))
@@ -792,7 +797,7 @@ impl App {
         if let Some((_, at)) = self.pinned_at.as_ref().filter(|(id, _)| id == &t.id) {
             ui.multiply_opacity(0.25 + 0.75 * reveal(ui.ctx(), *at, 150));
         }
-        let resp = row(ui, &t.title, selected, if paired { 16.0 } else { 0.0 }, |ui| {
+        let resp = row_of(ui, row_h, &t.title, selected, if paired { 16.0 } else { 0.0 }, |ui| {
             if draft.is_none() && !ui.is_rect_visible(ui.max_rect()) {
                 return;
             }
@@ -983,6 +988,15 @@ mod tests {
         assert!(!s.send_on_enter && !s.steer_mid_turn && !s.notify_sound && s.notify_finished && s.notify_approval && s.notify_failed);
         assert_eq!((s.ui_zoom, s.transcript_font.as_str(), s.transcript_size, s.chat_width), (1.0, "inter", 14.0, 760.0));
         assert_eq!((s.sidebar_sort, s.row_status, s.row_plan, s.row_branch), (SidebarSort::Created, true, true, false));
+        assert_eq!(s.background_strength.as_str(), "normal");
+        assert_eq!(s.accent.as_str(), "default");
+        assert_eq!(s.code_size.as_str(), "medium");
+        assert!(!s.compact_sidebar && !s.tools_open && s.sidebar_usage && !s.clock_24h);
+        let bad: Settings = serde_json::from_str(r#"{"background":"mars","background_strength":"max","accent":"neon","code_size":"xl"}"#).unwrap();
+        assert_eq!(super::sky::scene(&bad.background), "constellation");
+        assert_eq!(super::sky::strength(&bad.background_strength), "normal");
+        assert_eq!(crate::theme::accent_id(&bad.accent), "default");
+        assert_eq!(crate::theme::code_size_id(&bad.code_size), "medium");
     }
 
     #[test]

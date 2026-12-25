@@ -24,6 +24,8 @@ pub struct Palette {
     pub raised: Color32,
     /// Hover and selected-row fill, user messages.
     pub tint: Color32,
+    /// Selected pill inside a segmented control.
+    pub pill: Color32,
     /// Hover wash for rows and menu items.
     pub wash: Color32,
     pub code_bg: Color32,
@@ -36,6 +38,7 @@ pub struct Palette {
     /// "An agent is acting right now." Never decoration.
     pub agent: Color32,
     pub accent: Color32,
+    pub on_accent: Color32,
     pub prompt: Color32,
     pub good: Color32,
     pub bad: Color32,
@@ -55,6 +58,7 @@ const NIGHT: Palette = Palette {
     page: Color32::from_rgb(0x0b, 0x0c, 0x11),
     raised: Color32::from_rgb(0x17, 0x1a, 0x23),
     tint: Color32::from_rgb(0x1e, 0x21, 0x2b),
+    pill: Color32::from_rgb(0x33, 0x39, 0x49),
     wash: Color32::from_rgba_unmultiplied_const(238, 240, 246, 17),
     code_bg: Color32::from_rgb(0x14, 0x17, 0x20),
     terminal_bg: Color32::from_rgb(0x08, 0x09, 0x0d),
@@ -64,6 +68,7 @@ const NIGHT: Palette = Palette {
     line: Color32::from_rgb(0x25, 0x29, 0x36),
     agent: Color32::from_rgb(0x79, 0xc0, 0xff),
     accent: Color32::from_rgb(0xe6, 0xe8, 0xf0),
+    on_accent: Color32::from_rgb(0x14, 0x16, 0x1d),
     prompt: Color32::from_rgb(0x1e, 0x21, 0x2b),
     good: Color32::from_rgb(0x3f, 0xb9, 0x50),
     bad: Color32::from_rgb(0xf8, 0x51, 0x49),
@@ -82,6 +87,7 @@ const LIGHT: Palette = Palette {
     page: Color32::from_rgb(0xfa, 0xf9, 0xf6),
     raised: Color32::from_rgb(0xff, 0xff, 0xff),
     tint: Color32::from_rgb(0xec, 0xe9, 0xe2),
+    pill: Color32::from_rgb(0xff, 0xff, 0xff),
     wash: Color32::from_rgba_unmultiplied_const(28, 28, 26, 13),
     code_bg: Color32::from_rgb(0xf1, 0xef, 0xea),
     terminal_bg: Color32::from_rgb(0xf4, 0xf2, 0xec),
@@ -91,6 +97,7 @@ const LIGHT: Palette = Palette {
     line: Color32::from_rgb(0xdc, 0xd9, 0xd1),
     agent: Color32::from_rgb(0x09, 0x69, 0xda),
     accent: Color32::from_rgb(0x54, 0x47, 0x38),
+    on_accent: Color32::from_rgb(0xfa, 0xf9, 0xf6),
     prompt: Color32::from_rgb(0xec, 0xe6, 0xdc),
     good: Color32::from_rgb(0x1a, 0x7f, 0x37),
     bad: Color32::from_rgb(0xcf, 0x22, 0x2e),
@@ -104,7 +111,108 @@ const LIGHT: Palette = Palette {
     dark: false,
 };
 
+pub struct Accent {
+    pub id: &'static str,
+    pub label: &'static str,
+    dark: Color32,
+    on_dark: Color32,
+    light: Color32,
+    on_light: Color32,
+}
+
+impl Accent {
+    pub const fn color(&self, light: bool) -> Color32 {
+        if light { self.light } else { self.dark }
+    }
+
+    #[cfg(test)]
+    pub const fn on_color(&self, light: bool) -> Color32 {
+        if light { self.on_light } else { self.on_dark }
+    }
+}
+
+pub const ACCENTS: [Accent; 6] = [
+    Accent {
+        id: "default",
+        label: "Default",
+        dark: Color32::from_rgb(0xe6, 0xe8, 0xf0),
+        on_dark: Color32::from_rgb(0x14, 0x16, 0x1d),
+        light: Color32::from_rgb(0x54, 0x47, 0x38),
+        on_light: Color32::from_rgb(0xfa, 0xf9, 0xf6),
+    },
+    Accent {
+        id: "blue",
+        label: "Blue",
+        dark: Color32::from_rgb(0x79, 0xc0, 0xff),
+        on_dark: Color32::from_rgb(0x08, 0x13, 0x1f),
+        light: Color32::from_rgb(0x1d, 0x5f, 0xa8),
+        on_light: Color32::from_rgb(0xfa, 0xf9, 0xf6),
+    },
+    Accent {
+        id: "green",
+        label: "Green",
+        dark: Color32::from_rgb(0x7f, 0xd1, 0xa0),
+        on_dark: Color32::from_rgb(0x08, 0x17, 0x0f),
+        light: Color32::from_rgb(0x1f, 0x6e, 0x43),
+        on_light: Color32::from_rgb(0xfa, 0xf9, 0xf6),
+    },
+    Accent {
+        id: "violet",
+        label: "Violet",
+        dark: Color32::from_rgb(0xb7, 0x9c, 0xff),
+        on_dark: Color32::from_rgb(0x14, 0x0d, 0x26),
+        light: Color32::from_rgb(0x66, 0x43, 0xb5),
+        on_light: Color32::from_rgb(0xfa, 0xf9, 0xf6),
+    },
+    Accent {
+        id: "amber",
+        label: "Amber",
+        dark: Color32::from_rgb(0xe8, 0xb4, 0x5a),
+        on_dark: Color32::from_rgb(0x1d, 0x14, 0x05),
+        light: Color32::from_rgb(0x8a, 0x54, 0x00),
+        on_light: Color32::from_rgb(0xfa, 0xf9, 0xf6),
+    },
+    Accent {
+        id: "rose",
+        label: "Rose",
+        dark: Color32::from_rgb(0xf0, 0x9a, 0xb0),
+        on_dark: Color32::from_rgb(0x22, 0x0b, 0x12),
+        light: Color32::from_rgb(0xa8, 0x38, 0x58),
+        on_light: Color32::from_rgb(0xfa, 0xf9, 0xf6),
+    },
+];
+
+const fn with_accent(mut base: Palette, accent: Color32, on_accent: Color32) -> Palette {
+    base.accent = accent;
+    base.on_accent = on_accent;
+    base
+}
+
+const NIGHTS: [Palette; 6] = [
+    with_accent(NIGHT, ACCENTS[0].dark, ACCENTS[0].on_dark),
+    with_accent(NIGHT, ACCENTS[1].dark, ACCENTS[1].on_dark),
+    with_accent(NIGHT, ACCENTS[2].dark, ACCENTS[2].on_dark),
+    with_accent(NIGHT, ACCENTS[3].dark, ACCENTS[3].on_dark),
+    with_accent(NIGHT, ACCENTS[4].dark, ACCENTS[4].on_dark),
+    with_accent(NIGHT, ACCENTS[5].dark, ACCENTS[5].on_dark),
+];
+
+const LIGHTS: [Palette; 6] = [
+    with_accent(LIGHT, ACCENTS[0].light, ACCENTS[0].on_light),
+    with_accent(LIGHT, ACCENTS[1].light, ACCENTS[1].on_light),
+    with_accent(LIGHT, ACCENTS[2].light, ACCENTS[2].on_light),
+    with_accent(LIGHT, ACCENTS[3].light, ACCENTS[3].on_light),
+    with_accent(LIGHT, ACCENTS[4].light, ACCENTS[4].on_light),
+    with_accent(LIGHT, ACCENTS[5].light, ACCENTS[5].on_light),
+];
+
+pub const CODE_SIZES: [(&str, &str); 3] = [("small", "Small"), ("medium", "Medium"), ("large", "Large")];
+
 static IS_LIGHT: AtomicBool = AtomicBool::new(false);
+static ACCENT: AtomicU8 = AtomicU8::new(0);
+static APPLIED_ACCENT: AtomicU8 = AtomicU8::new(0);
+static CODE_SIZE: AtomicU8 = AtomicU8::new(1);
+static CLOCK_24H: AtomicBool = AtomicBool::new(false);
 
 pub const TRANSCRIPT_FONTS: [(&str, &str); 3] = [("inter", "Inter"), ("instrument", "Instrument"), ("newsreader", "Newsreader")];
 pub const DEFAULT_CHAT_WIDTH: f32 = 760.0;
@@ -114,6 +222,68 @@ pub const WIDE_CHAT: f32 = 4000.0;
 static FONT: AtomicU8 = AtomicU8::new(0);
 static SIZE: AtomicU32 = AtomicU32::new(DEFAULT_TRANSCRIPT_SIZE.to_bits());
 static CHAT_WIDTH: AtomicU32 = AtomicU32::new(DEFAULT_CHAT_WIDTH.to_bits());
+
+pub fn accent_id(saved: &str) -> &'static str {
+    ACCENTS.iter().find(|a| a.id == saved).unwrap_or(&ACCENTS[0]).id
+}
+
+pub fn set_accent(saved: &str) {
+    let idx = ACCENTS.iter().position(|a| a.id == saved).unwrap_or(0);
+    ACCENT.store(idx as u8, Ordering::Relaxed);
+}
+
+pub fn is_light() -> bool {
+    IS_LIGHT.load(Ordering::Relaxed)
+}
+
+pub fn code_size_id(saved: &str) -> &'static str {
+    CODE_SIZES.iter().find(|(id, _)| *id == saved).unwrap_or(&CODE_SIZES[1]).0
+}
+
+pub fn set_code_size(saved: &str) {
+    let idx = CODE_SIZES.iter().position(|(id, _)| *id == saved).unwrap_or(1);
+    CODE_SIZE.store(idx as u8, Ordering::Relaxed);
+}
+
+pub fn code_size(base: f32) -> f32 {
+    let delta = match CODE_SIZE.load(Ordering::Relaxed) {
+        0 => -1.5,
+        2 => 2.0,
+        _ => 0.0,
+    };
+    (base + delta).max(9.0)
+}
+
+pub fn code_mono(base: f32) -> FontId {
+    mono(code_size(base))
+}
+
+pub fn set_clock_24h(on: bool) {
+    CLOCK_24H.store(on, Ordering::Relaxed);
+}
+
+pub fn clock_24h() -> bool {
+    CLOCK_24H.load(Ordering::Relaxed)
+}
+
+pub fn format_time_in(hour: i32, min: i32, upper: bool, is_24h: bool) -> String {
+    if is_24h {
+        format!("{hour:02}:{min:02}")
+    } else {
+        let h = if hour % 12 == 0 { 12 } else { hour % 12 };
+        let half = match (hour < 12, upper) {
+            (true, false) => "am",
+            (false, false) => "pm",
+            (true, true) => "AM",
+            (false, true) => "PM",
+        };
+        format!("{h}:{min:02} {half}")
+    }
+}
+
+pub fn format_time(hour: i32, min: i32, upper: bool) -> String {
+    format_time_in(hour, min, upper, clock_24h())
+}
 
 pub fn set_reading(font: &str, size: f32, chat_width: f32) {
     let font = TRANSCRIPT_FONTS.iter().position(|(key, _)| *key == font).unwrap_or(0);
@@ -135,7 +305,8 @@ pub fn p() -> &'static Palette {
 }
 
 pub fn palette(light: bool) -> &'static Palette {
-    if light { &LIGHT } else { &NIGHT }
+    let idx = usize::from(ACCENT.load(Ordering::Relaxed)).min(ACCENTS.len() - 1);
+    if light { &LIGHTS[idx] } else { &NIGHTS[idx] }
 }
 
 impl Palette {
@@ -304,7 +475,8 @@ pub fn follow_system(ctx: &egui::Context, choice: &str, reduce_motion: bool) {
         "dark" => false,
         _ => ctx.system_theme() == Some(egui::Theme::Light),
     };
-    if light != IS_LIGHT.load(Ordering::Relaxed) {
+    let accent = ACCENT.load(Ordering::Relaxed);
+    if light != IS_LIGHT.load(Ordering::Relaxed) || accent != APPLIED_ACCENT.load(Ordering::Relaxed) {
         apply(ctx, light);
     }
     let duration = if reduce_motion { 0.0 } else { 0.15 };
@@ -315,6 +487,7 @@ pub fn follow_system(ctx: &egui::Context, choice: &str, reduce_motion: bool) {
 
 fn apply(ctx: &egui::Context, light: bool) {
     IS_LIGHT.store(light, Ordering::Relaxed);
+    APPLIED_ACCENT.store(ACCENT.load(Ordering::Relaxed), Ordering::Relaxed);
     let c = p();
     ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
     ctx.all_styles_mut(|s| {
@@ -384,5 +557,47 @@ mod tests {
         let changed: Vec<usize> = (0..font.len()).filter(|&i| font[i] != tall[i]).collect();
         assert!(!changed.is_empty() && changed.len() <= 4 && changed[changed.len() - 1] - changed[0] < 6, "{changed:?}");
         assert_eq!(super::taller_lines(b"not a font".to_vec()), b"not a font");
+    }
+
+    #[test]
+    fn accents_fall_back_keep_status_colors_and_stay_readable() {
+        assert_eq!(super::accent_id("blue"), "blue");
+        assert_eq!(super::accent_id("neon"), "default");
+        assert_eq!(super::code_size_id("large"), "large");
+        assert_eq!(super::code_size_id("huge"), "medium");
+        let lum = |c: super::Color32| {
+            let chan = |v: u8| {
+                let s = v as f64 / 255.0;
+                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * chan(c.r()) + 0.7152 * chan(c.g()) + 0.0722 * chan(c.b())
+        };
+        let ratio = |a: super::Color32, b: super::Color32| {
+            let (la, lb) = (lum(a), lum(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        };
+        for (i, a) in super::ACCENTS.iter().enumerate() {
+            assert!(ratio(a.color(false), a.on_color(false)) >= 4.5, "dark {}", a.id);
+            assert!(ratio(a.color(true), a.on_color(true)) >= 4.5, "light {}", a.id);
+            assert!(ratio(a.color(true), super::LIGHT.page) >= 4.5, "light page {}", a.id);
+            assert_eq!(super::NIGHTS[i].agent, super::NIGHT.agent);
+            assert_eq!(super::NIGHTS[i].good, super::NIGHT.good);
+            assert_eq!(super::NIGHTS[i].bad, super::NIGHT.bad);
+            assert_eq!(super::NIGHTS[i].warn, super::NIGHT.warn);
+            assert_eq!(super::LIGHTS[i].agent, super::LIGHT.agent);
+            assert_eq!(super::LIGHTS[i].good, super::LIGHT.good);
+            assert_eq!(super::LIGHTS[i].bad, super::LIGHT.bad);
+            assert_eq!(super::LIGHTS[i].warn, super::LIGHT.warn);
+        }
+    }
+
+    #[test]
+    fn format_time_handles_both_clocks() {
+        assert_eq!(super::format_time_in(0, 5, false, false), "12:05 am");
+        assert_eq!(super::format_time_in(12, 0, true, false), "12:00 PM");
+        assert_eq!(super::format_time_in(15, 7, false, false), "3:07 pm");
+        assert_eq!(super::format_time_in(0, 5, false, true), "00:05");
+        assert_eq!(super::format_time_in(6, 2, true, true), "06:02");
+        assert_eq!(super::format_time_in(15, 7, false, true), "15:07");
     }
 }
