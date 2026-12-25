@@ -576,9 +576,7 @@ pub struct Core {
     dupe_notes: Mutex<HashMap<String, DupeState>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
     usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
-    /// Item ids of the reviews whose process is still running.
     reviews: Mutex<HashSet<String>>,
-    /// Threads that used a provider since its weekly total last rose.
     plan_ran: Mutex<HashSet<(Provider, String)>>,
     plan_fetching: Mutex<HashMap<Provider, bool>>,
     /// Persistent per-project memory, swarm blackboard and outcome trajectories (Ruflo-inspired).
@@ -2049,7 +2047,7 @@ impl Core {
         });
         if !attached && self.lock().thread(thread).is_none_or(|t| t.cwd.as_deref() != Some(path.as_str())) {
             let _ = crate::git::remove_worktree(&repo, &path);
-            let _ = Command::new("git").args(["-C", &repo, "branch", "-D", "--", &branch]).output();
+            let _ = crate::git::git_timed(&repo, &["branch", "-D", "--", &branch], crate::git::READ_TIMEOUT);
         }
         attached
     }
@@ -2965,11 +2963,17 @@ impl Core {
         if let Some((how, rule)) = logged {
             self.log_event("approval", thread, json!({"how": how, "rule": rule}));
         }
-        let applied = target.is_some();
-        if let Some(target) = target {
-            self.send_answer(thread, target, asked, allow, server);
+        let Some(target) = target else { return false };
+        let delivered = self.send_answer(thread, target, asked, allow, server);
+        if !delivered {
+            self.edit(thread, |t| {
+                if let Some(Item { kind: Kind::Approval { answer, .. }, .. }) = t.item_mut(item) {
+                    *answer = Some(false);
+                }
+                t.items.push(Item::new(Kind::Notice, "Approval expired"));
+            });
         }
-        applied
+        delivered
     }
 
     /// Save one thread's transcript and the metadata now, so a crash mid-turn loses little.
@@ -3505,7 +3509,6 @@ fn handoff_body(t: &Thread, resend: Option<&str>) -> String {
     clip(body.trim_end(), HANDOFF_CAP)
 }
 
-/// Local midnight of the day holding `at`.
 pub(crate) fn day_start(at: i64) -> i64 {
     let mut tm = local_tm(at);
     (tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst) = (0, 0, 0, -1);
@@ -3513,22 +3516,21 @@ pub(crate) fn day_start(at: i64) -> i64 {
     unsafe { libc::mktime(&mut tm) as i64 }
 }
 
-/// The local day of the week of a unix time, Sunday first.
 pub(crate) fn weekday(at: i64) -> usize {
     local_tm(at).tm_wday as usize % 7
 }
 
-/// Local `h:mm` of a unix time.
+/// Local time of day of a unix time.
 pub(crate) fn clock(at: i64) -> String {
     let tm = local_tm(at);
-    format!("{}:{:02}", tm.tm_hour, tm.tm_min)
+    crate::theme::format_time(tm.tm_hour, tm.tm_min, false)
 }
 
 /// Local `6:02 AM` of a unix time, with the weekday when it is more than half a day away.
 fn reset_label(at: i64) -> String {
     let tm = local_tm(at);
     let day = if at - unix_now() > 43_200 { ["Sun ", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat "][tm.tm_wday as usize % 7] } else { "" };
-    format!("{day}{}:{:02} {}", (tm.tm_hour + 11) % 12 + 1, tm.tm_min, if tm.tm_hour < 12 { "AM" } else { "PM" })
+    format!("{day}{}", crate::theme::format_time(tm.tm_hour, tm.tm_min, true))
 }
 
 fn local_tm(at: i64) -> libc::tm {
@@ -3799,10 +3801,8 @@ fn start_time(pid: u32) -> String {
 }
 
 fn ps_start_time(pid: u32) -> String {
-    Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    crate::env::run_capped(Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]), Duration::from_secs(5), 1 << 10)
+        .map(|(_, stdout, _)| String::from_utf8_lossy(&stdout).trim().to_string())
         .unwrap_or_default()
 }
 
@@ -4905,6 +4905,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_approval_claude_never_received_expires() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let approval = Item::new(Kind::Approval { request: "ask".into(), answer: None }, "Run command");
+        let item_id = approval.id.clone();
+        core.edit(&id, |t| {
+            (t.provider, t.turn, t.status) = (Provider::Claude, 1, Status::WaitingApproval);
+            t.items.push(approval);
+        });
+        assert!(!core.answer_approval(&id, &item_id, true, None));
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(matches!(t.items[0].kind, Kind::Approval { answer: Some(false), .. }));
+        assert_eq!(t.items[1].text, "Approval expired");
+    }
+
+    #[test]
     fn pressure_warns_once_per_running_turn_at_85_percent() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -5134,6 +5151,21 @@ pub(crate) mod tests {
         assert_eq!((t.status, t.items.last().unwrap().text.as_str()), (Status::Idle, "Stopped"));
         drop(st);
         assert_eq!(core.await_retry(&worker, 1, "go".into(), vec![], Duration::ZERO), Some((Provider::Claude, 1, "go".into(), vec![])));
+    }
+
+    #[test]
+    fn a_failed_write_from_the_same_crash_does_not_cancel_the_retry() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.provider = Provider::Agy);
+        core.update(|st| begin_turn(st.thread_mut(&id).unwrap(), "go".into()));
+        let late = || TurnEnd::SendFailed("could not write to agy: Broken pipe (os error 32)".into());
+        assert!(core.schedule_retry(&id, 1, "Antigravity exited unexpectedly (connection reset)").is_some());
+        core.end_turn(&id, 1, late());
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Running);
+        assert!(core.await_retry(&id, 1, "go".into(), vec![], Duration::ZERO).is_some());
+        core.end_turn(&id, 1, late());
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Failed, "the retry's own send failed");
     }
 
     #[test]
@@ -5655,7 +5687,7 @@ pub(crate) mod tests {
         let turn = failed_lead(&core, &id, Provider::Claude);
         core.finish_turn(&id, turn, TurnEnd::Failed("Usage limit reached: You've hit your limit, resets 3pm".into()));
         let at = core.lock().thread(&id).unwrap().resume_at.unwrap();
-        assert!(at > now && at <= now + 86_400 + 3600 + 60 && clock(at - 60) == "15:00");
+        assert!(at > now && at <= now + 86_400 + 3600 + 60 && clock(at - 60) == "3:00 pm");
         let turn = failed_lead(&core, &id, Provider::Claude);
         core.finish_turn(&id, turn, TurnEnd::Failed("API Error: 500 broke".into()));
         assert_eq!(core.lock().thread(&id).unwrap().resume_at, None);
@@ -6579,6 +6611,44 @@ pub(crate) mod tests {
         assert_eq!(crate::git::current_branch(&path), Some(branch.clone()));
         drop(core);
         assert_eq!(Core::new(Store::open(dir.0.clone()), || {}).lock().branch_of(&path), branch);
+    }
+
+    #[test]
+    fn a_turn_cancelled_during_checkout_drops_its_branch_without_running_repo_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let at = |name: &str| dir.0.join(name);
+        for (hook, body) in [
+            ("post-checkout", format!("touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done", at("waiting").display(), at("go").display())),
+            ("reference-transaction", format!("[ -e '{}' ] && grep -q refs/heads/ && touch '{}'; exit 0", at("go").display(), at("ran").display())),
+        ] {
+            let path = repo.join(".git/hooks").join(hook);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let project = core.open_project(repo.to_str().unwrap());
+        let id = core.new_thread(&project, Provider::Codex, "default", None);
+        core.edit(&id, |t| t.worktree_pending = true);
+        let (_, turn, ..) = core.prepare_send(&id, "implement", vec![]).unwrap();
+        let (preparing, thread) = (core.clone(), id.clone());
+        let preparing = std::thread::spawn(move || preparing.prepare_worktree(&thread, turn));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !at("waiting").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(at("waiting").exists());
+        core.edit(&id, |t| t.turn += 1);
+        std::fs::write(at("go"), "").unwrap();
+        assert!(!preparing.join().unwrap());
+        let branches = Command::new("git").args(["branch", "--list", "leo/*"]).current_dir(&repo).output().unwrap();
+        assert!(branches.stdout.is_empty(), "{}", String::from_utf8_lossy(&branches.stdout));
+        assert!(!at("ran").exists(), "the repository's own hook ran during cleanup");
     }
 
     #[test]

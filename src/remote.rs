@@ -639,6 +639,13 @@ fn project_icon_png(core: &Core, remote: &Remote, project_id: &str) -> Result<Ve
     found.as_deref().cloned().ok_or(404)
 }
 
+pub(crate) fn phone_sky(saved: &str) -> &'static str {
+    match crate::ui::sky_scene(saved) {
+        scene @ ("constellation" | "galaxy" | "moonrise" | "none") => scene,
+        _ => "constellation",
+    }
+}
+
 fn sky_png(remote: &Remote, scene: &str, query: &str) -> Result<Vec<u8>, u16> {
     let scene = match scene {
         "constellation" => "constellation",
@@ -1004,7 +1011,7 @@ fn listing(state: &State) -> Value {
         "provider": state.settings.provider().name(),
         "defaultModel": state.settings.model,
         "defaultEffort": state.settings.effort,
-        "background": crate::ui::sky_scene(&state.settings.background),
+        "background": phone_sky(&state.settings.background),
         "theme": state.settings.theme,
         "reduceMotion": state.settings.reduce_motion,
     })
@@ -1121,7 +1128,7 @@ fn transcript(core: &Core, remote: &Remote, id: &str, since: Option<&str>) -> Op
                 "thread": opened(&state, t),
                 "rev": since,
                 "items": null,
-                "background": crate::ui::sky_scene(&state.settings.background),
+                "background": phone_sky(&state.settings.background),
             }));
         }
     }
@@ -1132,7 +1139,7 @@ fn transcript(core: &Core, remote: &Remote, id: &str, since: Option<&str>) -> Op
         (
             opened(&state, t),
             t.provider,
-            crate::ui::sky_scene(&state.settings.background),
+            phone_sky(&state.settings.background),
             revision(t),
             recent(&t.items),
         )
@@ -1461,8 +1468,8 @@ mod tests {
             item
         }
 
-        fn claude(&self) {
-            self.core.update(|st| st.thread_mut(&self.id).unwrap().provider = Provider::Claude);
+        fn claude(&self) -> std::io::PipeReader {
+            crate::claude::tests::asking_proc(&self.core, &self.id, &["0", "1", "2"])
         }
     }
 
@@ -1715,7 +1722,7 @@ mod tests {
     #[test]
     fn a_waiting_command_is_sent_whole_and_is_answered_once() {
         let r = Running::new();
-        r.claude();
+        let _agent = r.claude();
         let long = format!("{}; rm -rf ~ (outside the sandbox)", "true && ".repeat(1000));
         let asked = r.ask(command(&long));
         assert_eq!(r.read()["items"][0]["detail"], long.as_str());
@@ -1742,7 +1749,7 @@ mod tests {
     #[test]
     fn a_question_takes_answers_or_a_skip_but_never_allow() {
         let r = Running::new();
-        r.claude();
+        let _agent = r.claude();
         let asked = r.ask(question());
         assert_eq!(r.read()["items"][0]["questions"][0]["question"], "Which?");
         let path = format!("approvals/{asked}");
@@ -1753,6 +1760,7 @@ mod tests {
         assert_eq!(r.core.lock().thread(&r.id).unwrap().items[0].detail, "- Which?: A");
         let mut second = question();
         second.id = "second".into();
+        second.kind = Kind::Approval { request: "2".into(), answer: None };
         r.ask(second);
         assert_eq!(r.post("approvals/second", json!({"allow": false})), 202);
         assert!(r.core.lock().thread(&r.id).unwrap().items.iter().any(|i| i.id == "second" && matches!(i.kind, Kind::Approval { answer: Some(false), .. })));
@@ -2044,6 +2052,13 @@ mod tests {
         r.core.update(|st| st.settings.background = "galaxy".into());
         assert_eq!(r.get("/api/threads").1["background"], "galaxy");
         assert_eq!(r.read()["background"], "galaxy");
+        r.core.update(|st| st.settings.background = "none".into());
+        assert_eq!(r.read()["background"], "none");
+        for desktop_only in ["bamboo", "temple"] {
+            r.core.update(|st| st.settings.background = desktop_only.into());
+            assert_eq!(r.get("/api/threads").1["background"], "constellation");
+            assert_eq!(r.read()["background"], "constellation");
+        }
 
         r.core.set_project_archived(&project, true);
         assert_eq!(r.request("GET", &format!("/api/projects/{project}/icon"), &r.token, "").0, 404);

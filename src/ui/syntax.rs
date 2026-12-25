@@ -209,7 +209,7 @@ pub(super) fn highlight_job(
     let kw = keywords(lang);
     let bytes = text.as_bytes();
     let len = bytes.len();
-    let (c_text, c_kw, c_str, c_cmt, c_num, c_mut) = (p().text, p().accent, p().good, p().faint, p().bad, p().muted);
+    let (c_text, c_kw, c_str, c_cmt, c_num, c_mut) = (p().text, p().keyword(), p().good, p().faint, p().bad, p().muted);
     let slash_cmt = matches!(lang, Lang::Rust | Lang::JsTs | Lang::Go | Lang::Json);
     let hash_cmt = matches!(lang, Lang::Python | Lang::Toml | Lang::Yaml | Lang::Shell);
     let block_cmt = matches!(lang, Lang::Rust | Lang::JsTs | Lang::Go);

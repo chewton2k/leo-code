@@ -254,7 +254,7 @@ pub(super) fn clock(secs: i64) -> String {
     } else {
         String::new()
     };
-    format!("{day}{}:{:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, tm.tm_min, if h < 12 { "am" } else { "pm" })
+    format!("{day}{}", crate::theme::format_time(h, tm.tm_min, false))
 }
 
 
@@ -327,26 +327,23 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
     segmented(ui, value, options, None)
 }
 
-pub(super) fn choice_wide<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
-    segments(ui, value, options, None, true)
-}
-
 pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: Option<&str>) -> bool {
-    segments(ui, value, options, tooltip, false)
-}
-
-fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: Option<&str>, wide: bool) -> bool {
+    if options.is_empty() {
+        return false;
+    }
     let compact = tooltip.is_some();
     let height = if compact { ui.spacing().interact_size.y } else { 32.0 };
     let padding = if compact { 16.0 } else { 24.0 };
-    let galleys: Vec<_> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted)).collect();
-    let mut widths: Vec<f32> = galleys.iter().map(|g| g.size().x + padding).collect();
-    let equal = (ui.available_width() - 6.0) / options.len() as f32;
-    if wide && widths.iter().all(|w| *w <= equal) {
-        widths.fill(equal);
-    }
-    let total = widths.iter().sum::<f32>() + 6.0;
-    if total > ui.available_width() {
+    let mut widths: Vec<f32> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted).size().x + padding).collect();
+    let mut total = widths.iter().sum::<f32>() + 6.0;
+    let mut columns = options.len();
+    if !compact {
+        total = ui.available_width();
+        let widest = widths.iter().copied().fold(1.0, f32::max);
+        let fit = (((total - 6.0) / widest) as usize).clamp(1, options.len());
+        columns = options.len().div_ceil(options.len().div_ceil(fit));
+        widths.fill((total - 6.0).max(1.0) / columns as f32);
+    } else if total > ui.available_width() {
         let mut changed = false;
         egui::ComboBox::from_id_salt(ui.next_auto_id())
             .selected_text(options.iter().find(|(v, _)| v == value).map_or("Choose", |(_, label)| *label))
@@ -357,19 +354,25 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
             });
         return changed;
     }
-    let (track, resp) = ui.allocate_exact_size(egui::vec2(total, height), Sense::hover());
+    let rows = options.len().div_ceil(columns);
+    let line = height - 6.0;
+    let (track, resp) = ui.allocate_exact_size(egui::vec2(total, rows as f32 * line + 6.0), Sense::hover());
     if let Some(tooltip) = tooltip {
         resp.clone().on_hover_text(tooltip).on_disabled_hover_text(tooltip);
     }
     ui.painter().rect_filled(track, 10, p().tint);
     let mut changed = false;
-    let mut x = track.left() + 3.0;
+    let mut at = track.min + egui::vec2(3.0, 3.0);
     let mut segs = vec![];
     let mut hits = vec![];
     for (i, w) in widths.iter().enumerate() {
-        segs.push(egui::Rect::from_min_size(egui::pos2(x, track.top() + 3.0), egui::vec2(*w, height - 6.0)));
-        x += w;
-        hits.push(ui.interact(segs[i].with_min_y(track.top()).with_max_y(track.bottom()), resp.id.with(i), Sense::click()));
+        if i > 0 && i % columns == 0 {
+            at = egui::pos2(track.left() + 3.0, at.y + line);
+        }
+        segs.push(egui::Rect::from_min_size(at, egui::vec2(*w, line)));
+        at.x += w;
+        let hit = segs[i].expand2(egui::vec2(0.0, if rows == 1 { 3.0 } else { 0.0 }));
+        hits.push(ui.interact(hit, resp.id.with(i), Sense::click()));
         if hits[i].clicked() && *value != options[i].0 {
             *value = options[i].0.clone();
             changed = true;
@@ -382,7 +385,7 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
             px = ui.ctx().animate_value_with_time(resp.id, px, duration);
             pw = ui.ctx().animate_value_with_time(resp.id.with("w"), pw, duration);
         }
-        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, height - 6.0)), 8, p().pill());
+        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, line)), 8, p().pill());
     }
     for (i, (v, label)) in options.iter().enumerate() {
         hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, *label));
@@ -394,7 +397,6 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
     }
     changed
 }
-
 
 /// A titled group of settings: one lifted panel, rows split by hairlines.
 pub(super) fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
@@ -632,7 +634,7 @@ pub(super) fn search_bar(ui: &mut Ui, search_id: egui::Id, query: &mut String, h
 }
 
 pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(p().page))
+    egui::Button::new(RichText::new(text.to_string()).color(p().on_accent))
         .fill(p().accent)
         .corner_radius(CornerRadius::same(8))
         .min_size(egui::vec2(0.0, 28.0))
@@ -666,7 +668,7 @@ fn toggle(ui: &mut Ui, icon: egui::Atom<'static>, text: &str, badge: egui::Widge
 }
 
 pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, enabled: bool) -> egui::Response {
-    let button = egui::Button::new(ico(glyph).color(if primary { p().page } else { p().muted }));
+    let button = egui::Button::new(ico(glyph).color(if primary { p().on_accent } else { p().muted }));
     let button = if primary { button.fill(p().accent) } else { button };
     let response = ui.add_enabled(enabled, button.corner_radius(CornerRadius::same(8)).min_size(egui::vec2(28.0, 28.0)));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
@@ -689,26 +691,28 @@ mod tests {
     }
 
     #[test]
-    fn wide_choices_do_not_cover_the_setting_description() {
+    fn wide_choices_span_full_width_and_wrap_when_narrow() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
-        for width in [340.0, 540.0, 760.0] {
+        for width in [160.0, 340.0, 540.0, 760.0] {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 500.0))),
                 ..Default::default()
             };
-            let mut label = egui::Rect::NOTHING;
             let mut control = egui::Rect::NOTHING;
             let _ = ctx.run_ui(input, |ui| {
-                setting(ui, true, |ui| {
-                    label = ui.add(egui::Label::new("A long settings description with enough text to wrap across multiple lines. ".repeat(2)).wrap()).rect;
-                }, |ui| {
-                    control = ui.scope(|ui| {
+                control = ui
+                    .scope(|ui| {
                         choice(ui, &mut 1, &[(0, "Automatic"), (1, "Medium"), (2, "High"), (3, "Extra high"), (4, "Maximum")]);
-                    }).response.rect;
-                });
+                    })
+                    .response
+                    .rect;
             });
-            assert!(control.is_positive() && !label.intersects(control) && control.right() <= width + 1.0, "{width} {label:?} {control:?}");
+            assert!(control.is_positive() && (control.width() - width).abs() <= 1.0, "{width} {control:?}");
+            assert!(control.right() <= width + 1.0, "{width} {control:?}");
+            if width <= 200.0 {
+                assert!(control.height() > 32.0, "expected wrapping at {width}: {control:?}");
+            }
         }
     }
 

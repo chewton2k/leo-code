@@ -81,7 +81,10 @@ pub fn model_label(st: &State, id: &str) -> String {
 pub fn effort_label(effort: &str) -> String {
     match effort {
         "xhigh" => "XHigh".into(),
-        e => e[..1].to_uppercase() + &e[1..],
+        e => {
+            let mut rest = e.chars();
+            rest.next().into_iter().flat_map(char::to_uppercase).collect::<String>() + rest.as_str()
+        }
     }
 }
 
@@ -112,7 +115,6 @@ pub enum Kind {
     Child {
         thread: String,
     },
-    /// A second agent reading this thread's diff; `detail` holds its comments, or why it failed.
     Review {
         by: Provider,
         state: Reviewed,
@@ -877,29 +879,23 @@ impl PlanUse {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WeekUse {
-    /// The last total the provider reported; None until it has reported one.
     pub reading: Option<Reading>,
-    /// Oldest first, only days with use.
     pub days: Vec<DayUse>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reading {
     pub percent: f64,
-    /// Unix seconds, 0 when not given.
     pub resets_at: i64,
     pub at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DayUse {
-    /// Local midnight, unix seconds.
     pub day: i64,
-    /// Largest first.
     pub shares: Vec<Share>,
 }
 
-/// One thread's estimated part of a day's use, in percent of the weekly plan.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Share {
     pub thread: String,
@@ -938,7 +934,6 @@ pub struct State {
     pub claude_limits: Vec<(String, f64, Option<i64>)>,
     #[serde(default)]
     pub agy_limits: Vec<(String, f64, Option<i64>)>,
-    /// What used each provider's weekly plan, for the last seven days.
     #[serde(default)]
     pub plan_use: PlanUse,
     /// One-time message for the user, e.g. that saved state had to be recovered.
@@ -964,6 +959,13 @@ pub struct Settings {
     /// "system", "light" or "dark".
     pub theme: String,
     pub background: String,
+    pub background_strength: String,
+    pub accent: String,
+    pub compact_sidebar: bool,
+    pub tools_open: bool,
+    pub code_size: String,
+    pub sidebar_usage: bool,
+    pub clock_24h: bool,
     pub details_card: bool,
     pub panel_order: Vec<String>,
     pub reduce_motion: bool,
@@ -1072,6 +1074,13 @@ impl Default for Settings {
             effort: "high".into(),
             theme: "system".into(),
             background: "constellation".into(),
+            background_strength: "normal".into(),
+            accent: "default".into(),
+            compact_sidebar: false,
+            tools_open: false,
+            code_size: "medium".into(),
+            sidebar_usage: true,
+            clock_24h: false,
             details_card: true,
             panel_order: vec![],
             reduce_motion: false,
@@ -1513,6 +1522,13 @@ pub fn truncate(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn effort_labels_accept_any_saved_text() {
+        for (effort, label) in [("high", "High"), ("xhigh", "XHigh"), ("", ""), ("élevé", "Élevé")] {
+            assert_eq!(super::effort_label(effort), label);
+        }
+    }
+
     #[test]
     fn a_finished_sub_agent_takes_its_running_children_with_it() {
         use super::{Helper, HelperStatus};

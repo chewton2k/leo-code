@@ -439,16 +439,16 @@ pub(crate) fn stop_task(core: &Core, id: &str, task: &str) {
 }
 
 /// Approve with the original tool input echoed back, as Claude requires.
-pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool) {
-    respond(core, id, turn, request, |input| permission_response(request, allow, Some(input)));
+pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool) -> bool {
+    respond(core, id, turn, request, |input| permission_response(request, allow, Some(input)))
 }
 
 /// Leads the reason, which has the first line of an approval's detail to itself.
 pub const NEEDS_APPROVAL: &str = "Needs approval because it ";
 
 /// Answer an `AskUserQuestion` by denying the tool with the person's answers as the reason, which the model reads.
-pub fn answer_question(core: &Core, id: &str, turn: u64, request: &str, asked: &[Question], answers: &[Vec<String>]) {
-    respond(core, id, turn, request, |_| deny_response(request, &question_reply(asked, answers)));
+pub fn answer_question(core: &Core, id: &str, turn: u64, request: &str, asked: &[Question], answers: &[Vec<String>]) -> bool {
+    respond(core, id, turn, request, |_| deny_response(request, &question_reply(asked, answers)))
 }
 
 fn question_reply(asked: &[Question], answers: &[Vec<String>]) -> String {
@@ -464,19 +464,17 @@ fn questions_of(input: &Value) -> Vec<Question> {
     asked.enumerate().filter_map(|(n, q)| Question::from_json(n.to_string(), q)).collect()
 }
 
-fn respond(core: &Core, id: &str, turn: u64, request: &str, reply: impl FnOnce(&Value) -> Value) {
-    let Some(p) = core.claude.lock().unwrap().get(id).cloned() else { return };
+fn respond(core: &Core, id: &str, turn: u64, request: &str, reply: impl FnOnce(&Value) -> Value) -> bool {
+    let Some(p) = core.claude.lock().unwrap().get(id).cloned() else { return false };
     let mut w = p.stdin.lock().unwrap_or_else(|e| e.into_inner());
     let input = {
         let mut active = p.turn.lock().unwrap();
         if active.number != turn {
-            return;
+            return false;
         }
         active.inputs.remove(request)
     };
-    if let Some(input) = input {
-        let _ = write_line(&mut w, &reply(&input));
-    }
+    input.is_some_and(|input| write_line(&mut w, &reply(&input)).is_ok())
 }
 
 fn permission_response(request: &str, allow: bool, input: Option<&Value>) -> Value {
@@ -1295,7 +1293,7 @@ pub fn should_reap(idle_for: Duration, limit: Duration, busy: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::BufRead;
     use crate::core::tests::{TestDir, thread};
@@ -1716,6 +1714,12 @@ mod tests {
         assert_eq!(settings["permissions"]["deny"], json!(["Read(//leo-tokens/**)"]));
     }
 
+    pub(crate) fn asking_proc(core: &Core, id: &str, requests: &[&str]) -> std::io::PipeReader {
+        let (proc, reader) = live_proc(core, id, true);
+        proc.turn.lock().unwrap().inputs.extend(requests.iter().map(|r| (r.to_string(), json!({}))));
+        reader
+    }
+
     fn live_proc(core: &Core, id: &str, ready: bool) -> (Arc<Proc>, std::io::PipeReader) {
         let (reader, writer) = std::io::pipe().unwrap();
         let proc = Arc::new(Proc {
@@ -2028,9 +2032,9 @@ mod tests {
         let (morning, noon) = (at(7, 0), at(12, 0));
         let r = reset_at("Usage limit reached: Claude usage limit reached. Try again at 6:02 AM.", morning).unwrap();
         assert!(r > morning && r - morning < 25 * 3600 && r - morning > 22 * 3600, "past time means tomorrow");
-        assert_eq!(crate::core::clock(r), "6:02");
+        assert_eq!(crate::core::clock(r), "6:02 am");
         let r = reset_at("You've hit your limit, resets 3pm", morning).unwrap();
-        assert_eq!(crate::core::clock(r), "15:00");
+        assert_eq!(crate::core::clock(r), "3:00 pm");
         assert!(r - morning < 9 * 3600);
         assert_eq!(reset_at("resets at 12am", noon), Some(next_local(noon, 0, 0)));
         assert_eq!(reset_at("resets 15:30", morning), Some(next_local(morning, 15, 30)));

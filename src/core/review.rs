@@ -9,7 +9,6 @@ const DIFF_CAP: usize = 150_000;
 const REPLY_CAP: u64 = 4_000_000;
 const FINDINGS: usize = 30;
 
-/// One reviewer comment, anchored to a row of the diff it was shown.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
     pub path: String,
@@ -33,8 +32,6 @@ pub(crate) fn reviewer_for(provider: Provider) -> Provider {
 }
 
 impl Core {
-    /// Ask a second agent, in its own process that can only read, to review `files`. The thread shows
-    /// one card for it, which ends up holding the comments.
     pub fn second_review(self: &Arc<Self>, thread: &str, by: Provider, root: String, files: Vec<FileChange>) {
         self.ensure_loaded(thread);
         let item = Item::new(Kind::Review { by, state: Reviewed::Running }, REVIEW_TITLE);
@@ -65,7 +62,6 @@ impl Core {
         self.reviews.lock().unwrap().contains(item)
     }
 
-    /// Forget one comment of a review, or all of them when `finding` is None.
     pub fn drop_findings(&self, thread: &str, item: &str, finding: Option<(&str, usize, &str)>) {
         self.update(|st| {
             let Some(t) = st.thread_mut(thread) else { return };
@@ -205,8 +201,6 @@ fn reply(by: Provider, stdout: &str, stderr: &str) -> Result<String, String> {
     outcome.unwrap_or_else(|| Err(stderr.trim().lines().last().unwrap_or("it stopped without answering").to_string()))
 }
 
-/// The comments in `reply`, each placed on the nearest line of its file in the diff. A comment about a
-/// file outside the diff goes on the first line shown, naming where it meant.
 fn findings(reply: &str, files: &[FileChange]) -> Option<Vec<Finding>> {
     #[derive(Deserialize)]
     struct Raw {

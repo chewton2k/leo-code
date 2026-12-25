@@ -48,7 +48,7 @@ impl Core {
         asked: Option<(Vec<Question>, Vec<Vec<String>>)>,
         allow: bool,
         server: Option<Arc<codex::Server>>,
-    ) {
+    ) -> bool {
         match (provider, asked) {
             (Provider::Claude, Some((qs, answers))) => claude::answer_question(self, thread, turn, &request, &qs, &answers),
             (Provider::Codex, Some((qs, answers))) => codex::answer_question(&server.unwrap(), &request, &qs, &answers),

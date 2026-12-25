@@ -252,7 +252,6 @@ impl App {
         });
     }
 
-    /// Seven days of a provider's weekly plan, and the threads that used the chosen one.
     fn plan_use(&mut self, ui: &mut Ui, current: Option<Provider>) {
         let provider = self.usage_provider.or(current).filter(|p| *p != Provider::Agy).unwrap_or(Provider::Claude);
         let mut picked = provider;
@@ -374,7 +373,6 @@ impl App {
 
 const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
-/// Local midnight of today and the six days before, oldest first.
 fn last_week(now: i64) -> [i64; 7] {
     let mut days = [crate::core::day_start(now); 7];
     for n in (0..6).rev() {

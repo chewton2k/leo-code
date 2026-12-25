@@ -49,14 +49,11 @@ pub(super) fn full_timestamp(secs: i64) -> String {
     unsafe { libc::localtime_r(&at, &mut tm) };
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let month = MONTHS.get(tm.tm_mon.clamp(0, 11) as usize).copied().unwrap_or("");
-    let hour = tm.tm_hour;
     format!(
-        "{month} {}, {} at {}:{:02} {}",
+        "{month} {}, {} at {}",
         tm.tm_mday,
         tm.tm_year + 1900,
-        if hour % 12 == 0 { 12 } else { hour % 12 },
-        tm.tm_min,
-        if hour < 12 { "am" } else { "pm" }
+        crate::theme::format_time(tm.tm_hour, tm.tm_min, false)
     )
 }
 
@@ -659,8 +656,8 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let open = ui.add(
                         egui::Button::new((
-                            RichText::new("Open thread").font(medium(13.0)).color(p().page),
-                            ico(icon::ARROW_UP_RIGHT).size(13.0).color(p().page),
+                            RichText::new("Open thread").font(medium(13.0)).color(p().on_accent),
+                            ico(icon::ARROW_UP_RIGHT).size(13.0).color(p().on_accent),
                         ))
                         .fill(p().accent)
                         .corner_radius(CornerRadius::same(8))

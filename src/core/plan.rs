@@ -6,12 +6,10 @@ const DAY_SHARES: usize = 40;
 const STALE_AFTER: i64 = 6 * 3600;
 
 impl Core {
-    /// `thread` used `provider` since its last plan reading, so a share of the next rise is its own.
     pub(crate) fn plan_ran(&self, provider: Provider, thread: &str) {
         self.plan_ran.lock().unwrap_or_else(|e| e.into_inner()).insert((provider, thread.to_string()));
     }
 
-    /// The provider's weekly window is `percent` used. Any rise is split evenly between the threads that ran.
     pub(crate) fn week_reading(&self, provider: Provider, percent: f64, resets_at: Option<i64>) {
         let now = unix_now();
         self.update(|st| {
@@ -46,13 +44,11 @@ impl Core {
         });
     }
 
-    /// `Some(false)` while the provider is being asked for its plan use, `Some(true)` when that failed.
     pub fn plan_fetching(&self, provider: Provider) -> Option<bool> {
         self.plan_fetching.lock().unwrap_or_else(|e| e.into_inner()).get(&provider).copied()
     }
 }
 
-/// The top thread a worker belongs to, with its title.
 fn lead_of(st: &State, id: &str) -> Option<(String, String)> {
     let mut t = st.thread(id)?;
     while let Some(parent) = t.parent.as_deref().and_then(|p| st.thread(p)) {
@@ -61,7 +57,6 @@ fn lead_of(st: &State, id: &str) -> Option<(String, String)> {
     Some((t.id.clone(), truncate(&t.title, 80)))
 }
 
-/// Add a reading to `week`. True once the threads that ran have been given their share.
 fn record(week: &mut WeekUse, percent: f64, resets_at: Option<i64>, now: i64, threads: &[(String, String)]) -> bool {
     let reset = resets_at.unwrap_or(0);
     let Some(last) = week.reading else {
