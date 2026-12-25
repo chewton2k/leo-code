@@ -438,12 +438,18 @@ pub struct Thread {
     pub cwd: Option<String>,
     #[serde(default)]
     pub worktree_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base: Option<String>,
     /// Delegation tier this worker was started at, if any.
     #[serde(default)]
     pub tier: Option<String>,
     pub status: Status,
     /// Claude session id or Codex thread id, used to resume.
     pub session: Option<String>,
+    /// The terminal chat this thread was imported from. While `session` still names it, the next
+    /// turn forks it so the original transcript is never written to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported: Option<String>,
     #[serde(default)]
     pub depth: u8,
     #[serde(default)]
@@ -564,6 +570,10 @@ pub struct Helper {
 }
 
 impl Thread {
+    pub fn on_borrowed_session(&self) -> bool {
+        self.session.is_some() && self.session == self.imported
+    }
+
     /// Returns whether an agent just ended, which is when it is worth saving.
     pub fn see_helper(&mut self, mut seen: Helper, mut status: Option<HelperStatus>) -> bool {
         use HelperStatus::{Running, Stopped};
@@ -707,9 +717,11 @@ impl Thread {
             effort: self.effort.clone(),
             cwd: self.cwd.clone(),
             worktree_pending: self.worktree_pending,
+            worktree_base: self.worktree_base.clone(),
             tier: self.tier.clone(),
             status: self.status,
             session: self.session.clone(),
+            imported: self.imported.clone(),
             depth: self.depth,
             final_text: None,
             last_turn_stopped: self.last_turn_stopped,
@@ -757,6 +769,7 @@ pub const WEEKDAYS: u8 = 0b011_1110;
 pub enum Cadence {
     At { days: u8, hour: u8, min: u8 },
     Hours(u32),
+    Once { at: i64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -785,6 +798,20 @@ pub struct Schedule {
     pub missed_at: Option<i64>,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub worktree: bool,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub only_if: Option<String>,
+    #[serde(default)]
+    pub checking: Option<i64>,
+}
+
+impl Schedule {
+    pub fn spent(&self) -> bool {
+        matches!(self.cadence, Cadence::Once { at } if self.last_slot == Some(at))
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1551,9 +1578,11 @@ mod tests {
             effort: None,
             cwd: None,
             worktree_pending: false,
+            worktree_base: None,
             tier: None,
             status,
             session: None,
+            imported: None,
             depth: 0,
             final_text: None,
             last_turn_stopped: false,
@@ -1671,9 +1700,11 @@ mod tests {
                 effort: None,
                 cwd: None,
                 worktree_pending: false,
+                worktree_base: None,
                 tier: None,
                 status: Status::Idle,
                 session: None,
+                imported: None,
                 depth: 0,
                 final_text: None,
                 last_turn_stopped: false,

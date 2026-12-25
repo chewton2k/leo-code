@@ -1526,6 +1526,27 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_cannot_create_or_change_a_schedule() {
+        let r = Running::new();
+        let project = r.core.lock().projects[0].id.clone();
+        let saved = json!({"id": "s", "name": "n", "project": project, "prompt": "go", "enabled": false, "cadence": {"Hours": 1}, "provider": "claude", "model": "m", "only_if": "true"});
+        let kept: crate::state::Schedule = serde_json::from_value(saved.clone()).unwrap();
+        r.core.update(|st| st.schedules.push(kept.clone()));
+        let mut body = saved;
+        body["only_if"] = "id".into();
+        let mut paths = vec!["/api/schedules".to_string(), "/api/schedules/s".into(), "/api/settings".into(), "/api/state".into()];
+        paths.push(format!("/api/projects/{project}/schedules"));
+        for path in paths {
+            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                let code = r.send_with(method, &path, body.clone()).0;
+                assert!(code >= 400, "{method} {path}: {code}");
+            }
+        }
+        r.post("message", json!({"text": "hi", "schedules": [body]}));
+        assert_eq!(r.core.lock().schedules, [kept]);
+    }
+
+    #[test]
     fn only_the_current_token_reaches_the_api_and_turning_it_off_refuses_everything() {
         let r = Running::new();
         assert_eq!(r.request("GET", "/api/threads", "", "").0, 401);

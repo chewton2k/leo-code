@@ -93,6 +93,22 @@ pub(super) fn insert_cite(draft: &mut String, pastes: &mut HashMap<String, Strin
     Some(chip)
 }
 
+pub(super) fn cited(draft: &str, pastes: &HashMap<String, String>, chip: &str) -> Option<usize> {
+    draft.match_indices(chip).map(|(at, _)| at).find(|&at| chip_at(draft, at, pastes).is_some_and(|(len, _)| len == chip.len()))
+}
+
+pub(super) fn remove_cite(draft: &mut String, pastes: &mut HashMap<String, String>, chip: &str) {
+    if let Some(at) = cited(draft, pastes, chip) {
+        let rest = draft[at + chip.len()..].trim_start_matches('\n').to_owned();
+        draft.truncate(at);
+        draft.push_str(&rest);
+        if draft.trim().is_empty() {
+            draft.clear();
+        }
+    }
+    pastes.remove(chip);
+}
+
 fn chip_at<'a>(text: &str, at: usize, pastes: &'a HashMap<String, String>) -> Option<(usize, &'a str)> {
     let rest = &text[at..];
     if rest.starts_with(icon::QUOTES) {

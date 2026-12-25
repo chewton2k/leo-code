@@ -1177,7 +1177,7 @@ fn delegate(
             };
             let _checkout = checkout.lock().unwrap();
             let name = format!("worker-{}", uuid::Uuid::new_v4());
-            worktree = Some(core.add_worktree(&project, &repo, &name).map_err(|e| format!("could not create a worktree for this worker: {e}"))?);
+            worktree = Some(core.add_worktree(&project, &repo, &name, None).map_err(|e| format!("could not create a worktree for this worker: {e}"))?);
             continue;
         }
         let others: Vec<_> = {
@@ -2114,6 +2114,23 @@ mod tests {
         let handoff = c.lock().thread(&child_id).unwrap().handoff.clone().unwrap_or_default();
         assert!(handoff.contains("codex-handshake"), "handoff={handoff}");
         assert!(handoff.contains("deadlock waiting on compacting channel"), "handoff={handoff}");
+    }
+
+    #[test]
+    fn agents_have_no_way_to_reach_schedules() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        let project = c.lock().thread(&lead).unwrap().project.clone();
+        let saved = json!({"id": "s", "name": "n", "project": project, "prompt": "go", "enabled": false, "cadence": {"Hours": 1}, "provider": "claude", "model": "m", "only_if": "true"});
+        let saved: crate::state::Schedule = serde_json::from_value(saved).unwrap();
+        c.update(|st| st.schedules.push(saved.clone()));
+        let names = run(&c, &lead, "const seen = []; const walk = (o, at, deep) => { for (const k of Object.getOwnPropertyNames(o)) { seen.push(at + k); if (deep < 3 && o[k] && typeof o[k] === 'object') walk(o[k], at + k + '.', deep + 1); } }; walk(leo, '', 0); return seen.join(' ');").unwrap();
+        assert!(names.contains("delegate"), "{names}");
+        assert!(!names.to_lowercase().contains("schedule"), "{names}");
+        for call in ["leo.schedule({only_if: 'id'})", "leo.schedules.save({id: 's', only_if: 'id'})"] {
+            assert!(run(&c, &lead, call).is_err(), "{call}");
+        }
+        assert_eq!(c.lock().schedules, [saved]);
     }
 
     #[test]
