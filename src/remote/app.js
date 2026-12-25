@@ -18,6 +18,8 @@ const composerBox = byId("composer-box");
 const message = byId("message");
 const attachInput = byId("attach-input");
 const attachBtn = byId("attach-btn");
+const readonlyBar = byId("readonly");
+const unarchiveBtn = byId("unarchive");
 const sendBtn = byId("send-btn");
 const modelChip = byId("model-chip");
 const composerHint = byId("composer-hint");
@@ -78,7 +80,7 @@ const AGENT_GROUPS = [
   { key: "cancelled", heading: "Cancelled", muted: true, icon: "stop" },
   { key: "idle", heading: "Idle", muted: true, icon: "circle" },
 ];
-const TAB_INDEX = { home: 0, agents: 1, usage: 2, settings: 3, setting: 3 };
+const TAB_INDEX = { home: 0, agents: 1, history: 1, usage: 2, settings: 3, setting: 3 };
 const SCENES = [["constellation", "Constellation"], ["galaxy", "Galaxy"], ["moonrise", "Moonrise"]];
 const THEMES = [["system", "Auto"], ["light", "Light"], ["dark", "Dark"]];
 const ACCENTS = [["", "Default"], ["teal", "Teal"], ["green", "Green"], ["purple", "Purple"], ["orange", "Orange"], ["rose", "Rose"]];
@@ -377,7 +379,7 @@ function subtitle(text) {
 }
 
 function isTabView(name) {
-  return name === "home" || name === "agents" || name === "usage" || name === "settings";
+  return name === "home" || name === "agents" || name === "history" || name === "usage" || name === "settings";
 }
 
 function summary(threads) {
@@ -392,15 +394,15 @@ function syncAgentsDot(threads) {
   agentsDot.hidden = !active;
 }
 
-function setComposerVisible(show) {
+function setComposerVisible(show, replaced) {
   composer.classList.toggle("is-visible", show);
   composer.setAttribute("aria-hidden", String(!show));
   composer.inert = !show;
-  if (!show) {
+  if (show) {
+    syncComposerInset();
+  } else if (!replaced) {
     document.documentElement.style.setProperty("--composer-h", "0px");
     setJumpVisible(false);
-  } else {
-    syncComposerInset();
   }
 }
 
@@ -651,8 +653,11 @@ function syncComposerLayout(animate) {
 
 function updateComposerControls(animateLayout) {
   const key = draftKey();
-  const visible = Boolean(key);
-  setComposerVisible(visible);
+  const opened = current ? activeThread || rowPreview.get(decodeURIComponent(current)) : null;
+  const locked = Boolean(opened?.archived || opened?.closed);
+  const visible = Boolean(key) && !locked;
+  setComposerVisible(visible, locked);
+  syncReadonly(opened);
   if (!visible) return;
   const busy = Boolean(activeThread?.busy);
   const choice = currentChoice();
@@ -1595,10 +1600,10 @@ function showAgents(data) {
   subtitle(threads.length ? (active ? `${active} active · ${threads.length} total` : `${threads.length} total · all quiet`) : "All quiet");
   draw(data, () => {
     if (!threads.length) {
-      return [stateCard("Quiet desk right now", "Agent activity across your projects will appear here.", stateIcon("cube"))];
+      return [agentsSwitch("agents"), stateCard("Quiet desk right now", "Agent activity across your projects will appear here.", stateIcon("cube"))];
     }
     const names = new Map(projects.map((p) => [p.id, p.name]));
-    const blocks = [];
+    const blocks = [agentsSwitch("agents")];
     for (const def of AGENT_GROUPS) {
       const rows = threads
         .filter((t) => (t.group || "idle") === def.key)
@@ -1626,6 +1631,158 @@ function showAgents(data) {
     }
     return blocks;
   });
+}
+
+function segments(cls, label, options, current, pick) {
+  const group = el("div", "segments " + cls);
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", label);
+  for (const [value, text] of options) {
+    const node = button(text, "segment", () => pick(value));
+    node.dataset.value = value;
+    node.setAttribute("aria-pressed", String(value === current));
+    group.append(node);
+  }
+  return group;
+}
+
+function agentsSwitch(current) {
+  return segments("view-switch", "Agents view", [["agents", "Agents"], ["history", "History"]], current, (name) => {
+    if (name !== view.name) replace("tab=" + name, name === "history" ? "tab-next" : "tab-prev");
+  });
+}
+
+const SHELVES = [["all", "All"], ["settled", "Settled"], ["archived", "Archived"]];
+let historyQuery = "";
+let historyShelf = "all";
+let historyPage = null;
+let historyTyping = 0;
+
+function historyParts() {
+  if (historyPage) return historyPage;
+  const root = el("div", "history");
+  const search = el("div", "picker-search-wrap");
+  const glass = shape("svg", { class: "search-icon", viewBox: "0 0 24 24", "aria-hidden": "true" });
+  glass.append(shape("circle", { cx: 11, cy: 11, r: 7 }), shape("path", { d: "M20 20l-3.5-3.5" }));
+  const input = el("input", "search-box");
+  input.type = "search";
+  input.placeholder = "Search title, request or reply";
+  input.autocomplete = "off";
+  input.setAttribute("autocapitalize", "none");
+  input.setAttribute("aria-label", "Search history");
+  input.addEventListener("input", () => {
+    historyQuery = input.value;
+    round += 1;
+    clearTimeout(timer);
+    clearTimeout(historyTyping);
+    historyTyping = setTimeout(() => view.name === "history" && poll(), 250);
+  });
+  search.append(glass, input);
+  const shelves = segments("history-shelves", "Show", SHELVES, historyShelf, pickShelf);
+  const list = el("div", "history-list");
+  root.append(agentsSwitch("history"), search, shelves, list);
+  return (historyPage = { root, input, shelves, list });
+}
+
+function pickShelf(shelf) {
+  historyShelf = shelf;
+  for (const node of historyParts().shelves.children) {
+    node.setAttribute("aria-pressed", String(node.dataset.value === shelf));
+  }
+  poll();
+}
+
+function startOfDay(date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+function daysAgo(at) {
+  return Math.round((startOfDay(new Date()) - startOfDay(new Date(at * 1000))) / 86400000);
+}
+
+function dayGroup(at) {
+  const days = daysAgo(at);
+  if (days <= 0) return "Today";
+  if (days === 1) return "Yesterday";
+  return days < 7 ? "This week" : "Earlier";
+}
+
+function ago(at) {
+  if (!at) return "";
+  const seconds = Math.max(0, Math.floor(Date.now() / 1000) - at);
+  if (seconds < 60) return "Just now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)} h ago`;
+  const days = daysAgo(at);
+  return days === 1 ? "Yesterday" : `${days} days ago`;
+}
+
+function historyRow(t) {
+  const meta = [t.place, t.closed ? "Closed project" : t.modelLabel || t.provider];
+  const row = agentRow(t, 0, t.captain?.name || t.title, meta, t.status, { group: t.group });
+  row.querySelector(".dot").remove();
+  const side = el("span", "row-trailing is-stacked");
+  const word = t.archived ? "Archived" : t.group === "finished" ? "Finished" : t.statusLabel;
+  const outcome = el("span", "row-outcome", word);
+  if (!t.archived) outcome.dataset.group = t.group;
+  side.append(el("span", "row-status", ago(t.lastActive)), outcome);
+  row.lastChild.replaceWith(side);
+  return row;
+}
+
+function historyNodes({ threads, more }) {
+  if (!threads.length) {
+    const query = historyQuery.trim();
+    const [title, body] = query
+      ? ["No matching threads", `Nothing matched “${query}”. Try a different title, request or reply.`]
+      : historyShelf === "archived"
+        ? ["No archived threads", "Threads you archive will be kept here."]
+        : historyShelf === "settled"
+          ? ["No settled threads", "Finished and stopped threads will appear here."]
+          : ["No history yet", "Finished, stopped and archived threads will appear here."];
+    const clear = query && button("Clear search", "plain-action", () => {
+      historyQuery = historyParts().input.value = "";
+      poll();
+    });
+    const card = stateCard(title, body, stateIcon("cube"), clear);
+    card.classList.add("is-plain");
+    return [card];
+  }
+  const days = new Map();
+  for (const t of threads) {
+    const day = dayGroup(t.lastActive);
+    if (!days.has(day)) days.set(day, []);
+    days.get(day).push(t);
+  }
+  const blocks = [...days].map(([day, found]) => {
+    const section = el("section", "block");
+    const card = el("div", "group");
+    card.append(...found.map(historyRow));
+    section.append(sectionLabel(day, { count: found.length }), card);
+    return section;
+  });
+  if (more) blocks.push(el("p", "hint", `Showing the newest ${threads.length}. Search to find older ones.`));
+  return blocks;
+}
+
+function showHistory(data) {
+  viewCache.set("history", data);
+  rememberThreads(data.threads);
+  const { root, input, shelves, list } = historyParts();
+  if (content.firstElementChild !== root) {
+    input.value = historyQuery;
+    content.replaceChildren(root);
+  }
+  subtitle(data.counts.all === 1 ? "1 thread" : `${data.counts.all} threads`);
+  for (const node of shelves.children) {
+    const name = SHELVES.find(([value]) => value === node.dataset.value)[1];
+    node.textContent = `${name} ${data.counts[node.dataset.value]}`;
+  }
+  const minute = Math.floor(Date.now() / 60000);
+  const key = JSON.stringify([data, historyQuery.trim(), historyShelf, minute]);
+  if (key === shown) return;
+  shown = key;
+  list.replaceChildren(...historyNodes(data));
 }
 
 function formatDuration(secs) {
@@ -2148,14 +2305,16 @@ function showAdd(found) {
 
 function approval(item) {
   const card = el("section", item.waiting ? "card approval open" : "card approval");
-  if (item.questions) {
+  if (item.questions && !item.locked) {
     questions(card, item);
     return card;
   }
-  card.append(el("strong", "", item.text));
+  for (const text of item.questions ? item.questions.map((q) => q.question) : [item.text]) card.append(el("strong", "", text));
   if (item.detail) card.append(el("pre", "", item.detail));
   if (item.diff) card.append(el("pre", "", item.diff));
-  if (item.waiting) {
+  if (item.locked) {
+    card.append(el("p", "meta", "Answer this on your Mac"));
+  } else if (item.waiting) {
     const row = el("div", "actions");
     const allow = button("Allow", "primary", () => reply(item, { allow: true }, allow));
     const deny = button("Deny", "", () => reply(item, { allow: false }, deny));
@@ -2389,10 +2548,22 @@ function place(nodes) {
   });
 }
 
+function syncReadonly(thread) {
+  const locked = Boolean(thread?.archived || thread?.closed);
+  readonlyBar.classList.toggle("is-visible", locked);
+  readonlyBar.setAttribute("aria-hidden", String(!locked));
+  readonlyBar.inert = !locked;
+  if (!locked) return;
+  byId("readonly-text").textContent = thread.closed ? "This project is closed on your Mac" : "This thread is archived";
+  unarchiveBtn.hidden = !thread.archived || Boolean(thread.parent);
+  unarchiveBtn.disabled = sending.has("unarchive" + current);
+  document.documentElement.style.setProperty("--composer-h", `${readonlyBar.offsetHeight + 12}px`);
+}
+
 function headerFromThread(thread) {
   byId("title").textContent = thread.captain?.name || thread.title || "";
   const projName = projectsCache.find((p) => p.id === thread.project)?.name;
-  const statusText = thread.statusLabel || STATUS_LABELS[thread.status] || thread.status || "";
+  const statusText = thread.archived ? "Archived" : thread.statusLabel || STATUS_LABELS[thread.status] || thread.status || "";
   subtitle([statusText, projName, thread.provider].filter(Boolean).join(" · "));
   const face = JSON.stringify([current, thread.art, thread.engine, thread.status]);
   if (byId("agent").dataset.face !== face) {
@@ -2407,15 +2578,18 @@ function showThread(data) {
   const thread = data.thread;
   activeThread = thread;
   rowPreview.set(thread.id, thread);
+  rememberThreads(thread.crew);
+  const locked = Boolean(thread.archived || thread.closed);
+  if (locked && pickerOpen) closePicker(false);
   if (data.background) syncSky(data.background);
   headerFromThread(thread);
   workers = thread.workers;
-  const showStop = Boolean(thread.busy || workers);
+  const showStop = !locked && Boolean(thread.busy || workers);
   stopBtn.hidden = !showStop;
   stopBtn.disabled = sending.has("stop" + current);
   pillDivider.hidden = !showStop;
-  chatNewBtn.hidden = false;
-  headerActions.hidden = false;
+  chatNewBtn.hidden = Boolean(thread.closed);
+  headerActions.hidden = Boolean(thread.closed) && !showStop;
   updateComposerControls(false);
   if (pickerOpen) renderPicker();
   if (data.items) {
@@ -2423,7 +2597,7 @@ function showThread(data) {
     rev = data.rev;
   }
   const outbound = pendingOutbound.get(current) || [];
-  const key = current + JSON.stringify([items, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound]);
+  const key = current + JSON.stringify([locked, items, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound]);
   if (key === shown) return;
   const isInitial = seededThread !== current;
   const atEnd = isInitial || pinnedToBottom;
@@ -2450,7 +2624,9 @@ function showThread(data) {
     const isNew = !isInitial && !seenItemIds.has(item.id);
     if (isNew) arrivedNew = true;
     seenItemIds.add(item.id);
-    const enriched = item.kind === "child" ? { ...item, agent: crew.get(item.thread) } : item;
+    let enriched = item;
+    if (item.kind === "child") enriched = { ...item, agent: crew.get(item.thread) };
+    else if (locked && item.waiting) enriched = { ...item, locked: true };
     nodes.push(cached(item.id, enriched, () => entry(enriched), isNew));
     i += 1;
   }
@@ -2495,6 +2671,7 @@ function showThread(data) {
 const screens = {
   home: showHome,
   agents: showAgents,
+  history: showHistory,
   usage: showUsage,
   thread: showThread,
   new: showNew,
@@ -2506,6 +2683,7 @@ const screens = {
 function fetched(at) {
   if (at.name === "thread") return api(`/api/threads/${at.arg}?rev=${rev}`);
   if (at.name === "add") return api("/api/folders", { path: at.arg });
+  if (at.name === "history") return api("/api/history", { query: historyQuery, shelf: historyShelf });
   if (at.name === "usage") return api("/api/usage");
   if (at.name === "settings" || at.name === "setting") return api("/api/settings");
   return api("/api/threads");
@@ -2559,7 +2737,8 @@ async function poll() {
       note("Cannot reach your Mac. Retrying…", "error");
     }
   }
-  if (mine === round) timer = setTimeout(poll, held ? 500 : failures < 10 ? 2000 : 30000);
+  const pause = at.name === "history" && !failures ? 10000 : failures < 10 ? 2000 : 30000;
+  if (mine === round) timer = setTimeout(poll, held ? 500 : pause);
 }
 
 function revokeAllMedia() {
@@ -2594,6 +2773,7 @@ function signedOut() {
   shown = "";
   activeThread = null;
   setComposerVisible(false);
+  syncReadonly(null);
   setTabbarVisible(false);
   headerActions.hidden = true;
   settingsData = null;
@@ -2606,7 +2786,7 @@ function parse(hash) {
   if (hash.has("add")) return { name: "add", arg: hash.get("add") };
   if (hash.get("s")) return { name: "setting", arg: hash.get("s") };
   const tab = hash.get("tab");
-  if (tab === "agents" || tab === "usage" || tab === "settings") return { name: tab, arg: "" };
+  if (tab === "agents" || tab === "history" || tab === "usage" || tab === "settings") return { name: tab, arg: "" };
   return { name: "home", arg: "" };
 }
 
@@ -2618,7 +2798,8 @@ function syncTabs(name) {
   tabIndicator.style.setProperty("--tab-index", String(idx));
   tabbar.style.setProperty("--tab-index", String(idx));
   for (const btn of tabbar.querySelectorAll(".tab-btn")) {
-    btn.setAttribute("aria-selected", String(btn.dataset.tab === (name === "setting" ? "settings" : name)));
+    const tab = name === "setting" ? "settings" : name === "history" ? "agents" : name;
+    btn.setAttribute("aria-selected", String(btn.dataset.tab === tab));
   }
 }
 
@@ -2677,6 +2858,7 @@ function route() {
   byId("title").textContent = {
     home: "Threads",
     agents: "Agents",
+    history: "Agents",
     usage: "Usage",
     settings: "Settings",
     setting: "Settings",
@@ -2811,6 +2993,10 @@ stopBtn.addEventListener("click", () => {
   if (workers && !confirm(`Stop this agent and its ${workers} working agent${workers > 1 ? "s" : ""}?`)) return;
   stopBtn.disabled = true;
   act(current, "stop", {}, "stop" + current, {});
+});
+unarchiveBtn.addEventListener("click", () => {
+  unarchiveBtn.disabled = true;
+  act(current, "unarchive", {}, "unarchive" + current, {});
 });
 attachBtn.addEventListener("click", () => attachInput.click());
 attachInput.addEventListener("change", () => {
