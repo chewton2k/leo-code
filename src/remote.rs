@@ -793,7 +793,7 @@ fn project_icon_png(core: &Core, remote: &Remote, project_id: &str) -> Result<Ve
 
 pub(crate) fn phone_sky(saved: &str) -> &'static str {
     match crate::ui::sky_scene(saved) {
-        scene @ ("constellation" | "galaxy" | "moonrise" | "none") => scene,
+        scene @ ("constellation" | "galaxy" | "moonrise" | "bamboo" | "temple" | "none") => scene,
         _ => "constellation",
     }
 }
@@ -803,6 +803,8 @@ fn sky_png(remote: &Remote, scene: &str, query: &str) -> Result<Vec<u8>, u16> {
         "constellation" => "constellation",
         "galaxy" => "galaxy",
         "moonrise" => "moonrise",
+        "bamboo" => "bamboo",
+        "temple" => "temple",
         _ => return Err(404),
     };
     let light = query.split('&').any(|part| part == "tone=light");
@@ -1065,6 +1067,7 @@ fn summary(state: &State, t: &Thread) -> Value {
         "statusLabel": status_label,
         "activity": crate::ui::agent_activity(t),
         "lastActive": t.last_active,
+        "branch": t.cwd.as_deref().filter(|cwd| cwd.contains("/.leo/worktrees/")).map(|cwd| state.branch_of(cwd)),
         "stepsDone": progress.map(|(done, _)| done),
         "stepsTotal": progress.map(|(_, total)| total),
         "queueCount": t.queue.len(),
@@ -1131,6 +1134,14 @@ struct KeepModes {
     id: String,
     until: bool,
     review: bool,
+}
+
+fn keep_modes(t: &Thread) -> KeepModes {
+    KeepModes {
+        id: t.id.clone(),
+        until: t.harness.until.is_some(),
+        review: t.harness.goal.as_ref().is_some_and(|g| g.cmd == crate::core::REVIEW),
+    }
 }
 
 fn clear_keep_modes(core: &Arc<Core>, items: Vec<KeepModes>) {
@@ -1365,9 +1376,12 @@ fn listing(state: &State) -> Value {
         "defaultModel": state.settings.model,
         "defaultEffort": state.settings.effort,
         "background": phone_sky(&state.settings.background),
+        "backgroundStrength": state.settings.background_strength,
+        "accent": crate::theme::accent_id(&state.settings.accent),
         "theme": state.settings.theme,
         "reduceMotion": state.settings.reduce_motion,
         "keepWorking": keep_working_json(state),
+        "steerMidTurn": state.settings.steer_mid_turn,
     })
 }
 
@@ -1869,18 +1883,13 @@ fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, peer: IpA
         state
             .thread(id)
             .filter(|t| t.parent.is_none() && !State::is_captain_lead(t) && !state.working(id))
-            .map(|t| (t.harness.until.is_some(), t.harness.goal.as_ref().is_some_and(|g| g.cmd == crate::core::REVIEW)))
+            .map(keep_modes)
     } else {
         None
     };
     let settled = settle_info.is_some();
-    if let Some((has_until, has_review)) = settle_info {
-        if has_until {
-            core.set_until(id, "off");
-        }
-        if has_review {
-            core.set_goal(id, "off");
-        }
+    if let Some(modes) = settle_info {
+        clear_keep_modes(core, vec![modes]);
         core.set_archived(id, true);
     }
     core.log_event("remote", id, json!({"action": "pr merge", "number": pr.number, "head": pr.head, "base": pr.base, "settled": settled, "peer": peer.to_string()}));
@@ -1901,6 +1910,12 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
     };
     let name = match action {
         ["messages"] => {
+            let steer = match body.get("mode") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(m)) if m == "queue" => false,
+                Some(Value::String(m)) if m == "steer" => true,
+                _ => return Err(400),
+            };
             let (images, refs) = resolve_attachments(core, remote, body)?;
             if walled && !refs.is_empty() {
                 return Err(403);
@@ -1913,7 +1928,11 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 return Ok(());
             }
             mark_uploads_sent(remote, body);
-            core.send_with(id, &text, images);
+            if steer && images.is_empty() {
+                core.steer(id, &text).map_err(|_| 409u16)?;
+            } else {
+                core.send_with(id, &text, images);
+            }
             "message"
         }
         ["model"] => {
@@ -1940,6 +1959,15 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
         ["stop"] => {
             core.stop(id);
             "stop"
+        }
+        ["archive"] => {
+            let modes = {
+                let state = core.lock();
+                visible(&state, id).filter(|t| t.parent.is_none() && !State::is_captain_lead(t)).map(keep_modes)
+            };
+            clear_keep_modes(core, vec![modes.ok_or(403u16)?]);
+            core.set_archived(id, true);
+            "archive"
         }
         ["approvals", item] => {
             decide(core, id, item, body)?;
@@ -2393,12 +2421,56 @@ mod tests {
         assert_eq!(r.post("unarchive", Value::Null), 202);
         assert!(!r.core.lock().thread(&r.id).unwrap().archived);
         assert_eq!(r.post("unarchive", Value::Null), 404);
+        assert_eq!(r.request("POST", &format!("/api/threads/{}/archive", r.id), "wrong", "").0, 401);
+        r.core.edit(&r.id, |t| t.harness.until = Some(crate::state::Until { at: i64::MAX, started: 0, mission: String::new(), idle: 0 }));
+        assert_eq!(r.post("archive", Value::Null), 202);
+        assert!(r.core.lock().thread(&r.id).unwrap().archived);
+        assert!(r.core.lock().thread(&r.id).unwrap().harness.until.is_none());
+        assert_eq!(r.post("archive", Value::Null), 404);
+        assert_eq!(r.post("unarchive", Value::Null), 202);
+        assert!(!r.core.lock().thread(&r.id).unwrap().archived);
         let project = r.core.lock().thread(&r.id).unwrap().project.clone();
         r.core.set_project_archived(&project, true);
         let read = r.read();
         assert_eq!((read["thread"]["closed"].as_bool(), read["thread"]["archived"].as_bool()), (Some(true), Some(false)));
         assert_eq!(r.post("messages", json!({"text": "hi"})), 404);
         assert_eq!(ids(json!({})), (1, 0));
+    }
+
+    #[test]
+    fn archive_refuses_workers_and_captain_leads() {
+        let r = Running::new();
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let worker = r.core.new_thread(&project, Provider::Claude, "default", Some(&r.id));
+        let lead = r.core.new_thread(&project, Provider::Claude, "default", None);
+        r.core.edit(&lead, |t| {
+            t.captain = Some(Captain {
+                name: "Ada".into(),
+                role: "Captain".into(),
+                sprite: "leo".into(),
+                home: None,
+                chief: false,
+                ..Default::default()
+            });
+        });
+        let job = r.core.new_thread(&project, Provider::Claude, "default", None);
+        r.core.edit(&job, |t| {
+            t.captain = Some(Captain {
+                name: "Ada".into(),
+                role: "Job".into(),
+                sprite: "leo".into(),
+                home: Some(lead.clone()),
+                chief: false,
+                ..Default::default()
+            });
+        });
+
+        assert_eq!(r.request("POST", &format!("/api/threads/{worker}/archive"), &r.token, "").0, 403);
+        assert!(!r.core.lock().thread(&worker).unwrap().archived);
+
+        assert_eq!(r.request("POST", &format!("/api/threads/{lead}/archive"), &r.token, "").0, 403);
+        assert!(!r.core.lock().thread(&lead).unwrap().archived);
+        assert!(!r.core.lock().thread(&job).unwrap().archived);
     }
 
     #[test]
@@ -2429,6 +2501,27 @@ mod tests {
         assert_eq!(r.post("messages", json!({"text": "lost"})), 409);
         assert_eq!(r.core.lock().thread(&r.id).unwrap().queue.len(), 1);
         assert_eq!(r.core.event_count("remote"), 1);
+    }
+
+    #[test]
+    fn steer_mode_records_steer_item_and_rejects_bad_mode() {
+        let r = Running::new();
+        r.core.edit(&r.id, |t| t.status = Status::Running);
+        assert_eq!(r.post("messages", json!({"text": "bad", "mode": "turbo"})), 400);
+        assert_eq!(r.post("messages", json!({"text": "steer me", "id": "s1", "mode": "steer"})), 202);
+        let recorded = {
+            let st = r.core.lock();
+            let t = st.thread(&r.id).unwrap();
+            t.items.iter().any(|i| i.text.contains("steer me")) || t.queue.iter().any(|q| q == "steer me")
+        };
+        assert!(recorded);
+        assert_eq!(r.post("messages", json!({"text": "steer me", "id": "s1", "mode": "steer"})), 202);
+        let count = {
+            let st = r.core.lock();
+            let t = st.thread(&r.id).unwrap();
+            t.items.iter().filter(|i| i.text.contains("steer me")).count()
+        };
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -2784,15 +2877,17 @@ mod tests {
         assert_eq!(r.request("GET", "/api/sky/unknown", &r.token, "").0, 404);
         assert_eq!(r.request("GET", "/api/sky/galaxy?tone=dark", &r.token, "").0, 200);
         assert_eq!(r.request("GET", "/api/sky/moonrise?tone=light", &r.token, "").0, 200);
+        assert_eq!(r.request("GET", "/api/sky/bamboo?tone=dark", &r.token, "").0, 200);
+        assert_eq!(r.request("GET", "/api/sky/temple?tone=light", &r.token, "").0, 200);
         r.core.update(|st| st.settings.background = "galaxy".into());
         assert_eq!(r.get("/api/threads").1["background"], "galaxy");
         assert_eq!(r.read()["background"], "galaxy");
         r.core.update(|st| st.settings.background = "none".into());
         assert_eq!(r.read()["background"], "none");
-        for desktop_only in ["bamboo", "temple"] {
-            r.core.update(|st| st.settings.background = desktop_only.into());
-            assert_eq!(r.get("/api/threads").1["background"], "constellation");
-            assert_eq!(r.read()["background"], "constellation");
+        for scene in ["bamboo", "temple"] {
+            r.core.update(|st| st.settings.background = scene.into());
+            assert_eq!(r.get("/api/threads").1["background"], scene);
+            assert_eq!(r.read()["background"], scene);
         }
 
         r.core.set_project_archived(&project, true);
@@ -3014,7 +3109,7 @@ mod tests {
             assert!(!body.contains(secret), "{secret}");
         }
         let read: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!((read["theme"].as_str(), read["reduceMotion"].as_bool()), (Some("system"), Some(false)));
+        assert_eq!((read["theme"].as_str(), read["reduceMotion"].as_bool(), read["steerMidTurn"].as_bool()), (Some("system"), Some(false), Some(false)));
         assert_eq!(settings_row(&read, "autonomous")["value"], true);
         assert!(body.contains("shelved"));
         r.core.update(|st| st.settings.remote = false);
@@ -3054,6 +3149,8 @@ mod tests {
             assert!(now.as_f64().map_or(now == *value, |n| (n - value.as_f64().unwrap()).abs() < 0.001), "{field}: {now}");
         }
         assert_eq!(patch(&r, json!({"field": "model", "value": {"provider": "claude", "model": "claude-sonnet-5-6", "effort": "low"}})).0, 200);
+        assert_eq!(r.get("/api/threads").1["steerMidTurn"], true);
+        assert_eq!(r.get("/api/settings").1["steerMidTurn"], true);
         r.core.store.flush();
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(r.core.store.dir().join("state.json")).unwrap()).unwrap();
         let kept = &saved["settings"];

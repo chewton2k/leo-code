@@ -75,6 +75,17 @@ pub struct Trajectory {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub failure: String,
     pub ts: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worker: String,
+    /// The lead's check of the result; None until it reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<bool>,
+}
+
+impl Trajectory {
+    fn failed(&self) -> bool {
+        !self.ok || self.spiked || self.passed == Some(false)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -884,8 +895,18 @@ impl Memory {
         });
     }
 
+    /// A failed check stays failed, even if a later correction passes. False when `worker` has no recorded run.
+    pub fn judge(&self, store: &Store, project: &str, worker: &str, passed: bool) -> bool {
+        self.with_project(store, project, |mem| {
+            let Some(run) = mem.trajectories.iter_mut().rev().find(|t| t.worker == worker) else { return false };
+            run.passed = Some(passed && run.passed != Some(false));
+            persist(store, project, mem);
+            true
+        })
+    }
+
     /// Outcome-based routing hint (SONA-lite): recommends stepping up after similar failures/spikes,
-    /// or stepping down when a cheaper tier repeatedly succeeded cleanly on similar tasks.
+    /// or stepping down when a cheaper tier repeatedly passed its checks on similar tasks.
     pub fn advise_tier(&self, store: &Store, project: &str, task: &str, baseline: &str) -> Option<Advice> {
         let base_idx = tier_index(baseline)?;
         let q_toks = tokenize(task);
@@ -903,27 +924,29 @@ impl Memory {
             }
             // Escalate when the baseline tier struggled on similar tasks.
             let at_base: Vec<&&Trajectory> = similar.iter().filter(|t| tier_index(&t.tier) == Some(base_idx)).collect();
-            let base_bad = at_base.iter().filter(|t| !t.ok || t.spiked).count();
-            if base_idx + 1 < TIER_NAMES.len() && base_bad > 0 && base_bad * 2 >= at_base.len() {
+            let base_bad = at_base.iter().filter(|t| t.failed()).count();
+            // A run that only finished is no evidence either way; unjudged history needs two bad runs.
+            let judged = base_bad + at_base.iter().filter(|t| !t.failed() && t.passed == Some(true)).count();
+            let min_bad = if at_base.iter().any(|t| t.passed == Some(false)) { 1 } else { 2 };
+            if base_idx + 1 < TIER_NAMES.len() && base_bad >= min_bad && base_bad * 2 >= judged {
                 return Some(Advice {
                     tier: TIER_NAMES[base_idx + 1].to_string(),
                     direction: "up".into(),
-                    reason: format!("{base_bad}/{} similar {baseline} runs failed or spiked", at_base.len()),
-                    samples: at_base.len(),
+                    reason: format!("{base_bad}/{judged} similar {baseline} runs failed or spiked"),
+                    samples: judged,
                 });
             }
             // Step down only with strong clean evidence on the cheaper tier.
             if base_idx > 0 {
                 let lower = TIER_NAMES[base_idx - 1];
                 let at_lower: Vec<&&Trajectory> = similar.iter().filter(|t| t.tier == lower).collect();
-                let all_clean = at_lower.len() >= 2
-                    && at_lower.iter().all(|t| t.ok && !t.spiked && t.confidence_last.is_none_or(|c| c >= 75));
-                if all_clean {
+                let passed = at_lower.iter().filter(|t| t.passed == Some(true)).count();
+                if passed >= 2 && at_lower.iter().all(|t| !t.failed() && t.confidence_last.is_none_or(|c| c >= 75)) {
                     return Some(Advice {
                         tier: lower.to_string(),
                         direction: "down".into(),
-                        reason: format!("{}/{} similar {lower} runs passed cleanly", at_lower.len(), at_lower.len()),
-                        samples: at_lower.len(),
+                        reason: format!("{passed} similar {lower} runs passed their checks and none failed"),
+                        samples: passed,
                     });
                 }
             }
@@ -951,7 +974,7 @@ impl Memory {
             mem.trajectories
                 .iter()
                 .rev()
-                .find(|t| (!t.ok || t.spiked) && !t.failure.is_empty() && overlap_ratio(&q_toks, &tokenize(&t.task)) >= 0.55)
+                .find(|t| t.failed() && !t.failure.is_empty() && overlap_ratio(&q_toks, &tokenize(&t.task)) >= 0.55)
                 .map(|t| format!("- [past {}] {}\n", if t.spiked { "spike" } else { "failure" }, clip_chars(&t.failure.replace('\n', " "), 180)))
         });
         if let Some(w) = warning
@@ -978,7 +1001,7 @@ impl Memory {
             }
             let total = mem.trajectories.len();
             let ok_rate_pct = (total > 0).then(|| {
-                let ok = mem.trajectories.iter().filter(|t| t.ok && !t.spiked).count();
+                let ok = mem.trajectories.iter().filter(|t| !t.failed()).count();
                 ((ok * 100) / total) as u32
             });
             Stats { entries: mem.entries.len(), pinned, swarm, trajectories: total, ok_rate_pct, by_namespace }
@@ -1012,7 +1035,7 @@ impl Memory {
             }
             self.with_project(store, id, |mem| {
                 traj_total += mem.trajectories.len();
-                ok_count += mem.trajectories.iter().filter(|t| t.ok && !t.spiked).count();
+                ok_count += mem.trajectories.iter().filter(|t| !t.failed()).count();
             });
         }
         out.ok_rate_pct = (traj_total > 0).then(|| ((ok_count * 100) / traj_total) as u32);
@@ -1114,13 +1137,18 @@ mod tests {
             touched: vec!["src/codex.rs".into()],
             failure: failure.into(),
             ts: now_secs(),
+            worker: String::new(),
+            passed: None,
         };
         mem.record_trajectory(&s, "p", t("medium", false, false, Some(40), "deadlock on shutdown"));
+        mem.record_trajectory(&s, "p", t("medium", true, false, Some(90), ""));
+        assert!(mem.advise_tier(&s, "p", "Refactor codex rpc handshake timeout logic", "medium").is_none(), "one unjudged failure must not escalate");
+        mem.record_trajectory(&s, "p", t("medium", false, true, Some(30), "spiked again"));
         let up = mem.advise_tier(&s, "p", "Refactor codex rpc handshake timeout logic", "medium").unwrap();
         assert_eq!(up.tier, "large");
         assert_eq!(up.direction, "up");
         let hints = mem.context_hints(&s, "p", "codex rpc handshake timeout", "", 400);
-        assert!(hints.contains("deadlock on shutdown"));
+        assert!(hints.contains("spiked again"));
 
         // Separate task with clean small runs recommends stepping down from medium -> small.
         let small_ok = |conf: u32| Trajectory {
@@ -1138,12 +1166,22 @@ mod tests {
             touched: vec!["src/ui/sidebar.rs".into()],
             failure: String::new(),
             ts: now_secs(),
+            worker: format!("w{conf}"),
+            passed: None,
         };
         mem.record_trajectory(&s, "p", small_ok(90));
         mem.record_trajectory(&s, "p", small_ok(85));
+        let advice = || mem.advise_tier(&s, "p", "Update sidebar label copy in src/ui/sidebar.rs", "medium");
+        assert!(advice().is_none(), "finishing proves nothing");
+        assert!(mem.judge(&s, "p", "w90", true) && mem.judge(&s, "p", "w85", true));
+        assert!(!mem.judge(&s, "p", "nobody", true));
         let down = mem.advise_tier(&s, "p", "Update sidebar label copy in src/ui/sidebar.rs", "medium").unwrap();
         assert_eq!(down.tier, "small");
         assert_eq!(down.direction, "down");
+        assert!(mem.judge(&s, "p", "w85", false) && mem.judge(&s, "p", "w85", true));
+        assert!(advice().is_none(), "a failed check stays failed");
+        let small = mem.advise_tier(&s, "p", "Update sidebar label copy in src/ui/sidebar.rs", "small").unwrap();
+        assert_eq!((small.tier.as_str(), small.direction.as_str()), ("medium", "up"));
     }
 
     #[test]
@@ -1229,6 +1267,8 @@ mod tests {
                 touched: vec![],
                 failure: String::new(),
                 ts: now_secs(),
+                worker: String::new(),
+                passed: None,
             },
         );
         mem.with_project(&s, "p", |pm| {

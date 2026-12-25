@@ -223,8 +223,7 @@ impl Core {
         let focus = self.focus.lock().unwrap().clone();
         // Read before the state lock: reap_idle takes the codex slot first, then the state.
         let live = crate::mcp::CODEX_TIERS.map(|(_, class, _)| crate::codex::codex_model(self, class));
-        let mut recorded_traj = None;
-        let start = self.update(|st| {
+        self.update(|st| {
             if !st.thread(thread).is_some_and(|t| t.active_turn(turn)) {
                 return None;
             }
@@ -316,7 +315,7 @@ impl Core {
                 let tier = t.tier.clone().unwrap_or_default();
                 let (ok, failure) = match &end {
                     TurnEnd::Completed(_) => (true, String::new()),
-                    TurnEnd::Failed(why) | TurnEnd::SendFailed(why) if !transient(why, None) && !usage_spent(why) => (false, why.clone()),
+                    TurnEnd::Failed(why) | TurnEnd::SendFailed(why) if !transient(why, None) && !setup_failure(why) => (false, why.clone()),
                     _ => return None,
                 };
                 Some((
@@ -336,9 +335,15 @@ impl Core {
                         touched: t.touched_paths.iter().take(12).cloned().collect(),
                         failure,
                         ts: unix_now(),
+                        worker: t.id.clone(),
+                        passed: None,
                     },
                 ))
             }).flatten();
+            // Recorded under the state lock, so a woken lead can judge the run at once.
+            if let Some((project, traj)) = worker_traj {
+                self.memory.record_trajectory(&self.store, &project, traj);
+            }
             // A compaction turn has no replies of its own, so the trail stays the last real turn's.
             if !compacted {
                 (t.harness.confidence, t.harness.spiked) = (trail, spike.is_some());
@@ -476,12 +481,7 @@ impl Core {
                 st.codex_limits = Some(Limits { used_percent: 100.0, ..st.codex_limits.clone().unwrap_or_default() });
             }
             self.store.save_meta(st);
-            recorded_traj = worker_traj;
             start
-        });
-        if let Some((project, traj)) = recorded_traj {
-            self.memory.record_trajectory(&self.store, &project, traj);
-        }
-        start
+        })
     }
 }
