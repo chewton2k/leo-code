@@ -154,6 +154,8 @@ pub struct App {
     show_shortcuts: bool,
     /// Command palette: (query, selected row) while open.
     palette: Option<palette::Palette>,
+    /// The palette while it fades out.
+    palette_leaving: Option<palette::Palette>,
     import: Option<import::Import>,
     cloning: Option<import::Cloning>,
     sidebar_hidden: bool,
@@ -222,6 +224,11 @@ pub struct App {
     quitting: bool,
     quit_shortcut: QuitShortcut,
     first_frame: bool,
+    /// What the last frame showed, and the thread picked since then that is still loading.
+    viewed: Option<View>,
+    opening: Option<Opening>,
+    /// A side chat was picked and opens with the thread it belongs to.
+    side_opening: bool,
     updates: Option<UpdateWatch>,
     restart: Arc<Mutex<Option<PathBuf>>>,
     shot: Option<String>,
@@ -238,6 +245,24 @@ pub struct App {
     pairing: Option<qrcode::QrCode>,
     rebind_refused: Option<String>,
 }
+
+#[derive(Clone, PartialEq)]
+struct View {
+    project: Option<String>,
+    thread: Option<String>,
+    composing: bool,
+    show_agents: bool,
+}
+
+struct Opening {
+    to: View,
+    at: Instant,
+    focus: bool,
+    side: bool,
+}
+
+/// How long a slow transcript may keep the last view up before the thread opens with a loading line.
+const OPENING_HOLD: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy)]
 enum ResizePanel {
@@ -364,6 +389,7 @@ impl App {
             settings_search: String::new(),
             show_shortcuts: false,
             palette: None,
+            palette_leaving: None,
             import: None,
             cloning: None,
             sidebar_hidden: false,
@@ -427,6 +453,9 @@ impl App {
             quitting: false,
             quit_shortcut: QuitShortcut::default(),
             first_frame: true,
+            viewed: None,
+            opening: None,
+            side_opening: false,
             updates: None,
             restart,
             shot: std::env::var("LEO_SHOT").ok(),
@@ -459,6 +488,7 @@ impl App {
         self.show_settings = false;
         (self.compare, self.captain_form) = (None, None);
         self.unseed();
+        self.opening = None;
         self.project = Some(id);
         self.thread = None;
         self.composing = false;
@@ -470,19 +500,76 @@ impl App {
         self.shells.wants_focus = false;
         self.show_agents = false;
         self.show_settings = false;
+        self.opening = None;
         self.project = Some(project);
         self.clear_unread(&thread);
         let source = self.core.lock().thread(&thread).and_then(|t| t.side_of.clone());
         self.composing = false;
         self.focus_composer = source.is_none();
+        self.side_opening = false;
         if let Some(source) = source {
             self.clear_unread(&source);
+            self.side_opening = self.transcript_unloaded(&source);
             self.thread = Some(source);
-            self.editor.tab = changes::RightTab::SideChat;
-            self.set_panel(true);
-            self.side_focus_composer = true;
+            if !self.side_opening {
+                self.show_side_chat();
+            }
         } else {
             self.thread = Some(thread);
+        }
+    }
+
+    fn show_side_chat(&mut self) {
+        self.editor.tab = changes::RightTab::SideChat;
+        self.set_panel(true);
+        self.side_focus_composer = true;
+    }
+
+    fn view(&self) -> View {
+        View { project: self.project.clone(), thread: self.thread.clone(), composing: self.composing, show_agents: self.show_agents }
+    }
+
+    fn show_view(&mut self, view: View) {
+        (self.project, self.thread, self.composing, self.show_agents) = (view.project, view.thread, view.composing, view.show_agents);
+    }
+
+    /// Keeps the last view on screen while the picked thread's transcript is read, so the switch is one clean cut.
+    fn hold_view(&mut self, ctx: &egui::Context) {
+        let picked = self.view();
+        if let Some(viewed) = self.viewed.clone().filter(|viewed| *viewed != picked) {
+            self.opening = None;
+            let gone = viewed.thread.as_ref().is_some_and(|id| self.core.lock().thread(id).is_none());
+            if !gone && picked.thread.as_ref().is_some_and(|id| self.transcript_unloaded(id)) {
+                self.show_view(viewed);
+                let (focus, side) = (std::mem::take(&mut self.focus_composer), std::mem::take(&mut self.side_opening));
+                self.opening = Some(Opening { to: picked, at: Instant::now(), focus, side });
+            }
+        }
+        let exists = |opening: &Opening| opening.to.thread.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some());
+        if let Some(opening) = self.opening.take().filter(exists) {
+            let id = opening.to.thread.clone().unwrap_or_default();
+            self.load_transcript(ctx, &id);
+            let left = OPENING_HOLD.saturating_sub(opening.at.elapsed());
+            if self.transcript_unloaded(&id) && !left.is_zero() {
+                ctx.request_repaint_after(left);
+                self.opening = Some(opening);
+            } else {
+                self.show_view(opening.to);
+                self.focus_composer |= opening.focus;
+                self.side_opening = opening.side;
+            }
+        }
+        if self.opening.is_none() && std::mem::take(&mut self.side_opening) {
+            self.show_side_chat();
+        }
+        self.viewed = Some(self.view());
+    }
+
+    /// The thread the person picked last, on screen or about to be.
+    fn picked_thread(&self) -> Option<&str> {
+        match &self.opening {
+            Some(opening) => opening.to.thread.as_deref(),
+            None => self.thread.as_deref().filter(|_| !self.show_agents),
         }
     }
 
@@ -491,7 +578,7 @@ impl App {
         if let Some(project) = project {
             self.open_thread(project, id);
             self.show_shortcuts = false;
-            self.palette = None;
+            self.close_palette();
         }
     }
 
@@ -529,6 +616,7 @@ impl App {
         self.unseed();
         self.show_agents = false;
         self.show_settings = false;
+        self.opening = None;
         self.thread = None;
         self.composing = true;
         self.focus_composer = true;
@@ -757,7 +845,7 @@ impl App {
         }
         if self.keys.consume(ctx, Action::Agents) {
             self.show_shortcuts = false;
-            self.palette = None;
+            self.close_palette();
             self.toggle_agents();
             return false;
         }
@@ -769,7 +857,11 @@ impl App {
         ] {
             if self.keys.consume(ctx, action) {
                 self.show_shortcuts = false;
-                self.palette = self.palette.as_ref().is_none_or(|p| p.mode != mode).then(|| palette::Palette::new(mode));
+                if self.palette.as_ref().is_none_or(|p| p.mode != mode) {
+                    self.palette = Some(palette::Palette::new(mode));
+                } else {
+                    self.close_palette();
+                }
                 return false;
             }
         }
@@ -784,7 +876,7 @@ impl App {
                 escape
             }) {
                 self.show_shortcuts = false;
-                self.palette = None;
+                self.close_palette();
             }
             return false;
         }
@@ -932,6 +1024,9 @@ impl App {
         if self.show_settings {
             return;
         }
+        if let Some(opening) = self.opening.take() {
+            self.show_view(opening.to);
+        }
         let Some(project) = &self.project else { return };
         let query = ui.data(|d| d.get_temp::<String>(egui::Id::new(sidebar::FILTER))).unwrap_or_default();
         let st = self.core.lock();
@@ -993,23 +1088,22 @@ impl App {
     }
 
     fn shortcuts_overlay(&mut self, ctx: &egui::Context) {
+        let layer = egui::Id::new("shortcuts-overlay");
+        let shown = presence(ctx, layer, self.show_shortcuts);
+        if shown == 0.0 && !self.show_shortcuts {
+            return;
+        }
         let scrim_rect = ctx.content_rect();
-        let scrim = egui::Area::new(egui::Id::new("shortcuts-scrim"))
-            .order(egui::Order::Middle)
-            .fixed_pos(scrim_rect.min)
-            .show(ctx, |ui| {
-                let (_, resp) = ui.allocate_exact_size(scrim_rect.size(), Sense::click());
-                ui.painter().rect_filled(scrim_rect, 0, Color32::from_black_alpha(54));
-                resp
-            })
-            .inner;
-        let mut close = scrim.clicked();
+        let mut close = scrim(ctx, "shortcuts-scrim", shown, self.show_shortcuts);
         let max_h = (scrim_rect.height() - 96.0).max(160.0);
         let fit_h = (SHORTCUTS.len() as f32 * 34.0).min(max_h);
-        egui::Area::new(egui::Id::new("shortcuts-overlay"))
+        egui::Area::new(layer)
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, (1.0 - shown) * 8.0))
+            .fade_in(false)
+            .interactable(self.show_shortcuts)
             .show(ctx, |ui| {
+                ui.set_opacity(shown);
                 Frame::new().fill(p().raised).shadow(pop()).corner_radius(14).inner_margin(16).show(ui, |ui| {
                     ui.set_width((scrim_rect.width() - 56.0).clamp(260.0, 480.0));
                     ui.horizontal(|ui| {
@@ -1275,6 +1369,7 @@ impl eframe::App for App {
             ctx.set_zoom_factor(zoom);
         }
         crate::theme::follow_system(&ctx, &theme, reduce_motion);
+        self.hold_view(&ctx);
         if self.thread.is_some() || self.composing {
             (self.compare, self.captain_form) = (None, None);
         }
@@ -1286,6 +1381,7 @@ impl eframe::App for App {
         self.poll_cloning();
         self.import_ui(&ctx);
         self.sidebar(ui);
+        self.hold_view(&ctx);
         self.sync_draft();
         let bare = (self.show_agents && (self.history || self.schedules)) || self.compare.is_some() || self.captain_form.is_some();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -1369,9 +1465,7 @@ impl eframe::App for App {
             self.window_toggles(&ctx);
         }
         self.selection_bar_ui(&ctx);
-        if self.show_shortcuts {
-            self.shortcuts_overlay(&ctx);
-        }
+        self.shortcuts_overlay(&ctx);
         self.draw_toasts(&ctx);
         self.preview.settle(&ctx);
         if self.draft_key() != self.draft_owner.as_deref() {
@@ -2202,5 +2296,159 @@ mod tests {
         assert_eq!(focused_text_edit(&ctx), Some(id));
         let _ = ctx.run_ui(egui::RawInput { events: vec![escape(false)], ..Default::default() }, |_| {});
         assert_eq!(focused_text_edit(&ctx), None);
+    }
+
+    #[test]
+    fn the_last_thread_stays_up_while_the_next_one_loads() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let [first, second] = [(); 2].map(|_| app.core.new_thread(&project, Provider::Claude, "default", None));
+        let loaded = |app: &App, on: bool| app.core.update(|st| st.thread_mut(&second).unwrap().loaded = on);
+        let ctx = egui::Context::default();
+
+        app.open_thread(project.clone(), first.clone());
+        app.hold_view(&ctx);
+        loaded(&app, false);
+        app.transcript_loads.insert(second.clone(), Default::default());
+        app.open_thread(project.clone(), second.clone());
+        app.hold_view(&ctx);
+        assert_eq!((app.thread.as_ref(), app.picked_thread()), (Some(&first), Some(second.as_str())));
+        loaded(&app, true);
+        app.hold_view(&ctx);
+        assert_eq!((app.thread.as_ref(), app.opening.is_none()), (Some(&second), true));
+
+        app.open_thread(project.clone(), first.clone());
+        app.hold_view(&ctx);
+        loaded(&app, false);
+        app.open_thread(project, second.clone());
+        app.hold_view(&ctx);
+        app.opening.as_mut().unwrap().at -= OPENING_HOLD;
+        app.hold_view(&ctx);
+        assert_eq!(app.thread.as_ref(), Some(&second), "a slow transcript opens on its loading line");
+    }
+
+    /// An app showing `first`, with `second` picked and its transcript still being read.
+    fn held_switch(dir: &crate::core::tests::TestDir, ctx: &egui::Context) -> (App, String, [String; 2]) {
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let [first, second] = [(); 2].map(|_| app.core.new_thread(&project, Provider::Claude, "default", None));
+        app.open_thread(project.clone(), first.clone());
+        app.hold_view(ctx);
+        app.core.update(|st| st.thread_mut(&second).unwrap().loaded = false);
+        app.transcript_loads.insert(second.clone(), Default::default());
+        app.open_thread(project.clone(), second.clone());
+        app.hold_view(ctx);
+        assert_eq!((app.thread.as_ref(), app.opening.is_some()), (Some(&first), true));
+        (app, project, [first, second])
+    }
+
+    #[test]
+    fn going_back_to_the_shown_thread_cancels_a_held_switch() {
+        let ctx = egui::Context::default();
+        for cycled in [false, true] {
+            let dir = crate::core::tests::TestDir::new();
+            let (mut app, project, [first, second]) = held_switch(&dir, &ctx);
+            if cycled {
+                let _ = ctx.run_ui(Default::default(), |ui| app.cycle_thread(ui, false));
+            } else {
+                app.open_thread(project, first.clone());
+            }
+            app.hold_view(&ctx);
+            app.core.update(|st| st.thread_mut(&second).unwrap().loaded = true);
+            app.hold_view(&ctx);
+            assert_eq!(app.thread.as_ref(), Some(&first), "cycled: {cycled}");
+        }
+    }
+
+    #[test]
+    fn a_thread_deleted_while_it_loads_never_opens() {
+        let ctx = egui::Context::default();
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, _, [first, second]) = held_switch(&dir, &ctx);
+        app.core.update(|st| st.threads.retain(|t| t.id != second));
+        app.hold_view(&ctx);
+        assert_eq!((app.thread.as_ref(), app.opening.is_none()), (Some(&first), true));
+    }
+
+    #[test]
+    fn a_side_chat_opens_together_with_the_thread_it_belongs_to() {
+        let ctx = egui::Context::default();
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, project, [first, second]) = held_switch(&dir, &ctx);
+        let side = app.core.open_side_chat(&second).unwrap();
+        app.core.update(|st| st.thread_mut(&second).unwrap().loaded = false);
+        app.open_thread(project, side);
+        app.hold_view(&ctx);
+        assert_eq!(app.thread.as_ref(), Some(&first));
+        assert!(!app.show_changes && !app.side_focus_composer);
+        app.core.update(|st| st.thread_mut(&second).unwrap().loaded = true);
+        app.hold_view(&ctx);
+        assert_eq!(app.thread.as_ref(), Some(&second));
+        assert!(app.show_changes && app.side_focus_composer && app.editor.tab == changes::RightTab::SideChat);
+    }
+
+    #[test]
+    fn overlays_fade_after_a_click_with_no_further_input() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.03;
+            let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0)));
+            let input = egui::RawInput { screen_rect: screen, time: Some(time), predicted_dt: 0.03, events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.shortcuts_overlay(ui.ctx());
+                app.palette_ui(ui.ctx());
+            });
+            out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        let corner = egui::pos2(5.0, 5.0);
+        let press = |pressed| egui::Event::PointerButton { pos: corner, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let enter = egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        for (case, closing) in [("shortcuts", vec![vec![egui::Event::PointerMoved(corner)], vec![press(true)], vec![press(false)]]), ("palette", vec![vec![enter]])] {
+            (app.show_shortcuts, app.palette) = (case == "shortcuts", (case == "palette").then(|| palette::Palette::new(palette::Mode::Commands)));
+            for _ in 0..12 {
+                frame(&mut app, vec![]);
+            }
+            let mut delay = Duration::MAX;
+            for events in closing {
+                delay = frame(&mut app, events);
+            }
+            (app.palette_leaving, app.palette) = (app.palette_leaving.take(), None);
+            let mut frames = 0;
+            while delay < Duration::from_millis(50) && frames < 30 {
+                delay = frame(&mut app, vec![]);
+                frames += 1;
+            }
+            assert!(!app.show_shortcuts && frames >= 4, "{case}: {frames} frames");
+            assert_eq!(presence(&ctx, egui::Id::new(if case == "palette" { "palette" } else { "shortcuts-overlay" }), false), 0.0, "{case}");
+        }
+    }
+
+    #[test]
+    fn leaving_the_palette_for_another_place_still_fades_it() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        app.palette = Some(palette::Palette::new(palette::Mode::Commands));
+        app.open_project();
+        assert!(app.palette.is_none() && app.palette_leaving.take().is_some(), "open project");
+        app.palette = Some(palette::Palette::new(palette::Mode::Commands));
+        let modifiers = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        let key = egui::Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers };
+        let _ = ctx.run_ui(egui::RawInput { events: vec![key], modifiers, ..Default::default() }, |ui| { app.shortcuts(ui); });
+        assert!(app.show_agents && app.palette_leaving.is_some(), "agents");
     }
 }
