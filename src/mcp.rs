@@ -962,9 +962,19 @@ fn pick_tier(explicit: Option<&str>, task: &str) -> (String, &'static str) {
     }
     let (lower, words) = (task.to_lowercase(), words_of(task));
     let has = |ws: &[&str]| words.iter().any(|w| ws.contains(&w.as_str()));
-    let tier = if lower.contains("unknown cause") || has(&["debug", "debugging", "race", "security", "design"]) {
+    let first = words.first().map_or("", String::as_str);
+    let feature = has(&["add", "implement", "build", "create", "support"]);
+    let changes = feature || has(&["fix", "change", "update", "refactor", "replace", "remove", "migrate", "move", "delete", "write"]);
+    // A rename or a colour change stays plain even when what it touches is about security or design.
+    let plain = first != "design" && !has(&["review", "audit"]) && has(&["rename", "color", "colour"]);
+    let hard = lower.contains("unknown cause") || has(&["debug", "debugging", "race", "deadlock", "deadlocks", "intermittent", "bypass"]);
+    let mechanical = !feature && names_file(task) && (matches!(first, "count" | "format") || has(&["rename", "formatting", "typo", "typos"]));
+    let looking = !changes
+        && (first == "run" && has(&["test", "tests"])
+            || matches!(first, "find" | "list" | "search") && (lower.contains("call site") || has(&["callers", "usages", "references"])));
+    let tier = if hard || !plain && has(&["security", "design"]) {
         "large"
-    } else if names_file(task) && has(&["rename", "format", "formatting", "count", "typo", "typos"]) {
+    } else if mechanical || looking {
         "small"
     } else {
         DEFAULT_TIER
@@ -2719,6 +2729,18 @@ mod tests {
             ("Security review of the login flow", "large"),
             ("Design the new cache layer", "large"),
             ("Debug then rename the helper in src/a.rs", "large"),
+            ("Add a word count to the status bar in src/ui/composer.rs", "medium"),
+            ("Implement a date format setting in src/ui/settings.rs", "medium"),
+            ("Show the line count beside each file in src/ui/changes.rs", "medium"),
+            ("Audit src/remote.rs for an authentication bypass", "large"),
+            ("Audit the store for intermittent deadlocks", "large"),
+            ("Rename the security helper in src/a.rs", "small"),
+            ("Change the colour of the design token preview in src/theme.rs", "medium"),
+            ("Design a new color system in src/theme.rs", "large"),
+            ("Run the tests and report failures", "small"),
+            ("Run the tests and fix the failures", "medium"),
+            ("Find all call sites of prepare_send", "small"),
+            ("Find all call sites of prepare_send and remove them", "medium"),
         ] {
             assert_eq!(pick_tier(None, task), (tier.to_string(), "suggested"), "{task}");
         }
