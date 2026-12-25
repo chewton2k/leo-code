@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod provider;
+pub(crate) mod schedule;
 mod turn;
 #[cfg(test)]
 use provider::codex_for_tier;
@@ -534,6 +535,7 @@ pub struct Core {
     retried: Mutex<HashMap<String, Retry>>,
     /// Thread -> (when its in-flight transcript was last saved, item count then). Locked innermost.
     saved: Mutex<HashMap<String, (Instant, usize)>>,
+    ticked: Mutex<(i64, i64)>,
     /// Thread -> (rev, last line) for threads whose transcript is not in memory.
     lines: Mutex<HashMap<String, (u64, String)>>,
     /// Thread -> (turn, start time, usage at its start) for the run ledger. Locked innermost.
@@ -657,6 +659,7 @@ impl Core {
             stalled: Mutex::new(HashMap::new()),
             retried: Mutex::new(HashMap::new()),
             saved: Mutex::new(HashMap::new()),
+            ticked: Mutex::default(),
             lines: Mutex::new(HashMap::new()),
             started: Mutex::new(HashMap::new()),
             cache_hit: Mutex::new(HashMap::new()),
@@ -2647,6 +2650,7 @@ impl Core {
             self.delete_inner(&id, force);
         }
         self.update(|st| {
+            st.schedules.retain(|s| s.project != project);
             st.threads.retain(|t| t.project != project);
             st.projects.retain(|p| p.id != project);
             self.store.save_meta(st);

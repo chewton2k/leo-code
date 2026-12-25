@@ -93,6 +93,7 @@ enum Cmd {
     Waiting,
     Agents,
     History,
+    Schedules,
     Prompt(bool),
 }
 
@@ -118,6 +119,7 @@ impl App {
             (Cmd::Search(Mode::Symbols), "Add symbol to draft"),
             (Cmd::Agents, "Agents overview"),
             (Cmd::History, "Thread history"),
+            (Cmd::Schedules, "Scheduled tasks"),
             (Cmd::Waiting, "Jump to thread that needs you"),
             (Cmd::Changes, "Toggle Changes and checkpoints"),
             (Cmd::CodeEditor, "Open Code editor"),
@@ -194,6 +196,7 @@ impl App {
             Cmd::Waiting => self.jump_waiting(),
             Cmd::Agents => self.toggle_agents(),
             Cmd::History => self.toggle_overview(true),
+            Cmd::Schedules => self.toggle_schedules(),
         }
     }
 
