@@ -310,6 +310,17 @@ function stateCard(title, body, iconNode, extra) {
   return card;
 }
 
+const BLOT = "M50 17.4C55.4 17.3 61.1 21.3 66.6 24.2C72.1 27.1 80.7 30 82.9 35C85 40 80.6 47.9 79.5 54.2C78.4 60.6 79.7 68.3 76.4 72.9C73 77.4 65.1 80.8 59.3 81.7C53.5 82.6 47.6 79.9 41.7 78.4C35.7 76.9 27.3 76.7 23.9 72.6C20.4 68.6 21.7 60.3 20.9 54.2C20.1 48.1 17.1 40.8 19.3 36C21.5 31.1 28.8 28 33.9 25C39 21.9 44.6 17.6 50 17.4Z";
+
+function landing(project, captain) {
+  const box = el("div", "landing");
+  const blot = shape("svg", { class: "blot", viewBox: "0 0 100 100", "aria-hidden": "true" });
+  blot.append(shape("path", { d: BLOT }), shape("circle", { cx: 80, cy: 84, r: 4 }), shape("circle", { cx: 88, cy: 74, r: 2.4 }));
+  box.append(blot, el("h3", "", captain ? `What should ${captain.name} do?` : "What should we build?"));
+  if (project) box.append(el("p", "", project));
+  return box;
+}
+
 function stateIcon(name) {
   const wrap = el("div", "state-icon");
   wrap.append(icon(name, ""));
@@ -2065,7 +2076,7 @@ function showNew(data) {
     if (!data.providers.length) {
       return [stateCard("No providers available", "Turn on Claude Code, Codex, or Antigravity in Settings on your Mac.")];
     }
-    return [stateCard(project.name, "Send a message or attach a file to start this thread.", projectMark(project))];
+    return [landing(project.name)];
   });
 }
 
@@ -2468,7 +2479,7 @@ function showThread(data) {
     nodes.push(workingNode);
   }
   if (!nodes.length) {
-    nodes.push(stateCard("No messages yet", "Send a message or attach a file below."));
+    nodes.push(landing(projectsCache.find((p) => p.id === thread.project)?.name, thread.captain));
   }
   place(nodes);
   if (atEnd) {
