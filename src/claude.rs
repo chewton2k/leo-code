@@ -234,7 +234,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         _ => None,
     };
     let a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), &walls, crate::env::resolve("rtk", "").is_some());
-    let (mut child, stderr) = match spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into())]) {
+    let (mut child, stderr) = match spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into()), ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0".into())]) {
         Ok(pair) => pair,
         Err(e) => {
             if let Some(path) = cfg {

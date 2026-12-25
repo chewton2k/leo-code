@@ -969,7 +969,7 @@ fn pick_tier(explicit: Option<&str>, task: &str) -> (String, &'static str) {
     let feature = has(&["add", "implement", "build", "create", "support"]);
     let changes = feature || has(&["fix", "change", "update", "refactor", "replace", "remove", "migrate", "move", "delete", "write"]);
     // A rename or a colour change stays plain even when what it touches is about security or design.
-    let plain = first != "design" && !has(&["review", "audit"]) && has(&["rename", "color", "colour"]);
+    let plain = !has(&["review", "audit"]) && (first == "rename" || matches!(first, "change" | "update") && has(&["color", "colour"]));
     let hard = lower.contains("unknown cause") || has(&["debug", "debugging", "race", "deadlock", "deadlocks", "intermittent", "bypass"]);
     let mechanical = !feature && names_file(task) && (matches!(first, "count" | "format") || has(&["rename", "formatting", "typo", "typos"]));
     let looking = !changes
@@ -2800,6 +2800,7 @@ mod tests {
             ("Rename the security helper in src/a.rs", "small"),
             ("Change the colour of the design token preview in src/theme.rs", "medium"),
             ("Design a new color system in src/theme.rs", "large"),
+            ("Fix the security hole in the colour parser in src/theme.rs", "large"),
             ("Run the tests and report failures", "small"),
             ("Run the tests and fix the failures", "medium"),
             ("Find all call sites of prepare_send", "small"),
