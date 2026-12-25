@@ -69,6 +69,8 @@ impl App {
         let grab_id = egui::Id::new("panel-section-grab");
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let mut floating = None;
+        // Sections glide within one thread; opening another puts them straight in their places.
+        let thread = self.focused.as_ref().map(|(_, t)| t.id.clone());
         for section in order.clone() {
             let no_project = self.focused.as_ref().is_some_and(|(_, t)| t.project.is_empty());
             if section == Section::Agent && self.focused.is_none() || section == Section::Git && (no_project || self.side.dir.is_none()) {
@@ -81,7 +83,7 @@ impl App {
             let slot = ui.cursor().top() - origin;
             let held = pointer.filter(|_| lifted).map(|at| at.y - origin - ui.data(|d| d.get_temp::<f32>(grab_id)).unwrap_or_default());
             let glide = if held.is_some() { 0.0 } else { ui.style().animation_time };
-            let shown = ui.ctx().animate_value_with_time(id.with("top"), held.unwrap_or(slot), glide);
+            let shown = ui.ctx().animate_value_with_time(id.with(("top", &thread)), held.unwrap_or(slot), glide);
             let layer = if lifted { egui::LayerId::new(egui::Order::Tooltip, id.with("layer")) } else { ui.layer_id() };
             let offset = egui::emath::TSTransform::from_translation(egui::vec2(0.0, shown - slot));
             let card = Frame::new()

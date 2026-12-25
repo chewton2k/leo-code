@@ -182,7 +182,7 @@ fn parent_path(query: &str) -> Option<&str> {
 impl App {
     pub(super) fn open_project(&mut self) {
         self.show_settings = false;
-        self.palette = None;
+        self.close_palette();
         self.import = Some(Import::new());
     }
 

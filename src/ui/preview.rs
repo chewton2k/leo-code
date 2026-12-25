@@ -225,32 +225,29 @@ impl Preview {
         let mut go = false;
         let mut reload = false;
         let mut outside = false;
-        Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = |ui: &mut Ui, glyph, name: &str| {
-                        let response = ui.add_enabled(self.target.is_some(), egui::Button::new(ico(glyph).color(p().muted)).frame(false));
-                        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
-                        response.clicked()
-                    };
-                    outside = button(ui, icon::ARROW_SQUARE_OUT, "Open in browser");
-                    reload = button(ui, icon::ARROW_CLOCKWISE, "Reload preview");
-                    let on = self.point.on;
-                    let about = "Point at something to comment on it";
-                    let glyph = ico(icon::CURSOR_CLICK).color(if on { p().text } else { p().muted });
-                    let pick = ui.add_enabled(self.view.is_some() && self.ready, egui::Button::new(glyph).selected(on).frame(on)).on_hover_text(about);
-                    pick.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, pick.enabled(), on, about));
-                    self.pick_button = Some(pick.rect);
-                    if pick.clicked() {
-                        self.point.on = !on;
-                    }
-                    let field = egui::TextEdit::singleline(&mut self.address)
-                        .hint_text("localhost:3000 or an .html file")
-                        .margin(Margin::symmetric(10, 6))
-                        .desired_width(ui.available_width());
-                    let response = ui.add(field);
-                    go = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                });
+        Frame::new().inner_margin(Margin { left: 16, right: 20, top: 0, bottom: 8 }).show(ui, |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+                let button = |ui: &mut Ui, glyph, name: &str| {
+                    let response = ui.add_enabled(self.target.is_some(), egui::Button::new(ico(glyph).color(p().muted)).frame(false));
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+                    response.clicked()
+                };
+                outside = button(ui, icon::ARROW_SQUARE_OUT, "Open in browser");
+                reload = button(ui, icon::ARROW_CLOCKWISE, "Reload preview");
+                let on = self.point.on;
+                let about = "Point at something to comment on it";
+                let glyph = ico(icon::CURSOR_CLICK).color(if on { p().text } else { p().muted });
+                let pick = ui.add_enabled(self.view.is_some() && self.ready, egui::Button::new(glyph).selected(on).frame(on)).on_hover_text(about);
+                pick.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, pick.enabled(), on, about));
+                self.pick_button = Some(pick.rect);
+                if pick.clicked() {
+                    self.point.on = !on;
+                }
+                let field = text_field(egui::TextEdit::singleline(&mut self.address))
+                    .hint_text("localhost:3000 or an .html file")
+                    .desired_width(ui.available_width());
+                let response = ui.add(field);
+                go = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             });
         });
         if go {
