@@ -314,6 +314,8 @@ const WORKER_CONTROL_API: &str = r#"  status(id: string): Result;
   send(id: string, text: string): void;
   /** Stop a worker and its own workers. */
   cancel(id: string): void;
+  /** Record your check of a worker. */
+  report(id: string, passed: boolean): void;
 "#;
 
 const REPORT_API: &str = r#"  /** Tell your lead something to act on before you finish: a finding, blocker or wrong assumption.
@@ -606,9 +608,10 @@ pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
    *  Medium is for normal multi-file work. Use large for design, unknown-cause
    *  debugging, security-sensitive work, or work a smaller tier already failed.
    *  Omit tier and leo picks one from the task text (tier_source: "suggested" on the Result).
-   *  The lead runs the acceptance check after the worker returns. On failure, retry once with
-   *  a fresh worker and omit tier: leo then runs it one tier up when the task is mostly the same as
-   *  the failed or low-confidence worker's (tier_source: "escalated"). Workers never run above your own model (tier_capped on the Result
+   *  Check each returned result, then record it with leo.report(id, passed).
+   *  Similar tasks move down a tier only after passed checks, not mere finishing.
+   *  On failure, retry once with a fresh worker and omit tier: leo then runs it one tier up when the
+   *  task is mostly the same as a failed or spiked worker's (tier_source: "escalated"). Workers never run above your own model (tier_capped on the Result
    *  says when leo lowered one); one scout at a time may go one tier higher, as an advisor for review or research."#, r#" tier?: "small" | "medium" | "large";"#)
     } else {
         ("Workers inherit your provider, model and effort. Profiles can supply instructions and read-only access. Verify each result.", "")
@@ -884,7 +887,7 @@ fn prior_workers(st: &State, parent: &str) -> Vec<(String, String)> {
         .filter(|c| !c.busy())
         .filter(|c| {
             let why = c.items.iter().rev().find(|i| i.kind == Kind::Notice).map(|i| i.text.as_str());
-            c.harness.spiked || (c.status == Status::Failed && !why.is_some_and(|w| transient(w, None) || setup_failure(w)))
+            c.harness.spiked || c.harness.failed_check || (c.status == Status::Failed && !why.is_some_and(|w| transient(w, None) || setup_failure(w)))
         })
         .filter_map(|c| Some((c.tier.clone()?, c.harness.task.clone())))
         .collect()
@@ -1416,6 +1419,25 @@ fn report(core: &Core, coordination: &Coordination, thread: &str, text: &str) ->
     Ok(())
 }
 
+fn judge(core: &Core, lead: &str, id: &str, passed: bool) -> Result<(), String> {
+    owned_child(core, lead, id)?;
+    core.ensure_loaded(id);
+    let project = {
+        let st = core.lock();
+        let worker = st.thread(id).ok_or("no such worker")?;
+        if worker.busy() {
+            return Err("wait for the worker to finish before judging its result".into());
+        }
+        worker.project.clone()
+    };
+    if !core.memory.judge(&core.store, &project, id, passed) {
+        return Err("leo recorded no run for this worker, so there is nothing to judge".into());
+    }
+    core.edit(id, |t| t.harness.failed_check |= !passed);
+    core.log_event("judged", lead, json!({"child": id, "passed": passed}));
+    Ok(())
+}
+
 fn new_approval(st: &State, coordination: &Coordination, ids: &[String]) -> bool {
     let mut reported = coordination.approvals.lock().unwrap();
     reported.retain(|id, _| st.thread(id).is_some_and(|t| t.status == Status::WaitingApproval));
@@ -1780,7 +1802,19 @@ fn run_with(
         g.set("__captains", host(Box::new(move |v| Ok(captains_call(&c, &t, &v, deadline, &*start_captain)?))))?;
         let (c, t) = (core.clone(), thread.to_string());
         let reports = coordination.clone();
-        g.set("__report", host(Box::new(move |v| Ok(report(&c, &reports, &t, v.as_str().unwrap_or_default()).map(|()| Value::Null)?))))?;
+        g.set(
+            "__report",
+            host(Box::new(move |v| {
+                match v.get("id") {
+                    Some(id) => {
+                        let passed = v["passed"].as_bool().ok_or_else(|| "passed must be true or false".to_string())?;
+                        judge(&c, &t, id.as_str().unwrap_or_default(), passed)?;
+                    }
+                    None => report(&c, &reports, &t, v.as_str().unwrap_or_default())?,
+                }
+                Ok(Value::Null)
+            })),
+        )?;
         let (c, t) = (core.clone(), thread.to_string());
         let shared = coordination.clone();
         let l = logs.clone();
@@ -2007,7 +2041,7 @@ const leo = Object.freeze({
   wait: (id, seconds, o) => __call(__wait, { ids: [id], ...__opts(seconds, o) })[0],
   waitAll: (ids, seconds, o) => __call(__wait, { ids, ...__opts(seconds, o) }),
   status: (id) => __call(__status, id),
-  report: (text) => { __call(__report, text); },
+  report: (a, passed) => { __call(__report, passed === undefined ? a : { id: a, passed }); },
   send: (id, text) => { __call(__send, { id, text }); },
   cancel: (id) => { __call(__cancel, id); },
   goal: (id) => __call(__goal, id),
@@ -2154,6 +2188,8 @@ mod tests {
                 touched: vec!["src/codex.rs".into()],
                 failure: "deadlock waiting on compacting channel".into(),
                 ts: 0,
+                worker: String::new(),
+                passed: None,
             },
         );
         let task = "Fix codex handshake timeout during server shutdown and verify all unit tests pass cleanly.";
@@ -2384,6 +2420,27 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(8), "{code}: {:?}", started.elapsed());
             assert_eq!(c.lock().threads.len(), threads, "a stopped turn starts no worker");
         }
+    }
+
+    #[test]
+    fn the_leads_verdict_on_a_result_is_what_routing_learns() {
+        let (c, _dir) = core();
+        c.update(|st| st.settings.task_routing = true);
+        let lead = parent(&c, 0);
+        let project = c.lock().thread(&lead).unwrap().project.clone();
+        let code = format!("return leo.delegate({{task: '{TASK}', provider: 'claude', pack: false}})");
+        let id = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
+        let tier = c.lock().thread(&id).unwrap().tier.clone().unwrap();
+        let judge = |verdict: &str| run(&c, &lead, &format!("leo.report('{id}', {verdict})"));
+        assert!(judge("false").unwrap_err().contains("finish"));
+        let turn = c.lock().thread(&id).unwrap().turn;
+        c.end_turn(&id, turn, crate::core::TurnEnd::Completed(Some("done".into())));
+        assert!(prior_workers(&c.lock(), &lead).is_empty());
+        assert!(c.memory.advise_tier(&c.store, &project, TASK, &tier).is_none(), "finishing is not a failure");
+        assert!(judge("'no'").unwrap_err().contains("true or false"));
+        judge("false").unwrap();
+        assert_eq!(prior_workers(&c.lock(), &lead), [(tier.clone(), TASK.to_string())]);
+        assert_eq!(c.memory.advise_tier(&c.store, &project, TASK, &tier).unwrap().direction, "up");
     }
 
     #[test]

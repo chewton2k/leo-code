@@ -378,6 +378,8 @@ pub struct Harness {
     pub confidence: Vec<u32>,
     #[serde(default)]
     pub spiked: bool,
+    #[serde(default)]
+    pub failed_check: bool,
     /// The provider began the current turn on its own, so no request of the person's opens it.
     #[serde(default)]
     pub self_started: bool,
