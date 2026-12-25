@@ -425,6 +425,9 @@ fn one_line<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, String> 
 }
 
 fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, launch: &dyn Fn(&Arc<Core>, &str, TurnStart)) -> Result<Value, String> {
+    if core.lock().thread(thread).is_some_and(Thread::fixing) {
+        return Err("leo is fixing a pull request here, so other captains stay out of it".into());
+    }
     let (chief, home, me, known) = {
         let st = core.lock();
         let t = st.thread(thread).filter(|t| is_chief(t) || is_home(t)).ok_or("only the chief captain can use leo.captains")?;
@@ -680,9 +683,9 @@ pub(crate) fn codex_tier_model(core: &Core, tier: &str) -> String {
     tier_model(tier, live, &core.lock().codex_models)
 }
 
-fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, walled: bool) -> Result<(Provider, String, &'static str, Option<String>), String> {
+fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, gated: bool) -> Result<(Provider, String, &'static str, Option<String>), String> {
     let st = core.lock();
-    let enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && !(walled && p == Provider::Agy)).collect();
+    let enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && !(gated && p == Provider::Agy)).collect();
     if enabled.is_empty() {
         return Err("delegation is disabled in settings".into());
     }
@@ -698,8 +701,8 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, walled: boo
     let redirect = provider.and_then(|p| {
         let why = if !st.settings.prefs(p).enabled {
             "is disabled"
-        } else if walled && p == Provider::Agy {
-            "cannot stay inside a captain's project"
+        } else if gated && p == Provider::Agy {
+            "cannot show leo its commands before they run"
         } else {
             return None;
         };
@@ -1092,6 +1095,9 @@ fn delegate(
             if p.is_worker() || p.depth >= MAX_DEPTH {
                 return Err(format!("workers cannot delegate further (depth limit {MAX_DEPTH})").into());
             }
+            if isolate && p.fixing() {
+                return Err("leo is fixing a pull request here, so workers share this folder: leave out isolate".to_string().into());
+            }
             if is_home(p) {
                 return Err("run this inside a project: leo.captains.send('me', task, project)".to_string().into());
             }
@@ -1102,13 +1108,13 @@ fn delegate(
             if let Some(c) = &p.captain {
                 let asked = p.items.iter().rposition(|i| i.kind == Kind::User && i.detail.is_empty()).unwrap_or(0);
                 let used = p.items[asked..].iter().filter(|i| matches!(i.kind, Kind::Child { .. })).count();
-                let reused = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).is_some_and(|w| w.scout == scout);
+                let reused = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).is_some_and(|w| w.scout == scout && w.fixing() == p.fixing());
                 if !reused && used >= usize::from(c.crew_limit) {
                     return Err(format!("this captain's crew limit is {} per task; finish with the crew you have or do it yourself", c.crew_limit).into());
                 }
             }
             // A read-only request never reuses a worker that can write, nor the reverse.
-            if let Some(worker) = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).filter(|w| w.scout == scout) {
+            if let Some(worker) = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).filter(|w| w.scout == scout && w.fixing() == p.fixing()) {
                 let notice = provider
                     .filter(|p| !st.settings.prefs(*p).enabled)
                     .map(|p| format!("{} is disabled. Reusing the existing worker on {}.", p.name(), worker.provider.name()));
@@ -1136,11 +1142,11 @@ fn delegate(
         let advisor = scout && !advising;
         let capped = cap_tier(&asked, lead, advisor);
         let tier = capped.unwrap_or(&asked);
-        let walled = core.lock().thread(parent).is_some_and(|t| t.walled);
+        let gated = core.lock().thread(parent).is_some_and(|t| !t.allows(Provider::Agy));
         let (prov, model, effort, redirect) = if fixed {
             (lead_provider, lead_model.clone(), "", None)
         } else {
-            worker_route(core, tier, provider, walled)?
+            worker_route(core, tier, provider, gated)?
         };
         // A profile's model and effort apply only on the provider it was written for.
         let routed_profile = profile.filter(|p| !fixed && profile_provider(p).is_none_or(|w| w == prov));
@@ -1188,7 +1194,7 @@ fn delegate(
         let child = core.new_thread(&project, prov, &model, Some(parent));
         let (shared, ask_push, fixing) = core.lock().thread(parent).map_or((None, false, None), |p| (p.cwd.clone(), p.ask_push, p.harness.pull.fixing.clone()));
         core.edit(&child, |t| {
-            t.harness.pull.fixing = fixing.map(|f| crate::state::Fixing { turn: u64::MAX, ..f });
+            t.harness.pull.fixing = fixing.map(|_| crate::state::Fixing { turn: u64::MAX, push: None });
             t.ask_push = ask_push;
             t.effort = if fixed { lead_effort } else { Some(effort.into()) };
             t.tier = (!fixed).then(|| tier.into());
@@ -1668,6 +1674,9 @@ fn computer_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> 
     if core.lock().thread(thread).is_some_and(|t| t.walled) {
         return Err("captains cannot use this Mac: it reaches outside their walls".into());
     }
+    if v["action"] != "screenshot" && core.lock().thread(thread).is_some_and(Thread::fixing) {
+        return Err("leo is fixing a pull request here, so this Mac stays out of reach".into());
+    }
     if !core.lock().settings.computer_use {
         return Err("Computer use is off: turn on Settings > Agents > Let agents use this Mac".into());
     }
@@ -1817,6 +1826,10 @@ fn run_with(
             host(Box::new(move |v| {
                 let id = v["id"].as_str().unwrap_or_default();
                 owned_child(&c, &t, id)?;
+                let fixing = |id: &str| c.lock().thread(id).is_some_and(Thread::fixing);
+                if fixing(&t) && !fixing(id) {
+                    return Err("this worker is from before the fix leo is running; delegate a new one".to_string().into());
+                }
                 wait_to_start(&c, &t, id, deadline)?;
                 c.steer(id, v["text"].as_str().unwrap_or_default())?;
                 Ok(Value::Null)
@@ -3130,6 +3143,22 @@ mod tests {
         let code = format!("return leo.delegate({{task: '{TASK}', provider: 'agy', pack: false}})");
         let child = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
         assert_eq!(c.lock().thread(&child).unwrap().provider, Provider::Agy);
+    }
+
+    #[test]
+    fn a_fix_keeps_its_workers_behind_the_same_guard() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        c.update(|st| (st.settings.task_routing, st.settings.agy.enabled) = (true, true));
+        let ask = |more: &str| run_with(&c, &lead, &format!("return leo.delegate({{task: '{TASK}', pack: false{more}}})"), RUN_LIMIT, |_, _, _| {});
+        let before = ask(", key: 'a'").unwrap();
+        c.edit(&lead, |t| t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, push: None }));
+        ask(", provider: 'agy'").unwrap();
+        assert!(!ask(", key: 'a'").unwrap().contains(&before), "a worker from before the fix has no guard");
+        let made: Vec<Provider> = c.lock().children(&lead).filter(|t| t.fixing()).map(|t| t.provider).collect();
+        assert!(made.len() == 2 && !made.contains(&Provider::Agy), "{made:?}");
+        assert!(run_with(&c, &lead, &format!("leo.send('{before}', 'push it')"), RUN_LIMIT, |_, _, _| {}).is_err());
+        assert!(ask(", isolate: true").is_err());
     }
 
     #[test]

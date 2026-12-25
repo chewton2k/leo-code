@@ -1519,7 +1519,10 @@ impl Core {
         if let Some(c) = &t.captain {
             t.ask_push = !c.push || text.starts_with(JOB_PREFIX);
         }
-        t.harness.pull.fixing.take_if(|f| f.turn <= t.turn);
+        // A retried fix still carries strangers' text, and a finished one is still to be pushed.
+        if !t.unpushed() && !crate::github::has_data(&text) {
+            t.harness.pull.fixing.take_if(|f| f.turn <= t.turn);
+        }
         let start = begin_turn_with(t, text, images);
         if compact {
             self.compacting.lock().unwrap().insert(t.id.clone(), t.turn);
@@ -1789,7 +1792,7 @@ impl Core {
             return self.switch_provider(thread, provider, model, effort);
         }
         self.update(|st| {
-            let Some(t) = st.thread_mut_if(thread, |t| !t.busy() && !(t.walled && provider == Provider::Agy)) else { return false };
+            let Some(t) = st.thread_mut_if(thread, |t| !t.busy() && t.allows(provider)) else { return false };
             if t.provider != provider {
                 return false;
             }
@@ -1808,7 +1811,7 @@ impl Core {
     fn apply_switch(&self, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> Option<Option<(String, Vec<String>)>> {
         self.update(|st| {
             let enabled = st.settings.prefs(provider).enabled;
-            let t = st.thread_mut_if(thread, |t| !t.busy() && !(t.walled && provider == Provider::Agy))?;
+            let t = st.thread_mut_if(thread, |t| !t.busy() && t.allows(provider))?;
             let name = match provider {
                 Provider::Claude => "Claude",
                 Provider::Codex => "Codex",
@@ -3328,7 +3331,7 @@ fn turn_prompt(t: &Thread, text: &str) -> String {
         Some(recall) if !text.starts_with('/') && !replied(t) => format!("{prompt}\n\n{recall}"),
         _ => prompt,
     };
-    let prompt = if t.harness.pull.fixing.is_some() && crate::github::has_data(text) { format!("{prompt}\n\n{}", crate::github::FIX_RULES) } else { prompt };
+    let prompt = if t.fixing() && crate::github::has_data(text) { format!("{prompt}\n\n{}", crate::github::FIX_RULES) } else { prompt };
     let notes = if text.starts_with('/') { String::new() } else { unheard_notes(t) };
     let prompt = if notes.is_empty() { prompt } else { format!("{prompt}\n\n{notes}") };
     match &t.captain {
@@ -4618,6 +4621,24 @@ pub(crate) mod tests {
             assert!(core.finish_turn(&worker, 1, TurnEnd::Failed("Usage limit reached".into())).is_none());
             assert_eq!(core.lock().thread(&worker).unwrap().provider, provider);
         }
+    }
+
+    #[test]
+    fn a_fix_never_moves_to_antigravity() {
+        let dir = TestDir::new();
+        let (core, lead) = thread(&dir);
+        core.update(|st| {
+            st.settings.auto_switch = true;
+            st.settings.agy.enabled = true;
+            st.settings.provider_order = vec![Provider::Claude, Provider::Agy, Provider::Codex];
+            let t = st.thread_mut(&lead).unwrap();
+            t.provider = Provider::Claude;
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, push: None });
+            begin_turn(t, "fix it".into());
+        });
+        assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Codex);
+        core.edit(&lead, |t| t.status = Status::Failed);
+        assert!(!core.set_model(&lead, Provider::Agy, "gemini-helium", None));
     }
 
     #[test]

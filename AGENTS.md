@@ -22,7 +22,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/core.rs` | `Core`: state mutex + condvar, send/stop/cancel/answer, process spawn and sweep |
 | `src/core/turn.rs` | how a turn ends: stop and failure outcomes, queued messages, retries, switching provider, waking a waiting lead |
 | `src/core/schedule.rs` | scheduled runs: when each is next due, firing it once, and its thread |
-| `src/core/pulls.rs` | watches a thread's pull request: fixing failed checks up to a cap, merging when ready |
+| `src/core/pulls.rs` | watches a thread's pull request: fixing failed checks up to a cap, pushing each fix, merging when ready |
 | `src/core/provider.rs` | what differs by provider: send, steer, answer, interrupt, ending processes, reset times, the model a task moves to |
 | `src/compact.rs` | built-in Bash output compaction and the hidden hook modes that run it |
 | `src/claude.rs` | `claude -p` stream-json adapter, one process per active thread, idle reap, `--resume` |
@@ -84,6 +84,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 - Persist with `store` only; never write state files directly.
 - UI colors and fonts come from `theme.rs` tokens; `p().agent` marks running agents and approvals; `good`, `bad`, `warn`, `merged` and `link` mark state (branches, PRs, checks, line counts, limits). Decorative icons stay muted, except the file-type icons in the file explorer.
 - Global captains and their jobs are walled (`Thread.walled`): providers get `State::walls` as denied folders, nothing auto-approves, and Antigravity refuses them. Every new provider or way of creating a thread from another must keep this.
+- While leo fixes a pull request (`Thread::fixing`), strangers' text drives the agent: its sandbox has no network, `gate::fix_guard` refuses every way out of it, workers inherit both, and only `git::push_fix` pushes. Antigravity cannot run fixes. Every new provider or tool must keep this.
 - Workers (threads with a parent) run lean: no user MCP servers; their Bash output is compacted by the RTK hook when `rtk` is installed, else by leo's own.
 - Tests use temp dirs they delete. Regular tests never spawn `claude` or `codex`. The ignored tests in `src/e2e.rs` exercise real providers.
 - Commit messages: imperative summary, no `Co-Authored-By` or AI attribution trailers.

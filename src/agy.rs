@@ -676,8 +676,9 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
     if text.is_empty() && images.is_empty() {
         return Err("empty message".into());
     }
-    if core.lock().thread(id).is_some_and(|t| t.walled) {
-        return Err("Antigravity cannot keep a captain inside its project. Switch this thread to Claude or Codex.".into());
+    if let Some(walled) = core.lock().thread(id).filter(|t| !t.allows(Provider::Agy)).map(|t| t.walled) {
+        let why = if walled { "keep a captain inside its project" } else { "show leo each command of a fix before it runs" };
+        return Err(format!("Antigravity cannot {why}. Switch this thread to Claude or Codex."));
     }
     let Some(p) = ensure(core, id, turn)? else { return Ok(()) };
     *p.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();

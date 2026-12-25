@@ -7,7 +7,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-fn drain(mut pipe: impl Read + Send + 'static, max: usize) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
+fn drain(mut pipe: impl Read + Send + 'static, max: usize, tail: bool) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let sink = buf.clone();
     let reader = std::thread::spawn(move || {
@@ -16,6 +16,14 @@ fn drain(mut pipe: impl Read + Send + 'static, max: usize) -> (Arc<Mutex<Vec<u8>
             match pipe.read(&mut chunk) {
                 Ok(n) if n > 0 => {
                     let mut b = sink.lock().unwrap();
+                    if tail {
+                        b.extend_from_slice(&chunk[..n]);
+                        if b.len() > max.saturating_mul(2) {
+                            let extra = b.len() - max;
+                            b.drain(..extra);
+                        }
+                        continue;
+                    }
                     let room = max.saturating_sub(b.len());
                     b.extend_from_slice(&chunk[..n.min(room)]);
                 }
@@ -40,23 +48,30 @@ pub fn lines_lossy(mut reader: impl std::io::BufRead) -> impl Iterator<Item = St
 /// (first 64 KB); the rest is read and dropped so the child never blocks on a full pipe. Past `limit` the whole group
 /// is killed and the error kind is `TimedOut`.
 pub fn run_capped(cmd: &mut Command, limit: Duration, max_bytes: usize) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
-    run_with(cmd.stdin(Stdio::null()), None, limit, max_bytes)
+    run_with(cmd.stdin(Stdio::null()), None, limit, max_bytes, false)
+}
+
+/// `run_capped` that keeps the last `max_bytes` of stdout.
+pub fn run_tail(cmd: &mut Command, limit: Duration, max_bytes: usize) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let (status, mut out, err) = run_with(cmd.stdin(Stdio::null()), None, limit, max_bytes, true)?;
+    out.drain(..out.len().saturating_sub(max_bytes));
+    Ok((status, out, err))
 }
 
 /// `run_capped` with `input` on stdin.
 pub fn run_fed(cmd: &mut Command, input: &[u8], limit: Duration, max_bytes: usize) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
-    run_with(cmd.stdin(Stdio::piped()), Some(input.to_vec()), limit, max_bytes)
+    run_with(cmd.stdin(Stdio::piped()), Some(input.to_vec()), limit, max_bytes, false)
 }
 
-fn run_with(cmd: &mut Command, input: Option<Vec<u8>>, limit: Duration, max_bytes: usize) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+fn run_with(cmd: &mut Command, input: Option<Vec<u8>>, limit: Duration, max_bytes: usize, tail: bool) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn()?;
     if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
         std::thread::spawn(move || {
             let _ = std::io::Write::write_all(&mut pipe, &input);
         });
     }
-    let (out, out_reader) = drain(child.stdout.take().expect("stdout is piped"), max_bytes);
-    let (err, err_reader) = drain(child.stderr.take().expect("stderr is piped"), max_bytes.min(1 << 16));
+    let (out, out_reader) = drain(child.stdout.take().expect("stdout is piped"), max_bytes, tail);
+    let (err, err_reader) = drain(child.stderr.take().expect("stderr is piped"), max_bytes.min(1 << 16), false);
     let end = Instant::now() + limit;
     let status = loop {
         match child.try_wait()? {

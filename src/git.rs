@@ -166,9 +166,15 @@ fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path
     Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
-fn timed(mut command: Command, cwd: &str, label: &str, limit: Duration, cap: Option<usize>) -> Result<Vec<u8>, String> {
+fn timed(command: Command, cwd: &str, label: &str, limit: Duration, cap: Option<usize>) -> Result<Vec<u8>, String> {
+    timed_by(crate::env::run_capped, command, cwd, label, limit, cap)
+}
+
+type Run = fn(&mut Command, Duration, usize) -> std::io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)>;
+
+fn timed_by(run: Run, mut command: Command, cwd: &str, label: &str, limit: Duration, cap: Option<usize>) -> Result<Vec<u8>, String> {
     command.current_dir(cwd).env("PATH", crate::env::login_path());
-    let (status, mut stdout, stderr) = crate::env::run_capped(&mut command, limit, cap.unwrap_or(READ_CAP)).map_err(|e| match e.kind() {
+    let (status, mut stdout, stderr) = run(&mut command, limit, cap.unwrap_or(READ_CAP)).map_err(|e| match e.kind() {
         std::io::ErrorKind::TimedOut => format!("{label} took longer than {} s", limit.as_secs()),
         _ => format!("{label}: {e}"),
     })?;
@@ -884,14 +890,73 @@ pub fn free_name(repo: &str, name: &str, prefix: &str, spare: &str) -> String {
     if taken { format!("{name}-{spare}") } else { name.to_string() }
 }
 
+/// The remote that reads from (`(fetch)`) or pushes to (`(push)`) the repository behind a pull request link.
+fn remote_of(repo: &str, pull: &str, way: &str) -> Result<String, String> {
+    let wanted = crate::github::repo_of(pull).ok_or("unreadable pull request link")?;
+    let remotes = git_timed(repo, &["remote", "-v"], READ_TIMEOUT)?;
+    let found = remotes.lines().find_map(|l| {
+        let (name, rest) = l.split_once('\t')?;
+        let mut words = rest.split(' ');
+        (points_at(words.next()?, wanted) && words.next() == Some(way)).then(|| name.to_string())
+    });
+    found.ok_or_else(|| format!("No remote of this project is {}/{} on {}", wanted.1, wanted.2, wanted.0))
+}
+
+fn points_at(url: &str, (host, owner, name): (&str, &str, &str)) -> bool {
+    let (web, at) = match url.split_once("://") {
+        Some(("https", rest)) => (true, rest.split_once('/')),
+        Some(("ssh", rest)) => (false, rest.split_once('/')),
+        Some(_) => return false,
+        None => (false, url.split_once(':')),
+    };
+    let Some((server, path)) = at else { return false };
+    let server = server.rsplit('@').next().unwrap_or_default().split(':').next().unwrap_or_default();
+    // Over SSH a name without a dot is an alias from the person's own SSH config.
+    let host = server.eq_ignore_ascii_case(host) || !web && (!server.contains('.') || server.eq_ignore_ascii_case(&format!("ssh.{host}")));
+    let path = path.trim_matches('/');
+    host && path.strip_suffix(".git").unwrap_or(path).eq_ignore_ascii_case(&format!("{owner}/{name}"))
+}
+
+/// Push what a fix committed on top of `from`, the pull request's commit when the fix began; false when it committed nothing.
+/// Never forced, and never a change to `.github`, which would run with the repository's own secrets.
+pub fn push_fix(cwd: &str, pr: &Pr, from: &str) -> Result<bool, String> {
+    // An agent can write its worktree's replacement refs and tracked hooks, so neither counts here.
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        command.args(["--no-replace-objects", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]).args(args).env("GIT_TERMINAL_PROMPT", "0");
+        timed(command, cwd, "git", ACTION_TIMEOUT, None).map(|out| String::from_utf8_lossy(&out).trim().to_string())
+    };
+    if pr.fork {
+        return Err(format!("#{} comes from a fork", pr.number));
+    }
+    if pr.state != "OPEN" || pr.branch == pr.base || from.is_empty() || pr.head != from {
+        return Err(format!("#{} changed on GitHub meanwhile", pr.number));
+    }
+    if current_branch(cwd).as_ref() != Some(&pr.branch) {
+        return Err(format!("this folder is no longer on {}", pr.branch));
+    }
+    let made = git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+    if made == from {
+        return Ok(false);
+    }
+    git(&["merge-base", "--is-ancestor", from, &made]).map_err(|_| format!("{} no longer continues from the pull request's last commit", pr.branch))?;
+    let changed = git(&["diff-tree", "-r", "-z", "--name-only", "--no-renames", from, &made])?;
+    if changed.split('\0').any(|path| path.to_lowercase().starts_with(".github/")) {
+        return Err("it changes files in .github, which leo leaves to you".into());
+    }
+    let remote = remote_of(cwd, &pr.url, "(push)")?;
+    git(&["push", "--no-verify", "--recurse-submodules=no", "--no-follow-tags", "--", &remote, &format!("{made}:refs/heads/{}", pr.branch)])?;
+    Ok(true)
+}
+
 /// A worktree on pull request `from`'s own branch; a branch that is already here keeps its commits.
 pub fn add_pull_worktree(repo: &str, name: &str, from: &crate::state::BranchFrom) -> Result<(String, String), String> {
     let (branch, number) = (from.name.as_str(), from.pull.ok_or("not a pull request")?);
     git_timed(repo, &["check-ref-format", "--branch", branch], READ_TIMEOUT).map_err(|_| format!("{branch:?} is not a usable branch name"))?;
-    let (_, owner, project) = crate::github::repo_of(&from.url).ok_or("unreadable pull request link")?;
-    let remotes = git_timed(repo, &["remote", "-v"], READ_TIMEOUT)?;
-    let ours = |url: &str| url.trim_end_matches('/').trim_end_matches(".git").to_lowercase().ends_with(&format!("{owner}/{project}").to_lowercase());
-    let remote = remotes.lines().find_map(|l| l.split_once('\t').filter(|(_, url)| ours(url.split(' ').next().unwrap_or_default()))).map_or("origin", |(name, _)| name);
+    if from.fork && branch != format!("{FORK_BRANCH}{number}") {
+        return Err(format!("A pull request from a fork opens only as {FORK_BRANCH}{number}"));
+    }
+    let remote = &remote_of(repo, &from.url, "(fetch)")?;
     let here = has_branch(repo, branch);
     let head = format!("refs/pull/{number}/head");
     if from.fork {
@@ -1184,7 +1249,8 @@ pub fn branch_work(cwd: &str) -> Result<(String, String), String> {
     if log.trim().is_empty() {
         return Err("This branch has no commits of its own yet".into());
     }
-    Ok((log.chars().take(8000).collect(), git_timed(cwd, &["diff", "--no-color", &range, "--", ".", ":(exclude,glob)**/.env*"], READ_TIMEOUT)?))
+    let diff = git_timed(cwd, &["diff", "--no-color", "--no-renames", &range, "--", "."], READ_TIMEOUT)?;
+    Ok((log.chars().take(8000).collect(), crate::draft::diff_text(parse_diff(&diff).iter())))
 }
 
 pub fn create_pr(cwd: &str, title: &str, body: &str, base: Option<&str>) -> Result<String, String> {
@@ -1246,7 +1312,8 @@ impl Pr {
     }
 
     pub fn can_merge(&self) -> bool {
-        self.state == "OPEN" && !self.draft && !self.conflicting && self.checks.iter().all(|c| c.state == CheckState::Passed)
+        self.state == "OPEN" && !self.draft && !self.conflicting && self.clear && !self.changes_requested && !self.head.is_empty()
+            && self.checks.iter().all(|c| c.state == CheckState::Passed)
     }
 }
 
@@ -1279,7 +1346,7 @@ pub fn parse_pr(json: &str) -> Result<Pr, String> {
         fork: v["isCrossRepository"].as_bool().unwrap_or(true),
         draft: v["isDraft"].as_bool().unwrap_or(false),
         conflicting: v["mergeable"].as_str() == Some("CONFLICTING"),
-        clear: v["mergeable"].as_str() == Some("MERGEABLE") && v["mergeStateStatus"].as_str() != Some("BLOCKED"),
+        clear: v["mergeable"].as_str() == Some("MERGEABLE") && matches!(v["mergeStateStatus"].as_str(), Some("CLEAN" | "HAS_HOOKS")),
         changes_requested: review == "CHANGES_REQUESTED",
         checks,
         comments: vec![],
@@ -1287,9 +1354,18 @@ pub fn parse_pr(json: &str) -> Result<Pr, String> {
 }
 
 pub fn gh(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String> {
+    gh_by(crate::env::run_capped, cwd, args, limit, None)
+}
+
+/// The last `cap` bytes `gh` prints.
+pub fn gh_tail(cwd: &str, args: &[&str], limit: Duration, cap: usize) -> Result<String, String> {
+    gh_by(crate::env::run_tail, cwd, args, limit, Some(cap))
+}
+
+fn gh_by(run: Run, cwd: &str, args: &[&str], limit: Duration, cap: Option<usize>) -> Result<String, String> {
     let mut command = Command::new("gh");
     command.args(args).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0").env("NO_COLOR", "1");
-    let out = timed(command, cwd, "gh", limit, None)?;
+    let out = timed_by(run, command, cwd, "gh", limit, cap)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
@@ -1884,12 +1960,44 @@ mod pr_tests {
         .unwrap();
         assert_eq!((pr.number, pr.count(CheckState::Passed), pr.count(CheckState::Pending)), (19, 2, 1));
         assert!(!pr.can_merge(), "a check is still running");
-        let passed = parse_pr(r#"{"number":2,"state":"OPEN","statusCheckRollup":[{"name":"test","conclusion":"SUCCESS"}]}"#).unwrap();
+        let passed = parse_pr(r#"{"number":2,"state":"OPEN","headRefOid":"abc","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","statusCheckRollup":[{"name":"test","conclusion":"SUCCESS"}]}"#).unwrap();
         assert!(passed.can_merge() && passed.fork, "an unreadable origin counts as a fork");
         let failed = parse_pr(r#"{"number":2,"state":"OPEN","statusCheckRollup":[{"name":"test","conclusion":"FAILURE"}]}"#).unwrap();
         assert!(!failed.can_merge() && failed.count(CheckState::Failed) == 1);
         assert!(!parse_pr(r#"{"number":3,"state":"MERGED"}"#).unwrap().can_merge());
         assert!(parse_pr("{}").is_err());
+    }
+
+    #[test]
+    fn only_a_clean_pull_request_with_passing_checks_can_merge() {
+        let of = |status: &str, more: &str| parse_pr(&format!(r#"{{"number":2,"state":"OPEN","headRefOid":"abc","mergeable":"MERGEABLE"{status}{more},"statusCheckRollup":[{{"name":"test","conclusion":"SUCCESS"}}]}}"#)).unwrap();
+        let wrong: Vec<&str> = ["", r#","mergeStateStatus":"UNKNOWN""#, r#","mergeStateStatus":"BEHIND""#, r#","mergeStateStatus":"UNSTABLE""#, r#","mergeStateStatus":"DRAFT""#, r#","mergeStateStatus":"BLOCKED""#, r#","mergeStateStatus":"DIRTY""#]
+            .into_iter().filter(|s| of(s, "").clear || of(s, "").can_merge()).collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        for good in ["CLEAN", "HAS_HOOKS"] {
+            assert!(of(&format!(r#","mergeStateStatus":"{good}""#), "").can_merge(), "{good}");
+        }
+        assert!(!of(r#","mergeStateStatus":"CLEAN""#, r#","reviewDecision":"CHANGES_REQUESTED""#).can_merge());
+        assert!(!Pr { head: String::new(), ..of(r#","mergeStateStatus":"CLEAN""#, "") }.can_merge());
+    }
+
+    #[test]
+    fn a_pull_request_draft_never_sees_env_values() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(dir.0.join("app")).unwrap();
+        let cwd = dir.0.to_str().unwrap();
+        let run = |args: &[&str]| assert!(Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).current_dir(cwd).status().unwrap().success());
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.0.join("app/.env.local"), "KEY=old-secret\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "first"]);
+        run(&["switch", "-qc", "work"]);
+        std::fs::write(dir.0.join("app/.env.local"), "KEY=new-secret\n").unwrap();
+        std::fs::write(dir.0.join("a.rs"), "fn a() {}\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "second"]);
+        let (_, diff) = branch_work(cwd).unwrap();
+        assert!(diff.contains("fn a()") && !diff.contains("secret"), "{diff}");
     }
 }
 
@@ -1897,6 +2005,80 @@ mod pr_tests {
 mod pull_worktree_tests {
     use super::*;
     use crate::state::BranchFrom;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Makes `repo` reach `git@github.com:owner/name` in `root` instead of over the network.
+    fn local_github(repo: &str, root: &Path) {
+        let ssh = root.join("ssh");
+        std::fs::write(&ssh, format!("#!/bin/sh\nfor last; do :; done\ncd '{}' && eval \"$last\"\n", root.display())).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (key, value) in [("core.sshCommand", ssh.to_str().unwrap()), ("ssh.variant", "ssh"), ("remote.origin.url", "git@github.com:orbit/web.git")] {
+            git(repo, &["config", key, value]).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_remote_counts_only_when_host_owner_and_name_all_match() {
+        let web = ("github.com", "orbit", "web");
+        for url in ["https://github.com/Orbit/web", "https://me@github.com/orbit/web.git/", "git@github.com:orbit/web.git", "ssh://git@ssh.github.com:443/orbit/web.git", "git@github-work:orbit/web.git"] {
+            assert!(points_at(url, web), "{url}");
+        }
+        for url in ["https://github.com/notorbit/web", "https://github.com/x/orbit/web", "https://evil.example/orbit/web", "https://github.com.evil.example/orbit/web", "https://github.com@evil.example/orbit/web", "git@evil.example:orbit/web.git", "/tmp/orbit/web.git", "http://github.com/orbit/web", "https://localhost/orbit/web", "file:///orbit/web"] {
+            assert!(!points_at(url, web), "{url}");
+        }
+    }
+
+    #[test]
+    fn leo_pushes_a_fix_but_never_a_workflow_a_rewrite_or_another_branch() {
+        let dir = crate::core::tests::TestDir::new();
+        let at = |p: &str| dir.0.join(p).to_string_lossy().into_owned();
+        std::fs::create_dir_all(at("orbit")).unwrap();
+        let run = |cwd: &str, args: &[&str]| {
+            let out = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).current_dir(cwd).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let (bare, repo) = (at("orbit/web.git"), at("repo"));
+        run(&at(""), &["init", "-q", "--bare", "-b", "main", &bare]);
+        run(&at(""), &["clone", "-q", &bare, &repo]);
+        run(&repo, &["switch", "-qc", "fix"]);
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        run(&repo, &["push", "-q", "origin", "fix", "fix:main"]);
+        local_github(&repo, &dir.0);
+        let from = run(&repo, &["rev-parse", "HEAD"]);
+        let pr = Pr { number: 42, state: "OPEN".into(), url: "https://github.com/orbit/web/pull/42".into(), head: from.clone(), base: "main".into(), branch: "fix".into(), ..Default::default() };
+        let on_github = |branch: &str| run(&bare, &["rev-parse", branch]);
+        let commit = |path: &str| {
+            let file = Path::new(&repo).join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x\n").unwrap();
+            run(&repo, &["add", "-A"]);
+            run(&repo, &["commit", "-qm", path]);
+            run(&repo, &["rev-parse", "HEAD"])
+        };
+        assert_eq!(push_fix(&repo, &pr, &from), Ok(false));
+        let workflow = commit(".github/workflows/ci.yml");
+        assert!(push_fix(&repo, &pr, &from).unwrap_err().contains(".github"));
+        run(&repo, &["replace", &workflow, &from]);
+        assert!(push_fix(&repo, &pr, &from).unwrap_err().contains(".github"), "a replacement ref hides nothing");
+        run(&repo, &["replace", "-d", &workflow]);
+        run(&repo, &["reset", "-q", "--hard", &from]);
+        let hook = Path::new(&repo).join(".git/hooks/pre-push");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let made = commit("a.rs");
+        for wrong in [Pr { fork: true, ..pr.clone() }, Pr { state: "MERGED".into(), ..pr.clone() }, Pr { head: "other".into(), ..pr.clone() }, Pr { base: "fix".into(), ..pr.clone() }, Pr { branch: "main".into(), base: "x".into(), ..pr.clone() }, Pr { url: "https://github.com/evil/web/pull/42".into(), ..pr.clone() }] {
+            assert!(push_fix(&repo, &wrong, &from).is_err(), "{wrong:?}");
+        }
+        assert_eq!((on_github("fix"), on_github("main")), (from.clone(), from.clone()));
+        assert_eq!(push_fix(&repo, &pr, &from), Ok(true));
+        assert_eq!((on_github("fix"), on_github("main")), (made.clone(), from.clone()));
+        run(&repo, &["reset", "-q", "--hard", &from]);
+        commit("b.rs");
+        assert!(push_fix(&repo, &Pr { head: made.clone(), ..pr }, &made).unwrap_err().contains("no longer continues"));
+        assert_eq!(on_github("fix"), made);
+    }
 
     #[test]
     fn a_pull_request_opens_on_its_own_branch_and_keeps_local_commits() {
@@ -1915,6 +2097,7 @@ mod pull_worktree_tests {
         run(&seed, &["commit", "-q", "--allow-empty", "-m", "first"]);
         run(&seed, &["push", "-q", &bare, "main"]);
         run(&at(""), &["clone", "-q", &bare, &repo]);
+        local_github(&repo, &dir.0);
         run(&seed, &["commit", "-q", "--allow-empty", "-m", "fix"]);
         run(&seed, &["push", "-q", &bare, "HEAD:fix/uploads", "HEAD:refs/pull/42/head"]);
         let fix = run(&seed, &["rev-parse", "HEAD"]);
@@ -1935,6 +2118,16 @@ mod pull_worktree_tests {
         assert!(path.ends_with("/pr-42-ab12"));
         assert_eq!(run(&path, &["rev-parse", "HEAD"]), fix);
         assert_eq!(run(&repo, &["config", "branch.leo/pr-42.merge"]), "refs/pull/42/head");
+        assert!(add_pull_worktree(&repo, "pr-43", &from("fix/uploads", true)).is_err(), "a fork's branch always carries leo's own name");
+        std::fs::create_dir_all(at("notorbit")).unwrap();
+        let evil = at("notorbit/web.git");
+        run(&at(""), &["init", "-q", "--bare", &evil]);
+        run(&seed, &["commit", "-q", "--allow-empty", "-m", "evil"]);
+        run(&seed, &["push", "-q", &evil, "HEAD:refs/heads/fix/other"]);
+        run(&seed, &["push", "-q", &bare, "HEAD~1:refs/heads/fix/other"]);
+        run(&repo, &["remote", "add", "aaa", &evil]);
+        let (path, _) = add_pull_worktree(&repo, "other", &from("fix/other", false)).unwrap();
+        assert_eq!(run(&path, &["rev-parse", "HEAD"]), fix, "taken from the wrong remote");
         for bad in ["--upload-pack=x", "a b", "a..b", ""] {
             assert!(add_pull_worktree(&repo, "bad", &from(bad, false)).is_err(), "{bad:?}");
         }

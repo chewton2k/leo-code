@@ -410,11 +410,13 @@ pub struct BranchFrom {
     pub url: String,
 }
 
-/// A fix leo asked for: the turn it began with, and the branch that turn must not touch.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A fix leo asked for: the turn it began with.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Fixing {
     pub turn: u64,
-    pub base: String,
+    /// The pull request's commit when it began, until leo has pushed what the agent committed on top.
+    pub push: Option<String>,
 }
 
 /// What the person asked leo to do about pull request `number` of this thread.
@@ -431,14 +433,15 @@ pub struct PullWatch {
     pub tried_head: String,
     pub tried_comments: Vec<u64>,
     pub merge: bool,
-    /// The commit the person saw when they turned `merge` on.
+    /// The commit and base branch the person saw when they turned `merge` on.
     pub merge_head: String,
+    pub merge_base: String,
     pub fixing: Option<Fixing>,
 }
 
 impl Default for PullWatch {
     fn default() -> Self {
-        Self { number: 0, fix: false, cap: 3, tries: 0, stopped: false, tried_head: String::new(), tried_comments: vec![], merge: false, merge_head: String::new(), fixing: None }
+        Self { number: 0, fix: false, cap: 3, tries: 0, stopped: false, tried_head: String::new(), tried_comments: vec![], merge: false, merge_head: String::new(), merge_base: String::new(), fixing: None }
     }
 }
 
@@ -718,6 +721,21 @@ impl Thread {
     pub fn item_mut(&mut self, id: &str) -> Option<&mut Item> {
         self.items.iter_mut().rev().find(|i| i.id == id)
     }
+    /// Whether leo is fixing a pull request here, from text strangers wrote.
+    pub fn fixing(&self) -> bool {
+        self.harness.pull.fixing.is_some()
+    }
+
+    /// Whether this thread may run on `provider`: Antigravity shows leo no command before it runs.
+    pub fn allows(&self, provider: Provider) -> bool {
+        provider != Provider::Agy || !self.walled && !self.fixing()
+    }
+
+    /// Whether a finished fix has yet to be pushed.
+    pub fn unpushed(&self) -> bool {
+        self.harness.pull.fixing.as_ref().is_some_and(|f| f.push.is_some()) && self.status == Status::Idle && !self.last_turn_stopped
+    }
+
     pub fn is_worker(&self) -> bool {
         self.parent.is_some()
     }

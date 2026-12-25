@@ -1182,7 +1182,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                     return Err(409);
                 }
                 let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
-                if t.walled && provider == Provider::Agy {
+                if !t.allows(provider) {
                     return Err(403);
                 }
                 let model = body["model"].as_str().ok_or(400u16)?;

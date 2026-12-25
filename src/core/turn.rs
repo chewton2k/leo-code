@@ -405,7 +405,7 @@ impl Core {
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why)
                     if t.captain.as_ref().map_or(settings.auto_switch || (t.is_worker() && task_routing && t.routed_note.is_none()), |c| c.switch)
                         && usage_spent(&why)
-                        && settings.fallback_providers(t.provider, &t.tried_providers).iter().any(|p| !(t.walled && *p == Provider::Agy)) =>
+                        && settings.fallback_providers(t.provider, &t.tried_providers).iter().any(|p| t.allows(*p)) =>
                 {
                     let from = t.provider;
                     if from == Provider::Codex {
@@ -414,7 +414,7 @@ impl Core {
                     if !t.tried_providers.contains(&from) {
                         t.tried_providers.push(from);
                     }
-                    let next = settings.fallback_providers(from, &t.tried_providers).into_iter().find(|p| !(t.walled && *p == Provider::Agy)).expect("checked above");
+                    let next = settings.fallback_providers(from, &t.tried_providers).into_iter().find(|p| t.allows(*p)).expect("checked above");
                     let tier = t.tier.as_deref().unwrap_or(crate::mcp::DEFAULT_TIER);
                     let listed = provider::Listed { codex_live: &live, codex: &listed, agy: &agy_listed };
                     let (model, effort) = provider::fallback_model(next, task_routing || t.is_worker(), tier, &settings, listed);

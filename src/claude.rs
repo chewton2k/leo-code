@@ -19,6 +19,7 @@ pub struct Proc {
     turn: Mutex<ProcTurn>,
     background: Mutex<BackgroundTasks>,
     walls: Vec<std::path::PathBuf>,
+    fixing: bool,
 }
 
 #[derive(Default)]
@@ -170,8 +171,16 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if let Some(hints) = system_hints(prefs.terse_replies, t.is_worker()) {
         a.extend(["--append-system-prompt".into(), hints]);
     }
-    if t.walled && !t.is_worker() {
+    if t.fixing() {
+        // Strangers' text started this: no network and no way out of the sandbox, whatever the person's or the project's settings allow.
+        settings["sandbox"]["allowUnsandboxedCommands"] = json!(false);
+        settings["sandbox"]["network"] = json!({"deniedDomains": ["*"]});
+    }
+    if (t.walled || t.fixing()) && !t.is_worker() {
         a.push("--strict-mcp-config".into());
+    }
+    if t.fixing() && !t.is_worker() {
+        a.extend(["--setting-sources".into(), "project".into()]);
     }
     if t.is_worker() {
         // Lean worker: none of the user's MCP servers or personal settings in its context.
@@ -213,7 +222,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
         let walls = st.walls(t, core.store.dir());
-        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls) {
+        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls && p.fixing == t.fixing()) {
             *p.turn.lock().unwrap() = ProcTurn { number: turn, ..ProcTurn::default() };
             return Ok(Some(p.clone()));
         }
@@ -250,6 +259,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         turn: Mutex::new(ProcTurn { number: turn, ..ProcTurn::default() }),
         background: Mutex::default(),
         walls,
+        fixing: t.fixing(),
     });
     let registered = {
         let st = core.lock();
@@ -728,7 +738,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 let verdict = crate::gate::judge_for(&who, &name, &input, &cwd);
                 let autonomous = core.lock().auto_approves(id);
                 let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
-                let verdict = verdict.max(crate::gate::publish_guard(&who, &name, input["command"].as_str().unwrap_or_default()));
+                let verdict = verdict.max(crate::gate::publish_guard(&who, &name, input["command"].as_str().unwrap_or_default())).max(crate::gate::fix_guard(&who, &name, &input, &cwd));
                 let why = match verdict {
                     crate::gate::Verdict::Allow => {
                         core.log_event("approval", id, json!({"how": "auto", "rule": name}));
@@ -1338,6 +1348,7 @@ mod tests {
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
             walls: vec![],
+            fixing: false,
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| (t.provider, t.status, t.turn) = (Provider::Claude, Status::Running, 1));
@@ -1364,6 +1375,7 @@ mod tests {
             turn: Mutex::new(ProcTurn { number: 1, ready: true, interrupt: Some("stop".into()), ..ProcTurn::default() }),
             background: Mutex::default(),
             walls: vec![],
+            fixing: false,
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| {
@@ -1550,6 +1562,7 @@ mod tests {
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
             walls: vec![],
+            fixing: false,
         };
         core.edit(&id, |t| {
             t.provider = Provider::Claude;
@@ -1695,6 +1708,7 @@ mod tests {
             turn: Mutex::new(ProcTurn { number: 1, ready, ..ProcTurn::default() }),
             background: Mutex::default(),
             walls: vec![],
+            fixing: false,
         });
         core.claude.lock().unwrap().insert(id.into(), proc.clone());
         core.edit(id, |t| {
@@ -1762,6 +1776,21 @@ mod tests {
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert_eq!(settings["permissions"]["deny"], json!(["Read(//other)", "Read(//other/**)", "Edit(//other)", "Edit(//other/**)"]));
         assert_eq!(settings["permissions"]["ask"], json!(["Bash", "Edit", "Write", "NotebookEdit"]));
+    }
+
+    #[test]
+    fn a_fix_runs_without_network_user_settings_or_user_mcp_servers() {
+        let mut t = worker();
+        let sandbox = |t: &Thread| serde_json::from_str::<Value>(args(t, &Settings::default(), None, None, &[], false).last().unwrap()).unwrap()["sandbox"].clone();
+        assert!(sandbox(&t).get("network").is_none());
+        t.harness.pull.fixing = Some(Default::default());
+        for parent in [None, Some("lead".to_string())] {
+            t.parent = parent;
+            let a = args(&t, &Settings::default(), None, None, &[], false);
+            assert_eq!(a.iter().filter(|a| *a == "--strict-mcp-config").count(), 1);
+            assert!(a.windows(2).any(|w| w == ["--setting-sources", "project"]));
+            assert_eq!((&sandbox(&t)["allowUnsandboxedCommands"], &sandbox(&t)["network"]["deniedDomains"]), (&json!(false), &json!(["*"])));
+        }
     }
 
     #[test]

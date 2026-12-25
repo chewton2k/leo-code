@@ -5,7 +5,8 @@ use crate::state::{Fixing, PullWatch};
 const TICK: Duration = Duration::from_secs(20);
 /// Checks can appear a moment after a push, so a green commit has to stay green this long.
 const STEADY: Duration = Duration::from_secs(20);
-const STEADY_WITHOUT_CHECKS: Duration = Duration::from_secs(120);
+/// Reads of a finished fix's pull request that may fail before leo gives up pushing it.
+const PUSH_READS: u32 = 6;
 
 /// What leo is doing with a thread's pull request right now.
 #[derive(Clone, Default)]
@@ -14,7 +15,29 @@ pub struct PullRun {
     pub merging: bool,
     /// The check whose log could not be read.
     pub no_log: Option<String>,
+    checking: bool,
+    failures: u32,
+    not_before: Option<Instant>,
     green: Option<(String, Instant)>,
+}
+
+impl PullRun {
+    /// Claim a read of this pull request, unless one is running or it has to wait after a failure.
+    fn begin(&mut self, now: Instant) -> bool {
+        if self.checking || self.not_before.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.checking = true;
+        true
+    }
+
+    /// After a failure the wait doubles, up to about ten minutes. Returns the failures in a row.
+    fn end(&mut self, worked: bool, now: Instant) -> u32 {
+        self.failures = if worked { 0 } else { self.failures + 1 };
+        self.not_before = (!worked).then(|| now + TICK * (1 << self.failures.min(5)));
+        self.checking = false;
+        self.failures
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -50,7 +73,10 @@ fn next(pr: &Pr, w: &PullWatch, seen: &Seen) -> Next {
     if w.merge && pr.fork && pr.head != w.merge_head {
         return Next::Off(format!("#{} comes from a fork and has a new commit, so merging when ready was turned off. Look at it and turn it on again.", pr.number));
     }
-    if w.merge && seen.idle && ready(pr) && seen.green_for >= if pr.checks.is_empty() { STEADY_WITHOUT_CHECKS } else { STEADY } {
+    if w.merge && pr.base != w.merge_base {
+        return Next::Off(format!("#{} now goes into {}, not {}, so merging when ready was turned off. Look at it and turn it on again.", pr.number, crate::github::one_line(&pr.base, 80), w.merge_base));
+    }
+    if w.merge && seen.idle && ready(pr) && seen.green_for >= STEADY {
         return Next::Merge;
     }
     let settled = pr.count(CheckState::Pending) == 0;
@@ -61,7 +87,7 @@ fn next(pr: &Pr, w: &PullWatch, seen: &Seen) -> Next {
 }
 
 fn ready(pr: &Pr) -> bool {
-    pr.can_merge() && pr.clear && !pr.changes_requested && !pr.head.is_empty()
+    pr.can_merge() && !pr.checks.is_empty()
 }
 
 pub fn start(core: &Arc<Core>) {
@@ -80,7 +106,6 @@ pub fn may_watch(t: &Thread) -> bool {
     !t.walled && t.parent.is_none()
 }
 
-/// leo can hold back a merge only where it sees each command first.
 pub fn may_fix_alone(t: &Thread, pr: &Pr) -> bool {
     may_watch(t) && !pr.fork && t.provider != Provider::Agy
 }
@@ -115,24 +140,62 @@ impl Core {
             let st = self.lock();
             let on = |t: &&Thread| {
                 let w = &t.harness.pull;
-                may_watch(t) && !t.worktree_pending && (w.merge || w.fix && !w.stopped && !t.archived)
+                may_watch(t) && !t.worktree_pending && (w.merge || w.fix && !w.stopped && !t.archived || t.unpushed())
             };
             st.threads.iter().filter(on).map(|t| (t.id.clone(), thread_dir(&st, t), t.harness.pull.number)).collect()
         };
         for (thread, dir, number) in watched {
-            if self.closing.load(Ordering::Acquire) {
-                return;
+            if !Path::new(&dir).is_dir() || !self.pulls.lock().unwrap().entry(thread.clone()).or_default().begin(Instant::now()) {
+                continue;
             }
-            // A read that fails changes nothing: the next tick asks again.
-            if Path::new(&dir).is_dir()
-                && let Ok(Some(pr)) = crate::git::pr_status(&dir, Some(number))
-            {
-                self.step_pull(&thread, &dir, &pr);
-            }
+            // Each in its own thread, so one slow repository holds up no other.
+            let core = self.clone();
+            std::thread::spawn(move || {
+                if core.closing.load(Ordering::Acquire) {
+                    return;
+                }
+                let read = crate::git::pr_status(&dir, Some(number)).ok().flatten();
+                let worked = read.is_some_and(|pr| core.push_fix(&thread, &dir, &pr) || core.step_pull(&thread, &dir, &pr));
+                let failures = core.run_pull(&thread, |run| run.end(worked, Instant::now()));
+                if failures >= PUSH_READS && core.lock().thread(&thread).is_some_and(Thread::unpushed) {
+                    core.settle_push(&thread, "GitHub did not answer, so the fix is committed here but not pushed.");
+                }
+            });
         }
     }
 
-    fn step_pull(self: &Arc<Self>, thread: &str, dir: &str, pr: &Pr) {
+    /// Push the commits of a fix that ended well. False when there is none, so the pull request can be stepped on.
+    fn push_fix(&self, thread: &str, dir: &str, pr: &Pr) -> bool {
+        let from = {
+            let st = self.lock();
+            let Some(t) = st.thread(thread).filter(|t| t.unpushed()) else { return false };
+            if !free(&st, t) {
+                return true;
+            }
+            t.harness.pull.fixing.as_ref().and_then(|f| f.push.clone()).unwrap_or_default()
+        };
+        let said = match crate::git::push_fix(dir, pr, &from) {
+            Ok(true) => format!("Pushed the fix to #{}", pr.number),
+            Ok(false) => format!("The fix committed nothing, so #{} is unchanged", pr.number),
+            Err(why) => format!("The fix is committed here but not pushed: {}. Look at it and push it yourself.", crate::github::one_line(&why, 300)),
+        };
+        self.settle_push(thread, &said);
+        true
+    }
+
+    fn settle_push(&self, thread: &str, said: &str) {
+        let pending = self.update(|st| {
+            let pushed = st.thread_mut(thread).and_then(|t| t.harness.pull.fixing.as_mut()?.push.take()).is_some();
+            self.store.save_meta(st);
+            pushed
+        });
+        if pending {
+            self.notice(thread, said);
+        }
+    }
+
+    /// False when it should be tried again later than usual.
+    fn step_pull(self: &Arc<Self>, thread: &str, dir: &str, pr: &Pr) -> bool {
         let on_branch = crate::git::current_branch(dir).as_ref() == Some(&pr.branch);
         let green_for = self.run_pull(thread, |run| {
             if !ready(pr) {
@@ -146,14 +209,14 @@ impl Core {
         });
         let step = {
             let st = self.lock();
-            let Some(t) = st.thread(thread).filter(|t| t.harness.pull.number == pr.number) else { return };
+            let Some(t) = st.thread(thread).filter(|t| t.harness.pull.number == pr.number) else { return true };
             let fits = st.threads.iter().filter(|t| t.busy()).count() < st.settings.max_procs && st.settings.prefs(t.provider).enabled;
             let fixes = PullWatch { fix: t.harness.pull.fix && fits && !t.archived && may_fix_alone(t, pr), ..t.harness.pull.clone() };
             next(pr, &fixes, &Seen { idle: free(&st, t), on_branch, green_for })
         };
         match step {
             Next::Wait => {}
-            Next::Fix => self.fix(thread, dir, pr, true, true),
+            Next::Fix => return self.fix(thread, dir, pr, true, true),
             Next::GiveUp => {
                 let check = pr.failed().next().map_or("The review still asks for changes.".into(), |c| format!("The {} check still fails.", c.name));
                 let mut tries = 0;
@@ -169,6 +232,7 @@ impl Core {
                 }
             }
         }
+        true
     }
 
     fn merge_ready(self: &Arc<Self>, thread: &str, dir: &str, pr: &Pr) {
@@ -204,24 +268,35 @@ impl Core {
         std::thread::spawn(move || core.fix(&thread, &dir, &pr, logs, false));
     }
 
-    fn fix(self: &Arc<Self>, thread: &str, dir: &str, pr: &Pr, logs: bool, auto: bool) {
+    fn fix(self: &Arc<Self>, thread: &str, dir: &str, pr: &Pr, logs: bool, auto: bool) -> bool {
         if self.run_pull(thread, |run| std::mem::replace(&mut run.preparing, true)) {
-            return;
+            return true;
         }
         let read = if logs { crate::github::failed_logs(dir, pr) } else { Ok(crate::github::no_logs(pr)) };
         let start = match &read {
             Ok(logs) => self.begin_fix(thread, pr, crate::github::fix_request(pr, logs, auto), auto),
             Err(_) => None,
         };
-        self.run_pull(thread, |run| (run.preparing, run.no_log) = (false, read.err()));
+        let worked = read.is_ok();
+        self.run_pull(thread, |run| {
+            (run.preparing, run.no_log) = (false, read.err());
+            if worked {
+                (run.failures, run.not_before) = (0, None);
+            }
+        });
         if let Some(start) = start {
             self.launch_turn(thread, start);
         }
+        worked
     }
 
     /// Claim the try and start its turn in one saved step, so neither a restart nor a message sent meanwhile can repeat it.
     fn begin_fix(&self, thread: &str, pr: &Pr, request: String, auto: bool) -> Option<TurnStart> {
         self.ensure_loaded(thread);
+        if self.lock().thread(thread).is_some_and(|t| t.provider == Provider::Agy) {
+            self.notice(thread, "Antigravity cannot run a fix, because leo cannot check its commands first. Switch this thread to Claude or Codex.");
+            return None;
+        }
         let claimed = self.update(|st| {
             let t = st.thread(thread)?;
             if !free(st, t) || !may_watch(t) || auto && (t.archived || !t.harness.pull.fix || t.harness.pull.stopped) || !st.settings.prefs(t.provider).enabled {
@@ -232,7 +307,12 @@ impl Core {
             let mut watch = before.of(pr.number);
             watch.tries += u8::from(auto);
             watch.tried_head = pr.head.clone();
-            watch.tried_comments = pr.open_comments(auto).iter().map(|c| c.id).collect();
+            // Added to, never replaced: a failed read of the comments looks like there are none.
+            for c in pr.open_comments(auto) {
+                if !watch.tried_comments.contains(&c.id) {
+                    watch.tried_comments.push(c.id);
+                }
+            }
             t.harness.pull = watch;
             self.store.save_meta(st);
             Some(())
@@ -247,7 +327,7 @@ impl Core {
             let t = st.thread_mut(thread).filter(|_| idle)?;
             (t.harness.pokes, t.archived) = (0, false);
             self.cancel_measure(t);
-            t.harness.pull.fixing = Some(Fixing { turn: t.turn + 1, base: pr.base.clone() });
+            t.harness.pull.fixing = Some(Fixing { turn: t.turn + 1, push: Some(pr.head.clone()) });
             let start = self.start_request(t, request, vec![]);
             self.save_thread(t);
             self.store.save_meta(st);
@@ -318,7 +398,7 @@ mod tests {
 
     #[test]
     fn merging_waits_for_green_checks_on_the_newest_commit() {
-        let on = PullWatch { number: 42, merge: true, merge_head: "old".into(), ..Default::default() };
+        let on = PullWatch { number: 42, merge: true, merge_head: "old".into(), merge_base: "main".into(), ..Default::default() };
         let green = pr(CheckState::Passed);
         assert_eq!(next(&green, &on, &NOW), Next::Merge, "a new commit keeps it on");
         assert_eq!(next(&green, &on, &Seen { green_for: Duration::ZERO, ..NOW }), Next::Wait);
@@ -330,6 +410,28 @@ mod tests {
         assert_eq!(next(&green, &PullWatch { merge: false, ..on.clone() }, &NOW), Next::Wait);
         assert_eq!(next(&Pr { state: "MERGED".into(), ..green.clone() }, &on, &NOW), Next::Settle);
         assert!(matches!(next(&Pr { state: "CLOSED".into(), ..green }, &on, &NOW), Next::Off(why) if !why.is_empty()));
+    }
+
+    #[test]
+    fn nothing_merges_on_its_own_without_a_check() {
+        let on = PullWatch { number: 42, merge: true, merge_head: "aaa".into(), merge_base: "main".into(), ..Default::default() };
+        let none = Pr { checks: vec![], ..pr(CheckState::Passed) };
+        assert_eq!(next(&none, &on, &Seen { green_for: Duration::from_secs(9999), ..NOW }), Next::Wait);
+    }
+
+    #[test]
+    fn a_new_base_branch_turns_merging_off() {
+        let on = PullWatch { number: 42, merge: true, merge_head: "aaa".into(), merge_base: "main".into(), ..Default::default() };
+        assert!(matches!(next(&Pr { base: "release".into(), ..pr(CheckState::Passed) }, &on, &NOW), Next::Off(_)));
+    }
+
+    #[test]
+    fn a_failed_comment_read_forgets_nothing() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.set_pull_watch(&id, 42, |w| (w.fix, w.tried_comments) = (true, vec![7]));
+        core.begin_fix(&id, &pr(CheckState::Failed), "fix".into(), true).unwrap();
+        assert_eq!(core.lock().thread(&id).unwrap().harness.pull.tried_comments, [7]);
     }
 
     #[test]
@@ -345,12 +447,44 @@ mod tests {
         let watch = |core: &Core| core.lock().thread(&id).unwrap().harness.pull.clone();
         assert_eq!((watch(&core).tries, watch(&core).tried_head.as_str(), watch(&core).fixing.unwrap().turn), (1, "aaa", turn));
         assert!(!core.lock().thread(&id).unwrap().items.iter().any(|i| i.text.contains(crate::github::FIX_RULES)));
+        core.finish_turn(&id, turn, TurnEnd::Failed("network".into()));
+        assert!(!core.lock().thread(&id).unwrap().unpushed(), "a fix that failed is not pushed");
+        let (_, turn, prompt, _) = core.prepare_send(&id, &crate::github::fix_request(&failed, &crate::github::no_logs(&failed), true), vec![]).unwrap();
+        assert!(watch(&core).fixing.is_some() && prompt.contains(crate::github::FIX_RULES), "sending it again keeps the guard");
         core.finish_turn(&id, turn, TurnEnd::Completed(None));
-        assert!(watch(&core).fixing.is_some());
+        let (_, turn, ..) = core.prepare_send(&id, "thanks", vec![]).unwrap();
+        assert!(watch(&core).fixing.is_some(), "still to be pushed");
+        core.finish_turn(&id, turn, TurnEnd::Completed(None));
+        assert!(core.push_fix(&id, &dir.0.to_string_lossy(), &Pr { state: "CLOSED".into(), ..failed.clone() }));
+        assert!(core.lock().thread(&id).unwrap().items.last().unwrap().text.contains("not pushed: #42 changed on GitHub"));
+        assert!(!core.push_fix(&id, "", &failed), "it is tried once");
         core.prepare_send(&id, "thanks", vec![]).unwrap();
         assert!(watch(&core).fixing.is_none());
         core.set_pull_watch(&id, 43, |_| {});
         assert!(!watch(&core).fix, "another pull request starts with everything off");
+    }
+
+    #[test]
+    fn failed_reads_wait_longer_each_time_and_one_read_runs_at_once() {
+        let (mut run, now) = (PullRun::default(), Instant::now());
+        assert!(run.begin(now) && !run.begin(now), "one is running");
+        assert_eq!(run.end(false, now), 1);
+        assert!(!run.begin(now + TICK) && run.begin(now + TICK * 2));
+        for _ in 0..40 {
+            run.end(false, now);
+        }
+        assert!(!run.begin(now + TICK * 31) && run.begin(now + TICK * 32));
+        assert_eq!(run.end(true, now), 0);
+        assert!(run.begin(now));
+    }
+
+    #[test]
+    fn antigravity_never_starts_a_fix() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.provider = Provider::Agy);
+        assert!(core.begin_fix(&id, &pr(CheckState::Failed), "fix".into(), false).is_none());
+        assert!(!core.lock().thread(&id).unwrap().fixing());
     }
 
     #[test]
