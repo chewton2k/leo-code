@@ -27,6 +27,12 @@ const pendingEl = byId("pending-files");
 const noteEl = byId("note");
 const noteText = byId("note-text");
 const noteClose = byId("note-close");
+const notifyBanner = byId("notify-banner");
+const notifyFace = byId("notify-face");
+const notifyKind = byId("notify-kind");
+const notifyTitle = byId("notify-title");
+const notifyDetail = byId("notify-detail");
+const notifyOpen = byId("notify-open");
 const pickerEl = byId("picker");
 const pickerBackdrop = byId("picker-backdrop");
 const pickerRail = byId("picker-rail");
@@ -165,6 +171,19 @@ let macLook = recall("leo-look-mac");
 let myLook = recall("leo-look");
 const saving = new Map();
 let flushingSettings = false;
+let seenThreads = null;
+let bannerQueue = [];
+let bannerCurrent = null;
+let bannerTimer = 0;
+let lastBgPoll = 0;
+const savedPrefs = recall("leo-push-prefs");
+let pushPrefs = {
+  approval: savedPrefs.approval !== false,
+  finished: savedPrefs.finished !== false,
+  failed: savedPrefs.failed !== false,
+};
+let pushState = { loaded: false, httpsHost: null, publicKey: null, subscribed: false, endpoint: "", busy: false, error: "" };
+let swReadyPromise = null;
 const themeRules = [];
 const motionRules = [];
 const searchField = document.createElement("input");
@@ -234,18 +253,420 @@ function setLook(key, value) {
   paintSettings();
 }
 
-function stored() {
+function isStandalone() {
+  return Boolean(window.matchMedia?.("(display-mode: standalone)")?.matches || window.navigator?.standalone);
+}
+
+function isIOS() {
+  return /iPad|iPhone|iPod/.test(navigator.userAgent || "") || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function readTokenCookie() {
+  const match = document.cookie.match(/(?:^|;\s*)leo_token=([^;]+)/);
+  if (!match) return "";
   try {
-    return localStorage.getItem("leo-token") || "";
+    return decodeURIComponent(match[1]);
   } catch {
     return "";
   }
+}
+
+function setTokenCookie(value) {
+  const secure = location.protocol === "https:" ? "; Secure" : "";
+  if (value) {
+    document.cookie = `leo_token=${encodeURIComponent(value)}; Path=/; Max-Age=86400; SameSite=Strict${secure}`;
+  } else {
+    document.cookie = `leo_token=; Path=/; Max-Age=0; SameSite=Strict${secure}`;
+  }
+}
+
+function stored() {
+  try {
+    const saved = localStorage.getItem("leo-token") || "";
+    if (saved) return saved;
+  } catch {}
+  const fromCookie = readTokenCookie();
+  if (fromCookie) {
+    try {
+      localStorage.setItem("leo-token", fromCookie);
+    } catch {}
+    if (isStandalone()) setTokenCookie("");
+    return fromCookie;
+  }
+  return "";
 }
 
 function keep(value) {
   try {
     localStorage.setItem("leo-token", value);
   } catch {}
+  if (value && !isStandalone() && location.protocol === "https:") setTokenCookie(value);
+  else if (!value) setTokenCookie("");
+}
+
+function extractToken(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return "";
+  if (/^[a-f0-9]{16,128}$/i.test(value)) return value;
+  try {
+    const url = new URL(value);
+    const hash = new URLSearchParams(url.hash.slice(1)).get("token") || "";
+    if (/^[a-f0-9]{16,128}$/i.test(hash)) return hash;
+  } catch {}
+  return "";
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData = atob(base64);
+  const out = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i += 1) out[i] = rawData.charCodeAt(i);
+  return out;
+}
+
+function isBusyStatus(status) {
+  return status === "Running" || status === "WaitingApproval" || status === "Stopping";
+}
+
+const ALERT_LABELS = {
+  approval: "Needs your approval",
+  finished: "Finished",
+  failed: "Failed",
+};
+
+function dismissBanner() {
+  clearTimeout(bannerTimer);
+  bannerCurrent = null;
+  notifyBanner.classList.remove("is-visible");
+  notifyBanner.setAttribute("aria-hidden", "true");
+  if (bannerQueue.length) {
+    const next = bannerQueue.shift();
+    setTimeout(() => showBanner(next), reducedMotion() ? 10 : 220);
+  }
+}
+
+function showBanner(alert) {
+  if (view.name === "thread" && decodeURIComponent(current) === alert.thread.id) {
+    if (bannerQueue.length) showBanner(bannerQueue.shift());
+    return;
+  }
+  bannerCurrent = alert;
+  notifyBanner.dataset.kind = alert.kind;
+  const urgent = alert.kind === "approval" || alert.kind === "failed";
+  notifyBanner.setAttribute("role", urgent ? "alert" : "status");
+  notifyBanner.setAttribute("aria-live", urgent ? "assertive" : "polite");
+  const face = mark(alert.thread, alert.thread.status);
+  face.querySelector(".dot")?.remove();
+  notifyFace.replaceChildren(face);
+  notifyKind.textContent = ALERT_LABELS[alert.kind] || "Alert";
+  notifyTitle.textContent = alert.thread.captain?.name || alert.thread.title || "Agent";
+  const detail = alert.detail || "";
+  notifyDetail.textContent = detail;
+  notifyDetail.hidden = !detail;
+  notifyBanner.setAttribute("aria-hidden", "false");
+  notifyBanner.classList.add("is-visible");
+  clearTimeout(bannerTimer);
+  bannerTimer = setTimeout(dismissBanner, 7000);
+}
+
+function enqueueBanner(alert) {
+  if (!pushPrefs[alert.kind]) return;
+  if (view.name === "thread" && decodeURIComponent(current) === alert.thread.id) return;
+  if (bannerCurrent && bannerCurrent.thread.id === alert.thread.id && bannerCurrent.kind === alert.kind) return;
+  if (!bannerCurrent) {
+    showBanner(alert);
+    return;
+  }
+  if (bannerQueue.length >= 3) bannerQueue.shift();
+  bannerQueue.push(alert);
+}
+
+function observeAlerts(threads) {
+  if (!Array.isArray(threads)) return;
+  const next = new Map();
+  const events = [];
+  for (const t of threads) {
+    if (!t?.id || t.parent || t.archived || t.closed) continue;
+    next.set(t.id, { status: t.status, group: t.group });
+    if (!seenThreads) continue;
+    const prev = seenThreads.get(t.id);
+    if (t.status === "WaitingApproval" && prev?.status !== "WaitingApproval") {
+      events.push({ kind: "approval", thread: t, detail: t.walled ? "" : t.activity || "" });
+    } else if (prev && isBusyStatus(prev.status) && !isBusyStatus(t.status)) {
+      if (t.status === "Failed") {
+        events.push({ kind: "failed", thread: t, detail: t.walled ? "" : t.activity || "" });
+      } else if (t.group === "finished") {
+        events.push({ kind: "finished", thread: t, detail: t.walled ? "" : t.activity || "" });
+      }
+    }
+  }
+  seenThreads = next;
+  for (const ev of events) enqueueBanner(ev);
+}
+
+function ensureSW() {
+  if (!("serviceWorker" in navigator)) return null;
+  if (location.protocol !== "https:" && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") return null;
+  if (!swReadyPromise) {
+    swReadyPromise = navigator.serviceWorker.register("/sw.js").catch(() => null);
+  }
+  return swReadyPromise;
+}
+
+function isLocalHost() {
+  return location.hostname === "localhost" || location.hostname === "127.0.0.1";
+}
+
+function detectNotifyState() {
+  if (location.protocol !== "https:" && !isLocalHost()) return "insecure";
+  if (!("Notification" in window && "serviceWorker" in navigator && "PushManager" in window)) return "unsupported";
+  if (isIOS() && !isStandalone()) return "home-screen";
+  if (Notification.permission === "denied") return "denied";
+  if (pushState.subscribed && Notification.permission === "granted") return "subscribed";
+  if (!pushState.publicKey) return "no-key";
+  return "ready";
+}
+
+function phoneAlertsSummary() {
+  const mode = detectNotifyState();
+  if (mode === "subscribed") return "On";
+  if (mode === "denied") return "Blocked";
+  if (mode === "insecure") return "Needs HTTPS";
+  if (mode === "home-screen") return "Add to Home";
+  if (mode === "unsupported") return "Unsupported";
+  return "Off";
+}
+
+async function refreshPushState() {
+  if (!token) return;
+  try {
+    const info = await api("/api/push");
+    pushState.httpsHost = info.httpsHost || null;
+    pushState.publicKey = info.publicKey || null;
+    pushState.loaded = true;
+    const reg = await ensureSW()?.then((r) => r || navigator.serviceWorker?.getRegistration());
+    const sub = reg?.pushManager ? await reg.pushManager.getSubscription().catch(() => null) : null;
+    if (sub?.endpoint) {
+      pushState.endpoint = sub.endpoint;
+      const status = await api("/api/push/status", { endpoint: sub.endpoint });
+      pushState.subscribed = Boolean(status.subscribed);
+      if (status.subscribed && status.prefs) {
+        pushPrefs = {
+          approval: status.prefs.approval !== false,
+          finished: status.prefs.finished !== false,
+          failed: status.prefs.failed !== false,
+        };
+        store("leo-push-prefs", pushPrefs);
+      }
+    } else {
+      pushState.endpoint = "";
+      pushState.subscribed = false;
+    }
+  } catch (error) {
+    if (error === 401) return signedOut();
+  }
+  if (view.name === "setting" && view.arg === "phone-alerts") paintPhoneAlerts();
+  else if (view.name === "settings") paintSettings();
+}
+
+async function enablePush() {
+  if (pushState.busy || !pushState.publicKey) return;
+  pushState.busy = true;
+  pushState.error = "";
+  paintPhoneAlerts();
+  try {
+    const permission = await Notification.requestPermission();
+    if (permission !== "granted") {
+      pushState.busy = false;
+      paintPhoneAlerts();
+      return;
+    }
+    const reg = (await ensureSW()) || (await navigator.serviceWorker.ready);
+    if (!reg?.pushManager) throw new Error("push unavailable");
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(pushState.publicKey),
+      });
+    }
+    const raw = sub.toJSON();
+    const res = await api("/api/push/subscribe", {
+      endpoint: raw.endpoint,
+      keys: raw.keys,
+      prefs: pushPrefs,
+    });
+    pushState.endpoint = raw.endpoint;
+    pushState.subscribed = Boolean(res.subscribed);
+    note("Notifications turned on", "good");
+    noteClearTimer = setTimeout(() => note(""), 1800);
+  } catch (error) {
+    if (error === 401) return signedOut();
+    pushState.error = error === 409 ? "Too many phones are subscribed. Reset pairing on your Mac to clear old ones." : "Could not turn on notifications. Try again.";
+  }
+  pushState.busy = false;
+  paintPhoneAlerts();
+}
+
+async function disablePush() {
+  if (pushState.busy) return;
+  pushState.busy = true;
+  pushState.error = "";
+  paintPhoneAlerts();
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    const sub = reg?.pushManager ? await reg.pushManager.getSubscription() : null;
+    const endpoint = sub?.endpoint || pushState.endpoint;
+    if (sub) await sub.unsubscribe().catch(() => {});
+    if (endpoint) await api("/api/push/unsubscribe", { endpoint });
+    pushState.endpoint = "";
+    pushState.subscribed = false;
+  } catch (error) {
+    if (error === 401) return signedOut();
+    pushState.error = "Could not turn off notifications. Try again.";
+  }
+  pushState.busy = false;
+  paintPhoneAlerts();
+}
+
+async function togglePushPref(key) {
+  pushPrefs = { ...pushPrefs, [key]: !pushPrefs[key] };
+  store("leo-push-prefs", pushPrefs);
+  paintPhoneAlerts();
+  if (!pushState.endpoint || !pushState.subscribed) return;
+  try {
+    await api("/api/push/prefs", { endpoint: pushState.endpoint, prefs: pushPrefs }, "PATCH");
+  } catch (error) {
+    if (error === 401) return signedOut();
+    pushState.error = "Could not save notification preferences.";
+    paintPhoneAlerts();
+  }
+}
+
+function bellIcon() {
+  const svg = shape("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" });
+  svg.append(
+    shape("path", { d: "M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9z" }),
+    shape("path", { d: "M10 20a2.2 2.2 0 0 0 4 0" }),
+  );
+  return svg;
+}
+
+function paintPhoneAlerts() {
+  if (view.name !== "setting" || view.arg !== "phone-alerts") return;
+  byId("title").textContent = "Notifications";
+  subtitle("");
+  const mode = detectNotifyState();
+  const sig = "phone-alerts:" + JSON.stringify([mode, pushState.httpsHost, pushState.busy, pushState.error, pushPrefs]);
+  if (sig === shown) return;
+  const hero = el("div", "group notify-hero");
+  const bell = el("span", "notify-bell");
+  bell.append(bellIcon());
+  let heading = "Get told when an agent needs you";
+  let copy = "Alerts on your lock screen, even with this page closed.";
+  let actionNode = null;
+  let hint = "On iPhone, add Leo to your Home Screen first: Share, then Add to Home Screen.";
+  if (mode === "subscribed") {
+    bell.classList.add("is-on");
+    heading = "Notifications are on";
+    copy = "Leo sends encrypted alerts to this phone when an agent needs you, finishes, or fails.";
+    actionNode = button(pushState.busy ? "Working…" : "Turn off notifications", "notify-cta is-secondary", disablePush);
+    actionNode.disabled = pushState.busy;
+  } else if (mode === "ready") {
+    actionNode = button(pushState.busy ? "Turning on…" : "Turn on notifications", "notify-cta", enablePush);
+    actionNode.disabled = pushState.busy;
+  } else if (mode === "insecure") {
+    bell.classList.add("is-warn");
+    heading = "HTTPS is required";
+    if (pushState.httpsHost) {
+      copy = "This page is open on plain HTTP. Reopen Leo on your Tailscale HTTPS address to turn on push notifications.";
+      actionNode = button("Open HTTPS link", "notify-cta", () => {
+        location.href = `https://${pushState.httpsHost}/#token=${encodeURIComponent(token)}`;
+      });
+      hint = "After opening the HTTPS link on iPhone, tap Share, then Add to Home Screen.";
+    } else {
+      copy = "Enable MagicDNS and HTTPS Certificates in the Tailscale admin console, then pair again on the https:// link Leo shows on your Mac.";
+      hint = "Tailscale admin console → DNS → Enable MagicDNS and HTTPS Certificates.";
+    }
+  } else if (mode === "home-screen") {
+    bell.classList.add("is-warn");
+    heading = "Add Leo to your Home Screen";
+    copy = "On iPhone, web notifications only work inside the installed Home Screen app.";
+    hint = "Tap Share, then Add to Home Screen. Open Leo from its icon and pair once if asked.";
+  } else if (mode === "denied") {
+    bell.classList.add("is-bad");
+    heading = "Notifications are blocked";
+    copy = "Allow notifications for Leo in your device or browser Settings, then come back here.";
+    hint = "On iPhone: Settings → Notifications → Leo.";
+  } else if (mode === "no-key") {
+    bell.classList.add("is-warn");
+    heading = "Getting push keys ready";
+    copy = "Wait a moment for Leo on your Mac to finish connecting to Tailscale, then try again.";
+  } else {
+    bell.classList.add("is-warn");
+    heading = "Not supported here";
+    copy = "This browser does not support Web Push notifications. Use Safari on iOS 16.4+ (from the Home Screen) or a modern desktop browser.";
+  }
+  hero.append(bell, el("strong", "", heading), el("p", "", copy));
+  if (actionNode) hero.append(actionNode);
+  if (pushState.error) hero.append(el("p", "", pushState.error));
+
+  const list = el("div", "group");
+  for (const [key, label, noteText] of [
+    ["approval", "Needs approval", "Commands and questions"],
+    ["finished", "Finished", "An agent is done"],
+    ["failed", "Failed", "A run stopped with an error"],
+  ]) {
+    const row = button("", "notify-toggle", () => togglePushPref(key));
+    row.setAttribute("role", "switch");
+    row.setAttribute("aria-checked", String(Boolean(pushPrefs[key])));
+    const text = el("span", "notify-toggle-text");
+    text.append(el("span", "notify-toggle-label", label), el("span", "notify-toggle-note", noteText));
+    row.append(text, el("span", "notify-switch"));
+    list.append(row);
+  }
+  const section = el("section", "block");
+  section.append(sectionLabel("Tell me about"), list);
+  shown = sig;
+  content.replaceChildren(hero, section, el("p", "hint", hint));
+}
+
+function pairCard() {
+  const form = el("form", "pair-form");
+  const input = el("input", "pair-input");
+  input.type = "text";
+  input.placeholder = "Paste pairing link or token";
+  input.autocomplete = "off";
+  input.autocapitalize = "none";
+  input.spellcheck = false;
+  input.setAttribute("aria-label", "Pairing link or token");
+  const submitBtn = el("button", "primary", "Connect");
+  submitBtn.type = "submit";
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const candidate = extractToken(input.value);
+    if (!candidate) return note("Paste the full pairing link or token from Leo on your Mac.", "error");
+    submitBtn.disabled = true;
+    try {
+      const response = await fetch("/api/threads", { headers: { Authorization: "Bearer " + candidate }, signal: AbortSignal.timeout(10000) });
+      if (!response.ok) throw response.status;
+      token = candidate;
+      keep(token);
+      note("");
+      route();
+    } catch {
+      note("That pairing link is no longer valid. Choose Pair a phone on your Mac.", "error");
+    }
+    submitBtn.disabled = false;
+  });
+  form.append(input, submitBtn);
+  return stateCard(
+    "Pair this phone",
+    "On your Mac, open Settings, Phone, choose Pair a phone, then scan the code or paste the link below.",
+    null,
+    form,
+  );
 }
 
 const tooLong = (text) => new TextEncoder().encode(text).length > 32000;
@@ -1525,6 +1946,7 @@ function showHome(data) {
   viewCache.set("home", data);
   storeCatalog(data);
   rememberThreads(data.threads);
+  observeAlerts(data.threads);
   syncAgentsDot(data.threads);
   if (data.background) syncSky(data.background);
   subtitle(summary(data.threads));
@@ -1593,6 +2015,7 @@ function showAgents(data) {
   viewCache.set("agents", data);
   storeCatalog(data);
   rememberThreads(data.threads);
+  observeAlerts(data.threads);
   syncAgentsDot(data.threads);
   if (data.background) syncSky(data.background);
   const { threads, projects } = data;
@@ -1922,7 +2345,12 @@ function showUsage(data) {
 }
 
 function settingsScreens() {
-  const groups = settingsData.groups.map((group) => ({ label: group.label, screens: [...group.screens] }));
+  const groups = settingsData.groups.map((group) => ({
+    label: group.label,
+    screens: group.screens.map((screen) =>
+      screen.id === "phone-alerts" ? { ...screen, summary: phoneAlertsSummary() } : screen,
+    ),
+  }));
   const mine = look();
   const forced = Boolean(motionMedia?.matches);
   const appearance = {
@@ -1945,7 +2373,7 @@ function settingsScreens() {
 
 const allScreens = () => (settingsData ? settingsScreens().flatMap((group) => group.screens) : []);
 const editable = (row) => Boolean(row.field || row.local !== undefined || row.action);
-const canChange = (screen) => screen.rows.some(editable);
+const canChange = (screen) => screen.id === "phone-alerts" || screen.rows.some(editable);
 const settingsRow = (field) => allScreens().flatMap((screen) => screen.rows).find((row) => row.field === field);
 
 const sameValue = (a, b) => (a && typeof a === "object"
@@ -2113,6 +2541,7 @@ function settingsList() {
 }
 
 function paintSettings() {
+  if (view.name === "setting" && view.arg === "phone-alerts") return paintPhoneAlerts();
   if (!settingsData || (view.name !== "settings" && view.name !== "setting")) return;
   let sections;
   if (view.name === "settings") {
@@ -2701,11 +3130,13 @@ async function poll() {
   const at = view;
   try {
     art ||= await api("/art.json");
-    if ((at.name === "thread" || at.name === "usage" || at.name === "setting") && !catalogLoaded) {
+    if ((at.name === "thread" || at.name === "usage" || at.name === "setting" || at.name === "settings" || at.name === "history") && (!catalogLoaded || (document.visibilityState === "visible" && Date.now() - lastBgPoll > 3000))) {
+      lastBgPoll = Date.now();
       api("/api/threads").then((list) => {
         if (list) {
           storeCatalog(list);
           rememberThreads(list.threads);
+          observeAlerts(list.threads);
           syncAgentsDot(list.threads || []);
           if (list.background) syncSky(list.background);
           updateComposerControls(false);
@@ -2767,15 +3198,16 @@ function signedOut() {
   clearTimeout(timer);
   round += 1;
   token = "";
+  keep("");
+  seenThreads = null;
+  dismissBanner();
+  bannerQueue = [];
+  pushState.subscribed = false;
+  pushState.endpoint = "";
   closePicker(false);
   closeProjectSheet(false);
   revokeAllMedia();
-  content.replaceChildren(
-    stateCard(
-      "Phone signed out",
-      "This link no longer works. On your Mac, open Settings, Phone, and choose Pair a phone.",
-    ),
-  );
+  content.replaceChildren(pairCard());
   shown = "";
   activeThread = null;
   setComposerVisible(false);
@@ -2885,33 +3317,42 @@ function route() {
     if (preview) headerFromThread(preview);
   }
 
+  if (view.name === "thread" && bannerCurrent && bannerCurrent.thread.id === decodeURIComponent(current)) {
+    dismissBanner();
+  }
   if (token) {
     note("");
-    const cachedData = viewCache.get(view.name === "setting" ? "settings" : viewKey(view));
-    if (view.name === "usage" && (cachedData || usageCache)) {
-      showUsage(cachedData || usageCache);
-    } else if (cachedData && screens[view.name]) {
-      screens[view.name](cachedData);
+    if (view.name === "setting" && view.arg === "phone-alerts") {
+      if (settingsData) showSettings(settingsData);
+      else paintPhoneAlerts();
+      refreshPushState();
     } else {
-      content.replaceChildren(loadingSkeleton());
+      const cachedData = viewCache.get(view.name === "setting" ? "settings" : viewKey(view));
+      if (view.name === "usage" && (cachedData || usageCache)) {
+        showUsage(cachedData || usageCache);
+      } else if (cachedData && screens[view.name]) {
+        screens[view.name](cachedData);
+      } else {
+        content.replaceChildren(loadingSkeleton());
+      }
     }
     if (prevView.name !== view.name || prevView.arg !== view.arg) {
       if (!chatView) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
     }
   } else {
-    content.replaceChildren(
-      stateCard(
-        "Pair this phone",
-        "On your Mac, open Settings, Phone, choose Pair a phone, then scan the code with this phone's camera.",
-      ),
-    );
+    byId("title").textContent = "Leo Code";
+    content.replaceChildren(pairCard());
     note("");
   }
   syncTabs(view.name);
   syncSearch();
   setJumpVisible(false);
   updateComposerControls(false);
-  if (token) poll();
+  if (token) {
+    ensureSW();
+    if (!pushState.loaded) refreshPushState();
+    poll();
+  }
 }
 
 function go(hash, add) {
@@ -2970,7 +3411,8 @@ for (const name of ["pointerup", "pointercancel", "blur"]) {
 }
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
-    if (pickerOpen) closePicker(true);
+    if (bannerCurrent) dismissBanner();
+    else if (pickerOpen) closePicker(true);
     else if (projectSheetOpen) closeProjectSheet(true);
     else if (view.name === "setting") byId("back").click();
     else if (view.name === "settings" && searching) toggleSearch();
@@ -2980,6 +3422,24 @@ window.addEventListener("resize", () => {
   if (composer.classList.contains("is-visible")) syncComposerLayout(false);
 });
 noteClose.addEventListener("click", () => note(""));
+notifyOpen.addEventListener("click", () => {
+  const target = bannerCurrent?.thread?.id;
+  dismissBanner();
+  if (target) go("t=" + encodeURIComponent(target));
+});
+notifyBanner.addEventListener("click", (event) => {
+  if (event.target === notifyOpen) return;
+  dismissBanner();
+});
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", (event) => {
+    if (event.data?.type === "open-thread") {
+      const target = typeof event.data.thread === "string" ? event.data.thread : "";
+      if (target && token) go("t=" + encodeURIComponent(target));
+      else if (token) replace("");
+    }
+  });
+}
 filterBtn.addEventListener("click", () => {
   editableOnly = !editableOnly;
   syncSearch();

@@ -699,7 +699,14 @@ impl Core {
 
     /// Mutate state, wake waiters and repaint.
     pub fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
-        let r = f(&mut self.lock());
+        let r = {
+            let mut st = self.lock();
+            let r = f(&mut st);
+            if let Some(remote) = self.remote.get() {
+                remote.observe_state(&st);
+            }
+            r
+        };
         self.changed.notify_all();
         (self.repaint)();
         r

@@ -6,6 +6,11 @@
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#0b0c11" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#faf9f6" media="(prefers-color-scheme: light)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Leo">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-180.png">
 <title>Leo Code</title>
 <link rel="stylesheet" href="/style.css">
 </head>
@@ -31,6 +36,15 @@
 <span id="note-text"></span>
 <button id="note-retry" type="button" hidden>Retry</button>
 <button id="note-close" type="button" aria-label="Dismiss notice"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+</div>
+<div id="notify-banner" class="notify-banner" role="status" aria-live="polite" aria-atomic="true" aria-hidden="true">
+<span id="notify-face"></span>
+<span class="notify-text">
+<span id="notify-kind" class="notify-kind"></span>
+<span id="notify-title" class="notify-title"></span>
+<span id="notify-detail" class="notify-detail"></span>
+</span>
+<button id="notify-open" class="notify-open" type="button">Open</button>
 </div>
 <main id="content"></main>
 <nav id="tabbar" class="tabbar" aria-label="Navigation" aria-hidden="true">
