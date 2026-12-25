@@ -1933,7 +1933,7 @@ impl App {
                 };
                 Frame::new().inner_margin(16).show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).color(color)).wrap()));
             }
-            self.changes_list(ui, view, store, None, &mut open_editor_path, &mut asked);
+            Frame::new().inner_margin(Margin::symmetric(8, 0)).show(ui, |ui| self.changes_list(ui, view, store, None, &mut open_editor_path, &mut asked));
         });
         if let Some(Some(selected)) = selected {
             ui.data_mut(|d| d.insert_temp(chosen, selected));
@@ -2064,7 +2064,7 @@ impl App {
             if !side {
                 ui.add_space(12.0);
             }
-            let resp = row(ui, name, false, 8.0, |ui| {
+            let resp = row(ui, name, false, 0.0, |ui| {
                 ui.style_mut().interaction.selectable_labels = false;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(tag(&files.len().to_string()));
@@ -2107,7 +2107,7 @@ impl App {
             for (dir, group) in &groups {
                 let open = dir.is_empty() || !folded(ui, store, dir);
                 if !dir.is_empty() {
-                    let resp = row(ui, dir, false, 8.0, |ui| {
+                    let resp = row(ui, dir, false, 0.0, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(tag(&group.len().to_string()));
@@ -2128,7 +2128,7 @@ impl App {
                 for f in group {
                     let key = format!("diff:{store:?}:{}{}", f.path, if staged { ":staged" } else { "" });
                     let current = selected.as_ref().is_some_and(|s| s.as_ref().is_some_and(|(side, path)| *side == staged && *path == f.path));
-                    let resp = row(ui, &f.path, current, if dir.is_empty() { 8.0 } else { 24.0 }, |ui| {
+                    let resp = row(ui, &f.path, current, if dir.is_empty() { 0.0 } else { 16.0 }, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if f.removed > 0 {
