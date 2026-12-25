@@ -223,7 +223,7 @@ pub fn failed_logs(cwd: &str, pr: &Pr) -> Result<Vec<String>, String> {
 }
 
 pub fn no_logs(pr: &Pr) -> Vec<String> {
-    pr.failed().take(MAX_LOGS).map(|check| log_block(check, "leo could not read this log.")).collect()
+    pr.failed().take(MAX_LOGS).map(|check| block("check", &format!("{} check", check.name), "This check failed. leo could not read its log.", LOG_CAP)).collect()
 }
 
 fn plural(n: usize, one: &str) -> String {

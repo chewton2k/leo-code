@@ -357,7 +357,7 @@ pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: boo
                     _ => icon::QUOTES,
                 };
                 job.append(glyph, 0.0, egui::TextFormat::simple(icon_font(14.0), p().link));
-                job.append(&format!(" {title} "), 0.0, egui::TextFormat::simple(font.clone(), p().link));
+                job.append(&format!("\u{a0}{} ", if title.len() < 24 { title.replace(' ', "\u{a0}") } else { title.to_string() }), 0.0, egui::TextFormat::simple(font.clone(), p().link));
                 after_chip = true;
             }
         }

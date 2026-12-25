@@ -6,6 +6,7 @@ use crate::machine::{Load, share};
 pub(super) const CARD_WIDTH: f32 = 280.0;
 pub(super) const CARD_NEEDS: f32 = 760.0;
 const GIT_EVERY: Duration = Duration::from_secs(30);
+const CHECKS_EVERY: Duration = Duration::from_secs(10);
 const LOAD_EVERY: Duration = crate::machine::EVERY;
 const TEXT: f32 = 13.0;
 const SMALL: f32 = 12.0;
@@ -34,6 +35,8 @@ pub(super) struct Side {
     /// The thread asked to resolve this branch's conflict.
     resolving: Option<String>,
     checks_open: Option<bool>,
+    /// The agent was working at the last look; when it stops, the branch may have changed.
+    busy: bool,
     comments_open: bool,
     new_script: Option<String>,
     editors: Option<Vec<&'static str>>,
@@ -171,7 +174,13 @@ impl App {
         }
         let Some(dir) = self.side.dir.clone() else { return };
         ctx.request_repaint_after(LOAD_EVERY);
-        if self.side.git_job.is_none() && self.side.git_at.is_none_or(|at| at.elapsed() >= GIT_EVERY) {
+        let busy = self.thread.as_ref().is_some_and(|id| self.core.lock().working(id));
+        if std::mem::replace(&mut self.side.busy, busy) && !busy {
+            self.side.git_at = None;
+        }
+        let running = self.side.git.pr.as_ref().is_some_and(|pr| pr.state == "OPEN" && pr.count(CheckState::Pending) > 0);
+        let every = if running { CHECKS_EVERY } else { GIT_EVERY };
+        if self.side.git_job.is_none() && self.side.git_at.is_none_or(|at| at.elapsed() >= every) {
             self.side.git_at = Some(Instant::now());
             let cwd = dir.clone();
             self.side.git_job = Some(spawn_job(ctx, move || (crate::git::pr_status(&cwd, None), crate::git::branch_totals(&cwd).ok())));
