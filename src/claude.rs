@@ -723,7 +723,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     continue;
                 }
                 let verdict = crate::gate::judge_for(&who, &name, &input, &cwd);
-                let autonomous = core.lock().settings.autonomous && !who.walled;
+                let autonomous = core.lock().auto_approves(id);
                 let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
                 let verdict = verdict.max(crate::gate::publish_guard(&who, &name, input["command"].as_str().unwrap_or_default()));
                 let why = match verdict {

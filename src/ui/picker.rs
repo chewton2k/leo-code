@@ -58,6 +58,10 @@ fn text(value: &str, color: Color32) -> Label {
 
 impl App {
     pub(super) fn model_picker(&mut self, ui: &mut Ui) {
+        self.model_menu(ui, true);
+    }
+
+    pub(super) fn model_menu(&mut self, ui: &mut Ui, approvals: bool) {
         if !self.provider.efforts().contains(&self.effort.as_str()) {
             self.effort = "high".into();
         }
@@ -87,14 +91,14 @@ impl App {
         let open = egui::Popup::menu(&chip)
             .frame(Frame::popup(ui.style()).inner_margin(12))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| self.picker_panel(ui, chip.id))
+            .show(|ui| self.picker_panel(ui, chip.id, approvals))
             .is_some();
         if !open {
             chip.on_hover_text(label);
         }
     }
 
-    fn picker_panel(&mut self, ui: &mut Ui, id: egui::Id) {
+    fn picker_panel(&mut self, ui: &mut Ui, id: egui::Id, approvals: bool) {
         let (models, settings) = {
             let st = self.core.lock();
             (catalog(&st), st.settings.clone())
@@ -120,20 +124,29 @@ impl App {
                 self.picker_efforts(ui, &settings);
             });
         });
-        ui.separator();
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        if approvals {
+            ui.separator();
             ui.add_space(4.0);
-            ui.add(text("Approvals, all threads", p().muted));
-            let mut autonomous = settings.autonomous;
-            let area = ui.scope(|ui| choice(ui, &mut autonomous, &[(false, "Ask first"), (true, "Run freely")]));
-            self.hot.insert("picker-approvals", area.response.rect);
-            if area.inner {
-                self.change_settings(|s| s.autonomous = autonomous);
-            }
-            let note = if autonomous { "Destructive commands are refused" } else { "Risky commands wait for you" };
-            ui.add(Label::new(RichText::new(note).size(12.0).color(p().faint)).truncate());
-        });
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.add(text("Approvals, all threads", p().muted));
+                let mut autonomous = settings.autonomous;
+                let area = ui.scope(|ui| choice(ui, &mut autonomous, &[(false, "Ask first"), (true, "Run freely")]));
+                self.hot.insert("picker-approvals", area.response.rect);
+                if area.inner {
+                    self.change_settings(|s| s.autonomous = autonomous);
+                }
+                let walled = !self.show_settings && self.thread.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(|t| t.walled));
+                let project = self.project.as_ref().filter(|_| !self.show_settings && !walled).and_then(|id| self.core.lock().project(id)?.overrides.autonomous);
+                let note = match project {
+                    Some(true) => "This project runs freely",
+                    Some(false) => "This project asks first",
+                    None if autonomous && !walled => "Destructive commands are refused",
+                    None => "Risky commands wait for you",
+                };
+                ui.add(Label::new(RichText::new(note).size(12.0).color(p().faint)).truncate());
+            });
+        }
         ui.data_mut(|d| d.insert_temp(id, view));
     }
 

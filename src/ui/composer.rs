@@ -1032,11 +1032,12 @@ impl App {
     fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         if let Some(t) = t {
             let mut choice = shown_choice(t);
-            ui.add_enabled_ui(!t.busy(), |ui| self.pick_for(ui, &mut choice)).response.on_disabled_hover_text("Change the model after this turn");
+            ui.add_enabled_ui(!t.busy(), |ui| self.pick_for(ui, &mut choice, true)).response.on_disabled_hover_text("Change the model after this turn");
             self.apply_choice(t, &choice);
-            if ui.available_width() >= 48.0 && let Some(branch) = t.cwd.as_deref().and_then(|c| c.split("/.leo/worktrees/").nth(1)) {
+            if ui.available_width() >= 48.0 && let Some(cwd) = t.cwd.as_deref().filter(|c| c.contains("/.leo/worktrees/")) {
+                let branch = self.core.lock().branch_of(cwd);
                 ui.label(ico(icon::GIT_BRANCH).color(p().faint)).on_hover_text("This thread works in its own git worktree");
-                ui.add(egui::Label::new(tag(&format!("leo/{branch}"))).truncate());
+                ui.add(egui::Label::new(tag(&branch)).truncate());
             }
         } else {
             let both = self.second.is_some();
@@ -1057,18 +1058,50 @@ impl App {
             if toggle.clicked() {
                 self.second = (!both).then(|| self.default_second());
             }
+            self.project_pills(ui, worktree);
+        }
+    }
+
+    fn project_pills(&mut self, ui: &mut Ui, worktree: bool) {
+        let (approvals, prefix) = {
+            let st = self.core.lock();
+            let overrides = self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.overrides.clone()).unwrap_or_default();
+            (overrides.autonomous, overrides.branch_prefix.filter(|_| worktree))
+        };
+        let approvals = approvals.map(|auto| if auto { "Run freely" } else { "Ask first" }.to_string());
+        for (name, mark, text, tip) in [
+            ("approvals-pill", icon::SHIELD_CHECK, approvals, "Approval mode set in this project's settings"),
+            ("branch-pill", icon::GIT_BRANCH, prefix, "Branch prefix set in this project's settings"),
+        ] {
+            let Some(text) = text else { continue };
+            if ui.available_width() < 64.0 {
+                break;
+            }
+            let pill = Frame::new()
+                .fill(p().tint)
+                .corner_radius(8)
+                .inner_margin(Margin::symmetric(8, 0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.add(egui::Label::new(ico(mark).size(12.0).color(p().muted)).selectable(false));
+                        ui.add(egui::Label::new(tag(&text)).truncate().selectable(false));
+                    });
+                });
+            self.hot.insert(name, pill.response.rect);
+            pill.response.on_hover_text(tip);
         }
     }
 
     /// The picker edits the draft's choice, so it borrows those fields and gives them back.
-    pub(super) fn pick_for(&mut self, ui: &mut Ui, choice: &mut Choice) {
+    pub(super) fn pick_for(&mut self, ui: &mut Ui, choice: &mut Choice, approvals: bool) {
         let swap = |app: &mut Self, choice: &mut Choice| {
             std::mem::swap(&mut app.provider, &mut choice.0);
             std::mem::swap(&mut app.model, &mut choice.1);
             std::mem::swap(&mut app.effort, &mut choice.2);
         };
         swap(self, choice);
-        self.model_picker(ui);
+        self.model_menu(ui, approvals);
         swap(self, choice);
     }
 

@@ -174,8 +174,18 @@ impl App {
     }
 
     pub(super) fn toggle_overview(&mut self, history: bool) {
-        self.show_agents = !self.show_agents || self.show_settings || self.history != history;
-        self.history = history;
+        self.show_agents = !self.show_agents || self.show_settings || self.history != history || self.schedules;
+        (self.history, self.schedules) = (history, false);
+        self.show_settings = false;
+        if self.show_agents {
+            self.core.set_focus(None);
+            self.shown = None;
+        }
+    }
+
+    pub(super) fn toggle_schedules(&mut self) {
+        self.show_agents = !self.show_agents || self.show_settings || !self.schedules;
+        (self.history, self.schedules) = (false, true);
         self.show_settings = false;
         if self.show_agents {
             self.core.set_focus(None);
@@ -184,6 +194,10 @@ impl App {
     }
 
     pub(super) fn agents_page(&mut self, ui: &mut Ui) {
+        if self.schedules {
+            self.schedules_page(ui);
+            return;
+        }
         if self.history {
             self.history_page(ui);
             return;
@@ -332,7 +346,7 @@ mod tests {
             })).unwrap()
         };
         let projects = [("one", false), ("two", false), ("archive", true)].into_iter().map(|(name, archived)| Project {
-            id: name.into(), name: name.into(), path: "/tmp".into(), archived, setup: String::new(), muted: false, scripts: vec![],
+            id: name.into(), name: name.into(), path: "/tmp".into(), archived, setup: String::new(), muted: false, overrides: Default::default(), scripts: vec![],
         }).collect();
         let mut st = State {
             projects,

@@ -182,7 +182,7 @@ fn paint_status_pill(ui: &Ui, rect: egui::Rect, pill: PillLayout) {
     ui.painter().galley(egui::pos2(text_x, text_y), pill.text, pill.text_color);
 }
 
-fn status_pill(ui: &mut Ui, glyph: &str, label: &str, color: Color32, compact: bool) -> egui::Response {
+pub(super) fn status_pill(ui: &mut Ui, glyph: &str, label: &str, color: Color32, compact: bool) -> egui::Response {
     let pill = layout_status_pill(ui, glyph, label, color, compact);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(pill.width, pill.height), Sense::hover());
     paint_status_pill(ui, rect, pill);
@@ -822,7 +822,7 @@ mod tests {
             serde_json::from_value::<Thread>(value).unwrap()
         };
         let st = State {
-            projects: vec![Project { id: "p".into(), name: "leo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], muted: false }],
+            projects: vec![Project { id: "p".into(), name: "leo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], muted: false, overrides: Default::default() }],
             threads: vec![
                 thread("old", "Idle", 10, serde_json::json!({ "final_text": "\n  Fixed the Login bug\nmore" })),
                 thread("shelved", "Idle", 30, serde_json::json!({ "archived": true })),

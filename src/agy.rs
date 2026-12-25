@@ -488,7 +488,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     let (thread, settings, cwd) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
-        (t.summary(), st.settings.clone(), thread_dir(&st, t))
+        (t.summary(), crate::state::Settings { autonomous: st.autonomous(t), ..st.settings.clone() }, thread_dir(&st, t))
     };
     let dir = if Path::new(&cwd).is_dir() { cwd } else { std::env::var("HOME").unwrap_or_else(|_| "/".into()) };
     let saved = std::env::var_os("HOME").and_then(|home| std::fs::read_to_string(Path::new(&home).join(".gemini/antigravity-cli/settings.json")).ok());

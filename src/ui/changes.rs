@@ -1840,8 +1840,7 @@ impl App {
             }
         });
         if self.editor.tab == RightTab::Changes && matches!(changes, Some(Ok(_))) {
-            let branch = self.focused.as_ref().and_then(|(_, t)| t.cwd.as_deref()).and_then(|c| std::path::Path::new(c).file_name());
-            let branch = branch.map(|name| format!("leo/{}", name.to_string_lossy()));
+            let branch = self.focused.as_ref().and_then(|(_, t)| t.cwd.as_deref()).map(|cwd| self.core.lock().branch_of(cwd));
             self.changes_summary(ui, view, branch.as_deref());
         }
         match self.editor.tab {
@@ -1949,7 +1948,7 @@ impl App {
                 };
                 Frame::new().inner_margin(16).show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).color(color)).wrap()));
             }
-            self.changes_list(ui, view, store, None, &mut open_editor_path, &mut asked);
+            Frame::new().inner_margin(Margin::symmetric(8, 0)).show(ui, |ui| self.changes_list(ui, view, store, None, &mut open_editor_path, &mut asked));
         });
         if let Some(Some(selected)) = selected {
             ui.data_mut(|d| d.insert_temp(chosen, selected));
@@ -2083,7 +2082,7 @@ impl App {
             if !side {
                 ui.add_space(12.0);
             }
-            let resp = row(ui, name, false, 8.0, |ui| {
+            let resp = row(ui, name, false, 0.0, |ui| {
                 ui.style_mut().interaction.selectable_labels = false;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(tag(&files.len().to_string()));
@@ -2126,7 +2125,7 @@ impl App {
             for (dir, group) in &groups {
                 let open = dir.is_empty() || !folded(ui, store, dir);
                 if !dir.is_empty() {
-                    let resp = row(ui, dir, false, 8.0, |ui| {
+                    let resp = row(ui, dir, false, 0.0, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(tag(&group.len().to_string()));
@@ -2147,7 +2146,7 @@ impl App {
                 for f in group {
                     let key = format!("diff:{store:?}:{}{}", f.path, if staged { ":staged" } else { "" });
                     let current = selected.as_ref().is_some_and(|s| s.as_ref().is_some_and(|(side, path)| *side == staged && *path == f.path));
-                    let resp = row(ui, &f.path, current, if dir.is_empty() { 8.0 } else { 24.0 }, |ui| {
+                    let resp = row(ui, &f.path, current, if dir.is_empty() { 0.0 } else { 16.0 }, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if f.removed > 0 {
@@ -2226,12 +2225,19 @@ impl App {
                 return;
             }
         };
+        let asked_earlier = self.review.confirm.clone().filter(|r| {
+            !confirm && r.action == action && r.target.path == path && r.target.staged == staged && r.target.hunk == hunk
+        });
+        if let Some(request) = asked_earlier {
+            self.start_review(ctx, diff::Work::Review(request));
+            return;
+        }
         let list = if staged { &view.staged } else { &view.files };
         let Some(file) = list.iter().find(|f| f.path == path) else { return };
         let request = diff::Request {
             action,
             thread: self.git_thread.clone().filter(|_| view.committable.contains(&path)),
-            target: crate::git::Target { root: view.root.clone(), renamed_from: file.renamed_from.clone(), path, staged, hunk },
+            target: crate::git::Target { root: view.root.clone(), renamed_from: file.renamed_from.clone(), seen: file.seen.clone(), path, staged, hunk },
             owner: notes_id(&self.git_project, &self.git_thread),
         };
         if confirm {
@@ -2362,7 +2368,7 @@ impl App {
                     }
                 }
                 ui.horizontal_wrapped(|ui| {
-                    let idle = self.git_job.is_none() && !self.review.busy() && self.git_project.is_some();
+                    let idle = self.git_job.is_none() && !self.review.busy() && !self.review.outdated && self.git_project.is_some();
                     let pending = self.git_job.as_ref().filter(|(_, owner, ..)| *owner == store).map(|(_, _, msg, _)| msg.is_some());
                     let committing = pending == Some(true);
                     let label = if committing {
@@ -2963,6 +2969,9 @@ mod tests {
         let file = repo.join("a.txt");
         let disk = || std::fs::read_to_string(&file).unwrap();
         run(&["init", "-q", "--template="]);
+        for (key, value) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgSign", "false"), ("core.hooksPath", "/dev/null")] {
+            run(&["config", "--local", key, value]);
+        }
         std::fs::write(&file, text("line 1", "line 18")).unwrap();
         run(&["add", "a.txt"]);
         run(&["-c", "commit.gpgSign=false", "commit", "-qm", "init"]);
@@ -3058,12 +3067,28 @@ mod tests {
         std::fs::write(&file, disk().replace("line 9\n", "mine\n")).unwrap();
         click(&mut app, "undo-discard");
         settle(&mut app);
-        assert_eq!(disk(), text("first", "second").replace("line 9\n", "mine\n"));
+        assert_eq!(disk(), text("first", "line 18").replace("line 9\n", "mine\n"), "Undo refuses a file that changed");
         let saved = app.core.lock().thread(&id).unwrap().change_trees["a.txt"].1.clone();
         assert_eq!(saved, kept, "Undo must not record an edit made outside the thread as the thread's");
 
         app.commit_msg = "staged only".into();
+        settle(&mut app);
         assert_eq!(app.changes.as_ref().map(|v| v.as_ref().unwrap().staged.len()), Some(1));
+        app.review.outdated = true;
+        let pos = app.hot["commit"].center();
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            app.hot.clear();
+            let events = vec![egui::Event::PointerMoved(pos), button];
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.changes_content(ui));
+        }
+        assert!(app.git_job.is_none(), "Commit waits for a fresh diff");
+        app.review.outdated = false;
+        click(&mut app, "commit");
+        settle(&mut app);
+        assert_eq!(run(&["log", "-1", "--format=%s"]), "staged only\n");
+        assert_eq!(run(&["show", "HEAD:a.txt"]), text("first", "line 18"));
+        assert_eq!(disk(), text("first", "line 18").replace("line 9\n", "mine\n"));
     }
 
     #[test]
