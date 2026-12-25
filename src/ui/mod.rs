@@ -495,6 +495,18 @@ impl App {
         self.shown_files.clear();
     }
 
+    fn follow_default(&mut self) {
+        let (provider, default) = {
+            let st = self.core.lock();
+            (st.settings.provider(), (st.settings.model.clone(), st.settings.effort.clone()))
+        };
+        if default != self.default_seen {
+            (self.own_choice, self.seeded_choice) = (None, None);
+            (self.provider, self.model, self.effort) = (provider, default.0.clone(), default.1.clone());
+            self.default_seen = default;
+        }
+    }
+
     fn seed_defaults(&mut self) {
         if self.thread.is_some() {
             return;
@@ -1179,14 +1191,10 @@ impl eframe::App for App {
         if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
             crate::mac::recheck_notifications();
         }
+        self.follow_default();
         let (theme, background, reduce_motion, zoom) = {
             let st = self.core.lock();
             crate::theme::set_reading(&st.settings.transcript_font, st.settings.transcript_size, st.settings.chat_width);
-            let default = (st.settings.model.clone(), st.settings.effort.clone());
-            if default != self.default_seen {
-                (self.provider, self.model, self.effort) = (st.settings.provider(), default.0.clone(), default.1.clone());
-                self.default_seen = default;
-            }
             (st.settings.theme.clone(), st.settings.background.clone(), st.settings.reduce_motion, st.settings.ui_zoom.clamp(0.5, 2.5))
         };
         if zoom != self.zoom {
