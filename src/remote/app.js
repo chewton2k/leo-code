@@ -501,6 +501,10 @@ async function syncSky(scene) {
   const key = `${chosen}:${tone}`;
   if (key === currentSky) return;
   currentSky = key;
+  if (chosen === "none") {
+    skyEl.hidden = true;
+    return;
+  }
   try {
     const response = await fetch(`/api/sky/${encodeURIComponent(chosen)}?tone=${tone}`, {
       headers: { Authorization: "Bearer " + token },

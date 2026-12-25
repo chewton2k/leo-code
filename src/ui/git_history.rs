@@ -507,19 +507,10 @@ impl GitHistory {
                 hot.insert("git-history-fold", egui::Rect::from_min_size(at, egui::vec2(36.0, 28.0)));
             };
             let at = ui.cursor().min;
-            hot.insert("git-history-scope", egui::Rect::from_min_size(at + egui::vec2(130.0, 0.0), egui::vec2(40.0, 32.0)));
-            if ui.available_width() >= 350.0 {
-                ui.horizontal(|ui| {
-                    choice(ui, &mut self.only_default, &options);
-                    let rest = (ui.available_width() - 130.0).max(0.0);
-                    ui.add_space(rest);
-                    fold(ui, &mut self.fold, hot);
-                });
-            } else {
-                choice(ui, &mut self.only_default, &options);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| fold(ui, &mut self.fold, hot));
-            }
+            hot.insert("git-history-scope", egui::Rect::from_min_size(at + egui::vec2(ui.available_width() * 0.75, 0.0), egui::vec2(40.0, 32.0)));
+            choice(ui, &mut self.only_default, &options);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| fold(ui, &mut self.fold, hot));
             if before != (self.only_default, self.fold) {
                 self.changed_at = Some(Instant::now());
                 ui.ctx().request_repaint();

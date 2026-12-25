@@ -233,7 +233,7 @@ fn model(state: &State, facts: &Facts) -> Value {
     json!({
         "groups": groups(state, facts),
         "theme": state.settings.theme,
-        "background": crate::ui::sky_scene(&state.settings.background),
+        "background": super::phone_sky(&state.settings.background),
         "reduceMotion": state.settings.reduce_motion,
     })
 }

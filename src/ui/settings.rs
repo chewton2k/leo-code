@@ -10,7 +10,7 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
     (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
-    (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky reduce motion color zoom scale transcript font size chat width reading"),
+    (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky bamboo temple none strength subtle bright accent color blue green violet amber rose compact sidebar rows comfortable tools activity folded open code terminal text size plan usage clock time 12 24 hour reduce motion zoom scale transcript font size chat width reading"),
     (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone remove project model effort approvals permissions worktree local branch prefix override"),
     (icon::DEVICE_MOBILE, "Phone", "tab-phone", "tailscale remote access phone pairing link token connect built-in sign in"),
     (icon::CALENDAR_BLANK, "Scheduled tasks", "tab-schedules", "schedules recurring automation cron repeat daily weekly hourly interval once later missed"),
@@ -65,6 +65,46 @@ fn stacked(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
         contents(ui);
     });
     ui.add_space(12.0);
+}
+
+fn setting_choice(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), control: impl FnOnce(&mut Ui)) {
+    if !first {
+        let r = ui.cursor();
+        ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+    }
+    ui.add_space(12.0);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        lead(ui);
+        control(ui);
+    });
+    ui.add_space(12.0);
+}
+
+fn accent_swatches(ui: &mut Ui, current: &str) -> Option<&'static str> {
+    let light = crate::theme::is_light();
+    let selected = crate::theme::accent_id(current);
+    let mut picked = None;
+    let width = crate::theme::ACCENTS.len() as f32 * 36.0 - 10.0;
+    ui.allocate_ui_with_layout(egui::vec2(width, 28.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        for accent in &crate::theme::ACCENTS {
+            let on = selected == accent.id;
+            let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(26.0), Sense::click());
+            let radius = 11.0;
+            ui.painter().circle_filled(rect.center(), radius, accent.color(light));
+            if on || response.has_focus() {
+                ui.painter().circle_stroke(rect.center(), radius + 2.5, Stroke::new(2.0, p().text));
+            } else if response.hovered() {
+                ui.painter().circle_stroke(rect.center(), radius + 1.5, Stroke::new(1.0, p().faint));
+            }
+            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, accent.label));
+            if response.on_hover_text(accent.label).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                picked = Some(accent.id);
+            }
+        }
+    });
+    picked
 }
 
 fn replacement_name(profiles: &[crate::state::Profile], i: usize) -> Option<String> {
@@ -802,10 +842,21 @@ impl App {
                 setting(ui, false, |ui| label_with_note(ui, "Play sound", "A macOS tone with each banner"), |ui| {
                     switch(ui, "Play sound", &mut next.notify_sound);
                 });
-                setting(ui, false, |ui| label_with_note(ui, "Sound", ""), |ui| {
-                    test = ui.add(egui::Button::new("Test").min_size(egui::vec2(0.0, 32.0))).clicked();
-                    choice(ui, &mut next.sound_name, &SOUNDS.map(|(file, label)| (file.to_string(), label)));
-                });
+                setting_choice(
+                    ui,
+                    false,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            label_with_note(ui, "Sound", "");
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                test = ui.add(egui::Button::new("Test").min_size(egui::vec2(0.0, 32.0))).clicked();
+                            });
+                        });
+                    },
+                    |ui| {
+                        choice(ui, &mut next.sound_name, &SOUNDS.map(|(file, label)| (file.to_string(), label)));
+                    },
+                );
                 for (label, note, on) in [
                     ("Agent finishes", "A turn ended with a reply ready", &mut next.notify_finished),
                     ("Needs approval", "An agent paused to ask a question or for approval", &mut next.notify_approval),
@@ -839,16 +890,16 @@ impl App {
 
     fn reading_settings(&mut self, ui: &mut Ui, next: &mut crate::state::Settings) {
         section(ui, "Reading & scale", |ui| {
-            setting(ui, true, |ui| label_with_note(ui, "Interface zoom", "Scales the sidebar, panels and pages"), |ui| {
+            setting_choice(ui, true, |ui| label_with_note(ui, "Interface zoom", "Scales the sidebar, panels and pages"), |ui| {
                 choice(ui, &mut next.ui_zoom, &[(0.9, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")]);
             });
-            setting(ui, false, |ui| label_with_note(ui, "Transcript font", "Messages, replies and the composer"), |ui| {
+            setting_choice(ui, false, |ui| label_with_note(ui, "Transcript font", "Messages, replies and the composer"), |ui| {
                 choice(ui, &mut next.transcript_font, &TRANSCRIPT_FONTS.map(|(key, label)| (key.to_string(), label)));
             });
-            setting(ui, false, |ui| label_with_note(ui, "Font size", "The default is 14 px"), |ui| {
+            setting_choice(ui, false, |ui| label_with_note(ui, "Font size", "The default is 14 px"), |ui| {
                 choice(ui, &mut next.transcript_size, &[(13.0, "13"), (14.0, "14"), (15.0, "15"), (16.0, "16"), (18.0, "18")]);
             });
-            setting(ui, false, |ui| label_with_note(ui, "Chat width", "The widest the transcript column gets"), |ui| {
+            setting_choice(ui, false, |ui| label_with_note(ui, "Chat width", "The widest the transcript column gets"), |ui| {
                 choice(ui, &mut next.chat_width, &[(640.0, "640"), (DEFAULT_CHAT_WIDTH, "760"), (WIDE_CHAT, "Wide")]);
             });
         });
@@ -910,7 +961,73 @@ impl App {
     fn appearance_page(&mut self, ui: &mut Ui) {
         let saved = self.core.lock().settings.clone();
         let mut next = saved.clone();
-        self.reading_settings(ui, &mut next);
+        section(ui, "Background", |ui| {
+            ui.add_space(14.0);
+            let gap = 12.0;
+            let cols = if ui.available_width() < 420.0 { 2 } else { 3 };
+            let card_w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).max(96.0);
+            let card_h = (card_w * 4.0 / 7.0).round();
+            let current_scene = super::sky::scene(&saved.background);
+            for row_scenes in super::sky::SCENES.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for &(value, label) in row_scenes {
+                        let response = pick_card(ui, label, current_scene == value, egui::vec2(card_w, card_h), |ui, rect| {
+                            super::sky::thumbnail(ui, rect, value);
+                        });
+                        if response.clicked() {
+                            next.background = value.to_string();
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+            }
+            let mut strength = super::sky::strength(&saved.background_strength).to_string();
+            ui.add_enabled_ui(current_scene != "none", |ui| {
+                setting_choice(
+                    ui,
+                    false,
+                    |ui| label_with_note(ui, "Background strength", "How visible the scene stays behind threads"),
+                    |ui| {
+                        let options = super::sky::STRENGTHS.map(|(id, label)| (id.to_string(), label));
+                        if choice(ui, &mut strength, &options) {
+                            next.background_strength = strength;
+                        }
+                    },
+                );
+            });
+        });
+        section(ui, "Make it yours", |ui| {
+            setting(
+                ui,
+                true,
+                |ui| label_with_note(ui, "Accent color", "Send button and selected items"),
+                |ui| {
+                    if let Some(id) = accent_swatches(ui, &next.accent) {
+                        next.accent = id.to_string();
+                    }
+                },
+            );
+            setting_choice(ui, false, |ui| label_with_note(ui, "Sidebar rows", ""), |ui| {
+                choice(ui, &mut next.compact_sidebar, &[(false, "Comfortable"), (true, "Compact")]);
+            });
+            setting_choice(ui, false, |ui| label_with_note(ui, "Tool activity", "Whether commands and edits start open"), |ui| {
+                choice(ui, &mut next.tools_open, &[(false, "Folded"), (true, "Open")]);
+            });
+            let mut code_size = crate::theme::code_size_id(&next.code_size).to_string();
+            setting_choice(ui, false, |ui| label_with_note(ui, "Code and terminal text size", "Applies to code blocks, diffs and the terminal drawer"), |ui| {
+                let options = crate::theme::CODE_SIZES.map(|(id, label)| (id.to_string(), label));
+                if choice(ui, &mut code_size, &options) {
+                    next.code_size = code_size;
+                }
+            });
+            setting(ui, false, |ui| label_with_note(ui, "Plan usage in the sidebar", ""), |ui| {
+                switch(ui, "Plan usage in the sidebar", &mut next.sidebar_usage);
+            });
+            setting_choice(ui, false, |ui| label_with_note(ui, "Times", "Schedules, history and reset times"), |ui| {
+                choice(ui, &mut next.clock_24h, &[(false, "12-hour"), (true, "24-hour")]);
+            });
+        });
         section(ui, "Color scheme", |ui| {
             ui.add_space(14.0);
             ui.horizontal_wrapped(|ui| {
@@ -934,23 +1051,7 @@ impl App {
             });
             ui.add_space(14.0);
         });
-        section(ui, "Background", |ui| {
-            ui.add_space(14.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(14.0, 14.0);
-                for (value, label) in super::sky::SCENES {
-                    let response = pick_card(ui, label, super::sky::scene(&saved.background) == value, egui::vec2(148.0, 84.0), |ui, rect| {
-                        super::sky::thumbnail(ui, rect, value);
-                    });
-                    if response.clicked() {
-                        next.background = value.to_string();
-                    }
-                }
-            });
-            ui.add_space(10.0);
-            ui.label(RichText::new("A pixel sky behind threads").size(12.0).color(p().faint));
-            ui.add_space(12.0);
-        });
+        self.reading_settings(ui, &mut next);
         section(ui, "Motion", |ui| {
             setting(ui, true, |ui| label_with_note(ui, "Reduce motion", "Skip transitions and pulsing activity indicators"), |ui| {
                 switch(ui, "Reduce motion", &mut next.reduce_motion);
@@ -1155,7 +1256,7 @@ impl App {
             };
             let overridden = next.autonomous.is_some();
             let (mut reset, mut mode) = (false, next.autonomous);
-            setting(
+            setting_choice(
                 ui,
                 false,
                 |ui| {
@@ -1174,7 +1275,7 @@ impl App {
         section(ui, "Worktrees and branches", |ui| {
             let overridden = next.worktree.is_some();
             let (mut reset, mut mode) = (false, next.worktree);
-            setting(
+            setting_choice(
                 ui,
                 true,
                 |ui| {
@@ -1917,7 +2018,7 @@ impl App {
                 let mut sending = saved.clone();
                 section(ui, "Sending", |ui| {
                     let note = if sending.send_on_enter { "↵ sends; ⇧↵ inserts a new line" } else { "↵ inserts a new line; ⌘↵ sends" };
-                    setting(ui, true, |ui| label_with_note(ui, "Send message with", note), |ui| {
+                    setting_choice(ui, true, |ui| label_with_note(ui, "Send message with", note), |ui| {
                         choice(ui, &mut sending.send_on_enter, &[(false, "⌘↵"), (true, "Enter")]);
                     });
                     let note = match (sending.steer_mid_turn, sending.send_on_enter) {
@@ -1925,7 +2026,7 @@ impl App {
                         (true, true) => "Messages reach the agent after its current step; ⌘↵ queues instead",
                         (true, false) => "⌘↵ sends into the running turn; ↵ still queues",
                     };
-                    setting(ui, false, |ui| label_with_note(ui, "While agent is working", note), |ui| {
+                    setting_choice(ui, false, |ui| label_with_note(ui, "While agent is working", note), |ui| {
                         choice(ui, &mut sending.steer_mid_turn, &[(false, "Queue"), (true, "Steer")]);
                     });
                 });
@@ -1956,7 +2057,7 @@ impl App {
                 }
 
                 section(ui, "Replies", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Reply style", "Applies to both agents"), |ui| {
+                    setting_choice(ui, true, |ui| label_with_note(ui, "Reply style", "Applies to both agents"), |ui| {
                         let mut terse_replies = saved.terse_replies;
                         if choice(ui, &mut terse_replies, &[(true, "Short"), (false, "Standard")]) {
                             let current = self.core.lock().settings.clone();
@@ -1978,7 +2079,7 @@ impl App {
                         AGENTS_TAB => {
                 let mut next = self.core.lock().settings.clone();
                 section(ui, "Permissions", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Command approvals", "Risky commands are blocked. Other commands can run freely or wait for your approval when required."), |ui| {
+                    setting_choice(ui, true, |ui| label_with_note(ui, "Command approvals", "Risky commands are blocked. Other commands can run freely or wait for your approval when required."), |ui| {
                         choice(ui, &mut next.autonomous, &[(false, "Ask first"), (true, "Run freely")]);
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Let agents use this Mac", "Screenshots, clicks and typing through leo_run. Leo Code needs Screen Recording and Accessibility permission."), |ui| {
@@ -1990,10 +2091,10 @@ impl App {
                     setting(ui, true, |ui| label_with_note(ui, "Keep the Mac awake", "Only while an agent is working, so long runs aren't cut off by sleep"), |ui| {
                         switch(ui, "Keep the Mac awake", &mut next.keep_awake);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Close idle agents after", "Frees their memory; the next message picks up where they left off. Codex closes after 2 min"), |ui| {
+                    setting_choice(ui, false, |ui| label_with_note(ui, "Close idle agents after", "Frees their memory; the next message picks up where they left off. Codex closes after 2 min"), |ui| {
                         choice(ui, &mut next.idle_minutes, &[(5, "5 min"), (10, "10 min"), (30, "30 min")]);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Plan usage warning", "Warns once per plan window when allowance is low"), |ui| {
+                    setting_choice(ui, false, |ui| label_with_note(ui, "Plan usage warning", "Warns once per plan window when allowance is low"), |ui| {
                         choice(ui, &mut next.usage_warn, &[(0, "Off"), (75, "25% left"), (90, "10% left")]);
                     });
                 });
@@ -2001,7 +2102,7 @@ impl App {
                     setting(ui, true, |ui| label_with_note(ui, "Choose models by task", "Workers use this thread’s model and effort by default. Enable to allow other models and plans, including retries after usage limits."), |ui| {
                         switch(ui, "Choose models by task", &mut next.task_routing);
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Agents running at once", "Delegated work and automatic resumes wait past this; your own messages always start"), |ui| {
+                    setting_choice(ui, false, |ui| label_with_note(ui, "Agents running at once", "Delegated work and automatic resumes wait past this; your own messages always start"), |ui| {
                         choice(ui, &mut next.max_procs, &[(4, "4"), (10, "10"), (20, "20")]);
                     });
                 });
@@ -2039,7 +2140,7 @@ impl App {
                             }
                         });
                         if next.task_routing {
-                            setting(ui, false, |ui| label_with_note(ui, "Provider", ""), |ui| {
+                            setting_choice(ui, false, |ui| label_with_note(ui, "Provider", ""), |ui| {
                                 choice(ui, provider, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex"), (Some(Provider::Agy), "AGY")]);
                             });
                             let mut text = model.clone().unwrap_or_default();
@@ -2049,11 +2150,11 @@ impl App {
                             *model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
                             let mut options: Vec<(Option<String>, &str)> = vec![(None, "Auto")];
                             options.extend(efforts.iter().map(|e| (Some(e.to_string()), *e)));
-                            setting(ui, false, |ui| label_with_note(ui, "Effort", ""), |ui| {
+                            setting_choice(ui, false, |ui| label_with_note(ui, "Effort", ""), |ui| {
                                 choice(ui, effort, &options);
                             });
                         }
-                        setting(ui, false, |ui| label_with_note(ui, "Worker access", ""), |ui| {
+                        setting_choice(ui, false, |ui| label_with_note(ui, "Worker access", ""), |ui| {
                             choice(ui, scout, &[(true, "Read only"), (false, "Read and edit")]);
                         });
                         ui.add(text_field(egui::TextEdit::multiline(&mut prof.instructions)).hint_text("Instructions for this worker").desired_rows(3).desired_width(f32::INFINITY));
@@ -2100,7 +2201,7 @@ impl App {
                 self.hot.insert("settings-advanced", toggle);
                 if advanced {
                 section(ui, "Context and cache", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Lead cache duration", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
+                    setting_choice(ui, true, |ui| label_with_note(ui, "Lead cache duration", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
                         choice(ui, &mut next.lead_cache_1h, &[(false, "5 min"), (true, "1 hour")]);
                     });
                     setting(ui, false, |ui| label_with_note(ui, "Let agents manage their context", "Agents can summarize earlier events and retrieve the originals by tag."), |ui| {

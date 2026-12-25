@@ -339,7 +339,8 @@ impl App {
                 head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
                 let short = ui.max_rect().height() < SHORT_WINDOW;
                 let signed_in = self.signed_in();
-                let mut limits: Vec<_> = {
+                let show_usage = self.core.lock().settings.sidebar_usage;
+                let mut limits: Vec<_> = if show_usage {
                     let st = self.core.lock();
                     Provider::ALL.into_iter().zip(signed_in).filter(|(pr, _)| st.settings.prefs(*pr).enabled).flat_map(|(pr, signed_in)| {
                         let mut rows: Vec<_> = plan_limits(&st, pr).into_iter().map(|l| (pr, Some(l))).collect();
@@ -348,6 +349,8 @@ impl App {
                         }
                         rows
                     }).collect()
+                } else {
+                    Vec::new()
                 };
                 if short {
                     limits.retain(|(_, limit)| limit.is_some());
@@ -618,7 +621,7 @@ impl App {
         let mut fold = CollapsingState::load_with_default_open(ui.ctx(), fold_id, !folded);
         fold.set_open(!folded);
         let openness = fold.openness(ui.ctx());
-        let row = row_of(ui, 30.0, &proj.name, here, 0.0, |ui| {
+        let row = row_of(ui, if self.compact_sidebar { 26.0 } else { 30.0 }, &proj.name, here, 0.0, |ui| {
             ui.spacing_mut().interact_size.y = 20.0;
             ui.spacing_mut().item_spacing.x = 4.0;
             let (space, caret) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::click());
@@ -794,11 +797,15 @@ impl App {
         }
     }
 
+    fn thread_row_height(&self) -> f32 {
+        if self.compact_sidebar { 25.0 } else { 32.0 }
+    }
+
     fn pair_row(&mut self, ui: &mut Ui, t: &Thread) {
         let Some(pair) = t.pair.clone() else { return };
         let selected = !self.show_agents && self.compare.as_ref().is_some_and(|c| c.pair == pair);
         let color = if selected { p().text } else { p().muted };
-        let resp = row(ui, &format!("Compare: {}", t.title), selected, 0.0, |ui| {
+        let resp = row_of(ui, self.thread_row_height(), &format!("Compare: {}", t.title), selected, 0.0, |ui| {
             ui.add_sized([10.0, 16.0], egui::Label::new(ico(icon::GIT_FORK).size(13.0).color(p().faint)));
             ui.add(egui::Label::new(RichText::new(&t.title).color(color)).truncate());
         });
@@ -819,7 +826,7 @@ impl App {
         let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &t.id).map(|(_, title)| title);
         // "Needs you" gets a line of its own, so asking never costs the title its room.
         let asks = t.status == Status::WaitingApproval && !t.archived && draft.is_none();
-        let height = if asks { 46.0 } else { 32.0 };
+        let height = if asks { 46.0 } else { self.thread_row_height() };
         let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
         if draft.is_none()
             && !ui.is_rect_visible(slot)
@@ -1060,6 +1067,15 @@ mod tests {
         assert!(!s.send_on_enter && !s.steer_mid_turn && !s.notify_sound && s.notify_finished && s.notify_approval && s.notify_failed);
         assert_eq!((s.ui_zoom, s.transcript_font.as_str(), s.transcript_size, s.chat_width), (1.0, "inter", 14.0, 760.0));
         assert_eq!((s.sidebar_sort, s.row_status, s.row_plan, s.row_branch), (SidebarSort::Created, true, true, false));
+        assert_eq!(s.background_strength.as_str(), "normal");
+        assert_eq!(s.accent.as_str(), "default");
+        assert_eq!(s.code_size.as_str(), "medium");
+        assert!(!s.compact_sidebar && !s.tools_open && s.sidebar_usage && !s.clock_24h);
+        let bad: Settings = serde_json::from_str(r#"{"background":"mars","background_strength":"max","accent":"neon","code_size":"xl"}"#).unwrap();
+        assert_eq!(super::sky::scene(&bad.background), "constellation");
+        assert_eq!(super::sky::strength(&bad.background_strength), "normal");
+        assert_eq!(crate::theme::accent_id(&bad.accent), "default");
+        assert_eq!(crate::theme::code_size_id(&bad.code_size), "medium");
     }
 
     #[test]

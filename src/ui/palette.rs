@@ -194,7 +194,10 @@ impl App {
                 self.editor.tab = changes::RightTab::Code;
                 self.editor.expanded = true;
             }
-            Cmd::Details => self.details = !self.details,
+            Cmd::Details => {
+                self.details = !self.details;
+                self.tool_toggles.clear();
+            }
             Cmd::Terminal => self.toggle_terminal(),
             Cmd::Waiting => self.jump_waiting(),
             Cmd::Agents => self.toggle_agents(),
