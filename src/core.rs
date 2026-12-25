@@ -990,16 +990,16 @@ impl Core {
     }
 
     fn restore_thread_worktree(&self, thread: &str) -> Result<(), String> {
-        let (repo, path, head) = {
+        let (repo, path, head, branch) = {
             let st = self.lock();
             let Some((repo, path, head)) = st.thread(thread).and_then(|t| {
                 let path = t.cwd.as_ref()?;
                 Some((&st.project(&t.project)?.path, path, st.reclaimed_worktrees.get(path)?))
             }) else { return Ok(()) };
-            (repo.clone(), path.clone(), head.clone())
+            (repo.clone(), path.clone(), head.clone(), st.branch_of(path))
         };
         match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::git::restore_worktree(&repo, &path, &head)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::git::restore_worktree(&repo, &path, &head, &branch)?,
             _ => { crate::git::worktree_git_dir(&repo, &path)?; }
         }
         let mut st = self.lock();
@@ -1137,7 +1137,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], muted: false });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], muted: false, overrides: Default::default() });
             self.store.save_meta(st);
             id
         })
@@ -1975,8 +1975,24 @@ impl Core {
         })
     }
 
+    pub(crate) fn add_worktree(&self, project: &str, repo: &str, name: &str) -> Result<(String, String), String> {
+        let prefix = self.lock().branch_prefix(project).to_string();
+        let (path, branch) = crate::git::add_worktree(repo, name, &prefix)?;
+        if prefix != BRANCH_PREFIX || self.lock().worktree_branches.contains_key(&path) {
+            self.update(|st| {
+                if prefix == BRANCH_PREFIX {
+                    st.worktree_branches.remove(&path);
+                } else {
+                    st.worktree_branches.insert(path.clone(), branch.clone());
+                }
+                self.store.save_meta(st);
+            });
+        }
+        Ok((path, branch))
+    }
+
     fn prepare_worktree(&self, thread: &str, turn: u64) -> bool {
-        let (repo, name) = {
+        let (project, repo, name) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.turn == turn && t.status == Status::Running) else { return false };
             if !t.worktree_pending {
@@ -1984,9 +2000,9 @@ impl Core {
             }
             let Some(project) = st.project(&t.project) else { return false };
             let name = worktree_name(&t.name, thread);
-            (project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") })
+            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") })
         };
-        let (path, branch) = match crate::git::add_worktree(&repo, &name) {
+        let (path, branch) = match self.add_worktree(&project, &repo, &name) {
             Ok(pair) => pair,
             Err(error) => {
                 self.finish_turn(thread, turn, TurnEnd::Failed(format!("Could not create worktree. Fix the Git error and retry.\n{error}")));
@@ -2609,6 +2625,15 @@ impl Core {
         });
     }
 
+    pub fn set_project_overrides(&self, project: &str, overrides: Overrides) {
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.overrides = overrides;
+            }
+            self.store.save_meta(st);
+        });
+    }
+
     pub fn set_project_scripts(&self, project: &str, scripts: Vec<String>) {
         self.update(|st| {
             if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
@@ -2665,20 +2690,22 @@ impl Core {
     /// Err naming every worktree of `tops` and their workers that has uncommitted changes or unmerged
     /// commits; a worktree git cannot read counts as unlanded, so nothing is deleted on a guess.
     fn unlanded(&self, tops: &[String]) -> Result<(), String> {
-        let worktrees: HashSet<(String, String)> = {
+        let worktrees: HashSet<(String, String, String)> = {
             let st = self.lock();
             let ids: Vec<String> = tops.iter().flat_map(|t| st.descendants(t).into_iter().chain([t.clone()])).collect();
             st.threads
                 .iter()
                 .filter(|t| ids.contains(&t.id))
-                .filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?)))
-                .filter(|(_, path)| std::path::Path::new(path).exists())
+                .filter_map(|t| {
+                    let path = t.cwd.clone()?;
+                    Some((st.project(&t.project)?.path.clone(), st.branch_of(&path), path))
+                })
+                .filter(|(_, _, path)| std::path::Path::new(path).exists())
                 .collect()
         };
         let found: Vec<String> = worktrees
             .iter()
-            .filter_map(|(repo, path)| {
-                let branch = format!("leo/{}", std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy());
+            .filter_map(|(repo, branch, path)| {
                 match crate::git::worktree_counts(repo, path) {
                     Ok((0, 0)) => None,
                     Ok((dirty, ahead)) => Some(format!("{dirty} uncommitted changes / {ahead} unmerged commits in {branch}")),
@@ -2742,6 +2769,7 @@ impl Core {
             let worktrees: Vec<_> = worktrees.into_iter().filter(|(_, path)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect();
             for (_, path) in &worktrees {
                 st.reclaimed_worktrees.remove(path);
+                st.worktree_branches.remove(path);
             }
             self.store.save_meta(st);
             (worktrees, undo_refs)
@@ -4017,7 +4045,7 @@ pub(crate) mod tests {
         let project = core.open_project(repo.to_str().unwrap());
         let lead = core.new_thread(&project, Provider::Claude, "default", None);
         let worker = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
-        let (path, _) = crate::git::add_worktree(repo.to_str().unwrap(), "fox-1").unwrap();
+        let (path, _) = crate::git::add_worktree(repo.to_str().unwrap(), "fox-1", "leo/").unwrap();
         core.edit(&worker, |t| t.cwd = Some(path.clone()));
         (core, lead, worker, path)
     }
@@ -4122,7 +4150,7 @@ pub(crate) mod tests {
         let project = core.open_project(repo.to_str().unwrap());
         let ids = core.new_pair(&project, [(Provider::Claude, "default", "high"), (Provider::Codex, "default", "low")]);
         let paths = [(&ids[0], "fox-1", "winner"), (&ids[1], "owl-1", "loser")].map(|(id, name, text)| {
-            let (path, _) = crate::git::add_worktree(repo.to_str().unwrap(), name).unwrap();
+            let (path, _) = crate::git::add_worktree(repo.to_str().unwrap(), name, "leo/").unwrap();
             std::fs::write(Path::new(&path).join("work"), text).unwrap();
             core.edit(id, |t| (t.cwd, t.worktree_pending) = (Some(path.clone()), false));
             path
@@ -4213,8 +4241,8 @@ pub(crate) mod tests {
         let dir = TestDir::new();
         let (core, _, _, referenced) = isolated_worker(&dir);
         let repo = dir.0.join("repo");
-        let (orphan, _) = crate::git::add_worktree(repo.to_str().unwrap(), "orphan").unwrap();
-        let (dirty, _) = crate::git::add_worktree(repo.to_str().unwrap(), "dirty").unwrap();
+        let (orphan, _) = crate::git::add_worktree(repo.to_str().unwrap(), "orphan", "leo/").unwrap();
+        let (dirty, _) = crate::git::add_worktree(repo.to_str().unwrap(), "dirty", "leo/").unwrap();
         std::fs::write(Path::new(&dirty).join("work"), "keep").unwrap();
         git_in(&repo, &["worktree", "lock", &orphan]);
         let started = SystemTime::now() + Duration::from_secs(1);
@@ -5082,7 +5110,7 @@ pub(crate) mod tests {
         let core = Core::new(Store::open(dir.0.clone()), || {});
         let project = core.open_project(r);
         let id = core.new_thread(&project, Provider::Codex, "default", None);
-        let (path, _) = crate::git::add_worktree(r, "t-1").unwrap();
+        let (path, _) = crate::git::add_worktree(r, "t-1", "leo/").unwrap();
         core.edit(&id, |t| t.cwd = Some(path.clone()));
         core.delete(&id).unwrap();
         let gone = (0..100).any(|_| {
@@ -6221,6 +6249,29 @@ pub(crate) mod tests {
         assert_eq!(worktree_name("🦊 fox", "1a2b3c"), "fox-1a2b");
         assert_eq!(worktree_name("fox 2", "1a2b3c"), "fox-2-1a2b");
         assert_eq!(worktree_name("🐝", "9f"), "thread-9f");
+    }
+
+    #[test]
+    fn a_projects_branch_prefix_names_new_worktree_branches_and_survives_restart() {
+        let dir = TestDir::new();
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let project = core.open_project(repo.to_str().unwrap());
+        core.set_project_overrides(&project, Overrides { branch_prefix: Some("cs/".into()), ..Default::default() });
+        let id = core.new_thread(&project, Provider::Codex, "default", None);
+        core.edit(&id, |t| t.worktree_pending = true);
+        let (_, turn, ..) = core.prepare_send(&id, "implement", vec![]).unwrap();
+        assert!(core.prepare_worktree(&id, turn));
+        let path = core.lock().thread(&id).unwrap().cwd.clone().unwrap();
+        let branch = core.lock().branch_of(&path);
+        assert!(branch.starts_with("cs/"), "{branch}");
+        assert_eq!(crate::git::managed_worktree(repo.to_str().unwrap(), &path), Some(branch.clone()));
+        assert_eq!(crate::git::current_branch(&path), Some(branch.clone()));
+        drop(core);
+        assert_eq!(Core::new(Store::open(dir.0.clone()), || {}).lock().branch_of(&path), branch);
     }
 
     #[test]

@@ -346,7 +346,7 @@ mod tests {
             })).unwrap()
         };
         let projects = [("one", false), ("two", false), ("archive", true)].into_iter().map(|(name, archived)| Project {
-            id: name.into(), name: name.into(), path: "/tmp".into(), archived, setup: String::new(), muted: false, scripts: vec![],
+            id: name.into(), name: name.into(), path: "/tmp".into(), archived, setup: String::new(), muted: false, overrides: Default::default(), scripts: vec![],
         }).collect();
         let mut st = State {
             projects,
