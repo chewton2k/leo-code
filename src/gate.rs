@@ -200,6 +200,9 @@ fn protected(word: &str) -> Verdict {
         if path.contains("support/leo-code/mcp") {
             verdict = verdict.max(Verdict::Block("touches Leo's phone access or agent tokens"));
         }
+        if path.contains("support/leo-code/state") {
+            verdict = verdict.max(Verdict::Block("touches Leo's saved state"));
+        }
         let rc = path.strip_prefix("~/.").is_some_and(|name| name.ends_with("rc") && !name.contains('/'));
         if (hit && home) || rc {
             verdict = verdict.max(Verdict::Block("touches your SSH keys, shell or agent config"));
@@ -1440,6 +1443,9 @@ mod tests {
                 assert_eq!(kind(judge("Write", &json!({"file_path": format!("{home}/{rel}")}), p)), "block", "{rel}");
             }
             let data = crate::store::Store::default_dir().join("state.json");
+            for command in ["cp x ~/Library/Application\\ Support/leo-code/state.json", "sed -i '' s/a/b/ \"$HOME/Library/Application Support/leo-code/state.json.bak\""] {
+                assert_eq!(kind(judge("Bash", &json!({"command": command, "dangerouslyDisableSandbox": true}), p)), "block", "{command}");
+            }
             assert_eq!(kind(judge("Write", &json!({"file_path": data}), p)), "block");
         }
         assert_eq!(judge("Read", &json!({"file_path": "/etc/hosts"}), p), Verdict::Allow);

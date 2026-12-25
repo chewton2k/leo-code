@@ -4,12 +4,15 @@ use crate::state::{Cadence, Schedule};
 const HORIZON: i64 = 8 * 86_400;
 const ASLEEP: i64 = 60;
 const TICK: Duration = Duration::from_secs(5);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 const SKIPPED: &str = "Skipped a run: the previous one was still going.";
 const UNSAVED: &str = "Skipped a run: leo could not save, so nothing was sent.";
+const TOO_LATE: &str = "Its time has passed. Edit it and pick a new time to run it.";
 
 pub fn start(core: &Arc<Core>) {
     let weak = Arc::downgrade(core);
+    core.resume_checks();
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(TICK);
@@ -25,8 +28,12 @@ fn local_day(at: i64) -> (i32, i32) {
 }
 
 pub(crate) fn upcoming(cadence: Cadence, now: i64, last: Option<i64>) -> Option<i64> {
+    if let Cadence::Once { at } = cadence {
+        return (last != Some(at)).then_some(at);
+    }
     let last = last.filter(|l| l - now <= HORIZON);
     match cadence {
+        Cadence::Once { at } => Some(at),
         Cadence::Hours(hours) => {
             let step = i64::from(hours.max(1)) * 3600;
             Some(match last {
@@ -51,6 +58,7 @@ pub(crate) fn upcoming(cadence: Cadence, now: i64, last: Option<i64>) -> Option<
 
 fn realign(s: &mut Schedule, now: i64) -> bool {
     match (s.cadence, s.next_at) {
+        (Cadence::Once { .. }, _) => return false,
         (Cadence::Hours(hours), Some(at)) if at - now <= i64::from(hours.max(1)) * 3600 => return false,
         (Cadence::At { .. }, Some(at)) if at <= now => return false,
         _ => {}
@@ -74,12 +82,22 @@ fn unqueue_prompt(st: &mut State, s: &Schedule) {
 
 impl Core {
     pub(crate) fn run_schedules(self: &Arc<Self>, now: i64) {
-        for (thread, start) in self.fire_due(now) {
-            self.launch_turn(&thread, start);
+        for (id, gated) in self.claim_saved(now) {
+            let core = self.clone();
+            let run = move || {
+                if let Some((thread, start)) = core.fire(&id, now) {
+                    core.launch_turn(&thread, start);
+                }
+            };
+            if gated {
+                std::thread::spawn(run);
+            } else {
+                run();
+            }
         }
     }
 
-    fn fire_due(self: &Arc<Self>, now: i64) -> Vec<(String, TurnStart)> {
+    fn claim_saved(&self, now: i64) -> Vec<(String, bool)> {
         if self.closing.load(Ordering::Acquire) {
             return vec![];
         }
@@ -89,16 +107,79 @@ impl Core {
         }
         if !self.store.state_saved() {
             self.update(|st| {
-                for s in st.schedules.iter_mut().filter(|s| claimed.contains(&s.id)) {
-                    (s.note, s.missed_at) = (UNSAVED.into(), None);
+                for s in st.schedules.iter_mut().filter(|s| claimed.iter().any(|c| c.0 == s.id)) {
+                    (s.note, s.missed_at, s.checking) = (UNSAVED.into(), None, None);
                 }
             });
             return vec![];
         }
-        claimed.iter().filter_map(|id| self.dispatch(id, now)).collect()
+        claimed
     }
 
-    fn claim_due(&self, now: i64) -> Vec<String> {
+    fn fire(self: &Arc<Self>, id: &str, now: i64) -> Option<(String, TurnStart)> {
+        let (s, folder, _) = self.ready(id)?;
+        if let Some(command) = &s.only_if
+            && !self.check_passes(&s, command, &folder)
+        {
+            return None;
+        }
+        self.dispatch(id, now)
+    }
+
+    fn check_passes(&self, s: &Schedule, command: &str, folder: &str) -> bool {
+        let mut group = None;
+        let ran = run_shell(command, folder, &[], true, CHECK_TIMEOUT, |pid| {
+            group = Some(pid);
+            self.add_pid(pid);
+        }, || self.closing.load(Ordering::Acquire));
+        if let Some(pid) = group {
+            self.remove_pid(pid);
+        }
+        if self.closing.load(Ordering::Acquire) {
+            return false;
+        }
+        let skipped = ran.err().map(|(why, out)| {
+            let said: String = out.trim().lines().last().unwrap_or_default().chars().take(120).collect();
+            let said = if said.is_empty() { said } else { format!(": {said}") };
+            format!("Skipped a run: the “Only run if” command did not pass ({why}){said}")
+        });
+        let passed = self.update(|st| {
+            let same = |x: &&mut Schedule| x.id == s.id && x.enabled && x.checking.is_some() && (&x.only_if, &x.project) == (&s.only_if, &s.project);
+            let Some(found) = st.schedules.iter_mut().find(same) else { return false };
+            found.checking = None;
+            let passed = skipped.is_none();
+            if let Some(why) = skipped {
+                (found.note, found.missed_at) = (why, None);
+            }
+            self.store.save_meta(st);
+            passed
+        });
+        if passed && !self.store.state_saved() {
+            self.update(|st| {
+                if let Some(found) = st.schedules.iter_mut().find(|x| x.id == s.id) {
+                    (found.note, found.missed_at) = (UNSAVED.into(), None);
+                }
+            });
+            return false;
+        }
+        passed
+    }
+
+    fn resume_checks(&self) {
+        self.update(|st| {
+            let mut resumed = false;
+            for s in &mut st.schedules {
+                if let Some(slot) = s.checking.take() {
+                    (s.next_at, s.last_slot, resumed) = (Some(slot), None, true);
+                }
+            }
+            if resumed {
+                self.store.save_meta(st);
+            }
+        });
+    }
+
+    fn claim_due(&self, now: i64) -> Vec<(String, bool)> {
         let awake_since = {
             let mut ticked = self.ticked.lock().unwrap_or_else(|e| e.into_inner());
             if now - ticked.1 > ASLEEP {
@@ -125,7 +206,8 @@ impl Core {
             for s in st.schedules.iter_mut().filter(|s| s.enabled) {
                 changed |= realign(s, now);
                 let Some(slot) = s.next_at.filter(|at| *at <= now) else { continue };
-                let skip = s.target.is_none() && s.last_thread_id.as_ref().is_some_and(|id| working.contains(id));
+                let once = matches!(s.cadence, Cadence::Once { .. });
+                let skip = !once && s.target.is_none() && s.last_thread_id.as_ref().is_some_and(|id| working.contains(id));
                 if !skip && !busy(&st.threads, &s.target) {
                     if room == 0 {
                         continue;
@@ -140,7 +222,8 @@ impl Core {
                 s.note = if skip { SKIPPED.into() } else { String::new() };
                 changed = true;
                 if !skip {
-                    claimed.push(s.id.clone());
+                    s.checking = s.only_if.as_ref().map(|_| slot);
+                    claimed.push((s.id.clone(), s.only_if.is_some()));
                 }
             }
             if changed {
@@ -154,7 +237,7 @@ impl Core {
         claimed
     }
 
-    fn dispatch(self: &Arc<Self>, id: &str, now: i64) -> Option<(String, TurnStart)> {
+    fn ready(&self, id: &str) -> Option<(Schedule, String, Option<String>)> {
         let (s, project, provider, enabled, target) = {
             let st = self.lock();
             let s = st.schedules.iter().find(|s| s.id == id && s.enabled)?.clone();
@@ -182,13 +265,19 @@ impl Core {
             self.pause_schedule(id, why);
             return None;
         }
+        Some((s, project?.0, target.map(|t| t.0)))
+    }
+
+    fn dispatch(self: &Arc<Self>, id: &str, now: i64) -> Option<(String, TurnStart)> {
+        let (s, _, target) = self.ready(id)?;
         let effort = s.effort.clone();
         let thread = match target {
-            Some((thread, ..)) => thread,
+            Some(thread) => thread,
             None => {
                 let thread = self.new_thread(&s.project, s.provider, &s.model, None);
                 self.edit(&thread, |t| {
                     (t.title, t.effort) = (s.name.clone(), effort.clone());
+                    (t.worktree_pending, t.worktree_base) = (s.worktree, s.base.clone().filter(|_| s.worktree));
                     if s.target.is_some() {
                         t.items.push(Item::new(Kind::Notice, "The thread this schedule sent to is gone, so this run started a new one"));
                     }
@@ -229,6 +318,17 @@ impl Core {
     }
 
     pub fn run_schedule(self: &Arc<Self>, id: &str) {
+        let free = self.update(|st| {
+            let Some(s) = st.schedules.iter_mut().find(|s| s.id == id && s.enabled && !s.spent()) else { return false };
+            if let Cadence::Once { at } = s.cadence {
+                (s.last_slot, s.next_at) = (Some(at), None);
+                self.store.save_meta(st);
+            }
+            true
+        });
+        if !free {
+            return;
+        }
         if let Some((thread, start)) = self.dispatch(id, unix_now()) {
             self.launch_turn(&thread, start);
         }
@@ -237,7 +337,7 @@ impl Core {
     fn pause_schedule(&self, id: &str, why: String) {
         self.update(|st| {
             if let Some(s) = st.schedules.iter_mut().find(|s| s.id == id) {
-                (s.enabled, s.note, s.missed_at) = (false, why, None);
+                (s.enabled, s.note, s.missed_at, s.checking) = (false, why, None, None);
                 self.store.save_meta(st);
             }
         });
@@ -250,6 +350,8 @@ impl Core {
     fn put_schedule(&self, s: &mut Schedule, now: i64) {
         s.prompt = s.prompt.trim().to_string();
         s.name = s.name.trim().to_string();
+        s.only_if = s.only_if.take().map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+        s.checking = None;
         self.update(|st| {
             let old = st.schedules.iter().position(|x| x.id == s.id);
             s.note.clear();
@@ -258,11 +360,14 @@ impl Core {
                 if old.prompt != s.prompt || old.target != s.target || old.project != s.project {
                     unqueue_prompt(st, &old);
                 }
+                let spent = old.spent();
                 (s.last_run_at, s.last_thread_id, s.missed_at) =
                     if old.project == s.project { (old.last_run_at, old.last_thread_id, old.missed_at) } else { (None, None, None) };
-                s.last_slot = old.last_slot.filter(|_| old.cadence == s.cadence);
-                s.enabled = old.enabled;
-                if !old.enabled {
+                let interrupted = old.checking.is_some() && matches!(old.cadence, Cadence::Once { .. });
+                s.last_slot = old.last_slot.filter(|_| old.cadence == s.cadence && !interrupted);
+                let over = matches!(old.cadence, Cadence::Once { at } if at <= now || spent);
+                s.enabled = old.enabled || over && old.cadence != s.cadence;
+                if !s.enabled || old.cadence == s.cadence && spent {
                     s.note = old.note;
                 }
             }
@@ -282,6 +387,14 @@ impl Core {
     fn enable_schedule(&self, id: &str, on: bool, now: i64) {
         self.update(|st| {
             let Some(s) = st.schedules.iter_mut().find(|s| s.id == id) else { return };
+            if on && matches!(s.cadence, Cadence::Once { at } if at <= now || s.spent()) {
+                s.note = TOO_LATE.into();
+                self.store.save_meta(st);
+                return;
+            }
+            if s.checking.take().is_some() && matches!(s.cadence, Cadence::Once { .. }) {
+                s.last_slot = None;
+            }
             s.enabled = on;
             if on {
                 s.note.clear();
@@ -358,6 +471,16 @@ mod tests {
             last_thread_id: None,
             missed_at: None,
             note: String::new(),
+            worktree: false,
+            base: None,
+            only_if: None,
+            checking: None,
+        }
+    }
+
+    impl Core {
+        fn fire_due(self: &Arc<Self>, now: i64) -> Vec<(String, TurnStart)> {
+            self.claim_saved(now).iter().filter_map(|(id, _)| self.fire(id, now)).collect()
         }
     }
 
@@ -625,6 +748,214 @@ mod tests {
         assert!(core.fire_due(slot).is_empty());
         assert_eq!((get(&core).note.as_str(), core.lock().threads.len()), (UNSAVED, 0));
         assert!(core.fire_due(slot + 5).is_empty());
+    }
+
+    #[test]
+    fn schedules_saved_by_the_last_release_load_and_fire_as_before() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let slot = local(2026, 3, 2, 9, 0);
+        for (cadence, next) in [(r#"{"At":{"days":62,"hour":9,"min":0}}"#, local(2026, 3, 3, 9, 0)), (r#"{"Hours":6}"#, slot + 6 * 3600)] {
+            let old = format!(
+                r#"{{"id":"s","name":"Check","project":"{project}","prompt":"look around","enabled":true,"cadence":{cadence},"provider":"claude","model":"claude-sonnet-5-6","effort":"low","target":null,"next_at":{slot},"last_slot":null,"last_run_at":null,"last_thread_id":null,"missed_at":null,"note":""}}"#
+            );
+            let s: Schedule = serde_json::from_str(&old).unwrap();
+            assert_eq!((s.worktree, &s.base, &s.only_if, s.checking), (false, &None, &None, None));
+            core.update(|st| (st.schedules, st.threads) = (vec![s], vec![]));
+            assert!(core.fire_due(slot - 1).is_empty());
+            assert_eq!(core.fire_due(slot).len(), 1);
+            assert_eq!(get(&core).next_at, Some(next));
+            let st = core.lock();
+            assert_eq!((st.threads[0].title.as_str(), st.threads[0].worktree_pending), ("Check", false));
+        }
+        let least = r#"{"id":"s","name":"n","project":"p","prompt":"go","enabled":true,"cadence":{"Hours":1},"provider":"codex","model":"m"}"#;
+        assert_eq!(serde_json::from_str::<Schedule>(least).unwrap().cadence, Cadence::Hours(1));
+    }
+
+    #[test]
+    fn a_one_time_task_runs_once_across_restarts_edits_and_clock_changes() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let slot = local(2026, 3, 2, 9, 0);
+        create(&core, schedule(&project, Cadence::Once { at: slot }, None), slot - 600);
+        assert!(core.fire_due(slot - 1).is_empty());
+        core.shutdown();
+        drop(core);
+        let core = dir.core();
+        assert_eq!(core.fire_due(slot + 86_400).len(), 1, "missed while closed, so it runs on launch");
+        end_turns(&core);
+        assert_eq!((get(&core).missed_at, get(&core).next_at, get(&core).spent()), (Some(slot), None, true));
+        core.put_schedule(&mut get(&core), slot + 86_500);
+        core.enable_schedule("s", false, slot + 86_500);
+        core.enable_schedule("s", true, slot + 86_500);
+        assert_eq!((get(&core).enabled, get(&core).note.as_str()), (false, TOO_LATE));
+        core.run_schedule("s");
+        core.shutdown();
+        drop(core);
+        let core = dir.core();
+        for now in [slot - 30 * 86_400, slot, slot + 90_000, slot + 365 * 86_400] {
+            assert!(core.fire_due(now).is_empty(), "{now}");
+        }
+        assert_eq!(core.lock().threads.len(), 1);
+        let again = slot + 400 * 86_400;
+        core.put_schedule(&mut Schedule { cadence: Cadence::Once { at: again }, ..get(&core) }, again - 60);
+        assert_eq!(core.fire_due(again).len(), 1, "a new time is a new run");
+    }
+
+    #[test]
+    fn a_one_time_task_paused_past_its_time_does_not_catch_up_and_run_now_uses_it_up() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let slot = 1_800_000_000;
+        create(&core, schedule(&project, Cadence::Once { at: slot }, None), slot - 600);
+        core.enable_schedule("s", false, slot - 500);
+        core.enable_schedule("s", true, slot + 10);
+        assert!(core.fire_due(slot + 20).is_empty());
+        assert!(!get(&core).enabled);
+        core.put_schedule(&mut Schedule { cadence: Cadence::Once { at: slot + 900 }, ..get(&core) }, slot + 30);
+        assert!(get(&core).enabled);
+        core.run_schedule("s");
+        assert!(get(&core).spent());
+        assert!(core.fire_due(slot + 900).is_empty());
+        assert_eq!(core.lock().threads.len(), 1);
+    }
+
+    #[test]
+    fn a_command_decides_whether_an_occurrence_runs() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let gated = |command: &str| Schedule { only_if: Some(command.into()), ..schedule(&project, Cadence::Hours(1), None) };
+        let slot = create(&core, gated("pwd > ran; echo not yet; exit 3"), 1_800_000_000);
+        assert!(core.fire_due(slot).is_empty());
+        let ran_in = std::fs::read_to_string(dir.0.join("ran")).unwrap();
+        assert_eq!(std::path::Path::new(ran_in.trim()).canonicalize().unwrap(), dir.0.canonicalize().unwrap());
+        let s = get(&core);
+        assert!(s.note.contains("exit 3") && s.note.contains("not yet"), "{}", s.note);
+        assert_eq!((s.enabled, s.checking, s.missed_at, s.next_at), (true, None, None, Some(slot + 3600)));
+        assert_eq!(core.lock().threads.len(), 0);
+        create(&core, gated("true"), slot + 10);
+        assert_eq!(core.fire_due(slot + 3610).len(), 1);
+        assert_eq!(get(&core).note, "");
+    }
+
+    #[test]
+    fn a_long_noisy_reason_is_cut_short() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let command = "head -c 500000 /dev/zero | tr '\\0' x; exit 1";
+        let slot = create(&core, Schedule { only_if: Some(command.into()), ..schedule(&project, Cadence::Hours(1), None) }, 1_800_000_000);
+        assert!(core.fire_due(slot).is_empty());
+        assert!(get(&core).note.chars().count() < 250);
+    }
+
+    #[test]
+    fn the_command_runs_off_the_calling_thread_without_the_state_lock() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let command = "while [ ! -e go ]; do sleep 0.05; done; exit 1";
+        let slot = create(&core, Schedule { only_if: Some(command.into()), ..schedule(&project, Cadence::Hours(1), None) }, 1_800_000_000);
+        core.run_schedules(slot);
+        assert_eq!(get(&core).checking, Some(slot));
+        dir.file("go", b"");
+        assert!(core.wait_until(Duration::from_secs(20), |st| st.schedules[0].checking.is_none()));
+        assert!(get(&core).note.contains("exit 1"));
+    }
+
+    #[test]
+    fn a_check_cut_off_by_quitting_is_made_again_and_pausing_cancels_it() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let slot = 1_800_000_000;
+        let once = Schedule { only_if: Some("true".into()), ..schedule(&project, Cadence::Once { at: slot }, None) };
+        create(&core, once, slot - 60);
+        assert_eq!(core.claim_saved(slot), [("s".to_string(), true)]);
+        core.shutdown();
+        assert!(core.fire("s", slot).is_none());
+        drop(core);
+        let core = dir.core();
+        core.resume_checks();
+        assert_eq!(core.fire_due(slot + 60).len(), 1);
+        assert!(core.fire_due(slot + 120).is_empty());
+        assert!(get(&core).spent());
+
+        let mut next = Schedule { cadence: Cadence::Once { at: slot + 900 }, ..get(&core) };
+        core.put_schedule(&mut next, slot + 200);
+        assert_eq!(core.claim_saved(slot + 900).len(), 1);
+        core.enable_schedule("s", false, slot + 901);
+        assert!(core.fire("s", slot + 902).is_none());
+        assert_eq!((get(&core).spent(), core.lock().threads.len()), (false, 1));
+    }
+
+    #[test]
+    fn a_command_never_runs_for_a_walled_thread() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let id = core.new_thread(&project, Provider::Claude, "claude-sonnet-5-6", None);
+        core.edit(&id, |t| t.walled = true);
+        let slot = create(&core, Schedule { only_if: Some("touch ran".into()), ..schedule(&project, Cadence::Hours(1), Some(&id)) }, 1_800_000_000);
+        assert!(core.fire_due(slot).is_empty());
+        assert!(!dir.0.join("ran").exists() && !get(&core).enabled);
+    }
+
+    #[test]
+    fn only_the_schedules_page_can_write_a_schedule() {
+        fn sources(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![];
+        sources(&root, &mut files);
+        let users: std::collections::BTreeSet<String> = files
+            .iter()
+            .filter(|path| {
+                let text = std::fs::read_to_string(path).unwrap();
+                ["save_schedule(", "put_schedule(", "only_if"].iter().any(|name| text.contains(name))
+            })
+            .map(|path| path.strip_prefix(&root).unwrap().to_string_lossy().into_owned())
+            .collect();
+        let allowed = ["core/schedule.rs", "mcp.rs", "remote.rs", "state.rs", "ui/schedules.rs"];
+        assert!(users.iter().all(|f| allowed.contains(&f.as_str())), "{users:?}");
+        for agent_facing in ["mcp.rs", "remote.rs"] {
+            let text = std::fs::read_to_string(root.join(agent_facing)).unwrap();
+            let live = text.split("\nmod tests {").next().unwrap();
+            assert!(!live.contains("schedules") && !live.contains("only_if") && !live.contains("_schedule("), "{agent_facing}");
+        }
+    }
+
+    #[test]
+    fn a_worktree_task_starts_its_thread_from_the_chosen_branch() {
+        let dir = TestDir::new();
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", "-C"]).arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&["branch", "old"]);
+        let old = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "two"]);
+        let mut branches = crate::git::branches(repo.to_str().unwrap());
+        branches.sort();
+        assert_eq!(branches, ["main", "old"]);
+        let (core, _) = setup(&dir);
+        let project = core.open_project(repo.to_str().unwrap());
+        let s = Schedule { worktree: true, base: Some("old".into()), ..schedule(&project, Cadence::Hours(1), None) };
+        let slot = create(&core, s, 1_800_000_000);
+        let (id, start) = core.fire_due(slot).pop().unwrap();
+        assert!(core.prepare_worktree(&id, start.1));
+        let path = core.lock().thread(&id).unwrap().cwd.clone().unwrap();
+        assert!(path.contains(".leo/worktrees/"), "{path}");
+        assert_eq!(git(&["-C", &path, "rev-parse", "HEAD"]), old);
     }
 
     #[test]

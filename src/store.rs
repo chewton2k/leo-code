@@ -1282,6 +1282,7 @@ mod tests {
             helpers: Default::default(),
             cwd: None,
             worktree_pending: false,
+            worktree_base: None,
             rev: 0,
             items: vec![Item::new(Kind::User, "hi"), Item::new(Kind::Approval { request: "7".into(), answer: Some(true) }, "Run")],
             loaded: true,

@@ -1955,9 +1955,9 @@ impl Core {
         })
     }
 
-    pub(crate) fn add_worktree(&self, project: &str, repo: &str, name: &str) -> Result<(String, String), String> {
+    pub(crate) fn add_worktree(&self, project: &str, repo: &str, name: &str, base: Option<&str>) -> Result<(String, String), String> {
         let prefix = self.lock().branch_prefix(project).to_string();
-        let (path, branch) = crate::git::add_worktree(repo, name, &prefix)?;
+        let (path, branch) = crate::git::add_worktree_from(repo, name, &prefix, base)?;
         if prefix != BRANCH_PREFIX || self.lock().worktree_branches.contains_key(&path) {
             self.update(|st| {
                 if prefix == BRANCH_PREFIX {
@@ -1972,7 +1972,7 @@ impl Core {
     }
 
     fn prepare_worktree(&self, thread: &str, turn: u64) -> bool {
-        let (project, repo, name) = {
+        let (project, repo, name, base) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.turn == turn && t.status == Status::Running) else { return false };
             if !t.worktree_pending {
@@ -1980,9 +1980,9 @@ impl Core {
             }
             let Some(project) = st.project(&t.project) else { return false };
             let name = worktree_name(&t.name, thread);
-            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") })
+            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") }, t.worktree_base.clone())
         };
-        let (path, branch) = match self.add_worktree(&project, &repo, &name) {
+        let (path, branch) = match self.add_worktree(&project, &repo, &name, base.as_deref()) {
             Ok(pair) => pair,
             Err(error) => {
                 self.finish_turn(thread, turn, TurnEnd::Failed(format!("Could not create worktree. Fix the Git error and retry.\n{error}")));
@@ -3108,6 +3108,7 @@ fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model:
         effort: None,
         cwd: None,
         worktree_pending: false,
+        worktree_base: None,
         tier: None,
         status: Status::Idle,
         session: None,

@@ -854,13 +854,30 @@ fn exclude_worktrees(path: &Path) -> std::io::Result<()> {
 }
 
 /// A new worktree on branch `<prefix><name>` under `<repo>/.leo/worktrees/`; returns (path, branch).
+pub fn branches(cwd: &str) -> Vec<String> {
+    let listing = git_timed(cwd, &["for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads", "refs/remotes"], READ_TIMEOUT).unwrap_or_default();
+    let (local, remote): (Vec<&str>, Vec<&str>) = listing.lines().partition(|name| name.starts_with("refs/heads/"));
+    let local = local.into_iter().filter_map(|name| name.strip_prefix("refs/heads/")).filter(|name| !name.starts_with(crate::state::BRANCH_PREFIX));
+    let remote = remote.into_iter().filter_map(|name| name.strip_prefix("refs/remotes/")).filter(|name| !name.ends_with("/HEAD"));
+    local.chain(remote).map(str::to_string).collect()
+}
+
+#[cfg(test)]
 pub fn add_worktree(repo: &str, name: &str, prefix: &str) -> Result<(String, String), String> {
+    add_worktree_from(repo, name, prefix, None)
+}
+
+pub fn add_worktree_from(repo: &str, name: &str, prefix: &str, base: Option<&str>) -> Result<(String, String), String> {
     // Keep `.leo/` out of status without touching the tracked .gitignore.
     let exclude = git(repo, &["rev-parse", "--git-path", "info/exclude"]).map(|p| std::path::Path::new(repo).join(p.trim()))?;
     exclude_worktrees(&exclude).map_err(|e| format!("could not update .git/info/exclude: {e}"))?;
     let path = format!("{}/.leo/worktrees/{name}", repo.trim_end_matches('/'));
     let branch = format!("{prefix}{name}");
-    git(repo, &["worktree", "add", "-b", &branch, "--", &path])?;
+    let mut args = vec!["worktree", "add", "-b", &branch];
+    args.extend(base.map(|_| "--no-track"));
+    args.extend(["--", &path]);
+    args.extend(base);
+    git(repo, &args)?;
     if prefix != crate::state::BRANCH_PREFIX
         && let Err(error) = record_branch(repo, &path, &branch)
     {
