@@ -1584,6 +1584,7 @@ pub(crate) mod tests {
             effort: Some("medium".into()),
             cwd: None,
             worktree_pending: false,
+            worktree_base: None,
             tier: None,
             status: Status::Idle,
             session: Some("s".into()),
