@@ -187,13 +187,22 @@ impl App {
         }
         let branch = self.branch_pr();
         links.retain(|l| branch.as_ref().is_none_or(|pr| pr.url != *l));
+        if self.pulls_loading() && branch.is_none() {
+            heading(ui, "This branch");
+            ui.label(RichText::new("Reading checks…").color(p().muted));
+            for width in [0.7, 0.5, 0.6] {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width() * width, 14.0), Sense::hover());
+                ui.painter().rect_filled(rect, 5, p().tint);
+            }
+            return;
+        }
         if branch.is_none() && links.is_empty() && !loading {
             return empty(ui, "No pull requests yet", "Ones opened or mentioned in this thread show here.");
         }
         egui::ScrollArea::vertical().id_salt("pulls-panel").auto_shrink([false, true]).show(ui, |ui| {
             if let Some(pr) = &branch {
                 heading(ui, "This branch");
-                self.pr_rows(ui, pr);
+                self.pr_rows(ui, pr, true);
             }
             if !links.is_empty() {
                 heading(ui, "In this thread");

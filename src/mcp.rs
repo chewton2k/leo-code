@@ -1184,8 +1184,9 @@ fn delegate(
         };
         let overlap = if isolate || found.is_empty() { vec![] } else { predict_overlap(&named, &found, &others) };
         let child = core.new_thread(&project, prov, &model, Some(parent));
-        let (shared, ask_push) = core.lock().thread(parent).map_or((None, false), |p| (p.cwd.clone(), p.ask_push));
+        let (shared, ask_push, fixing) = core.lock().thread(parent).map_or((None, false, None), |p| (p.cwd.clone(), p.ask_push, p.harness.pull.fixing.clone()));
         core.edit(&child, |t| {
+            t.harness.pull.fixing = fixing.map(|f| crate::state::Fixing { turn: u64::MAX, ..f });
             t.ask_push = ask_push;
             t.effort = if fixed { lead_effort } else { Some(effort.into()) };
             t.tier = (!fixed).then(|| tier.into());

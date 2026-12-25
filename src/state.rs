@@ -394,6 +394,51 @@ pub struct Harness {
     pub awaiting: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<String>,
+    #[serde(default, skip_serializing_if = "PullWatch::is_off")]
+    pub pull: PullWatch,
+}
+
+/// A fix leo asked for: the turn it began with, and the branch that turn must not touch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fixing {
+    pub turn: u64,
+    pub base: String,
+}
+
+/// What the person asked leo to do about pull request `number` of this thread.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PullWatch {
+    pub number: u64,
+    pub fix: bool,
+    pub cap: u8,
+    pub tries: u8,
+    /// Automatic fixing gave up at `cap`; only the person starts it again.
+    pub stopped: bool,
+    /// The commit and comments the last fix was about, so none is sent twice.
+    pub tried_head: String,
+    pub tried_comments: Vec<u64>,
+    pub merge: bool,
+    /// The commit the person saw when they turned `merge` on.
+    pub merge_head: String,
+    pub fixing: Option<Fixing>,
+}
+
+impl Default for PullWatch {
+    fn default() -> Self {
+        Self { number: 0, fix: false, cap: 3, tries: 0, stopped: false, tried_head: String::new(), tried_comments: vec![], merge: false, merge_head: String::new(), fixing: None }
+    }
+}
+
+impl PullWatch {
+    fn is_off(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The watch for `number`; a different pull request starts with everything off.
+    pub fn of(&self, number: u64) -> Self {
+        if self.number == number { self.clone() } else { Self { number, fixing: self.fixing.clone(), ..Self::default() } }
+    }
 }
 
 impl Harness {

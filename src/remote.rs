@@ -1072,7 +1072,7 @@ fn item(provider: Provider, i: &Item) -> Value {
         _ => None,
     };
     let questions = if open { i.questions() } else { None };
-    let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&i.text, TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
+    let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
     let detail = if questions.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,

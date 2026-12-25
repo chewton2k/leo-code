@@ -1508,7 +1508,11 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             };
             match verdict {
                 crate::gate::Verdict::Allow => answer(srv, &request, !stopping),
-                crate::gate::Verdict::Block(_) | crate::gate::Verdict::Ask(_) => {
+                crate::gate::Verdict::Block(why) => {
+                    core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, format!("Blocked a tool that {why}"))));
+                    answer(srv, &request, false);
+                }
+                crate::gate::Verdict::Ask(_) => {
                     let mut presented = false;
                     core.edit_turn(id, number, |t| {
                         if t.status == Status::Stopping {

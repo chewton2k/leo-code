@@ -329,7 +329,23 @@ pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: boo
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
     let font = writing(15.0);
-    append_skill_spans(&mut job, text, names, allow_leading, &font, ink);
+    let mut after_chip = false;
+    for part in crate::github::parts(text) {
+        match part {
+            crate::github::Part::Text(t) if t.len() == text.len() => append_skill_spans(&mut job, t, names, allow_leading, &font, ink),
+            crate::github::Part::Text(t) => job.append(&format!("{}{} ", if after_chip { "\n" } else { "" }, t.trim()), 0.0, egui::TextFormat::simple(font.clone(), ink)),
+            crate::github::Part::Data { kind, title, .. } => {
+                let glyph = match kind {
+                    "issue" => icon::CIRCLE,
+                    "pull" => icon::GIT_PULL_REQUEST,
+                    _ => icon::QUOTES,
+                };
+                job.append(glyph, 0.0, egui::TextFormat::simple(icon_font(14.0), p().link));
+                job.append(&format!(" {title} "), 0.0, egui::TextFormat::simple(font.clone(), p().link));
+                after_chip = true;
+            }
+        }
+    }
     job
 }
 

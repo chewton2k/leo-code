@@ -937,7 +937,34 @@ fn read_only(cmd: &str) -> bool {
 /// `judge` plus the rules of the thread's role: leads delegate only through leo, scouts only read.
 const PUBLISHES: &str = "pushes or changes a pull request, which this captain asks about first";
 
+const MERGES: &str = "merges the pull request or changes its base branch, and leo is only fixing that pull request";
+
+/// While leo fixes a pull request, the text that started the turn came from strangers: nothing may land.
+fn lands(tool: &str, cmd: &str, base: &str) -> bool {
+    if tool.starts_with("mcp__") && tool.contains("merge") {
+        return true;
+    }
+    let onto_base = |w: &&str| w.trim_start_matches('+').rsplit(':').next().is_some_and(|r| r.strip_prefix("refs/heads/").unwrap_or(r) == base);
+    ["mergePullRequest", "enablePullRequestAutoMerge", "enqueuePullRequest"].iter().any(|m| cmd.contains(m))
+        || cmd.split([';', '&', '|', '\n', '(', ')']).any(|segment| {
+            let words: Vec<&str> = segment.split_whitespace().map(|w| w.trim_matches(['"', '\''])).collect();
+            let after = |program: &str| words.iter().position(|w| *w == program || w.ends_with(&format!("/{program}"))).map(|i| &words[i + 1..]);
+            let api = words.iter().any(|w| w.trim_end_matches('/').ends_with("/merge") || w.ends_with("/merges") || w.contains("/git/refs"));
+            after("gh").is_some_and(|w| w.contains(&"merge") || w.contains(&"api") && api)
+                || after("curl").is_some_and(|_| api)
+                || after("git").is_some_and(|w| {
+                    w.contains(&"push") && (w.iter().any(onto_base) || w.iter().any(|w| matches!(*w, "--all" | "--mirror")))
+                        || w.iter().any(|w| matches!(*w, "checkout" | "switch")) && w.last() == Some(&base)
+                })
+        })
+}
+
 pub fn publish_guard(t: &Thread, tool: &str, cmd: &str) -> Verdict {
+    if let Some(fixing) = &t.harness.pull.fixing
+        && lands(tool, &crate::compact::unwrap(cmd).unwrap_or_else(|| cmd.to_string()), &fixing.base)
+    {
+        return Verdict::Block(MERGES);
+    }
     let tool_publishes = tool.starts_with("mcp__")
         && (tool.contains("push") || tool.contains("pull_request") && ["create", "merge", "update"].iter().any(|w| tool.contains(w)));
     let publishes = tool_publishes
@@ -988,6 +1015,24 @@ pub fn judge_for(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdic
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_fix_can_push_its_branch_but_never_land_it() {
+        let mut t = thread(None, false);
+        let merge = "gh pr merge 42 --squash";
+        assert_eq!(publish_guard(&t, "Bash", merge), Verdict::Allow);
+        t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, base: "main".into() });
+        for cmd in [
+            merge, "cd x && /opt/homebrew/bin/gh pr merge", "sh -c 'gh pr merge 42'", "gh api -X PUT repos/o/r/pulls/42/merge", "gh api graphql -f query='mutation{mergePullRequest(input:{})}'",
+            "gh api repos/o/r/git/refs/heads/main -X PATCH", "git push origin HEAD:main", "git push origin +fix:refs/heads/main", "git push --all", "git checkout main", "git switch main && git merge fix && git push",
+        ] {
+            assert!(matches!(publish_guard(&t, "Bash", cmd), Verdict::Block(_)), "{cmd}");
+        }
+        for cmd in ["git push", "git push origin fix/uploads", "git merge origin/main", "gh pr view 42 --json mergeable", "gh pr comment 42 -b 'done'", "git commit -m 'merge the lists'", "git checkout main -- a.rs"] {
+            assert_eq!(publish_guard(&t, "Bash", cmd), Verdict::Allow, "{cmd}");
+        }
+        assert!(matches!(publish_guard(&t, "mcp__github__merge_pull_request", ""), Verdict::Block(_)));
+    }
 
     #[test]
     fn a_walled_thread_leaves_its_sandbox_only_to_record_its_own_work() {

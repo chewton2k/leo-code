@@ -1589,6 +1589,7 @@ impl App {
                     }
                     self.toast_usage(text);
                 }
+                self.show_settled_pulls();
                 return self.last_pending;
             }
             let pending = pending_approvals(&st);
@@ -1660,6 +1661,7 @@ impl App {
             }
             self.toast_usage(text);
         }
+        self.show_settled_pulls();
         let want_awake = keep_awake && !busy.is_empty();
         if want_awake && self.awake.is_none() {
             // caffeinate exits by itself if leo dies (-w), so it can never outlive us.

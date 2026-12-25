@@ -22,6 +22,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/core.rs` | `Core`: state mutex + condvar, send/stop/cancel/answer, process spawn and sweep |
 | `src/core/turn.rs` | how a turn ends: stop and failure outcomes, queued messages, retries, switching provider, waking a waiting lead |
 | `src/core/schedule.rs` | scheduled runs: when each is next due, firing it once, and its thread |
+| `src/core/pulls.rs` | watches a thread's pull request: fixing failed checks up to a cap, merging when ready |
 | `src/core/provider.rs` | what differs by provider: send, steer, answer, interrupt, ending processes, reset times, the model a task moves to |
 | `src/compact.rs` | built-in Bash output compaction and the hidden hook modes that run it |
 | `src/claude.rs` | `claude -p` stream-json adapter, one process per active thread, idle reap, `--resume` |
@@ -38,6 +39,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/store.rs` | `state.json` + `threads/<id>.jsonl`, atomic writes |
 | `src/skills.rs` | `/` menu entries: Claude and Codex skills, commands and enabled plugins, cached off the UI thread |
 | `src/git.rs` | changes panel data, staging and discarding hunks, commit, PR via `gh` |
+| `src/github.rs` | what leo reads from GitHub through `gh`: check logs, review comments, issues; marks and caps text strangers wrote |
 | `src/terminal.rs` | egui_term drawer |
 | `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |
 | `src/ui/keys.rs` | every keyboard shortcut, its default and the person's changes |

@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod provider;
+pub(crate) mod pulls;
 pub(crate) mod schedule;
 mod turn;
 #[cfg(test)]
@@ -550,6 +551,10 @@ pub struct Core {
     dupe_notes: Mutex<HashMap<String, DupeState>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
     usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
+    /// Thread -> what leo is doing with its pull request right now. Not persisted; locked after `state`.
+    pulls: Mutex<HashMap<String, pulls::PullRun>>,
+    /// (thread, pull request) merged and settled that the UI has not shown yet.
+    settled_pulls: Mutex<Vec<(String, u64)>>,
     /// Persistent per-project memory, swarm blackboard and outcome trajectories (Ruflo-inspired).
     pub(crate) memory: crate::memory::Memory,
 }
@@ -668,6 +673,8 @@ impl Core {
             peer_notes: Mutex::new(HashMap::new()),
             dupe_notes: Mutex::new(HashMap::new()),
             usage_warned: Mutex::default(),
+            pulls: Mutex::default(),
+            settled_pulls: Mutex::default(),
             memory: crate::memory::Memory::default(),
         });
         claude::start_reaper(&core);
@@ -1506,12 +1513,13 @@ impl Core {
     fn start_request(&self, t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
         let compact = t.provider == Provider::Codex && text == "/compact" && images.is_empty();
         if !t.is_worker() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
-            let hints = self.memory.context_hints(&self.store, &t.project, &text, &t.id, 700);
+            let hints = self.memory.context_hints(&self.store, &t.project, &crate::github::shown(&text), &t.id, 700);
             t.recall = (!hints.is_empty()).then(|| format!("{}\n{hints}", crate::memory::HINTS_HEADER));
         }
         if let Some(c) = &t.captain {
             t.ask_push = !c.push || text.starts_with(JOB_PREFIX);
         }
+        t.harness.pull.fixing.take_if(|f| f.turn <= t.turn);
         let start = begin_turn_with(t, text, images);
         if compact {
             self.compacting.lock().unwrap().insert(t.id.clone(), t.turn);
@@ -3259,7 +3267,7 @@ const WORKER_REPORT_CAP: usize = 800;
 
 fn begin_turn_with(t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
     if t.title == "New thread" && !text.is_empty() {
-        t.title = title_from(&text);
+        t.title = title_from(&crate::github::shown(&text));
     }
     let mut item = Item::new(Kind::User, text.clone());
     item.attachments = images.clone();
@@ -3298,6 +3306,7 @@ fn turn_prompt(t: &Thread, text: &str) -> String {
         Some(recall) if !text.starts_with('/') && !replied(t) => format!("{prompt}\n\n{recall}"),
         _ => prompt,
     };
+    let prompt = if t.harness.pull.fixing.is_some() && crate::github::has_data(text) { format!("{prompt}\n\n{}", crate::github::FIX_RULES) } else { prompt };
     let notes = if text.starts_with('/') { String::new() } else { unheard_notes(t) };
     let prompt = if notes.is_empty() { prompt } else { format!("{prompt}\n\n{notes}") };
     match &t.captain {
@@ -3438,11 +3447,11 @@ fn handoff_body(t: &Thread, resend: Option<&str>) -> String {
     let clip = |s: &str, n: usize| -> String { s.chars().take(n).collect() };
     let asked: Vec<_> = kind(Kind::User).filter(|s| Some(*s) != resend.map(str::trim)).collect();
     // The request being sent again travels as the new prompt, so it is not listed twice.
-    let requests = asked.iter().skip(asked.len().saturating_sub(10)).map(|s| format!("- {}", clip(s, 600))).collect();
+    let requests = asked.iter().skip(asked.len().saturating_sub(10)).map(|s| format!("- {}", clip(&crate::github::shown(s), 600))).collect();
     let m = kind(Kind::Assistant).count();
     let replies = kind(Kind::Assistant).skip(m.saturating_sub(3)).map(|s| format!("- {}", clip(s, 2000))).collect();
     let files = t.touched_paths.iter().take(50).map(|p| format!("- {p}")).collect();
-    let queued = t.queue.iter().take(10).map(|q| format!("- {}", clip(q, 300))).collect();
+    let queued = t.queue.iter().take(10).map(|q| format!("- {}", clip(&crate::github::shown(q), 300))).collect();
     let inherited = t.inherited.as_deref().map(|s| format!("{}\n", clip(s, HANDOFF_CAP / 3))).unwrap_or_default();
     let body = format!(
         "{inherited}{}{}{}{}",

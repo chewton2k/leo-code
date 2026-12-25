@@ -595,7 +595,7 @@ impl App {
         let (asked, reply) = {
             let st = self.core.lock();
             let thread = st.thread(&past.id);
-            let asked = thread.and_then(|t| t.items.iter().find(|i| i.kind == Kind::User)).map(|i| i.text.chars().take(ASKED_CAP).collect::<String>());
+            let asked = thread.and_then(|t| t.items.iter().find(|i| i.kind == Kind::User)).map(|i| crate::github::shown(&i.text).chars().take(ASKED_CAP).collect::<String>());
             (asked, thread.and_then(|t| t.final_text.clone()))
         };
         let when = age(now, past.last_active);

@@ -1099,24 +1099,48 @@ pub enum CheckState {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct Check {
+    pub name: String,
+    pub state: CheckState,
+    pub link: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pr {
     pub number: u64,
     pub title: String,
     pub url: String,
     pub head: String,
+    pub base: String,
+    pub branch: String,
+    /// Its branch lives in someone else's copy of the repository.
+    pub fork: bool,
     pub state: String,
     pub draft: bool,
     pub conflicting: bool,
-    pub checks: Vec<(String, CheckState)>,
+    /// GitHub has worked out that it merges cleanly and nothing it requires is missing.
+    pub clear: bool,
+    pub changes_requested: bool,
+    pub checks: Vec<Check>,
+    pub comments: Vec<crate::github::Comment>,
 }
 
 impl Pr {
     pub fn count(&self, state: CheckState) -> usize {
-        self.checks.iter().filter(|c| c.1 == state).count()
+        self.checks.iter().filter(|c| c.state == state).count()
+    }
+
+    pub fn failed(&self) -> impl Iterator<Item = &Check> {
+        self.checks.iter().filter(|c| c.state == CheckState::Failed)
+    }
+
+    /// Review comments nobody answered yet; with `trusted_only`, those by people who can write to the repository.
+    pub fn open_comments(&self, trusted_only: bool) -> Vec<&crate::github::Comment> {
+        self.comments.iter().filter(|c| !c.answered && (!trusted_only || c.said.iter().any(|s| s.1))).collect()
     }
 
     pub fn can_merge(&self) -> bool {
-        self.state == "OPEN" && !self.draft && !self.conflicting && self.count(CheckState::Failed) == 0
+        self.state == "OPEN" && !self.draft && !self.conflicting && self.checks.iter().all(|c| c.state == CheckState::Passed)
     }
 }
 
@@ -1128,45 +1152,62 @@ pub fn parse_pr(json: &str) -> Result<Pr, String> {
         .into_iter()
         .flatten()
         .map(|c| {
-            let name = [&c["name"], &c["context"]].into_iter().find_map(|n| n.as_str()).unwrap_or("check").to_string();
-            let outcome = [&c["conclusion"], &c["state"]].into_iter().find_map(|s| s.as_str().filter(|s| !s.is_empty()));
-            let state = match outcome {
+            let first = |keys: [&str; 2]| keys.into_iter().find_map(|k| c[k].as_str().filter(|s| !s.is_empty()));
+            let state = match first(["conclusion", "state"]) {
                 Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => CheckState::Passed,
                 None | Some("PENDING" | "EXPECTED") => CheckState::Pending,
                 Some(_) => CheckState::Failed,
             };
-            (name, state)
+            Check { name: crate::github::one_line(first(["name", "context"]).unwrap_or("check"), 80), state, link: first(["detailsUrl", "targetUrl"]).unwrap_or_default().to_string() }
         })
         .collect();
+    let review = v["reviewDecision"].as_str().unwrap_or_default();
     Ok(Pr {
         number: v["number"].as_u64().ok_or("gh pr view: no pull request number")?,
         title: text(&v["title"]),
         url: text(&v["url"]),
         state: text(&v["state"]),
-        head: v["headRefOid"].as_str().unwrap_or_default().to_string(),
+        head: text(&v["headRefOid"]),
+        base: text(&v["baseRefName"]),
+        branch: text(&v["headRefName"]),
+        fork: v["isCrossRepository"].as_bool().unwrap_or(true),
         draft: v["isDraft"].as_bool().unwrap_or(false),
         conflicting: v["mergeable"].as_str() == Some("CONFLICTING"),
+        clear: v["mergeable"].as_str() == Some("MERGEABLE") && v["mergeStateStatus"].as_str() != Some("BLOCKED"),
+        changes_requested: review == "CHANGES_REQUESTED",
         checks,
+        comments: vec![],
     })
 }
 
-fn gh(cwd: &str, args: &[&str]) -> Result<String, String> {
+pub fn gh(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String> {
     let mut command = Command::new("gh");
-    command.args(args).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0");
-    let out = timed(command, cwd, "gh", ACTION_TIMEOUT, None)?;
+    command.args(args).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0").env("NO_COLOR", "1");
+    let out = timed(command, cwd, "gh", limit, None)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
-pub fn pr_status(cwd: &str) -> Result<Option<Pr>, String> {
-    match gh(cwd, &["pr", "view", "--json", "number,title,url,state,isDraft,mergeable,statusCheckRollup,headRefOid"]) {
-        Ok(json) => parse_pr(&json).map(Some),
-        Err(e) if e.contains("no pull requests found") => Ok(None),
-        Err(e) => Err(e),
+/// Pull request `number`, or the current branch's one.
+pub fn pr_status(cwd: &str, number: Option<u64>) -> Result<Option<Pr>, String> {
+    const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,headRefOid,headRefName,baseRefName,isCrossRepository,reviewDecision";
+    let number = number.map(|n| n.to_string());
+    let args: Vec<&str> = ["pr", "view"].into_iter().chain(number.as_deref()).chain(["--json", FIELDS]).collect();
+    let mut pr = match crate::github::read(cwd, &args) {
+        Ok(json) => parse_pr(&json)?,
+        Err(e) if e.contains("no pull requests found") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if pr.state == "OPEN" {
+        pr.comments = crate::github::comments(cwd, &pr).unwrap_or_default();
     }
+    Ok(Some(pr))
 }
 
 pub fn merge_pr(cwd: &str, number: u64, head: &str) -> Result<(), String> {
-    gh(cwd, &["pr", "merge", &number.to_string(), "--merge", "--match-head-commit", head]).map(drop)
+    if head.is_empty() {
+        return Err("GitHub did not say which commit passed".into());
+    }
+    gh(cwd, &["pr", "merge", &number.to_string(), "--merge", "--match-head-commit", head], ACTION_TIMEOUT).map(drop)
 }
 
 pub fn branch_totals(cwd: &str) -> Result<(usize, usize), String> {
@@ -1699,7 +1740,9 @@ mod pr_tests {
             {"__typename":"StatusContext","context":"lint","state":"SUCCESS"}]}"#)
         .unwrap();
         assert_eq!((pr.number, pr.count(CheckState::Passed), pr.count(CheckState::Pending)), (19, 2, 1));
-        assert!(pr.can_merge());
+        assert!(!pr.can_merge(), "a check is still running");
+        let passed = parse_pr(r#"{"number":2,"state":"OPEN","statusCheckRollup":[{"name":"test","conclusion":"SUCCESS"}]}"#).unwrap();
+        assert!(passed.can_merge() && passed.fork, "an unreadable origin counts as a fork");
         let failed = parse_pr(r#"{"number":2,"state":"OPEN","statusCheckRollup":[{"name":"test","conclusion":"FAILURE"}]}"#).unwrap();
         assert!(!failed.can_merge() && failed.count(CheckState::Failed) == 1);
         assert!(!parse_pr(r#"{"number":3,"state":"MERGED"}"#).unwrap().can_merge());
@@ -1783,14 +1826,17 @@ pub fn url_source(input: &str) -> Result<(Source, String), String> {
     Ok((Source::Url(url.to_string()), name))
 }
 
+pub fn github_part(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with(['-', '.']) && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
 pub fn github_source(input: &str) -> Result<(Source, String), String> {
     let address = pasted_address(input);
     let web = github_path(address).or_else(|| ["git@github.com:", "ssh://git@github.com/"].iter().find_map(|prefix| address.strip_prefix(prefix)));
     let text = web.map_or_else(|| address.trim_end_matches('/'), github_repository);
     let text = text.strip_suffix(".git").unwrap_or(text);
-    let part = |s: &str| !s.is_empty() && !s.starts_with(['-', '.']) && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     match text.split_once('/') {
-        Some((owner, name)) if part(owner) && part(name) => Ok((Source::GitHub(text.to_string()), folder_name(name)?.to_string())),
+        Some((owner, name)) if github_part(owner) && github_part(name) => Ok((Source::GitHub(text.to_string()), folder_name(name)?.to_string())),
         _ => Err("Enter a repository as owner/name".into()),
     }
 }
