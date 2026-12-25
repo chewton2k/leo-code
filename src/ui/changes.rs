@@ -1786,6 +1786,7 @@ impl App {
         });
         if let Some(surface) = close {
             self.close_surface(surface);
+            ui.data_mut(|d| d.insert_temp(picked, self.editor.tab));
         }
     }
 
@@ -3197,5 +3198,38 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_double_click_closes_only_one_panel_tab() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.editor.opened = vec![RightTab::Usage, RightTab::Pulls, RightTab::Agents];
+        app.editor.tab = RightTab::Usage;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.03;
+            let input = egui::RawInput { time: Some(time), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.surface_bar(ui));
+            out.textures_delta.clear();
+        };
+        frame(&mut app, vec![]);
+        let at = app.hot["tab-close"].center();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        for _ in 0..2 {
+            frame(&mut app, vec![press(true)]);
+            frame(&mut app, vec![press(false)]);
+        }
+        assert!(app.editor.opened == [RightTab::Pulls, RightTab::Agents] && app.editor.tab == RightTab::Pulls);
+        frame(&mut app, vec![egui::Event::PointerMoved(at + egui::vec2(0.0, 200.0))]);
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, vec![press(true)]);
+        frame(&mut app, vec![press(false)]);
+        assert!(app.editor.opened == [RightTab::Agents], "coming back to it closes it");
     }
 }
