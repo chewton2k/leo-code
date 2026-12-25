@@ -153,7 +153,7 @@ pub(super) fn matching_threads<'a>(threads: &[&'a Thread], projects: &[Project],
 const OLDER_SECS: i64 = 7 * 86_400;
 
 /// (working, waiting for the person) among every agent below `lead`.
-fn agent_counts(lead: &str, threads: &[Thread]) -> (usize, usize) {
+pub(super) fn agent_counts(lead: &str, threads: &[Thread]) -> (usize, usize) {
     threads.iter().filter(|t| t.parent.as_deref() == Some(lead)).fold((0, 0), |(running, waiting), t| {
         let (below_running, below_waiting) = agent_counts(&t.id, threads);
         let needs = t.status == Status::WaitingApproval;
@@ -161,7 +161,11 @@ fn agent_counts(lead: &str, threads: &[Thread]) -> (usize, usize) {
     })
 }
 
-pub(super) fn arrange(leads: Vec<&Thread>, sort: SidebarSort, unread: impl Fn(&Thread) -> bool) -> Vec<&Thread> {
+fn pair_ids(t: &Thread, all: &[Thread]) -> Vec<String> {
+    all.iter().filter(|other| other.id == t.id || (t.pair.is_some() && other.pair == t.pair)).map(|other| other.id.clone()).collect()
+}
+
+pub(super) fn arrange(leads: Vec<&Thread>, sort: SidebarSort, needs_you: impl Fn(&Thread) -> bool, unread: impl Fn(&Thread) -> bool) -> Vec<&Thread> {
     let mut sorted = leads.clone();
     match sort {
         SidebarSort::Created => {}
@@ -169,6 +173,7 @@ pub(super) fn arrange(leads: Vec<&Thread>, sort: SidebarSort, unread: impl Fn(&T
         SidebarSort::Alphabetical => sorted.sort_by_cached_key(|t| t.title.to_lowercase()),
         SidebarSort::Status => sorted.sort_by_key(|t| match t.status {
             Status::WaitingApproval => 0,
+            _ if needs_you(t) => 0,
             Status::Failed => 1,
             Status::Running | Status::Stopping => 2,
             _ if unread(t) => 3,
@@ -647,7 +652,7 @@ impl App {
         let archived_leads = all.iter().filter(|t| t.project == proj.id && t.parent.is_none() && t.archived).count();
         let leads = project_threads.into_iter().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).rev().collect();
         let sort = self.core.lock().settings.sidebar_sort;
-        let leads = arrange(leads, sort, |t| self.thread_unread(t));
+        let leads = arrange(leads, sort, |t| agent_counts(&t.id, all).1 > 0, |t| self.thread_unread(t));
         if leads.is_empty() {
             let empty_msg = if archived_leads > 0 && !filtering {
                 format!("No active threads · {archived_leads} in History")
@@ -864,7 +869,10 @@ impl App {
             }
             if ui.button(if t.pinned { "Unpin" } else { "Pin to top" }).clicked() {
                 self.pinned_at = Some((t.id.clone(), Instant::now()));
-                self.core.set_thread(&t.id, |t| t.pinned = !t.pinned);
+                let pinned = !t.pinned;
+                for id in pair_ids(t, all) {
+                    self.core.set_thread(&id, |t| t.pinned = pinned);
+                }
                 ui.close();
             }
             if ui.button(if unread { "Mark as read" } else { "Mark as unread" }).clicked() {
@@ -908,6 +916,10 @@ impl App {
 mod tests {
     use super::*;
 
+    fn all_of<'a>(a: &'a Thread, b: &'a Thread, c: &'a Thread) -> Vec<&'a Thread> {
+        vec![a, b, c]
+    }
+
     #[test]
     fn rows_sort_with_pinned_first_and_pairs_together() {
         let thread = |title: &str, last_active: i64| {
@@ -922,7 +934,7 @@ mod tests {
         assert!(!oldest.pinned && !oldest.muted && !oldest.unread);
         middle.status = Status::WaitingApproval;
         let titles = |list: Vec<&Thread>| list.iter().map(|t| t.title.clone()).collect::<String>();
-        let order = |all: &[&Thread], sort| titles(arrange(all.to_vec(), sort, |_| false));
+        let order = |all: &[&Thread], sort| titles(arrange(all.to_vec(), sort, |_| false, |_| false));
         let all = [&newest, &middle, &oldest];
         assert_eq!(order(&all, SidebarSort::Created), "bca");
         assert_eq!(order(&all, SidebarSort::Recent), "cab");
@@ -935,6 +947,10 @@ mod tests {
         let mut partner = oldest.clone();
         partner.pair = Some("x".into());
         assert_eq!(order(&[&newest, &middle, &partner], SidebarSort::Created), "abc");
+        let waiting = titles(arrange(all_of(&middle, &oldest, &newest), SidebarSort::Status, |t| t.title == "a", |_| false));
+        assert_eq!(waiting, "cab");
+        assert_eq!(pair_ids(&newest, &[newest.clone(), middle.clone(), partner.clone()]), ["b", "a"]);
+        assert_eq!(pair_ids(&middle, &[newest.clone(), middle.clone(), partner.clone()]), ["c"]);
     }
 
     #[test]

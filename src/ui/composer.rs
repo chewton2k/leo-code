@@ -97,6 +97,12 @@ pub(super) fn take_images(owner: Option<&str>) -> Vec<PathBuf> {
     owner.and_then(|owner| images().remove(owner)).unwrap_or_default()
 }
 
+/// leo's own commands run in the app and never reach the agent.
+pub(super) fn is_leo_command(draft: &str) -> bool {
+    let name = draft.trim_start().strip_prefix('/').and_then(|rest| rest.split_whitespace().next());
+    name.is_some_and(|name| crate::skills::LEO_COMMANDS.iter().any(|(command, _)| *command == name))
+}
+
 pub(super) fn has_images(owner: Option<&str>) -> bool {
     owner.is_some_and(|owner| images().get(owner).is_some_and(|draft| !draft.is_empty()))
 }
@@ -815,7 +821,8 @@ impl App {
             let label = if stopping { "Stopping…" } else { "Stop" };
             let stop = icon_button(ui, icon::STOP, label, false, !stopping).on_hover_text("Stop").on_disabled_hover_text(label);
             self.stop_prompt(t, &stop, !stopping && stop_shortcut);
-            let steer_first = steer_mid_turn && !has_images;
+            let command = is_leo_command(&self.draft);
+            let steer_first = steer_mid_turn && !has_images && !command;
             if steer_first {
                 let now = icon_button(ui, icon::LIGHTNING, "Send now", true, has_draft)
                     .on_hover_text("Send now: delivered after the agent's current step")
@@ -834,10 +841,10 @@ impl App {
                 if queue.clicked() {
                     self.send();
                 }
-                if has_draft && !has_images && icon_button(ui, icon::LIGHTNING, "Send now", false, true).on_hover_text("Send now: delivered after the agent's current step").clicked() {
+                if has_draft && !has_images && !command && icon_button(ui, icon::LIGHTNING, "Send now", false, true).on_hover_text("Send now: delivered after the agent's current step").clicked() {
                     self.steer();
                 }
-                hint = Some(("↵", "to queue"));
+                hint = Some(if command { (send_key, "to run") } else { ("↵", "to queue") });
             }
         } else if t.is_some_and(|t| !t.loaded) {
             hint = None;
@@ -1293,6 +1300,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_leos_own_commands_skip_the_agent() {
+        assert!(is_leo_command("  /leo:goal ship it"));
+        assert!(!is_leo_command("/review"));
+        assert!(!is_leo_command("run /leo:goal"));
+    }
 
     #[test]
     fn image_preview_scales_a_screenshot_and_handles_an_unreadable_file() {

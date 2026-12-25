@@ -617,7 +617,7 @@ impl App {
     /// Deliver the draft into the running turn now; the draft stays if that fails.
     fn steer(&mut self) {
         self.sync_draft();
-        if composer::has_images(self.draft_key()) || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        if composer::has_images(self.draft_key()) || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 || composer::is_leo_command(&self.draft) {
             self.send();
             return;
         }
@@ -838,7 +838,7 @@ impl App {
             .collect();
         let visible = sidebar::matching_threads(&scope, &st.projects, &query);
         let leads = scope.iter().copied().filter(|t| t.parent.is_none() && visible.contains(t.id.as_str())).collect();
-        let threads = sidebar::arrange(leads, st.settings.sidebar_sort, |t| self.thread_unread(t));
+        let threads = sidebar::arrange(leads, st.settings.sidebar_sort, |t| sidebar::agent_counts(&t.id, &st.threads).1 > 0, |t| self.thread_unread(t));
         let len = threads.len();
         if len == 0 {
             return;
@@ -1138,10 +1138,19 @@ impl eframe::App for App {
         self.hot.clear();
         self.preview.start_frame();
         let ctx = ui.ctx().clone();
+        // ⌘+, ⌘− and ⌘0 change egui's zoom directly, so keep the setting in step with them.
+        let keyed = ctx.zoom_factor();
+        if (keyed - self.zoom).abs() > 0.001 {
+            self.zoom = keyed;
+            self.core.update(|st| st.settings.ui_zoom = keyed);
+        }
+        if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            crate::mac::recheck_notifications();
+        }
         let (theme, background, reduce_motion, zoom) = {
             let st = self.core.lock();
             crate::theme::set_reading(&st.settings.transcript_font, st.settings.transcript_size, st.settings.chat_width);
-            (st.settings.theme.clone(), st.settings.background.clone(), st.settings.reduce_motion, st.settings.ui_zoom.clamp(0.85, 1.35))
+            (st.settings.theme.clone(), st.settings.background.clone(), st.settings.reduce_motion, st.settings.ui_zoom.clamp(0.5, 2.5))
         };
         if zoom != self.zoom {
             self.zoom = zoom;
@@ -1881,7 +1890,7 @@ mod tests {
         let mut app = App::new(Core::new(store, || {}), lock, Default::default());
         let project = app.core.open_project(&dir.0.to_string_lossy());
         let id = app.core.new_thread(&project, Provider::Codex, "default", None);
-        app.core.edit(&id, |t| t.status = Status::Stopping);
+        app.core.edit(&id, |t| t.status = Status::Running);
         app.open_thread(project, id.clone());
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
@@ -1893,30 +1902,48 @@ mod tests {
                 app.shortcuts(ui);
                 app.composer(ui, thread.as_ref(), false);
             });
-            let queue = app.core.lock().thread(&id).unwrap().queue.clone();
-            (app.draft.clone(), queue)
+        };
+        // With no Codex server a steer fails without spawning anything: it stays in the transcript and then queues.
+        let send = |app: &mut App, text: &str, modifiers: egui::Modifiers| {
+            let before = app.core.lock().thread(&id).unwrap().items.len();
+            app.draft = text.into();
+            press(app, Some(key(modifiers)));
+            let steered = app.core.lock().thread(&id).unwrap().items.len() > before;
+            let waited = Instant::now();
+            while !app.core.lock().thread(&id).unwrap().queue.iter().any(|queued| queued == text) {
+                assert!(waited.elapsed() < Duration::from_secs(5), "{text} was neither queued nor steered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(app.draft, "");
+            steered
         };
         app.sync_draft();
         press(&mut app, None);
-        app.draft = "first".into();
-        assert_eq!(press(&mut app, Some(key(egui::Modifiers::NONE))), (String::new(), vec!["first".to_string()]));
+        let (plain, command) = (egui::Modifiers::NONE, egui::Modifiers::COMMAND);
+        assert!(!send(&mut app, "queue, return", plain));
+        assert!(send(&mut app, "queue, command return", command));
 
-        app.core.update(|st| (st.settings.send_on_enter, st.settings.steer_mid_turn) = (true, true));
-        app.draft = "second".into();
-        assert_eq!(press(&mut app, Some(key(egui::Modifiers::COMMAND))).1, ["first", "second"]);
+        app.core.update(|st| st.settings.steer_mid_turn = true);
+        assert!(!send(&mut app, "steer, return", plain));
+        assert!(send(&mut app, "steer, command return", command));
+
+        app.core.update(|st| st.settings.send_on_enter = true);
+        assert!(send(&mut app, "enter sends and steers, return", plain));
+        assert!(!send(&mut app, "enter sends and steers, command return", command));
 
         app.core.update(|st| st.settings.steer_mid_turn = false);
-        app.draft = "third".into();
-        assert_eq!(press(&mut app, Some(key(egui::Modifiers::NONE))).1, ["first", "second", "third"]);
+        assert!(!send(&mut app, "enter sends and queues, return", plain));
+        assert!(send(&mut app, "enter sends and queues, command return", command));
 
-        app.draft = "fourth".into();
-        let (draft, queue) = press(&mut app, Some(key(egui::Modifiers::SHIFT)));
-        assert!(draft.contains('\n') && queue.len() == 3, "{draft:?} {queue:?}");
+        let queued = app.core.lock().thread(&id).unwrap().queue.len();
+        app.draft = "new line".into();
+        press(&mut app, Some(key(egui::Modifiers::SHIFT)));
+        assert!(app.draft.contains('\n') && app.core.lock().thread(&id).unwrap().queue.len() == queued, "{:?}", app.draft);
 
         app.draft = "composing".into();
-        let preedit = egui::Event::Ime(egui::ImeEvent::Preedit { text: "ni".into(), active_range_chars: None });
-        press(&mut app, Some(preedit));
-        assert_eq!(press(&mut app, Some(key(egui::Modifiers::NONE))).1.len(), 3);
+        press(&mut app, Some(egui::Event::Ime(egui::ImeEvent::Preedit { text: "ni".into(), active_range_chars: None })));
+        press(&mut app, Some(key(plain)));
+        assert_eq!(app.core.lock().thread(&id).unwrap().queue.len(), queued);
     }
 
     #[test]

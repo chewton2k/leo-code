@@ -1887,7 +1887,7 @@ impl App {
                         choice(ui, &mut sending.send_on_enter, &[(false, "⌘↵"), (true, "Enter")]);
                     });
                     let note = match (sending.steer_mid_turn, sending.send_on_enter) {
-                        (false, _) => "Messages wait in the queue until the current turn ends",
+                        (false, _) => "Messages wait in the queue until the turn ends; ⌘↵ sends one in now",
                         (true, true) => "Messages reach the agent after its current step; ⌘↵ queues instead",
                         (true, false) => "⌘↵ sends into the running turn; ↵ still queues",
                     };

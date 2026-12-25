@@ -2355,7 +2355,7 @@ impl Core {
         self.update(|st| {
             if let Some(t) = st.thread_mut(&id) {
                 (t.effort, t.cwd, t.handoff) = (effort, cwd, Some(wrap_handoff(provider, &carried)));
-                t.walled = walled;
+                (t.walled, t.last_active) = (walled, unix_now());
                 t.inherited = (!carried.is_empty()).then_some(carried);
                 setup(t);
             }
