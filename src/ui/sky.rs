@@ -13,6 +13,7 @@ pub(super) const SCENES: [(&str, &str); 6] = [
 pub(super) const STRENGTHS: [(&str, &str); 3] = [("subtle", "Subtle"), ("normal", "Normal"), ("bright", "Bright")];
 
 const CELL: f32 = 2.0;
+const SOLID_INK: f32 = 0.65;
 const SCALE: f64 = 1.5;
 const STEP: usize = 32;
 const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
@@ -225,7 +226,8 @@ pub(crate) fn render(scene: &str, [width, height]: [usize; 2]) -> ColorImage {
         _ => constellation(&mut canvas, w, h),
     }
     let pixels = canvas.alpha.iter().map(|&a| Color32::from_white_alpha(a)).collect();
-    ColorImage::new([width, height], pixels)
+    let image = ColorImage::new([width, height], pixels);
+    if matches!(scene, "bamboo" | "temple") { apply_strength(image, SOLID_INK) } else { image }
 }
 
 fn constellation(canvas: &mut Canvas, w: f64, h: f64) {
