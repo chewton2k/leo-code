@@ -632,7 +632,7 @@ function syncComposerLayout(animate) {
   composerBox.classList.toggle("is-pill", !expanded);
   if (expanded) {
     message.style.height = "auto";
-    message.style.height = Math.max(44, Math.min(message.scrollHeight, 168)) + "px";
+    message.style.height = Math.max(44, Math.min(message.scrollHeight, 174)) + "px";
   } else {
     message.style.height = "";
   }
@@ -2661,6 +2661,12 @@ function showThread(data) {
   if (atEnd) {
     content.scrollTop = content.scrollHeight;
     pinnedToBottom = true;
+    const question = isInitial && !locked && items.findLast((item) => item.waiting && item.questions && !item.locked);
+    const top = question ? built.get(question.id).node.offsetTop - 108 : Infinity;
+    if (top < content.scrollTop) {
+      content.scrollTop = top;
+      pinnedToBottom = false;
+    }
     setJumpVisible(false);
   } else if (arrivedNew) {
     hasUnseenReply = true;
