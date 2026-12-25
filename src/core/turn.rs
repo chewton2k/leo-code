@@ -53,8 +53,18 @@ impl Core {
             if retries.get(thread).is_some_and(|r| r.turn == turn) { retries.remove(thread) } else { None }
         };
         if let Some(r) = retried {
+            let backup = {
+                let st = self.lock();
+                st.thread(thread)
+                    .filter(|t| t.items.iter().any(|i| i.id == r.notice && i.detail == OVERLOAD_NOTE))
+                    .and_then(|t| t.overload.backup.as_ref())
+                    .map(|(model, _)| crate::state::model_label(&st, model))
+            };
             let outcome = match &end {
-                TurnEnd::Completed(_) => format!(". Recovered on retry {}", r.tries),
+                TurnEnd::Completed(_) => match backup {
+                    Some(model) => format!(". {model} answered on retry {}", r.tries),
+                    None => format!(". Recovered on retry {}", r.tries),
+                },
                 TurnEnd::Failed(_) | TurnEnd::SendFailed(_) => format!(". Gave up after {} retries", r.tries),
                 _ => ". Retry stopped".to_string(),
             };
@@ -205,7 +215,7 @@ impl Core {
             };
             let overload = Overload {
                 waiting: (busy && next.is_none()).then_some(if held.is_some() { OverloadWait::Both } else { OverloadWait::Model }),
-                backup: if busy { next.clone() } else { held },
+                backup: next.clone().or(held),
             };
             let t = st.thread_mut(thread).unwrap();
             // The failed attempt's steps and approvals are over; the retry starts its own.

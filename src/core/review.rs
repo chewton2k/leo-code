@@ -2,12 +2,17 @@ use super::*;
 use crate::git::FileChange;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
 pub(crate) const REVIEW_TITLE: &str = "Review the changes";
 const REVIEW_LIMIT: Duration = Duration::from_secs(600);
 const DIFF_CAP: usize = 150_000;
 const REPLY_CAP: u64 = 4_000_000;
 const FINDINGS: usize = 30;
+const HOME_SECRETS: [&str; 12] = [
+    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile", ".profile", ".env", ".envrc", ".claude.json",
+    ".claude/settings.json", ".codex/config.toml",
+];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
@@ -49,8 +54,9 @@ impl Core {
         let Some((cwd, walls, settings)) = started else { return };
         let (core, thread) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
-            let tokens = core.mcp.get().map(|m| m.dir().to_path_buf());
-            let outcome = command(by, &settings, &walls, tokens, prompt(&files))
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let hidden = off_limits(home.as_deref(), Path::new(&cwd), core.mcp.get().map(|m| m.dir()));
+            let outcome = command(by, &settings, &walls, &hidden, prompt(&files))
                 .and_then(|(program, args)| core.run_reviewer(program, &args, &cwd))
                 .and_then(|(out, err)| reply(by, &out, &err))
                 .and_then(|reply| findings(&reply, &files).ok_or_else(|| "it did not answer with a list of comments".into()));
@@ -67,7 +73,13 @@ impl Core {
             let Some(t) = st.thread_mut(thread) else { return };
             let Some(i) = t.item_mut(item) else { return };
             let mut kept = i.findings();
-            kept.retain(|f| finding.is_some_and(|dropped| dropped != (f.path.as_str(), f.line, f.note.as_str())));
+            match finding {
+                Some(dropped) => {
+                    let Some(at) = kept.iter().position(|f| dropped == (f.path.as_str(), f.line, f.note.as_str())) else { return };
+                    kept.remove(at);
+                }
+                None => kept.clear(),
+            }
             i.detail = serde_json::to_string(&kept).unwrap_or_default();
             self.save_thread(t);
         });
@@ -116,15 +128,24 @@ impl Core {
     }
 }
 
+fn off_limits(home: Option<&Path>, cwd: &Path, tokens: Option<&Path>) -> Vec<PathBuf> {
+    let secrets = home.into_iter().flat_map(|home| SECRETS.iter().chain(&HOME_SECRETS).map(|name| home.join(name)));
+    let mut hidden: Vec<PathBuf> = tokens.map(Path::to_path_buf).into_iter().chain(secrets).chain([cwd.join(".env")]).collect();
+    hidden.extend(hidden.clone().iter().filter_map(|path| path.canonicalize().ok()));
+    hidden.sort();
+    hidden.dedup();
+    hidden
+}
+
 /// The CLI and arguments of a reviewer that can read and do nothing else: no shell that can write,
 /// no network, and none of the user's hooks, MCP servers, connectors or command allow rules.
-fn command(by: Provider, settings: &Settings, walls: &[std::path::PathBuf], tokens: Option<std::path::PathBuf>, prompt: String) -> Result<(&'static str, Vec<String>), String> {
+fn command(by: Provider, settings: &Settings, walls: &[PathBuf], hidden: &[PathBuf], prompt: String) -> Result<(&'static str, Vec<String>), String> {
     let prefs = settings.prefs(by);
     let mut args: Vec<String> = Vec::new();
     let mut add = |words: &[&str]| args.extend(words.iter().map(|w| w.to_string()));
     let program = match by {
         Provider::Claude => {
-            let denied: Vec<String> = walls.iter().chain(tokens.iter()).flat_map(|dir| [format!("Read(/{})", dir.display()), format!("Read(/{}/**)", dir.display())]).collect();
+            let denied: Vec<String> = walls.iter().chain(hidden).flat_map(|dir| [format!("Read(/{})", dir.display()), format!("Read(/{}/**)", dir.display())]).collect();
             let rules = json!({"permissions": {"deny": denied}}).to_string();
             add(&["-p", "--output-format", "json", "--tools", "Read,Grep,Glob", "--strict-mcp-config", "--setting-sources", ""]);
             add(&["--no-session-persistence", "--permission-mode", "default", "--disable-slash-commands", "--settings", &rules]);
@@ -140,11 +161,14 @@ fn command(by: Provider, settings: &Settings, walls: &[std::path::PathBuf], toke
             if !walls.is_empty() {
                 return Err("it cannot be kept out of a captain job's walled folders".into());
             }
-            add(&["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-rules", "--ignore-user-config", "--sandbox", "read-only"]);
-            for feature in ["apps", "plugins", "hooks", "multi_agent", "browser_use", "computer_use", "image_generation"] {
+            add(&["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-rules", "--ignore-user-config"]);
+            for feature in ["apps", "plugins", "hooks", "multi_agent", "browser_use", "computer_use", "image_generation", "view_image", "shell_snapshot"] {
                 add(&["--disable", feature]);
             }
-            add(&["-c", "approval_policy=\"never\"", "-c", "web_search=\"disabled\""]);
+            add(&["-c", "approval_policy=\"never\"", "-c", "web_search=\"disabled\"", "-c", "agents.enabled=false", "-c", "shell_environment_policy.inherit=\"core\""]);
+            // `--sandbox read-only` would replace the profile, and it cannot deny a path.
+            let files: Vec<String> = hidden.iter().map(|path| format!("{}=\"none\"", Value::from(path.to_string_lossy()))).collect();
+            add(&["-c", "default_permissions=\"review\"", "-c", "permissions.review.extends=\":read-only\"", "-c", &format!("permissions.review.filesystem={{{}}}", files.join(","))]);
             if !prefs.model.is_empty() && prefs.model != "default" {
                 add(&["--model", &prefs.model]);
             }
@@ -208,7 +232,21 @@ fn findings(reply: &str, files: &[FileChange]) -> Option<Vec<Finding>> {
         line: usize,
         comment: String,
     }
-    let raw: Vec<Raw> = serde_json::from_str(reply.get(reply.find('[')?..=reply.rfind(']')?)?).ok()?;
+    let mut empty = None;
+    let raw = reply
+        .match_indices('[')
+        .filter(|(at, _)| !reply[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+        .filter_map(|(at, _)| serde_json::Deserializer::from_str(&reply[at..]).into_iter::<Vec<Raw>>().next()?.ok())
+        .find(|list| {
+            if list.is_empty() {
+                empty = Some(());
+            }
+            !list.is_empty()
+        });
+    let raw = match raw {
+        Some(raw) => raw,
+        None => empty.map(|()| Vec::new())?,
+    };
     let anchor = |file: &FileChange, idx: usize, note: String| {
         let (old, new) = file.nums[idx];
         let text = file.lines[idx].get(1..).unwrap_or("").trim().to_owned();
@@ -218,7 +256,8 @@ fn findings(reply: &str, files: &[FileChange]) -> Option<Vec<Finding>> {
     Some(
         raw.into_iter()
             .filter_map(|r| {
-                let named = r.file.trim_start_matches("./");
+                let named: String = r.file.trim_start_matches("./").chars().take(200).collect();
+                let named = named.as_str();
                 let note = truncate(r.comment.trim(), 600);
                 let near = files
                     .iter()
@@ -278,20 +317,43 @@ mod tests {
     #[test]
     fn a_reviewer_is_given_no_way_to_write_or_reach_out() {
         let settings = Settings::default();
-        let (_, claude) = command(Provider::Claude, &settings, &["/walled".into()], None, "p".into()).unwrap();
+        let cwd = Path::new("/work/app");
+        let hidden = off_limits(Some(Path::new("/home/me")), cwd, Some(Path::new("/data/mcp")));
+        let (_, claude) = command(Provider::Claude, &settings, &["/walled".into()], &hidden, "p".into()).unwrap();
         let after = |flag: &str| claude[claude.iter().position(|a| a == flag).unwrap() + 1].clone();
         assert_eq!(after("--tools"), "Read,Grep,Glob");
         assert_eq!((after("--setting-sources"), after("--permission-mode")), (String::new(), "default".into()));
-        assert!(after("--settings").contains("Read(//walled/**)"));
+        for denied in ["//walled", "//data/mcp", "//home/me/.ssh", "//home/me/.zshrc", "//work/app/.env"] {
+            assert!(after("--settings").contains(&format!("Read({denied}/**)")), "{denied}");
+        }
         assert!(claude.contains(&"--strict-mcp-config".into()));
 
-        let (_, codex) = command(Provider::Codex, &settings, &[], None, "p".into()).unwrap();
+        let (_, codex) = command(Provider::Codex, &settings, &[], &hidden, "p".into()).unwrap();
         let line = codex.join(" ");
-        for need in ["--sandbox read-only", "--ignore-rules", "--ignore-user-config", "--disable apps", "--disable hooks", "approval_policy=\"never\""] {
+        for need in ["--ignore-rules", "--ignore-user-config", "--disable apps", "--disable hooks", "--disable view_image", "approval_policy=\"never\"", "agents.enabled=false", "shell_environment_policy.inherit=\"core\"", "default_permissions=\"review\"", "permissions.review.extends=\":read-only\""] {
             assert!(line.contains(need), "{need}");
         }
-        assert!(command(Provider::Codex, &settings, &["/walled".into()], None, "p".into()).is_err());
-        assert!(command(Provider::Agy, &settings, &[], None, "p".into()).is_err());
+        for denied in ["/data/mcp", "/home/me/.ssh", "/home/me/.codex/auth.json", "/home/me/.zshrc", "/work/app/.env"] {
+            assert!(line.contains(&format!("\"{denied}\"=\"none\"")), "{denied}");
+        }
+        assert!(!line.contains("--sandbox"), "a sandbox mode would replace the profile and read the whole disk");
+        assert!(command(Provider::Codex, &settings, &["/walled".into()], &hidden, "p".into()).is_err());
+        assert!(command(Provider::Agy, &settings, &[], &hidden, "p".into()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_behind_a_link_is_refused_where_it_really_is() {
+        let dir = TestDir::new();
+        let (real, link) = (dir.0.join("real"), dir.0.join("link"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let hidden = off_limits(None, &dir.0, Some(&link));
+        let (_, claude) = command(Provider::Claude, &Settings::default(), &[], &hidden, "p".into()).unwrap();
+        let rules = claude.join(" ");
+        for denied in [link, real.canonicalize().unwrap()] {
+            assert!(rules.contains(&format!("Read(/{}/**)", denied.display())), "{}", denied.display());
+        }
     }
 
     #[test]
@@ -303,6 +365,11 @@ mod tests {
         assert_eq!((found[1].line, found[1].note.as_str()), (7, "src/other.ts:3 Unused."));
         assert_eq!(findings("[]", &files), Some(vec![]));
         assert_eq!(findings("Looks good to me", &files), None);
+        let chatty = "I read `items[0]` and [the upload path], see [1].\n[{\"file\":\"src/upload.ts\",\"line\":8,\"comment\":\"Uses a[0].\"}]\nNothing else [done].";
+        assert_eq!(findings(chatty, &files).unwrap()[0].note, "Uses a[0].");
+        assert_eq!(findings("`files: []` was checked: []", &files), Some(vec![]));
+        let endless = json!([{"file": "x".repeat(5000), "line": 1, "comment": "Unused."}]).to_string();
+        assert!(findings(&endless, &files).unwrap()[0].note.len() < 900);
 
         let ok = json!({"is_error": false, "result": "[]"}).to_string();
         assert_eq!(reply(Provider::Claude, &ok, ""), Ok("[]".into()));
@@ -319,10 +386,12 @@ mod tests {
         let item = Item::new(Kind::Review { by: Provider::Codex, state: Reviewed::Running }, REVIEW_TITLE);
         let card = item.id.clone();
         core.edit(&id, |t| t.items.push(item));
-        core.finish_review(&id, &card, Provider::Codex, Ok(findings("[{\"file\":\"src/upload.ts\",\"line\":8,\"comment\":\"a\"},{\"file\":\"src/upload.ts\",\"line\":7,\"comment\":\"b\"}]", &[change()]).unwrap()));
+        core.finish_review(&id, &card, Provider::Codex, Ok(findings("[{\"file\":\"src/upload.ts\",\"line\":8,\"comment\":\"a\"},{\"file\":\"src/upload.ts\",\"line\":8,\"comment\":\"a\"},{\"file\":\"src/upload.ts\",\"line\":7,\"comment\":\"b\"}]", &[change()]).unwrap()));
         let kept = || core.lock().thread(&id).unwrap().items.last().unwrap().findings().iter().map(|f| f.note.clone()).collect::<Vec<_>>();
         core.store.flush();
-        assert_eq!(core.store.read_items(&id).last().unwrap().kind, Kind::Review { by: Provider::Codex, state: Reviewed::Found(2) });
+        assert_eq!(core.store.read_items(&id).last().unwrap().kind, Kind::Review { by: Provider::Codex, state: Reviewed::Found(3) });
+        core.drop_findings(&id, &card, Some(("src/upload.ts", 8, "a")));
+        assert_eq!(kept(), ["a", "b"], "one of two identical comments stays");
         core.drop_findings(&id, &card, Some(("src/upload.ts", 8, "a")));
         assert_eq!(kept(), ["b"]);
         core.drop_findings(&id, &card, None);

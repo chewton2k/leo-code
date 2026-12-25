@@ -1402,6 +1402,11 @@ fn carve(wall: std::path::PathBuf, keep: &[std::path::PathBuf], walls: &mut Vec<
     }
 }
 
+pub(crate) const SECRETS: [&str; 15] = [
+    ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker/config.json", ".config/gcloud", ".config/gh", ".netrc", ".git-credentials",
+    ".npmrc", ".cargo/credentials.toml", ".codex/auth.json", ".claude/.credentials.json", "Library/Keychains",
+];
+
 fn git_common_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     let git = dir.ancestors().map(|a| a.join(".git")).find(|g| g.exists())?;
     if git.is_dir() {

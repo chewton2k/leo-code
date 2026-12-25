@@ -488,8 +488,7 @@ pub(crate) fn transient(why: &str, reset_in: Option<i64>) -> bool {
     let body = low.strip_prefix("usage limit reached: ").unwrap_or(&low);
     let word = |w: &str| body.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == w);
     let has = |keys: &[&str]| keys.iter().any(|k| body.contains(k));
-    let fatal = ["signed out", "sign in", "log in", "login", "authentication", "unauthorized", "api key", "invalid_request", "invalid request"];
-    if has(&fatal) || has(&["starts fresh", "no such file", "not installed"]) || ["400", "401", "403", "404"].into_iter().any(word) {
+    if fatal(body) {
         return false;
     }
     if usage_spent(body) {
@@ -500,6 +499,11 @@ pub(crate) fn transient(why: &str, reset_in: Option<i64>) -> bool {
         || ["500", "502", "503", "504", "529"].into_iter().any(word)
 }
 
+fn fatal(low: &str) -> bool {
+    let keys = ["signed out", "sign in", "log in", "login", "authentication", "unauthorized", "api key", "invalid_request", "invalid request", "starts fresh", "no such file", "not installed"];
+    keys.iter().any(|k| low.contains(k)) || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| ["400", "401", "403", "404"].contains(&x))
+}
+
 const OVERLOAD_WAIT: u64 = 30;
 const OVERLOAD_WAITS: usize = 10;
 pub(crate) const OVERLOAD_NOTE: &str = "overload:wait";
@@ -507,7 +511,7 @@ pub(crate) const BACKUP_NOTE: &str = "overload:backup";
 
 fn overloaded(why: &str) -> bool {
     let low = why.to_lowercase();
-    !usage_spent(&low) && (low.contains("overloaded") || low.contains("experiencing high load") || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "529"))
+    !usage_spent(&low) && !fatal(&low) && (low.contains("overloaded") || low.contains("experiencing high load") || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "529"))
 }
 
 fn end_retry_note(note: &mut Item, outcome: &str) {
@@ -5245,14 +5249,37 @@ pub(crate) mod tests {
         assert_eq!(running(), ("claude-sonnet-5-6".into(), "claude-opus-5-6".into(), None));
         assert_eq!(last_notice(&core, &id), "Opus 5.6 is overloaded. Sonnet 5.6 is answering this turn.");
 
-        assert_eq!(core.schedule_retry(&id, 1, why).map(|r| r.2), Some(Duration::from_secs(30)));
-        assert_eq!(running(), ("claude-opus-5-6".into(), "claude-opus-5-6".into(), Some(OverloadWait::Both)));
-        assert_eq!(last_notice(&core, &id), "Opus 5.6 and Sonnet 5.6 are both overloaded. Trying again in 30 s.");
+        let both = "Opus 5.6 and Sonnet 5.6 are both overloaded. Trying again in 30 s.";
+        for _ in 0..OVERLOAD_WAITS {
+            assert_eq!(core.schedule_retry(&id, 1, why).map(|r| r.2), Some(Duration::from_secs(30)));
+            assert_eq!(running(), ("claude-sonnet-5-6".into(), "claude-opus-5-6".into(), Some(OverloadWait::Both)));
+            assert_eq!(last_notice(&core, &id), both);
+        }
+        assert_eq!(core.schedule_retry(&id, 1, why), None);
 
-        core.schedule_retry(&id, 1, why).unwrap();
         core.end_turn(&id, 1, TurnEnd::Completed(None));
         assert_eq!(running(), ("claude-opus-5-6".into(), "claude-opus-5-6".into(), None));
+        assert_eq!(last_notice(&core, &id), "Opus 5.6 and Sonnet 5.6 are both overloaded. Sonnet 5.6 answered on retry 11");
+
+        core.edit(&id, |t| {
+            begin_turn(t, "again".into());
+        });
+        core.schedule_retry(&id, 2, why).unwrap();
+        core.end_turn(&id, 2, TurnEnd::Completed(None));
+        assert_eq!(running(), ("claude-opus-5-6".into(), "claude-opus-5-6".into(), None));
         assert_eq!(last_notice(&core, &id), "Opus 5.6 is overloaded. Sonnet 5.6 is answering this turn.");
+    }
+
+    #[test]
+    fn a_fatal_error_that_mentions_overload_is_not_waited_for() {
+        assert!(overloaded("API Error: Repeated 529 Overloaded errors"));
+        for why in [
+            "API Error: 400 invalid_request_error: the text \"overloaded\" is not allowed",
+            "401 Unauthorized after 529 Overloaded",
+            "You are signed out because the server was overloaded",
+        ] {
+            assert!(!overloaded(why), "{why}");
+        }
     }
 
     #[test]

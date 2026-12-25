@@ -2,6 +2,7 @@ use super::*;
 
 const DAY: i64 = 86_400;
 const DAY_SHARES: usize = 40;
+const OTHER_SHARE: &str = "other";
 /// A rise first seen this long after the previous reading cannot be pinned on a day, unless a thread ran.
 const STALE_AFTER: i64 = 6 * 3600;
 
@@ -79,12 +80,13 @@ fn record(week: &mut WeekUse, percent: f64, resets_at: Option<i64>, now: i64, th
         return false;
     }
     let today = day_start(now);
-    if week.days.last().is_none_or(|d| d.day != today) {
-        week.days.push(DayUse { day: today, shares: vec![] });
-    }
     let oldest = day_start(today - 6 * DAY + DAY / 2);
-    week.days.retain(|d| d.day >= oldest);
-    let Some(day) = week.days.last_mut() else { return false };
+    week.days.retain(|d| d.day >= oldest && d.day < today + 7 * DAY);
+    let at = week.days.binary_search_by_key(&today, |d| d.day).unwrap_or_else(|at| {
+        week.days.insert(at, DayUse { day: today, shares: vec![] });
+        at
+    });
+    let day = &mut week.days[at];
     let outside = [(String::new(), "Outside Leo Code".to_string())];
     let threads = if threads.is_empty() { &outside[..] } else { threads };
     for (id, title) in threads {
@@ -96,8 +98,16 @@ fn record(week: &mut WeekUse, percent: f64, resets_at: Option<i64>, now: i64, th
     }
     day.shares.sort_by(|a, b| b.percent.total_cmp(&a.percent));
     if day.shares.len() > DAY_SHARES {
-        let rest: f64 = day.shares.split_off(DAY_SHARES - 1).iter().map(|s| s.percent).sum();
-        day.shares.push(Share { thread: "other".into(), title: "Other threads".into(), percent: rest });
+        let mut rest = 0.0;
+        day.shares.retain(|s| {
+            let folded = s.thread == OTHER_SHARE;
+            if folded {
+                rest += s.percent;
+            }
+            !folded
+        });
+        rest += day.shares.split_off(DAY_SHARES - 1).iter().map(|s| s.percent).sum::<f64>();
+        day.shares.push(Share { thread: OTHER_SHARE.into(), title: "Other threads".into(), percent: rest });
     }
     true
 }
@@ -128,6 +138,26 @@ mod tests {
         let many: Vec<(String, String)> = (0..60).map(|n| (n.to_string(), n.to_string())).collect();
         assert!(record(&mut week, 71.0, Some(now + 10 * DAY), now + 8 * DAY + 120, &many));
         assert_eq!(week.days.last().unwrap().shares.len(), DAY_SHARES);
+    }
+
+    #[test]
+    fn folded_threads_keep_one_row_and_a_clock_set_back_keeps_one_entry_a_day() {
+        let now = day_start(1_800_000_000) + DAY / 2;
+        let reset = Some(now + 5 * DAY);
+        let threads = |from: usize| (from..from + 60).map(|n| (n.to_string(), n.to_string())).collect::<Vec<_>>();
+        let mut week = WeekUse::default();
+        record(&mut week, 0.0, reset, now, &[]);
+        record(&mut week, 30.0, reset, now, &threads(0));
+        record(&mut week, 40.0, reset, now, &threads(100));
+        let shares = &week.days[0].shares;
+        assert_eq!(shares.iter().filter(|s| s.thread == OTHER_SHARE).count(), 1);
+        assert_eq!(shares.len(), DAY_SHARES);
+        assert!((shares.iter().map(|s| s.percent).sum::<f64>() - 40.0).abs() < 1e-9);
+
+        for (percent, at) in [(41.0, now + DAY), (42.0, now), (43.0, now + DAY)] {
+            assert!(record(&mut week, percent, reset, at, &threads(0)));
+        }
+        assert_eq!(week.days.iter().map(|d| d.day).collect::<Vec<_>>(), [day_start(now), day_start(now + DAY)]);
     }
 
     #[test]
