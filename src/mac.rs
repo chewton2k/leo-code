@@ -313,6 +313,60 @@ mod imp {
     #[link(name = "UserNotifications", kind = "framework")]
     unsafe extern "C" {}
 
+    objc2::declare_class!(
+        struct NotificationClicks;
+
+        unsafe impl ClassType for NotificationClicks {
+            type Super = objc2_foundation::NSObject;
+            type Mutability = objc2::mutability::InteriorMutable;
+            const NAME: &'static str = "LeoNotificationClicks";
+        }
+
+        impl DeclaredClass for NotificationClicks {
+            type Ivars = Box<dyn Fn(String) + Send + Sync>;
+        }
+
+        unsafe impl NotificationClicks {
+            #[method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:)]
+            unsafe fn clicked(&self, _center: &objc2::runtime::AnyObject, response: &objc2::runtime::AnyObject, done: &block2::Block<dyn Fn()>) {
+                use objc2::rc::Retained;
+                use objc2::runtime::AnyObject;
+                use objc2::msg_send_id;
+                let id: Retained<NSString> = unsafe {
+                    let notification: Retained<AnyObject> = msg_send_id![response, notification];
+                    let request: Retained<AnyObject> = msg_send_id![&*notification, request];
+                    msg_send_id![&*request, identifier]
+                };
+                if let Some((thread, _)) = id.to_string().split_once('/') {
+                    (self.ivars())(thread.to_string());
+                }
+                done.call(());
+            }
+        }
+    );
+
+    fn notification_center() -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject};
+        use objc2::{class, msg_send_id};
+        unsafe {
+            let bundle: Retained<AnyObject> = msg_send_id![class!(NSBundle), mainBundle];
+            let bundled: Option<Retained<NSString>> = msg_send_id![&*bundle, bundleIdentifier];
+            bundled?;
+            Some(msg_send_id![AnyClass::get("UNUserNotificationCenter")?, currentNotificationCenter])
+        }
+    }
+
+    /// Install before the app finishes launching, or the click that launched Leo is lost.
+    pub fn watch_notification_clicks(on: impl Fn(String) + Send + Sync + 'static) {
+        let Some(center) = notification_center() else { return };
+        let clicks = NotificationClicks::alloc().set_ivars(Box::new(on));
+        let clicks: objc2::rc::Retained<NotificationClicks> = unsafe { objc2::msg_send_id![super(clicks), init] };
+        let _: () = unsafe { objc2::msg_send![&*center, setDelegate: &*clicks] };
+        // The center holds its delegate weakly.
+        std::mem::forget(clicks);
+    }
+
     static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -337,39 +391,27 @@ mod imp {
     }
 
     pub fn notifications_denied() -> bool {
-        use objc2::rc::Retained;
-        use objc2::runtime::{AnyClass, AnyObject};
-        use objc2::{class, msg_send_id};
-        unsafe {
-            let bundle: Retained<AnyObject> = msg_send_id![class!(NSBundle), mainBundle];
-            let bundled: Option<Retained<NSString>> = msg_send_id![&*bundle, bundleIdentifier];
-            if let (Some(_), Some(center)) = (bundled, AnyClass::get("UNUserNotificationCenter")) {
-                let center: Retained<AnyObject> = msg_send_id![center, currentNotificationCenter];
-                ask(&center);
-            }
+        if let Some(center) = notification_center() {
+            unsafe { ask(&center) };
         }
         DENIED.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// A notification posted by Leo Code itself, so clicking it opens Leo. False outside the app
+    /// A notification posted by Leo Code itself, so clicking it opens `thread`. False outside the app
     /// bundle (`cargo run`), and until the person has allowed notifications, so the caller falls back.
-    pub fn notify(title: &str, body: &str) -> bool {
+    pub fn notify(thread: Option<&str>, title: &str, body: &str) -> bool {
         use objc2::rc::Retained;
         use objc2::runtime::{AnyClass, AnyObject};
-        use objc2::{class, msg_send, msg_send_id};
+        use objc2::{msg_send, msg_send_id};
 
         unsafe {
-            let bundle: Retained<AnyObject> = msg_send_id![class!(NSBundle), mainBundle];
-            let bundled: Option<Retained<NSString>> = msg_send_id![&*bundle, bundleIdentifier];
-            let (Some(_), Some(center), Some(content), Some(request)) = (
-                bundled,
-                AnyClass::get("UNUserNotificationCenter"),
+            let (Some(center), Some(content), Some(request)) = (
+                notification_center(),
                 AnyClass::get("UNMutableNotificationContent"),
                 AnyClass::get("UNNotificationRequest"),
             ) else {
                 return false;
             };
-            let center: Retained<AnyObject> = msg_send_id![center, currentNotificationCenter];
             ask(&center);
             // The answer arrives asynchronously; until it says yes, the caller's fallback shows the notification.
             if !ALLOWED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -378,7 +420,10 @@ mod imp {
             let content: Retained<AnyObject> = msg_send_id![content, new];
             let _: () = msg_send![&*content, setTitle: &*NSString::from_str(title)];
             let _: () = msg_send![&*content, setBody: &*NSString::from_str(body)];
-            let id = NSString::from_str(&uuid::Uuid::new_v4().to_string());
+            let id = NSString::from_str(&match thread {
+                Some(thread) => format!("{thread}/{}", uuid::Uuid::new_v4()),
+                None => uuid::Uuid::new_v4().to_string(),
+            });
             let request: Retained<AnyObject> =
                 msg_send_id![request, requestWithIdentifier: &*id, content: &*content, trigger: std::ptr::null::<AnyObject>()];
             let none = std::ptr::null::<block2::Block<dyn Fn(*mut AnyObject)>>();
@@ -426,7 +471,8 @@ mod imp {
         None
     }
     pub fn set_badge(_: Option<&str>) {}
-    pub fn notify(_: &str, _: &str) -> bool {
+    pub fn watch_notification_clicks(_: impl Fn(String) + Send + Sync + 'static) {}
+    pub fn notify(_: Option<&str>, _: &str, _: &str) -> bool {
         false
     }
     pub fn notifications_denied() -> bool {

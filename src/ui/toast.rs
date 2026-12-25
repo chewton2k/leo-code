@@ -157,13 +157,7 @@ impl App {
 
         if let Some(index) = clicked {
             match self.toasts.remove(index).action {
-                Some((_, ToastAction::OpenThread(id))) => {
-                    let project = self.core.lock().thread(&id).map(|thread| thread.project.clone());
-                    if let Some(project) = project {
-                        self.open_thread(project, id);
-                        self.show_shortcuts = false;
-                    }
-                }
+                Some((_, ToastAction::OpenThread(id))) => self.reveal_thread(id),
                 Some((_, ToastAction::Restart(bundle))) => self.restart_into(ctx, bundle), Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),
                 Some((_, ToastAction::OpenProject(id))) => self.select_project(id),
                 Some((_, ToastAction::ShowImport)) => self.open_project(),
