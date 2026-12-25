@@ -8,6 +8,7 @@ use egui::{Button, Label};
 const CARD_GAP: f32 = 12.0;
 const WIDE: f32 = 680.0;
 const FORM_WIDTH: f32 = 520.0;
+const SCROLL_GUTTER: i8 = 12;
 const HOURS: [u32; 6] = [1, 2, 4, 6, 12, 24];
 const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -583,12 +584,13 @@ impl App {
             ui.multiply_opacity(grown);
             ui.set_width((screen.x - 96.0).min(FORM_WIDTH));
             ui.label(RichText::new(if form.id.is_some() { "Edit schedule" } else { "New schedule" }).font(medium(17.0)).color(p().text));
-            egui::ScrollArea::vertical().id_salt("schedule-fields").max_height((screen.y - 300.0).max(160.0)).show(ui, |ui| {
-                Frame::new().inner_margin(Margin { left: 2, right: 12, top: 0, bottom: 4 }).show(ui, |ui| {
+            // The scroll bar runs in the dialog's own margin, so the fields end where the note below them does.
+            Frame::new().outer_margin(Margin { right: -SCROLL_GUTTER, ..Default::default() }).show(ui, |ui| egui::ScrollArea::vertical().id_salt("schedule-fields").max_height((screen.y - 300.0).max(160.0)).show(ui, |ui| {
+                Frame::new().inner_margin(Margin { right: SCROLL_GUTTER, bottom: 4, ..Default::default() }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     save |= self.schedule_fields(ui, &mut form, &projects, &threads);
                 });
-            });
+            }));
             ui.add_space(12.0);
             policy_row(ui, autonomous);
             if let Some(error) = form.error {
