@@ -721,9 +721,11 @@ fn git_out(dir: &str, args: &[&str]) -> String {
     // No optional locks: a read-only digest must not take index.lock while a worker runs git itself.
     git.arg("--no-optional-locks")
         // A worker can write its worktree's git config; leo's own git must not run what it names.
-        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
-        .args(args)
-        .current_dir(dir);
+        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]);
+    if args[0] == "diff" && crate::git::personal_filters(&mut git, dir, None, GIT_TIMEOUT).is_err() {
+        return String::new();
+    }
+    git.args(args).current_dir(dir);
     crate::env::run_capped(&mut git, GIT_TIMEOUT, 1 << 16).map_or_else(|_| String::new(), |(_, out, _)| String::from_utf8_lossy(&out).into_owned())
 }
 
