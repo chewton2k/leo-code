@@ -83,8 +83,9 @@ fn accent_swatches(ui: &mut Ui, current: &str) -> Option<&'static str> {
     let light = crate::theme::is_light();
     let selected = crate::theme::accent_id(current);
     let mut picked = None;
-    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+    let width = crate::theme::ACCENTS.len() as f32 * 36.0 - 10.0;
+    ui.allocate_ui_with_layout(egui::vec2(width, 28.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
         for accent in &crate::theme::ACCENTS {
             let on = selected == accent.id;
             let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(26.0), Sense::click());
