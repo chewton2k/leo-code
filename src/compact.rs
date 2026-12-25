@@ -8,12 +8,16 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
+use std::time::Duration;
 
 const HOOK: &str = "--leo-hook";
 const RUN: &str = "--leo-compact";
 /// Successful output longer than this keeps only its first and last `KEEP` lines.
 const MAX_LINES: usize = 200;
 const KEEP: usize = 80;
+const MAX_COMPACT: u64 = 64 << 20;
+const RTK_TIMEOUT: Duration = Duration::from_secs(3);
+const RTK_MAX: usize = 4 << 20;
 
 /// Runs an internal mode named on the command line and returns its exit code; `None` starts the app.
 pub fn cli(args: &[OsString]) -> Option<i32> {
@@ -24,7 +28,7 @@ pub fn cli(args: &[OsString]) -> Option<i32> {
                 let input: Value = serde_json::from_reader(std::io::stdin().lock()).unwrap_or(Value::Null);
                 let reply = match provider {
                     Some("claude-output") => clean_claude_output(&input),
-                    Some("codex") => rewrite(&input, true, rtk_rewrite),
+                    Some("codex") => rewrite(&input, true, |command| rtk_rewrite("rtk", command)),
                     _ => rewrite(&input, false, |_| None),
                 };
                 if let Some(reply) = reply {
@@ -100,12 +104,12 @@ fn rewrite(input: &Value, codex: bool, rtk: impl FnOnce(&str) -> Option<String>)
     Some(json!({ "hookSpecificOutput": output }))
 }
 
-fn rtk_rewrite(original: &str) -> Option<String> {
-    let output = Command::new("rtk").args(["rewrite", "--", original]).output().ok()?;
-    if !matches!(output.status.code(), Some(0 | 3)) {
+fn rtk_rewrite(program: &str, original: &str) -> Option<String> {
+    let (status, stdout, _) = crate::env::run_capped(Command::new(program).args(["rewrite", "--", original]), RTK_TIMEOUT, RTK_MAX).ok()?;
+    if !matches!(status.code(), Some(0 | 3)) || stdout.len() == RTK_MAX {
         return None;
     }
-    let rewritten = std::str::from_utf8(&output.stdout).ok()?.trim_end();
+    let rewritten = std::str::from_utf8(&stdout).ok()?.trim_end();
     (rewritten.starts_with("rtk ") && !rewritten.contains(['\n', '\r']) && rewritten != original).then(|| rewritten.to_string())
 }
 
@@ -182,23 +186,31 @@ fn run(argv: &[OsString]) -> i32 {
         }
     };
     let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    if let Some(mut file) = capture {
-        // Stop at the current length: a background process may still be writing.
-        let len = file.metadata().map_or(u64::MAX, |m| m.len());
-        let mut raw = Vec::new();
-        let _ = file.rewind();
-        let _ = file.take(len).read_to_end(&mut raw);
-        let mut stdout = std::io::stdout().lock();
-        match std::str::from_utf8(&raw) {
-            Ok(text) if !text.contains('\0') => {
-                let _ = stdout.write_all(compact(text, code == 0).as_bytes());
-            }
-            _ => {
-                let _ = stdout.write_all(&raw);
-            }
-        }
+    if let Some(file) = capture {
+        print_capture(file, code == 0, &mut std::io::stdout().lock());
     }
     code
+}
+
+fn print_capture(mut file: File, success: bool, out: &mut impl Write) {
+    // Stop at the current length: a background process may still be writing.
+    let len = file.metadata().map_or(u64::MAX, |m| m.len());
+    let _ = file.rewind();
+    let mut file = file.take(len);
+    if len > MAX_COMPACT {
+        let _ = std::io::copy(&mut file, out);
+        return;
+    }
+    let mut raw = Vec::new();
+    let _ = file.read_to_end(&mut raw);
+    match std::str::from_utf8(&raw) {
+        Ok(text) if !text.contains('\0') => {
+            let _ = out.write_all(compact(text, success).as_bytes());
+        }
+        _ => {
+            let _ = out.write_all(&raw);
+        }
+    }
 }
 
 /// Shorten command output. A failing command keeps every distinct line.
@@ -344,6 +356,60 @@ mod tests {
         let mut dangerous = input;
         dangerous["tool_input"]["command"] = json!("cargo publish");
         assert!(rewrite(&dangerous, true, |_| panic!("RTK must not run for a blocked command")).is_none());
+    }
+
+    #[test]
+    fn huge_output_is_copied_in_pieces_instead_of_loaded() {
+        struct Seen {
+            total: u64,
+            largest: usize,
+        }
+        impl Write for Seen {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.total += bytes.len() as u64;
+                self.largest = self.largest.max(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let huge = (64 << 20) + 1;
+        let (file, ..) = scratch().unwrap();
+        file.set_len(huge).unwrap();
+        let mut seen = Seen { total: 0, largest: 0 };
+        print_capture(file, true, &mut seen);
+        assert_eq!(seen.total, huge);
+        assert!(seen.largest <= 1 << 20, "{} bytes were held at once", seen.largest);
+
+        let (file, mut writer, _) = scratch().unwrap();
+        writer.write_all(numbered(500).as_bytes()).unwrap();
+        let mut small = Vec::new();
+        print_capture(file, true, &mut small);
+        assert!(String::from_utf8(small).unwrap().contains("[... 340 lines omitted ...]"));
+    }
+
+    #[test]
+    fn a_hung_rtk_falls_back_instead_of_holding_the_command() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Script(std::path::PathBuf);
+        impl Drop for Script {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let script = |body: &str| {
+            let script = Script(std::env::temp_dir().join(format!("leo-rtk-{}", uuid::Uuid::new_v4())));
+            std::fs::write(&script.0, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&script.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        };
+        let working = script("echo rtk git status");
+        assert_eq!(rtk_rewrite(working.0.to_str().unwrap(), "git status").as_deref(), Some("rtk git status"));
+        let hung = script("exec sleep 12");
+        let started = std::time::Instant::now();
+        assert_eq!(rtk_rewrite(hung.0.to_str().unwrap(), "git status"), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(9), "{:?}", started.elapsed());
     }
 
     #[test]

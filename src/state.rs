@@ -81,7 +81,10 @@ pub fn model_label(st: &State, id: &str) -> String {
 pub fn effort_label(effort: &str) -> String {
     match effort {
         "xhigh" => "XHigh".into(),
-        e => e[..1].to_uppercase() + &e[1..],
+        e => {
+            let mut rest = e.chars();
+            rest.next().into_iter().flat_map(char::to_uppercase).collect::<String>() + rest.as_str()
+        }
     }
 }
 
@@ -438,6 +441,8 @@ pub struct Thread {
     pub cwd: Option<String>,
     #[serde(default)]
     pub worktree_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base: Option<String>,
     /// Delegation tier this worker was started at, if any.
     #[serde(default)]
     pub tier: Option<String>,
@@ -715,6 +720,7 @@ impl Thread {
             effort: self.effort.clone(),
             cwd: self.cwd.clone(),
             worktree_pending: self.worktree_pending,
+            worktree_base: self.worktree_base.clone(),
             tier: self.tier.clone(),
             status: self.status,
             session: self.session.clone(),
@@ -766,6 +772,7 @@ pub const WEEKDAYS: u8 = 0b011_1110;
 pub enum Cadence {
     At { days: u8, hour: u8, min: u8 },
     Hours(u32),
+    Once { at: i64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -794,6 +801,20 @@ pub struct Schedule {
     pub missed_at: Option<i64>,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub worktree: bool,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub only_if: Option<String>,
+    #[serde(default)]
+    pub checking: Option<i64>,
+}
+
+impl Schedule {
+    pub fn spent(&self) -> bool {
+        matches!(self.cadence, Cadence::Once { at } if self.last_slot == Some(at))
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1398,6 +1419,13 @@ pub fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn effort_labels_accept_any_saved_text() {
+        for (effort, label) in [("high", "High"), ("xhigh", "XHigh"), ("", ""), ("élevé", "Élevé")] {
+            assert_eq!(super::effort_label(effort), label);
+        }
+    }
+
+    #[test]
     fn a_finished_sub_agent_takes_its_running_children_with_it() {
         use super::{Helper, HelperStatus};
         let mut t: super::Thread = serde_json::from_value(serde_json::json!({"id": "t", "project": "p", "title": "t", "provider": "claude", "model": "default", "status": "Idle"})).unwrap();
@@ -1560,6 +1588,7 @@ mod tests {
             effort: None,
             cwd: None,
             worktree_pending: false,
+            worktree_base: None,
             tier: None,
             status,
             session: None,
@@ -1681,6 +1710,7 @@ mod tests {
                 effort: None,
                 cwd: None,
                 worktree_pending: false,
+                worktree_base: None,
                 tier: None,
                 status: Status::Idle,
                 session: None,
