@@ -144,6 +144,9 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if let Some(s) = &t.session {
         a.extend(["--resume".into(), s.clone()]);
     }
+    if t.on_borrowed_session() {
+        a.push("--fork-session".into());
+    }
     if let Some(path) = mcp_config {
         a.extend(["--mcp-config".into(), path.to_string_lossy().into_owned()]);
     }
@@ -555,6 +558,12 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             }
             _ if !active => continue,
             Ev::Session(s) => {
+                if core.lock().thread(id).is_some_and(|t| t.on_borrowed_session() && t.imported.as_ref() == Some(&s)) {
+                    core.claude.lock().unwrap().remove(id);
+                    kill_group(proc.pid);
+                    core.end_turn(id, turn, TurnEnd::Failed("Claude did not copy the terminal chat, so this turn was stopped".into()));
+                    return;
+                }
                 if core.edit_turn(id, turn, |t| {
                     if t.session.as_ref() != Some(&s) {
                         *proc.background.lock().unwrap() = BackgroundTasks::default();
@@ -1583,9 +1592,11 @@ mod tests {
             effort: Some("medium".into()),
             cwd: None,
             worktree_pending: false,
+            worktree_base: None,
             tier: None,
             status: Status::Idle,
             session: Some("s".into()),
+            imported: None,
             depth: 1,
             final_text: None,
             last_turn_stopped: false,
@@ -1631,6 +1642,9 @@ mod tests {
         let a = args(&worker(), &Settings::default(), None, None, &[], true);
         assert!(!a.contains(&"--mcp-config".to_string()));
         assert!(a.windows(2).any(|w| w == ["--resume", "s"]));
+        assert!(!a.contains(&"--fork-session".to_string()));
+        let borrowed = Thread { imported: Some("s".into()), ..worker() };
+        assert!(args(&borrowed, &Settings::default(), None, None, &[], true).contains(&"--fork-session".to_string()));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
         assert!(a.windows(2).any(|w| w == ["--effort", "medium"]));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
@@ -2032,5 +2046,16 @@ mod tests {
         assert_eq!(events(&tool("TaskUpdate", json!({"taskId": "2", "status": "completed"}))), vec![Ev::PlanSet("2".into(), StepStatus::Done)]);
         assert!(matches!(&events(&tool("TaskUpdate", json!({"taskId": "2", "status": "deleted"})))[..], [Ev::ToolUse { .. }]));
         assert!(matches!(&events(&tool("Bash", json!({"command": "ls"})))[..], [Ev::ToolUse { name, .. }] if name == "Bash"));
+    }
+
+    #[test]
+    fn a_fork_that_names_the_terminal_chat_itself_stops_the_turn() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (proc, _reader) = live_proc(&core, &id, true);
+        core.edit(&id, |t| (t.session, t.imported) = (Some("original".into()), Some("original".into())));
+        handle(&core, &id, &proc, &json!({"type": "system", "subtype": "init", "session_id": "original"}));
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Failed);
+        assert!(core.claude.lock().unwrap().get(&id).is_none());
     }
 }

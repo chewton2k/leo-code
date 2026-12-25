@@ -146,7 +146,6 @@ pub struct App {
     effort: String,
     show_agents: bool,
     history: bool,
-    schedules: bool,
     schedules_page_state: schedules::Page,
     show_settings: bool,
     settings_tab: usize,
@@ -382,7 +381,6 @@ impl App {
             default_seen: (settings.model.clone(), settings.effort.clone()),
             show_agents: false,
             history: false,
-            schedules: false,
             schedules_page_state: Default::default(),
             show_settings: false,
             settings_tab: 0,
@@ -708,6 +706,7 @@ impl App {
     }
 
     fn clear_draft(&mut self) {
+        self.preview.stop_pointing();
         self.draft.clear();
         self.pastes.clear();
     }
@@ -1383,7 +1382,7 @@ impl eframe::App for App {
         self.sidebar(ui);
         self.hold_view(&ctx);
         self.sync_draft();
-        let bare = (self.show_agents && (self.history || self.schedules)) || self.compare.is_some() || self.captain_form.is_some();
+        let bare = (self.show_agents && self.history) || self.compare.is_some() || self.captain_form.is_some();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let sidebar_shown = ctx.animate_bool_responsive(egui::Id::new("sidebar").with("animation"), !self.sidebar_hidden);
         if bare && sidebar_shown < 1.0 && !full && cfg!(target_os = "macos") {
@@ -1517,9 +1516,6 @@ impl eframe::App for App {
                 eprintln!("leo: first frame {:.1} ms after launch", (now.saturating_sub(t0)) as f64 / 1e6);
             }
         }
-        if self.shot.is_some() && ctx.cumulative_frame_nr() % 5 == 0 {
-            eprintln!("DBG pass frame={} discard={}", ctx.cumulative_frame_nr(), ctx.will_discard());
-        }
         self.ui_passes = self.ui_passes.saturating_add(1);
         self.diag.record_ui(started.elapsed());
         self.screenshot(&ctx);
@@ -1592,7 +1588,6 @@ impl App {
             }));
         } else if self.ui_passes >= 3 && ctx.cumulative_frame_nr() >= 30 && self.shot_sent.is_none_or(|at| ctx.cumulative_frame_nr() > at + 60) {
             // A request made in a discarded pass can be lost, so ask again after a second of frames.
-            eprintln!("DBG shot send frame={} discard={}", ctx.cumulative_frame_nr(), ctx.will_discard());
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             self.shot_sent = Some(ctx.cumulative_frame_nr());
             ctx.request_repaint();
