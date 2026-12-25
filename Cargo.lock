@@ -1780,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "leo-code"
-version = "0.1.63"
+version = "0.1.64"
 dependencies = [
  "block2 0.5.1",
  "ed25519-compact",
