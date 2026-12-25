@@ -749,7 +749,7 @@ impl App {
                 if button.clicked() {
                     pair = Some(false);
                 }
-                if https.is_some() && ui.add_enabled(ready, egui::Button::new("Pair without HTTPS")).on_hover_text("Plain http:// link, for when the https:// one will not open. No notifications with the page closed").clicked() {
+                if https.is_some() && ui.add_enabled(ready, egui::Button::new("Pair without HTTPS")).on_hover_text("Plain http:// link, for when the https:// one will not open. No notifications with the page closed. Signs out every phone paired so far").clicked() {
                     pair = Some(true);
                 }
                 if let Some(url) = &sign_in
