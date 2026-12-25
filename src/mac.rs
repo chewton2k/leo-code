@@ -225,6 +225,8 @@ mod imp {
         view: objc2::rc::Retained<objc2_web_kit::WKWebView>,
         _guard: objc2::rc::Retained<PreviewGuard>,
         shown: bool,
+        // WebKit frees a named world nothing holds, and the script's picks and listeners go with it.
+        world: objc2::rc::Retained<objc2_web_kit::WKContentWorld>,
     }
 
     impl WebView {
@@ -258,7 +260,8 @@ mod imp {
             unsafe { view.setNavigationDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*guard))) };
             view.setHidden(true);
             unsafe { content.addSubview(&view) };
-            Some(Self { view, _guard: guard, shown: false })
+            let world = unsafe { objc2_web_kit::WKContentWorld::worldWithName(&NSString::from_str("leo-point")) };
+            Some(Self { view, _guard: guard, shown: false, world })
         }
 
         pub fn focused(&self) -> bool {
@@ -319,8 +322,7 @@ mod imp {
                 }
             });
             unsafe {
-                let world = objc2_web_kit::WKContentWorld::worldWithName(&NSString::from_str("leo-point"));
-                self.view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(&NSString::from_str(script), None, &world, Some(&done));
+                self.view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(&NSString::from_str(script), None, &self.world, Some(&done));
             }
         }
     }
