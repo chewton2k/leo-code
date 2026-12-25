@@ -2724,7 +2724,14 @@ mod tests {
         let root = dir.0.to_str().unwrap();
         let open_app = || {
             let store = crate::store::Store::open(dir.0.join("data"));
-            let lock = store.lock().unwrap();
+            let lock = (0..500)
+                .find_map(|_| {
+                    store.lock().ok().or_else(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        None
+                    })
+                })
+                .expect("the previous app kept the data folder locked");
             let mut app = App::new(Core::new(store, || {}), lock, Default::default());
             app.project = Some(app.core.open_project(root));
             app
