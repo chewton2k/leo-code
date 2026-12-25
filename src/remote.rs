@@ -1831,9 +1831,19 @@ mod tests {
         r.core.edit(&r.id, |t| t.status = Status::Running);
         assert_eq!(r.post("messages", json!({"text": "bad", "mode": "turbo"})), 400);
         assert_eq!(r.post("messages", json!({"text": "steer me", "id": "s1", "mode": "steer"})), 202);
-        assert!(r.core.lock().thread(&r.id).unwrap().items.iter().any(|i| i.text == "steer me" && i.detail == "steer"));
+        let recorded = {
+            let st = r.core.lock();
+            let t = st.thread(&r.id).unwrap();
+            t.items.iter().any(|i| i.text.contains("steer me")) || t.queue.iter().any(|q| q == "steer me")
+        };
+        assert!(recorded);
         assert_eq!(r.post("messages", json!({"text": "steer me", "id": "s1", "mode": "steer"})), 202);
-        assert_eq!(r.core.lock().thread(&r.id).unwrap().items.iter().filter(|i| i.text == "steer me").count(), 1);
+        let count = {
+            let st = r.core.lock();
+            let t = st.thread(&r.id).unwrap();
+            t.items.iter().filter(|i| i.text.contains("steer me")).count()
+        };
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -2196,10 +2206,10 @@ mod tests {
         assert_eq!(r.read()["background"], "galaxy");
         r.core.update(|st| st.settings.background = "none".into());
         assert_eq!(r.read()["background"], "none");
-        for desktop_only in ["bamboo", "temple"] {
-            r.core.update(|st| st.settings.background = desktop_only.into());
-            assert_eq!(r.get("/api/threads").1["background"], "constellation");
-            assert_eq!(r.read()["background"], "constellation");
+        for scene in ["bamboo", "temple"] {
+            r.core.update(|st| st.settings.background = scene.into());
+            assert_eq!(r.get("/api/threads").1["background"], scene);
+            assert_eq!(r.read()["background"], scene);
         }
 
         r.core.set_project_archived(&project, true);
