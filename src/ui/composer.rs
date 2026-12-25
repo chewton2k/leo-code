@@ -896,7 +896,7 @@ impl App {
     fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         if let Some(t) = t {
             let mut choice = shown_choice(t);
-            ui.add_enabled_ui(!t.busy(), |ui| self.pick_for(ui, &mut choice)).response.on_disabled_hover_text("Change the model after this turn");
+            ui.add_enabled_ui(!t.busy(), |ui| self.pick_for(ui, &mut choice, true)).response.on_disabled_hover_text("Change the model after this turn");
             self.apply_choice(t, &choice);
             if ui.available_width() >= 48.0 && let Some(branch) = t.cwd.as_deref().and_then(|c| c.split("/.leo/worktrees/").nth(1)) {
                 ui.label(ico(icon::GIT_BRANCH).color(p().faint)).on_hover_text("This thread works in its own git worktree");
@@ -925,14 +925,14 @@ impl App {
     }
 
     /// The picker edits the draft's choice, so it borrows those fields and gives them back.
-    pub(super) fn pick_for(&mut self, ui: &mut Ui, choice: &mut Choice) {
+    pub(super) fn pick_for(&mut self, ui: &mut Ui, choice: &mut Choice, approvals: bool) {
         let swap = |app: &mut Self, choice: &mut Choice| {
             std::mem::swap(&mut app.provider, &mut choice.0);
             std::mem::swap(&mut app.model, &mut choice.1);
             std::mem::swap(&mut app.effort, &mut choice.2);
         };
         swap(self, choice);
-        self.model_picker(ui);
+        self.model_menu(ui, approvals);
         swap(self, choice);
     }
 

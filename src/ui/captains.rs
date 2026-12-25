@@ -151,7 +151,7 @@ impl App {
                     self.hot.insert("captain-name", name.rect);
                 });
                 field(ui, "Model, for this captain and its jobs", |ui| {
-                    ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut form.choice)).response.on_disabled_hover_text("Change the model after this turn");
+                    ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut form.choice, true)).response.on_disabled_hover_text("Change the model after this turn");
                 });
                 field(ui, "Character", |ui| {
                     ui.horizontal_wrapped(|ui| {

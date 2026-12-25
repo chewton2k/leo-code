@@ -354,7 +354,7 @@ impl App {
                         (b + 1, w + usize::from(t.status == Status::WaitingApproval))
                     })
                 };
-                let on_agents = self.show_agents && !self.history;
+                let on_agents = self.show_agents && !self.history && !self.schedules;
                 let agents = row(ui, "Agents", on_agents, 0.0, |ui| {
                     ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(if live_agents > 0 { p().agent } else { p().faint })));
                     ui.label(RichText::new("Agents").color(if on_agents { p().text } else { p().muted }));
@@ -377,6 +377,23 @@ impl App {
                 self.hot.insert("history", history.rect);
                 if history.clicked() {
                     self.toggle_overview(true);
+                }
+                let (approvals, missed) = schedules::attention(&self.core.lock());
+                let on_schedules = self.show_agents && self.schedules;
+                let scheduled = row(ui, "Schedules", on_schedules, 0.0, |ui| {
+                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::CALENDAR_BLANK).color(p().faint)));
+                    ui.label(RichText::new("Schedules").color(if on_schedules { p().text } else { p().muted }));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if approvals > 0 {
+                            ui.label(RichText::new(format!("{approvals}!")).font(medium(11.5)).color(p().agent));
+                        } else if missed > 0 {
+                            ui.label(RichText::new(missed.to_string()).font(medium(11.5)).color(p().warn));
+                        }
+                    });
+                });
+                self.hot.insert("schedules", scheduled.rect);
+                if scheduled.clicked() {
+                    self.toggle_schedules();
                 }
                 ui.add_space(4.0);
                 let filter_id = egui::Id::new(FILTER);
