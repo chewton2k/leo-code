@@ -1093,7 +1093,7 @@ impl App {
                             let color = match st {
                                 'A' | '?' => p().good,
                                 'D' => p().bad,
-                                _ => p().accent,
+                                _ => p().text,
                             };
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(RichText::new(st.to_string()).font(mono(11.0)).color(color));

@@ -515,7 +515,7 @@ fn span(free: egui::Rangef, covered: f32, max: f32) -> (f32, f32) {
 
 /// A 4px meter: hairline track, muted fill, the bad colour from 90%.
 pub(super) fn usage_bar(ui: &Ui, rect: egui::Rect, percent: f64) {
-    meter(ui, rect, percent, usage_color(percent, p().meter()));
+    meter(ui, rect, percent, usage_color(percent, p().muted));
 }
 
 pub(super) fn usage_color(percent: f64, normal: Color32) -> Color32 {
@@ -534,7 +534,7 @@ pub(super) fn area_menu(ui: &mut Ui, id: egui::Id, area: egui::Rect, contents: i
 pub(super) const LOW_PLAN_PERCENT: f64 = 10.0;
 
 pub(super) fn plan_bar(ui: &Ui, rect: egui::Rect, remaining: f64) {
-    meter(ui, rect, remaining, if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().meter() });
+    meter(ui, rect, remaining, if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().muted });
 }
 
 fn meter(ui: &Ui, rect: egui::Rect, percent: f64, color: Color32) {

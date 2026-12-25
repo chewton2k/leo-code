@@ -139,7 +139,7 @@ pub const ACCENTS: [Accent; 6] = [
     Accent {
         id: "blue",
         label: "Blue",
-        dark: Color32::from_rgb(0x79, 0xc0, 0xff),
+        dark: Color32::from_rgb(0x93, 0xa8, 0xff),
         on_dark: Color32::from_rgb(0x08, 0x13, 0x1f),
         light: Color32::from_rgb(0x1d, 0x5f, 0xa8),
         on_light: Color32::from_rgb(0xfa, 0xf9, 0xf6),
@@ -311,8 +311,8 @@ impl Palette {
         if self.dark { self.soft() } else { self.raised }
     }
 
-    pub fn meter(&self) -> Color32 {
-        if ACCENT.load(Ordering::Relaxed) == 0 { self.muted } else { self.accent }
+    pub fn keyword(&self) -> Color32 {
+        if self.dark { ACCENTS[0].dark } else { ACCENTS[0].light }
     }
 
     /// Ink at a low alpha, for pressed and selected fills.

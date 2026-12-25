@@ -2062,6 +2062,7 @@ mod tests {
             effort: None,
             cwd: None,
             worktree_pending: false,
+            worktree_base: None,
             tier: None,
             status: Status::Idle,
             session: None,
