@@ -685,7 +685,7 @@ impl App {
         };
         ui.add(Label::new(RichText::new(preview).size(12.0).color(p().faint)).wrap());
         field(ui, "Model and effort");
-        ui.horizontal(|ui| self.pick_for(ui, &mut form.choice));
+        ui.horizontal(|ui| self.pick_for(ui, &mut form.choice, false));
         field(ui, "Send to");
         choice(ui, &mut form.same_thread, &[(false, "New thread"), (true, "Same thread")]);
         if form.same_thread {
