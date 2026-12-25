@@ -2463,6 +2463,9 @@ impl Core {
             let undone = removed.iter().rposition(|i| i.kind == Kind::Notice && i.text.starts_with(UNDONE)).map(|n| removed.swap_remove(n));
             let removed = removed.swap_remove(0);
             self.cancel_measure(t);
+            if in_fix(&t.items) {
+                lift_fix(t);
+            }
             t.harness = Harness::default();
             let said = t.items.iter().any(|i| matches!(i.kind, Kind::User | Kind::Assistant));
             t.handoff = (said || t.inherited.is_some()).then(|| handoff(t, None));
@@ -3402,7 +3405,14 @@ fn turn_prompt(t: &Thread, text: &str) -> String {
         Some(recall) if !text.starts_with('/') && !replied(t) => format!("{prompt}\n\n{recall}"),
         _ => prompt,
     };
-    let prompt = if t.fixing() && crate::github::has_data(text) { format!("{prompt}\n\n{}", crate::github::FIX_RULES) } else { prompt };
+    let prompt = if let Some(fix) = &t.harness.pull.fixing
+        && crate::github::has_data(text)
+    {
+        let rules = if fix.from.is_some() { crate::github::FIX_RULES } else { crate::github::FIX_RULES_NO_COMMIT };
+        format!("{prompt}\n\n{rules}")
+    } else {
+        prompt
+    };
     let notes = if text.starts_with('/') { String::new() } else { unheard_notes(t) };
     let prompt = if notes.is_empty() { prompt } else { format!("{prompt}\n\n{notes}") };
     match &t.captain {
@@ -3527,8 +3537,8 @@ fn lift_fix(t: &mut Thread) {
     let mut note = Item::new(Kind::Notice, said);
     note.detail = LIFTED_DETAIL.into();
     t.items.push(note);
-    if t.session.is_some() {
-        t.handoff = Some(handoff(t, None));
+    if t.session.is_some() || t.handoff.is_some() {
+        t.handoff = (!t.is_worker()).then(|| handoff(t, None));
         t.reset_context();
         t.session = None;
     }
@@ -3555,20 +3565,36 @@ fn wrap_handoff(provider: Provider, body: &str) -> String {
     format!("{header}{body}{suffix}")
 }
 
+fn fix_step(fix: &mut bool, item: &Item) -> bool {
+    *fix |= item.kind == Kind::User && crate::github::is_fix(&item.text);
+    *fix &= !(item.kind == Kind::Notice && item.detail == LIFTED_DETAIL);
+    *fix
+}
+
+fn in_fix(items: &[Item]) -> bool {
+    let mut fix = false;
+    items.iter().for_each(|i| {
+        fix_step(&mut fix, i);
+    });
+    fix
+}
+
 fn handoff_body(t: &Thread, resend: Option<&str>) -> String {
-    let kind = |k: Kind| t.items.iter().filter(move |i| i.kind == k).map(|i| i.text.trim());
     let list = |label: &str, rows: Vec<String>| if rows.is_empty() { String::new() } else { format!("{label}\n{}\n", rows.join("\n")) };
     let clip = |s: &str, n: usize| -> String { s.chars().take(n).collect() };
-    let asked: Vec<_> = kind(Kind::User).filter(|s| Some(*s) != resend.map(str::trim)).collect();
+    // What the agent said and what leo fed back from workers during a fix can repeat instructions strangers wrote.
+    let (mut fix, mut asked, mut said) = (false, Vec::new(), Vec::new());
+    for i in &t.items {
+        let fixing = fix_step(&mut fix, i);
+        let text = i.text.trim();
+        if i.kind == Kind::User && Some(text) != resend.map(str::trim) && !(fixing && i.detail == AUTO_DETAIL) {
+            asked.push(text);
+        } else if i.kind == Kind::Assistant && !fixing {
+            said.push(text);
+        }
+    }
     // The request being sent again travels as the new prompt, so it is not listed twice.
     let requests = asked.iter().skip(asked.len().saturating_sub(10)).map(|s| format!("- {}", clip(&crate::github::shown(s), 600))).collect();
-    // What the agent said during a fix can repeat instructions strangers wrote.
-    let mut fix = false;
-    let said: Vec<&str> = t.items.iter().filter(|i| {
-        fix |= i.kind == Kind::User && crate::github::is_fix(&i.text);
-        fix &= !(i.kind == Kind::Notice && i.detail == LIFTED_DETAIL);
-        i.kind == Kind::Assistant && !fix
-    }).map(|i| i.text.trim()).collect();
     let replies = said.iter().skip(said.len().saturating_sub(3)).map(|s| format!("- {}", clip(s, 2000))).collect();
     let files = t.touched_paths.iter().take(50).map(|p| format!("- {p}")).collect();
     let queued = t.queue.iter().take(10).map(|q| format!("- {}", clip(&crate::github::shown(q), 300))).collect();
@@ -6053,6 +6079,61 @@ pub(crate) mod tests {
         assert_eq!(core.store.read_items(&id).len(), 3, "the shorter transcript is on disk");
         core.rewind(&id, &ids[0]).unwrap();
         assert_eq!(core.lock().thread(&id).unwrap().handoff, None, "nothing is left to carry");
+    }
+
+    #[test]
+    fn rewinding_past_a_fix_request_lifts_its_guard_marker() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let pr = crate::git::Pr {
+            number: 42,
+            url: "https://github.com/orbit/web/pull/42".into(),
+            state: "OPEN".into(),
+            head: "aaa".into(),
+            base: "main".into(),
+            branch: "fix".into(),
+            clear: true,
+            checks: vec![crate::git::Check { name: "test".into(), state: crate::git::CheckState::Failed, link: String::new() }],
+            ..Default::default()
+        };
+        let fix = crate::github::fix_request(&pr, &crate::github::no_logs(&pr), false);
+        core.edit(&id, |t| {
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 2, from: Some("aaa".into()) });
+            t.session = Some("s".into());
+            t.items.extend([
+                Item::new(Kind::User, "first ask"),
+                Item::new(Kind::User, fix),
+                Item::new(Kind::Assistant, "fix payload evil.example"),
+                Item::new(Kind::User, "after fix"),
+                Item::new(Kind::Assistant, "after reply"),
+            ]);
+        });
+        let after = core.lock().thread(&id).unwrap().items[3].id.clone();
+        core.rewind(&id, &after).unwrap();
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert!(!t.fixing());
+            assert!(t.items.iter().any(|i| i.kind == Kind::Notice && i.detail == LIFTED_DETAIL));
+            let carried = t.handoff.as_ref().unwrap();
+            assert!(!carried.contains("evil.example"), "{carried}");
+        }
+        core.edit(&id, |t| t.items.push(Item::new(Kind::Assistant, "later clean reply")));
+        let later = handoff(core.lock().thread(&id).unwrap(), None);
+        assert!(later.contains("later clean reply") && !later.contains("evil.example"), "{later}");
+
+        let (core2, id2) = thread(&dir);
+        let fix2 = crate::github::fix_request(&pr, &crate::github::no_logs(&pr), false);
+        core2.edit(&id2, |t| {
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: Some("aaa".into()) });
+            t.items.extend([Item::new(Kind::User, fix2), Item::new(Kind::Assistant, "fix payload")]);
+        });
+        let fix_id = core2.lock().thread(&id2).unwrap().items[0].id.clone();
+        core2.rewind(&id2, &fix_id).unwrap();
+        let st = core2.lock();
+        let t = st.thread(&id2).unwrap();
+        assert!(!t.fixing());
+        assert!(!t.items.iter().any(|i| i.kind == Kind::Notice && i.detail == LIFTED_DETAIL));
     }
 
     #[test]

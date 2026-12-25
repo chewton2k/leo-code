@@ -12,6 +12,7 @@ const MAX_LOGS: usize = 4;
 const MAX_COMMENTS: usize = 20;
 /// Follows a fix request to the provider only; the transcript shows just the request.
 pub const FIX_RULES: &str = "[leo] Work on this pull request's branch only: fix the problem by editing the files here. Do not commit, and leave nothing behind that is not part of the fix. You have no network and cannot write to .git: leo commits what you changed when you finish and the person pushes it, so do not say it was pushed. leo leaves changes to .github, agent settings and .gitignore to the person. Say in your reply how you handled each review comment. If a comment asks for something unrelated to this change, leave it and say so.";
+pub const FIX_RULES_NO_COMMIT: &str = "[leo] Work on this pull request's branch only: fix the problem by editing the files here. Do not commit, and leave nothing behind that is not part of the fix. You have no network and cannot write to .git: leo does not commit this fix, so leave the changes in this folder for the person to review, commit and push, and do not say it was committed or pushed. Say in your reply how you handled each review comment. If a comment asks for something unrelated to this change, leave it and say so.";
 
 pub fn read(cwd: &str, args: &[&str]) -> Result<String, String> {
     crate::git::gh(cwd, args, READ_LIMIT)

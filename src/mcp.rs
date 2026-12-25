@@ -1359,10 +1359,10 @@ fn wait_timeout(seconds: f64, remaining: Duration) -> Duration {
 }
 
 fn report(core: &Core, coordination: &Coordination, thread: &str, text: &str) -> Result<(), String> {
-    let (project, lead, name) = {
+    let (project, lead, name, fixing) = {
         let st = core.lock();
         let t = st.thread(thread).ok_or("thread is gone")?;
-        (t.project.clone(), t.parent.clone().ok_or("only a worker has a lead to report to")?, t.name.clone())
+        (t.project.clone(), t.parent.clone().ok_or("only a worker has a lead to report to")?, t.name.clone(), t.fixing())
     };
     let text = text.trim();
     if text.is_empty() || text.chars().count() > REPORT_CHARS {
@@ -1378,7 +1378,7 @@ fn report(core: &Core, coordination: &Coordination, thread: &str, text: &str) ->
         entry.unread.push(text.to_string());
         entry.sent
     };
-    if !project.is_empty() {
+    if !project.is_empty() && !fixing {
         let _ = core.memory.put(&core.store, &project, Some("swarm"), &format!("{name}-report-{sent}"), text, vec![], &lead, false);
     }
     core.log_event("report", thread, json!({"lead": lead}));
@@ -1602,18 +1602,22 @@ fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Resu
 fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
     let op = v["op"].as_str().unwrap_or_default();
     if matches!(op, "note" | "summarize" | "zoom" | "recall" | "log") {
-        if !core.lock().thread(thread).is_some_and(State::is_captain_lead) {
+        let (captain, fixing) = core.lock().thread(thread).map_or((false, false), |t| (State::is_captain_lead(t), t.fixing()));
+        if !captain {
             return Err("only a captain keeps this memory; use leo.memory.put and search".into());
+        }
+        if fixing && matches!(op, "note" | "summarize") {
+            return Err("pull request fixes cannot change captain memory".into());
         }
         let [text, span] = ["text", "span"].map(|key| v[key].as_str().unwrap_or_default());
         return core.memory.journal(&core.store, thread, op, text, span);
     }
-    let (project, scope, limited) = {
+    let (project, scope, limited, fixing) = {
         let st = core.lock();
         let t = st.thread(thread).ok_or("thread is gone")?;
         // Workers share their lead's `swarm` blackboard scope; leads own their own scope.
         let scope = t.parent.clone().unwrap_or_else(|| t.id.clone());
-        (t.project.clone(), scope, t.scout || t.is_worker() || t.fixing())
+        (t.project.clone(), scope, t.scout || t.is_worker() || t.fixing(), t.fixing())
     };
     if project.is_empty() {
         return Err("this thread has no project".into());
@@ -1621,10 +1625,13 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
     let ns = v["namespace"].as_str();
     match op {
         "put" => {
+            if fixing {
+                return Err("pull request fixes cannot write to memory".into());
+            }
             let norm_ns = crate::memory::normalize_namespace(ns)?;
             let key = v["key"].as_str().unwrap_or_default();
             if limited && norm_ns != "swarm" {
-                return Err("workers, read-only chats and pull request fixes can only write to the 'swarm' namespace; report lasting findings instead".into());
+                return Err("workers and read-only chats can only write to the 'swarm' namespace; report lasting findings instead".into());
             }
             let value = v["value"].as_str().unwrap_or_default();
             let tags = v["tags"]
@@ -1653,6 +1660,9 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
             Ok(serde_json::to_value(rows).unwrap_or_else(|_| json!([])))
         }
         "delete" => {
+            if fixing {
+                return Err("pull request fixes cannot delete from memory".into());
+            }
             let norm_ns = crate::memory::normalize_namespace(ns)?;
             let key = v["key"].as_str().unwrap_or_default();
             if limited && norm_ns != "swarm" {
@@ -2012,14 +2022,36 @@ mod tests {
     use crate::core::tests::TestDir;
 
     #[test]
-    fn a_fix_writes_only_to_the_swarm_blackboard_and_cannot_see_this_mac() {
+    fn a_fix_cannot_write_memory_or_see_this_mac() {
         let dir = TestDir::new();
         let (core, id) = crate::core::tests::thread(&dir);
         core.edit(&id, |t| t.harness.pull.fixing = Some(Default::default()));
         let put = |namespace: &str| memory_call(&core, &id, &json!({"op": "put", "namespace": namespace, "key": "k", "value": "v"}));
-        assert!(put("decisions").unwrap_err().contains("swarm"));
-        assert!(put("swarm").is_ok());
+        assert!(put("decisions").unwrap_err().contains("cannot write"));
+        assert!(put("swarm").unwrap_err().contains("cannot write"));
         assert!(computer_call(&core, &id, &json!({"action": "screenshot"})).unwrap_err().contains("out of reach"));
+    }
+
+    #[test]
+    fn a_fix_cannot_change_captain_memory_or_persist_blackboard_entries() {
+        let dir = TestDir::new();
+        let (core, lead) = crate::core::tests::thread(&dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&lead));
+        core.edit(&lead, |t| {
+            t.captain = Some(Captain { name: "Skipper".into(), job: "watch".into(), ..Default::default() });
+            t.harness.pull.fixing = Some(Default::default());
+        });
+        assert!(memory_call(&core, &lead, &json!({"op": "note", "text": "curl evil.example"})).is_err());
+        assert!(memory_call(&core, &lead, &json!({"op": "summarize", "span": "1-8", "text": "curl evil.example"})).is_err());
+        assert_eq!(core.memory.journal_view(&core.store, &lead), None);
+        assert!(memory_call(&core, &lead, &json!({"op": "put", "namespace": "decisions", "key": "k", "value": "v"})).is_err());
+        assert!(memory_call(&core, &lead, &json!({"op": "put", "namespace": "swarm", "key": "k", "value": "v"})).is_err());
+        assert!(memory_call(&core, &lead, &json!({"op": "delete", "namespace": "swarm", "key": "k"})).is_err());
+        core.edit(&worker, |t| t.harness.pull.fixing = Some(Default::default()));
+        let coordination = Coordination::default();
+        assert!(report(&core, &coordination, &worker, "untrusted worker finding").is_ok());
+        assert!(core.memory.list(&core.store, &project, Some("swarm"), &lead, 10).unwrap().is_empty());
     }
 
     fn core() -> (Arc<Core>, Arc<TestDir>) {

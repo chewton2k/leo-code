@@ -309,7 +309,7 @@ impl Core {
             });
             self.log_event("turn_end", thread, run);
             // Record finished initial worker turns for failure hints and adaptive routing (skip transient/quota outages).
-            let worker_traj = (!compacted && t.is_worker() && t.turn == 1).then(|| {
+            let worker_traj = (!compacted && !t.fixing() && t.is_worker() && t.turn == 1).then(|| {
                 let tier = t.tier.clone().unwrap_or_default();
                 let (ok, failure) = match &end {
                     TurnEnd::Completed(_) => (true, String::new()),

@@ -954,9 +954,13 @@ pub fn guarded(cwd: &str) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = [crate::state::git_entry(&folder), crate::state::git_common_dir(&folder), Some(folder.join(".git"))].into_iter().flatten().collect();
     if let Ok(top) = git_timed(cwd, &["rev-parse", "--show-toplevel"], READ_TIMEOUT)
         && let top = top.trim_end_matches('\n')
-        && let Ok(staged) = git_timed(top, &["ls-files", "-s", "-z"], READ_TIMEOUT)
     {
-        paths.extend(submodules(&staged).map(|path| Path::new(top).join(path).join(".git")));
+        if let Ok(staged) = git_timed(top, &["ls-files", "-s", "-z"], READ_TIMEOUT) {
+            paths.extend(submodules(&staged).map(|path| Path::new(top).join(path).join(".git")));
+        }
+        if let Ok(worktrees) = std::fs::read_dir(Path::new(top).join(".leo/worktrees")) {
+            paths.extend(worktrees.flatten().map(|e| e.path().join(".git")));
+        }
     }
     paths = paths.into_iter().map(|p| p.canonicalize().unwrap_or(p)).collect();
     paths.sort();

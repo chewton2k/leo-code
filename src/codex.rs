@@ -330,6 +330,9 @@ pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_server
     config
 }
 
+// Codex runs what the person's allow rules name outside its sandbox, unless the profile hides something.
+const SANDBOX_ANCHOR: &str = "/private/var/empty/leo";
+
 /// Codex then loads no settings, hooks or rules from the project, which it finds by any of these folders.
 fn distrust(params: &mut Value, cwd: &str) {
     let real = Path::new(cwd).canonicalize().unwrap_or_else(|_| cwd.into());
@@ -358,8 +361,7 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user
         files[wall.to_string_lossy().as_ref()] = json!("none");
     }
     if t.fixing() {
-        // Codex runs what the person's allow rules name outside its sandbox, unless the profile hides something.
-        files["/private/var/empty/leo"] = json!("none");
+        files[SANDBOX_ANCHOR] = json!("none");
         for path in crate::git::guarded(cwd) {
             files[path.to_string_lossy().as_ref()] = json!("read");
         }
@@ -417,6 +419,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     let user_servers = if t.is_worker() || t.walled || t.fixing() { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
     let mut params = thread_params(&t, &cwd, core.mcp.get(), &user_servers, &walls);
     if core.runs_foreign_code(id) {
+        params["config"]["permissions"]["leo"]["filesystem"][SANDBOX_ANCHOR] = json!("none");
         distrust(&mut params, &cwd);
     }
     set_reply_style(&mut params, core.lock().settings.terse_replies, t.is_worker());
@@ -432,7 +435,6 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
             let method = if fork { "thread/fork" } else { "thread/resume" };
             match request_thread(core, &srv, method, params.clone()) {
                 Ok(r) if fork => {
-                    srv.loaded.lock().unwrap().remove(sid);
                     let new = r["thread"]["id"].as_str().map(str::to_string).ok_or("Codex did not return a thread id")?;
                     if borrowed && new == *sid {
                         return Err("Codex did not copy the terminal chat, so nothing was sent".into());
@@ -454,6 +456,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         }
         None => start(core, &srv, params)?,
     };
+    srv.loaded.lock().unwrap().insert(codex_id.clone(), opened);
     if !core.edit_turn(id, number, |t| {
         if t.session.as_deref() != Some(codex_id.as_str()) {
             t.usage.seen = [0; 3];
@@ -463,7 +466,6 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         return Ok(None);
     }
     core.checkpoint(id);
-    srv.loaded.lock().unwrap().insert(codex_id.clone(), opened);
     Ok(Some((srv, t, codex_id)))
 }
 

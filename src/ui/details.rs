@@ -397,7 +397,12 @@ impl App {
                     tag(ui, "Conflicts", p().bad);
                 } else if broken && thread.is_some() {
                     let button = egui::Button::new(RichText::new("Fix").color(p().text)).fill(p().tint);
-                    let button = ui.add_enabled(!busy, button).on_hover_text("Send the failing logs and open comments to this thread. leo commits the fix and you push it").on_disabled_hover_text("Waiting for the agent to finish");
+                    let tip = if pr.fork {
+                        "Send the failing logs and open comments to this thread. This PR is from a fork, so you review, commit and push the fix"
+                    } else {
+                        "Send the failing logs and open comments to this thread. leo commits the fix and you push it"
+                    };
+                    let button = ui.add_enabled(!busy, button).on_hover_text(tip).on_disabled_hover_text("Waiting for the agent to finish");
                     self.hot.insert("pr-fix", button.rect);
                     if button.clicked() {
                         fix = Some(true);
