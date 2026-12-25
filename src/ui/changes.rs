@@ -1442,7 +1442,7 @@ impl App {
         }
         if self.editor.expanded {
             if !self.editor.tree_hidden {
-                egui::Panel::left("code-explorer-panel")
+                egui::Panel::right("code-explorer-panel")
                     .resizable(true)
                     .default_size(260.0)
                     .size_range(160.0..=380.0)
