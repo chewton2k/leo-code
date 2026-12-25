@@ -169,8 +169,9 @@ mod imp {
         let dir = dir.join("screenshots");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
-        let status = std::process::Command::new("/usr/sbin/screencapture").args(["-x", "-m", "-t", "png"]).arg(&path).status();
-        status.map_err(|e| format!("screencapture: {e}"))?;
+        let mut capture = std::process::Command::new("/usr/sbin/screencapture");
+        capture.args(["-x", "-m", "-t", "png"]).arg(&path);
+        crate::env::run_capped(&mut capture, std::time::Duration::from_secs(15), 0).map_err(|e| format!("screencapture: {e}"))?;
         let mut head = Vec::new();
         let _ = std::fs::File::open(&path).and_then(|f| f.take(24).read_to_end(&mut head));
         let (width, height) = png_size(&head).ok_or(SCREEN_PERMISSION)?;

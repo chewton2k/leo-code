@@ -223,8 +223,8 @@ static MACOS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 const CLI_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn run_text(program: &str, args: &[&str]) -> String {
-    let out = std::process::Command::new(program).args(args).output().ok();
-    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+    let out = crate::env::run_capped(Command::new(program).args(args), CLI_TIMEOUT, 1 << 16).ok();
+    out.map(|(_, stdout, _)| String::from_utf8_lossy(&stdout).trim().to_string()).unwrap_or_default()
 }
 
 impl Diag {

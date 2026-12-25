@@ -354,14 +354,16 @@ fn prune_entries(mem: &mut ProjectMemory, now: i64) {
     }
     while mem.entries.len() > MAX_ENTRIES {
         // Prefer evicting expired/unpinned entries with fewest hits, then oldest update.
-        let victim = mem
+        let Some(victim) = mem
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| !e.pin)
             .min_by_key(|(_, e)| (e.namespace != "swarm", e.hits, e.updated_at))
             .map(|(i, _)| i)
-            .unwrap_or(0);
+        else {
+            break;
+        };
         mem.entries.remove(victim);
     }
 }
@@ -537,6 +539,9 @@ impl Memory {
                 existing.updated_at = now;
                 existing.clone()
             } else {
+                if mem.entries.iter().filter(|e| e.pin).count() >= MAX_ENTRIES {
+                    return Err(format!("memory is full: all {MAX_ENTRIES} entries are pinned; unpin some in Settings first"));
+                }
                 let e = Entry {
                     namespace: ns.to_string(),
                     key: key.to_string(),
@@ -1153,6 +1158,22 @@ mod tests {
         let stats = mem.stats(&s, "p");
         assert_eq!(stats.entries, MAX_ENTRIES);
         assert!(mem.get(&s, "p", Some("patterns"), "pinned", "").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_memory_full_of_pins_refuses_new_entries_and_keeps_every_pin() {
+        let dir = TestDir::new();
+        let s = store(&dir);
+        let mem = Memory::default();
+        for i in 0..MAX_ENTRIES {
+            mem.put(&s, "p", Some("patterns"), &format!("pin-{i}"), "keep me", vec![], "", true).unwrap();
+        }
+        let added = [true, false].map(|pin| mem.put(&s, "p", Some("tasks"), "new", "summary", vec![], "", pin).is_ok());
+        assert!(mem.get(&s, "p", Some("patterns"), "pin-0", "").unwrap().is_some(), "a pinned entry was evicted");
+        assert_eq!(added, [false, false]);
+        mem.set_pin(&s, "p", "patterns", "pin-0", "", false).unwrap();
+        mem.put(&s, "p", Some("tasks"), "new", "summary", vec![], "", true).unwrap();
+        assert_eq!(mem.stats(&s, "p").entries, MAX_ENTRIES);
     }
 
     #[test]

@@ -1630,7 +1630,7 @@ pub(super) fn play_sound(name: &str) {
     let path = format!("/System/Library/Sounds/{name}.aiff");
     if cfg!(all(target_os = "macos", not(test))) {
         std::thread::spawn(move || {
-            let _ = std::process::Command::new("afplay").arg(path).status();
+            let _ = crate::env::run_capped(std::process::Command::new("afplay").arg(path), Duration::from_secs(10), 0);
         });
     }
 }
@@ -1663,7 +1663,7 @@ fn notify(thread: Option<&str>, title: &str, body: &str) {
     let esc = |t: &str| t.replace('\\', "").replace('"', "'");
     let script = format!("display notification \"{}\" with title \"leo\" subtitle \"{}\"", esc(body), esc(title));
     std::thread::spawn(move || {
-        let _ = std::process::Command::new("osascript").args(["-e", &script]).status();
+        let _ = crate::env::run_capped(std::process::Command::new("osascript").args(["-e", &script]), Duration::from_secs(10), 0);
     });
 }
 
