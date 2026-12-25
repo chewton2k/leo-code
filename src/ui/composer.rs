@@ -43,8 +43,12 @@ pub(super) fn cite_chip(text: &str, taken: &HashMap<String, String>) -> String {
     let first = unmarked(text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default());
     let multi = text.lines().filter(|line| !line.trim().is_empty()).count() > 1;
     let mut chars = first.chars();
-    let head: String = chars.by_ref().take(48).collect();
-    let clipped = chars.next().is_some();
+    let mut head: String = chars.by_ref().take(40).collect();
+    let next = chars.next();
+    let clipped = next.is_some();
+    if next.is_some_and(|c| !c.is_whitespace()) && let Some(space) = head.rfind(' ') {
+        head.truncate(space);
+    }
     let preview = if clipped || multi { format!("{head}…") } else { head };
     (1..)
         .map(|k| {
@@ -1652,11 +1656,13 @@ mod tests {
     #[test]
     fn a_citation_survives_punctuation_and_its_preview_drops_markdown_marks() {
         let (mut draft, mut pastes) = (String::new(), HashMap::new());
-        let quoted = "Run `cargo test` in **src/side_chat.rs**, then *stop*.";
+        let quoted = "Run `cargo test` in **src/a_b.rs**, then *stop*.";
         let chip = insert_cite(&mut draft, &mut pastes, quoted).unwrap();
-        assert_eq!(chip, format!("{} Run cargo test in src/side_chat.rs, then stop.", icon::QUOTES));
+        assert_eq!(chip, format!("{} Run cargo test in src/a_b.rs, then stop.", icon::QUOTES));
         let sent = expand_pastes(&format!("{chip}, why?"), &pastes);
         assert!(sent.contains(quoted) && !sent.contains(icon::QUOTES), "{sent}");
         assert_eq!(unmarked("2 * 3 and a_b and `__init__`"), "2 * 3 and a_b and __init__");
+        let long = cite_chip("Push whatever is left in the buffer after the loop ends", &pastes);
+        assert_eq!(long, format!("{} Push whatever is left in the buffer…", icon::QUOTES));
     }
 }

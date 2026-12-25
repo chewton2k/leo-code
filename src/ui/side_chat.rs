@@ -290,7 +290,7 @@ impl App {
         let side_thread = side_focused.as_ref().map(|(_, t)| t);
 
         egui::Panel::bottom("side-chat-composer")
-            .frame(Frame::new().inner_margin(Margin { left: 14, right: 14, top: 8, bottom: 14 }))
+            .frame(Frame::new().inner_margin(Margin { left: 14, right: 14, top: 8, bottom: 16 }))
             .show_separator_line(false)
             .show(ui, |ui| {
                 self.side_chat_composer(ui, &source_id, walled, side_thread);

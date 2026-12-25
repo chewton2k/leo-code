@@ -1150,7 +1150,7 @@ impl App {
                 && selection::has_selection(ui.ctx())
             {
                 let release_pos = interact_pos.unwrap_or(press_pos);
-                let anchor = egui::Rect::from_two_pos(press_pos, release_pos);
+                let anchor = egui::Rect::from_two_pos(press_pos, release_pos).expand2(egui::vec2(0.0, 12.0));
                 let scroll = ui.data(|d| d.get_temp::<egui::Vec2>(egui::Id::new(("transcript-scroll-offset", &t.id)))).unwrap_or_default();
                 selection::arm(ui.ctx(), selection::Probe { thread: t.id.clone(), anchor, scroll });
             }
