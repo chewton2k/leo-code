@@ -80,7 +80,7 @@ pub(super) fn tool_icon(summary: &str) -> &'static str {
     }
     match first {
         "$" | "Bash" | "BashOutput" | "TaskOutput" => icon::TERMINAL,
-        "Task" | "Agent" => icon::ROBOT,
+        "Task" | "Agent" => icon::PAW_PRINT,
         "Skill" => icon::BOOK_OPEN,
         "Monitor" => icon::PULSE,
         "KillShell" | "TaskStop" => icon::STOP_CIRCLE,
