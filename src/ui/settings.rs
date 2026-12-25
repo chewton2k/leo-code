@@ -1216,7 +1216,7 @@ impl App {
                         });
                     }
                     Err(why) => {
-                        ui.painter().rect_stroke(response.rect, 6, Stroke::new(1.0, p().bad), egui::StrokeKind::Inside);
+                        ui.painter().rect_stroke(response.rect, 8, Stroke::new(2.0, p().bad), egui::StrokeKind::Inside);
                         quiet(ui, &format!("{why}. Not saved."), p().bad);
                     }
                 }

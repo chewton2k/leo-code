@@ -944,7 +944,7 @@ impl App {
             let pill = Frame::new()
                 .fill(p().tint)
                 .corner_radius(8)
-                .inner_margin(Margin::symmetric(8, 3))
+                .inner_margin(Margin::symmetric(8, 0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
