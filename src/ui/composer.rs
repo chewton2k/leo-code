@@ -1676,6 +1676,7 @@ mod tests {
             options: vec![("sqlite".into(), "embedded".into()), ("postgres".into(), String::new())],
             multi: qid == "b",
         });
+        let _provider = crate::claude::tests::asking_proc(&core, &id, &["q"]);
         let mut item = Item::new(Kind::Approval { request: "q".into(), answer: None }, QUESTION);
         item.detail = serde_json::to_string(&asked).unwrap();
         core.edit(&id, |t| {
