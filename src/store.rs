@@ -1248,6 +1248,7 @@ mod tests {
             tier: None,
             status: Status::Idle,
             session: Some("s1".into()),
+            imported: None,
             depth: 0,
             final_text: None,
             last_turn_stopped: false,
