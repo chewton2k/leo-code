@@ -1175,7 +1175,7 @@ fn delegate(
             };
             let _checkout = checkout.lock().unwrap();
             let name = format!("worker-{}", uuid::Uuid::new_v4());
-            worktree = Some(crate::git::add_worktree(&repo, &name).map_err(|e| format!("could not create a worktree for this worker: {e}"))?);
+            worktree = Some(core.add_worktree(&project, &repo, &name).map_err(|e| format!("could not create a worktree for this worker: {e}"))?);
             continue;
         }
         let others: Vec<_> = {
@@ -1305,9 +1305,8 @@ fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
         out["confidence"] = json!(t.harness.confidence);
         out["spike"] = t.harness.spiked.into();
     }
-    // An isolated worker's worktree directory is named after its branch.
-    if let Some(name) = st.own_worktree(t).and_then(|c| std::path::Path::new(c).file_name()) {
-        out["branch"] = format!("leo/{}", name.to_string_lossy()).into();
+    if let Some(cwd) = st.own_worktree(t) {
+        out["branch"] = st.branch_of(cwd).into();
     }
     if let Some(v) = json.then(|| t.final_text.as_deref().and_then(parse_json)).flatten() {
         out["json"] = v;
@@ -2401,7 +2400,7 @@ mod tests {
         let (c, dir) = core();
         let repo = repo(&[("src/lib.rs", "pub fn build_index() {}\n")]);
         let lead = lead_in(&c, &repo);
-        let (tree, _) = crate::git::add_worktree(repo.0.to_str().unwrap(), "fox-1").unwrap();
+        let (tree, _) = crate::git::add_worktree(repo.0.to_str().unwrap(), "fox-1", "leo/").unwrap();
         c.edit(&lead, |t| t.cwd = Some(tree.clone()));
         assert!(c.mcp.set(Endpoint { port: 0, tokens: Mutex::default(), coordination: Arc::default(), dir: dir.0.join("mcp") }).is_ok());
         let code = format!("return leo.delegate({{task: '{TASK}'}})");

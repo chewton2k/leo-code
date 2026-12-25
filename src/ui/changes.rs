@@ -1832,8 +1832,7 @@ impl App {
             });
         }));
         if self.editor.tab == RightTab::Changes && matches!(changes, Some(Ok(_))) {
-            let branch = self.focused.as_ref().and_then(|(_, t)| t.cwd.as_deref()).and_then(|c| std::path::Path::new(c).file_name());
-            let branch = branch.map(|name| format!("leo/{}", name.to_string_lossy()));
+            let branch = self.focused.as_ref().and_then(|(_, t)| t.cwd.as_deref()).map(|cwd| self.core.lock().branch_of(cwd));
             let (added, removed) = (files.iter().map(|f| f.added).sum::<usize>(), files.iter().map(|f| f.removed).sum::<usize>());
             let count = files.len();
             let counts = format!("{count} file{} ·", if count == 1 { "" } else { "s" });

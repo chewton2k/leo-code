@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::{BRANCH_PREFIX, Overrides, branch_prefix};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,7 +11,7 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 8] = [
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky reduce motion color zoom scale transcript font size chat width reading"),
-    (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone"),
+    (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone remove project model effort approvals permissions worktree local branch prefix override"),
     (icon::DEVICE_MOBILE, "Phone", "tab-phone", "tailscale remote access phone pairing link token connect built-in sign in"),
 ];
 
@@ -19,7 +20,51 @@ const SETTINGS_NAV: [(&str, &[usize]); 4] = [("", &[0, 5]), ("Agents", &[1, 2]),
 const AGENTS_TAB: usize = 2;
 const PHONE_TAB: usize = 7;
 pub(super) const SHORTCUTS_TAB: usize = 3;
+const PROJECTS_TAB: usize = 6;
 const RENAMED: &str = "renamed-profile";
+const SELECTED_PROJECT: &str = "settings-project";
+const SETUP_DRAFT: &str = "settings-project-setup";
+const RESET_CONFIRM: &str = "settings-project-reset";
+const SAVED_AT: &str = "settings-project-saved";
+
+fn quiet(ui: &mut Ui, text: &str, color: Color32) {
+    ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
+}
+
+fn override_lead(ui: &mut Ui, title: &str, id: (&str, &str), on: bool, notes: impl FnOnce(&mut Ui)) -> bool {
+    let shown = ui.ctx().animate_bool_responsive(egui::Id::new(("override", id)), on);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(title).color(p().text));
+            if on {
+                ui.multiply_opacity(shown);
+                Frame::new().fill(p().link.gamma_multiply(0.14)).corner_radius(6).inner_margin(Margin::symmetric(6, 1)).show(ui, |ui| {
+                    ui.label(RichText::new("Override").size(11.0).color(p().link));
+                });
+            }
+        });
+        notes(ui);
+        if !on {
+            return false;
+        }
+        ui.multiply_opacity(shown);
+        let reset = (ico(icon::ARROW_COUNTER_CLOCKWISE).size(12.0).color(p().muted), RichText::new("Reset").size(12.0).color(p().muted));
+        ui.add(egui::Button::new(reset).frame_when_inactive(false)).on_hover_text("Use the global default").clicked()
+    })
+    .inner
+}
+
+fn stacked(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    let r = ui.cursor();
+    ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+    ui.add_space(12.0);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        contents(ui);
+    });
+    ui.add_space(12.0);
+}
 
 fn replacement_name(profiles: &[crate::state::Profile], i: usize) -> Option<String> {
     let name = &profiles.get(i)?.name;
@@ -916,80 +961,338 @@ impl App {
 
     fn projects_page(&mut self, ui: &mut Ui) {
         let projects = self.core.lock().projects.clone();
-        let (mut add, mut add_at, mut setup_at) = (false, None, None);
-        let (mut remove, mut remove_at) = (None, None);
-        section(ui, "", |ui| {
-            setting(ui, true, |ui| label_with_note(ui, "Add a project", "Start a new one, open a folder or clone a repository"), |ui| {
-                let button = ui.add(primary_button("Add project"));
-                (add, add_at) = (button.clicked(), Some(button.rect));
-            });
-        });
-        let home = std::env::var("HOME").unwrap_or_default();
-        let (mut open, mut setup) = (None, None);
-        if !projects.is_empty() {
-            section(ui, "Your projects", |ui| {
-                for (i, project) in projects.iter().enumerate() {
-                    let mut place = tilde(&project.path, &home);
-                    if project.archived {
-                        place += " · closed";
+        let asked = ui.data(|d| d.get_temp::<String>(egui::Id::new(SELECTED_PROJECT))).or_else(|| self.project.clone());
+        let selected = asked.and_then(|id| projects.iter().find(|p| p.id == id)).or_else(|| projects.first());
+        if ui.data(|d| d.get_temp::<(String, String)>(egui::Id::new(SETUP_DRAFT))).is_some_and(|(of, _)| selected.is_none_or(|p| p.id != of)) {
+            self.settle_setup(ui.ctx());
+        }
+        let Some(selected) = selected else {
+            section(ui, "", |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.add_space(32.0);
+                    ui.label(ico(icon::FOLDERS).size(28.0).color(p().faint));
+                    ui.label(RichText::new("No projects added").font(medium(15.0)).color(p().text));
+                    ui.add(egui::Label::new(RichText::new("Open a folder or clone a repository to set it up here.").color(p().muted)).wrap());
+                    ui.add_space(8.0);
+                    let add = ui.add(primary_button("Add project"));
+                    self.hot.insert("projects-add", add.rect);
+                    if add.clicked() {
+                        self.open_project();
                     }
-                    setting(
-                        ui,
-                        i == 0,
-                        |ui| {
-                            ui.horizontal(|ui| {
-                                self.project_icon(ui, project, 28.0);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 3.0;
-                                    ui.add(egui::Label::new(RichText::new(&project.name).color(p().text)).truncate());
-                                    ui.add(egui::Label::new(RichText::new(place).size(12.0).color(p().faint)).truncate());
-                                });
-                            });
-                        },
-                        |ui| {
-                            let trash = icon_button(ui, icon::TRASH, "Remove project", false, true);
-                            remove_at.get_or_insert(trash.rect);
-                            if trash.clicked() {
-                                remove = Some(project.id.clone());
-                            }
-                            if ui.button("Open").clicked() {
-                                open = Some(project.id.clone());
-                            }
-                            let command = icon_button(ui, icon::TERMINAL_WINDOW, "Setup command", false, true);
-                            setup_at.get_or_insert(command.rect);
-                            if command.clicked() {
-                                setup = Some((project.id.clone(), project.setup.clone()));
-                            }
-                            if icon_button(ui, icon::FOLDER_OPEN, "Show in Finder", false, true).clicked() {
-                                let path = project.path.clone();
-                                std::thread::spawn(move || {
-                                    let _ = Command::new("open").arg("-R").arg(path).status();
-                                });
-                            }
-                        },
-                    );
+                    ui.add_space(32.0);
+                });
+            });
+            return;
+        };
+        let saved = ui.data(|d| d.get_temp::<Instant>(egui::Id::new(SAVED_AT))).filter(|at| at.elapsed() < Duration::from_secs(2));
+        ui.add_space(24.0);
+        Frame::new().stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(ico(icon::LOCK).color(p().faint));
+                ui.label(RichText::new("Stored in Leo Code's own data. Nothing is written inside the repository.").size(12.0).color(p().muted));
+                if let Some(at) = saved {
+                    let shown = reveal(ui.ctx(), at, 150);
+                    ui.label(RichText::new("Saved").size(12.0).color(p().good.gamma_multiply(shown)));
+                    ui.ctx().request_repaint_after(Duration::from_secs(2).saturating_sub(at.elapsed()));
                 }
             });
+        });
+        let width = ui.available_width();
+        if width >= 540.0 {
+            let list = if width >= 700.0 { 208.0 } else { 172.0 };
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.allocate_ui_with_layout(egui::vec2(list, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(list);
+                    ui.add_space(24.0);
+                    self.project_list(ui, &projects, &selected.id);
+                });
+                ui.vertical(|ui| self.project_detail(ui, selected));
+            });
+        } else {
+            ui.add_space(24.0);
+            self.project_list(ui, &projects, &selected.id);
+            self.project_detail(ui, selected);
         }
-        for (name, rect) in [("projects-add", add_at), ("projects-setup", setup_at), ("projects-remove", remove_at)] {
-            if let Some(rect) = rect {
-                self.hot.insert(name, rect);
+        ui.add_space(24.0);
+    }
+
+    fn project_list(&mut self, ui: &mut Ui, projects: &[Project], selected: &str) {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for (i, project) in projects.iter().enumerate() {
+            let count = project.overrides.count();
+            let mut note = match count {
+                0 => "Using global defaults".to_string(),
+                1 => "1 override".into(),
+                n => format!("{n} overrides"),
+            };
+            if project.archived {
+                note = format!("Closed · {note}");
+            }
+            let row = row_of(ui, 48.0, &project.name, project.id == selected, 0.0, |ui| {
+                self.project_icon(ui, project, 28.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add_space(7.0);
+                    ui.add(egui::Label::new(RichText::new(&project.name).color(p().text)).truncate().selectable(false));
+                    ui.add(egui::Label::new(RichText::new(note).size(11.5).color(p().faint)).truncate().selectable(false));
+                });
+            });
+            if let Some(name) = ["projects-first", "projects-second"].get(i) {
+                self.hot.insert(name, row.rect);
+            }
+            if row.clicked() {
+                ui.data_mut(|d| d.insert_temp(egui::Id::new(SELECTED_PROJECT), project.id.clone()));
+                ui.ctx().request_repaint();
             }
         }
-        if add {
+        ui.add_space(8.0);
+        let add = ui.add(egui::Button::new((ico(icon::PLUS), "Add project")).min_size(egui::vec2(ui.available_width(), 32.0)));
+        self.hot.insert("projects-add", add.rect);
+        if add.clicked() {
             self.open_project();
         }
-        if let Some(id) = open {
-            self.core.set_project_archived(&id, false);
-            self.select_project(id);
+    }
+
+    fn project_detail(&mut self, ui: &mut Ui, project: &Project) {
+        let shown_id = egui::Id::new("settings-project-shown");
+        let since = ui.data(|d| d.get_temp::<(String, Instant)>(shown_id)).filter(|(shown, _)| *shown == project.id).map_or_else(Instant::now, |(_, since)| since);
+        ui.data_mut(|d| d.insert_temp(shown_id, (project.id.clone(), since)));
+        ui.multiply_opacity(reveal(ui.ctx(), since, 150));
+        let (settings, global, over_model, models) = {
+            let st = self.core.lock();
+            let mut global = (st.settings.provider(), st.settings.model.clone(), st.settings.effort.clone());
+            if !global.0.efforts().contains(&global.2.as_str()) {
+                global.2 = "high".into();
+            }
+            let describe = |choice: &(Provider, String, String)| format!("{} · {}", model_label(&st, &choice.1), effort_label(&choice.2));
+            let over = st.model_override(&project.id).cloned();
+            let models = (describe(&global), project.overrides.model.as_ref().filter(|_| over.is_none()).map(|m| m.0));
+            (st.settings.clone(), global, over, models)
+        };
+        let (global_model, turned_off) = models;
+        let mut next = project.overrides.clone();
+        let home = std::env::var("HOME").unwrap_or_default();
+
+        section(ui, "", |ui| {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                self.project_icon(ui, project, 32.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.add(egui::Label::new(RichText::new(&project.name).font(medium(15.0)).color(p().text)).truncate());
+                    ui.add(egui::Label::new(RichText::new(tilde(&project.path, &home)).size(12.0).color(p().faint)).truncate());
+                });
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                if ui.button("Open").clicked() {
+                    self.core.set_project_archived(&project.id, false);
+                    self.select_project(project.id.clone());
+                }
+                if ui.button("Show in Finder").clicked() {
+                    let path = project.path.clone();
+                    std::thread::spawn(move || {
+                        let _ = Command::new("open").arg("-R").arg(path).status();
+                    });
+                }
+                let remove = ui.button(RichText::new("Remove from leo…").color(p().danger));
+                self.hot.insert("projects-remove", remove.rect);
+                if remove.clicked() {
+                    ui.data_mut(|data| data.insert_temp(egui::Id::new(sidebar::REMOVE), project.id.clone()));
+                }
+            });
+            ui.add_space(12.0);
+        });
+
+        section(ui, "Defaults for new threads", |ui| {
+            let overridden = next.model.is_some();
+            let (mut reset, mut picked) = (false, None);
+            setting(
+                ui,
+                true,
+                |ui| {
+                    reset = override_lead(ui, "Model and effort", ("model", &project.id), overridden, |ui| {
+                        quiet(ui, &format!("Global default: {global_model}"), p().faint);
+                        if let Some(provider) = turned_off {
+                            quiet(ui, &format!("{} is turned off, so new threads use the global default", provider.short_label()), p().warn);
+                        }
+                    });
+                },
+                |ui| {
+                    let shown = over_model.clone().unwrap_or_else(|| global.clone());
+                    let mut choice = shown.clone();
+                    self.pick_for(ui, &mut choice);
+                    if let Some(&chip) = self.hot.get("model-chip") {
+                        self.hot.insert("project-model-chip", chip);
+                    }
+                    picked = (choice != shown).then_some(choice);
+                },
+            );
+            if let Some(choice) = picked {
+                next.model = Some(choice);
+            }
+            if reset {
+                next.model = None;
+            }
+            let inherited = if settings.autonomous { "Run freely" } else { "Ask first" };
+            let note = match next.autonomous {
+                None => format!("Inherits the global setting, {inherited}."),
+                Some(_) => "Applies to every thread in this project.".into(),
+            };
+            let overridden = next.autonomous.is_some();
+            let (mut reset, mut mode) = (false, next.autonomous);
+            setting(
+                ui,
+                false,
+                |ui| {
+                    reset = override_lead(ui, "Approval mode", ("approval", &project.id), overridden, |ui| {
+                        quiet(ui, &format!("{note} Global captains and walled threads never auto-approve."), p().faint);
+                    });
+                },
+                |ui| {
+                    let control = ui.scope(|ui| choice(ui, &mut mode, &[(None, "Global"), (Some(false), "Ask first"), (Some(true), "Run freely")]));
+                    self.hot.insert("project-approval", control.response.rect);
+                },
+            );
+            next.autonomous = if reset { None } else { mode };
+        });
+
+        section(ui, "Worktrees and branches", |ui| {
+            let overridden = next.worktree.is_some();
+            let (mut reset, mut mode) = (false, next.worktree);
+            setting(
+                ui,
+                true,
+                |ui| {
+                    reset = override_lead(ui, "Where new threads start", ("worktree", &project.id), overridden, |ui| {
+                        quiet(ui, "In the project folder, or each in its own worktree", p().faint);
+                    });
+                },
+                |ui| {
+                    let control = ui.scope(|ui| choice(ui, &mut mode, &[(None, "Global"), (Some(false), "Local"), (Some(true), "Worktree")]));
+                    self.hot.insert("project-worktree", control.response.rect);
+                },
+            );
+            next.worktree = if reset { None } else { mode };
+            let field = egui::Id::new(("project-branch", &project.id));
+            let stored = project.overrides.branch_prefix.clone();
+            let (mut draft, before) = ui
+                .data(|d| d.get_temp::<(String, Option<String>)>(field))
+                .unwrap_or_else(|| (stored.clone().unwrap_or_default(), stored.clone()));
+            stacked(ui, |ui| {
+                let reset = override_lead(ui, "Branch prefix", ("branch", &project.id), next.branch_prefix.is_some(), |ui| {
+                    quiet(ui, "Leave empty to use leo/. A missing / is added for you.", p().faint);
+                });
+                if reset {
+                    next.branch_prefix = None;
+                    draft = String::new();
+                    ui.memory_mut(|m| m.surrender_focus(field));
+                }
+                ui.add_space(5.0);
+                let checked = branch_prefix(&draft);
+                let edit = egui::TextEdit::singleline(&mut draft).id(field).font(mono(12.5)).hint_text(BRANCH_PREFIX);
+                let response = ui.add(text_field(edit).desired_width(f32::INFINITY));
+                self.hot.insert("project-prefix", response.rect);
+                let checked = if response.changed() { branch_prefix(&draft) } else { checked };
+                if response.changed() {
+                    next.branch_prefix = checked.clone().unwrap_or_else(|_| before.clone());
+                }
+                match checked {
+                    Ok(prefix) => {
+                        ui.horizontal(|ui| {
+                            ui.label(ico(icon::GIT_BRANCH).size(12.0).color(p().muted));
+                            quiet(ui, &format!("{}otter-3f2a", prefix.as_deref().unwrap_or(BRANCH_PREFIX)), p().muted);
+                        });
+                    }
+                    Err(why) => {
+                        ui.painter().rect_stroke(response.rect, 6, Stroke::new(1.0, p().bad), egui::StrokeKind::Inside);
+                        quiet(ui, &format!("{why}. Not saved."), p().bad);
+                    }
+                }
+                if response.has_focus() || branch_prefix(&draft).is_err() {
+                    ui.data_mut(|d| d.insert_temp(field, (draft.clone(), before.clone())));
+                } else {
+                    ui.data_mut(|d| d.remove::<(String, Option<String>)>(field));
+                }
+            });
+            let pending = egui::Id::new(SETUP_DRAFT);
+            let mut command = ui.data(|d| d.get_temp::<(String, String)>(pending)).map_or_else(|| project.setup.clone(), |(_, draft)| draft);
+            stacked(ui, |ui| {
+                ui.label(RichText::new("Worktree setup command").color(p().text));
+                quiet(ui, "Runs once in each new worktree, after your .env files are copied in", p().faint);
+                ui.add_space(5.0);
+                let edit = egui::TextEdit::singleline(&mut command).id_salt(("project-setup", &project.id)).font(mono(12.5)).hint_text("npm ci");
+                let response = ui.add(text_field(edit).desired_width(f32::INFINITY));
+                self.hot.insert("project-setup", response.rect);
+                if response.changed() {
+                    ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), command.clone())));
+                }
+                if response.lost_focus() {
+                    self.settle_setup(ui.ctx());
+                }
+            });
+        });
+
+        let count = next.count();
+        let confirm = egui::Id::new(RESET_CONFIRM);
+        let asking = ui.data(|d| d.get_temp::<String>(confirm)).is_some_and(|of| of == project.id);
+        let opening = ui.ctx().animate_bool_responsive(confirm.with(&project.id), asking && count > 0);
+        if count > 0 && !asking {
+            ui.add_space(16.0);
+            let reset = ui.add(egui::Button::new((ico(icon::ARROW_COUNTER_CLOCKWISE), "Reset all overrides")));
+            self.hot.insert("projects-reset", reset.rect);
+            if reset.clicked() {
+                ui.data_mut(|d| d.insert_temp(confirm, project.id.clone()));
+            }
+        } else if count > 0 {
+            ui.scope(|ui| {
+                ui.multiply_opacity(opening);
+                section(ui, "", |ui| {
+                    ui.add_space(12.0);
+                    let plural = if count == 1 { "override" } else { "overrides" };
+                    ui.label(RichText::new(format!("Reset {count} {plural} for {}?", project.name)).font(medium(14.0)).color(p().text));
+                    ui.add_space(4.0);
+                    quiet(ui, "Model, approval mode, worktree mode and branch prefix go back to the global defaults. The setup command stays.", p().muted);
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let go = ui.button(RichText::new("Reset").color(p().danger));
+                        self.hot.insert("projects-reset-confirm", go.rect);
+                        if go.clicked() {
+                            next = Overrides::default();
+                            ui.data_mut(|d| d.remove::<(String, Option<String>)>(egui::Id::new(("project-branch", &project.id))));
+                        }
+                        if go.clicked() || ui.button("Cancel").clicked() {
+                            ui.data_mut(|d| d.remove::<String>(confirm));
+                        }
+                    });
+                    ui.add_space(12.0);
+                });
+            });
         }
-        if let Some(id) = remove {
-            ui.data_mut(|data| data.insert_temp(egui::Id::new(sidebar::REMOVE), id));
+
+        if next != project.overrides {
+            self.core.set_project_overrides(&project.id, next);
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(SAVED_AT), Instant::now()));
+            ui.ctx().request_repaint();
         }
-        if let Some(setup) = setup {
-            self.show_settings = false;
-            ui.data_mut(|data| data.insert_temp(egui::Id::new(sidebar::SETUP), setup));
+    }
+
+    fn settle_setup(&self, ctx: &egui::Context) {
+        if let Some((project, command)) = ctx.data_mut(|d| d.remove_temp::<(String, String)>(egui::Id::new(SETUP_DRAFT))) {
+            self.core.set_project_setup(&project, &command);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(SAVED_AT), Instant::now()));
         }
+    }
+
+    pub(super) fn open_project_settings(&mut self, ctx: &egui::Context, project: &str) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(SELECTED_PROJECT), project.to_string()));
+        self.settings_search.clear();
+        self.settings_tab = PROJECTS_TAB;
+        self.show_settings = true;
     }
 
     fn shortcuts_page(&mut self, ui: &mut Ui) {
@@ -1118,6 +1421,8 @@ impl App {
 
     pub(super) fn settings_modal(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
+            self.settle_setup(ctx);
+            ctx.data_mut(|d| d.remove::<String>(egui::Id::new(RESET_CONFIRM)));
             return;
         }
         let screen = ctx.content_rect().size();
@@ -1127,6 +1432,8 @@ impl App {
         let modal = egui::Modal::new(egui::Id::new("settings")).frame(frame).show(ctx, |ui| {
             if !self.settings_search.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
                 self.settings_search.clear();
+            } else if ui.data(|d| d.get_temp::<String>(egui::Id::new(RESET_CONFIRM))).is_some() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+                ui.data_mut(|d| d.remove::<String>(egui::Id::new(RESET_CONFIRM)));
             } else if self.escape_text_edit.is_some() {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
             }
@@ -1151,6 +1458,10 @@ impl App {
         }
         if !self.show_settings || self.settings_tab != AGENTS_TAB {
             self.settle_profile_name(ctx);
+        }
+        if !self.show_settings || self.settings_tab != PROJECTS_TAB {
+            self.settle_setup(ctx);
+            ctx.data_mut(|d| d.remove::<String>(egui::Id::new(RESET_CONFIRM)));
         }
         if !self.show_settings {
             self.settings_search.clear();
@@ -1604,6 +1915,7 @@ impl App {
                 let picked = (self.provider, std::mem::replace(&mut self.model, draft.1), std::mem::replace(&mut self.effort, draft.2));
                 self.provider = draft.0;
                 if picked.1 != saved.model || picked.2 != saved.effort {
+                    self.unseed();
                     (self.provider, self.model, self.effort) = picked.clone();
                     let current = self.core.lock().settings.clone();
                     self.core.save_settings(crate::state::Settings { model: picked.1, effort: picked.2, ..current });

@@ -1214,7 +1214,8 @@ fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: I
     }
     mark_uploads_sent(remote, body);
     let id = core.new_thread(project, provider, &model, None);
-    core.edit(&id, |t| t.effort = effort);
+    let worktree = core.lock().project(project).is_some_and(|p| p.overrides.worktree == Some(true));
+    core.edit(&id, |t| (t.effort, t.worktree_pending) = (effort, worktree));
     core.send_with(&id, &text, images);
     core.log_event("remote", &id, json!({"action": "new thread", "peer": peer.to_string()}));
     Ok(json!({"thread": id}))

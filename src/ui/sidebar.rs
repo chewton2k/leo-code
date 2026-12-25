@@ -6,7 +6,6 @@ pub(super) const DELETE: &str = "sidebar-delete";
 const COLLAPSED: &str = "sidebar-collapsed";
 const PROJECT_RENAME: &str = "sidebar-project-rename";
 pub(super) const REMOVE: &str = "sidebar-remove-project";
-pub(super) const SETUP: &str = "sidebar-project-setup";
 pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
 
 type Slot = Arc<Mutex<Option<Result<(), String>>>>;
@@ -102,30 +101,6 @@ pub(super) fn toggle_x(ui: &Ui) -> f32 {
 }
 
 impl App {
-    pub(super) fn setup_modal(&mut self, ctx: &egui::Context) {
-        let id = egui::Id::new(SETUP);
-        let Some((project, mut command)) = ctx.data(|data| data.get_temp::<(String, String)>(id)) else { return };
-        let modal = dialog(ctx, id).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.label("New worktrees get your .env files, then run this command:");
-            let edit = ui.add(text_field(egui::TextEdit::singleline(&mut command)).font(mono(12.5)).hint_text("npm ci").desired_width(f32::INFINITY));
-            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.memory(|memory| memory.focused().is_none()) {
-                edit.request_focus();
-            }
-            ui.horizontal(|ui| (ui.button("Cancel").clicked(), ui.add(primary_button("Save")).clicked() || entered)).inner
-        });
-        let (cancel, save) = modal.inner;
-        if save {
-            self.core.set_project_setup(&project, &command);
-        }
-        if save || cancel || modal.should_close() {
-            ctx.data_mut(|data| data.remove::<(String, String)>(id));
-        } else {
-            ctx.data_mut(|data| data.insert_temp(id, (project, command)));
-        }
-    }
-
     pub(super) fn removal_modal(&mut self, ctx: &egui::Context) {
         let id = egui::Id::new(REMOVE);
         let Some(project) = ctx.data(|data| data.get_temp::<String>(id)) else { return };
@@ -212,9 +187,8 @@ pub(super) fn arrange(leads: Vec<&Thread>, sort: SidebarSort, unread: impl Fn(&T
     out
 }
 
-fn worktree_branch(t: &Thread) -> Option<String> {
-    let (_, name) = t.cwd.as_deref()?.split_once("/.leo/worktrees/")?;
-    Some(format!("leo/{}", name.split('/').next()?))
+fn worktree_branch(st: &State, t: &Thread) -> Option<String> {
+    t.cwd.as_deref().filter(|cwd| cwd.contains("/.leo/worktrees/")).map(|cwd| st.branch_of(cwd))
 }
 
 fn menu_heading(ui: &mut Ui, text: &str) {
@@ -238,7 +212,6 @@ impl App {
                 || data.get_temp::<String>(egui::Id::new(REMOVE)).is_some()
                 || data.get_temp::<(String, String)>(egui::Id::new(RENAME)).is_some()
                 || data.get_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
-                || data.get_temp::<(String, String)>(egui::Id::new(SETUP)).is_some()
                 || data.get_temp::<String>(egui::Id::new(FILTER)).is_some_and(|filter| !filter.is_empty())
         }) || ctx.memory(|memory| memory.has_focus(egui::Id::new(FILTER_EDIT)))
     }
@@ -385,7 +358,6 @@ impl App {
                         || ui.data_mut(|data| {
                             data.remove_temp::<(String, String)>(rename_id).is_some()
                                 || data.remove_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
-                                || data.remove_temp::<(String, String)>(egui::Id::new(SETUP)).is_some()
                         });
                     if !handled {
                         filter.clear();
@@ -636,8 +608,8 @@ impl App {
                     self.core.set_project_muted(&proj.id, !proj.muted);
                     ui.close();
                 }
-                if ui.button("Worktree setup…").clicked() {
-                    ui.data_mut(|data| data.insert_temp(egui::Id::new(SETUP), (proj.id.clone(), proj.setup.clone())));
+                if ui.button("Project settings…").clicked() {
+                    self.open_project_settings(ui.ctx(), &proj.id);
                     ui.close();
                 }
                 if ui.button(if proj.archived { "Reopen project" } else { "Close project" }).clicked() {
@@ -770,7 +742,7 @@ impl App {
         let mut archive = false;
         let unread = !t.archived && (t.unread || (!selected && self.thread_unread(t)));
         let (show_status, show_plan, show_branch) = self.row_fields;
-        let branch = show_branch.then(|| worktree_branch(t)).flatten();
+        let branch = show_branch.then(|| worktree_branch(&self.core.lock(), t)).flatten();
         let (working, waiting) = agent_counts(&t.id, all);
         let word = match t.status {
             _ if t.archived => None,
@@ -1065,7 +1037,7 @@ mod tests {
         ];
         let threads = threads.each_ref();
         assert_eq!(matching_threads(&threads, &[], "bUiLd"), HashSet::from(["root", "worker", "nested"]));
-        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], muted: false };
+        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], muted: false, overrides: Default::default() };
         assert_eq!(matching_threads(&threads, &[project], "acm").len(), 4);
     }
 }

@@ -1470,7 +1470,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             };
             let autonomous = {
                 let st = core.lock();
-                st.settings.autonomous && !st.thread(id).is_some_and(|t| t.walled)
+                st.thread(id).map_or(st.settings.autonomous, |t| !t.walled && st.autonomous(t))
             };
             let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
             let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| crate::gate::publish_guard(t, "Bash", &asked.join("\n"))));
