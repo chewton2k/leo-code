@@ -411,17 +411,29 @@ pub(super) fn label_with_note(ui: &mut Ui, label: &str, note: &str) {
 
 /// Centered transcript column, max 760 wide with 20px gutters.
 pub(super) fn column(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
+    column_beside(ui, 0.0, f);
+}
+
+/// The column centered in the whole chat, moving left only as far as `covered` points on its right need.
+pub(super) fn column_beside(ui: &mut Ui, covered: f32, f: impl FnOnce(&mut Ui)) {
     let rect = ui.available_rect_before_wrap();
     let clip = ui.clip_rect();
     let left = rect.left().max(clip.left());
     let rect = rect.with_min_x(left).with_max_x(rect.right().min(clip.right()).max(left));
-    let w = (rect.width() - 40.0).clamp(0.0, 760.0);
-    let rect = rect.with_min_x(rect.center().x - w / 2.0).with_max_x(rect.center().x + w / 2.0);
+    let (min, max) = column_span(rect.x_range(), covered);
+    let rect = rect.with_min_x(min).with_max_x(max);
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        ui.set_width(w);
+        ui.set_width(rect.width());
         ui.set_clip_rect(rect.with_min_y(clip.top()).with_max_y(clip.bottom()).intersect(clip));
         f(ui);
     });
+}
+
+pub(super) fn column_span(free: egui::Rangef, covered: f32) -> (f32, f32) {
+    let width = (free.span() - 40.0).clamp(0.0, 760.0);
+    let centered = (free.min + free.max + covered - width) / 2.0;
+    let left = centered.min(free.max - 20.0 - width).max(free.min);
+    (left, left + width)
 }
 
 /// A 4px meter: hairline track, muted fill, the bad colour from 90%.
@@ -529,6 +541,15 @@ pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_column_centers_in_the_whole_chat_until_the_card_is_in_the_way() {
+        let free = |right: f32| egui::Rangef::new(0.0, right);
+        assert_eq!(column_span(free(1000.0), 0.0), (120.0, 880.0));
+        assert_eq!(column_span(free(1400.0), 300.0), (470.0, 1230.0));
+        assert_eq!(column_span(free(900.0), 300.0), (120.0, 880.0));
+        assert_eq!(column_span(free(500.0), 300.0), (20.0, 480.0));
+    }
 
     #[test]
     fn wide_choices_do_not_cover_the_setting_description() {

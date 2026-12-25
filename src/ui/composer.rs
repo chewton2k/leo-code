@@ -953,21 +953,38 @@ impl App {
     /// An idle lead whose workers all finished after its last word offers to carry on.
     fn continue_chip(&self, ui: &mut Ui, t: &Thread) {
         let dismissed = ui.make_persistent_id(("dismissed-continue", &t.id));
-        let settled = self.core.workers_settled(&t.id).is_some_and(|(done, total)| total > 0 && done == total);
         // shortcut: item order cannot say if a worker finished after the lead's last item, so a trailing Child or Tool row stands in.
         let waiting = matches!(t.items.last().map(|i| &i.kind), Some(Kind::Child { .. } | Kind::Tool));
-        if t.status != Status::Idle || !settled || !waiting || ui.data(|d| d.get_temp::<u64>(dismissed)) == Some(t.turn) {
+        if t.status != Status::Idle || !waiting || ui.data(|d| d.get_temp::<u64>(dismissed)) == Some(t.turn) {
             return;
         }
+        let workers: Vec<_> = self.core.lock().children(&t.id).map(|c| (face(c), c.provider, c.status == Status::Failed, c.busy())).collect();
+        if workers.is_empty() || workers.iter().any(|w| w.3) {
+            return;
+        }
+        let failed = workers.iter().filter(|w| w.2).count();
         card(p().tint).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Workers finished ·").color(p().muted));
-                if ui.add(egui::Button::new(RichText::new("Continue").color(p().text)).frame(false)).clicked() {
-                    self.core.send(&t.id, "Your workers have finished. Check their results with leo.status, then continue the task.");
+                for (face, provider, ..) in workers.iter().take(5) {
+                    agent_mark(ui, face, *provider, None);
                 }
-                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
-                    ui.data_mut(|d| d.insert_temp(dismissed, t.turn));
+                ui.add_space(4.0);
+                let done = if workers.len() == 1 { "Worker finished".to_string() } else { format!("{} workers finished", workers.len()) };
+                ui.label(RichText::new(done).color(p().text));
+                if failed > 0 {
+                    ui.label(RichText::new(format!("{failed} failed")).color(p().bad));
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close = ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false));
+                    close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Dismiss"));
+                    if close.on_hover_text("Dismiss").clicked() {
+                        ui.data_mut(|d| d.insert_temp(dismissed, t.turn));
+                    }
+                    if ui.add(primary_button("Continue")).clicked() {
+                        self.core.send(&t.id, "Your workers have finished. Check their results with leo.status, then continue the task.");
+                    }
+                });
             });
         });
     }
@@ -1163,11 +1180,10 @@ impl App {
                     let effort = if effort.is_empty() { fallback_effort } else { Some(effort.as_str()) };
                     self.core.switch_provider(&t.id, provider, model, effort);
                 }
-                if let Some(last) = crate::core::last_request(&t.items)
+                if let Some((text, attached)) = crate::core::unfinished_request(t)
                     && ui.button("Retry").clicked()
                 {
-                    let images = last.attachments.iter().map(|path| PathBuf::from(path.as_str())).collect();
-                    self.core.send_with(&t.id, &last.text, images);
+                    self.core.send_with(&t.id, &text, attached.iter().map(PathBuf::from).collect());
                 }
                 if t.resume_at.is_some() && ui.button("Cancel resume").on_hover_text("Do not send again after the reset").clicked() {
                     self.core.cancel_resume(&t.id);

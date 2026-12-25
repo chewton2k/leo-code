@@ -500,23 +500,15 @@ impl App {
                     }
                 });
             });
-            let line = ui.cursor();
-            ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
-            Frame::new().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for (keys, what) in [("↑↓", "Navigate"), ("↵", "Select"), ("⌫", "Back"), ("esc", "Close")] {
-                        keycap(ui, keys);
-                        ui.label(RichText::new(what).size(12.0).color(p().faint));
-                        ui.add_space(8.0);
-                    }
-                    if matches!(import.step, Step::Folder(_)) {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            browse = ui.add(egui::Button::new(tag("Choose in Finder")).frame(false)).clicked();
-                        });
-                    }
+            if matches!(import.step, Step::Folder(_)) {
+                let line = ui.cursor();
+                ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
+                Frame::new().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        browse = ui.add(egui::Button::new(tag("Choose in Finder")).frame(false)).clicked();
+                    });
                 });
-            });
+            }
         });
         if modal.backdrop_response.clicked() {
             leave = true;

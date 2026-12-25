@@ -480,9 +480,12 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
             // A new step after the result is agy going on by itself, as when a sub-agent reports back.
             if let Some(step) = v["step_update"]["step_index"].as_u64().filter(|step| *step > last_step) {
                 last_step = step;
-                if answered == cur_turn && let Some(next) = core_out.follow_up_turn(&tid, Provider::Agy, cur_turn) {
-                    *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner()) = next;
-                    cur_turn = next;
+                // Only a reply or a tool is it working again; other steps may never be followed by a result.
+                let working = matches!(v["step_update"]["step_type"].as_str(), Some("agent_response" | "tool"));
+                let current = || core_out.agy.lock().unwrap_or_else(|e| e.into_inner()).get(&tid).is_some_and(|p| Arc::ptr_eq(p, &proc_out));
+                if working && answered == cur_turn && current() {
+                    let register = |next| *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                    cur_turn = core_out.follow_up_turn(&tid, Provider::Agy, cur_turn, register).unwrap_or(cur_turn);
                 }
             }
             for ev in events(&v) {
@@ -574,7 +577,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
                     AgyEv::Result { ok, text } => {
                         answered = cur_turn;
                         proc_out.streaming.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        // The stream has no completion event, so the lead finishing is when they are over.
+                        // shortcut: the stream has no completion event, so a sub-agent outliving the reply shows Done early; read agy's state files if that matters.
                         let over = if ok { HelperStatus::Done } else { HelperStatus::Stopped };
                         core_out.edit_turn(&tid, cur_turn, |t| t.end_helpers(over));
                         let end = if ok {

@@ -506,8 +506,8 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             (last.answered && !last.ready).then_some(last.number)
         };
         let current = core.claude.lock().unwrap().get(id).is_some_and(|p| std::ptr::eq(p.as_ref(), proc));
-        if current && let Some(number) = ended.and_then(|turn| core.follow_up_turn(id, Provider::Claude, turn)) {
-            *proc.turn.lock().unwrap() = ProcTurn { number, ready: true, ..ProcTurn::default() };
+        if current && let Some(turn) = ended {
+            core.follow_up_turn(id, Provider::Claude, turn, |number| *proc.turn.lock().unwrap() = ProcTurn { number, ready: true, ..ProcTurn::default() });
         }
     }
     let (turn, ready) = {

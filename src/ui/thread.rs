@@ -187,13 +187,15 @@ impl App {
         self.header(ui, thread);
         self.find_bar(ui, thread);
         self.focused = focused;
+        let right = ui.available_rect_before_wrap().right();
         self.overview_card(ui);
         focused = self.focused.take();
         let thread = focused.as_ref().map(|(_, t)| t);
         let available = ui.available_rect_before_wrap();
+        let covered = right - available.right();
         let composer = egui::Panel::bottom("composer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {
             ui.set_max_height(available.height());
-            column(ui, |ui| self.composer(ui, thread, stop_shortcut));
+            column_beside(ui, covered, |ui| self.composer(ui, thread, stop_shortcut));
         });
         if (composer.response.rect.bottom() - available.bottom()).abs() > 0.5 {
             ui.ctx().request_discard("composer height changed");
@@ -203,7 +205,7 @@ impl App {
         let jump = ui.data(|d| d.get_temp::<bool>(jump_id)).unwrap_or(false);
         let area = egui::ScrollArea::vertical().id_salt(("transcript", thread_id)).min_scrolled_height(0.0).auto_shrink(false).stick_to_bottom(true);
         let scroll = area.show(ui, |ui| {
-                column(ui, |ui| {
+                column_beside(ui, covered, |ui| {
                     ui.add_space(24.0);
                     match thread {
                         Some(t) if !t.loaded => { ui.label(RichText::new("Loading transcript…").color(p().muted)); }
@@ -251,7 +253,8 @@ impl App {
         }
         if thread.is_some() && viewport.height() >= 36.0 && scroll.content_size.y - viewport.height() - scroll.state.offset.y > 2.0 {
             let size = egui::vec2(viewport.width().min(126.0), 26.0);
-            let rect = egui::Rect::from_center_size(viewport.center_bottom() - egui::vec2(0.0, 22.0), size);
+            let (min, max) = column_span(viewport.x_range(), covered);
+            let rect = egui::Rect::from_center_size(egui::pos2((min + max) / 2.0, viewport.bottom() - 22.0), size);
             let button = egui::Button::new(RichText::new("Jump to latest").color(p().text))
                 .fill(p().raised)
                 .stroke(Stroke::new(1.0, p().line))
@@ -472,7 +475,9 @@ impl App {
                                 sprites::sprite(ui, &c.sprite, 22.0, if t.is_some_and(Thread::busy) { sprites::Pose::Working } else { sprites::Pose::Still });
                             } else if let Some(t) = t.filter(|t| !t.name.is_empty()) {
                                 agent_mark(ui, &face(t), t.provider, None);
-                                ui.label(tag(&call_sign(&t.name)));
+                                if title_width >= 320.0 {
+                                    ui.label(tag(&call_sign(&t.name)));
+                                }
                             }
                             let title = t.map(|t| t.title.as_str()).unwrap_or("New thread");
                             ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate()).on_hover_text(title);

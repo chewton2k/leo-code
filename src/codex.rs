@@ -808,17 +808,37 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
 }
 
 /// Codex starting a turn leo never asked for, as when a sub-agent reports back after the last one ended.
-fn follow_up(core: &Arc<Core>, srv: &Server, v: &Value) {
+/// Its events are held like those of a turn whose start reply is still coming, while the reader goes on.
+fn follow_up(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
     let (Some(session), Some(remote)) = (v["params"]["threadId"].as_str(), remote_turn_id(v)) else { return };
     if srv.compacting.lock().unwrap().contains_key(session) {
         return;
     }
     let known = core.lock().threads.iter().find(|t| t.provider == Provider::Codex && t.session.as_deref() == Some(session)).map(|t| (t.id.clone(), t.turn));
     let Some((id, last)) = known else { return };
-    if let Some(number) = core.follow_up_turn(&id, Provider::Codex, last) {
-        let turn = ActiveTurn { leo_id: id, number, remote_id: Some(remote.to_string()), ..ActiveTurn::default() };
-        srv.turns.lock().unwrap().insert(session.to_string(), turn);
+    let request = srv.next.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut turns = srv.turns.lock().unwrap();
+        if turns.contains_key(session) {
+            return;
+        }
+        let held = ActiveTurn { leo_id: id.clone(), number: last + 1, request, announced_id: Some(remote.to_string()), ..ActiveTurn::default() };
+        turns.insert(session.to_string(), held);
     }
+    let (core, srv, session, remote) = (core.clone(), srv.clone(), session.to_string(), remote.to_string());
+    std::thread::spawn(move || {
+        let started = core.follow_up_turn(&id, Provider::Codex, last, |number| {
+            if let Some(turn) = srv.turns.lock().unwrap().values_mut().find(|t| t.request == request) {
+                turn.number = number;
+            }
+            bind_turn(&core, &srv, request, Ok(&remote));
+        });
+        if started.is_none() {
+            srv.turns.lock().unwrap().retain(|_, t| t.request != request);
+            let stop = json!({"id": srv.next.fetch_add(1, Ordering::Relaxed), "method": "turn/interrupt", "params": {"threadId": session, "turnId": remote}});
+            let _ = srv.write(&stop);
+        }
+    });
 }
 
 /// Remember the paths a fileChange item edits, so its approval request can be judged by path.
@@ -1685,12 +1705,11 @@ mod tests {
         dispatch(&core, &srv, &notify("turn/started", "stranger"));
         assert_eq!(core.lock().thread(&id).unwrap().turn, 1);
         dispatch(&core, &srv, &notify("turn/started", "session"));
-        let seen = core.lock().thread(&id).map(|t| (t.turn, t.status));
-        assert_eq!(seen, Some((2, Status::Running)));
         for method in ["item/started", "item/completed"] {
             dispatch(&core, &srv, &json!({"method": method, "params": {"threadId": "session", "turnId": "own", "item": {"id": "m", "type": "agentMessage", "text": "harbor"}}}));
         }
         dispatch(&core, &srv, &notify("turn/completed", "session"));
+        assert!(core.wait_until(Duration::from_secs(5), |st| st.thread(&id).is_some_and(|t| t.turn == 2 && !t.busy())));
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(t.items.iter().any(|i| i.kind == Kind::Assistant && i.text == "harbor"));

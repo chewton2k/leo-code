@@ -323,6 +323,9 @@ pub struct Harness {
     pub confidence: Vec<u32>,
     #[serde(default)]
     pub spiked: bool,
+    /// The provider began the current turn on its own, so no request of the person's opens it.
+    #[serde(default)]
+    pub self_started: bool,
     /// The current turn edited a file through a provider's edit tool.
     #[serde(skip)]
     pub edited: bool,

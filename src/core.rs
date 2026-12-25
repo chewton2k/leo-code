@@ -74,6 +74,14 @@ pub(crate) const REWOUND: &str = "Rewound: the agent starts again from here. Fil
 pub(crate) const JOB_PREFIX: &str = "[leo] A job from captain";
 
 /// The latest complete user request for retry or resume.
+/// What to send again after a failure: a turn the provider began itself is carried on, not replayed.
+pub(crate) fn unfinished_request(t: &Thread) -> Option<(String, Vec<String>)> {
+    if t.harness.self_started {
+        return Some(("Continue where you left off.".into(), vec![]));
+    }
+    last_request(&t.items).map(|i| (i.text.clone(), i.attachments.clone()))
+}
+
 pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
     items.iter().rev().find(|i| i.kind == Kind::User && i.detail != STEER_DETAIL && i.detail != AUTO_DETAIL)
 }
@@ -1810,7 +1818,7 @@ impl Core {
                 self.save_thread(t);
                 return None;
             }
-            let resend = (t.status == Status::Failed).then(|| last_request(&t.items).map(|i| (i.text.clone(), i.attachments.clone()))).flatten();
+            let resend = (t.status == Status::Failed).then(|| unfinished_request(t)).flatten();
             let started = t.turn > 0 || !t.items.is_empty();
             t.handoff = started.then(|| handoff(t, resend.as_ref().map(|(text, _)| text.as_str())));
             t.reset_context();
@@ -1992,17 +2000,30 @@ impl Core {
         }
     }
 
-    /// Opens a turn for one the provider began on its own after `after` ended.
-    pub(crate) fn follow_up_turn(&self, thread: &str, provider: Provider, after: u64) -> Option<u64> {
+    /// Opens a turn for one the provider began on its own after `after` ended. `register` tells the
+    /// adapter the turn's number at once, so a Stop finds it; Git is read off the provider's reader.
+    pub(crate) fn follow_up_turn(self: &Arc<Self>, thread: &str, provider: Provider, after: u64, register: impl FnOnce(u64)) -> Option<u64> {
         // `after` may still be saving its changes.
         self.wait_until(Duration::from_secs(15), |st| !st.thread(thread).is_some_and(|t| t.turn == after && t.busy()));
+        self.ensure_loaded(thread);
         let turn = self.update(|st| {
-            let t = st.thread_mut(thread).filter(|t| !t.busy() && t.provider == provider)?;
+            let t = st.thread_mut(thread).filter(|t| {
+                t.loaded && !t.busy() && t.provider == provider && !t.archived && t.status != Status::Cancelled && !t.last_turn_stopped
+            })?;
+            let awaiting = std::mem::take(&mut t.harness.awaiting);
             let (_, turn, ..) = start_turn(t, String::new());
+            (t.harness.awaiting, t.harness.self_started) = (awaiting, true);
+            self.cancel_measure(t);
             self.log_turn_start(t, false);
+            self.store.save_meta(st);
             Some(turn)
         })?;
-        self.snapshot_turn(thread, turn);
+        register(turn);
+        if self.lock().thread(thread).is_some_and(|t| t.turn == turn && t.status == Status::Stopping) {
+            self.interrupt(thread, provider, turn);
+        }
+        let (core, id) = (self.clone(), thread.to_string());
+        std::thread::spawn(move || core.snapshot_turn(&id, turn));
         Some(turn)
     }
 
@@ -3273,7 +3294,7 @@ fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.turn += 1;
     t.context.warned = false;
     t.context.rebuilding = 0;
-    t.harness.edited = false;
+    (t.harness.edited, t.harness.self_started) = (false, false);
     t.harness.awaiting.clear();
     t.touched = Some(Instant::now());
     (t.provider, t.turn, text, vec![])
@@ -3626,6 +3647,59 @@ pub(crate) mod tests {
         t.status = status;
         t.touched_paths = paths.iter().map(|p| p.to_string()).collect();
         t
+    }
+
+    #[test]
+    fn a_self_started_turn_keeps_the_transcript_is_not_replayed_and_respects_a_stop() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.items.extend([Item::new(Kind::User, "deploy"), Item::new(Kind::Assistant, "done")]);
+            (t.turn, t.loaded) = (1, true);
+            core.save_thread(t);
+        });
+        core.store.flush();
+        core.collect_garbage(Duration::ZERO);
+        assert!(!core.lock().thread(&id).unwrap().loaded);
+        let mut told = None;
+        assert_eq!(core.follow_up_turn(&id, Provider::Codex, 1, |turn| told = Some(turn)), Some(2));
+        assert_eq!(told, Some(2));
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!(t.items.len(), 2);
+            assert_eq!(unfinished_request(t).unwrap().0, "Continue where you left off.");
+        }
+        core.edit(&id, |t| (t.status, t.last_turn_stopped) = (Status::Idle, true));
+        assert_eq!(core.follow_up_turn(&id, Provider::Codex, 2, |_| panic!("a stopped thread stays stopped")), None);
+    }
+
+    #[test]
+    fn a_worker_finishing_during_its_leads_self_started_turn_is_still_reported() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.threads.push(peer("scout-worker", Some(&id), Status::Idle, &[])));
+        core.edit(&id, |t| (t.turn, t.harness.awaiting) = (1, vec!["scout-worker".into()]));
+        assert_eq!(core.follow_up_turn(&id, Provider::Codex, 1, |_| {}), Some(2));
+        let (_, turn, prompt, _) = core.finish_turn(&id, 2, TurnEnd::Completed(None)).unwrap();
+        assert_eq!(turn, 3);
+        assert!(prompt.contains(WORKERS_DONE), "{prompt}");
+    }
+
+    #[test]
+    fn a_name_saved_with_an_emoji_loads_as_the_animal_alone() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let other = core.new_thread(&project, Provider::Codex, "default", None);
+        core.edit(&id, |t| t.name = "\u{1F41D} bee 2".into());
+        core.edit(&other, |t| t.name = "bee 3".into());
+        core.shutdown();
+        drop(core);
+        let core = dir.core();
+        let st = core.lock();
+        assert_eq!(st.thread(&id).unwrap().name, "bee 2");
+        assert_eq!(st.thread(&other).unwrap().name, "bee 3");
     }
 
     #[test]

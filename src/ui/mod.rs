@@ -843,7 +843,6 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Shortcuts").font(medium(15.0)).color(p().text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            keycap(ui, "esc");
                             if ui.add(egui::Button::new(tag("Close")).frame_when_inactive(false)).clicked() {
                                 close = true;
                             }
@@ -1351,7 +1350,7 @@ impl App {
                 .chain(just_stopped)
                 .map(|t| {
                     let stopped = t.items.last().is_some_and(|item| matches!(item.kind, Kind::Notice) && item.text == "Stopped");
-                    (t.id.clone(), (t.name.clone(), t.title.clone(), t.status, stopped))
+                    (t.id.clone(), (face(t).1, t.title.clone(), t.status, stopped))
                 })
                 .collect();
             (busy, waiting, stopping, names, (st.settings.notify, st.settings.keep_awake), pending, sig)
