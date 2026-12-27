@@ -1498,6 +1498,51 @@ pub fn create_pr(cwd: &str, title: &str, body: &str, base: Option<&str>) -> Resu
     gh(cwd, &args.iter().map(String::as_str).collect::<Vec<_>>(), ACTION_TIMEOUT)
 }
 
+pub fn default_branch(cwd: &str) -> Option<String> {
+    if let Ok(sym) = git_timed(cwd, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], READ_TIMEOUT) {
+        let name = sym.trim();
+        let branch = name.strip_prefix("origin/").unwrap_or(name);
+        if !branch.is_empty() {
+            return Some(branch.to_string());
+        }
+    }
+    ["main", "master"]
+        .into_iter()
+        .find(|b| git_timed(cwd, &["rev-parse", "--verify", "-q", &format!("refs/heads/{b}")], READ_TIMEOUT).is_ok())
+        .map(str::to_string)
+}
+
+pub fn head_commit(cwd: &str) -> Option<String> {
+    git_timed(cwd, &["rev-parse", "--verify", "-q", "HEAD"], READ_TIMEOUT)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn is_dirty(cwd: &str) -> bool {
+    git_timed(cwd, &["status", "--porcelain=v1", "--untracked-files=all"], READ_TIMEOUT)
+        .is_ok_and(|out| !out.trim().is_empty())
+}
+
+pub fn create_pr_with(cwd: &str, title: &str, body: &str) -> Result<String, String> {
+    if let (Some(branch), Some(default)) = (current_branch(cwd), default_branch(cwd))
+        && branch == default
+    {
+        return Err(format!("Cannot create a pull request from the default branch ({branch})."));
+    }
+    git(cwd, &["push", "-u", "origin", "HEAD"])?;
+    let mut command = Command::new("gh");
+    command.args(["pr", "create"]);
+    if title.is_empty() {
+        command.arg("--fill");
+    } else {
+        command.arg(format!("--title={title}")).arg(format!("--body={body}"));
+    }
+    command.env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0");
+    let out = timed(command, cwd, "gh pr create", ACTION_TIMEOUT, None)?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckState {
     Passed,
@@ -2188,12 +2233,12 @@ mod pr_tests {
 
     #[test]
     fn a_pull_request_reports_each_check_and_refuses_a_merge_when_one_failed() {
-        let pr = parse_pr(r#"{"number":19,"title":"Set up","url":"https://github.com/o/r/pull/19","state":"OPEN","isDraft":false,"mergeable":"MERGEABLE",
+        let pr = parse_pr(r#"{"number":19,"title":"Set up","url":"https://github.com/o/r/pull/19","state":"OPEN","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE",
             "statusCheckRollup":[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"},
             {"__typename":"CheckRun","name":"build","status":"IN_PROGRESS","conclusion":""},
             {"__typename":"StatusContext","context":"lint","state":"SUCCESS"}]}"#)
         .unwrap();
-        assert_eq!((pr.number, pr.count(CheckState::Passed), pr.count(CheckState::Pending)), (19, 2, 1));
+        assert_eq!((pr.number, pr.base.as_str(), pr.count(CheckState::Passed), pr.count(CheckState::Pending)), (19, "main", 2, 1));
         assert!(!pr.can_merge(), "a check is still running");
         let passed = parse_pr(r#"{"number":2,"state":"OPEN","headRefOid":"abc","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","statusCheckRollup":[{"name":"test","conclusion":"SUCCESS"}]}"#).unwrap();
         assert!(passed.can_merge() && passed.fork, "an unreadable origin counts as a fork");

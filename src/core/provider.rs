@@ -175,6 +175,16 @@ pub(super) fn fallback_model(next: Provider, by_tier: bool, tier: &str, settings
     (model, effort)
 }
 
+pub(super) fn backup_model(provider: Provider, model: &str, settings: &Settings, listed: Listed) -> Option<(String, String)> {
+    let below = crate::mcp::lead_rank(provider, model)?.checked_sub(1)?;
+    let tier = crate::mcp::TIERS[below.min(crate::mcp::TIERS.len() - 1)];
+    let (backup, effort) = match provider {
+        Provider::Agy => agy_for_tier(tier, &Default::default(), listed.agy),
+        _ => fallback_model(provider, true, tier, settings, listed),
+    };
+    (backup != "default" && backup != model).then_some((backup, effort))
+}
+
 fn agy_for_tier(tier: &str, prefs: &crate::state::ProviderPrefs, listed: &[(String, String)]) -> (String, String) {
     let model = if prefs.model.is_empty() { crate::agy::model_for(tier, listed) } else { prefs.model.clone() };
     let effort = if !prefs.effort.is_empty() {
@@ -218,5 +228,23 @@ mod tests {
         assert_eq!(resume_at(Provider::Codex, "usage limit", now, Some(now)), None);
         assert_eq!(resume_at(Provider::Agy, "quota exhausted, resets in 1h0m5s", now, codex), Some(now + 3605));
         assert_eq!(resume_at(Provider::Agy, "quota exhausted", now, codex), None);
+    }
+
+    #[test]
+    fn the_backup_is_the_next_model_down_from_the_one_in_use() {
+        let settings = Settings::default();
+        let live = ["luna-1".to_string(), "sol-1".to_string(), "astra-1".to_string()];
+        let codex = [];
+        let backup = |provider, model: &str| {
+            backup_model(provider, model, &settings, Listed { codex_live: &live, codex: &codex, agy: &[] }).map(|b| b.0)
+        };
+        assert_eq!(backup(Provider::Claude, "claude-fable-5-2").as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(backup(Provider::Claude, "claude-opus-5-6").as_deref(), Some("claude-sonnet-5-6"));
+        assert_eq!(backup(Provider::Claude, "claude-sonnet-5-6").as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(backup(Provider::Claude, "claude-haiku-5-5"), None);
+        assert_eq!(backup(Provider::Claude, "default"), None);
+        assert_eq!(backup(Provider::Codex, "gpt-9-astra").as_deref(), Some("sol-1"));
+        assert_eq!(backup(Provider::Codex, "gpt-9-sol").as_deref(), Some("luna-1"));
+        assert_eq!(backup(Provider::Codex, "gpt-9-luna"), None);
     }
 }

@@ -26,6 +26,7 @@
   --warn: #9a6700;
   --warn-bg: #fbf3df;
   --bad-bg: #fdebec;
+  --link: #0969da;
   --glass: rgba(255, 255, 255, 0.72);
   --glass-strong: rgba(250, 249, 246, 0.84);
   --glass-line: rgba(60, 50, 35, 0.12);
@@ -74,6 +75,7 @@
     --warn: #e3b341;
     --warn-bg: rgba(227, 179, 65, 0.12);
     --bad-bg: rgba(248, 81, 73, 0.13);
+    --link: #58a6ff;
     --glass: rgba(24, 28, 38, 0.72);
     --glass-strong: rgba(11, 12, 17, 0.8);
     --glass-line: rgba(238, 240, 246, 0.13);
@@ -473,7 +475,7 @@ main.nav-tab-prev {
   top: calc(70px + env(safe-area-inset-top));
   left: max(16px, env(safe-area-inset-left));
   right: max(16px, env(safe-area-inset-right));
-  z-index: 16;
+  z-index: 30;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -2761,6 +2763,13 @@ pre code {
   display: flex;
 }
 
+.readonly-bar span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .readonly-bar button {
   flex: none;
   min-height: 46px;
@@ -2769,6 +2778,334 @@ pre code {
   color: var(--ground);
   font-weight: 600;
   border-radius: 999px;
+}
+
+/* Changes and PR */
+
+.changes-pill {
+  width: auto;
+  padding: 0 11px;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.changes-pill .add,
+.diff-counts .add {
+  color: var(--good);
+}
+
+.changes-pill .del,
+.diff-counts .del {
+  color: var(--bad);
+}
+
+.changes-pill svg {
+  width: 17px;
+  height: 17px;
+  color: var(--muted);
+}
+
+.diff-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.glyph.is-good {
+  color: var(--good);
+}
+
+.glyph.is-bad {
+  color: var(--bad);
+}
+
+.glyph.is-warn {
+  color: var(--warn);
+}
+
+.glyph.is-link {
+  color: var(--link);
+}
+
+.glyph.is-merged {
+  color: var(--merged);
+}
+
+.setting-value.is-agent {
+  color: var(--agent);
+}
+
+.fold-turn {
+  transition: transform 200ms var(--ease-out);
+}
+
+.fold-turn.is-open {
+  transform: rotate(180deg);
+}
+
+.disclosure-fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  transition: grid-template-rows 260ms var(--ease-out), opacity 180ms ease, visibility 260ms;
+}
+
+.disclosure-fold.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+}
+
+.disclosure-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.group .disclosure-fold + .row,
+.group .disclosure-fold + a.row {
+  border-top: 1px solid var(--card-line);
+}
+
+.diff-view {
+  border-top: 1px solid var(--card-line);
+  background: var(--code);
+  font: 12.5px/22px var(--mono);
+  padding: 8px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.diff-view::-webkit-scrollbar {
+  display: none;
+}
+
+.diff-line {
+  white-space: pre;
+  padding: 0 16px;
+  min-width: max-content;
+}
+
+.diff-line.is-add {
+  background: var(--good-bg);
+}
+
+.diff-line.is-del {
+  background: var(--bad-bg);
+}
+
+.diff-line.is-hunk {
+  color: var(--faint);
+}
+
+.diff-note {
+  padding: 6px 16px;
+  font: 13px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  color: var(--muted);
+}
+
+.checks-list {
+  padding: 6px 16px 14px 48px;
+  display: grid;
+  gap: 10px;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.check-item {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-width: 0;
+}
+
+.check-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.check-item .glyph {
+  width: 17px;
+  height: 17px;
+  flex: none;
+}
+
+main.sub.barred {
+  padding-bottom: calc(104px + env(safe-area-inset-bottom));
+}
+
+.row-link {
+  text-decoration: none;
+  color: inherit;
+}
+
+/* Action bottom sheets (Create PR, Merge, Keep working) */
+
+.sheet-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 4px;
+}
+
+.sheet-ask {
+  margin: 0;
+  padding: 0 2px;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+
+.sheet-stack .setting-footer {
+  padding: 0 2px;
+}
+
+.sheet-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sheet-field > span {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+  padding-left: 2px;
+}
+
+.sheet-field input,
+.sheet-field textarea {
+  width: 100%;
+  padding: 12px 14px;
+  background: var(--code);
+  border: 1px solid var(--card-line);
+  border-radius: 14px;
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+.sheet-field textarea {
+  resize: none;
+  min-height: 108px;
+}
+
+.sheet-field input:focus,
+.sheet-field textarea:focus {
+  border-color: var(--agent);
+  outline: none;
+}
+
+.sheet-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.sheet-btn {
+  min-height: 48px;
+  border-radius: 14px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.sheet-btn.primary {
+  background: var(--text);
+  color: var(--page);
+}
+
+.group.flat {
+  box-shadow: none;
+  background: var(--code);
+}
+
+.sheet-stack .choice {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  background: var(--tint);
+  border: 1.5px solid transparent;
+  cursor: pointer;
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+
+.sheet-stack .choice[aria-checked="true"] {
+  background: var(--agent-bg);
+  border-color: var(--agent);
+}
+
+.sheet-stack .choice .label {
+  flex: 1;
+  min-width: 0;
+}
+
+.sheet-stack .choice .name {
+  white-space: normal;
+}
+
+.sheet-stack .choice .meta {
+  white-space: normal;
+}
+
+.sheet-time {
+  width: auto;
+  min-height: 40px;
+  padding: 6px 10px;
+  background: var(--raised);
+  border: 1px solid var(--card-line);
+  border-radius: 10px;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+.sheet-time:focus {
+  border-color: var(--agent);
+  outline: none;
+}
+
+.pr-error-row .meta {
+  color: var(--bad);
+  white-space: normal;
+}
+
+.changes-warn-row {
+  background: var(--warn-bg);
+}
+
+.changes-warn-row .meta {
+  color: var(--warn);
+  white-space: normal;
+}
+
+.sheet-warn {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 13.5px;
+  line-height: 1.4;
+}
+
+.files-more {
+  padding: 12px 16px;
+  border-top: 1px solid var(--card-line);
+}
+
+.skel-group {
+  padding: 0 18px;
+  max-width: none;
 }
 
 /* Reduced motion */
