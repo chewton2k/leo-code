@@ -478,6 +478,11 @@ pub fn load_models(core: &Arc<Core>) {
             let text = String::from_utf8_lossy(&stdout);
             let limits = parse_usage(&text);
             if !limits.is_empty() {
+                for (window, used, reset) in &limits {
+                    if crate::ui::plan_window(window) == Some("7d") {
+                        core.week_reading(Provider::Agy, *used, *reset);
+                    }
+                }
                 core.update(|st| st.agy_limits = limits);
             }
         }
