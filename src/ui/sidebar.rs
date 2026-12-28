@@ -312,7 +312,8 @@ impl App {
                 } else {
                     Vec::new()
                 };
-                let usage = match limits.len() {
+                let per_provider: Vec<_> = limits.chunk_by(|a, b| a.0 == b.0).collect();
+                let usage = match if short { per_provider.len() } else { limits.len() } {
                     0 => 0.0,
                     n => n as f32 * 24.0 + 4.0,
                 };
@@ -327,7 +328,19 @@ impl App {
                 if !limits.is_empty() {
                     ui.add_space(4.0);
                 }
-                for (provider, limit) in &limits {
+                for rows in per_provider.iter().filter(|_| short) {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
+                    let y = rect.center().y;
+                    provider_logo(rows[0].0, 12.0).paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, y), egui::vec2(12.0, 12.0)));
+                    let mut x = rect.left() + 26.0;
+                    for (_, (window, remaining, _)) in rows.iter().take(2) {
+                        let text = remaining.map_or_else(|| format!("{window} unknown"), |n| format!("{window} {n:.0}%"));
+                        let color = if remaining.is_some_and(|n| n <= LOW_PLAN_PERCENT) { p().bad } else { p().faint };
+                        x = ui.painter().text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, text, mono(11.0), color).right() + 14.0;
+                    }
+                    resp.on_hover_text(rows.iter().map(|(provider, limit)| limit_hint(*provider, limit)).collect::<Vec<_>>().join("\n"));
+                }
+                for (provider, limit) in limits.iter().filter(|_| !short) {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
                     let y = rect.center().y;
                     provider_logo(*provider, 12.0).paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, y), egui::vec2(12.0, 12.0)));
