@@ -2966,9 +2966,7 @@ fn preview_open(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token
 
 fn preview_close(core: &Arc<Core>, remote: &Remote, id: &str, token: &str, peer: &Peer) -> Result<(), Reply> {
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
-    if remote.preview.port_for(id).is_some() {
-        remote.preview.close();
-    }
+    remote.preview.stop(id);
     core.log_event("remote", id, json!({"action": "preview_stop", "peer": peer.ip.to_string()}));
     Ok(())
 }
@@ -5256,6 +5254,7 @@ mod tests {
         let cookie = opened.split("Set-Cookie: ").nth(1).unwrap().split(';').next().unwrap().to_string();
 
         assert!(ask_at(stranger, format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 401"), "another machine");
+        assert!(ask(format!("GET /sw.js HTTP/1.1\r\nHost: mac:47434\r\nService-Worker: script\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 403"));
         assert!(ask(format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nContent-Length: 1\r\nContent-Length: 2\r\nCookie: {cookie}\r\n\r\nab")).starts_with("HTTP/1.1 400"));
         let answer = ask(format!(
             "POST /save HTTP/1.1\r\nHost: mac:47434\r\nOrigin: http://mac:47434\r\nCookie: theme=dark; {cookie}; leo_handoff=key\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nabcGET /leak HTTP/1.1\r\nCookie: {cookie}\r\n\r\n"

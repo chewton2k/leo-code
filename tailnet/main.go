@@ -574,5 +574,17 @@ func relay(phone net.Conn, leo, secret string, whois func(context.Context, strin
 			_ = half.CloseWrite()
 		}
 	}()
-	_, _ = io.Copy(phone, local)
+	var out io.Writer = phone
+	if limit == 0 {
+		out = unstalled{phone}
+	}
+	_, _ = io.Copy(out, local)
+}
+
+// unstalled gives up on a phone that stops reading, so it cannot hold a preview slot for good.
+type unstalled struct{ net.Conn }
+
+func (c unstalled) Write(data []byte) (int, error) {
+	_ = c.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+	return c.Conn.Write(data)
 }

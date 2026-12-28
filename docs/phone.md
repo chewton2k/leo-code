@@ -112,6 +112,6 @@ A thread's **Run** button can show a dev server, such as `localhost:3000`, in th
 - It is served on its own port (47434, or 8443 with HTTPS), so the app's code cannot read the phone's Leo key or call Leo.
 - Only the phone that opened it can reach it, while it stays paired at **Send and approve**. The level, the server and the folder are checked again as it is used.
 - One port at a time, and only a program running from the thread's project folder. A server inside Docker is refused.
-- Every app is shown at the same address. Opening a different one clears what the last one stored there, but two of your apps are never fully separated from each other.
+- Every app is shown at the same address. Opening a different one clears what the last one stored there, and apps cannot install service workers, but a tab you left open on one app can still read the next one.
 - **Stop sharing**, turning phone access off, quitting Leo or 12 hours closes it.
 - The app is reached over your tailnet, never the public internet. If it calls a second local port, those calls do not work from the phone.

@@ -47,7 +47,8 @@ impl Core {
             (thread_dir(&st, t), fixing)
         };
         let real = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-        if fixing.iter().any(|other| real(other) == real(&dir)) {
+        let here = real(&dir);
+        if fixing.iter().map(|other| real(other)).any(|other| here.starts_with(&other) || other.starts_with(&here)) {
             return Err("Leo is fixing a pull request in this folder. Review it on your Mac first");
         }
         Ok(dir)

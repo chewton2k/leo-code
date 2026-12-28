@@ -39,13 +39,16 @@ fn secret() -> String {
 }
 
 /// Where to reach the server on `port`, when every program listening there runs from inside one of
-/// `roots` and from none of `barred`.
-fn served_from(port: u16, roots: &[PathBuf], barred: &[PathBuf]) -> Option<SocketAddr> {
+/// `roots` and holds none of `barred`. The outer `None` means something else holds the port, the inner
+/// one that nothing is listening.
+fn served_from(port: u16, roots: &[PathBuf], barred: &[PathBuf]) -> Option<Option<SocketAddr>> {
     let lsof = |args: &[&str]| {
         let mut command = Command::new("/usr/sbin/lsof");
         command.args(["-nP", "-a"]).args(args);
-        let out = crate::env::run_capped(&mut command, Duration::from_secs(3), 64 * 1024);
-        out.map(|(_, out, _)| String::from_utf8_lossy(&out).into_owned()).unwrap_or_default()
+        match crate::env::run_capped(&mut command, Duration::from_secs(3), 64 * 1024) {
+            Ok((status, out, _)) if status.success() => String::from_utf8_lossy(&out).into_owned(),
+            _ => String::new(),
+        }
     };
     let listening = lsof(&[&format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fptn"]);
     let pids: Vec<&str> = listening.lines().filter_map(|line| line.strip_prefix('p')).collect();
@@ -53,10 +56,13 @@ fn served_from(port: u16, roots: &[PathBuf], barred: &[PathBuf]) -> Option<Socke
         pid.parse() != Ok(std::process::id())
             && lsof(&["-p", pid, "-d", "cwd", "-Fn"]).lines().filter_map(|line| line.strip_prefix('n')).any(|cwd| {
                 let cwd = Path::new(cwd);
-                roots.iter().any(|root| cwd.starts_with(root)) && !barred.iter().any(|dir| cwd.starts_with(dir))
+                roots.iter().any(|root| cwd.starts_with(root)) && !barred.iter().any(|dir| cwd.starts_with(dir) || dir.starts_with(cwd))
             })
     };
-    if pids.is_empty() || !pids.iter().all(ours) {
+    if pids.is_empty() {
+        return Some(None);
+    }
+    if !pids.iter().all(ours) {
         return None;
     }
     let (mut kind, mut four, mut six) = ("", false, false);
@@ -68,15 +74,19 @@ fn served_from(port: u16, roots: &[PathBuf], barred: &[PathBuf]) -> Option<Socke
             six |= kind == "IPv6" && (name.starts_with("[::1]:") || name.starts_with("*:"));
         }
     }
-    if four {
+    Some(if four {
         Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
     } else {
         six.then(|| SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)))
-    }
+    })
+}
+
+fn not_served(port: u16) -> (u16, String) {
+    (409, format!("Nothing on port {port} is running from this project's folder."))
 }
 
 /// The server on `port` this thread may show the phone, and which app that is, or why not.
-fn showable(core: &Core, thread: &str, port: u16) -> Result<(SocketAddr, String), (u16, String)> {
+fn showable(core: &Core, thread: &str, port: u16) -> Result<(Option<SocketAddr>, String), (u16, String)> {
     let cwd = core.script_dir(thread).map_err(|why| (409, why.to_string()))?;
     let (project, path, fixing) = {
         let state = core.lock();
@@ -93,8 +103,8 @@ fn showable(core: &Core, thread: &str, port: u16) -> Result<(SocketAddr, String)
     if port < 1024 || port == super::PORT || port == PORT {
         return Err((400, "Use the port of your app's dev server, such as 3000.".into()));
     }
-    let upstream = served_from(port, &roots, &barred).ok_or_else(|| (409, format!("Nothing on port {port} is running from this project's folder.")))?;
-    Ok((upstream, format!("{project}:{port}")))
+    let upstream = served_from(port, &roots, &barred).ok_or_else(|| not_served(port))?;
+    Ok((upstream, format!("{project}:{cwd}:{port}")))
 }
 
 impl Preview {
@@ -102,6 +112,7 @@ impl Preview {
         let machine = machine.ok_or((403, "Tailscale identity could not be verified.".to_string()))?;
         let closes = self.closes.load(Ordering::Acquire);
         let (upstream, app) = showable(core, thread, port)?;
+        let upstream = upstream.ok_or_else(|| not_served(port))?;
         let ticket = secret();
         let now = Instant::now();
         let mut share = self.share.lock().unwrap();
@@ -129,6 +140,17 @@ impl Preview {
         *share = None;
     }
 
+    /// Closes this thread's share, and any share still being opened.
+    pub(super) fn stop(&self, thread: &str) {
+        let mut share = self.share.lock().unwrap();
+        self.closes.fetch_add(1, Ordering::Release);
+        share.take_if(|share| share.thread == thread);
+    }
+
+    fn end(&self, session: &str) {
+        self.share.lock().unwrap().take_if(|share| share.session == session);
+    }
+
     pub(super) fn port_for(&self, thread: &str) -> Option<u16> {
         let share = self.share.lock().unwrap();
         share.as_ref().filter(|share| share.thread == thread && share.since.elapsed() <= LIFETIME).map(|share| share.port)
@@ -153,7 +175,7 @@ impl Preview {
         let share = ours().filter(|share| machine == Some(share.machine.as_str()))?;
         let paired = remote.level_of(&share.device, machine).is_some_and(|level| level >= Level::Approve);
         if !paired || share.since.elapsed() > LIFETIME || !core.lock().settings.remote {
-            self.close();
+            self.end(&share.session);
             return None;
         }
         if share.checked.elapsed() <= RECHECK {
@@ -164,7 +186,11 @@ impl Preview {
         if share.checked.elapsed() <= RECHECK {
             return Some((share.port, share.upstream));
         }
-        let (upstream, _) = showable(core, &share.thread, share.port).ok()?;
+        let Ok((upstream, _)) = showable(core, &share.thread, share.port) else {
+            self.end(&share.session);
+            return None;
+        };
+        let upstream = upstream?;
         let mut open = self.share.lock().unwrap();
         let open = open.as_mut().filter(|open| open.session == share.session)?;
         (open.checked, open.upstream) = (Instant::now(), upstream);
@@ -177,11 +203,10 @@ fn waiting(error: &std::io::Error) -> bool {
 }
 
 /// The head of one message and whatever of its body came with it; `data` is what was already read.
-fn read_until_blank(stream: &mut TcpStream, mut data: Vec<u8>, limit: Duration, open: &dyn Fn() -> bool) -> Option<(String, Vec<u8>)> {
-    let deadline = Instant::now() + limit;
+fn read_until_blank(stream: &mut TcpStream, mut data: Vec<u8>, deadline: Instant, open: &dyn Fn() -> bool) -> Option<(String, Vec<u8>)> {
     let mut buffer = [0; 16 * 1024];
     loop {
-        if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+        if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n").filter(|at| *at <= HEAD) {
             let rest = data.split_off(at + 4);
             data.truncate(at);
             return String::from_utf8(data).ok().map(|head| (head, rest));
@@ -216,10 +241,25 @@ const FORGET_LEGACY: &str = "\r\nSet-Cookie: leo_token=; Path=/; Max-Age=0";
 
 const HOP: [&str; 6] = ["connection", "keep-alive", "proxy-connection", "proxy-authorization", "expect", "upgrade"];
 
+fn token(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// The headers that `Connection` names, apart from the ones that frame the message.
+fn nominated(head: &str) -> Vec<String> {
+    headers(head)
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !["host", "content-length", "transfer-encoding", "upgrade"].contains(&name.as_str()))
+        .collect()
+}
+
 /// The request as the dev server should see it: addressed to itself, with none of Leo's cookies.
 fn forwarded(head: &str, port: u16, upgrade: Option<&str>) -> String {
     let local = format!("http://localhost:{port}");
     let host = header(head, "host").unwrap_or_default();
+    let own = nominated(head);
     let mut out = head.split("\r\n").next().unwrap_or_default().to_string();
     for (name, value) in headers(head) {
         let lower = name.to_ascii_lowercase();
@@ -236,7 +276,7 @@ fn forwarded(head: &str, port: u16, upgrade: Option<&str>) -> String {
                 }
                 kept.join("; ")
             }
-            hop if HOP.contains(&hop) => continue,
+            hop if HOP.contains(&hop) || own.iter().any(|name| name == hop) => continue,
             _ => value.to_string(),
         };
         out.push_str(&format!("\r\n{name}: {value}"));
@@ -252,10 +292,11 @@ fn forwarded(head: &str, port: u16, upgrade: Option<&str>) -> String {
 /// The response as the phone should see it: one per connection, no `leo_` cookie, redirects kept on the preview.
 /// Never cached, since every port is shown on the same address.
 fn answered(head: &str, port: u16, upgraded: bool) -> String {
+    let own = nominated(head);
     let mut out = head.split("\r\n").next().unwrap_or_default().to_string();
     for (name, value) in headers(head) {
         let lower = name.to_ascii_lowercase();
-        if (HOP.contains(&lower.as_str()) && !(upgraded && lower == "upgrade")) || (lower == "set-cookie" && value.trim_start().starts_with("leo_")) {
+        if own.contains(&lower) || (HOP.contains(&lower.as_str()) && !(upgraded && lower == "upgrade")) || (lower == "set-cookie" && value.trim_start().starts_with("leo_")) {
             continue;
         }
         if !upgraded && (lower == "cache-control" || lower == "expires") {
@@ -334,14 +375,14 @@ pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
     if client.set_nonblocking(false).is_err() || client.set_write_timeout(Some(Duration::from_secs(30))).is_err() {
         return;
     }
-    let Some((head, mut body)) = read_until_blank(&mut client, Vec::new(), REQUEST_LIMIT, &|| true) else { return };
+    let Some((head, mut body)) = read_until_blank(&mut client, Vec::new(), Instant::now() + REQUEST_LIMIT, &|| true) else { return };
     let mut first = head.split("\r\n").next().unwrap_or_default().split(' ');
     let (Some(method), Some(target), Some(version), None) = (first.next(), first.next(), first.next(), first.next()) else { return };
     if !target.starts_with('/') || !version.starts_with("HTTP/1.") {
         return;
     }
     let malformed = head.split("\r\n").any(|line| line.contains(['\r', '\n']))
-        || head.split("\r\n").skip(1).any(|line| line.split_once(':').is_none_or(|(name, _)| name.is_empty() || name.contains(char::is_whitespace)));
+        || head.split("\r\n").skip(1).any(|line| line.split_once(':').is_none_or(|(name, _)| !token(name)));
     if malformed {
         return say(&mut client, 400, "", "Bad request.");
     }
@@ -363,6 +404,10 @@ pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
     }
     let session = cookie_named(cookies, COOKIE).unwrap_or_default().to_string();
     let Some((port, upstream)) = remote.preview.current(core, remote, &session, machine) else { return say(&mut client, 401, "", CLOSED) };
+    // A service worker would outlive the share and answer for the next app at this address.
+    if header(&head, "service-worker").is_some() {
+        return say(&mut client, 403, "", "Previews cannot install service workers.");
+    }
     if header(&head, "transfer-encoding").is_some() {
         return say(&mut client, 411, "", "Send a length with this request.");
     }
@@ -388,8 +433,9 @@ pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
     }
     pump(&mut client, &mut server, length - body.len() as u64, QUIET, &open);
     let mut seen = Vec::new();
+    let deadline = Instant::now() + QUIET;
     let (reply, rest, status) = loop {
-        let Some((reply, rest)) = read_until_blank(&mut server, seen, QUIET, &open) else {
+        let Some((reply, rest)) = read_until_blank(&mut server, seen, deadline, &open).filter(|_| open()) else {
             return say(&mut client, 502, "", &format!("The app on port {port} did not answer."));
         };
         let status: u16 = reply.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -401,7 +447,10 @@ pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
     if !open() {
         return say(&mut client, 401, "", CLOSED);
     }
-    let upgraded = status == 101 && upgrade.is_some();
+    let upgraded = status == 101;
+    if upgraded && (upgrade.is_none() || !header(&reply, "upgrade").is_some_and(|kind| kind.eq_ignore_ascii_case("websocket"))) {
+        return say(&mut client, 502, "", &format!("The app on port {port} tried to switch protocols."));
+    }
     if client.write_all(answered(&reply, port, upgraded).as_bytes()).is_err() {
         return;
     }
