@@ -44,7 +44,6 @@ impl PullRun {
 enum Next {
     Wait,
     Fix,
-    GiveUp,
     Merge,
     Settle,
     Off(String),
@@ -102,8 +101,8 @@ fn next(pr: &Pr, w: &PullWatch, seen: &Seen) -> Next {
         return Next::Merge;
     }
     let settled = pr.count(CheckState::Pending) == 0;
-    if w.fix && !w.stopped && !pr.fork && pr.head != w.committed && seen.idle && seen.on_branch && settled && unseen_work(pr, w) {
-        return if w.tries >= w.cap { Next::GiveUp } else { Next::Fix };
+    if w.fix && !pr.fork && pr.head != w.committed && seen.idle && seen.on_branch && settled && unseen_work(pr, w) {
+        return Next::Fix;
     }
     Next::Wait
 }
@@ -162,7 +161,7 @@ impl Core {
             let st = self.lock();
             let on = |t: &&Thread| {
                 let w = &t.harness.pull;
-                may_watch(t) && !t.worktree_pending && (w.merge || w.fix && !w.stopped && !t.archived || t.uncommitted())
+                may_watch(t) && !t.worktree_pending && (w.merge || w.fix && !t.archived || t.uncommitted())
             };
             st.threads.iter().filter(on).map(|t| (t.id.clone(), thread_dir(&st, t), t.harness.pull.number)).collect()
         };
@@ -250,12 +249,6 @@ impl Core {
         match step {
             Next::Wait => {}
             Next::Fix => return self.fix(thread, dir, pr, true, true),
-            Next::GiveUp => {
-                let check = pr.failed().next().map_or("The review still asks for changes.".into(), |c| format!("The {} check still fails.", c.name));
-                let mut tries = 0;
-                self.set_pull_watch(thread, pr.number, |w| (w.stopped, tries) = (true, w.tries));
-                self.notice(thread, format!("Automatic fixing stopped after {tries} {}. {check}", if tries == 1 { "try" } else { "tries" }));
-            }
             Next::Merge => self.merge_ready(thread, dir, pr),
             Next::Settle => self.settle_pull(thread, pr.number),
             Next::Off(why) => {
@@ -348,13 +341,12 @@ impl Core {
         }
         let claimed = self.update(|st| {
             let t = st.thread(thread)?;
-            if !free(st, t) || t.uncommitted() || !may_watch(t) || auto && (t.archived || !t.harness.pull.fix || t.harness.pull.stopped) || !st.settings.prefs(t.provider).enabled {
+            if !free(st, t) || t.uncommitted() || !may_watch(t) || auto && (t.archived || !t.harness.pull.fix) || !st.settings.prefs(t.provider).enabled {
                 return None;
             }
             let t = st.thread_mut(thread)?;
             let before = t.harness.pull.clone();
             let mut watch = before.of(pr.number);
-            watch.tries += u8::from(auto);
             watch.tried_head = pr.head.clone();
             // Added to, never replaced: a failed read of the comments looks like there are none.
             for c in pr.open_comments(auto) {
@@ -422,22 +414,21 @@ mod tests {
     const NOW: Seen = Seen { idle: true, on_branch: true, green_for: STEADY };
 
     #[test]
-    fn automatic_fixing_asks_once_per_commit_and_stops_at_its_cap() {
+    fn automatic_fixing_asks_once_per_commit() {
         let failed = pr(CheckState::Failed);
-        let on = PullWatch { number: 42, fix: true, cap: 1, ..Default::default() };
+        let on = PullWatch { number: 42, fix: true, ..Default::default() };
         assert_eq!(next(&failed, &on, &NOW), Next::Fix);
         assert_eq!(next(&failed, &PullWatch { fix: false, ..on.clone() }, &NOW), Next::Wait);
         assert_eq!(next(&Pr { fork: true, ..failed.clone() }, &on, &NOW), Next::Wait);
         assert_eq!(next(&failed, &on, &Seen { idle: false, ..NOW }), Next::Wait);
         assert_eq!(next(&failed, &on, &Seen { on_branch: false, ..NOW }), Next::Wait);
-        let tried = PullWatch { tries: 1, tried_head: "aaa".into(), ..on.clone() };
+        let tried = PullWatch { tried_head: "aaa".into(), ..on.clone() };
         assert_eq!(next(&failed, &tried, &NOW), Next::Wait, "the same commit is not tried twice");
         let newer = Pr { head: "bbb".into(), ..failed.clone() };
-        assert_eq!(next(&newer, &tried, &NOW), Next::GiveUp);
+        assert_eq!(next(&newer, &tried, &NOW), Next::Fix);
         let waiting = PullWatch { committed: "aaa".into(), ..on.clone() };
         assert_eq!(next(&failed, &waiting, &NOW), Next::Wait, "leo's commit is not pushed yet");
         assert_eq!(next(&newer, &waiting, &NOW), Next::Fix);
-        assert_eq!(next(&newer, &PullWatch { stopped: true, ..tried.clone() }, &NOW), Next::Wait);
         let mut half = newer.clone();
         half.checks.push(Check { name: "e2e".into(), state: CheckState::Pending, link: String::new() });
         assert_eq!(next(&half, &on, &NOW), Next::Wait, "checks are still running");
@@ -505,7 +496,7 @@ mod tests {
         assert!(prompt.contains(crate::github::FIX_RULES));
         assert!(core.begin_fix(&id, &failed, request, true).is_none(), "the thread is busy");
         let watch = |core: &Core| core.lock().thread(&id).unwrap().harness.pull.clone();
-        assert_eq!((watch(&core).tries, watch(&core).tried_head.as_str(), watch(&core).fixing.unwrap().turn), (1, "aaa", turn));
+        assert_eq!((watch(&core).tried_head.as_str(), watch(&core).fixing.unwrap().turn), ("aaa", turn));
         assert!(!core.lock().thread(&id).unwrap().items.iter().any(|i| i.text.contains(crate::github::FIX_RULES)));
         core.finish_turn(&id, turn, TurnEnd::Failed("network".into()));
         assert!(!core.lock().thread(&id).unwrap().uncommitted(), "a fix that failed is not committed");

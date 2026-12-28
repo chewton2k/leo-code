@@ -382,8 +382,7 @@ impl App {
             |ui| {
                 let tag = |ui: &mut Ui, text: &str, color| ui.label(RichText::new(text).size(SMALL).color(color));
                 if fixing {
-                    let text = if committing && !busy { "Committing…".into() } else if watch.fix && watch.tries > 0 { format!("Try {} of {}", watch.tries, watch.cap) } else { "Fixing…".into() };
-                    tag(ui, &text, p().agent);
+                    tag(ui, if committing && !busy { "Committing…" } else { "Fixing…" }, p().agent);
                 } else if merging {
                     tag(ui, "Merging…", color);
                 } else if open && pr.conflicting {
@@ -516,20 +515,8 @@ impl App {
             let toggled = switch_row(ui, "Fix automatically", "Commits a fix when a check fails or a review asks for changes. You push it", &mut fix);
             self.hot.insert("pr-auto", toggled.rect);
             if fix != watch.fix {
-                self.core.set_pull_watch(&t.id, pr.number, |w| (w.fix, w.tries, w.stopped, w.tried_head, w.tried_comments, w.committed) = (fix, 0, false, String::new(), vec![], String::new()));
+                self.core.set_pull_watch(&t.id, pr.number, |w| (w.fix, w.tried_head, w.tried_comments, w.committed) = (fix, String::new(), vec![], String::new()));
             }
-        }
-        if alone && fix {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                name(ui, "Stop after");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let mut cap = watch.cap;
-                    if choice(ui, &mut cap, &[(1, "1 try"), (3, "3"), (5, "5")]) {
-                        self.core.set_pull_watch(&t.id, pr.number, |w| (w.cap, w.tries, w.stopped) = (cap, 0, false));
-                    }
-                });
-            });
         }
         if pr.conflicting {
             return;
