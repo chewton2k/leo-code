@@ -677,15 +677,23 @@ impl App {
                     }
                     ui.add_space(6.0);
                     let border = if error.is_some() { p().danger } else { p().line };
+                    let mut submitted = false;
                     Frame::new().fill(p().raised).stroke(Stroke::new(2.0, border)).corner_radius(12).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let edit = egui::TextEdit::singleline(input)
                             .font(mono(26.0))
                             .horizontal_align(Align::Center)
-                            .hint_text("K7QF-M3XD")
                             .frame(Frame::NONE)
                             .desired_width(ui.available_width());
-                        if ui.add(edit).changed() {
+                        let response = ui.add(edit);
+                        if input.is_empty() {
+                            ui.painter().text(response.rect.center(), egui::Align2::CENTER_CENTER, "XXXX-XXXX", mono(26.0), p().faint.gamma_multiply(0.5));
+                        }
+                        if !*manual && ui.memory(|m| m.focused().is_none()) {
+                            response.request_focus();
+                        }
+                        submitted = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if response.changed() {
                             let (formatted, _) = format_code_input(input);
                             *input = formatted;
                             *error = None;
@@ -708,7 +716,7 @@ impl App {
                         let connect = halves[1].add_enabled_ui(ready, |ui| {
                             ui.add_sized(size, egui::Button::new(RichText::new("Connect").color(p().page)).fill(p().accent).stroke(Stroke::NONE).corner_radius(8))
                         }).inner;
-                        if connect.clicked() {
+                        if connect.clicked() || (ready && submitted) {
                             let target_host = host.trim().to_string();
                             let target_name = if name.is_empty() { crate::remote::envs_display_name(&target_host) } else { name.clone() };
                             start_join = Some((target_host, target_name, *manual, input.clone()));
