@@ -2768,6 +2768,9 @@ function note(text, tone, retry, actionLabel) {
 
 // A 401 for a token this tab has already replaced says nothing about the current one.
 async function authed(path, options = {}) {
+  // An id from another Mac with dot segments would otherwise move the request to a different route.
+  const route = path.split("?")[0];
+  if (new URL(route, location.origin).pathname !== route) throw 400;
   const used = token;
   const response = await fetch(path, { ...options, headers: { ...options.headers, Authorization: "Bearer " + used } });
   if (response.status === 401 && used !== token) throw 0;
@@ -2844,7 +2847,7 @@ async function act(thread, action, body, key, refused, macId) {
 
 function reply(item, body, control) {
   for (const other of control.parentElement.children) other.disabled = true;
-  act(current, "approvals/" + item.id, body, item.id, { 409: "That was already answered or has expired." });
+  act(current, "approvals/" + encodeURIComponent(item.id), body, item.id, { 409: "That was already answered or has expired." });
 }
 
 function sectionLabel(text, opts) {
@@ -5546,8 +5549,9 @@ function approval(item) {
 }
 
 function questions(card, item) {
-  if (!picked.has(item.id)) picked.set(item.id, item.questions.map(() => []));
-  const chosen = picked.get(item.id);
+  const draft = `${activeMac()}:${current}:${item.id}`;
+  if (!picked.has(draft)) picked.set(draft, item.questions.map(() => []));
+  const chosen = picked.get(draft);
   item.questions.forEach((question, index) => {
     card.append(el("strong", "", question.question));
     const choices = el("div", "choices");
@@ -7491,9 +7495,10 @@ async function ptrRunRefresh() {
         showThread(data);
       }
     } else {
-      const [data] = await Promise.all([api("/api/threads"), fetchEnvsAndListings(true)]);
+      const data = await api("/api/threads");
       if (runId === ptrState.runId && view.name === "home") {
         showHome(data);
+        fetchEnvsAndListings(true).then(() => view.name === "home" && showHome(data));
       }
     }
     if (failures) {

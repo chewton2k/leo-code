@@ -529,7 +529,8 @@ struct Request {
     agent: String,
     file_name: String,
     thread_id: String,
-    relayed: bool,
+    /// The level of the phone behind a request another Mac passed on.
+    relayed: Option<Level>,
     body: Vec<u8>,
 }
 
@@ -563,7 +564,7 @@ fn turned_away(core: &Core, request: &Request, peer: &Peer) -> Option<Reply> {
         return None;
     }
     let machine = peer.machine_id.as_deref();
-    if request.method == "POST" && (request.path == "/api/pair" || request.path == "/api/pair/mac") && request.relayed {
+    if request.method == "POST" && (request.path == "/api/pair" || request.path == "/api/pair/mac") && request.relayed.is_some() {
         return Some(answer(403, json!({"error": "Passed-on requests cannot pair devices."})));
     }
     if request.method == "POST" && request.path == "/api/pair" {
@@ -703,7 +704,7 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
         return Err(400);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let (mut token, mut agent, mut file_name, mut thread_id, mut relayed, mut length) = (String::new(), String::new(), String::new(), String::new(), false, 0);
+    let (mut token, mut agent, mut file_name, mut thread_id, mut relayed, mut length) = (String::new(), String::new(), String::new(), String::new(), None, 0);
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
         let value = value.trim();
@@ -716,7 +717,7 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
         } else if name.eq_ignore_ascii_case("x-thread-id") {
             thread_id = value.chars().take(128).collect();
         } else if name.eq_ignore_ascii_case("x-leo-relayed") {
-            relayed = true;
+            relayed = Some(serde_json::from_value(json!(value)).unwrap_or(Level::Look));
         } else if name.eq_ignore_ascii_case("content-length") {
             length = value.parse::<usize>().map_err(|_| 413u16)?;
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
@@ -797,11 +798,12 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
         };
     }
     let Some(level) = remote.admit(core, &request.token, machine) else { return answer(401, json!({})) };
+    let level = request.relayed.map_or(level, |phone| level.min(phone));
     let is_mac = remote.is_mac_caller(&request.token, machine);
-    if (request.relayed || is_mac) && matches!(parts.as_slice(), ["api", "envs", ..]) {
+    if (request.relayed.is_some() || is_mac) && matches!(parts.as_slice(), ["api", "envs", ..]) {
         return answer(403, json!({"error": "Passed-on requests cannot be passed on again."}));
     }
-    if request.relayed
+    if request.relayed.is_some()
         && let ["api", rest @ ..] = parts.as_slice()
         && envs::forward_spec(&request.method, rest).is_none()
     {
@@ -6160,7 +6162,7 @@ mod tests {
     fn relay_enforces_lower_level_on_both_sides() {
         let home = Running::new();
         let target = Running::relayed(Some("secret-target"));
-        let (mac_id, target_dev_id, _) = link_mac_to_running(&home, &target, "secret-target", "leo-studio", "Mac Studio", Level::Send);
+        let (mac_id, target_dev_id, link_key) = link_mac_to_running(&home, &target, "secret-target", "leo-studio", "Mac Studio", Level::Send);
         let dial = MockDial::start(vec![("leo-studio".into(), target.addr, "secret-target".into(), "100.101.2.3".into(), "node-home".into())]);
         home.core.remote.get().unwrap().set_dial_endpoint(Some((dial.addr, dial.secret.clone())));
 
@@ -6185,6 +6187,17 @@ mod tests {
             403,
             "home Mac blocks Send when phone is Look"
         );
+
+        let item = target.ask(Item::new(Kind::Approval { request: "0".into(), answer: None }, "Run?"));
+        let passed_on = |level: &str| {
+            let request = format!(
+                "secret-target 100.101.2.3 node-home\nPOST /api/threads/{}/messages HTTP/1.1\r\nHost: leo-studio\r\nAuthorization: Bearer {link_key}\r\nX-Leo-Relayed: {level}\r\nContent-Length: 2\r\n\r\n{{}}",
+                target.id
+            );
+            target.raw(&request).0
+        };
+        assert_eq!((passed_on("look"), passed_on("nonsense")), (403, 403), "the target holds the phone's level too: {item}");
+        assert_ne!(passed_on("send"), 403);
 
         target.core.remote.get().unwrap().set_level(&target.core, &target_dev_id, Level::Look).unwrap();
         assert_eq!(
@@ -6239,7 +6252,7 @@ mod tests {
         assert_eq!(target.raw(&direct_hop).0, 403, "Mac link key cannot hop to a third Mac even without X-Leo-Relayed");
 
         let relayed_files = format!(
-            "secret-target 100.101.2.3 node-home\nGET /api/threads/{}/files HTTP/1.1\r\nHost: leo-studio\r\nAuthorization: Bearer {link_key}\r\nX-Leo-Relayed: 1\r\n\r\n",
+            "secret-target 100.101.2.3 node-home\nGET /api/threads/{}/files HTTP/1.1\r\nHost: leo-studio\r\nAuthorization: Bearer {link_key}\r\nX-Leo-Relayed: approve\r\n\r\n",
             target.id
         );
         assert_eq!(target.raw(&relayed_files).0, 403, "X-Leo-Relayed refuses non-allowlisted routes on target");

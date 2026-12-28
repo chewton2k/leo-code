@@ -88,7 +88,11 @@ impl MacCache {
     fn store_listing(&mut self, now: i64, val: &Value) {
         let size = serde_json::to_vec(val).map(|b| b.len()).unwrap_or(usize::MAX);
         if size <= MAX_CACHE_LISTING_BYTES {
-            self.listing = Some((now, val.clone()));
+            let mut listing = val.clone();
+            if let Some(fields) = listing.as_object_mut() {
+                fields.remove("level");
+            }
+            self.listing = Some((now, listing));
         }
         if let Some(threads) = val["threads"].as_array() {
             self.busy = Some(
@@ -433,7 +437,7 @@ fn open_peer(endpoint: &(SocketAddr, String), host: &str) -> Result<TcpStream, S
 }
 
 struct HttpOpts {
-    relayed: bool,
+    relayed: Option<Level>,
     max_bytes: usize,
     deadline: Instant,
 }
@@ -454,7 +458,9 @@ fn exchange_http_bounded(
     }
     let payload = body.unwrap_or("");
     let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
-    let relayed_hdr = if relayed { "X-Leo-Relayed: 1\r\n" } else { "" };
+    let relayed_hdr = relayed
+        .and_then(|level| serde_json::to_value(level).ok()?.as_str().map(|level| format!("X-Leo-Relayed: {level}\r\n")))
+        .unwrap_or_default();
     let content_type = if body.is_some() { "Content-Type: application/json\r\n" } else { "" };
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{auth}{relayed_hdr}{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -543,8 +549,13 @@ fn exchange_http(
         host,
         token,
         body,
-        HttpOpts { relayed: false, max_bytes: MAX_REPLY_BYTES, deadline: Instant::now() + IO_TIMEOUT },
+        HttpOpts { relayed: None, max_bytes: MAX_REPLY_BYTES, deadline: Instant::now() + IO_TIMEOUT },
     )
+}
+
+/// Whether text from another Mac repeats a recognisable piece of the key to it.
+fn echoes(text: &str, key: &str) -> bool {
+    key.as_bytes().windows(16).any(|piece| text.as_bytes().windows(16).any(|window| window == piece))
 }
 
 fn pair_over_stream(stream: TcpStream, host: &str, display_name: &str, code: &str, my_name: &str) -> Result<LinkedMac, PairError> {
@@ -553,10 +564,12 @@ fn pair_over_stream(stream: TcpStream, host: &str, display_name: &str, code: &st
     let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     match status {
         200 => {
-            let key = parsed["key"].as_str().filter(|k| !k.is_empty()).ok_or_else(|| PairError::Refused("Invalid pairing reply.".into()))?;
+            let usable = |key: &&str| !key.is_empty() && key.len() <= 128 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            let key = parsed["key"].as_str().filter(usable).ok_or_else(|| PairError::Refused("Invalid pairing reply.".into()))?;
             let level: Level = serde_json::from_value(parsed["level"].clone()).map_err(|_| PairError::Refused("Invalid pairing reply.".into()))?;
-            let name = clean_text(parsed["name"].as_str().unwrap_or(display_name), NAME_CAP, display_name);
-            let version = clean_text(parsed["version"].as_str().unwrap_or(""), 32, "");
+            let said = |field: &str, fallback: &str, cap| clean_text(parsed[field].as_str().filter(|text| !echoes(text, key)).unwrap_or(fallback), cap, fallback);
+            let name = said("name", display_name, NAME_CAP);
+            let version = said("version", "", 32);
             Ok(LinkedMac {
                 id: uuid::Uuid::new_v4().simple().to_string(),
                 name,
@@ -589,15 +602,16 @@ fn check_over_stream(stream: TcpStream, mac: &LinkedMac) -> Result<(String, Leve
         &mac.host,
         Some(&mac.key),
         None,
-        HttpOpts { relayed: false, max_bytes: MAX_REPLY_BYTES, deadline: Instant::now() + FORWARD_TIMEOUT },
+        HttpOpts { relayed: None, max_bytes: MAX_REPLY_BYTES, deadline: Instant::now() + FORWARD_TIMEOUT },
     )
     .map_err(|e| (MacState::Offline(e), false))?;
     match status {
         200 => {
             let parsed: Value = serde_json::from_str(&text).map_err(|_| (MacState::Offline("Invalid response".into()), false))?;
             let level: Level = serde_json::from_value(parsed["level"].clone()).map_err(|_| (MacState::Offline("Invalid response".into()), false))?;
-            let name = clean_text(parsed["name"].as_str().unwrap_or(&mac.name), NAME_CAP, &mac.name);
-            let version = clean_text(parsed["version"].as_str().unwrap_or(&mac.version), 32, &mac.version);
+            let said = |field: &str, fallback: &str, cap| clean_text(parsed[field].as_str().filter(|text| !echoes(text, &mac.key)).unwrap_or(fallback), cap, fallback);
+            let name = said("name", &mac.name, NAME_CAP);
+            let version = said("version", &mac.version, 32);
             Ok((name, level, version))
         }
         401 => Err((MacState::Offline("Removed on the other Mac".into()), true)),
@@ -613,7 +627,7 @@ fn unlink_over_stream(stream: TcpStream, host: &str, key: &str, deadline: Instan
         host,
         Some(key),
         Some("{}"),
-        HttpOpts { relayed: false, max_bytes: MAX_REPLY_BYTES, deadline },
+        HttpOpts { relayed: None, max_bytes: MAX_REPLY_BYTES, deadline },
     )?;
     match status {
         200 | 401 => Ok(()),
@@ -796,7 +810,7 @@ pub(super) fn forward(
         &mac.host,
         Some(&mac.key),
         body.as_deref(),
-        HttpOpts { relayed: true, max_bytes: MAX_FORWARD_REPLY_BYTES, deadline },
+        HttpOpts { relayed: Some(phone_level), max_bytes: MAX_FORWARD_REPLY_BYTES, deadline },
     ) {
         Ok(res) => res,
         Err(why) => {
@@ -830,6 +844,9 @@ pub(super) fn forward(
             }
         }
     };
+    if parsed.to_string().contains(&mac.key) {
+        return answer(502, json!({"error": "Refused unsafe response from target Mac."}));
+    }
     let mut dirty = false;
     {
         let mut envs = remote.envs.lock().unwrap();
@@ -846,12 +863,12 @@ pub(super) fn forward(
                     target_level_update = Some(target_level);
                 }
                 if matches!(spec.kind, ForwardKind::Env)
-                    && let Some(name) = parsed["name"].as_str()
+                    && let Some(name) = parsed["name"].as_str().filter(|name| !echoes(name, &mac.key))
                 {
                     name_update = Some(clean_text(name, NAME_CAP, &mac.name));
                 }
                 if matches!(spec.kind, ForwardKind::Env)
-                    && let Some(ver) = parsed["version"].as_str()
+                    && let Some(ver) = parsed["version"].as_str().filter(|ver| !echoes(ver, &mac.key))
                 {
                     ver_update = Some(clean_text(ver, 32, &mac.version));
                 }
