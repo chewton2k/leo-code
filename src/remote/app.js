@@ -2134,7 +2134,7 @@ function loadMedia(threadId, itemId, entry) {
     mediaCache.delete(oldestKey);
   }
   const slot = { key, kind: entry.kind, url: "", html: "", error: false, ready: false, promise: null };
-  slot.promise = authed(`/api/threads/${encodeURIComponent(threadId)}/media/${encodeURIComponent(itemId)}/${entry.index}`)
+  slot.promise = authed(`/api/threads/${encodeURIComponent(threadId)}/media/${encodeURIComponent(itemId)}/${entry.index}`, {})
     .then(async (res) => {
       if (res.status === 401) {
         signedOut();
@@ -2432,7 +2432,7 @@ function note(text, tone, retry, actionLabel) {
 }
 
 // A 401 for a token this tab has already replaced says nothing about the current one.
-async function authed(path, options) {
+async function authed(path, options = {}) {
   const used = token;
   const response = await fetch(path, { ...options, headers: { ...options.headers, Authorization: "Bearer " + used } });
   if (response.status === 401 && used !== token) throw 0;

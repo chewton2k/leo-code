@@ -60,7 +60,7 @@ const TEXT_EXTS: &[&str] = &[
     "txt", "md", "markdown", "json", "csv", "tsv", "log", "yaml", "yml", "toml", "xml",
     "rs", "js", "ts", "jsx", "tsx", "py", "go", "sh", "css", "html", "sql", "diff", "patch",
 ];
-const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'";
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'";
 const HTML_MEDIA_POLICY: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'none'; sandbox";
 const MEDIA_IMAGE_CAP: u64 = ATTACHMENT_FILE_CAP as u64;
 
@@ -533,8 +533,10 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: IpAddr) {
         return;
     }
     let deadline = Instant::now() + REQUEST_LIMIT;
+    let mut media_path = false;
     let reply = match read_head(&mut stream, deadline) {
         Ok((mut request, mut body, length)) => {
+            media_path = request.path.starts_with("/api/threads/");
             if !core.lock().settings.remote {
                 answer(403, json!({}))
             } else if let Some(refusal) = turned_away(core, &request) {
@@ -568,7 +570,7 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: IpAddr) {
         Err(code) => answer(code, json!({})),
     };
     let (code, kind, body) = reply;
-    let csp = if kind.starts_with("text/html") && request.path.starts_with("/api/threads/") {
+    let csp = if kind.starts_with("text/html") && media_path {
         HTML_MEDIA_POLICY
     } else {
         POLICY
@@ -3446,7 +3448,8 @@ mod tests {
         assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/6", r.id), &look).0, 404, "unreferenced index");
         assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/..%2f..%2fetc%2fpasswd", r.id), &look).0, 400, "encoded traversal");
         assert_eq!(fetch("GET", &format!("/api/threads/{}/media/missing/0", r.id), &look).0, 404, "missing item");
-        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{}/0", r.id, unreferenced.display()), &look).0, 404, "unreferenced path");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{}/0", r.id, unreferenced.display()), &look).0, 403, "unreferenced path refused at Look level");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{}/0", r.id, unreferenced.display()), &r.token).0, 404, "unreferenced path not found");
         assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/../../etc/passwd", r.id), &look).0, 403, "raw traversal blocked by default Approve level");
 
         let wall_dir = r._dir.0.join("other-project");
@@ -3462,7 +3465,10 @@ mod tests {
                 name: "Other".into(),
                 path: wall_dir.to_string_lossy().into_owned(),
                 archived: false,
-                overrides: ProjectOverrides::default(),
+                setup: String::new(),
+                scripts: vec![],
+                muted: false,
+                overrides: Overrides::default(),
             });
             let t = st.thread_mut(&r.id).unwrap();
             t.walled = true;
