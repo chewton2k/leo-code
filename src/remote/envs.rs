@@ -764,6 +764,7 @@ pub(super) fn forward(
         }
         let mac_count = envs.in_flight.get(mac_id).copied().unwrap_or(0);
         if mac_count >= MAX_IN_FLIGHT_PER_MAC || envs.in_flight_total >= MAX_IN_FLIGHT_TOTAL {
+            drop(envs);
             return offline_reply(remote, mac_id, &spec.kind, 503, "This Mac is busy or slow to respond.");
         }
         let Some(endpoint) = envs.dial.clone() else {

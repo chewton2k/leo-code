@@ -6311,6 +6311,18 @@ mod tests {
         });
 
         std::thread::sleep(Duration::from_millis(100));
+        let waiting: Vec<_> = (0..3)
+            .map(|_| {
+                let mut s = TcpStream::connect(home.addr).unwrap();
+                let req = format!("GET /api/envs/{slow_id}/threads HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {}\r\n\r\n", home.token);
+                s.write_all(req.as_bytes()).unwrap();
+                s
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(home.get(&format!("/api/envs/{slow_id}/threads")).0, 503, "a fifth request to a busy Mac is turned away");
+        assert_eq!(home.get("/api/envs").0, 200, "and nothing is left locked");
+        drop(waiting);
         let started = Instant::now();
         assert_eq!(home.get(&format!("/api/envs/{fast_id}/threads")).0, 200);
         assert!(started.elapsed() < Duration::from_secs(2), "slow Mac must not block fast Mac");
