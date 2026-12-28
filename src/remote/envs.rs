@@ -1,22 +1,33 @@
-use super::{Level, PORT, Remote, read_before, tailnet};
+use super::{LEVEL_REFUSED, Level, PORT, Remote, Reply, answer, device_name, read_before, tailnet};
 use crate::core::{Core, unix_now};
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MACS_FILE: &str = "env-macs";
 const MAX_REPLY_BYTES: usize = 64 * 1024;
+const MAX_FORWARD_REPLY_BYTES: usize = 512 * 1024;
+const MAX_CACHE_LISTING_BYTES: usize = 256 * 1024;
+const MAX_CACHE_TRANSCRIPTS: usize = 8;
+const MAX_CACHE_TRANSCRIPTS_BYTES: usize = 512 * 1024;
 const MAX_LINE_BYTES: usize = 256;
 const MAX_PEERS: usize = 256;
+const MAX_IN_FLIGHT_PER_MAC: usize = 4;
+const MAX_IN_FLIGHT_TOTAL: usize = 8;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 const NAME_CAP: usize = 64;
+const RECHECK_AFTER: Duration = Duration::from_secs(20);
 const HOST_CAP: usize = 253;
+const SEG_CAP: usize = 128;
+const TARGET_LEVEL_REFUSED: &str = "That Mac does not allow this Mac to do that. Change it on that Mac in Settings → Environments.";
+const NO_FORWARD_MSG: &str = "This action cannot be passed on to another Mac.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerInfo {
@@ -65,14 +76,79 @@ pub enum PairError {
 }
 
 #[derive(Default)]
+struct MacCache {
+    listing: Option<(i64, Value)>,
+    transcripts: HashMap<String, (i64, usize, Value)>,
+    transcripts_bytes: usize,
+    latency_ms: Option<u64>,
+    busy: Option<usize>,
+    projects: Vec<String>,
+}
+
+impl MacCache {
+    fn store_listing(&mut self, now: i64, val: &Value) {
+        let size = serde_json::to_vec(val).map(|b| b.len()).unwrap_or(usize::MAX);
+        if size <= MAX_CACHE_LISTING_BYTES {
+            let mut listing = val.clone();
+            if let Some(fields) = listing.as_object_mut() {
+                fields.remove("level");
+            }
+            self.listing = Some((now, listing));
+        }
+        if let Some(threads) = val["threads"].as_array() {
+            self.busy = Some(
+                threads
+                    .iter()
+                    .filter(|t| matches!(t["status"].as_str(), Some("Running" | "WaitingApproval")))
+                    .count(),
+            );
+        }
+        if let Some(projects) = val["projects"].as_array() {
+            self.projects = projects
+                .iter()
+                .filter_map(|p| p["name"].as_str())
+                .map(str::to_string)
+                .take(100)
+                .collect();
+        }
+    }
+
+    fn store_transcript(&mut self, id: &str, now: i64, val: &Value) {
+        if !val["items"].is_array() {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(val) else { return };
+        let size = bytes.len();
+        if size > MAX_CACHE_TRANSCRIPTS_BYTES {
+            return;
+        }
+        if let Some((_, old_size, _)) = self.transcripts.remove(id) {
+            self.transcripts_bytes = self.transcripts_bytes.saturating_sub(old_size);
+        }
+        while self.transcripts.len() >= MAX_CACHE_TRANSCRIPTS || self.transcripts_bytes + size > MAX_CACHE_TRANSCRIPTS_BYTES {
+            let Some(oldest) = self.transcripts.iter().min_by_key(|(_, (ts, _, _))| *ts).map(|(k, _)| k.clone()) else { break };
+            if let Some((_, old_size, _)) = self.transcripts.remove(&oldest) {
+                self.transcripts_bytes = self.transcripts_bytes.saturating_sub(old_size);
+            }
+        }
+        self.transcripts_bytes += size;
+        self.transcripts.insert(id.to_string(), (now, size, val.clone()));
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Envs {
     list: Vec<LinkedMac>,
     statuses: HashMap<String, MacState>,
+    caches: HashMap<String, MacCache>,
+    in_flight: HashMap<String, usize>,
+    in_flight_total: usize,
     dial: Option<(SocketAddr, String)>,
     peers: Vec<PeerInfo>,
     peers_loading: bool,
     peers_error: Option<String>,
     refreshing: bool,
+    checked: Option<Instant>,
 }
 
 impl Envs {
@@ -145,6 +221,144 @@ pub fn display_mac_name(raw: &str) -> String {
     if words.is_empty() { raw.to_string() } else { words.join(" ") }
 }
 
+fn valid_seg(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= SEG_CAP
+        && raw != "."
+        && raw != ".."
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ForwardKind {
+    Env,
+    Threads,
+    Thread(String),
+    Usage,
+    Settings,
+    History,
+    Message(String),
+    Stop(String),
+    Model(String),
+    Archive(String),
+    Unarchive(String),
+    Approval(String, String),
+    NewThread(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ForwardSpec {
+    pub(super) kind: ForwardKind,
+    pub(super) needs: Level,
+    pub(super) target_path: String,
+    pub(super) log_path: &'static str,
+}
+
+pub(super) fn forward_spec(method: &str, rest: &[&str]) -> Option<ForwardSpec> {
+    use ForwardKind::*;
+    use Level::{Approve, Look, Send};
+    let spec = |kind, needs, target_path, log_path| Some(ForwardSpec { kind, needs, target_path, log_path });
+    match (method, rest) {
+        ("GET", ["env"]) => spec(Env, Look, "/api/env".into(), "/api/env"),
+        ("GET", ["threads"]) => spec(Threads, Look, "/api/threads".into(), "/api/threads"),
+        ("GET", ["threads", id]) if valid_seg(id) => spec(Thread((*id).into()), Look, format!("/api/threads/{id}"), "/api/threads/:id"),
+        ("GET", ["usage"]) => spec(Usage, Look, "/api/usage".into(), "/api/usage"),
+        ("GET", ["settings"]) => spec(Settings, Look, "/api/settings".into(), "/api/settings"),
+        ("POST", ["history"]) => spec(History, Look, "/api/history".into(), "/api/history"),
+        ("POST", ["threads", id, "messages"]) if valid_seg(id) => spec(Message((*id).into()), Send, format!("/api/threads/{id}/messages"), "/api/threads/:id/messages"),
+        ("POST", ["threads", id, "stop"]) if valid_seg(id) => spec(Stop((*id).into()), Send, format!("/api/threads/{id}/stop"), "/api/threads/:id/stop"),
+        ("POST", ["threads", id, "model"]) if valid_seg(id) => spec(Model((*id).into()), Send, format!("/api/threads/{id}/model"), "/api/threads/:id/model"),
+        ("POST", ["threads", id, "archive"]) if valid_seg(id) => spec(Archive((*id).into()), Send, format!("/api/threads/{id}/archive"), "/api/threads/:id/archive"),
+        ("POST", ["threads", id, "unarchive"]) if valid_seg(id) => spec(Unarchive((*id).into()), Send, format!("/api/threads/{id}/unarchive"), "/api/threads/:id/unarchive"),
+        ("POST", ["threads", id, "approvals", item]) if valid_seg(id) && valid_seg(item) => {
+            spec(Approval((*id).into(), (*item).into()), Approve, format!("/api/threads/{id}/approvals/{item}"), "/api/threads/:id/approvals/:item")
+        }
+        ("POST", ["projects", id, "threads"]) if valid_seg(id) => spec(NewThread((*id).into()), Send, format!("/api/projects/{id}/threads"), "/api/projects/:id/threads"),
+        _ => None,
+    }
+}
+
+pub(super) fn forward_needs(method: &str, rest: &[&str]) -> Option<Level> {
+    forward_spec(method, rest).map(|s| s.needs)
+}
+
+fn filter_forward_query(spec: &ForwardSpec, query: &str) -> String {
+    if query.is_empty() {
+        return String::new();
+    }
+    match spec.kind {
+        ForwardKind::Thread(_) => {
+            if let Some(rev) = query.split('&').find_map(|p| p.strip_prefix("rev="))
+                && !rev.is_empty()
+                && rev.len() <= SEG_CAP
+                && rev.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return format!("?rev={rev}");
+            }
+            String::new()
+        }
+        ForwardKind::Usage => {
+            if query.split('&').any(|p| p == "refresh=1") {
+                "?refresh=1".into()
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn sanitize_forward_body(spec: &ForwardSpec, raw: &[u8]) -> Result<Option<String>, Reply> {
+    use ForwardKind::*;
+    let parse_obj = || -> Result<Value, Reply> {
+        if raw.is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_slice::<Value>(raw).map_err(|_| answer(400, json!({"error": "Invalid JSON request body."})))
+    };
+    let reject_attachments = |v: &Value| -> Result<(), Reply> {
+        if v.get("attachments").is_some_and(|a| !a.is_null() && a.as_array().is_none_or(|arr| !arr.is_empty())) {
+            return Err(answer(403, json!({"error": "Attachments cannot be sent to another Mac yet."})));
+        }
+        Ok(())
+    };
+    let copy_fields = |src: &Value, keys: &[&str]| {
+        let mut out = serde_json::Map::new();
+        for &k in keys {
+            if let Some(v) = src.get(k) {
+                out.insert(k.to_string(), v.clone());
+            }
+        }
+        Value::Object(out).to_string()
+    };
+    match &spec.kind {
+        Env | Threads | Thread(_) | Usage | Settings => Ok(None),
+        Stop(_) | Archive(_) | Unarchive(_) => Ok(Some("{}".into())),
+        History => {
+            let v = parse_obj()?;
+            Ok(Some(copy_fields(&v, &["query", "shelf"])))
+        }
+        Message(_) => {
+            let v = parse_obj()?;
+            reject_attachments(&v)?;
+            Ok(Some(copy_fields(&v, &["text", "id", "mode"])))
+        }
+        Model(_) => {
+            let v = parse_obj()?;
+            Ok(Some(copy_fields(&v, &["provider", "model", "effort"])))
+        }
+        Approval(_, _) => {
+            let v = parse_obj()?;
+            Ok(Some(copy_fields(&v, &["allow", "answers"])))
+        }
+        NewThread(_) => {
+            let v = parse_obj()?;
+            reject_attachments(&v)?;
+            Ok(Some(copy_fields(&v, &["provider", "model", "effort", "text", "id"])))
+        }
+    }
+}
+
 fn clean_text(raw: &str, cap: usize, fallback: &str) -> String {
     let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
     let trimmed = clean.trim();
@@ -153,6 +367,12 @@ fn clean_text(raw: &str, cap: usize, fallback: &str) -> String {
     } else {
         trimmed.chars().take(cap).collect()
     }
+}
+
+/// Another Mac's word for itself as it will be shown, unless it repeats the key to it.
+fn their_text(raw: Option<&str>, key: &str, cap: usize, fallback: &str) -> String {
+    let text = clean_text(raw.unwrap_or(""), cap, fallback);
+    if echoes(&text, key) { fallback.into() } else { text }
 }
 
 fn read_line_before(stream: &mut TcpStream, limit: usize, deadline: Instant) -> Result<String, String> {
@@ -174,11 +394,18 @@ fn read_line_before(stream: &mut TcpStream, limit: usize, deadline: Instant) -> 
     Err("Response line too long".into())
 }
 
-fn connect_helper(endpoint: &(SocketAddr, String), cmd: &str) -> Result<TcpStream, String> {
+fn connect_helper_deadline(endpoint: &(SocketAddr, String), cmd: &str, deadline: Instant) -> Result<TcpStream, String> {
     let (addr, secret) = endpoint;
-    let mut stream = TcpStream::connect_timeout(addr, DIAL_TIMEOUT).map_err(|_| "Tailscale helper is not ready".to_string())?;
-    let deadline = Instant::now() + DIAL_TIMEOUT;
-    stream.set_write_timeout(Some(DIAL_TIMEOUT)).map_err(|_| "Could not reach helper".to_string())?;
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("Timed out".into());
+    }
+    let mut stream = TcpStream::connect_timeout(addr, left).map_err(|_| "Tailscale helper is not ready".to_string())?;
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("Timed out".into());
+    }
+    stream.set_write_timeout(Some(left)).map_err(|_| "Could not reach helper".to_string())?;
     let line = format!("{secret} {cmd}\n");
     stream.write_all(line.as_bytes()).map_err(|_| "Could not reach helper".to_string())?;
     let status = read_line_before(&mut stream, MAX_LINE_BYTES, deadline)?;
@@ -194,6 +421,10 @@ fn connect_helper(endpoint: &(SocketAddr, String), cmd: &str) -> Result<TcpStrea
     Err(msg.into())
 }
 
+fn connect_helper(endpoint: &(SocketAddr, String), cmd: &str) -> Result<TcpStream, String> {
+    connect_helper_deadline(endpoint, cmd, Instant::now() + DIAL_TIMEOUT)
+}
+
 fn fetch_peers(endpoint: &(SocketAddr, String)) -> Result<Vec<PeerInfo>, String> {
     let mut stream = connect_helper(endpoint, "PEERS")?;
     let deadline = Instant::now() + IO_TIMEOUT;
@@ -204,28 +435,46 @@ fn fetch_peers(endpoint: &(SocketAddr, String)) -> Result<Vec<PeerInfo>, String>
     Ok(peers)
 }
 
-fn open_peer(endpoint: &(SocketAddr, String), host: &str) -> Result<TcpStream, String> {
+fn open_peer_deadline(endpoint: &(SocketAddr, String), host: &str, deadline: Instant) -> Result<TcpStream, String> {
     let valid = valid_target_host(host).ok_or_else(|| "Enter a valid Tailscale name or address".to_string())?;
-    connect_helper(endpoint, &format!("DIAL {valid}:{PORT}"))
+    connect_helper_deadline(endpoint, &format!("DIAL {valid}:{PORT}"), deadline)
 }
 
-fn exchange_http(
+fn open_peer(endpoint: &(SocketAddr, String), host: &str) -> Result<TcpStream, String> {
+    open_peer_deadline(endpoint, host, Instant::now() + DIAL_TIMEOUT)
+}
+
+struct HttpOpts {
+    relayed: Option<Level>,
+    max_bytes: usize,
+    deadline: Instant,
+}
+
+fn exchange_http_bounded(
     mut stream: TcpStream,
     method: &str,
     path: &str,
     host: &str,
     token: Option<&str>,
     body: Option<&str>,
+    opts: HttpOpts,
 ) -> Result<(u16, String), String> {
-    let deadline = Instant::now() + IO_TIMEOUT;
+    let HttpOpts { relayed, max_bytes, deadline } = opts;
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("Timed out".into());
+    }
     let payload = body.unwrap_or("");
     let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    let relayed_hdr = relayed
+        .and_then(|level| serde_json::to_value(level).ok()?.as_str().map(|level| format!("X-Leo-Relayed: {level}\r\n")))
+        .unwrap_or_default();
     let content_type = if body.is_some() { "Content-Type: application/json\r\n" } else { "" };
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{auth}{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{auth}{relayed_hdr}{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
-    stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(|_| "Not answering".to_string())?;
+    stream.set_write_timeout(Some(left)).map_err(|_| "Not answering".to_string())?;
     stream.write_all(req.as_bytes()).map_err(|_| "Not answering".to_string())?;
     let mut data = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -233,10 +482,10 @@ fn exchange_http(
         if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
         }
-        if data.len() > MAX_REPLY_BYTES {
+        if data.len() > max_bytes {
             return Err("Response too large".into());
         }
-        let n = read_before(&mut stream, &mut chunk, deadline).map_err(|_| "Not answering".to_string())?;
+        let n = read_before(&mut stream, &mut chunk, deadline).map_err(|_| "Timed out".to_string())?;
         if n == 0 {
             return Err("Not answering".into());
         }
@@ -252,7 +501,7 @@ fn exchange_http(
             && name.eq_ignore_ascii_case("content-length")
         {
             let parsed = value.trim().parse::<usize>().map_err(|_| "Invalid response".to_string())?;
-            if parsed > MAX_REPLY_BYTES {
+            if parsed > max_bytes {
                 return Err("Response too large".into());
             }
             content_length = Some(parsed);
@@ -265,26 +514,26 @@ fn exchange_http(
     match content_length {
         Some(len) => {
             while body_bytes.len() < len {
-                let n = read_before(&mut stream, &mut chunk, deadline).map_err(|_| "Not answering".to_string())?;
+                let n = read_before(&mut stream, &mut chunk, deadline).map_err(|_| "Timed out".to_string())?;
                 if n == 0 {
                     return Err("Incomplete response".into());
                 }
                 body_bytes.extend_from_slice(&chunk[..n]);
-                if body_bytes.len() > MAX_REPLY_BYTES {
+                if body_bytes.len() > max_bytes {
                     return Err("Response too large".into());
                 }
             }
             body_bytes.truncate(len);
         }
         None => {
-            while body_bytes.len() <= MAX_REPLY_BYTES {
+            while body_bytes.len() <= max_bytes {
                 match read_before(&mut stream, &mut chunk, deadline) {
                     Ok(0) => break,
                     Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
-                    Err(_) => return Err("Not answering".into()),
+                    Err(_) => return Err("Timed out".into()),
                 }
             }
-            if body_bytes.len() > MAX_REPLY_BYTES {
+            if body_bytes.len() > max_bytes {
                 return Err("Response too large".into());
             }
         }
@@ -293,16 +542,41 @@ fn exchange_http(
     Ok((code, text))
 }
 
+fn exchange_http(
+    stream: TcpStream,
+    method: &str,
+    path: &str,
+    host: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    exchange_http_bounded(
+        stream,
+        method,
+        path,
+        host,
+        token,
+        body,
+        HttpOpts { relayed: None, max_bytes: MAX_REPLY_BYTES, deadline: Instant::now() + IO_TIMEOUT },
+    )
+}
+
+/// Whether text from another Mac repeats a recognisable piece of the key to it.
+fn echoes(text: &str, key: &str) -> bool {
+    key.as_bytes().windows(16).any(|piece| text.as_bytes().windows(16).any(|window| window == piece))
+}
+
 fn pair_over_stream(stream: TcpStream, host: &str, display_name: &str, code: &str, my_name: &str) -> Result<LinkedMac, PairError> {
     let body = json!({"code": code, "name": my_name}).to_string();
     let (status, text) = exchange_http(stream, "POST", "/api/pair/mac", host, None, Some(&body)).map_err(PairError::Unreachable)?;
     let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     match status {
         200 => {
-            let key = parsed["key"].as_str().filter(|k| !k.is_empty()).ok_or_else(|| PairError::Refused("Invalid pairing reply.".into()))?;
+            let usable = |key: &&str| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit());
+            let key = parsed["key"].as_str().filter(usable).ok_or_else(|| PairError::Refused("Invalid pairing reply.".into()))?;
             let level: Level = serde_json::from_value(parsed["level"].clone()).map_err(|_| PairError::Refused("Invalid pairing reply.".into()))?;
-            let name = clean_text(parsed["name"].as_str().unwrap_or(display_name), NAME_CAP, display_name);
-            let version = clean_text(parsed["version"].as_str().unwrap_or(""), 32, "");
+            let name = their_text(parsed["name"].as_str(), key, NAME_CAP, display_name);
+            let version = their_text(parsed["version"].as_str(), key, 32, "");
             Ok(LinkedMac {
                 id: uuid::Uuid::new_v4().simple().to_string(),
                 name,
@@ -327,27 +601,283 @@ fn pair_over_stream(stream: TcpStream, host: &str, display_name: &str, code: &st
     }
 }
 
-fn check_over_stream(stream: TcpStream, mac: &LinkedMac) -> Result<(String, Level, String), MacState> {
-    let (status, text) = exchange_http(stream, "GET", "/api/env", &mac.host, Some(&mac.key), None).map_err(MacState::Offline)?;
+fn check_over_stream(stream: TcpStream, mac: &LinkedMac) -> Result<(String, Level, String), (MacState, bool)> {
+    let (status, text) = exchange_http_bounded(
+        stream,
+        "GET",
+        "/api/env",
+        &mac.host,
+        Some(&mac.key),
+        None,
+        HttpOpts { relayed: None, max_bytes: MAX_REPLY_BYTES, deadline: Instant::now() + FORWARD_TIMEOUT },
+    )
+    .map_err(|e| (MacState::Offline(e), false))?;
     match status {
         200 => {
-            let parsed: Value = serde_json::from_str(&text).map_err(|_| MacState::Offline("Invalid response".into()))?;
-            let level: Level = serde_json::from_value(parsed["level"].clone()).map_err(|_| MacState::Offline("Invalid response".into()))?;
-            let name = clean_text(parsed["name"].as_str().unwrap_or(&mac.name), NAME_CAP, &mac.name);
-            let version = clean_text(parsed["version"].as_str().unwrap_or(&mac.version), 32, &mac.version);
+            let parsed: Value = serde_json::from_str(&text).map_err(|_| (MacState::Offline("Invalid response".into()), false))?;
+            let level: Level = serde_json::from_value(parsed["level"].clone()).map_err(|_| (MacState::Offline("Invalid response".into()), false))?;
+            let name = their_text(parsed["name"].as_str(), &mac.key, NAME_CAP, &mac.name);
+            let version = their_text(parsed["version"].as_str(), &mac.key, 32, &mac.version);
             Ok((name, level, version))
         }
-        401 => Err(MacState::Offline("Removed on the other Mac".into())),
-        _ => Err(MacState::Offline(format!("Refused (HTTP {status})"))),
+        401 => Err((MacState::Offline("Removed on the other Mac".into()), true)),
+        _ => Err((MacState::Offline(format!("Refused (HTTP {status})")), false)),
     }
 }
 
-fn unlink_over_stream(stream: TcpStream, host: &str, key: &str) -> Result<(), String> {
-    let (status, _) = exchange_http(stream, "POST", "/api/env/unlink", host, Some(key), Some("{}"))?;
+fn unlink_over_stream(stream: TcpStream, host: &str, key: &str, deadline: Instant) -> Result<(), String> {
+    let (status, _) = exchange_http_bounded(
+        stream,
+        "POST",
+        "/api/env/unlink",
+        host,
+        Some(key),
+        Some("{}"),
+        HttpOpts { relayed: None, max_bytes: MAX_REPLY_BYTES, deadline },
+    )?;
     match status {
         200 | 401 => Ok(()),
         _ => Err(format!("HTTP {status}")),
     }
+}
+
+struct InFlightGuard<'a> {
+    remote: &'a Remote,
+    mac_id: String,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut envs = self.remote.envs.lock().unwrap();
+        envs.in_flight_total = envs.in_flight_total.saturating_sub(1);
+        if let Some(count) = envs.in_flight.get_mut(&self.mac_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                envs.in_flight.remove(&self.mac_id);
+            }
+        }
+    }
+}
+
+fn mac_summary_json(mac: &LinkedMac, status: &MacState, cache: Option<&MacCache>, phone_level: Level) -> Value {
+    let (online, checking, error) = match status {
+        MacState::Online => (true, false, None),
+        MacState::Checking => (false, true, None),
+        MacState::Offline(why) => (false, false, Some(why.as_str())),
+    };
+    json!({
+        "id": mac.id,
+        "here": false,
+        "name": mac.name,
+        "host": mac.host,
+        "version": mac.version,
+        "level": mac.level,
+        "effectiveLevel": phone_level.min(mac.level),
+        "online": online,
+        "checking": checking,
+        "error": error,
+        "seen": mac.seen,
+        "latencyMs": cache.and_then(|c| c.latency_ms),
+        "busy": cache.and_then(|c| c.busy),
+        "projects": cache.map(|c| c.projects.clone()).unwrap_or_default(),
+    })
+}
+
+pub(super) fn envs_json(core: &Core, remote: &Remote, phone_level: Level) -> Value {
+    let home = {
+        let state = core.lock();
+        let busy = state.threads.iter().filter(|t| !t.archived && !state.in_side_chat(t) && matches!(t.status, crate::state::Status::Running | crate::state::Status::WaitingApproval)).count();
+        let projects: Vec<String> = state.projects.iter().filter(|p| !p.archived).map(|p| p.name.clone()).collect();
+        let machine = crate::machine::name();
+        json!({
+            "id": "home",
+            "here": true,
+            "name": machine,
+            "host": device_name(&machine),
+            "version": env!("CARGO_PKG_VERSION"),
+            "level": phone_level,
+            "effectiveLevel": phone_level,
+            "online": true,
+            "checking": false,
+            "error": null,
+            "seen": unix_now(),
+            "latencyMs": null,
+            "busy": busy,
+            "projects": projects,
+        })
+    };
+    let envs = remote.envs.lock().unwrap();
+    let default_status = MacState::Offline("Not checked yet".into());
+    let macs: Vec<Value> = envs
+        .list
+        .iter()
+        .map(|m| {
+            let status = envs.statuses.get(&m.id).unwrap_or(&default_status);
+            mac_summary_json(m, status, envs.caches.get(&m.id), phone_level)
+        })
+        .collect();
+    let (peers, peers_loading, peers_error) = (envs.peers.clone(), envs.peers_loading, envs.peers_error.clone());
+    json!({
+        "api": 1,
+        "level": phone_level,
+        "home": home,
+        "macs": macs,
+        "peers": peers,
+        "peersLoading": peers_loading,
+        "peersError": peers_error,
+    })
+}
+
+fn offline_reply(remote: &Remote, mac_id: &str, kind: &ForwardKind, code: u16, why: &str) -> Reply {
+    let (seen, cached) = {
+        let envs = remote.envs.lock().unwrap();
+        let seen = envs.list.iter().find(|m| m.id == mac_id).map(|m| m.seen).unwrap_or(0);
+        let cached = envs.caches.get(mac_id).and_then(|c| match kind {
+            ForwardKind::Threads => c.listing.as_ref().map(|(at, v)| (Some(*at), Some(v.clone()))),
+            ForwardKind::Thread(tid) => c.transcripts.get(tid).map(|(at, _, v)| (Some(*at), Some(v.clone()))),
+            _ => None,
+        });
+        (seen, cached)
+    };
+    let (cached_at, cached_val) = cached.unwrap_or((None, None));
+    answer(code, json!({
+        "error": why,
+        "offline": true,
+        "seen": seen,
+        "cachedAt": cached_at,
+        "cached": cached_val,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn forward(
+    core: &Core,
+    remote: &Remote,
+    mac_id: &str,
+    method: &str,
+    rest: &[&str],
+    query: &str,
+    raw_body: &[u8],
+    phone_level: Level,
+    peer_ip: IpAddr,
+) -> Reply {
+    let Some(spec) = forward_spec(method, rest) else {
+        return answer(403, json!({"error": NO_FORWARD_MSG}));
+    };
+    if !valid_seg(mac_id) {
+        return answer(400, json!({"error": "Invalid Mac id."}));
+    }
+    if phone_level < spec.needs {
+        return answer(403, json!({"needs": spec.needs, "error": LEVEL_REFUSED}));
+    }
+    let body = match sanitize_forward_body(&spec, raw_body) {
+        Ok(b) => b,
+        Err(refusal) => return refusal,
+    };
+    let (mac, endpoint) = {
+        let mut envs = remote.envs.lock().unwrap();
+        let Some(mac) = envs.list.iter().find(|m| m.id == mac_id).cloned() else {
+            return answer(404, json!({"error": "That Mac is not linked."}));
+        };
+        if mac.level < spec.needs {
+            return answer(403, json!({"needs": spec.needs, "error": TARGET_LEVEL_REFUSED}));
+        }
+        let mac_count = envs.in_flight.get(mac_id).copied().unwrap_or(0);
+        if mac_count >= MAX_IN_FLIGHT_PER_MAC || envs.in_flight_total >= MAX_IN_FLIGHT_TOTAL {
+            drop(envs);
+            return offline_reply(remote, mac_id, &spec.kind, 503, "This Mac is busy or slow to respond.");
+        }
+        let Some(endpoint) = envs.dial.clone() else {
+            drop(envs);
+            return offline_reply(remote, mac_id, &spec.kind, 502, "Tailscale is not ready.");
+        };
+        envs.in_flight_total += 1;
+        *envs.in_flight.entry(mac_id.to_string()).or_insert(0) += 1;
+        (mac, endpoint)
+    };
+    let _guard = InFlightGuard { remote, mac_id: mac.id.clone() };
+    let filtered_query = filter_forward_query(&spec, query);
+    let target_path = format!("{}{filtered_query}", spec.target_path);
+    let started = Instant::now();
+    let deadline = started + FORWARD_TIMEOUT;
+    let stream = match open_peer_deadline(&endpoint, &mac.host, deadline) {
+        Ok(s) => s,
+        Err(why) => {
+            let code = if why.contains("Timed out") { 504 } else { 502 };
+            remote.envs.lock().unwrap().statuses.insert(mac.id.clone(), MacState::Offline(why.clone()));
+            core.log_event("remote", "", json!({"action": "forward", "mac": mac.id, "method": method, "path": spec.log_path, "status": code, "peer": peer_ip.to_string()}));
+            return offline_reply(remote, &mac.id, &spec.kind, code, &why);
+        }
+    };
+    let (status, text) = match exchange_http_bounded(
+        stream,
+        method,
+        &target_path,
+        &mac.host,
+        Some(&mac.key),
+        body.as_deref(),
+        HttpOpts { relayed: Some(phone_level), max_bytes: MAX_FORWARD_REPLY_BYTES, deadline },
+    ) {
+        Ok(res) => res,
+        Err(why) => {
+            let code = if why.contains("Timed out") { 504 } else { 502 };
+            remote.envs.lock().unwrap().statuses.insert(mac.id.clone(), MacState::Offline(why.clone()));
+            core.log_event("remote", "", json!({"action": "forward", "mac": mac.id, "method": method, "path": spec.log_path, "status": code, "peer": peer_ip.to_string()}));
+            return offline_reply(remote, &mac.id, &spec.kind, code, &why);
+        }
+    };
+    if text.contains(&mac.key) {
+        core.log_event("remote", "", json!({"action": "forward", "mac": mac.id, "method": method, "path": spec.log_path, "status": 502, "peer": peer_ip.to_string()}));
+        return answer(502, json!({"error": "Refused unsafe response from target Mac."}));
+    }
+    let latency = started.elapsed().as_millis() as u64;
+    let now = unix_now();
+    if status == 401 {
+        let mut envs = remote.envs.lock().unwrap();
+        envs.statuses.insert(mac.id.clone(), MacState::Offline("Removed on the other Mac".into()));
+        envs.caches.remove(&mac.id);
+        core.log_event("remote", "", json!({"action": "forward", "mac": mac.id, "method": method, "path": spec.log_path, "status": 502, "peer": peer_ip.to_string()}));
+        return answer(502, json!({"error": "Removed on the other Mac. Remove it in Environments and pair again.", "removed": true}));
+    }
+    let mut parsed: Value = if text.is_empty() {
+        Value::Object(Default::default())
+    } else {
+        match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => {
+                core.log_event("remote", "", json!({"action": "forward", "mac": mac.id, "method": method, "path": spec.log_path, "status": 502, "peer": peer_ip.to_string()}));
+                return answer(502, json!({"error": "Invalid response from target Mac."}));
+            }
+        }
+    };
+    if parsed.to_string().contains(&mac.key) {
+        return answer(502, json!({"error": "Refused unsafe response from target Mac."}));
+    }
+    {
+        let mut envs = remote.envs.lock().unwrap();
+        envs.statuses.insert(mac.id.clone(), MacState::Online);
+        let cache = envs.caches.entry(mac.id.clone()).or_default();
+        cache.latency_ms = Some(latency);
+        if (status == 200 || status == 202) && matches!(spec.kind, ForwardKind::Env | ForwardKind::Threads) {
+            // The reply speaks for this phone only; the link's own level is read by the status check.
+            if let Ok(target_level) = serde_json::from_value::<Level>(parsed["level"].clone()) {
+                parsed["level"] = json!(phone_level.min(target_level));
+            }
+            if matches!(spec.kind, ForwardKind::Threads) {
+                cache.store_listing(now, &parsed);
+            }
+        }
+        if status == 200
+            && let ForwardKind::Thread(ref tid) = spec.kind
+        {
+            cache.store_transcript(tid, now, &parsed);
+        }
+        if let Some(m) = envs.list.iter_mut().find(|m| m.id == mac.id) {
+            m.seen = now;
+        }
+    }
+    core.log_event("remote", "", json!({"action": "forward", "mac": mac.id, "method": method, "path": spec.log_path, "status": status, "peer": peer_ip.to_string()}));
+    answer(status, parsed)
 }
 
 impl Remote {
@@ -417,6 +947,10 @@ impl Remote {
         {
             let mut envs = self.envs.lock().unwrap();
             let mut next = envs.list.clone();
+            for old in next.iter().filter(|m| m.host == mac.host) {
+                envs.statuses.remove(&old.id);
+                envs.caches.remove(&old.id);
+            }
             next.retain(|m| m.host != mac.host);
             next.push(mac.clone());
             save_macs(&core.store, &next).map_err(PairError::Save)?;
@@ -428,6 +962,17 @@ impl Remote {
     }
 
     pub fn refresh_mac_statuses(&self, core: &Arc<Core>) {
+        self.check_macs(core, true);
+    }
+
+    /// Asks again while a phone is looking, so a level changed on the other Mac arrives without a manual refresh.
+    pub(super) fn recheck_mac_statuses(&self, core: &Arc<Core>) {
+        if self.envs.lock().unwrap().checked.is_none_or(|at| at.elapsed() >= RECHECK_AFTER) {
+            self.check_macs(core, false);
+        }
+    }
+
+    fn check_macs(&self, core: &Arc<Core>, announce: bool) {
         let (endpoint, macs) = {
             let mut envs = self.envs.lock().unwrap();
             if envs.refreshing || envs.list.is_empty() {
@@ -441,41 +986,54 @@ impl Remote {
                 return;
             };
             envs.refreshing = true;
-            let ids: Vec<String> = envs.list.iter().map(|m| m.id.clone()).collect();
-            for id in ids {
-                envs.statuses.insert(id, MacState::Checking);
+            envs.checked = Some(Instant::now());
+            if announce {
+                let ids: Vec<String> = envs.list.iter().map(|m| m.id.clone()).collect();
+                for id in ids {
+                    envs.statuses.insert(id, MacState::Checking);
+                }
             }
             (endpoint, envs.list.clone())
         };
         let core = core.clone();
         std::thread::spawn(move || {
-            let mut results = Vec::with_capacity(macs.len());
-            for mac in macs {
-                let res = open_peer(&endpoint, &mac.host)
-                    .map_err(MacState::Offline)
-                    .and_then(|stream| check_over_stream(stream, &mac));
-                results.push((mac.id, res));
-            }
+            let handles: Vec<_> = macs
+                .into_iter()
+                .map(|mac| {
+                    let endpoint = endpoint.clone();
+                    std::thread::spawn(move || {
+                        let started = Instant::now();
+                        let res = open_peer_deadline(&endpoint, &mac.host, started + FORWARD_TIMEOUT)
+                            .map_err(|e| (MacState::Offline(e), false))
+                            .and_then(|stream| check_over_stream(stream, &mac));
+                        (mac.id, started.elapsed().as_millis() as u64, res)
+                    })
+                })
+                .collect();
+            let results: Vec<_> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
             if let Some(remote) = core.remote.get() {
                 let now = unix_now();
                 let mut envs = remote.envs.lock().unwrap();
                 envs.refreshing = false;
                 let mut dirty = false;
                 let mut next = envs.list.clone();
-                for (id, res) in results {
+                for (id, latency_ms, res) in results {
+                    let Some(m) = next.iter_mut().find(|m| m.id == id) else { continue };
                     match res {
                         Ok((name, level, version)) => {
                             envs.statuses.insert(id.clone(), MacState::Online);
-                            if let Some(m) = next.iter_mut().find(|m| m.id == id) {
-                                dirty |= m.name != name || m.level != level || m.version != version;
-                                m.name = name;
-                                m.level = level;
-                                m.version = version;
-                                m.seen = now;
-                            }
+                            envs.caches.entry(id).or_default().latency_ms = Some(latency_ms);
+                            dirty |= m.name != name || m.level != level || m.version != version;
+                            m.name = name;
+                            m.level = level;
+                            m.version = version;
+                            m.seen = now;
                         }
-                        Err(state) => {
-                            envs.statuses.insert(id, state);
+                        Err((state, revoked)) => {
+                            envs.statuses.insert(id.clone(), state);
+                            if revoked {
+                                envs.caches.remove(&id);
+                            }
                         }
                     }
                 }
@@ -495,19 +1053,61 @@ impl Remote {
         let removed = next.remove(at);
         save_macs(&core.store, &next)?;
         envs.statuses.remove(id);
+        envs.caches.remove(id);
         envs.list = next;
         Ok(Some((removed.name, removed.host, removed.key)))
     }
 
     pub fn unlink_remote_mac(&self, host: &str, key: &str) -> Result<(), String> {
         let endpoint = self.envs.lock().unwrap().dial.clone().ok_or_else(|| "Tailscale is off".to_string())?;
-        let stream = open_peer(&endpoint, host)?;
-        unlink_over_stream(stream, host, key)
+        let deadline = Instant::now() + FORWARD_TIMEOUT;
+        let stream = open_peer_deadline(&endpoint, host, deadline)?;
+        unlink_over_stream(stream, host, key, deadline)
+    }
+}
+
+pub(super) fn pair_mac_reply(core: &Arc<Core>, remote: &Remote, body: &Value, phone_level: Level) -> Reply {
+    let host = body["host"].as_str().unwrap_or("").trim();
+    let code = body["code"].as_str().unwrap_or("").trim();
+    let name = body["name"].as_str().unwrap_or("");
+    let display = if name.trim().is_empty() { display_mac_name(host) } else { name.trim().to_string() };
+    match remote.pair_with_mac(core, host, &display, code) {
+        Ok(mac) => answer(200, json!({
+            "mac": mac_summary_json(&mac, &MacState::Online, None, phone_level),
+        })),
+        Err(PairError::BadCode { message, tries_left }) => answer(401, json!({"error": message, "triesLeft": tries_left})),
+        Err(PairError::Refused(message)) => answer(403, json!({"error": message})),
+        Err(PairError::Unreachable(message)) => answer(502, json!({"error": message})),
+        Err(PairError::Save(message)) => answer(500, json!({"error": message})),
     }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
+    #[test]
+    fn a_paired_mac_cannot_name_itself_after_its_key() {
+        use std::io::{Read, Write};
+        let pair = |key: &str, name: &str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = serde_json::json!({"key": key, "level": "send", "name": name}).to_string();
+            let served = std::thread::spawn(move || {
+                let mut stream = listener.accept().unwrap().0;
+                let _ = stream.read(&mut [0; 2048]);
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                stream
+            });
+            let linked = super::pair_over_stream(std::net::TcpStream::connect(addr).unwrap(), "other", "Other", "123456", "Home");
+            drop(served.join().unwrap());
+            linked.map(|mac| mac.name).ok()
+        };
+        let key = "0123456789abcdef".repeat(4);
+        assert_eq!(pair(&key, "Studio"), Some("Studio".into()));
+        assert_eq!(pair(&key, &key), Some("Other".into()));
+        assert_eq!(pair(&key, &format!("{}\u{7}{}", &key[..12], &key[12..24])), Some("Other".into()), "checked as it will be shown");
+        assert_eq!(pair("shortkey", "Studio"), None, "only a key shaped like the ones leo issues");
+    }
+
     use super::*;
     use crate::core::tests::TestDir;
     use std::io::{BufRead, Read};
@@ -615,6 +1215,71 @@ pub(super) mod tests {
         server.join().unwrap();
     }
 
+    #[test]
+    fn forward_allowlist_and_body_sanitization_are_strict() {
+        assert!(forward_spec("GET", &["env"]).is_some());
+        assert!(forward_spec("GET", &["threads"]).is_some());
+        assert!(forward_spec("GET", &["threads", "t1"]).is_some());
+        assert!(forward_spec("GET", &["usage"]).is_some());
+        assert!(forward_spec("GET", &["settings"]).is_some());
+        assert!(forward_spec("POST", &["history"]).is_some());
+        assert_eq!(forward_needs("POST", &["threads", "t1", "messages"]), Some(Level::Send));
+        assert_eq!(forward_needs("POST", &["threads", "t1", "approvals", "i1"]), Some(Level::Approve));
+        assert_eq!(forward_needs("POST", &["projects", "p1", "threads"]), Some(Level::Send));
+
+        for (method, path) in [
+            ("POST", &["pair"][..]),
+            ("POST", &["pair", "mac"][..]),
+            ("GET", &["envs"][..]),
+            ("POST", &["envs", "pair"][..]),
+            ("POST", &["envs", "m1", "remove"][..]),
+            ("GET", &["envs", "m1", "threads"][..]),
+            ("POST", &["env", "unlink"][..]),
+            ("PATCH", &["settings"][..]),
+            ("POST", &["favorites"][..]),
+            ("POST", &["keep-working"][..]),
+            ("POST", &["folders"][..]),
+            ("POST", &["projects"][..]),
+            ("POST", &["attachments"][..]),
+            ("GET", &["push"][..]),
+            ("POST", &["push", "subscribe"][..]),
+            ("GET", &["threads", "t1", "files"][..]),
+            ("GET", &["threads", "t1", "file"][..]),
+            ("GET", &["threads", "t1", "changes"][..]),
+            ("GET", &["threads", "t1", "run"][..]),
+            ("POST", &["threads", "t1", "run"][..]),
+            ("POST", &["threads", "t1", "run", "stop"][..]),
+            ("POST", &["threads", "t1", "commit"][..]),
+            ("POST", &["threads", "t1", "push"][..]),
+            ("POST", &["threads", "t1", "discard"][..]),
+            ("POST", &["threads", "t1", "undo"][..]),
+            ("POST", &["threads", "t1", "pr", "create"][..]),
+            ("POST", &["threads", "t1", "pr", "fix"][..]),
+            ("POST", &["threads", "t1", "pr", "merge"][..]),
+            ("GET", &["threads", "t1", "pr", "check-log"][..]),
+            ("GET", &["threads", "t1", "media", "i1", "0"][..]),
+            ("GET", &["threads", ".."][..]),
+            ("GET", &["threads", "a%2fb"][..]),
+        ] {
+            assert_eq!(forward_spec(method, path), None, "{method} {path:?}");
+        }
+
+        let spec = forward_spec("POST", &["threads", "t1", "messages"]).unwrap();
+        let cleaned = sanitize_forward_body(
+            &spec,
+            br#"{"text":"hi","id":"msg-1","mode":"queue","walled":false,"walls":["/"],"auto":true}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let val: Value = serde_json::from_str(&cleaned).unwrap();
+        assert_eq!(val, json!({"text": "hi", "id": "msg-1", "mode": "queue"}));
+        assert!(sanitize_forward_body(&spec, br#"{"text":"hi","attachments":["a1"]}"#).is_err());
+
+        let tspec = forward_spec("GET", &["threads", "t1"]).unwrap();
+        assert_eq!(filter_forward_query(&tspec, "rev=abc-123&extra=evil"), "?rev=abc-123");
+        assert_eq!(filter_forward_query(&tspec, "rev=../evil"), "");
+    }
+
     pub(in crate::remote) fn pair_with_stream_for_test(
         remote: &Remote,
         core: &Core,
@@ -627,14 +1292,37 @@ pub(super) mod tests {
     }
 
     pub(in crate::remote) fn check_with_stream_for_test(stream: TcpStream, mac: &LinkedMac) -> Result<(String, Level, String), MacState> {
-        check_over_stream(stream, mac)
+        check_over_stream(stream, mac).map_err(|(state, _)| state)
     }
 
     pub(in crate::remote) fn unlink_with_stream_for_test(stream: TcpStream, host: &str, key: &str) -> Result<(), String> {
-        unlink_over_stream(stream, host, key)
+        unlink_over_stream(stream, host, key, Instant::now() + IO_TIMEOUT)
     }
 
     pub(in crate::remote) fn key_of_for_test(mac: &LinkedMac) -> &str {
         &mac.key
+    }
+
+    pub(in crate::remote) fn add_mac_for_test(remote: &Remote, core: &Core, host: &str, name: &str, level: Level, key: &str) -> String {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let mac = LinkedMac {
+            id: id.clone(),
+            name: name.into(),
+            host: host.into(),
+            level,
+            version: env!("CARGO_PKG_VERSION").into(),
+            seen: unix_now(),
+            key: key.into(),
+        };
+        remote.save_linked_mac(core, mac).unwrap();
+        id
+    }
+
+    pub(in crate::remote) fn cache_counts_for_test(remote: &Remote, mac_id: &str) -> (bool, usize) {
+        let envs = remote.envs.lock().unwrap();
+        match envs.caches.get(mac_id) {
+            Some(c) => (c.listing.is_some(), c.transcripts.len()),
+            None => (false, 0),
+        }
     }
 }

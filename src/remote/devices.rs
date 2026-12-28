@@ -45,11 +45,14 @@ impl Level {
 pub(super) fn needs(method: &str, parts: &[&str]) -> Level {
     use Level::{Approve, Look, Send};
     match (method, parts) {
-        ("GET", ["api", "threads" | "usage" | "push" | "settings" | "env"]) => Look,
+        ("GET", ["api", "threads" | "usage" | "push" | "settings" | "env" | "envs"]) => Look,
+        ("GET", ["api", "envs", "peers"]) => Approve,
         ("GET", ["api", "threads", _] | ["api", "threads", _, "changes" | "files" | "file"] | ["api", "threads", _, "pr", "check-log"] | ["api", "threads", _, "media", _, _]) => Look,
         ("GET", ["api", "projects", _, "icon"] | ["api", "sky", _]) => Look,
         ("POST", ["api", "history"] | ["api", "push", "status" | "subscribe" | "unsubscribe"]) => Look,
-        ("POST", ["api", "env", "unlink"]) => Look,
+        ("POST", ["api", "env", "unlink"] | ["api", "envs", "refresh"]) => Look,
+        ("POST", ["api", "envs", "pair"] | ["api", "envs", _, "remove"]) => Approve,
+        (m, ["api", "envs", _, rest @ ..]) => super::envs::forward_needs(m, rest).unwrap_or(Approve),
         ("PATCH", ["api", "push", "prefs"]) => Look,
         ("POST", ["api", "attachments" | "keep-working"] | ["api", "projects", _, "threads"]) => Send,
         ("POST", ["api", "threads", _, "messages" | "stop" | "model" | "archive" | "unarchive"]) => Send,
@@ -224,6 +227,12 @@ impl Remote {
         let hash = fingerprint(token);
         let devices = self.devices.lock().unwrap();
         devices.list.iter().find(|d| matches(d, &hash) && matches_machine(d, machine_id)).map(|d| d.level)
+    }
+
+    pub(super) fn is_mac_caller(&self, token: &str, machine_id: Option<&str>) -> bool {
+        let hash = fingerprint(token);
+        let devices = self.devices.lock().unwrap();
+        devices.list.iter().any(|d| matches(d, &hash) && matches_machine(d, machine_id) && d.is_mac())
     }
 
     pub(super) fn can_pair(&self, token: &str, machine_id: Option<&str>) -> bool {

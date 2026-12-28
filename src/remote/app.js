@@ -11,10 +11,13 @@ const agentsDot = byId("agents-dot");
 const composeFab = byId("compose-fab");
 const headerActions = byId("header-actions");
 const addProjectBtn = byId("add-project-btn");
+const addMacBtn = byId("add-mac-btn");
 const LEVELS = ["look", "send", "approve"];
 const NOT_ALLOWED = "This device is not allowed to do that. Change it on your Mac in Settings, Environments.";
 let level = "approve";
 const may = (need) => LEVELS.indexOf(level) >= LEVELS.indexOf(need);
+const levelMin = (a, b) => LEVELS[Math.min(Math.max(0, LEVELS.indexOf(a)), Math.max(0, LEVELS.indexOf(b)))] || "look";
+const LEVEL_LABELS = { look: "Look only", send: "Send work", approve: "Send and approve" };
 
 function setLevel(value) {
   if (value === undefined) return;
@@ -23,6 +26,7 @@ function setLevel(value) {
   level = next;
   composeFab.hidden = !may("send");
   if (view.name === "home") addProjectBtn.hidden = headerActions.hidden = !may("approve");
+  if (view.name === "setting" && view.arg === "environments") addMacBtn.hidden = headerActions.hidden = !may("approve");
   lastPickerSig = "";
   updateComposerControls(false);
 }
@@ -202,6 +206,13 @@ const PATHS = {
   pr: ["M6.5 3.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M6.5 15.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M17.5 15.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M6.5 8.2v7.6", "M17.5 15.8V9.5a3 3 0 0 0-3-3H12", "M14 4l-2.5 2.5L14 9"],
   phone: ["M7 2.8h10a2.4 2.4 0 0 1 2.4 2.4v13.6a2.4 2.4 0 0 1-2.4 2.4H7a2.4 2.4 0 0 1-2.4-2.4V5.2A2.4 2.4 0 0 1 7 2.8z", "M10.8 18.2h2.4"],
   dots: ["M6 12h.01", "M12 12h.01", "M18 12h.01"],
+  laptop: ["M5 5h14a1.8 1.8 0 0 1 1.8 1.8v6.4A1.8 1.8 0 0 1 19 15H5a1.8 1.8 0 0 1-1.8-1.8V6.8A1.8 1.8 0 0 1 5 5z", "M2.5 19h19"],
+  studio: ["M3.5 7h17a2.6 2.6 0 0 1 2.6 2.6v4.8a2.6 2.6 0 0 1-2.6 2.6h-17a2.6 2.6 0 0 1-2.6-2.6V9.6A2.6 2.6 0 0 1 3.5 7z", "M7 13.5h3", "M16.8 13.5h.01"],
+  mini: ["M3.5 9h17a2.2 2.2 0 0 1 2.2 2.2v2.1a2.2 2.2 0 0 1-2.2 2.2h-17a2.2 2.2 0 0 1-2.2-2.2v-2.1A2.2 2.2 0 0 1 3.5 9z", "M16.8 12.3h.01"],
+  devices: ["M2.8 5h13v9.5h-13z", "M6.5 18.5h5", "M15.5 10h5.7v9.5h-5.7z"],
+  globe: ["M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z", "M3.5 12h17", "M12 3.5c5 5.5 5 11.5 0 17-5-5.5-5-11.5 0-17z"],
+  trash: ["M4.5 7h15", "M9.5 7V4.5h5V7", "M6.5 7l1 13h9l1-13", "M10 11v5.5", "M14 11v5.5"],
+  plus: ["M12 5v14", "M5 12h14"],
 };
 const MAX_FILES = 4;
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -304,6 +315,17 @@ let macLook = recall("leo-look-mac");
 let myLook = recall("leo-look");
 let myChat = recall("leo-chat");
 let myRows = recall("leo-rows");
+let myEnvs = recall("leo-envs");
+let envsData = null;
+const envListings = new Map();
+let macFilter = "all";
+let openOfflineMac = "";
+let envsLastPoll = 0;
+let envPollBusy = false;
+let addMacHost = "";
+let addMacName = "";
+let addMacErr = "";
+const envRowPreviews = new Map();
 const saving = new Map();
 let flushingSettings = false;
 let lastAlert = null;
@@ -375,6 +397,7 @@ function chatPrefs() {
 
 function rowPrefs() {
   return {
+    mac: myRows.mac !== false,
     model: myRows.model !== false,
     branch: myRows.branch !== false,
     plan: Boolean(myRows.plan),
@@ -382,6 +405,160 @@ function rowPrefs() {
     sort: SORTS.some(([k]) => k === myRows.sort) ? myRows.sort : "recent",
     swipe: SWIPES.some(([k]) => k === myRows.swipe) ? myRows.swipe : "archive",
   };
+}
+
+function envPrefs() {
+  return {
+    show: myEnvs.show && typeof myEnvs.show === "object" ? myEnvs.show : {},
+    start: typeof myEnvs.start === "string" ? myEnvs.start : "last",
+    lastMac: typeof myEnvs.lastMac === "string" ? myEnvs.lastMac : "home",
+  };
+}
+
+function setEnvPrefs(patch) {
+  const cur = envPrefs();
+  myEnvs = {
+    show: patch.show ? { ...cur.show, ...patch.show } : cur.show,
+    start: patch.start ?? cur.start,
+    lastMac: patch.lastMac ?? cur.lastMac,
+  };
+  store("leo-envs", myEnvs);
+}
+
+const isRemoteMac = (macId) => Boolean(macId && macId !== "home");
+const activeMac = () => (view.name === "thread" || view.name === "new" ? view.mac || "home" : "home");
+const apiBaseForMac = (macId) => (isRemoteMac(macId) ? `/api/envs/${encodeURIComponent(macId)}` : "/api");
+const threadHash = (id, macId) => (isRemoteMac(macId) ? `m=${encodeURIComponent(macId)}&t=${encodeURIComponent(id)}` : `t=${encodeURIComponent(id)}`);
+const newHash = (projectId, macId) => (isRemoteMac(macId) ? `m=${encodeURIComponent(macId)}&new=${encodeURIComponent(projectId)}` : `new=${encodeURIComponent(projectId)}`);
+const previewKey = (id, macId) => (isRemoteMac(macId) ? `${macId}:${id}` : id);
+
+function allMacs() {
+  const home = envsData?.home;
+  const macs = Array.isArray(envsData?.macs) ? envsData.macs : [];
+  return home ? [home, ...macs] : macs;
+}
+
+function macInfo(macId) {
+  if (!isRemoteMac(macId)) return envsData?.home || { id: "home", here: true, name: "This Mac", host: "", version: "", online: true, level, effectiveLevel: level, busy: 0, projects: [] };
+  return (envsData?.macs || []).find((m) => m.id === macId) || null;
+}
+
+function macShortName(name) {
+  const s = String(name || "").trim();
+  const clean = s.replace(/^.*['’]s\s+/i, "");
+  if (/macbook[\s-]+pro/i.test(clean)) return "MacBook";
+  if (/macbook[\s-]+air/i.test(clean)) return "Air";
+  if (/mac[\s-]+studio/i.test(clean)) return "Studio";
+  if (/mac[\s-]+mini/i.test(clean)) return "Mini";
+  if (/imac/i.test(clean)) return "iMac";
+  if (clean.length <= 12) return clean;
+  return clean.split(/\s+/)[0] || clean;
+}
+
+function macIconName(name) {
+  const s = String(name || "").toLowerCase();
+  if (s.includes("studio")) return "studio";
+  if (s.includes("mini")) return "mini";
+  return "laptop";
+}
+
+function effectiveLevelForMac(macId) {
+  if (!isRemoteMac(macId)) return level;
+  const mac = macInfo(macId);
+  if (!mac) return "look";
+  return levelMin(level, mac.effectiveLevel || mac.level || "look");
+}
+
+function mayOn(need, macId) {
+  return LEVELS.indexOf(effectiveLevelForMac(macId)) >= LEVELS.indexOf(need);
+}
+
+function seenAgo(unixSecs) {
+  if (!unixSecs) return "never";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
+  if (diff < 60) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)} m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} h ago`;
+  return `${Math.floor(diff / 86400)} d ago`;
+}
+
+function linkedMacCount() {
+  return Array.isArray(envsData?.macs) ? envsData.macs.length : 0;
+}
+
+function onlineMacCount() {
+  return allMacs().filter((m) => m.online).length;
+}
+
+function isMacShown(macId) {
+  if (!isRemoteMac(macId)) return true;
+  return envPrefs().show[macId] !== false;
+}
+
+function showEnvSummary() {
+  if (!envsData) return "";
+  const total = allMacs().length;
+  if (total <= 1) return "This Mac";
+  return `${onlineMacCount()} of ${total} online`;
+}
+
+async function fetchEnvsAndListings(forceRefresh) {
+  if (!token || envPollBusy) return;
+  envPollBusy = true;
+  try {
+    const data = await api(forceRefresh ? "/api/envs/refresh" : "/api/envs", forceRefresh ? {} : undefined);
+    envsData = data;
+    envsLastPoll = Date.now();
+    const ids = new Set((data.macs || []).map((m) => m.id));
+    for (const id of [...envListings.keys()]) {
+      if (!ids.has(id)) envListings.delete(id);
+    }
+    if (macFilter !== "all" && macFilter !== "home" && !ids.has(macFilter)) macFilter = "all";
+    const macs = (data.macs || []).filter((m) => isMacShown(m.id));
+    await Promise.allSettled(macs.map(async (mac) => {
+      try {
+        const res = await authed(`${apiBaseForMac(mac.id)}/threads`, { signal: AbortSignal.timeout(6000) });
+        if (res.status === 401) return;
+        const payload = await res.json().catch(() => null);
+        if (res.ok && payload && Array.isArray(payload.threads)) {
+          envListings.set(mac.id, { data: payload, offline: false, error: "", cachedAt: Math.floor(Date.now() / 1000) });
+          rememberThreads(payload.threads, mac.id);
+        } else if (payload?.offline) {
+          if (payload.cached && Array.isArray(payload.cached.threads)) {
+            envListings.set(mac.id, { data: payload.cached, offline: true, error: payload.error || "Offline", cachedAt: payload.cachedAt || mac.seen || 0 });
+            rememberThreads(payload.cached.threads, mac.id);
+          } else {
+            envListings.set(mac.id, { data: envListings.get(mac.id)?.data || null, offline: true, error: payload.error || "Offline", cachedAt: mac.seen || 0 });
+          }
+        }
+      } catch {
+        const prev = envListings.get(mac.id);
+        envListings.set(mac.id, { data: prev?.data || null, offline: true, error: "Not answering", cachedAt: prev?.cachedAt || mac.seen || 0 });
+      }
+    }));
+  } catch {
+  } finally {
+    envPollBusy = false;
+  }
+}
+
+function remoteCatalog(macId) {
+  const cached = envListings.get(macId)?.data;
+  if (!cached || !Array.isArray(cached.providers)) return null;
+  return {
+    providers: cached.providers,
+    favorites: Array.isArray(cached.favorites) ? cached.favorites : [],
+    defaultProvider: cached.defaultProvider || cached.provider || "",
+    defaultModel: cached.defaultModel || "",
+    defaultEffort: cached.defaultEffort || "",
+    projects: Array.isArray(cached.projects) ? cached.projects : [],
+  };
+}
+
+function currentCatalog() {
+  const macId = activeMac();
+  if (isRemoteMac(macId)) return remoteCatalog(macId) || catalog;
+  return catalog;
 }
 
 function currentPresetId() {
@@ -915,17 +1092,19 @@ function pairCard(title, message) {
 const tooLong = (text) => new TextEncoder().encode(text).length > 32000;
 
 function viewKey(v) {
-  if (v.name === "thread") return "thread:" + v.arg;
+  if (v.name === "thread") return isRemoteMac(v.mac) ? `thread:${v.mac}:${v.arg}` : "thread:" + v.arg;
+  if (v.name === "new") return isRemoteMac(v.mac) ? `new:${v.mac}:${v.arg}` : "new:" + v.arg;
   if (v.name === "add") return "add:" + v.arg;
   if (v.name === "files") return "files:" + v.arg + ":" + (v.dir || "");
   if (v.name === "file") return "file:" + v.arg + ":" + (v.path || "");
   if (v.name === "run") return "run:" + v.arg;
+  if (v.name === "setting") return "setting:" + v.arg;
   return v.name;
 }
 
 function draftKey() {
-  if (view.name === "thread" && current) return current;
-  if (view.name === "new") return "new:" + view.arg;
+  if (view.name === "thread" && current) return isRemoteMac(view.mac) ? `${view.mac}:${current}` : current;
+  if (view.name === "new") return isRemoteMac(view.mac) ? `new:${view.mac}:${view.arg}` : "new:" + view.arg;
   return "";
 }
 
@@ -1215,30 +1394,35 @@ function storeCatalog(data) {
   if (Array.isArray(data.projects)) projectsCache = data.projects;
 }
 
-function rememberThreads(threads) {
+function rememberThreads(threads, macId) {
   if (!Array.isArray(threads)) return;
-  for (const t of threads) rowPreview.set(t.id, t);
+  for (const t of threads) {
+    if (isRemoteMac(macId)) envRowPreviews.set(previewKey(t.id, macId), t);
+    else rowPreview.set(t.id, t);
+  }
 }
 
 function providerInfo(id) {
-  return catalog.providers.find((p) => p.id === id) || null;
+  return currentCatalog().providers.find((p) => p.id === id) || null;
 }
 
 function allowedProviders() {
-  if (activeThread?.walled) return catalog.providers.filter((p) => p.id !== "agy");
-  return catalog.providers;
+  const list = currentCatalog().providers;
+  if (activeThread?.walled) return list.filter((p) => p.id !== "agy");
+  return list;
 }
 
 function defaultChoiceFor(projectId) {
-  const saved = newChoices.get(projectId);
-  if (saved && providerInfo(saved.provider)) return saved;
-  const prov = providerInfo(catalog.defaultProvider) || catalog.providers[0];
+  const cat = currentCatalog();
+  const saved = newChoices.get(isRemoteMac(activeMac()) ? `${activeMac()}:${projectId}` : projectId);
+  if (saved && cat.providers.some((p) => p.id === saved.provider)) return saved;
+  const prov = cat.providers.find((p) => p.id === cat.defaultProvider) || cat.providers[0];
   if (!prov) return { provider: "", model: "", effort: "" };
-  const model = prov.models.some((m) => m.id === catalog.defaultModel)
-    ? catalog.defaultModel
+  const model = prov.models.some((m) => m.id === cat.defaultModel)
+    ? cat.defaultModel
     : prov.defaultModel || prov.models[0]?.id || "default";
-  const effort = prov.efforts.some((e) => e.id === catalog.defaultEffort)
-    ? catalog.defaultEffort
+  const effort = prov.efforts.some((e) => e.id === cat.defaultEffort)
+    ? cat.defaultEffort
     : prov.defaultEffort || (prov.efforts.some((e) => e.id === "high") ? "high" : prov.efforts[0]?.id || "");
   return { provider: prov.id, model, effort };
 }
@@ -1331,10 +1515,13 @@ function syncComposerLayout(animate) {
 
 function updateComposerControls(animateLayout) {
   const key = draftKey();
-  const opened = view.name === "thread" && current ? activeThread || rowPreview.get(decodeURIComponent(current)) : null;
+  const macId = activeMac();
+  const remote = isRemoteMac(macId);
+  const opened = view.name === "thread" && current ? activeThread || (remote ? envRowPreviews.get(previewKey(decodeURIComponent(current), macId)) : rowPreview.get(decodeURIComponent(current))) : null;
   const locked = Boolean(opened?.archived || opened?.closed);
-  const visible = Boolean(key) && !locked && may("send");
-  setComposerVisible(visible, locked || Boolean(opened && !may("send")));
+  const canSendHere = mayOn("send", macId);
+  const visible = Boolean(key) && !locked && canSendHere;
+  setComposerVisible(visible, locked || Boolean(opened && !canSendHere));
   syncReadonly(opened);
   if (!visible) return;
   const busy = Boolean(activeThread?.busy);
@@ -1343,7 +1530,7 @@ function updateComposerControls(animateLayout) {
   const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
   const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel);
   const chipLabel = `Model: ${prov?.short || choice.provider} ${modelText} ${effortText}`.trim();
-  const chipSig = `${choice.provider}|${modelText}|${effortText}|${Boolean(current && busy)}|${pickerOpen}`;
+  const chipSig = `${macId}|${choice.provider}|${modelText}|${effortText}|${Boolean(current && busy)}|${pickerOpen}`;
   if (modelChip.dataset.sig !== chipSig) {
     modelChip.dataset.sig = chipSig;
     modelChip.replaceChildren();
@@ -1362,7 +1549,8 @@ function updateComposerControls(animateLayout) {
   composerHint.hidden = !hint;
   sendBtn.classList.remove("is-sending");
   sendBtn.disabled = uploading;
-  attachBtn.disabled = list.length >= MAX_FILES;
+  attachBtn.hidden = remote;
+  attachBtn.disabled = remote || list.length >= MAX_FILES;
   renderPendingFiles(key);
   syncComposerLayout(Boolean(animateLayout));
 }
@@ -1754,25 +1942,65 @@ function closeActionSheet(returnFocus = true) {
 }
 
 function openProjectSheet() {
-  if (!projectsCache.length) return may("approve") ? go("add", 1) : undefined;
-  if (projectsCache.length === 1) return go("new=" + projectsCache[0].id);
-  lastFocusedBeforeSheet = document.activeElement;
-  const card = el("div", "group");
-  for (const project of projectsCache) {
-    const row = button("", "row chooser-row", () => {
-      closeProjectSheet(false);
-      go("new=" + project.id);
-    });
-    row.append(projectMark(project), el("span", "name", project.name), icon("chevron", "row-chevron"));
-    card.append(row);
+  const macs = allMacs().filter((m) => m.online && mayOn("send", m.id));
+  const multi = linkedMacCount() > 0 && macs.length > 0;
+  if (!multi) {
+    if (!projectsCache.length) return may("approve") ? go("add", 1) : undefined;
+    if (projectsCache.length === 1) return go("new=" + projectsCache[0].id);
   }
-  const addRow = button("", "row chooser-row", () => {
-    closeProjectSheet(false);
-    go("add", 1);
-  });
-  addRow.append(icon("folderPlus", "glyph"), el("span", "name", "Add project"), icon("chevron", "row-chevron"));
-  if (may("approve")) card.append(addRow);
-  projectList.replaceChildren(card);
+  lastFocusedBeforeSheet = document.activeElement;
+  const nodes = [];
+  if (multi) {
+    const pref = envPrefs().start;
+    const ordered = [...macs].sort((a, b) => {
+      const target = pref === "last" ? envPrefs().lastMac : pref;
+      return (b.id === target ? 1 : 0) - (a.id === target ? 1 : 0);
+    });
+    for (const mac of ordered) {
+      const projects = isRemoteMac(mac.id) ? (envListings.get(mac.id)?.data?.projects || []) : projectsCache;
+      if (!projects.length) continue;
+      const head = sHeading(mac.name);
+      const card = el("div", "group");
+      for (const project of projects) {
+        const row = button("", "row chooser-row", () => {
+          closeProjectSheet(false);
+          setEnvPrefs({ lastMac: mac.id });
+          go(newHash(project.id, mac.id));
+        });
+        row.append(isRemoteMac(mac.id) ? icon(macIconName(mac.name), "glyph") : projectMark(project), el("span", "name", project.name), icon("chevron", "row-chevron"));
+        card.append(row);
+      }
+      nodes.push(head, card);
+    }
+    if (may("approve")) {
+      const card = el("div", "group");
+      const addRow = button("", "row chooser-row", () => {
+        closeProjectSheet(false);
+        go("add", 1);
+      });
+      addRow.append(icon("folderPlus", "glyph"), el("span", "name", "Add project on this Mac"), icon("chevron", "row-chevron"));
+      card.append(addRow);
+      nodes.push(card);
+    }
+  } else {
+    const card = el("div", "group");
+    for (const project of projectsCache) {
+      const row = button("", "row chooser-row", () => {
+        closeProjectSheet(false);
+        go("new=" + project.id);
+      });
+      row.append(projectMark(project), el("span", "name", project.name), icon("chevron", "row-chevron"));
+      card.append(row);
+    }
+    const addRow = button("", "row chooser-row", () => {
+      closeProjectSheet(false);
+      go("add", 1);
+    });
+    addRow.append(icon("folderPlus", "glyph"), el("span", "name", "Add project"), icon("chevron", "row-chevron"));
+    if (may("approve")) card.append(addRow);
+    nodes.push(card);
+  }
+  projectList.replaceChildren(...nodes);
   projectSheetOpen = true;
   projectSheet.setAttribute("aria-hidden", "false");
   projectBackdrop.setAttribute("aria-hidden", "false");
@@ -2184,6 +2412,11 @@ function safeHtmlSrcdoc(raw) {
 }
 
 function loadMedia(threadId, itemId, entry) {
+  // Pictures and mockups are not passed on from another Mac.
+  if (isRemoteMac(activeMac())) {
+    const why = `Stays on ${macShortName(macInfo(activeMac())?.name) || "the other Mac"}`;
+    return { error: true, ready: true, why, promise: Promise.resolve() };
+  }
   const key = `${threadId}:${itemId}:${entry.index}`;
   const cached = mediaCache.get(key);
   if (cached) return cached;
@@ -2379,7 +2612,7 @@ function mediaCardNode(threadId, itemId, entry) {
   const apply = () => {
     if (slot.error) {
       placeholder.classList.remove("is-loading");
-      placeholder.textContent = "Preview unavailable";
+      placeholder.textContent = slot.why || "Preview unavailable";
       return;
     }
     hit.disabled = false;
@@ -2399,7 +2632,7 @@ function mediaCardNode(threadId, itemId, entry) {
       };
       img.onerror = () => {
         placeholder.classList.remove("is-loading");
-        placeholder.textContent = "Preview unavailable";
+        placeholder.textContent = slot.why || "Preview unavailable";
         hit.disabled = true;
       };
       img.src = slot.url;
@@ -2528,6 +2761,9 @@ function note(text, tone, retry, actionLabel) {
 
 // A 401 for a token this tab has already replaced says nothing about the current one.
 async function authed(path, options = {}) {
+  // An id from another Mac with dot segments would otherwise move the request to a different route.
+  const route = path.split("?")[0];
+  if (new URL(route, location.origin).pathname !== route) throw 400;
   const used = token;
   const response = await fetch(path, { ...options, credentials: "omit", headers: { ...options.headers, Authorization: "Bearer " + used } });
   if (response.status === 401 && used !== token) throw 0;
@@ -2569,9 +2805,11 @@ async function apiAction(path, body, timeoutMs) {
   return response.status === 202 ? null : await response.json();
 }
 
-async function act(thread, action, body, key, refused) {
+async function act(thread, action, body, key, refused, macId) {
   if (sending.has(key)) return false;
-  const resetView = Boolean(current && thread === current);
+  const targetMac = macId ?? activeMac();
+  const base = apiBaseForMac(targetMac);
+  const resetView = Boolean(current && thread === current && targetMac === activeMac());
   sending.add(key);
   updateComposerControls(false);
   if (resetView) {
@@ -2580,7 +2818,7 @@ async function act(thread, action, body, key, refused) {
   }
   let done = true;
   try {
-    await api(`/api/threads/${thread}/${action}`, body);
+    await api(`${base}/threads/${thread}/${action}`, body);
     note("");
   } catch (error) {
     if (error === 401) signedOut();
@@ -2602,7 +2840,7 @@ async function act(thread, action, body, key, refused) {
 
 function reply(item, body, control) {
   for (const other of control.parentElement.children) other.disabled = true;
-  act(current, "approvals/" + item.id, body, item.id, { 409: "That was already answered or has expired." });
+  act(current, "approvals/" + encodeURIComponent(item.id), body, item.id, { 409: "That was already answered or has expired." });
 }
 
 function sectionLabel(text, opts) {
@@ -2634,9 +2872,17 @@ function sortThreadsList(list) {
   return copy.sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
 }
 
-function rowBits(thread) {
+function rowBits(thread, macId) {
   const prefs = rowPrefs();
   const bits = [];
+  if (prefs.mac && linkedMacCount() > 0 && macId) {
+    const mac = macInfo(macId);
+    if (mac) {
+      const m = el("span", "env-chip");
+      m.append(icon(macIconName(mac.name)), el("span", "", macShortName(mac.name)));
+      bits.push(m);
+    }
+  }
   if (prefs.branch && thread.branch) {
     const b = el("span");
     b.append(icon("branch"), el("span", "", thread.branch));
@@ -2766,11 +3012,13 @@ function attachSwipe(node, thread) {
 }
 
 function agentRow(thread, depth, name, meta, status, opts) {
+  const macId = opts?.mac || "home";
   const cls = ["row"];
   if (depth > 0) cls.push("depth" + Math.min(depth, 2));
   if (opts?.muted) cls.push("is-muted");
+  if (opts?.dim) cls.push("is-dim");
   if (rowPrefs().height === "same") cls.push("is-same");
-  const node = button("", cls.join(" "), () => go("t=" + thread.id));
+  const node = button("", cls.join(" "), () => go(threadHash(thread.id, macId)));
   node.dataset.status = status;
   if (opts?.group) node.dataset.group = opts.group;
   const label = el("span", "label");
@@ -2778,14 +3026,14 @@ function agentRow(thread, depth, name, meta, status, opts) {
   const metaLine = meta.filter(Boolean).join(" · ");
   if (metaLine) label.append(el("span", "meta meta-clip", metaLine));
   if (opts?.activity) label.append(el("span", "activity-line", opts.activity));
-  const bits = opts?.showBits ? rowBits(thread) : null;
+  const bits = opts?.showBits ? rowBits(thread, macId) : null;
   if (bits) label.append(bits);
   node.append(mark(thread, status, opts?.group), label);
   const trailing = el("span", "row-trailing");
   if (opts?.trailing) trailing.append(el("span", "row-status", opts.trailing));
   trailing.append(icon("chevron", "row-chevron"));
   node.append(trailing);
-  return opts?.swipeable ? attachSwipe(node, thread) : node;
+  return opts?.swipeable && !isRemoteMac(macId) ? attachSwipe(node, thread) : node;
 }
 
 function captainStatus(lead, threads) {
@@ -2811,71 +3059,130 @@ function showHome(data) {
   rememberThreads(data.threads);
   syncAgentsDot(data.threads);
   if (data.background) syncSky(data.background);
-  subtitle(summary(data.threads));
+  const macs = allMacs();
+  const hasMany = macs.length > 1;
+  subtitle(hasMany ? `${onlineMacCount()} of ${macs.length} Macs online` : summary(data.threads));
   const prefs = rowPrefs();
+  const listingsSnap = [...envListings.entries()].map(([id, v]) => [id, v.offline, v.cachedAt, v.data?.threads?.length || 0, v.data?.threads?.map((t) => `${t.id}:${t.status}:${t.lastActive}`)]);
+  const key = JSON.stringify([data, macFilter, prefs, envPrefs().show, macs.map((m) => [m.id, m.online, m.name]), listingsSnap]);
   draw(data, () => {
-    const { threads, projects } = data;
-    const ids = new Set(threads.map((t) => t.id));
-    const leadOf = (t) => [t.parent, t.home].find((id) => ids.has(id));
-    const names = new Map(projects.map((p) => [p.id, p.name]));
-    const under = (id, depth) => threads.filter((t) => leadOf(t) === id).flatMap((t) => [[t, depth], ...under(t.id, depth + 1)]);
-    const worker = ([t, depth], where) =>
-      agentRow(
-        t,
-        depth,
-        t.title,
-        [where && names.get(t.project), prefs.model && (t.modelLabel || t.provider), t.statusLabel || STATUS_LABELS[t.status]],
-        t.status,
-        { showBits: true, swipeable: true },
-      );
+    const nodes = [];
+    if (hasMany) {
+      const segWrap = el("div", "env-filter");
+      const opts = [["all", "All"], ...macs.filter((m) => m.here || isMacShown(m.id)).map((m) => [m.id, macShortName(m.name)])];
+      const active = opts.some(([k]) => k === macFilter) ? macFilter : "all";
+      segWrap.append(sSeg(opts, active, (val) => {
+        macFilter = val;
+        shown = "";
+        showHome(data);
+      }));
+      nodes.push(segWrap);
+    }
 
-    const captains = el("section", "block");
-    captains.append(sectionLabel("Captains"));
-    const leads = threads.filter((t) => t.captain).sort((a, b) => b.captain.chief - a.captain.chief);
-    if (leads.length) {
-      for (const lead of leads) {
-        const status = captainStatus(lead, threads);
-        const card = el("div", "group");
-        card.append(
-          agentRow(lead, 0, lead.captain.name, [lead.captain.role, STATUS_LABELS[status]], status),
-          ...under(lead.id, 1).map((found) => worker(found, true)),
+    const showLocal = macFilter === "all" || macFilter === "home";
+    if (showLocal) {
+      const { threads, projects } = data;
+      const ids = new Set(threads.map((t) => t.id));
+      const leadOf = (t) => [t.parent, t.home].find((id) => ids.has(id));
+      const names = new Map(projects.map((p) => [p.id, p.name]));
+      const under = (id, depth) => threads.filter((t) => leadOf(t) === id).flatMap((t) => [[t, depth], ...under(t.id, depth + 1)]);
+      const worker = ([t, depth], where) =>
+        agentRow(
+          t,
+          depth,
+          t.title,
+          [where && names.get(t.project), prefs.model && (t.modelLabel || t.provider), t.statusLabel || STATUS_LABELS[t.status]],
+          t.status,
+          { showBits: true, swipeable: true, mac: "home" },
         );
+
+      const captains = el("section", "block");
+      captains.append(sectionLabel("Captains"));
+      const leads = threads.filter((t) => t.captain).sort((a, b) => b.captain.chief - a.captain.chief);
+      if (leads.length) {
+        for (const lead of leads) {
+          const status = captainStatus(lead, threads);
+          const card = el("div", "group");
+          card.append(
+            agentRow(lead, 0, lead.captain.name, [lead.captain.role, STATUS_LABELS[status]], status, { mac: "home" }),
+            ...under(lead.id, 1).map((found) => worker(found, true)),
+          );
+          captains.append(card);
+        }
+      } else {
+        const card = el("div", "group");
+        card.append(el("div", "quiet-row", "No captains yet. Create one on your Mac."));
         captains.append(card);
       }
-    } else {
-      const card = el("div", "group");
-      card.append(el("div", "quiet-row", "No captains yet. Create one on your Mac."));
-      captains.append(card);
+
+      const section = el("section", "block");
+      section.append(sectionLabel(hasMany ? (envsData?.home?.name || "Projects") : "Projects"));
+      if (!projects.length) {
+        const card = el("div", "group");
+        card.append(el("p", "hint", may("approve") ? "No projects yet. Tap Add project to start an agent." : "No projects yet. Add one on your Mac."));
+        section.append(card);
+      }
+      for (const project of projects) {
+        const card = el("div", "group");
+        card.dataset.project = project.id;
+        const head = el("div", "project");
+        const roots = sortThreadsList(threads.filter((t) => !t.captain && t.project === project.id && !leadOf(t)));
+        const start = button("", "project-add", () => {
+          setEnvPrefs({ lastMac: "home" });
+          go("new=" + project.id);
+        });
+        start.setAttribute("aria-label", "New thread in " + project.name);
+        start.append(shape("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }));
+        start.lastChild.append(shape("path", { d: "M12 5v14M5 12h14" }));
+        head.append(projectMark(project), el("h3", "", project.name));
+        if (roots.length) head.append(el("span", "project-count", String(roots.length)));
+        if (may("send")) head.append(start);
+        card.append(head);
+        for (const root of roots) {
+          card.append(...[[root, 0], ...under(root.id, 1)].map((found) => worker(found)));
+        }
+        if (!roots.length) card.append(el("p", "hint", "No threads yet."));
+        section.append(card);
+      }
+      nodes.push(captains, section);
     }
 
-    const section = el("section", "block");
-    section.append(sectionLabel("Projects"));
-    if (!projects.length) {
+    const remoteMacs = (envsData?.macs || []).filter((m) => isMacShown(m.id) && (macFilter === "all" || macFilter === m.id));
+    for (const mac of remoteMacs) {
+      const entry = envListings.get(mac.id);
+      const rData = entry?.data;
+      const isOff = !mac.online || entry?.offline;
+      const section = el("section", "block");
+      section.append(sectionLabel(isOff ? `${mac.name}, offline` : mac.name));
       const card = el("div", "group");
-      card.append(el("p", "hint", may("approve") ? "No projects yet. Tap Add project to start an agent." : "No projects yet. Add one on your Mac."));
-      section.append(card);
-    }
-    for (const project of projects) {
-      const card = el("div", "group");
-      card.dataset.project = project.id;
-      const head = el("div", "project");
-      const roots = sortThreadsList(threads.filter((t) => !t.captain && t.project === project.id && !leadOf(t)));
-      const start = button("", "project-add", () => go("new=" + project.id));
-      start.setAttribute("aria-label", "New thread in " + project.name);
-      start.append(shape("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }));
-      start.lastChild.append(shape("path", { d: "M12 5v14M5 12h14" }));
-      head.append(projectMark(project), el("h3", "", project.name));
-      if (roots.length) head.append(el("span", "project-count", String(roots.length)));
-      if (may("send")) head.append(start);
-      card.append(head);
-      for (const root of roots) {
-        card.append(...[[root, 0], ...under(root.id, 1)].map((found) => worker(found)));
+      if (rData && Array.isArray(rData.threads) && rData.threads.length) {
+        const names = new Map((rData.projects || []).map((p) => [p.id, p.name]));
+        const threads = sortThreadsList(rData.threads);
+        for (const t of threads) {
+          const title = t.captain?.name || t.title;
+          const meta = [names.get(t.project), prefs.model && (t.modelLabel || t.provider), isOff ? "Offline" : (t.statusLabel || STATUS_LABELS[t.status])];
+          card.append(agentRow(t, t.parent ? 1 : 0, title, meta, t.status, {
+            showBits: true,
+            dim: isOff,
+            mac: mac.id,
+            trailing: isOff ? "" : (t.statusLabel || STATUS_LABELS[t.status] || ""),
+          }));
+        }
+      } else if (isOff) {
+        card.append(el("p", "hint", `${mac.name} did not answer.`));
+      } else if (!entry) {
+        card.append(el("p", "hint", `Loading threads from ${mac.name}…`));
+      } else {
+        card.append(el("p", "hint", "No threads yet."));
       }
-      if (!roots.length) card.append(el("p", "hint", "No threads yet."));
       section.append(card);
+      if (isOff && rData?.threads?.length) {
+        section.append(el("p", "env-section-foot", `Showing what ${mac.name} last sent, ${seenAgo(entry.cachedAt || mac.seen)}. You can still read these.`));
+      }
+      nodes.push(section);
     }
-    return [captains, section];
-  });
+    return nodes;
+  }, key);
   const card = [...content.querySelectorAll("[data-project]")].find((node) => node.dataset.project === reveal);
   if (card) content.scrollTop = Math.max(0, card.offsetTop - 108);
   reveal = "";
@@ -3037,27 +3344,33 @@ function showAgents(data) {
   rememberThreads(data.threads);
   syncAgentsDot(data.threads);
   if (data.background) syncSky(data.background);
-  const { threads, projects } = data;
-  const active = threads.filter((t) => t.group === "needs" || t.group === "working").length;
-  subtitle(threads.length ? (active ? `${active} active · ${threads.length} total` : `${threads.length} total · all quiet`) : "All quiet");
+  const itemsList = data.threads.map((t) => ({ t, macId: "home", projNames: new Map(data.projects.map((p) => [p.id, p.name])) }));
+  for (const mac of (envsData?.macs || []).filter((m) => m.online && isMacShown(m.id))) {
+    const entry = envListings.get(mac.id);
+    if (!entry || entry.offline || !Array.isArray(entry.data?.threads)) continue;
+    const pNames = new Map((entry.data.projects || []).map((p) => [p.id, p.name]));
+    for (const t of entry.data.threads) itemsList.push({ t, macId: mac.id, projNames: pNames });
+  }
+  const active = itemsList.filter(({ t }) => t.group === "needs" || t.group === "working").length;
+  subtitle(itemsList.length ? (active ? `${active} active · ${itemsList.length} total` : `${itemsList.length} total · all quiet`) : "All quiet");
+  const key = JSON.stringify([itemsList.map(({ t, macId }) => [macId, t.id, t.status, t.group, t.lastActive, t.activity]), data.keepWorking, rowPrefs()]);
   draw(data, () => {
     const blocks = [agentsSwitch("agents"), keepWorkingBlock(data)];
-    if (!threads.length) {
+    if (!itemsList.length) {
       blocks.push(stateCard("Quiet desk right now", "Agent activity across your projects will appear here.", stateIcon("cube")));
       return blocks;
     }
-    const names = new Map(projects.map((p) => [p.id, p.name]));
     for (const def of AGENT_GROUPS) {
-      const rows = threads
-        .filter((t) => (t.group || "idle") === def.key)
-        .sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0));
+      const rows = itemsList
+        .filter(({ t }) => (t.group || "idle") === def.key)
+        .sort((a, b) => (b.t.lastActive || 0) - (a.t.lastActive || 0));
       if (!rows.length) continue;
       const section = el("section", "block");
       section.append(sectionLabel(def.heading, { group: def.key, iconName: def.icon, count: rows.length }));
       const card = el("div", "group");
-      for (const t of rows) {
+      for (const { t, macId, projNames } of rows) {
         const prefs = rowPrefs();
-        const meta = [names.get(t.project), prefs.model && (t.modelLabel || t.provider)];
+        const meta = [projNames.get(t.project), prefs.model && (t.modelLabel || t.provider)];
         if (t.stepsTotal && !prefs.plan) meta.push(`${t.stepsDone || 0}/${t.stepsTotal} steps`);
         if (t.queueCount) meta.push(`${t.queueCount} queued`);
         if (t.contextPercent) meta.push(`${t.contextPercent}% context`);
@@ -3068,7 +3381,8 @@ function showAgents(data) {
             activity: t.activity || "",
             trailing: t.statusLabel || STATUS_LABELS[t.status] || "",
             showBits: true,
-            swipeable: true,
+            swipeable: !isRemoteMac(macId),
+            mac: macId,
           }),
         );
       }
@@ -3076,7 +3390,7 @@ function showAgents(data) {
       blocks.push(section);
     }
     return blocks;
-  });
+  }, key);
 }
 
 function segments(cls, label, options, current, pick) {
@@ -3791,6 +4105,14 @@ function settingsScreens() {
 
   const connections = [
     {
+      id: "environments",
+      title: "Environments",
+      summary: showEnvSummary(),
+      editable: false,
+      searchTerms: "Environments Macs Tailscale pair add remove online offline link",
+      custom: true,
+    },
+    {
       id: "providers",
       title: "Providers",
       summary: provSummary,
@@ -3799,7 +4121,6 @@ function settingsScreens() {
       custom: true,
     },
   ];
-  if (macPhone) connections.push(macPhone);
 
   const onThisMac = [macModel, macReading, macPerms, macProjects, macRows, macStorage, macNotify].filter(Boolean);
   const bottom = [];
@@ -3966,6 +4287,7 @@ function settingRow(first) {
 }
 
 const SCREEN_ICONS = {
+  environments: "devices",
   providers: "plug",
   phone: "phone",
   appearance: "palette",
@@ -4312,6 +4634,7 @@ function renderThreadRowsScreen() {
   showBlock.append(sHeading("Show in each row"));
   const showCard = el("div", "s-group");
   showCard.append(
+    sToggleRow("Mac name", "Hidden while you have one Mac", prefs.mac, (on) => { setRows({ mac: on }); updatePreview(); }, { icon: "devices" }),
     sToggleRow("Model", "", prefs.model, (on) => { setRows({ model: on }); updatePreview(); }, { icon: "cube" }),
     sToggleRow("Branch", "", prefs.branch, (on) => { setRows({ branch: on }); updatePreview(); }, { icon: "branch" }),
     sToggleRow("Plan progress", "", prefs.plan, (on) => { setRows({ plan: on }); updatePreview(); }, { icon: "rows" }),
@@ -4565,7 +4888,387 @@ function renderLicensesScreen() {
   return [card];
 }
 
+function sMacTile(name) {
+  const tile = el("span", "s-tile");
+  tile.append(icon(macIconName(name), "s-tile-ico"));
+  return tile;
+}
+
+function sDot(on) {
+  return el("i", on ? "s-dot is-on" : "s-dot is-off");
+}
+
+function renderEnvironmentsScreen() {
+  const blocks = [];
+  const home = envsData?.home || { id: "home", here: true, name: "This Mac", host: "", version: "", online: true, busy: 0, projects: [] };
+  const linked = Array.isArray(envsData?.macs) ? envsData.macs : [];
+  const macs = [home, ...linked];
+
+  const listBlock = el("section", "s-block");
+  listBlock.append(sHeading("Your Macs"));
+  const card = el("div", "s-group");
+  for (const m of macs) {
+    if (m.online) {
+      const row = button("", "s-row", () => go("s=mac:" + encodeURIComponent(m.id)));
+      const sub = el("small", "s-st");
+      sub.append(sDot(true), el("span", "", `${m.here ? "Serves this page" : "Online"} · ${m.busy ? m.busy + " working" : "idle"}`));
+      const lbl = el("span", "s-lbl");
+      lbl.append(el("b", "", m.name), sub);
+      row.append(sMacTile(m.name), lbl, sChevron());
+      card.append(row);
+    } else {
+      const open = openOfflineMac === m.id;
+      const row = button("", "s-row", () => {
+        openOfflineMac = open ? "" : m.id;
+        shown = "";
+        paintSettings();
+      });
+      row.setAttribute("aria-expanded", String(open));
+      const sub = el("small", "s-st is-bad");
+      sub.append(sDot(false), el("span", "", `Offline · seen ${seenAgo(m.seen)}`));
+      const lbl = el("span", "s-lbl");
+      lbl.append(el("b", "", m.name), sub);
+      const chev = icon("chevronDown", "s-chev");
+      if (open) chev.style.transform = "rotate(180deg)";
+      row.append(sMacTile(m.name), lbl, chev);
+      const acc = el("div", open ? "s-acc is-open" : "s-acc");
+      const inner = el("div");
+      const body = el("div", "s-acc-in");
+      body.append(el("span", "", `${m.name} did not answer. It may be asleep, shut down, or signed out of Tailscale.`));
+      const pair = el("div", "s-pair");
+      const retry = button("Try again", "s-btn small", async () => {
+        retry.disabled = true;
+        retry.textContent = "Trying…";
+        await fetchEnvsAndListings(true);
+        retry.disabled = false;
+        retry.textContent = "Try again";
+        shown = "";
+        paintSettings();
+        const updated = macInfo(m.id);
+        if (!updated?.online) note(`${m.name} still does not answer.`);
+      });
+      const details = button("Details", "s-btn small", () => go("s=mac:" + encodeURIComponent(m.id)));
+      pair.append(retry, details);
+      body.append(pair);
+      inner.append(body);
+      acc.append(inner);
+      card.append(row, acc);
+    }
+  }
+  listBlock.append(card);
+  blocks.push(listBlock);
+
+  if (linked.length) {
+    const startBlock = el("section", "s-block");
+    startBlock.append(sHeading("New threads"));
+    const startCard = el("div", "s-group");
+    const opts = [["last", "Last used"], ...macs.filter((m) => m.online).slice(0, 3).map((m) => [m.id, macShortName(m.name)])];
+    const currentStart = opts.some(([k]) => k === envPrefs().start) ? envPrefs().start : "last";
+    startCard.append(sStack("Start new threads on", "You can still pick another Mac for one thread.", sSeg(opts, currentStart, (val) => setEnvPrefs({ start: val }))));
+    startBlock.append(startCard);
+    blocks.push(startBlock);
+  }
+
+  blocks.push(sFoot(`This phone talks to ${home.name}, and that Mac passes messages to the others over Tailscale. When it sleeps, open another Mac’s own page.`));
+  return blocks;
+}
+
+function renderMacScreen(macId) {
+  const m = macInfo(macId);
+  if (!m) {
+    replace("s=environments", "back");
+    return [];
+  }
+  const home = envsData?.home;
+  const blocks = [];
+
+  const hero = el("div", "s-hero");
+  const st = el("span", "s-st" + (m.online ? "" : " is-bad"));
+  const stText = m.online
+    ? (m.here ? "Serves this page" : m.latencyMs != null ? `Online · ${m.latencyMs} ms` : "Online")
+    : `Offline · seen ${seenAgo(m.seen)}`;
+  st.append(sDot(m.online), el("span", "", stText));
+  hero.append(sMacTile(m.name), el("h2", "", m.name), st);
+  blocks.push(hero);
+
+  if (!m.online && !m.here) {
+    const offBlock = el("section", "s-block");
+    const offCard = el("div", "s-group");
+    const retry = button("Try again", "s-btn small", async () => {
+      retry.disabled = true;
+      retry.textContent = "Trying…";
+      await fetchEnvsAndListings(true);
+      retry.disabled = false;
+      retry.textContent = "Try again";
+      shown = "";
+      paintSettings();
+      if (!macInfo(macId)?.online) note(`${m.name} still does not answer.`);
+    });
+    offCard.append(sStack(`${m.name} did not answer`, "It may be asleep, shut down, or signed out of Tailscale.", retry));
+    offBlock.append(offCard);
+    blocks.push(offBlock);
+  }
+
+  if (!m.here) {
+    const phoneBlock = el("section", "s-block");
+    phoneBlock.append(sHeading("On this phone"));
+    const phoneCard = el("div", "s-group");
+    phoneCard.append(sToggleRow("Show its threads", "", isMacShown(m.id), (on) => {
+      setEnvPrefs({ show: { [m.id]: on } });
+      if (on) fetchEnvsAndListings(false);
+    }));
+    phoneBlock.append(phoneCard);
+    blocks.push(phoneBlock);
+  }
+
+  const detailBlock = el("section", "s-block");
+  detailBlock.append(sHeading("Details"));
+  const detailCard = el("div", "s-group");
+  if (!m.here) {
+    const eff = effectiveLevelForMac(m.id);
+    const noteText = eff !== m.level ? `Set on ${macShortName(m.name)} · this phone: ${LEVEL_LABELS[level] || level}` : `Set on ${macShortName(m.name)}`;
+    detailCard.append(sFact("Access", LEVEL_LABELS[m.level] || m.level, true, noteText));
+  }
+  if (m.host) detailCard.append(sFact("Tailscale name", m.host, false));
+  const verVal = m.version ? (home?.version && m.version !== home.version ? `${m.version}, older` : m.version) : "Unknown";
+  const verRow = sFact("Leo Code", verVal, false);
+  if (home?.version && m.version && m.version !== home.version) verRow.querySelector(".s-val")?.classList.add("is-warn");
+  detailCard.append(verRow);
+  detailCard.append(sFact("Agents", m.online ? (m.busy ? `${m.busy} working` : "Idle") : "Unknown", false));
+  detailBlock.append(detailCard);
+  blocks.push(detailBlock);
+
+  const projBlock = el("section", "s-block");
+  projBlock.append(sHeading("Projects"));
+  const projCard = el("div", "s-group");
+  const projects = Array.isArray(m.projects) ? m.projects : [];
+  if (projects.length) {
+    for (const p of projects) {
+      const row = el("div", "s-row");
+      row.append(sIcon("folder"), sLabel(p, ""));
+      projCard.append(row);
+    }
+  } else {
+    projCard.append(el("div", "s-row", ""));
+    projCard.lastChild.replaceChildren(sLabel("", "No projects yet"));
+  }
+  projBlock.append(projCard);
+  blocks.push(projBlock);
+
+  if (m.here) {
+    blocks.push(sFoot("To stop using this Mac, remove this phone in its Settings, under Environments."));
+  } else {
+    if (m.online && m.host) {
+      const backupBlock = el("section", "s-block");
+      backupBlock.append(sHeading("Backup"));
+      const backupCard = el("div", "s-group");
+      const openOwn = button("", "s-row", () => {
+        note(`Open http://${m.host}:47433 and pair this phone once.`);
+      });
+      openOwn.append(sIcon("globe"), sLabel("Open its own page", `Works while ${home?.name || "this Mac"} sleeps`), sChevron());
+      backupCard.append(openOwn);
+      backupBlock.append(backupCard);
+      blocks.push(backupBlock);
+    }
+    const rmBlock = el("section", "s-block");
+    const rmBtn = button(`Remove ${macShortName(m.name)}`, "s-btn is-card is-kill", () => openRemoveMacSheet(m));
+    rmBtn.disabled = !may("approve");
+    rmBlock.append(rmBtn);
+    blocks.push(rmBlock);
+  }
+  return blocks;
+}
+
+function openRemoveMacSheet(m) {
+  const short = macShortName(m.name);
+  const homeName = envsData?.home?.name || "this Mac";
+  const title = el("h2", "", `Remove ${short}?`);
+  const offlineNote = m.online ? "" : ` It is offline, so also remove ${homeName} there when it is back.`;
+  const sub = el("p", "info-sheet-sub", `Its threads leave this list, and ${homeName} forgets its key. Nothing on ${short} is deleted, and its agents keep running.${offlineNote}`);
+  const confirmBtn = button(`Remove ${short}`, "s-btn is-killmain", async () => {
+    confirmBtn.disabled = true;
+    try {
+      await api(`/api/envs/${encodeURIComponent(m.id)}/remove`, {});
+      closeInfoSheet(false);
+      envListings.delete(m.id);
+      await fetchEnvsAndListings(false);
+      note(`Removed ${short}.`, "good");
+      noteClearTimer = setTimeout(() => note(""), 2200);
+      replace("s=environments", "back");
+    } catch (err) {
+      confirmBtn.disabled = false;
+      note(err === "level" ? NOT_ALLOWED : "Could not remove that Mac.", "error");
+    }
+  });
+  const keepBtn = button("Keep it", "s-btn", () => closeInfoSheet(true));
+  openInfoSheet([title, sub, confirmBtn, keepBtn], `Remove ${short}`);
+}
+
+async function openAddMacSheet() {
+  addMacErr = "";
+  const title = el("h2", "", "Add a Mac");
+  const sub = el("p", "info-sheet-sub", "On the other Mac, open Leo Code, then Settings, Environments, and choose Pair a device.");
+  const peersHead = sHeading("On your tailnet");
+  peersHead.style.marginTop = "0";
+  const peersCard = el("div", "s-group");
+  const otherRow = button("", "s-row", () => openAddMacCustomHostSheet());
+  otherRow.append(sMacTile("globe"), sLabel("Another address", "Type a Tailscale name"), sChevron());
+  const loadPeers = async () => {
+    try {
+      let resp = await api("/api/envs/peers");
+      for (let tries = 0; resp.loading && !resp.peers?.length && tries < 12 && peersCard.isConnected; tries++) {
+        await new Promise((done) => setTimeout(done, 500));
+        resp = await api("/api/envs/peers");
+      }
+      const list = Array.isArray(resp.peers) ? resp.peers : [];
+      const rows = list.map((p) => {
+        const display = p.name.split(".")[0].replace(/^leo-/, "").split("-").filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(" ") || p.name;
+        const r = button("", "s-row", () => {
+          addMacHost = p.name;
+          addMacName = display;
+          openAddMacCodeSheet();
+        });
+        const st = el("small", "s-st");
+        st.append(sDot(p.online), el("span", "", p.online ? "Leo Code is running" : "Offline"));
+        const lbl = el("span", "s-lbl");
+        lbl.append(el("b", "", display), st);
+        r.append(sMacTile(display), lbl, sChevron());
+        return r;
+      });
+      peersCard.replaceChildren(...rows, otherRow);
+    } catch {
+      peersCard.replaceChildren(otherRow);
+    }
+  };
+  peersCard.append(otherRow);
+  openInfoSheet([title, sub, peersHead, peersCard], "Add a Mac");
+  loadPeers();
+}
+
+function openAddMacCustomHostSheet() {
+  const title = el("h2", "", "Tailscale name");
+  const sub = el("p", "info-sheet-sub", "Enter the other Mac’s Tailscale name, such as leo-mac-studio.");
+  const input = el("input", "s-hostin");
+  input.placeholder = "leo-mac-studio";
+  input.autocomplete = "off";
+  input.autocapitalize = "none";
+  input.spellcheck = false;
+  input.value = addMacHost;
+  const nextBtn = button("Next", "s-btn is-main", () => {
+    const val = input.value.trim();
+    if (!val) return;
+    addMacHost = val;
+    addMacName = val.replace(/^leo-/, "").split(".")[0].split("-").filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(" ") || val;
+    addMacErr = "";
+    openAddMacCodeSheet();
+  });
+  nextBtn.disabled = !input.value.trim();
+  input.addEventListener("input", () => { nextBtn.disabled = !input.value.trim(); });
+  nextBtn.style.marginTop = "14px";
+  const backBtn = button("Back", "s-btn", () => openAddMacSheet());
+  openInfoSheet([title, sub, input, nextBtn, backBtn], "Tailscale name");
+  setTimeout(() => input.focus({ preventScroll: true }), 120);
+}
+
+function openAddMacCodeSheet() {
+  const display = addMacName || addMacHost;
+  const title = el("h2", "", `Code from ${display}`);
+  const sub = el("p", "info-sheet-sub", "Type the 8 characters shown on its screen. The code works once, for 10 minutes.");
+  const input = el("input", addMacErr ? "s-codein is-err" : "s-codein");
+  input.maxLength = 9;
+  input.placeholder = "K7QF-M3XD";
+  input.autocomplete = "off";
+  input.autocapitalize = "characters";
+  input.spellcheck = false;
+  input.setAttribute("aria-label", "Pairing code");
+  const msg = el("p", addMacErr ? "s-msg is-err" : "s-msg", addMacErr || `${display} decides what your other devices may do there.`);
+  const connectBtn = button("Connect", "s-btn is-main", async () => {
+    const code = input.value.trim();
+    if (code.replace(/[^A-Z0-9]/gi, "").length < 8) return;
+    const waitWrap = el("div");
+    waitWrap.style.textAlign = "center";
+    const wait = el("div", "s-wait");
+    wait.append(el("span", "s-spin"));
+    waitWrap.append(wait, el("h2", "", "Connecting"), el("p", "info-sheet-sub", `Checking the code with ${display}`));
+    openInfoSheet([waitWrap], "Connecting");
+    try {
+      const res = await authed("/api/envs/pair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host: addMacHost, name: display, code }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (res.ok && payload.mac) {
+        addMacErr = "";
+        const okWrap = el("div");
+        okWrap.style.textAlign = "center";
+        const done = el("div", "s-done");
+        done.append(icon("check"));
+        const levelDesc = payload.mac.level === "approve"
+          ? "You can see its threads, send work and answer approvals from here."
+          : payload.mac.level === "send"
+            ? `You can see its threads and send work from here. Approvals wait on ${display}.`
+            : `You can read its threads from here.`;
+        okWrap.append(done, el("h2", "", `${payload.mac.name} is connected`), el("p", "info-sheet-sub", levelDesc));
+        const finishBtn = button("Done", "s-btn is-main", async () => {
+          closeInfoSheet(false);
+          await fetchEnvsAndListings(true);
+          shown = "";
+          paintSettings();
+        });
+        openInfoSheet([okWrap, finishBtn], "Connected");
+      } else {
+        const left = payload.triesLeft != null ? ` ${payload.triesLeft} ${payload.triesLeft === 1 ? "try" : "tries"} left.` : "";
+        addMacErr = (payload.error || "Could not connect to that Mac.") + left;
+        openAddMacCodeSheet();
+      }
+    } catch {
+      addMacErr = "Could not reach that Mac. Try again.";
+      openAddMacCodeSheet();
+    }
+  });
+  connectBtn.disabled = true;
+  input.addEventListener("input", () => {
+    const clean = input.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
+    input.value = clean.length > 4 ? `${clean.slice(0, 4)}-${clean.slice(4)}` : clean;
+    connectBtn.disabled = clean.length < 8;
+    input.classList.remove("is-err");
+    if (msg.classList.contains("is-err")) {
+      msg.classList.remove("is-err");
+      msg.textContent = `${display} decides what your other devices may do there.`;
+    }
+  });
+  const backBtn = button("Back", "s-btn", () => openAddMacSheet());
+  openInfoSheet([title, sub, input, msg, connectBtn, backBtn], "Pairing code");
+  setTimeout(() => input.focus({ preventScroll: true }), 120);
+}
+
 function paintSettings() {
+  if (view.name === "setting" && view.arg.startsWith("mac:")) {
+    const macId = decodeURIComponent(view.arg.slice(4));
+    const m = macInfo(macId);
+    byId("title").textContent = m ? macShortName(m.name) : "Mac";
+    const sig = "mac:" + macId + ":" + JSON.stringify([m, isMacShown(macId), level]);
+    if (sig === shown) return;
+    const fresh = !shown;
+    shown = sig;
+    settingsViews = [];
+    place(renderMacScreen(macId));
+    if (fresh) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
+    return;
+  }
+  if (view.name === "setting" && view.arg === "environments") {
+    byId("title").textContent = "Environments";
+    const sig = "environments:" + JSON.stringify([envsData, openOfflineMac, envPrefs().start, level]);
+    if (sig === shown) return;
+    const fresh = !shown;
+    shown = sig;
+    settingsViews = [];
+    place(renderEnvironmentsScreen());
+    if (fresh) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
+    return;
+  }
   if (!settingsData || (view.name !== "settings" && view.name !== "setting")) return;
   if (view.name === "settings") {
     const top = searching ? "search" : "list";
@@ -4713,21 +5416,29 @@ async function submit(key, control, path, body, refused, done) {
 }
 
 function showNew(data) {
-  storeCatalog(data);
-  if (data.background) syncSky(data.background);
-  const project = data.projects.find((p) => p.id === view.arg);
+  const macId = activeMac();
+  const remote = isRemoteMac(macId);
+  if (!remote) storeCatalog(data);
+  if (data.background && !remote) syncSky(data.background);
+  const cat = remote ? { projects: data.projects || [], providers: data.providers || [] } : data;
+  const project = cat.projects.find((p) => p.id === view.arg);
   if (!project) return replace("");
   activeThread = null;
   byId("title").textContent = "New thread";
-  subtitle(project.name);
-  byId("agent").replaceChildren(projectMark(project));
+  const mac = remote ? macInfo(macId) : null;
+  subtitle([project.name, mac?.name].filter(Boolean).join(" · "));
+  if (remote) {
+    byId("agent").replaceChildren(icon(macIconName(mac?.name), "s-tile-ico"));
+  } else {
+    byId("agent").replaceChildren(projectMark(project));
+  }
   byId("agent").hidden = false;
   updateComposerControls(false);
-  draw([project.id, project.name, data.providers.length], () => {
-    if (!data.providers.length) {
-      return [stateCard("No providers available", "Turn on Claude Code, Codex, or Antigravity in Settings on your Mac.")];
+  draw([macId, project.id, project.name, cat.providers.length], () => {
+    if (!cat.providers.length) {
+      return [stateCard("No providers available", `Turn on Claude Code, Codex, or Antigravity in Settings on ${mac?.name || "your Mac"}.`)];
     }
-    return [landing(project.name)];
+    return [landing(mac ? `${project.name} · ${mac.name}` : project.name)];
   });
 }
 
@@ -4799,6 +5510,13 @@ function showAdd(found) {
 
 function approval(item) {
   const card = el("section", item.waiting ? "card approval open" : "card approval");
+  const macId = activeMac();
+  if (isRemoteMac(macId)) {
+    const mac = macInfo(macId);
+    const badge = el("div", "approval-mac");
+    badge.append(icon(macIconName(mac?.name)), el("span", "", `On ${mac?.name || "linked Mac"}`));
+    card.append(badge);
+  }
   if (item.questions && !item.locked) {
     questions(card, item);
     return card;
@@ -4807,7 +5525,8 @@ function approval(item) {
   if (item.detail) card.append(el("pre", "", item.detail));
   if (item.diff) card.append(el("pre", "", item.diff));
   if (item.locked) {
-    card.append(el("p", "meta", "Answer this on your Mac"));
+    const where = isRemoteMac(macId) ? macInfo(macId)?.name || "that Mac" : "your Mac";
+    card.append(el("p", "meta", `Answer this on ${where}`));
   } else if (item.waiting) {
     const row = el("div", "actions");
     const allow = button("Allow", "primary", () => reply(item, { allow: true }, allow));
@@ -4823,8 +5542,9 @@ function approval(item) {
 }
 
 function questions(card, item) {
-  if (!picked.has(item.id)) picked.set(item.id, item.questions.map(() => []));
-  const chosen = picked.get(item.id);
+  const draft = `${activeMac()}:${current}:${item.id}`;
+  if (!picked.has(draft)) picked.set(draft, item.questions.map(() => []));
+  const chosen = picked.get(draft);
   item.questions.forEach((question, index) => {
     card.append(el("strong", "", question.question));
     const choices = el("div", "choices");
@@ -4977,7 +5697,7 @@ function entry(item) {
   if (item.kind === "approval") return approval(item);
   if (item.kind === "tool") return toolNode(item, false);
   if (item.kind === "child") {
-    const child = button("", "child", () => go("t=" + item.thread));
+    const child = button("", "child", () => go(threadHash(item.thread, activeMac())));
     const agent = item.agent;
     child.append(agent ? mark(agent, agent.status) : el("span", "status-dot"), el("span", "name", item.text));
     if (agent) child.append(el("span", "state", STATUS_LABELS[agent.status] || agent.status));
@@ -5067,23 +5787,36 @@ function place(nodes) {
 }
 
 function syncReadonly(thread) {
-  const locked = Boolean(thread && (thread.archived || thread.closed || !may("send")));
+  const macId = activeMac();
+  const canSendHere = mayOn("send", macId);
+  const locked = Boolean(thread && (thread.archived || thread.closed || !canSendHere));
   readonlyBar.classList.toggle("is-visible", locked);
   readonlyBar.setAttribute("aria-hidden", String(!locked));
   readonlyBar.inert = !locked;
   if (!locked) return;
-  byId("readonly-text").textContent = thread.closed ? "This project is closed on your Mac" : thread.archived ? "This thread is archived" : "This device can only look";
-  unarchiveBtn.hidden = !may("send") || !thread.archived || Boolean(thread.parent);
+  const mac = isRemoteMac(macId) ? macInfo(macId) : null;
+  byId("readonly-text").textContent = thread.closed
+    ? `This project is closed on ${mac?.name || "your Mac"}`
+    : thread.archived
+      ? "This thread is archived"
+      : mac && may("send")
+        ? `${macShortName(mac.name)} only lets this Mac look`
+        : "This device can only look";
+  unarchiveBtn.hidden = !canSendHere || !thread.archived || Boolean(thread.parent);
   unarchiveBtn.disabled = sending.has("unarchive" + current);
   document.documentElement.style.setProperty("--composer-h", `${readonlyBar.offsetHeight + 12}px`);
 }
 
 function headerFromThread(thread) {
+  const macId = activeMac();
+  const remote = isRemoteMac(macId);
+  const mac = remote ? macInfo(macId) : null;
   byId("title").textContent = thread.captain?.name || thread.title || "";
-  const projName = projectsCache.find((p) => p.id === thread.project)?.name;
+  const projList = remote ? (envListings.get(macId)?.data?.projects || []) : projectsCache;
+  const projName = projList.find((p) => p.id === thread.project)?.name;
   const statusText = thread.archived ? "Archived" : thread.statusLabel || STATUS_LABELS[thread.status] || thread.status || "";
-  subtitle([statusText, projName, thread.provider].filter(Boolean).join(" · "));
-  const face = JSON.stringify([current, thread.art, thread.engine, thread.status]);
+  subtitle([statusText, projName, thread.provider, mac?.name].filter(Boolean).join(" · "));
+  const face = JSON.stringify([macId, current, thread.art, thread.engine, thread.status]);
   if (byId("agent").dataset.face !== face) {
     byId("agent").dataset.face = face;
     byId("agent").replaceChildren(mark(thread, thread.status));
@@ -6165,28 +6898,34 @@ async function runPrFix(pr) {
 }
 
 function showThread(data) {
-  viewCache.set("thread:" + current, data);
+  const macId = activeMac();
+  const remote = isRemoteMac(macId);
+  viewCache.set(viewKey(view), data);
   const thread = data.thread;
   activeThread = thread;
-  rowPreview.set(thread.id, thread);
-  rememberThreads(thread.crew);
+  if (remote) envRowPreviews.set(previewKey(thread.id, macId), thread);
+  else rowPreview.set(thread.id, thread);
+  rememberThreads(thread.crew, macId);
   const locked = Boolean(thread.archived || thread.closed);
   if (locked && pickerOpen) closePicker(false);
-  if (data.background) syncSky(data.background);
+  if (data.background && !remote) syncSky(data.background);
   headerFromThread(thread);
   workers = thread.workers;
-  const showStop = may("send") && !locked && Boolean(thread.busy || workers);
+  const canSendHere = mayOn("send", macId);
+  const canApproveHere = mayOn("approve", macId);
+  const showStop = canSendHere && !locked && Boolean(thread.busy || workers);
   stopBtn.hidden = !showStop;
   stopBtn.disabled = sending.has("stop" + current);
-  const showFilesBtn = Boolean(thread.hasFolder) && !thread.hasRepo;
+  const showFilesBtn = !remote && Boolean(thread.hasFolder) && !thread.hasRepo;
   filesBtn.hidden = !showFilesBtn;
-  renderChangesPill(thread);
-  const showRunBtn = may("approve") && !locked && Boolean(thread.canRun);
+  if (remote) changesBtn.hidden = true;
+  else renderChangesPill(thread);
+  const showRunBtn = !remote && canApproveHere && !locked && Boolean(thread.canRun);
   runBtn.hidden = !showRunBtn;
   runBtn.classList.toggle("is-running", Boolean(thread.scriptRunning));
   runBtn.setAttribute("aria-label", thread.scriptRunning ? "Running script" : "Run");
   const showChangesBtn = !changesBtn.hidden;
-  const showNewBtn = may("send") && !thread.closed;
+  const showNewBtn = canSendHere && !thread.closed;
   chatNewBtn.hidden = !showNewBtn;
   pillDivider.hidden = !((showFilesBtn || showRunBtn || showChangesBtn || showStop) && showNewBtn);
   headerActions.hidden = !showFilesBtn && !showRunBtn && !showChangesBtn && !showStop && !showNewBtn;
@@ -6197,9 +6936,9 @@ function showThread(data) {
     rev = data.rev;
   }
   const outbound = pendingOutbound.get(current) || [];
-  const key = current + JSON.stringify([level, locked, items, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound]);
+  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound]);
   if (key === shown) return;
-  const isInitial = seededThread !== current;
+  const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
   shown = key;
   const crew = new Map(thread.crew.map((agent) => [agent.id, agent]));
@@ -6226,14 +6965,14 @@ function showThread(data) {
     seenItemIds.add(item.id);
     let enriched = item;
     if (item.kind === "child") enriched = { ...item, agent: crew.get(item.thread) };
-    else if ((locked || !may("approve")) && item.waiting) enriched = { ...item, locked: true };
+    else if ((locked || !canApproveHere) && item.waiting) enriched = { ...item, locked: true };
     const node = cached(item.id, enriched, () => entry(enriched), isNew);
     const echo = isNew && item.kind === "user" && outbound.find((o) => o.text === stripAttachmentRefs(item.text));
     if (echo) node.style.animationDelay = `${Math.round(echo.at - performance.now())}ms`;
     nodes.push(node);
     i += 1;
   }
-  seededThread = current;
+  seededThread = `${macId}:${current}`;
   const serverUsers = items.filter((i) => i.kind === "user");
   const matchedServerText = new Set(
     serverUsers.map((i) => stripAttachmentRefs(i.text)).concat((thread.queue || []).map((q) => stripAttachmentRefs(q))),
@@ -6258,13 +6997,14 @@ function showThread(data) {
     nodes.push(workingNode);
   }
   if (!nodes.length) {
-    nodes.push(landing(projectsCache.find((p) => p.id === thread.project)?.name, thread.captain));
+    const pList = remote ? (envListings.get(macId)?.data?.projects || []) : projectsCache;
+    nodes.push(landing(pList.find((p) => p.id === thread.project)?.name, thread.captain));
   }
   place(nodes);
   if (atEnd) {
     content.scrollTop = content.scrollHeight;
     pinnedToBottom = true;
-    const question = isInitial && !locked && may("approve") && items.findLast((item) => item.waiting && item.questions && !item.locked);
+    const question = isInitial && !locked && canApproveHere && items.findLast((item) => item.waiting && item.questions && !item.locked);
     const lastUser = isInitial && !question && chatPrefs().openAtLast && items.findLast((item) => item.kind === "user");
     const target = question || lastUser;
     const top = target && built.get(target.id) ? Math.max(0, built.get(target.id).node.offsetTop - 108) : Infinity;
@@ -6296,7 +7036,9 @@ const screens = {
 };
 
 function fetched(at) {
-  if (at.name === "thread") return api(`/api/threads/${at.arg}?rev=${rev}`);
+  const base = apiBaseForMac(at.mac);
+  if (at.name === "thread") return api(`${base}/threads/${at.arg}?rev=${rev}`);
+  if (at.name === "new" && isRemoteMac(at.mac)) return api(`${base}/threads`);
   if (at.name === "changes") return apiAction(`/api/threads/${at.arg}/changes`, undefined, 30000);
   if (at.name === "run") return apiAction(`/api/threads/${at.arg}/run`);
   if (at.name === "files") {
@@ -6320,6 +7062,14 @@ async function poll() {
   const at = view;
   try {
     art ||= await api("/art.json");
+    if (!envsData || (isRemoteMac(activeMac()) || ["home", "agents", "settings"].includes(at.name) || (at.name === "setting" && (at.arg === "environments" || at.arg.startsWith("mac:")))) && Date.now() - envsLastPoll > (linkedMacCount() ? 4000 : 10000)) {
+      fetchEnvsAndListings(at.name === "setting" && at.arg === "environments" && !envsData).then(() => {
+        if (mine !== round) return;
+        if (view.name === "home" && viewCache.get("home")) showHome(viewCache.get("home"));
+        else if (view.name === "agents" && viewCache.get("agents")) showAgents(viewCache.get("agents"));
+        else if (view.name === "settings" || (view.name === "setting" && (view.arg === "environments" || view.arg.startsWith("mac:")))) paintSettings();
+      });
+    }
     if (!["home", "agents", "new"].includes(at.name) && (!catalogLoaded || (document.visibilityState === "visible" && Date.now() - lastBgPoll > 3000))) {
       lastBgPoll = Date.now();
       const unseen = !catalogLoaded;
@@ -6369,6 +7119,14 @@ async function poll() {
           : "Could not reach your Mac.";
       content.replaceChildren(stateCard(titleText, error?.message || fallback, stateIcon(at.name === "file" ? "file" : "folder"), retry));
       if (at.name === "file") syncFileBar(null);
+      return;
+    }
+    if (at.name === "thread" && isRemoteMac(at.mac)) {
+      const mac = macInfo(at.mac);
+      const cached = viewCache.get(viewKey(at));
+      if (cached) showThread(cached);
+      note(`${mac?.name || "That Mac"} is offline. Showing what it last sent.`);
+      if (mine === round) timer = setTimeout(poll, 5000);
       return;
     }
     if (status === 404) return replace("");
@@ -6457,21 +7215,26 @@ function signedOut(reason) {
   setTabbarVisible(false);
   headerActions.hidden = true;
   settingsData = null;
+  envsData = null;
+  envListings.clear();
+  envRowPreviews.clear();
+  macFilter = "all";
   note("");
 }
 
 function parse(hash) {
-  if (hash.get("changes")) return { name: "changes", arg: encodeURIComponent(hash.get("changes")) };
-  if (hash.get("run")) return { name: "run", arg: encodeURIComponent(hash.get("run")) };
-  if (hash.get("files")) return { name: "files", arg: encodeURIComponent(hash.get("files")), dir: hash.get("dir") || "" };
-  if (hash.get("file")) return { name: "file", arg: encodeURIComponent(hash.get("file")), path: hash.get("path") || "" };
-  if (hash.get("t")) return { name: "thread", arg: encodeURIComponent(hash.get("t")) };
-  if (hash.get("new")) return { name: "new", arg: hash.get("new") };
-  if (hash.has("add")) return { name: "add", arg: hash.get("add") };
-  if (hash.get("s")) return { name: "setting", arg: hash.get("s") };
+  const mac = hash.get("m") || "";
+  if (hash.get("changes")) return { name: "changes", arg: encodeURIComponent(hash.get("changes")), mac: "" };
+  if (hash.get("run")) return { name: "run", arg: encodeURIComponent(hash.get("run")), mac: "" };
+  if (hash.get("files")) return { name: "files", arg: encodeURIComponent(hash.get("files")), dir: hash.get("dir") || "", mac: "" };
+  if (hash.get("file")) return { name: "file", arg: encodeURIComponent(hash.get("file")), path: hash.get("path") || "", mac: "" };
+  if (hash.get("t")) return { name: "thread", arg: encodeURIComponent(hash.get("t")), mac };
+  if (hash.get("new")) return { name: "new", arg: hash.get("new"), mac };
+  if (hash.has("add")) return { name: "add", arg: hash.get("add"), mac: "" };
+  if (hash.get("s")) return { name: "setting", arg: hash.get("s"), mac: "" };
   const tab = hash.get("tab");
-  if (tab === "agents" || tab === "history" || tab === "usage" || tab === "settings") return { name: tab, arg: "" };
-  return { name: "home", arg: "" };
+  if (tab === "agents" || tab === "history" || tab === "usage" || tab === "settings") return { name: tab, arg: "", mac: "" };
+  return { name: "home", arg: "", mac: "" };
 }
 
 function syncTabs(name) {
@@ -6583,6 +7346,7 @@ function route() {
   byId("agent").dataset.face = "";
   subtitle("");
   addProjectBtn.hidden = !(view.name === "home" && token && may("approve"));
+  addMacBtn.hidden = !(view.name === "setting" && view.arg === "environments" && token && may("approve"));
   filesBtn.hidden = true;
   changesBtn.hidden = true;
   changesBtn.dataset.sig = "";
@@ -6593,7 +7357,7 @@ function route() {
   stopBtn.hidden = true;
   pillDivider.hidden = true;
   chatNewBtn.hidden = true;
-  headerActions.hidden = !(view.name === "home" && token && may("approve"));
+  headerActions.hidden = !((view.name === "home" || (view.name === "setting" && view.arg === "environments")) && token && may("approve"));
   byId("title").textContent = {
     home: "Threads",
     agents: "Agents",
@@ -6611,15 +7375,28 @@ function route() {
   }[view.name];
 
   if (view.name === "new") {
-    const project = projectsCache.find((p) => p.id === view.arg);
+    const macId = activeMac();
+    const remote = isRemoteMac(macId);
+    const pList = remote ? (envListings.get(macId)?.data?.projects || []) : projectsCache;
+    const project = pList.find((p) => p.id === view.arg);
+    const mac = remote ? macInfo(macId) : null;
     if (project) {
-      subtitle(project.name);
-      byId("agent").replaceChildren(projectMark(project));
+      subtitle([project.name, mac?.name].filter(Boolean).join(" · "));
+      byId("agent").replaceChildren(remote ? icon(macIconName(mac?.name), "s-tile-ico") : projectMark(project));
       byId("agent").hidden = false;
     }
   } else if (view.name === "thread") {
-    const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get(viewKey(view))?.thread;
+    const macId = activeMac();
+    const remote = isRemoteMac(macId);
+    const preview = (remote ? envRowPreviews.get(previewKey(decodeURIComponent(current), macId)) : rowPreview.get(decodeURIComponent(current))) || viewCache.get(viewKey(view))?.thread;
     if (preview) headerFromThread(preview);
+  } else if (view.name === "setting" && view.arg === "environments") {
+    byId("title").textContent = "Environments";
+    if (envsData) paintSettings();
+  } else if (view.name === "setting" && view.arg.startsWith("mac:")) {
+    const mac = macInfo(decodeURIComponent(view.arg.slice(4)));
+    byId("title").textContent = mac ? macShortName(mac.name) : "Mac";
+    if (envsData) paintSettings();
   } else if (view.name === "changes") {
     const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get("thread:" + current)?.thread;
     if (preview) subtitle(preview.captain?.name || preview.title || "");
@@ -6782,14 +7559,15 @@ async function ptrRunRefresh() {
         else if (data.refreshing) note("Still updating limits on your Mac.");
       }
     } else if (at.name === "thread") {
-      const data = await api(`/api/threads/${threadId}?rev=`);
-      if (runId === ptrState.runId && view.name === "thread" && current === threadId) {
+      const data = await api(`${apiBaseForMac(at.mac)}/threads/${threadId}?rev=`);
+      if (runId === ptrState.runId && view.name === "thread" && current === threadId && at.mac === activeMac()) {
         showThread(data);
       }
     } else {
       const data = await api("/api/threads");
       if (runId === ptrState.runId && view.name === "home") {
         showHome(data);
+        fetchEnvsAndListings(true).then(() => view.name === "home" && showHome(viewCache.get("home")));
       }
     }
     if (failures) {
@@ -6889,8 +7667,9 @@ for (const btn of tabbar.querySelectorAll(".tab-btn")) {
 
 composeFab.addEventListener("click", () => openProjectSheet());
 addProjectBtn.addEventListener("click", () => go("add", 1));
+addMacBtn.addEventListener("click", () => openAddMacSheet());
 chatNewBtn.addEventListener("click", () => {
-  if (activeThread?.project) go("new=" + activeThread.project);
+  if (activeThread?.project) go(newHash(activeThread.project, activeMac()));
   else openProjectSheet();
 });
 
@@ -7131,16 +7910,18 @@ composer.addEventListener("submit", async (event) => {
 
   if (view.name === "new") {
     if (altMode) note("");
+    const macId = activeMac();
+    const remote = isRemoteMac(macId);
     const projectId = view.arg;
     const choice = defaultChoiceFor(projectId);
     if (!choice.provider) return note(OFF, "error");
     const body = { provider: choice.provider, model: choice.model, text, id: draftId(key + choice.provider + choice.model, text, attachments) };
     if (choice.effort) body.effort = choice.effort;
-    if (attachments.length) body.attachments = attachments;
+    if (!remote && attachments.length) body.attachments = attachments;
     sending.add("send" + key);
     updateComposerControls(false);
     try {
-      const made = await api(`/api/projects/${encodeURIComponent(projectId)}/threads`, body);
+      const made = await api(`${apiBaseForMac(macId)}/projects/${encodeURIComponent(projectId)}/threads`, body);
       draft = null;
       unsent.delete(key);
       clearSentFiles(key, sentLocalIds);
@@ -7148,14 +7929,14 @@ composer.addEventListener("submit", async (event) => {
       if (view.name === "new" && view.arg === projectId) {
         message.value = "";
         syncComposerLayout(false);
-        replace(made.thread ? "t=" + made.thread : "", "forward");
+        replace(made.thread ? threadHash(made.thread, macId) : "", "forward");
       }
       return;
     } catch (error) {
       sending.delete("send" + key);
       updateComposerControls(false);
       if (error === 401) return signedOut();
-      if (error === 404) return note("That project is no longer open on your Mac.", "error");
+      if (error === 404) return note(`That project is no longer open on ${remote ? (macInfo(macId)?.name || "that Mac") : "your Mac"}.`, "error");
       if (error === 409) return note(OFF, "error");
       if (error === 413) return note("Attachments exceed the size limit.", "error");
       return note(error === 400 ? LEO_ONLY : "That did not go through. Try again.", "error");
@@ -7163,13 +7944,14 @@ composer.addEventListener("submit", async (event) => {
   }
 
   const thread = current;
-  const reqId = draftId(thread, text, attachments);
+  const targetMac = activeMac();
+  const reqId = draftId(draftKey(), text, isRemoteMac(targetMac) ? [] : attachments);
   const sendMode = altMode || chatPrefs().run;
-  const hasImages = files.some((f) => f.image);
+  const hasImages = !isRemoteMac(targetMac) && files.some((f) => f.image);
   const noSteer = sendMode === "steer" && activeThread?.busy && activeThread?.engine === "agy";
   const effectiveMode = sendMode === "steer" && (hasImages || noSteer) ? "queue" : sendMode;
   const body = { text, id: reqId, mode: effectiveMode };
-  if (attachments.length) body.attachments = attachments;
+  if (!isRemoteMac(targetMac) && attachments.length) body.attachments = attachments;
   if (altMode || noSteer) {
     const msg = effectiveMode === "steer"
       ? "Sent as Steer"
