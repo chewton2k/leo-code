@@ -102,7 +102,7 @@ impl App {
 
         ui.add_space(20.0);
         quiet(ui, "Choose which devices can use this Mac.", p().muted);
-        section(ui, "", |ui| {
+        section(ui, "This Mac", |ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), Sense::hover());
             identity(ui, rect, icon::LAPTOP, &crate::machine::name(), &status, Some(dot), rect.right());
             if let Some(Reach::Failed(why)) = &reach {
@@ -252,8 +252,9 @@ impl App {
         let (mut level, mut plain) = (pairing.level, pairing.plain);
         let (mut cancel, mut renew, mut copied) = (false, false, false);
         let modal = dialog(ctx, egui::Id::new("pair-device")).show(ctx, |ui| {
-            ui.set_width(400.0);
-            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 96.0).max(200.0)).show(ui, |ui| {
+            ui.set_width(440.0);
+            let room = (ctx.content_rect().height() - 96.0).max(200.0);
+            egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.label(RichText::new("Let a device use this Mac").font(medium(18.0)).color(p().text));
                 quiet(ui, "Choose what it may do, then scan the code with your phone.", p().muted);
