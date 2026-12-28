@@ -878,6 +878,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             let outcome = match body {
                 Err(code) => Err(answer(code, json!({"error": "Invalid JSON request body."}))),
                 Ok(body) => match rest {
+                    ["threads", id, "commit"] => git_commit(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
+                    ["threads", id, "push"] => git_push(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
+                    ["threads", id, "discard"] => git_discard(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
+                    ["threads", id, "undo"] => git_undo(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "pr", "create"] => pr_create(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "pr", "fix"] => pr_fix(core, remote, id, &body, &request.token, peer).map(|()| (202, json!({}))),
                     ["threads", id, "pr", "merge"] => pr_merge(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
@@ -2552,6 +2556,7 @@ fn diff_file_json(file: &crate::git::FileChange, staged: bool, budget: &mut usiz
         "added": file.added,
         "removed": file.removed,
         "staged": staged,
+        "seen": file.seen,
         "lines": lines,
         "note": note,
     })
@@ -2620,13 +2625,18 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str) -> Result<Va
     let on_default_branch = branch.as_deref().is_some_and(|b| default_branch.as_deref() == Some(b));
     let local_head = crate::git::head_commit(&cwd);
     let dirty = crate::git::is_dirty(&cwd);
-    let diff_res = if !trees.is_empty() || !paths.is_empty() {
-        crate::git::thread_changes(&cwd, &trees, base.as_deref(), &paths).and_then(|view| crate::git::review_view(&cwd, Some(view)))
-    } else {
-        crate::git::review_view(&cwd, None)
+    let (git_blocked, undo) = match git_write(core, id) {
+        Ok(write) => (Value::Null, undo_offer(core, id, &write)),
+        Err((_, why)) => (json!(why), Value::Null),
     };
+    let unpushed = crate::git::unpushed(&cwd);
+    let mut version = Value::Null;
+    let mut to_commit = 0;
+    let diff_res = thread_view(&cwd, &trees, base.as_deref(), &paths);
     let (files, files_more, totals, diff_error) = match diff_res {
         Ok(view) => {
+            version = json!(change_version(&view));
+            to_commit = if view.staged.is_empty() { view.files.iter().filter(|f| view.committable.contains(&f.path)).count() } else { view.staged.len() };
             let (file_count, added, removed) = view.totals();
             let mut budget = DIFF_BUDGET;
             let total_rows = view.staged.len() + view.files.len();
@@ -2638,7 +2648,9 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str) -> Result<Va
                 .chain(view.files.iter().map(|f| (f, false)))
                 .take(DIFF_FILES_CAP)
             {
-                rows.push(diff_file_json(f, staged, &mut budget));
+                let mut row = diff_file_json(f, staged, &mut budget);
+                row["discard"] = json!(!staged && view.committable.contains(&f.path));
+                rows.push(row);
             }
             let more = total_rows.saturating_sub(rows.len());
             let totals = crate::git::branch_totals(&cwd).unwrap_or((added, removed));
@@ -2674,7 +2686,162 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str) -> Result<Va
         "pr": pr,
         "prError": pr_error,
         "diffError": diff_error,
+        "version": version,
+        "toCommit": to_commit,
+        "unpushed": unpushed,
+        "gitBlocked": git_blocked,
+        "undo": undo,
     }))
+}
+
+type Trees = std::collections::BTreeMap<String, (String, String)>;
+
+fn thread_view(cwd: &str, trees: &Trees, base: Option<&str>, paths: &[String]) -> Result<crate::git::ChangeView, String> {
+    if trees.is_empty() && paths.is_empty() {
+        return crate::git::review_view(cwd, None);
+    }
+    crate::git::thread_changes(cwd, trees, base, paths).and_then(|view| crate::git::review_view(cwd, Some(view)))
+}
+
+fn change_version(view: &crate::git::ChangeView) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    view.index.hash(&mut hasher);
+    view.committable.hash(&mut hasher);
+    for file in &view.files {
+        (&file.path, &file.seen).hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+struct GitWrite {
+    cwd: String,
+    trees: Trees,
+    base: Option<String>,
+    paths: Vec<String>,
+    turn: Option<(String, String, String)>,
+}
+
+fn git_write(core: &Core, id: &str) -> Result<GitWrite, (u16, String)> {
+    core.ensure_loaded(id);
+    let write = {
+        let state = core.lock();
+        let t = visible(&state, id).ok_or((404, "Thread not found.".to_string()))?;
+        if t.walled {
+            return Err((403, "Git actions on a walled thread stay on your Mac.".into()));
+        }
+        if t.archived || state.place(t).is_none_or(|(_, closed)| closed) {
+            return Err((409, "This thread is read-only.".into()));
+        }
+        if t.fixing() || turn_is_pr_fix(t) {
+            return Err((409, "Leo is fixing this pull request. Review and push it on your Mac.".into()));
+        }
+        GitWrite {
+            cwd: crate::state::thread_dir(&state, t),
+            trees: t.change_trees.clone(),
+            base: t.items.iter().find_map(|i| i.snapshot.clone()),
+            paths: t.touched_paths.clone(),
+            turn: t
+                .items
+                .iter()
+                .rev()
+                .filter(|i| i.kind == Kind::User)
+                .find_map(|i| i.snapshot.clone().map(|snap| (i.id.clone(), crate::github::shown(&i.text).into_owned(), snap))),
+        }
+    };
+    if !core.can_undo(id) {
+        return Err((409, "Wait until nothing is running in this folder.".into()));
+    }
+    if !has_git(&write.cwd) {
+        return Err((409, "This thread is not in a git repository.".into()));
+    }
+    Ok(write)
+}
+
+fn undo_offer(core: &Core, id: &str, write: &GitWrite) -> Value {
+    let Some((item, message, snap)) = &write.turn else { return Value::Null };
+    match crate::git::undo_count(&write.cwd, snap) {
+        Ok(files) if files > 0 && core.can_undo(id) => json!({"item": item, "files": files, "message": truncate(message, 120)}),
+        _ => Value::Null,
+    }
+}
+
+const MOVED: &str = "The changes moved since this screen was read. Check them and try again.";
+
+fn refused((code, why): (u16, String)) -> Reply {
+    answer(code, json!({"error": why}))
+}
+
+fn said<'a>(body: &'a Value, key: &str) -> Result<&'a str, Reply> {
+    body[key].as_str().filter(|s| !s.is_empty()).ok_or_else(|| refused((400, format!("Missing {key}."))))
+}
+
+fn git_commit(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
+    let write = git_write(core, id).map_err(refused)?;
+    let message = said(body, "message")?.trim();
+    if message.is_empty() || message.len() > PR_BODY_CAP || message.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(refused((400, "Write a commit message without control characters.".into())));
+    }
+    let version = said(body, "version")?;
+    let view = thread_view(&write.cwd, &write.trees, write.base.as_deref(), &write.paths).map_err(|e| refused((409, e)))?;
+    if change_version(&view) != version {
+        return Err(refused((409, MOVED.into())));
+    }
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
+    let made = if view.staged.is_empty() {
+        crate::git::commit(&view.root, message, &view.committable)
+    } else {
+        crate::git::commit_staged(&view.root, message, &view.index)
+    }
+    .map_err(|e| refused((409, e)))?;
+    core.log_event("remote", id, json!({"action": "commit", "commit": made, "peer": peer.ip.to_string()}));
+    Ok(json!({"commit": made}))
+}
+
+fn git_push(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
+    let write = git_write(core, id).map_err(refused)?;
+    let (head, branch) = (said(body, "head")?, said(body, "branch")?);
+    if branch.starts_with('@') || crate::git::current_branch(&write.cwd).as_deref() != Some(branch) || crate::git::head_commit(&write.cwd).as_deref() != Some(head) {
+        return Err(refused((409, "The branch moved since this screen was read. Check it and try again.".into())));
+    }
+    let count = crate::git::unpushed(&write.cwd).filter(|n| *n > 0).ok_or_else(|| refused((409, "There is nothing to push to origin.".into())))?;
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
+    crate::git::push_head(&write.cwd).map_err(|e| refused((502, e)))?;
+    core.log_event("remote", id, json!({"action": "push", "branch": branch, "commits": count, "peer": peer.ip.to_string()}));
+    Ok(json!({"pushed": count, "branch": branch}))
+}
+
+fn git_discard(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
+    let write = git_write(core, id).map_err(refused)?;
+    let (path, seen) = (said(body, "path")?, said(body, "seen")?);
+    let view = thread_view(&write.cwd, &write.trees, write.base.as_deref(), &write.paths).map_err(|e| refused((409, e)))?;
+    let file = view
+        .files
+        .iter()
+        .find(|f| f.path == path && f.seen == seen && view.committable.contains(&f.path))
+        .ok_or_else(|| refused((409, MOVED.into())))?;
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
+    let saved = crate::git::discard_file(&view.root, file).map_err(|e| refused((409, e)))?;
+    core.notice(id, format!("Discarded {path} from your phone. To recover it: git -C \"{}\" restore --source={saved} -- \"{path}\"", view.root));
+    core.log_event("remote", id, json!({"action": "discard", "path": path, "peer": peer.ip.to_string()}));
+    Ok(json!({"path": path}))
+}
+
+fn git_undo(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
+    let write = git_write(core, id).map_err(refused)?;
+    let item = said(body, "item")?;
+    let offer = undo_offer(core, id, &write);
+    if offer["item"].as_str() != Some(item) || offer["files"] != body["files"] {
+        return Err(refused((409, MOVED.into())));
+    }
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
+    core.undo(id, item);
+    let said = core.lock().thread(id).and_then(|t| t.items.last()).map(|i| i.text.clone()).unwrap_or_default();
+    if said.starts_with("Could not undo") {
+        return Err(refused((409, said)));
+    }
+    core.log_event("remote", id, json!({"action": "undo", "files": offer["files"], "peer": peer.ip.to_string()}));
+    Ok(json!({"files": offer["files"]}))
 }
 
 fn pr_thread_cwd(core: &Core, id: &str, allow_walled: bool) -> Result<(String, bool), (u16, String)> {
@@ -3432,6 +3599,10 @@ mod tests {
                 ("POST", "/api/folders".into(), json!({"path": ""}), Approve, 200),
                 ("POST", "/api/projects".into(), json!({"path": "code"}), Approve, 200),
                 ("POST", at("pr/create"), json!({}), Approve, 409),
+                ("POST", at("commit"), json!({}), Approve, 409),
+                ("POST", at("push"), json!({}), Approve, 409),
+                ("POST", at("discard"), json!({}), Approve, 409),
+                ("POST", at("undo"), json!({}), Approve, 409),
                 ("POST", at("pr/merge"), json!({}), Approve, 409),
                 ("GET", "/api/devices".into(), Value::Null, Approve, 404),
                 ("POST", "/api/devices".into(), json!({"level": "approve"}), Approve, 404),
@@ -4735,6 +4906,85 @@ mod tests {
         assert_eq!(detail["thread"]["changes"]["removed"], 1);
 
         let _ = project;
+    }
+
+    #[test]
+    fn the_phone_commits_pushes_discards_and_undoes_only_what_it_was_shown() {
+        let r = Running::new();
+        let repo = r._dir.0.join("repo-git");
+        init_git_repo(&repo);
+        git_in(&r._dir.0, &["init", "--bare", "origin.git"]);
+        git_in(&repo, &["remote", "add", "origin", "../origin.git"]);
+        git_in(&repo, &["push", "-u", "origin", "main"]);
+        let cwd = repo.to_string_lossy().into_owned();
+        r.core.edit(&r.id, |t| t.cwd = Some(cwd.clone()));
+        *r.core.remote.get().unwrap().gh_mock.lock().unwrap() = Some(Arc::new(|_, _| Ok(GhReply::Status(None))));
+        let at = |what: &str| format!("/api/threads/{}/{what}", r.id);
+        let view = || r.get(&at("changes")).1;
+        let read = |name: &str| std::fs::read_to_string(repo.join(name)).unwrap();
+
+        let shown = view();
+        assert_eq!((shown["toCommit"].as_u64(), shown["unpushed"].as_u64(), &shown["gitBlocked"]), (Some(1), Some(0), &Value::Null));
+        let stale = json!({"message": "Add three", "version": shown["version"]});
+
+        r.core.edit(&r.id, |t| t.walled = true);
+        assert_eq!(r.send(&at("commit"), stale.clone()).0, 403);
+        r.core.edit(&r.id, |t| {
+            t.walled = false;
+            t.status = Status::Running;
+            t.items.push(Item::new(Kind::User, PR_FIX_MARKER));
+        });
+        for what in ["commit", "push", "discard", "undo"] {
+            let (code, out) = r.send(&at(what), stale.clone());
+            assert_eq!(code, 409, "{what}");
+            assert!(out["error"].as_str().unwrap().contains("fixing"), "{what} {out}");
+        }
+        r.core.edit(&r.id, |t| {
+            t.status = Status::Idle;
+            t.items.pop();
+        });
+
+        std::fs::write(repo.join("app.txt"), "moved\n").unwrap();
+        assert_eq!(r.send(&at("commit"), stale).0, 409);
+        let (code, made) = r.send(&at("commit"), json!({"message": "Add three", "version": view()["version"]}));
+        assert_eq!(code, 200, "{made}");
+        assert!(made["commit"].as_str().unwrap().ends_with("Add three"));
+
+        let shown = view();
+        assert_eq!(shown["unpushed"].as_u64(), Some(1));
+        assert_eq!(r.send(&at("push"), json!({"head": "stale", "branch": "main"})).0, 409);
+        let (code, out) = r.send(&at("push"), json!({"head": shown["localHead"], "branch": "main"}));
+        assert_eq!((code, out["pushed"].as_u64()), (200, Some(1)), "{out}");
+        assert_eq!(view()["unpushed"].as_u64(), Some(0));
+
+        std::fs::write(repo.join("app.txt"), "scratch\n").unwrap();
+        let row = view()["files"][0].clone();
+        assert_eq!(row["discard"], true);
+        assert_eq!(r.send(&at("discard"), json!({"path": "app.txt", "seen": "stale"})).0, 409);
+        assert_eq!(r.send(&at("discard"), json!({"path": "../origin.git/config", "seen": row["seen"]})).0, 409);
+        assert_eq!(read("app.txt"), "scratch\n");
+        assert_eq!(r.send(&at("discard"), json!({"path": "app.txt", "seen": row["seen"]})).0, 200);
+        assert_eq!(read("app.txt"), "moved\n");
+        std::fs::write(repo.join("extra.txt"), "extra\n").unwrap();
+        let row = view()["files"][0].clone();
+        assert_eq!(r.send(&at("discard"), json!({"path": "extra.txt", "seen": row["seen"]})).0, 200);
+        assert!(!repo.join("extra.txt").exists());
+
+        let snap = crate::git::snapshot(&cwd, Duration::from_secs(10)).unwrap();
+        r.core.edit(&r.id, |t| {
+            let mut said = Item::new(Kind::User, "change it");
+            said.snapshot = Some(snap.clone());
+            t.items.push(said);
+        });
+        std::fs::write(repo.join("app.txt"), "by the agent\n").unwrap();
+        std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+        let undo = view()["undo"].clone();
+        assert_eq!((undo["files"].as_u64(), undo["message"].as_str()), (Some(2), Some("change it")), "{undo}");
+        assert_eq!(r.send(&at("undo"), json!({"item": undo["item"], "files": 1})).0, 409);
+        assert_eq!(read("app.txt"), "by the agent\n");
+        assert_eq!(r.send(&at("undo"), json!({"item": undo["item"], "files": undo["files"]})).0, 200);
+        assert_eq!(read("app.txt"), "moved\n");
+        assert!(!repo.join("new.txt").exists());
     }
 
     #[test]
