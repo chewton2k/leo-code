@@ -39,7 +39,7 @@ The installer checks the download and installs **Leo Code.app** in your Applicat
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-agent-task-dark.svg">
-  <img src="assets/bench-agent-task-light.svg" width="760" alt="Agent task: Leo Code took 13.2 s, peaked at 364 MiB and used 49.7k new input and 1.4k output tokens; T3 Code took 20.0 s, peaked at 532 MiB and used 108.7k and 2.7k; Orca took 24.5 s, peaked at 825 MiB and used 88.2k and 2.2k">
+  <img src="assets/bench-agent-task-light.svg" width="760" alt="Agent task, median of three runs: Leo Code took 19.2 s, peaked at 387 MiB, used 60.7k new input tokens and cost $0.29 at API prices; T3 Code took 19.9 s, 622 MiB, 101.0k and $0.38; Orca took 31.1 s, 929 MiB, 93.6k and $0.38">
 </picture>
 
 ### Launch
@@ -49,7 +49,7 @@ The installer checks the download and installs **Leo Code.app** in your Applicat
   <img src="assets/bench-launch-light.svg" width="760" alt="Launch: Leo Code used 110 MiB and showed its window in 616 ms; T3 Code 924 MiB and 668 ms; Orca 698 MiB and 3,519 ms; Jcode 132 MiB and 847 ms">
 </picture>
 
-One run per app on one Mac. See [method and raw numbers](docs/benchmarks.md).
+One Mac: the agent task is the median of three runs per app, launch is one run. See [method and raw numbers](docs/benchmarks.md).
 
 ## Documentation
 
