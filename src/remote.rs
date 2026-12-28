@@ -61,6 +61,8 @@ const TEXT_EXTS: &[&str] = &[
     "rs", "js", "ts", "jsx", "tsx", "py", "go", "sh", "css", "html", "sql", "diff", "patch",
 ];
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'";
+const HTML_MEDIA_POLICY: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'none'; sandbox";
+const MEDIA_IMAGE_CAP: u64 = ATTACHMENT_FILE_CAP as u64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reach {
@@ -566,8 +568,13 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: IpAddr) {
         Err(code) => answer(code, json!({})),
     };
     let (code, kind, body) = reply;
+    let csp = if kind.starts_with("text/html") && request.path.starts_with("/api/threads/") {
+        HTML_MEDIA_POLICY
+    } else {
+        POLICY
+    };
     let head = format!(
-        "HTTP/1.1 {code} Leo\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nContent-Security-Policy: {POLICY}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} Leo\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nContent-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(&body));
@@ -736,6 +743,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         ("GET", ["api", "threads", id, "changes"]) => match thread_changes_json(core, remote, id) {
             Ok(out) => answer(200, out),
             Err((code, msg)) => answer(code, json!({"error": msg})),
+        },
+        ("GET", ["api", "threads", id, "media", item_id, idx]) => match serve_media(core, id, item_id, idx) {
+            Ok((kind, bytes)) => (200, kind, bytes),
+            Err(code) => answer(code, json!({})),
         },
         ("GET", ["api", "projects", id, "icon"]) => match project_icon_png(core, remote, id) {
             Ok(bytes) => (200, "image/png", bytes),
@@ -1541,6 +1552,125 @@ fn recent(items: &[Item]) -> Vec<Item> {
     out
 }
 
+struct MediaRef {
+    path: PathBuf,
+    name: String,
+    is_html: bool,
+    attachment: bool,
+}
+
+fn media_kind_of(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("png"),
+        "jpg" | "jpeg" => Some("jpeg"),
+        "gif" => Some("gif"),
+        "webp" => Some("webp"),
+        "html" => Some("html"),
+        _ => None,
+    }
+}
+
+fn media_refs(state: &State, t: &Thread, i: &Item) -> Vec<MediaRef> {
+    let mut out = Vec::new();
+    for raw in &i.attachments {
+        let path = PathBuf::from(raw);
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_string();
+        out.push(MediaRef { path, name, is_html: false, attachment: true });
+    }
+    if i.kind == Kind::Assistant {
+        let cwd = crate::state::thread_dir(state, t);
+        for (name, target) in crate::ui::media_file_refs(&i.text) {
+            let path = crate::ui::media_resolve(target, &cwd);
+            let is_html = media_kind_of(&path) == Some("html");
+            let label = if name.is_empty() {
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string()
+            } else {
+                name.to_string()
+            };
+            out.push(MediaRef { path, name: label, is_html, attachment: false });
+        }
+    }
+    out
+}
+
+fn media_json(refs: &[MediaRef]) -> Vec<Value> {
+    refs.iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            json!({
+                "index": index,
+                "kind": if entry.is_html { "html" } else { "image" },
+                "name": entry.name,
+                "attachment": entry.attachment,
+            })
+        })
+        .collect()
+}
+
+fn mime_matching_bytes(expected: &str, bytes: &[u8]) -> Option<&'static str> {
+    match expected {
+        "png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => Some("image/png"),
+        "jpeg" if bytes.starts_with(b"\xff\xd8\xff") => Some("image/jpeg"),
+        "gif" if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") => Some("image/gif"),
+        "webp" if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" => Some("image/webp"),
+        "html" if std::str::from_utf8(bytes).is_ok() => Some("text/html; charset=utf-8"),
+        _ => None,
+    }
+}
+
+fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(&'static str, Vec<u8>), u16> {
+    let idx: usize = idx.parse().map_err(|_| 400u16)?;
+    core.ensure_loaded(id);
+    let (entry, walled, walls, attachments_dir) = {
+        let state = core.lock();
+        let t = readable(&state, id).ok_or(404u16)?;
+        let item = t.items.iter().find(|it| it.id == item_id).ok_or(404u16)?;
+        let mut refs = media_refs(&state, t, item);
+        if idx >= refs.len() {
+            return Err(404);
+        }
+        let entry = refs.swap_remove(idx);
+        let walls = if t.walled { state.walls(t, core.store.dir()) } else { vec![] };
+        let attachments_dir = if t.walled { core.store.dir().join("attachments").canonicalize().ok() } else { None };
+        (entry, t.walled, walls, attachments_dir)
+    };
+    let declared = media_kind_of(&entry.path).ok_or(403u16)?;
+    if entry.attachment && declared == "html" {
+        return Err(403);
+    }
+    let real = entry.path.canonicalize().map_err(|_| 404u16)?;
+    let meta = std::fs::metadata(&real).map_err(|_| 404u16)?;
+    if !meta.is_file() {
+        return Err(403);
+    }
+    let actual = media_kind_of(&real).ok_or(403u16)?;
+    if actual != declared {
+        return Err(403);
+    }
+    if walled {
+        if entry.attachment {
+            let allowed = attachments_dir.as_ref().is_some_and(|dir| real.starts_with(dir));
+            if !allowed {
+                return Err(403);
+            }
+        } else if walls.iter().any(|w| real.starts_with(w)) {
+            return Err(403);
+        }
+    }
+    let cap = if actual == "html" { crate::ui::MEDIA_PAGE_CAP } else { MEDIA_IMAGE_CAP };
+    if meta.len() > cap {
+        return Err(413);
+    }
+    let file = std::fs::File::open(&real).map_err(|_| 404u16)?;
+    let mut bytes = Vec::with_capacity(meta.len().min(cap) as usize);
+    file.take(cap + 1).read_to_end(&mut bytes).map_err(|_| 500u16)?;
+    if bytes.len() as u64 > cap {
+        return Err(413);
+    }
+    let mime = mime_matching_bytes(actual, &bytes).ok_or(403u16)?;
+    Ok((mime, bytes))
+}
+
 fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) -> Option<Value> {
     let revision = |t: &Thread| format!("{}-{}", remote.run, t.rev);
     {
@@ -1556,21 +1686,32 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) 
         }
     }
     core.ensure_loaded(id);
-    let (thread, provider, background, rev, items) = {
+    let (thread, background, rev, rendered) = {
         let state = core.lock();
         let t = readable(&state, id)?;
+        let provider = t.provider;
+        let rendered: Vec<Value> = recent(&t.items)
+            .into_iter()
+            .map(|i| {
+                let mut val = item(provider, &i);
+                let refs = media_refs(&state, t, &i);
+                if !refs.is_empty() {
+                    val["media"] = json!(media_json(&refs));
+                }
+                val
+            })
+            .collect();
         (
             opened(core, remote, &state, t),
-            t.provider,
             phone_sky(&state.settings.background),
             revision(t),
-            recent(&t.items),
+            rendered,
         )
     };
     Some(json!({
         "thread": thread,
         "rev": rev,
-        "items": items.iter().map(|i| item(provider, i)).collect::<Vec<_>>(),
+        "items": rendered,
         "background": background,
     }))
 }
@@ -3205,6 +3346,130 @@ mod tests {
         *r.core.remote.get().unwrap().usage_refresh.lock().unwrap() = Instant::now().checked_sub(USAGE_REFRESH_COOLDOWN);
         assert_eq!(r.get("/api/usage?refresh=1").0, 200);
         assert_eq!(hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn media_serves_only_referenced_validated_files_and_sandboxes_html() {
+        let r = Running::new();
+        let look = r.core.remote.get().unwrap().add_device(&r.core, Level::Look).0;
+        let dir = r._dir.0.join("media");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+        let shot = dir.join("shot.png");
+        std::fs::write(&shot, png_bytes).unwrap();
+        let attached = crate::store::Store::save_attachment_as(r.core.store.dir(), png_bytes, "png").unwrap();
+        let mockup = dir.join("mockup.html");
+        std::fs::write(&mockup, "<!doctype html><html><head><style>body{color:red}</style></head><body>hi<script>window.bad=1</script></body></html>").unwrap();
+        let fake_png = dir.join("fake.png");
+        std::fs::write(&fake_png, b"not really a png").unwrap();
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, b"secret").unwrap();
+        let link_to_txt = dir.join("smuggle.png");
+        std::os::unix::fs::symlink(&secret, &link_to_txt).unwrap();
+        let link_to_html = dir.join("page_as_img.png");
+        std::os::unix::fs::symlink(&mockup, &link_to_html).unwrap();
+        let big = dir.join("big.png");
+        let mut big_bytes = png_bytes.to_vec();
+        big_bytes.resize(MEDIA_IMAGE_CAP as usize + 1, 0);
+        std::fs::write(&big, big_bytes).unwrap();
+        let unreferenced = dir.join("unreferenced.png");
+        std::fs::write(&unreferenced, png_bytes).unwrap();
+
+        let mut user_item = Item::new(Kind::User, "look at this");
+        user_item.attachments = vec![attached.to_string_lossy().into_owned()];
+        let user_id = user_item.id.clone();
+
+        let mut assistant_item = Item::new(
+            Kind::Assistant,
+            format!(
+                "Shot:\n![shot]({})\nMockup:\n[mockup]({})\nFake:\n![fake]({})\nLink1:\n![l1]({})\nLink2:\n![l2]({})\nBig:\n![big]({})\n",
+                shot.display(),
+                mockup.display(),
+                fake_png.display(),
+                link_to_txt.display(),
+                link_to_html.display(),
+                big.display(),
+            ),
+        );
+        let assistant_id = assistant_item.id.clone();
+        assistant_item.done = true;
+
+        r.core.edit(&r.id, |t| {
+            t.items.push(user_item);
+            t.items.push(assistant_item);
+        });
+
+        let (code, tx) = r.get(&format!("/api/threads/{}", r.id));
+        assert_eq!(code, 200);
+        let items = tx["items"].as_array().unwrap();
+        let u = items.iter().find(|i| i["id"] == user_id).unwrap();
+        assert_eq!(u["media"].as_array().unwrap().len(), 1);
+        assert_eq!(u["media"][0]["attachment"], true);
+        let a = items.iter().find(|i| i["id"] == assistant_id).unwrap();
+        assert_eq!(a["media"].as_array().unwrap().len(), 6);
+
+        let fetch = |method: &str, path: &str, tok: &str| {
+            let req = format!("{method} {path} HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {tok}\r\nContent-Length: 0\r\n\r\n");
+            let mut stream = r.connect();
+            let _ = stream.write_all(req.as_bytes());
+            let mut out = vec![];
+            let _ = stream.read_to_end(&mut out);
+            let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&out[..split]).into_owned();
+            let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+            (code, head, out[split + 4..].to_vec())
+        };
+
+        let (code, head, body) = fetch("GET", &format!("/api/threads/{}/media/{user_id}/0", r.id), &look);
+        assert_eq!(code, 200);
+        assert!(head.contains("Content-Type: image/png"));
+        assert_eq!(body, png_bytes);
+
+        let (code, head, body) = fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/0", r.id), &look);
+        assert_eq!(code, 200);
+        assert!(head.contains("Content-Type: image/png"));
+        assert_eq!(body, png_bytes);
+
+        let (code, head, _) = fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/1", r.id), &look);
+        assert_eq!(code, 200);
+        assert!(head.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(head.contains("script-src 'none'"));
+        assert!(head.contains("sandbox"));
+
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/0", r.id), "wrong").0, 401);
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/0", r.id), "").0, 401);
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/2", r.id), &look).0, 403, "wrong magic bytes");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/3", r.id), &look).0, 403, "symlink to txt");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/4", r.id), &look).0, 403, "symlink to html");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/5", r.id), &look).0, 413, "oversized image");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/6", r.id), &look).0, 404, "unreferenced index");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/..%2f..%2fetc%2fpasswd", r.id), &look).0, 400, "encoded traversal");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/missing/0", r.id), &look).0, 404, "missing item");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{}/0", r.id, unreferenced.display()), &look).0, 404, "unreferenced path");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/../../etc/passwd", r.id), &look).0, 403, "raw traversal blocked by default Approve level");
+
+        let wall_dir = r._dir.0.join("other-project");
+        std::fs::create_dir_all(&wall_dir).unwrap();
+        let walled_shot = wall_dir.join("walled.png");
+        std::fs::write(&walled_shot, png_bytes).unwrap();
+        let mut wall_item = Item::new(Kind::Assistant, format!("![w]({})\n", walled_shot.display()));
+        wall_item.done = true;
+        let wall_item_id = wall_item.id.clone();
+        r.core.update(|st| {
+            st.projects.push(Project {
+                id: "other".into(),
+                name: "Other".into(),
+                path: wall_dir.to_string_lossy().into_owned(),
+                archived: false,
+                overrides: ProjectOverrides::default(),
+            });
+            let t = st.thread_mut(&r.id).unwrap();
+            t.walled = true;
+            t.items.push(wall_item);
+        });
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{wall_item_id}/0", r.id), &look).0, 403, "walled thread blocks other project");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{user_id}/0", r.id), &look).0, 200, "walled thread allows uploaded image attachment");
     }
 
     #[test]

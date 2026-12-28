@@ -73,6 +73,12 @@ const projectList = byId("project-list");
 const infoSheetEl = byId("info-sheet");
 const infoBackdrop = byId("info-backdrop");
 const infoBody = byId("info-body");
+const mediaViewer = byId("media-viewer");
+const mediaViewerTitle = byId("media-viewer-title");
+const mediaViewerNote = byId("media-viewer-note");
+const mediaViewerZoom = byId("media-viewer-zoom");
+const mediaViewerStage = byId("media-viewer-stage");
+const mediaViewerClose = byId("media-viewer-close");
 const skyEl = byId("sky");
 const filterBtn = byId("filter-btn");
 const searchBtn = byId("search-btn");
@@ -91,6 +97,11 @@ const pendingFiles = new Map();
 const pendingChipNodes = new Map();
 const newChoices = new Map();
 const projectIcons = new Map();
+const mediaCache = new Map();
+const MEDIA_CACHE_CAP = 64;
+const MOCKUP_CSP = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; style-src \'unsafe-inline\'; img-src data:; font-src data:;">';
+let mediaViewerOpen = false;
+let mediaViewState = { scale: 1, x: 0, y: 0, img: null, lastTap: 0 };
 const seenItemIds = new Set();
 const pendingModelQueue = new Map();
 const optimisticModels = new Map();
@@ -2101,9 +2112,235 @@ function renderTable(lines) {
   return wrap;
 }
 
-function markdown(text) {
+function safeHtmlSrcdoc(raw) {
+  const html = String(raw || "");
+  if (/<head(\s[^>]*)?>/i.test(html)) {
+    return html.replace(/<head(\s[^>]*)?>/i, (m) => m + MOCKUP_CSP);
+  }
+  if (/^<!doctype[^>]*>/i.test(html.trimStart())) {
+    return html.replace(/<!doctype[^>]*>/i, (m) => m + MOCKUP_CSP);
+  }
+  return MOCKUP_CSP + html;
+}
+
+function loadMedia(threadId, itemId, entry) {
+  const key = `${threadId}:${itemId}:${entry.index}`;
+  const cached = mediaCache.get(key);
+  if (cached) return cached;
+  if (mediaCache.size >= MEDIA_CACHE_CAP) {
+    const oldestKey = mediaCache.keys().next().value;
+    const oldest = mediaCache.get(oldestKey);
+    if (oldest?.url) URL.revokeObjectURL(oldest.url);
+    mediaCache.delete(oldestKey);
+  }
+  const slot = { key, kind: entry.kind, url: "", html: "", error: false, ready: false, promise: null };
+  slot.promise = authed(`/api/threads/${encodeURIComponent(threadId)}/media/${encodeURIComponent(itemId)}/${entry.index}`)
+    .then(async (res) => {
+      if (res.status === 401) {
+        signedOut();
+        throw 401;
+      }
+      if (!res.ok) throw res.status;
+      if (entry.kind === "html") {
+        slot.html = safeHtmlSrcdoc(await res.text());
+      } else {
+        const blob = await res.blob();
+        if (mediaCache.get(key) === slot) slot.url = URL.createObjectURL(blob);
+      }
+      slot.ready = true;
+    })
+    .catch(() => {
+      slot.error = true;
+      slot.ready = true;
+    });
+  mediaCache.set(key, slot);
+  return slot;
+}
+
+function mediaZoomLabel() {
+  if (!mediaViewerZoom) return;
+  const pct = Math.round(mediaViewState.scale * 100);
+  mediaViewerZoom.hidden = pct <= 102;
+  mediaViewerZoom.textContent = `${pct}%`;
+}
+
+function clampViewerPan() {
+  const img = mediaViewState.img;
+  if (!img || mediaViewState.scale <= 1) {
+    mediaViewState.x = 0;
+    mediaViewState.y = 0;
+    return;
+  }
+  const rect = mediaViewerStage.getBoundingClientRect();
+  const maxX = Math.max(0, (img.offsetWidth * mediaViewState.scale - rect.width) / 2);
+  const maxY = Math.max(0, (img.offsetHeight * mediaViewState.scale - rect.height) / 2);
+  mediaViewState.x = Math.max(-maxX, Math.min(maxX, mediaViewState.x));
+  mediaViewState.y = Math.max(-maxY, Math.min(maxY, mediaViewState.y));
+}
+
+function paintViewerTransform(animate) {
+  const img = mediaViewState.img;
+  if (!img) return;
+  clampViewerPan();
+  img.classList.toggle("is-settling", Boolean(animate && !reducedMotion()));
+  img.style.transform = `translate(${mediaViewState.x.toFixed(1)}px, ${mediaViewState.y.toFixed(1)}px) scale(${mediaViewState.scale.toFixed(3)})`;
+  mediaZoomLabel();
+}
+
+function closeMediaViewer() {
+  if (!mediaViewerOpen || !mediaViewer) return;
+  mediaViewerOpen = false;
+  mediaViewer.classList.remove("is-open");
+  mediaViewer.setAttribute("aria-hidden", "true");
+  mediaViewState = { scale: 1, x: 0, y: 0, img: null, lastTap: 0 };
+  mediaViewerStage.replaceChildren();
+  mediaViewer.hidden = true;
+  if (lastFocusedBeforeSheet?.focus) lastFocusedBeforeSheet.focus();
+}
+
+function openMediaViewer(slot, name) {
+  if (!mediaViewer || !slot || !slot.ready || slot.error) return;
+  lastFocusedBeforeSheet = document.activeElement;
+  mediaViewerTitle.textContent = name || (slot.kind === "html" ? "Mockup" : "Image");
+  mediaViewerNote.hidden = slot.kind !== "html";
+  mediaViewerNote.textContent = slot.kind === "html" ? "Scripts disabled" : "";
+  mediaViewerZoom.hidden = true;
+  mediaViewState = { scale: 1, x: 0, y: 0, img: null, lastTap: 0 };
+  mediaViewerStage.replaceChildren();
+  if (slot.kind === "html") {
+    const frame = el("iframe");
+    frame.setAttribute("sandbox", "");
+    frame.setAttribute("referrerpolicy", "no-referrer");
+    frame.title = name || "HTML mockup";
+    frame.srcdoc = slot.html;
+    mediaViewerStage.append(frame);
+  } else {
+    const img = el("img");
+    img.src = slot.url;
+    img.alt = name || "Image preview";
+    img.draggable = false;
+    mediaViewState.img = img;
+    mediaViewerStage.append(img);
+  }
+  mediaViewer.hidden = false;
+  mediaViewer.setAttribute("aria-hidden", "false");
+  mediaViewerOpen = true;
+  requestAnimationFrame(() => mediaViewer.classList.add("is-open"));
+  mediaViewerClose?.focus();
+}
+
+function mediaThumbNode(threadId, itemId, entry) {
+  const btn = el("button", "media-thumb");
+  btn.type = "button";
+  btn.setAttribute("aria-label", `View ${entry.name || "image"}`);
+  const placeholder = el("div", "media-placeholder is-loading");
+  btn.append(placeholder);
+  const slot = loadMedia(threadId, itemId, entry);
+  const apply = () => {
+    if (slot.error) {
+      placeholder.classList.remove("is-loading");
+      placeholder.textContent = "Unavailable";
+      btn.disabled = true;
+      return;
+    }
+    const img = el("img");
+    img.alt = entry.name || "Attached image";
+    img.onload = () => {
+      img.classList.add("is-loaded");
+      placeholder.remove();
+    };
+    img.onerror = () => {
+      placeholder.classList.remove("is-loading");
+      placeholder.textContent = "Unavailable";
+      btn.disabled = true;
+    };
+    img.src = slot.url;
+    btn.append(img);
+  };
+  if (slot.ready) apply();
+  else slot.promise.then(apply);
+  btn.addEventListener("click", () => openMediaViewer(slot, entry.name));
+  return btn;
+}
+
+function mediaCardNode(threadId, itemId, entry) {
+  const isHtml = entry.kind === "html";
+  const card = el("div", isHtml ? "media-card is-html" : "media-card");
+  const frameBox = el("div", "media-card-frame");
+  const placeholder = el("div", "media-placeholder is-loading");
+  const hit = el("button", "media-hit");
+  hit.type = "button";
+  hit.setAttribute("aria-label", `Open ${entry.name || (isHtml ? "mockup" : "image")}`);
+  hit.disabled = true;
+  frameBox.append(placeholder, hit);
+  const foot = el("div", "media-card-foot");
+  foot.append(el("span", "media-card-name", entry.name || (isHtml ? "Mockup" : "Image")));
+  if (isHtml) foot.append(el("span", "media-badge", "HTML"));
+  card.append(frameBox, foot);
+
+  const slot = loadMedia(threadId, itemId, entry);
+  const apply = () => {
+    if (slot.error) {
+      placeholder.classList.remove("is-loading");
+      placeholder.textContent = "Preview unavailable";
+      return;
+    }
+    hit.disabled = false;
+    if (isHtml) {
+      const iframe = el("iframe");
+      iframe.setAttribute("sandbox", "");
+      iframe.setAttribute("referrerpolicy", "no-referrer");
+      iframe.setAttribute("tabindex", "-1");
+      iframe.title = entry.name || "HTML mockup";
+      iframe.srcdoc = slot.html;
+      placeholder.remove();
+      frameBox.insertBefore(iframe, hit);
+    } else {
+      const img = el("img");
+      img.alt = entry.name || "Image";
+      img.onload = () => {
+        img.classList.add("is-loaded");
+        placeholder.remove();
+      };
+      img.onerror = () => {
+        placeholder.classList.remove("is-loading");
+        placeholder.textContent = "Preview unavailable";
+        hit.disabled = true;
+      };
+      img.src = slot.url;
+      frameBox.insertBefore(img, hit);
+    }
+  };
+  if (slot.ready) apply();
+  else slot.promise.then(apply);
+  hit.addEventListener("click", () => openMediaViewer(slot, entry.name));
+  return card;
+}
+
+const FILE_LINE_RE = /^!?\[([^\]\n]*)\]\(([^)\n]+)\)$/;
+
+function parseFileLine(line) {
+  if (line.startsWith("    ") || line.startsWith("\t")) return null;
+  const trimmed = line.trim();
+  const m = trimmed.match(FILE_LINE_RE);
+  if (!m) return null;
+  const name = m[1];
+  let target = m[2];
+  if (target.startsWith("<") && target.endsWith(">")) target = target.slice(1, -1);
+  if (target.startsWith("file://")) target = target.slice(7);
+  if (target.includes("](") || target.includes("://")) return null;
+  const dot = target.lastIndexOf(".");
+  if (dot < 0) return null;
+  const ext = target.slice(dot + 1).toLowerCase();
+  if (!["png", "jpg", "jpeg", "gif", "webp", "html"].includes(ext)) return null;
+  return { name, isHtml: ext === "html" };
+}
+
+function markdown(text, mediaOpts) {
   const root = el("div", "assistant");
   const lines = text.split("\n");
+  const fileEntries = mediaOpts?.entries || [];
+  let fileIdx = 0;
   let list = null;
   let paragraph = [];
   let fence = null;
@@ -2128,6 +2365,12 @@ function markdown(text) {
     }
     if (fence) {
       fence.append(line + "\n");
+      continue;
+    }
+    if (mediaOpts && fileIdx < fileEntries.length && parseFileLine(line)) {
+      flush();
+      root.append(mediaCardNode(mediaOpts.threadId, mediaOpts.itemId, fileEntries[fileIdx]));
+      fileIdx += 1;
       continue;
     }
     if (line.includes("|") && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1])) {
@@ -4645,9 +4888,15 @@ function entry(item) {
     if (agent) child.append(el("span", "state", STATUS_LABELS[agent.status] || agent.status));
     return child;
   }
-  const pictures = item.attachments ? ` [${item.attachments} image${item.attachments > 1 ? "s" : ""}]` : "";
-  if (item.kind === "assistant") return markdown(item.text + pictures);
+  const media = Array.isArray(item.media) ? item.media : [];
+  if (item.kind === "assistant") {
+    const fileEntries = media.filter((m) => !m.attachment);
+    const opts = fileEntries.length ? { threadId: current, itemId: item.id, entries: fileEntries } : null;
+    const pictures = item.attachments ? ` [${item.attachments} image${item.attachments > 1 ? "s" : ""}]` : "";
+    return markdown(item.text + pictures, opts);
+  }
   if (item.kind === "user") return userBubble(item);
+  const pictures = item.attachments ? ` [${item.attachments} image${item.attachments > 1 ? "s" : ""}]` : "";
   return el("div", item.kind, item.text + pictures);
 }
 
@@ -4668,9 +4917,15 @@ function userBubble(item) {
       return "";
     })
     .trim();
-  if (item.attachments) files.push(item.attachments + (item.attachments > 1 ? " images" : " image"));
+  const images = Array.isArray(item.media) ? item.media.filter((m) => m.attachment) : [];
+  if (!images.length && item.attachments) files.push(item.attachments + (item.attachments > 1 ? " images" : " image"));
   const bubble = el("div", "user");
   if (text) bubble.append(el("div", "", text));
+  if (images.length) {
+    const grid = el("div", images.length === 1 ? "media-grid is-single" : "media-grid");
+    for (const img of images) grid.append(mediaThumbNode(current, item.id, img));
+    bubble.append(grid);
+  }
   if (files.length) {
     const chips = el("div", "sent-files");
     chips.append(...files.map((name) => el("span", "sent-file", name)));
@@ -5400,6 +5655,11 @@ function revokeAllMedia() {
     if (cached.url) URL.revokeObjectURL(cached.url);
   }
   projectIcons.clear();
+  for (const slot of mediaCache.values()) {
+    if (slot.url) URL.revokeObjectURL(slot.url);
+  }
+  mediaCache.clear();
+  closeMediaViewer();
   for (const key of [...pendingFiles.keys()]) clearAllPendingFiles(key);
 }
 
@@ -5643,7 +5903,7 @@ content.addEventListener("scroll", () => {
 }, { passive: true });
 
 function ptrEligible() {
-  if (!token || pairing || ptrState.refreshing) return false;
+  if (!token || pairing || ptrState.refreshing || mediaViewerOpen) return false;
   if (pickerOpen || projectSheetOpen || actionSheetOpen || infoSheetOpen) return false;
   return view.name === "home" || view.name === "usage" || view.name === "thread";
 }
@@ -5846,7 +6106,8 @@ for (const name of ["pointerup", "pointercancel", "blur"]) {
 }
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
-    if (bannerCurrent) dismissBanner();
+    if (mediaViewerOpen) closeMediaViewer();
+    else if (bannerCurrent) dismissBanner();
     else if (actionSheetOpen) closeActionSheet(true);
     else if (infoSheetOpen) closeInfoSheet(true);
     else if (pickerOpen) closePicker(true);
@@ -5892,6 +6153,75 @@ byId("back").addEventListener("click", () => {
   if (history.state?.depth > 0) history.back();
   else replace(view.name === "setting" ? "tab=settings" : view.name === "changes" ? "t=" + decodeURIComponent(current) : "", "back");
 });
+mediaViewerClose?.addEventListener("click", () => closeMediaViewer());
+if (mediaViewerStage) {
+  let pinchStartDist = 0;
+  let pinchStartScale = 1;
+  let panStartX = 0;
+  let panStartY = 0;
+  let panOriginX = 0;
+  let panOriginY = 0;
+  let panning = false;
+  const distOf = (a, b) => Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY);
+  mediaViewerStage.addEventListener("touchstart", (e) => {
+    if (!mediaViewState.img) return;
+    if (e.touches.length === 2) {
+      panning = false;
+      pinchStartDist = distOf(e.touches[0], e.touches[1]);
+      pinchStartScale = mediaViewState.scale;
+    } else if (e.touches.length === 1) {
+      const now = Date.now();
+      if (now - mediaViewState.lastTap < 280) {
+        mediaViewState.scale = mediaViewState.scale > 1.05 ? 1 : 2;
+        if (mediaViewState.scale === 1) {
+          mediaViewState.x = 0;
+          mediaViewState.y = 0;
+        }
+        mediaViewState.lastTap = 0;
+        paintViewerTransform(true);
+        return;
+      }
+      mediaViewState.lastTap = now;
+      if (mediaViewState.scale > 1) {
+        panning = true;
+        panStartX = e.touches[0].clientX;
+        panStartY = e.touches[0].clientY;
+        panOriginX = mediaViewState.x;
+        panOriginY = mediaViewState.y;
+      }
+    }
+  }, { passive: true });
+  mediaViewerStage.addEventListener("touchmove", (e) => {
+    if (!mediaViewState.img) return;
+    if (e.touches.length === 2 && pinchStartDist > 0) {
+      e.preventDefault();
+      const next = pinchStartScale * (distOf(e.touches[0], e.touches[1]) / pinchStartDist);
+      mediaViewState.scale = Math.max(1, Math.min(4, next));
+      paintViewerTransform(false);
+    } else if (panning && e.touches.length === 1) {
+      e.preventDefault();
+      mediaViewState.x = panOriginX + (e.touches[0].clientX - panStartX);
+      mediaViewState.y = panOriginY + (e.touches[0].clientY - panStartY);
+      paintViewerTransform(false);
+    }
+  }, { passive: false });
+  mediaViewerStage.addEventListener("touchend", (e) => {
+    if (e.touches.length < 2) pinchStartDist = 0;
+    if (e.touches.length === 0) {
+      panning = false;
+      if (mediaViewState.scale <= 1.02) {
+        mediaViewState.scale = 1;
+        mediaViewState.x = 0;
+        mediaViewState.y = 0;
+        paintViewerTransform(true);
+      }
+    }
+  }, { passive: true });
+  mediaViewerStage.addEventListener("touchcancel", () => {
+    pinchStartDist = 0;
+    panning = false;
+  }, { passive: true });
+}
 changesBtn.addEventListener("click", () => {
   if (current) go("changes=" + decodeURIComponent(current));
 });

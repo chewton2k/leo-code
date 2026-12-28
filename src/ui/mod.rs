@@ -28,6 +28,7 @@ mod schedules;
 mod keys;
 mod import;
 mod media;
+pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, resolve as media_resolve};
 mod palette;
 mod picker;
 mod preview;
