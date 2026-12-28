@@ -5697,6 +5697,11 @@ header[data-mode="chat"]:has(#run-btn:not([hidden])) .header-pill .pill-btn {
   width: 23px;
   height: 23px;
   color: var(--muted);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .s-hero .s-tile .s-tile-ico {

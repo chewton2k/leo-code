@@ -446,10 +446,10 @@ function macInfo(macId) {
 function macShortName(name) {
   const s = String(name || "").trim();
   const clean = s.replace(/^.*['’]s\s+/i, "");
-  if (/macbook\s+pro/i.test(clean)) return "MacBook";
-  if (/macbook\s+air/i.test(clean)) return "Air";
-  if (/mac\s+studio/i.test(clean)) return "Studio";
-  if (/mac\s+mini/i.test(clean)) return "Mini";
+  if (/macbook[\s-]+pro/i.test(clean)) return "MacBook";
+  if (/macbook[\s-]+air/i.test(clean)) return "Air";
+  if (/mac[\s-]+studio/i.test(clean)) return "Studio";
+  if (/mac[\s-]+mini/i.test(clean)) return "Mini";
   if (/imac/i.test(clean)) return "iMac";
   if (clean.length <= 12) return clean;
   return clean.split(/\s+/)[0] || clean;
@@ -2419,6 +2419,11 @@ function safeHtmlSrcdoc(raw) {
 }
 
 function loadMedia(threadId, itemId, entry) {
+  // Pictures and mockups are not passed on from another Mac.
+  if (isRemoteMac(activeMac())) {
+    const why = `Stays on ${macShortName(macInfo(activeMac())?.name) || "the other Mac"}`;
+    return { error: true, ready: true, why, promise: Promise.resolve() };
+  }
   const key = `${threadId}:${itemId}:${entry.index}`;
   const cached = mediaCache.get(key);
   if (cached) return cached;
@@ -2614,7 +2619,7 @@ function mediaCardNode(threadId, itemId, entry) {
   const apply = () => {
     if (slot.error) {
       placeholder.classList.remove("is-loading");
-      placeholder.textContent = "Preview unavailable";
+      placeholder.textContent = slot.why || "Preview unavailable";
       return;
     }
     hit.disabled = false;
@@ -2634,7 +2639,7 @@ function mediaCardNode(threadId, itemId, entry) {
       };
       img.onerror = () => {
         placeholder.classList.remove("is-loading");
-        placeholder.textContent = "Preview unavailable";
+        placeholder.textContent = slot.why || "Preview unavailable";
         hit.disabled = true;
       };
       img.src = slot.url;
@@ -5114,10 +5119,14 @@ async function openAddMacSheet() {
   otherRow.append(sMacTile("globe"), sLabel("Another address", "Type a Tailscale name"), sChevron());
   const loadPeers = async () => {
     try {
-      const resp = await api("/api/envs/peers");
+      let resp = await api("/api/envs/peers");
+      for (let tries = 0; resp.loading && !resp.peers?.length && tries < 12 && peersCard.isConnected; tries++) {
+        await new Promise((done) => setTimeout(done, 500));
+        resp = await api("/api/envs/peers");
+      }
       const list = Array.isArray(resp.peers) ? resp.peers : [];
       const rows = list.map((p) => {
-        const display = p.name.replace(/^leo-/, "").split("-").filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(" ") || p.name;
+        const display = p.name.split(".")[0].replace(/^leo-/, "").split("-").filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(" ") || p.name;
         const r = button("", "s-row", () => {
           addMacHost = p.name;
           addMacName = display;
