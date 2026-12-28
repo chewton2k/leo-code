@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="330" viewBox="0 0 760 330" role="img" aria-label="Agent task, median of 3 runs: Leo Code 19.2 s, 387 MiB, 60.7k new input and 1.9k output tokens; T3 Code 19.9 s, 622 MiB, 101.0k and 2.4k; Orca 31.1 s, 929 MiB, 93.6k and 3.9k" font-family="-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="330" viewBox="0 0 760 330" role="img" aria-label="Agent task, median of 3 runs: Leo Code 19.2 s, 387 MiB, 60.7k new input, $0.29 per task; T3 Code 19.9 s, 622 MiB, 101.0k, $0.38; Orca 31.1 s, 929 MiB, 93.6k, $0.38" font-family="-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif">
 <rect width="760" height="330" rx="12" fill="#181715"/>
 <text x="28" y="40" font-size="15" font-weight="600" fill="#ededed">Time to finish</text>
 <text x="360" y="40" font-size="12" font-weight="600" fill="#b4cfe7" text-anchor="end">level with T3 Code</text>
@@ -36,16 +36,16 @@
 <text x="28" y="294" font-size="13" fill="#9c988f" font-weight="400">Orca</text>
 <rect x="108" y="282" width="168.8" height="16" rx="3" fill="#4a4844"/>
 <text x="284.8" y="294" font-size="13" font-weight="600" fill="#ededed">93.6k</text>
-<text x="400" y="190" font-size="15" font-weight="600" fill="#ededed">Output tokens</text>
-<text x="732" y="190" font-size="12" font-weight="600" fill="#b4cfe7" text-anchor="end">1.2× fewer</text>
-<text x="400" y="208" font-size="12" fill="#9c988f">lead and worker combined</text>
+<text x="400" y="190" font-size="15" font-weight="600" fill="#ededed">Cost per task</text>
+<text x="732" y="190" font-size="12" font-weight="600" fill="#b4cfe7" text-anchor="end">1.3× cheaper</text>
+<text x="400" y="208" font-size="12" fill="#9c988f">US dollars at API prices</text>
 <text x="400" y="238" font-size="13" fill="#ededed" font-weight="600">Leo Code</text>
-<rect x="480" y="226" width="90.0" height="16" rx="3" fill="#b4cfe7"/>
-<text x="578.0" y="238" font-size="13" font-weight="600" fill="#b4cfe7">1.9k</text>
+<rect x="480" y="226" width="135.9" height="16" rx="3" fill="#b4cfe7"/>
+<text x="623.9" y="238" font-size="13" font-weight="600" fill="#b4cfe7">$0.29</text>
 <text x="400" y="266" font-size="13" fill="#9c988f" font-weight="400">T3 Code</text>
-<rect x="480" y="254" width="110.9" height="16" rx="3" fill="#4a4844"/>
-<text x="598.9" y="266" font-size="13" font-weight="600" fill="#ededed">2.4k</text>
+<rect x="480" y="254" width="182.0" height="16" rx="3" fill="#4a4844"/>
+<text x="670.0" y="266" font-size="13" font-weight="600" fill="#ededed">$0.38</text>
 <text x="400" y="294" font-size="13" fill="#9c988f" font-weight="400">Orca</text>
-<rect x="480" y="282" width="182.0" height="16" rx="3" fill="#4a4844"/>
-<text x="670.0" y="294" font-size="13" font-weight="600" fill="#ededed">3.9k</text>
+<rect x="480" y="282" width="178.7" height="16" rx="3" fill="#4a4844"/>
+<text x="666.7" y="294" font-size="13" font-weight="600" fill="#ededed">$0.38</text>
 </svg>

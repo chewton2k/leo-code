@@ -10,11 +10,13 @@ Three runs per app on December 28, 2026, taking turns: Leo Code b23b35b, T3 Code
 
 Medians:
 
-| App | Time | Peak memory | Peak RSS | New input | Cache reads | Output |
-| --- | --- | --- | --- | --- | --- | --- |
-| Leo Code | 19.2 s | 387 MiB | 912 MiB | 60,702 | 210,746 (78%) | 1,908 |
-| T3 Code | 19.9 s | 622 MiB | 1,115 MiB | 100,968 | 206,082 (68%) | 2,351 |
-| Orca | 31.1 s | 929 MiB | 1,736 MiB | 93,647 | 334,596 (78%) | 3,858 |
+| App | Time | Peak memory | Peak RSS | New input | Cache reads | Output | Cost |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Leo Code | 19.2 s | 387 MiB | 912 MiB | 60,702 | 210,746 (78%) | 1,908 | $0.29 |
+| T3 Code | 19.9 s | 622 MiB | 1,115 MiB | 100,968 | 206,082 (68%) | 2,351 | $0.38 |
+| Orca | 31.1 s | 929 MiB | 1,736 MiB | 93,647 | 334,596 (78%) | 3,858 | $0.38 |
+
+Cost is each run's tokens at Claude Sonnet 5.6 API list prices per million: $2 input, $2.50 and $4 for 5-minute and 1-hour cache writes, $0.10 cache reads and $10 output. A Claude subscription is not billed per token.
 
 Every run:
 
