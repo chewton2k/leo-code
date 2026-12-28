@@ -828,13 +828,14 @@ async function pairFromHash(candidate) {
     if (req !== pairingReq) return;
     pairing = false;
     route();
-    note(
-      error === 500
-        ? "Could not finish pairing on your Mac. Try again."
-        : "That pairing link is no longer valid. On your Mac, choose Pair a device.",
-      "error",
-    );
+    note(pairFailure(error), "error");
   }
+}
+
+function pairFailure(error) {
+  return error === 401
+    ? "That pairing link is no longer valid. On your Mac, choose Pair a device."
+    : "Could not finish pairing. Check that your Mac is reachable, then pair again.";
 }
 
 function pairCard(title, message) {
@@ -861,12 +862,7 @@ function pairCard(title, message) {
       note("");
       route();
     } catch (error) {
-      note(
-        error === 500
-          ? "Could not finish pairing on your Mac. Try again."
-          : "That pairing link is no longer valid. On your Mac, choose Pair a device.",
-        "error",
-      );
+      note(pairFailure(error), "error");
     }
     submitBtn.disabled = false;
   });
