@@ -4598,11 +4598,11 @@ header[data-mode="sub"] #heading {
   text-align: center;
 }
 
-header[data-mode="sub"]:has(#undo-btn:not([hidden])) {
+header[data-mode="sub"]:has(#undo-btn:not([hidden]), #run-stop:not([hidden])) {
   grid-template-columns: 44px minmax(0, 1fr) auto;
 }
 
-header[data-mode="sub"]:has(#undo-btn:not([hidden])) #heading {
+header[data-mode="sub"]:has(#undo-btn:not([hidden]), #run-stop:not([hidden])) #heading {
   text-align: left;
 }
 
@@ -5430,4 +5430,71 @@ main.sub {
 
 .sheet-btn.danger {
   color: var(--bad);
+}
+
+.run-btn {
+  position: relative;
+}
+
+.run-btn.is-running::after {
+  content: "";
+  position: absolute;
+  top: 10px;
+  right: 9px;
+  width: 8px;
+  height: 8px;
+  background: var(--good);
+  border-radius: 999px;
+}
+
+.run-stop {
+  padding: 0 18px;
+  font-weight: 600;
+}
+
+.script-name {
+  font: 500 14.5px var(--mono);
+}
+
+.run-live {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 4px 12px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.run-dot {
+  width: 9px;
+  height: 9px;
+  background: var(--faint);
+  border-radius: 999px;
+}
+
+.run-live[data-state="running"] .run-dot {
+  background: var(--good);
+}
+
+.run-live[data-state="failed"] .run-dot {
+  background: var(--bad);
+}
+
+.run-output {
+  margin: 0;
+  padding: 14px;
+  overflow-x: auto;
+  background: var(--code);
+  border: 1px solid var(--card-line);
+  border-radius: var(--radius-card);
+  font: var(--code-size)/1.6 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+header[data-mode="chat"]:has(#run-btn:not([hidden])) .header-pill .pill-btn {
+  min-width: 38px;
+  padding: 0 7px;
 }
