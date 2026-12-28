@@ -922,8 +922,9 @@ impl App {
             });
             if let Some((id, text)) = next
                 && self.keys.consume(ctx, Action::SendQueued)
+                && let Err(Some(why)) = self.core.send_queued_now(&id, 0, &text)
             {
-                self.core.send_queued_now(&id, 0, &text);
+                self.toast_as(Tone::Warn, why);
             }
             for (action, back) in [(Action::PrevPrompt, true), (Action::NextPrompt, false)] {
                 if self.keys.consume(ctx, action) {
@@ -1720,6 +1721,11 @@ impl App {
                     }
                     self.toast_usage(text);
                 }
+                for (thread, text) in self.core.take_steer_notices() {
+                    if self.thread.as_deref() == Some(thread.as_str()) {
+                        self.toast_as(Tone::Warn, text);
+                    }
+                }
                 return self.last_pending;
             }
             let pending = pending_approvals(&st);
@@ -1790,6 +1796,11 @@ impl App {
                 notify(None, "Plan usage", &text);
             }
             self.toast_usage(text);
+        }
+        for (thread, text) in self.core.take_steer_notices() {
+            if self.thread.as_deref() == Some(thread.as_str()) {
+                self.toast_as(Tone::Warn, text);
+            }
         }
         let want_awake = keep_awake && !busy.is_empty();
         if want_awake && self.awake.is_none() {

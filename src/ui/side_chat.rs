@@ -148,10 +148,13 @@ impl App {
             self.toast_as(Tone::Warn, "Enable the provider in Settings before sending.");
             return;
         }
-        if self.core.steer(&side_id, &text).is_ok() {
-            self.side_draft.clear();
-            self.side_pastes.clear();
-            self.side_focus_composer = true;
+        match self.core.steer(&side_id, &text) {
+            Ok(()) => {
+                self.side_draft.clear();
+                self.side_pastes.clear();
+                self.side_focus_composer = true;
+            }
+            Err(e) => self.toast_as(Tone::Bad, e),
         }
     }
 
@@ -434,6 +437,7 @@ impl App {
                     });
                 }
 
+                composer::handle_chip_keys(ui, edit_id, &mut self.side_draft, &mut self.side_pastes, composing);
                 let pastes = &self.side_pastes;
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
                     let mut job = composer::draft_layout(buf.as_str(), pastes, &names, false, p().text, width);
