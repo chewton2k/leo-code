@@ -1457,7 +1457,7 @@ fn item(provider: Provider, i: &Item) -> Value {
         _ => None,
     };
     let questions = if open { i.questions() } else { None };
-    let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&i.text, TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
+    let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
     let detail = if questions.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,
@@ -1539,7 +1539,7 @@ fn gh_pr_status(remote: &Remote, cwd: &str) -> Result<Option<crate::git::Pr>, St
         };
     }
     let _ = remote;
-    crate::git::pr_status(cwd)
+    crate::git::pr_status(cwd, None)
 }
 
 fn gh_create_pr(remote: &Remote, cwd: &str, title: &str, body: &str) -> Result<String, String> {
@@ -1570,13 +1570,13 @@ fn pr_json(pr: &crate::git::Pr) -> Value {
     let checks: Vec<Value> = pr
         .checks
         .iter()
-        .map(|(name, state)| {
-            let label = match state {
+        .map(|c| {
+            let label = match c.state {
                 crate::git::CheckState::Passed => "passed",
                 crate::git::CheckState::Failed => "failed",
                 crate::git::CheckState::Pending => "pending",
             };
-            json!({"name": name, "state": label})
+            json!({"name": c.name, "state": label})
         })
         .collect();
     let can_merge = pr.can_merge() && pr.count(crate::git::CheckState::Pending) == 0;
@@ -1819,8 +1819,8 @@ fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str
     let failed: Vec<String> = pr
         .checks
         .iter()
-        .filter(|(_, state)| *state == crate::git::CheckState::Failed)
-        .map(|(name, _)| name.chars().filter(|c| !c.is_control()).take(120).collect::<String>())
+        .filter(|c| c.state == crate::git::CheckState::Failed)
+        .map(|c| c.name.chars().filter(|ch| !ch.is_control()).take(120).collect::<String>())
         .filter(|name| !name.is_empty())
         .take(20)
         .collect();
@@ -1959,7 +1959,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                     return Err(409);
                 }
                 let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
-                if t.walled && provider == Provider::Agy {
+                if !t.allows(provider) {
                     return Err(403);
                 }
                 let model = body["model"].as_str().ok_or(400u16)?;
@@ -3482,10 +3482,13 @@ mod tests {
             url: "https://github.com/org/repo/pull/42".into(),
             head: head.into(),
             base: "main".into(),
+            branch: "fix".into(),
             state: state.into(),
             draft: false,
             conflicting: false,
-            checks: checks.into_iter().map(|(n, s)| (n.into(), s)).collect(),
+            clear: true,
+            checks: checks.into_iter().map(|(n, s)| crate::git::Check { name: n.into(), state: s, link: String::new() }).collect(),
+            ..Default::default()
         }
     }
 
