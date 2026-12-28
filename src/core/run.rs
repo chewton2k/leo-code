@@ -37,13 +37,17 @@ impl Core {
 
     /// Why no script may start in this thread's folder, and that folder when one may.
     pub fn script_dir(&self, thread: &str) -> Result<String, &'static str> {
-        let st = self.lock();
-        let t = st.thread(thread).ok_or("The thread is gone")?;
-        if t.archived || st.place(t).is_none_or(|(_, closed)| closed) {
-            return Err("This thread is read-only");
-        }
-        let dir = thread_dir(&st, t);
-        if st.threads.iter().any(|o| o.fixing() && thread_dir(&st, o) == dir) {
+        let (dir, fixing) = {
+            let st = self.lock();
+            let t = st.thread(thread).ok_or("The thread is gone")?;
+            if t.archived || st.place(t).is_none_or(|(_, closed)| closed) {
+                return Err("This thread is read-only");
+            }
+            let fixing: Vec<String> = st.threads.iter().filter(|o| o.fixing()).map(|o| thread_dir(&st, o)).collect();
+            (thread_dir(&st, t), fixing)
+        };
+        let real = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+        if fixing.iter().any(|other| real(other) == real(&dir)) {
             return Err("Leo is fixing a pull request in this folder. Review it on your Mac first");
         }
         Ok(dir)

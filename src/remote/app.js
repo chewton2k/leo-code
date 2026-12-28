@@ -520,7 +520,7 @@ async function takeHandoff() {
   pairing = true;
   route();
   try {
-    const response = await handoff("GET");
+    const response = await handoff("PUT");
     const key = response.ok ? (await response.json()).key : "";
     if (key && !token) {
       token = key;

@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicU64;
 
 pub(super) const PORT: u16 = 47434;
 pub(super) const TLS_PORT: u16 = 8443;
@@ -12,15 +13,21 @@ const QUIET: Duration = Duration::from_secs(600);
 const COOKIE: &str = "leo_preview";
 
 #[derive(Default)]
-pub(super) struct Preview(Mutex<Option<Share>>);
+pub(super) struct Preview {
+    share: Mutex<Option<Share>>,
+    closes: AtomicU64,
+    checking: Mutex<()>,
+    last: Mutex<Option<String>>,
+}
 
 #[derive(Clone)]
 struct Share {
     thread: String,
+    app: String,
     port: u16,
     upstream: SocketAddr,
     device: String,
-    machine: Option<String>,
+    machine: String,
     ticket: Option<(String, Instant)>,
     session: String,
     since: Instant,
@@ -31,59 +38,83 @@ fn secret() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
-/// Where to reach the server on `port`, when every program listening there runs from inside one of `roots`.
-fn served_from(port: u16, roots: &[PathBuf]) -> Option<SocketAddr> {
+/// Where to reach the server on `port`, when every program listening there runs from inside one of
+/// `roots` and from none of `barred`.
+fn served_from(port: u16, roots: &[PathBuf], barred: &[PathBuf]) -> Option<SocketAddr> {
     let lsof = |args: &[&str]| {
         let mut command = Command::new("/usr/sbin/lsof");
         command.args(["-nP", "-a"]).args(args);
         let out = crate::env::run_capped(&mut command, Duration::from_secs(3), 64 * 1024);
         out.map(|(_, out, _)| String::from_utf8_lossy(&out).into_owned()).unwrap_or_default()
     };
-    let listening = lsof(&[&format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpn"]);
+    let listening = lsof(&[&format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fptn"]);
     let pids: Vec<&str> = listening.lines().filter_map(|line| line.strip_prefix('p')).collect();
     let ours = |pid: &&str| {
         pid.parse() != Ok(std::process::id())
-            && lsof(&["-p", pid, "-d", "cwd", "-Fn"])
-                .lines()
-                .filter_map(|line| line.strip_prefix('n'))
-                .any(|cwd| roots.iter().any(|root| Path::new(cwd).starts_with(root)))
+            && lsof(&["-p", pid, "-d", "cwd", "-Fn"]).lines().filter_map(|line| line.strip_prefix('n')).any(|cwd| {
+                let cwd = Path::new(cwd);
+                roots.iter().any(|root| cwd.starts_with(root)) && !barred.iter().any(|dir| cwd.starts_with(dir))
+            })
     };
     if pids.is_empty() || !pids.iter().all(ours) {
         return None;
     }
-    let bound = |prefix: &str| listening.lines().any(|line| line.strip_prefix('n').is_some_and(|name| name.starts_with(prefix)));
-    if bound("127.0.0.1:") || bound("*:") {
+    let (mut kind, mut four, mut six) = ("", false, false);
+    for line in listening.lines() {
+        if let Some(family) = line.strip_prefix('t') {
+            kind = family;
+        } else if let Some(name) = line.strip_prefix('n') {
+            four |= kind == "IPv4" && (name.starts_with("127.0.0.1:") || name.starts_with("*:"));
+            six |= kind == "IPv6" && (name.starts_with("[::1]:") || name.starts_with("*:"));
+        }
+    }
+    if four {
         Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
     } else {
-        bound("[::1]:").then(|| SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)))
+        six.then(|| SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)))
     }
 }
 
-/// The server on `port` this thread may show the phone, or why not.
-fn showable(core: &Core, thread: &str, port: u16) -> Result<SocketAddr, (u16, String)> {
+/// The server on `port` this thread may show the phone, and which app that is, or why not.
+fn showable(core: &Core, thread: &str, port: u16) -> Result<(SocketAddr, String), (u16, String)> {
     let cwd = core.script_dir(thread).map_err(|why| (409, why.to_string()))?;
-    let project = {
+    let (project, path, fixing) = {
         let state = core.lock();
-        state.thread(thread).and_then(|t| state.project(&t.project)).map(|p| p.path.clone())
+        let t = visible(&state, thread).ok_or((404, "Thread not found.".to_string()))?;
+        if t.walled {
+            return Err((403, "Apps from a walled thread stay on your Mac.".into()));
+        }
+        let fixing: Vec<String> = state.threads.iter().filter(|o| o.fixing()).map(|o| crate::state::thread_dir(&state, o)).collect();
+        (t.project.clone(), state.project(&t.project).map(|p| p.path.clone()), fixing)
     };
-    let roots: Vec<PathBuf> = project.iter().chain([&cwd]).filter_map(|path| std::fs::canonicalize(path).ok()).filter(|path| path.parent().is_some()).collect();
+    let real = |path: &String| std::fs::canonicalize(path).ok().filter(|path| path.parent().is_some());
+    let roots: Vec<PathBuf> = path.iter().chain([&cwd]).filter_map(real).collect();
+    let barred: Vec<PathBuf> = fixing.iter().filter_map(real).collect();
     if port < 1024 || port == super::PORT || port == PORT {
         return Err((400, "Use the port of your app's dev server, such as 3000.".into()));
     }
-    served_from(port, &roots).ok_or_else(|| (409, format!("Nothing on port {port} is running from this project's folder.")))
+    let upstream = served_from(port, &roots, &barred).ok_or_else(|| (409, format!("Nothing on port {port} is running from this project's folder.")))?;
+    Ok((upstream, format!("{project}:{port}")))
 }
 
 impl Preview {
     pub(super) fn open(&self, core: &Core, thread: &str, port: u16, device: &str, machine: Option<&str>) -> Result<String, (u16, String)> {
-        let upstream = showable(core, thread, port)?;
+        let machine = machine.ok_or((403, "Tailscale identity could not be verified.".to_string()))?;
+        let closes = self.closes.load(Ordering::Acquire);
+        let (upstream, app) = showable(core, thread, port)?;
         let ticket = secret();
         let now = Instant::now();
-        *self.0.lock().unwrap() = Some(Share {
+        let mut share = self.share.lock().unwrap();
+        if self.closes.load(Ordering::Acquire) != closes {
+            return Err((409, "Sharing was stopped. Try again.".into()));
+        }
+        *share = Some(Share {
             thread: thread.into(),
+            app,
             port,
             upstream,
             device: device.into(),
-            machine: machine.map(str::to_owned),
+            machine: machine.into(),
             ticket: Some((ticket.clone(), now)),
             session: secret(),
             since: now,
@@ -93,46 +124,61 @@ impl Preview {
     }
 
     pub(super) fn close(&self) {
-        *self.0.lock().unwrap() = None;
+        let mut share = self.share.lock().unwrap();
+        self.closes.fetch_add(1, Ordering::Release);
+        *share = None;
     }
 
     pub(super) fn port_for(&self, thread: &str) -> Option<u16> {
-        self.0.lock().unwrap().as_ref().filter(|share| share.thread == thread).map(|share| share.port)
+        let share = self.share.lock().unwrap();
+        share.as_ref().filter(|share| share.thread == thread && share.since.elapsed() <= LIFETIME).map(|share| share.port)
     }
 
-    /// The session for a ticket, once.
-    fn redeem(&self, ticket: &str, machine: Option<&str>) -> Option<String> {
-        let mut share = self.0.lock().unwrap();
+    /// The session for a ticket, once, and whether this phone last saw a different app here.
+    fn redeem(&self, ticket: &str, machine: Option<&str>) -> Option<(String, bool)> {
+        let mut share = self.share.lock().unwrap();
         let share = share.as_mut()?;
         let (wanted, made) = share.ticket.as_ref()?;
-        if share.machine.as_deref() != machine || made.elapsed() > TICKET || !same(wanted.as_bytes(), ticket.as_bytes()) {
+        if machine != Some(share.machine.as_str()) || made.elapsed() > TICKET || !same(wanted.as_bytes(), ticket.as_bytes()) {
             return None;
         }
         share.ticket = None;
-        Some(share.session.clone())
+        let changed = self.last.lock().unwrap().replace(share.app.clone()).as_ref() != Some(&share.app);
+        Some((share.session.clone(), changed))
     }
 
     /// The open share of this session, while the phone, the thread and the server still allow it.
-    fn current(&self, core: &Core, remote: &Remote, session: &str) -> Option<(u16, SocketAddr)> {
-        let share = self.0.lock().unwrap().clone().filter(|share| same(share.session.as_bytes(), session.as_bytes()))?;
-        let paired = remote.level_of(&share.device, share.machine.as_deref()).is_some_and(|level| level >= Level::Approve);
+    fn current(&self, core: &Core, remote: &Remote, session: &str, machine: Option<&str>) -> Option<(u16, SocketAddr)> {
+        let ours = || self.share.lock().unwrap().clone().filter(|share| same(share.session.as_bytes(), session.as_bytes()));
+        let share = ours().filter(|share| machine == Some(share.machine.as_str()))?;
+        let paired = remote.level_of(&share.device, machine).is_some_and(|level| level >= Level::Approve);
         if !paired || share.since.elapsed() > LIFETIME || !core.lock().settings.remote {
+            self.close();
             return None;
         }
-        if share.checked.elapsed() > RECHECK {
-            let upstream = showable(core, &share.thread, share.port).ok()?;
-            if let Some(open) = self.0.lock().unwrap().as_mut().filter(|open| open.session == share.session) {
-                (open.checked, open.upstream) = (Instant::now(), upstream);
-            }
-            return Some((share.port, upstream));
+        if share.checked.elapsed() <= RECHECK {
+            return Some((share.port, share.upstream));
         }
-        Some((share.port, share.upstream))
+        let _one = self.checking.lock().unwrap();
+        let share = ours()?;
+        if share.checked.elapsed() <= RECHECK {
+            return Some((share.port, share.upstream));
+        }
+        let (upstream, _) = showable(core, &share.thread, share.port).ok()?;
+        let mut open = self.share.lock().unwrap();
+        let open = open.as_mut().filter(|open| open.session == share.session)?;
+        (open.checked, open.upstream) = (Instant::now(), upstream);
+        Some((open.port, upstream))
     }
 }
 
-fn read_until_blank(stream: &mut TcpStream, limit: Duration) -> Option<(String, Vec<u8>)> {
+fn waiting(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted)
+}
+
+/// The head of one message and whatever of its body came with it; `data` is what was already read.
+fn read_until_blank(stream: &mut TcpStream, mut data: Vec<u8>, limit: Duration, open: &dyn Fn() -> bool) -> Option<(String, Vec<u8>)> {
     let deadline = Instant::now() + limit;
-    let mut data = Vec::new();
     let mut buffer = [0; 16 * 1024];
     loop {
         if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -144,9 +190,10 @@ fn read_until_blank(stream: &mut TcpStream, limit: Duration) -> Option<(String, 
             return None;
         }
         let left = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?;
-        stream.set_read_timeout(Some(left)).ok()?;
+        stream.set_read_timeout(Some(left.min(TICK))).ok()?;
         match stream.read(&mut buffer) {
             Ok(n @ 1..) => data.extend_from_slice(&buffer[..n]),
+            Err(e) if waiting(&e) && open() => {}
             _ => return None,
         }
     }
@@ -163,6 +210,9 @@ fn header<'a>(head: &'a str, wanted: &str) -> Option<&'a str> {
 fn cookie_named<'a>(cookies: &'a str, wanted: &str) -> Option<&'a str> {
     cookies.split(';').filter_map(|part| part.trim().split_once('=')).find(|(name, _)| *name == wanted).map(|(_, value)| value)
 }
+
+/// Earlier versions left the phone's key in a cookie scripts can read, and cookies ignore ports.
+const FORGET_LEGACY: &str = "\r\nSet-Cookie: leo_token=; Path=/; Max-Age=0";
 
 const HOP: [&str; 6] = ["connection", "keep-alive", "proxy-connection", "proxy-authorization", "expect", "upgrade"];
 
@@ -221,12 +271,13 @@ fn answered(head: &str, port: u16, upgraded: bool) -> String {
         }
         out.push_str(&format!("\r\n{name}: {value}"));
     }
+    out.push_str(FORGET_LEGACY);
     out.push_str(if upgraded { "\r\nConnection: Upgrade\r\n\r\n" } else { "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" });
     out
 }
 
 /// Copy until either side ends, `left` bytes have passed, or `open` says the share is over.
-fn pump(from: &mut TcpStream, to: &mut TcpStream, mut left: u64, open: &dyn Fn() -> bool) -> u64 {
+fn pump(from: &mut TcpStream, to: &mut TcpStream, mut left: u64, patience: Duration, open: &dyn Fn() -> bool) {
     let mut buffer = [0; 16 * 1024];
     let (mut quiet, mut asked) = (Instant::now(), Instant::now());
     let _ = from.set_read_timeout(Some(TICK));
@@ -247,15 +298,14 @@ fn pump(from: &mut TcpStream, to: &mut TcpStream, mut left: u64, open: &dyn Fn()
                 left -= n as u64;
                 quiet = Instant::now();
             }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {
-                if quiet.elapsed() > QUIET {
+            Err(e) if waiting(&e) => {
+                if quiet.elapsed() > patience {
                     break;
                 }
             }
             Err(_) => break,
         }
     }
-    left
 }
 
 fn say(client: &mut TcpStream, code: u16, extra: &str, message: &str) {
@@ -269,58 +319,88 @@ fn say(client: &mut TcpStream, code: u16, extra: &str, message: &str) {
 
 const CLOSED: &str = "This preview is closed. Open it again from Leo on your phone.";
 
+/// Forget what a different app left on this address: its storage, its service worker and its cookies.
+fn fresh_start(cookies: &str) -> String {
+    let mut out = "Clear-Site-Data: \"cache\", \"storage\"\r\n".to_string();
+    for (name, _) in cookies.split(';').filter_map(|part| part.trim().split_once('=')).filter(|(name, _)| !name.starts_with("leo_")) {
+        out.push_str(&format!("Set-Cookie: {name}=; Path=/; Max-Age=0\r\n"));
+    }
+    out
+}
+
 /// One connection on the preview port: check who is asking, then pass it to the dev server.
 pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
     let Some(remote) = core.remote.get() else { return };
     if client.set_nonblocking(false).is_err() || client.set_write_timeout(Some(Duration::from_secs(30))).is_err() {
         return;
     }
-    let Some((head, mut body)) = read_until_blank(&mut client, REQUEST_LIMIT) else { return };
+    let Some((head, mut body)) = read_until_blank(&mut client, Vec::new(), REQUEST_LIMIT, &|| true) else { return };
     let mut first = head.split("\r\n").next().unwrap_or_default().split(' ');
     let (Some(method), Some(target), Some(version), None) = (first.next(), first.next(), first.next(), first.next()) else { return };
     if !target.starts_with('/') || !version.starts_with("HTTP/1.") {
         return;
     }
+    let malformed = head.split("\r\n").any(|line| line.contains(['\r', '\n']))
+        || head.split("\r\n").skip(1).any(|line| line.split_once(':').is_none_or(|(name, _)| name.is_empty() || name.contains(char::is_whitespace)));
+    if malformed {
+        return say(&mut client, 400, "", "Bad request.");
+    }
     let machine = peer.machine_id.as_deref();
+    let cookies = header(&head, "cookie").unwrap_or_default();
     if let Some(query) = target.strip_prefix("/__leo/open?") {
         let part = |wanted: &str| query.split('&').filter_map(|p| p.split_once('=')).find(|(name, _)| *name == wanted).map(|(_, value)| value);
         return match remote.preview.redeem(part("ticket").unwrap_or_default(), machine) {
-            Some(session) => {
+            Some((session, changed)) => {
                 let secure = if part("secure") == Some("1") { "; Secure" } else { "" };
-                let extra = format!("Set-Cookie: {COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/{secure}\r\nLocation: /\r\n");
+                let forget = if changed { fresh_start(cookies) } else { String::new() };
+                let extra = format!(
+                    "{forget}Set-Cookie: {COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/{secure}{FORGET_LEGACY}\r\nLocation: /\r\n"
+                );
                 say(&mut client, 303, &extra, "")
             }
             None => say(&mut client, 401, "", CLOSED),
         };
     }
-    let session = header(&head, "cookie").and_then(|cookies| cookie_named(cookies, COOKIE)).unwrap_or_default().to_string();
-    let Some((port, upstream)) = remote.preview.current(core, remote, &session) else { return say(&mut client, 401, "", CLOSED) };
+    let session = cookie_named(cookies, COOKIE).unwrap_or_default().to_string();
+    let Some((port, upstream)) = remote.preview.current(core, remote, &session, machine) else { return say(&mut client, 401, "", CLOSED) };
     if header(&head, "transfer-encoding").is_some() {
         return say(&mut client, 411, "", "Send a length with this request.");
     }
-    let length: u64 = header(&head, "content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let upgrade = header(&head, "upgrade").filter(|_| method == "GET" && length == 0).map(str::to_owned);
+    let mut lengths = headers(&head).filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+    let length: u64 = match (lengths.next(), lengths.next()) {
+        (None, _) => 0,
+        (Some((_, value)), None) if value.parse::<u64>().is_ok() => value.parse().unwrap_or_default(),
+        _ => return say(&mut client, 400, "", "Bad request."),
+    };
+    let upgrade = header(&head, "upgrade")
+        .filter(|kind| kind.eq_ignore_ascii_case("websocket") && method == "GET" && length == 0)
+        .map(str::to_owned);
     let Ok(mut server) = TcpStream::connect_timeout(&upstream, Duration::from_secs(5)) else {
         return say(&mut client, 502, "", &format!("Nothing answered on port {port}. Start your app again, then reload."));
     };
     if server.set_write_timeout(Some(Duration::from_secs(30))).is_err() {
         return;
     }
-    let open = || remote.preview.current(core, remote, &session).is_some();
+    let open = || remote.preview.current(core, remote, &session, machine).is_some();
     body.truncate(usize::try_from(length).unwrap_or(usize::MAX).min(body.len()));
     if server.write_all(forwarded(&head, port, upgrade.as_deref()).as_bytes()).and_then(|_| server.write_all(&body)).is_err() {
         return;
     }
-    pump(&mut client, &mut server, length - body.len() as u64, &open);
+    pump(&mut client, &mut server, length - body.len() as u64, QUIET, &open);
+    let mut seen = Vec::new();
     let (reply, rest, status) = loop {
-        let Some((reply, rest)) = read_until_blank(&mut server, QUIET) else {
+        let Some((reply, rest)) = read_until_blank(&mut server, seen, QUIET, &open) else {
             return say(&mut client, 502, "", &format!("The app on port {port} did not answer."));
         };
         let status: u16 = reply.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         if !(100..200).contains(&status) || status == 101 {
             break (reply, rest, status);
         }
+        seen = rest;
     };
+    if !open() {
+        return say(&mut client, 401, "", CLOSED);
+    }
     let upgraded = status == 101 && upgrade.is_some();
     if client.write_all(answered(&reply, port, upgraded).as_bytes()).is_err() {
         return;
@@ -332,22 +412,24 @@ pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
         }
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                pump(&mut from_client, &mut to_server, u64::MAX, &open);
+                pump(&mut from_client, &mut to_server, u64::MAX, LIFETIME, &open);
                 let _ = to_server.shutdown(Shutdown::Both);
             });
-            pump(&mut server, &mut client, u64::MAX, &open);
+            pump(&mut server, &mut client, u64::MAX, LIFETIME, &open);
             let _ = client.shutdown(Shutdown::Both);
         });
         return;
     }
-    let sized = match header(&reply, "transfer-encoding") {
-        None if method == "HEAD" || status == 204 || status == 304 => Some(0),
-        None => header(&reply, "content-length").and_then(|v| v.parse::<u64>().ok()),
-        Some(_) => None,
+    let sized = if method == "HEAD" || status == 204 || status == 304 {
+        Some(0)
+    } else if header(&reply, "transfer-encoding").is_some() {
+        None
+    } else {
+        header(&reply, "content-length").and_then(|v| v.parse::<u64>().ok())
     };
     let rest = &rest[..rest.len().min(sized.map_or(rest.len(), |n| usize::try_from(n).unwrap_or(usize::MAX)))];
     if client.write_all(rest).is_ok() {
-        pump(&mut server, &mut client, sized.map_or(u64::MAX, |n| n - rest.len() as u64), &open);
+        pump(&mut server, &mut client, sized.map_or(u64::MAX, |n| n - rest.len() as u64), QUIET, &open);
     }
     let _ = client.shutdown(Shutdown::Write);
 }

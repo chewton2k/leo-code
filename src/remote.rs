@@ -615,7 +615,8 @@ fn handoff(core: &Core, request: &Request, peer: &Peer) -> (Reply, String) {
     match request.method.as_str() {
         "POST" if level(&request.token).is_some() => (answer(200, json!({})), keep(&request.token, 600)),
         "DELETE" => (answer(200, json!({})), keep("", 0)),
-        "GET" => {
+        // Not GET: another port on this host could send one and use up the cookie. PUT needs a preflight.
+        "PUT" => {
             let key = request.cookie.split(';').filter_map(|part| part.trim().split_once('=')).find(|(name, _)| *name == "leo_handoff").map(|(_, value)| value);
             match key.filter(|key| level(key).is_some()) {
                 Some(key) => (answer(200, json!({"key": key})), keep("", 0)),
@@ -5168,28 +5169,49 @@ mod tests {
 
     #[test]
     fn the_preview_shows_only_a_project_server_to_the_phone_that_opened_it() {
-        let r = Running::new();
+        struct App(Child);
+        impl Drop for App {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let r = Running::relayed(Some("secret"));
+        let api = |path: &str, body: Value| {
+            let body = body.to_string();
+            let (code, out) = r.raw(&format!(
+                "secret 100.64.0.2 node-a\nPOST {path} HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+                r.token,
+                body.len()
+            ));
+            (code, serde_json::from_str::<Value>(&out).unwrap_or(Value::Null))
+        };
         let folder = r._dir.0.join("app");
         std::fs::create_dir_all(&folder).unwrap();
         let folder = std::fs::canonicalize(folder).unwrap();
         r.core.edit(&r.id, |t| t.cwd = Some(folder.to_string_lossy().into_owned()));
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let open = format!("/api/threads/{}/preview", r.id);
-        assert_eq!(r.send(&open, json!({"port": 80})).0, 400);
-        assert_eq!(r.send(&open, json!({"port": port})).0, 409, "nothing listens");
+        assert_eq!(api(&open, json!({"port": 80})).0, 400);
+        assert_eq!(api(&open, json!({"port": port})).0, 409, "nothing listens");
         let own = TcpListener::bind("127.0.0.1:0").unwrap();
-        assert_eq!(r.send(&open, json!({"port": own.local_addr().unwrap().port()})).0, 409, "Leo's own port");
+        assert_eq!(api(&open, json!({"port": own.local_addr().unwrap().port()})).0, 409, "Leo's own port");
 
-        let front = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = front.local_addr().unwrap();
-        let core = r.core.clone();
-        std::thread::spawn(move || {
-            for stream in front.incoming().map_while(Result::ok) {
-                let core = core.clone();
-                std::thread::spawn(move || preview::converse(&core, stream, &Peer { ip: Ipv4Addr::LOCALHOST.into(), machine_id: None }));
-            }
-        });
-        let ask = |request: String| {
+        let phone = |machine: &'static str| {
+            let front = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = front.local_addr().unwrap();
+            let core = r.core.clone();
+            std::thread::spawn(move || {
+                for stream in front.incoming().map_while(Result::ok) {
+                    let core = core.clone();
+                    let peer = Peer { ip: Ipv4Addr::LOCALHOST.into(), machine_id: Some(machine.into()) };
+                    std::thread::spawn(move || preview::converse(&core, stream, &peer));
+                }
+            });
+            address
+        };
+        let (address, stranger) = (phone("node-a"), phone("node-b"));
+        let ask_at = |address: SocketAddr, request: String| {
             let mut stream = TcpStream::connect(address).unwrap();
             stream.write_all(request.as_bytes()).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -5197,6 +5219,7 @@ mod tests {
             stream.read_to_end(&mut out).unwrap();
             String::from_utf8_lossy(&out).into_owned()
         };
+        let ask = |request: String| ask_at(address, request);
         let serve = |reply: &str| {
             let mut child = Command::new("/usr/bin/nc")
                 .args(["-l", "127.0.0.1", &port.to_string()])
@@ -5210,12 +5233,12 @@ mod tests {
                 std::thread::sleep(IO_LIMIT + Duration::from_secs(1));
                 let _ = input.write_all(reply.as_bytes());
             });
-            child
+            App(child)
         };
         let mut app = serve("HTTP/1.1 302 Found\r\nLocation: http://localhost:PORT/home\r\nSet-Cookie: leo_preview=stolen\r\nSet-Cookie: app=1\r\nCache-Control: max-age=600\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nhi".replace("PORT", &port.to_string()).as_str());
         let deadline = Instant::now() + Duration::from_secs(20);
         let ticket = loop {
-            let (code, body) = r.send(&open, json!({"port": port}));
+            let (code, body) = api(&open, json!({"port": port}));
             if code == 200 {
                 break body["ticket"].as_str().unwrap().to_string();
             }
@@ -5232,29 +5255,44 @@ mod tests {
         assert!(ask(entry).starts_with("HTTP/1.1 401"), "a ticket works once");
         let cookie = opened.split("Set-Cookie: ").nth(1).unwrap().split(';').next().unwrap().to_string();
 
+        assert!(ask_at(stranger, format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 401"), "another machine");
+        assert!(ask(format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nContent-Length: 1\r\nContent-Length: 2\r\nCookie: {cookie}\r\n\r\nab")).starts_with("HTTP/1.1 400"));
         let answer = ask(format!(
             "POST /save HTTP/1.1\r\nHost: mac:47434\r\nOrigin: http://mac:47434\r\nCookie: theme=dark; {cookie}; leo_handoff=key\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nabcGET /leak HTTP/1.1\r\nCookie: {cookie}\r\n\r\n"
         ));
         assert!(answer.starts_with("HTTP/1.1 302") && answer.ends_with("\r\n\r\nhi"), "{answer}");
         assert!(answer.contains("Location: /home\r\n") && answer.contains("app=1") && !answer.contains("stolen") && answer.contains("Connection: close"), "{answer}");
         assert!(answer.contains("Cache-Control: no-store") && !answer.contains("max-age"), "{answer}");
-        let _ = app.kill();
+        let _ = app.0.kill();
         let mut saw = String::new();
-        app.stdout.take().unwrap().read_to_string(&mut saw).unwrap();
-        let _ = app.wait();
+        app.0.stdout.take().unwrap().read_to_string(&mut saw).unwrap();
         assert!(saw.contains(&format!("Host: localhost:{port}")) && saw.contains(&format!("Origin: http://localhost:{port}")), "{saw}");
         assert!(saw.contains("Cookie: theme=dark\r\n") && saw.contains("Connection: close") && saw.ends_with("\r\n\r\nabc"), "{saw}");
         assert!(!saw.contains("leo_") && !saw.contains("/leak"), "{saw}");
 
-        assert_eq!(r.send(&format!("{open}/stop"), json!({})).0, 200);
-        assert!(ask(format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 401"), "closed");
+        assert!(answer.contains("Set-Cookie: leo_token=; Path=/; Max-Age=0"), "{answer}");
+
+        let get = format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nCookie: {cookie}\r\n\r\n");
+        let silent = serve("");
+        let waiting = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| ask(get.clone()));
+            std::thread::sleep(Duration::from_secs(1));
+            let device = r.core.remote.get().unwrap().devices()[0].id.clone();
+            r.core.remote.get().unwrap().set_level(&r.core, &device, Level::Send).unwrap();
+            r.core.remote.get().unwrap().set_level(&r.core, &device, Level::Approve).unwrap();
+            waiting.join().unwrap()
+        });
+        drop(silent);
+        assert!(!waiting.contains("200"), "a lowered level ends what was waiting: {waiting}");
+        assert!(ask(get).starts_with("HTTP/1.1 401"), "raising the level again does not bring it back");
+        assert_eq!(api(&format!("{open}/stop"), json!({})).0, 200);
     }
 
     #[test]
     fn the_key_reaches_the_installed_app_only_in_a_cookie_scripts_cannot_read() {
         let r = Running::new();
         let ask = |method: &str, extra: String| {
-            let mut stream = TcpStream::connect(r.addr).unwrap();
+            let mut stream = r.connect();
             stream.write_all(format!("{method} /api/handoff?secure=1 HTTP/1.1\r\nHost: leo\r\n{extra}\r\n").as_bytes()).unwrap();
             let mut out = String::new();
             stream.read_to_string(&mut out).unwrap();
@@ -5263,8 +5301,9 @@ mod tests {
         assert!(ask("POST", "Authorization: Bearer wrong\r\n".into()).starts_with("HTTP/1.1 401"));
         let set = ask("POST", format!("Authorization: Bearer {}\r\n", r.token));
         assert!(set.contains("leo_handoff=") && set.contains("HttpOnly; SameSite=Strict; Path=/api/handoff; Max-Age=600; Secure"), "{set}");
-        assert!(ask("GET", "Cookie: leo_handoff=wrong\r\n".into()).starts_with("HTTP/1.1 401"));
-        let taken = ask("GET", format!("Cookie: a=b; leo_handoff={}\r\n", r.token));
+        assert!(ask("PUT", "Cookie: leo_handoff=wrong\r\n".into()).starts_with("HTTP/1.1 401"));
+        assert!(ask("GET", format!("Cookie: leo_handoff={}\r\n", r.token)).starts_with("HTTP/1.1 401"));
+        let taken = ask("PUT", format!("Cookie: a=b; leo_handoff={}\r\n", r.token));
         assert!(taken.contains(&r.token) && taken.contains("Max-Age=0"), "{taken}");
     }
 

@@ -117,9 +117,10 @@ func main() {
 	previewSlots := make(chan struct{}, 64)
 	number, err := strconv.Atoi(port)
 	check(err)
-	shown, err := server.Listen("tcp", ":"+strconv.Itoa(number+1))
-	check(err)
-	go func() { _ = serve(shown, preview, secret, whois, previewSlots, 0) }()
+	// Without this port there is no app preview; the rest of phone access still works.
+	if shown, err := server.Listen("tcp", ":"+strconv.Itoa(number+1)); err == nil {
+		go func() { _ = serve(shown, preview, secret, whois, previewSlots, 0) }()
+	}
 	secured := false
 	secure := func() bool {
 		if !secured {

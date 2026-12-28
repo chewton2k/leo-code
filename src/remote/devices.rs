@@ -428,6 +428,7 @@ impl Remote {
         write_devices(&core.store, &next)?;
         devices.list = next;
         devices.saved = unix_now();
+        self.preview.close();
         Ok(())
     }
 
@@ -440,6 +441,7 @@ impl Remote {
         devices.list = next;
         devices.saved = unix_now();
         self.push.revoke(&core.store, &device.hash);
+        self.preview.close();
         Ok(())
     }
 
@@ -456,6 +458,7 @@ impl Remote {
             devices.list = next;
             devices.saved = unix_now();
             self.push.revoke(&core.store, &device.hash);
+            self.preview.close();
             true
         };
         if removed {
