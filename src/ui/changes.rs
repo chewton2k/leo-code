@@ -1765,59 +1765,51 @@ impl App {
         }
     }
 
-    /// The open views as one row of icons. The open one turns into its close button under the pointer.
     fn surface_bar(&mut self, ui: &mut Ui) {
-        const GAP: f32 = 2.0;
-        let surfaces = self.editor.opened.clone();
-        let cells = surfaces.len() + 1;
-        let width = ((ui.available_width() + GAP) / cells as f32 - GAP).clamp(24.0, 32.0);
-        let size = egui::vec2(width, 28.0);
-        let picked = egui::Id::new("panel-tab-picked");
+        let shown = egui::Id::new("panel-tab-shown");
         let mut close = None;
         egui::ScrollArea::horizontal().id_salt("panel-tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = GAP;
-                for surface in surfaces {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for &surface in &self.editor.opened {
                     let (name, glyph, hot) = surface.describe();
                     let selected = self.editor.tab == surface;
                     let attention = surface == RightTab::Code && self.editor.has_attention();
-                    let (rect, tab) = ui.allocate_exact_size(size, Sense::click());
-                    // The click that opens a view leaves the pointer on its icon; a second one must not close it.
-                    let fresh = ui.data(|d| d.get_temp::<RightTab>(picked)) == Some(surface);
-                    if fresh && !tab.hovered() {
-                        ui.data_mut(|d| d.remove::<RightTab>(picked));
+                    let (id, rect) = ui.allocate_space(egui::vec2(48.0, 28.0));
+                    let (body, cross) = rect.split_left_right_at_x(rect.right() - 22.0);
+                    let tab = ui.interact(body, id, Sense::click());
+                    let x = ui.interact(cross, id.with("close"), Sense::click());
+                    let row = tab.union(x.clone());
+                    tab.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
+                    x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {name}")));
+                    ui.painter().rect_filled(rect, 8, row_fill(ui, &row, selected));
+                    if tab.has_focus() || x.has_focus() {
+                        ui.painter().rect_stroke(if x.has_focus() { cross } else { body }, 6, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
                     }
-                    let closes = selected && !fresh && (tab.hovered() || tab.has_focus());
-                    let label = if closes { format!("Close {name}") } else { name.to_string() };
-                    tab.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &label));
-                    ui.painter().rect_filled(rect, 8, row_fill(ui, &tab, selected));
-                    if tab.has_focus() {
-                        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                    }
-                    let swap = ui.ctx().animate_bool_responsive(tab.id.with("closes"), closes);
                     let ink = if attention { p().danger } else if selected { p().text } else { p().muted };
-                    for (glyph, size, ink) in [(glyph, 15.0, ink.gamma_multiply(1.0 - swap)), (icon::X, 13.0, p().text.gamma_multiply(swap))] {
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(size), ink);
+                    ui.painter().text(body.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(15.0), ink);
+                    if selected || row.hovered() || tab.has_focus() || x.has_focus() || x.is_pointer_button_down_on() {
+                        ui.painter().text(cross.center(), egui::Align2::CENTER_CENTER, icon::X, crate::theme::icon_font(13.0), if x.hovered() { p().text } else { p().muted });
                     }
-                    self.hot.insert(hot, rect);
+                    self.hot.insert(hot, body);
                     if selected {
-                        self.hot.insert("tab-close", rect);
-                        if ui.data(|d| d.get_temp::<RightTab>(picked.with("shown"))) != Some(surface) {
-                            ui.data_mut(|d| d.insert_temp(picked.with("shown"), surface));
-                            tab.scroll_to_me(None);
+                        self.hot.insert("tab-close", cross);
+                        if ui.data(|d| d.get_temp::<RightTab>(shown)) != Some(surface) {
+                            ui.data_mut(|d| d.insert_temp(shown, surface));
+                            row.scroll_to_me(None);
                         }
                     }
-                    let tab = tab.on_hover_text(if attention { format!("{label}: a file has a save error or disk conflict") } else { label });
-                    if tab.middle_clicked() || tab.clicked() && closes {
+                    let tab = tab.on_hover_text(if attention { format!("{name}: a file has a save error or disk conflict") } else { name.to_owned() });
+                    let x = x.on_hover_text(format!("Close {name}"));
+                    if row.middle_clicked() || x.clicked() && !x.double_clicked() {
                         close = Some(surface);
                     } else if tab.clicked() {
-                        ui.data_mut(|d| d.insert_temp(picked, surface));
                         self.editor.tab = surface;
                         self.shells.grab = surface == RightTab::Terminal;
                     }
                 }
                 let new = self.editor.tab == RightTab::Launcher;
-                let (rect, add) = ui.allocate_exact_size(size, Sense::click());
+                let (rect, add) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::click());
                 add.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, new, "Open another view"));
                 ui.painter().rect_filled(rect, 8, row_fill(ui, &add, new));
                 if add.has_focus() {
@@ -1832,7 +1824,6 @@ impl App {
         });
         if let Some(surface) = close {
             self.close_surface(surface);
-            ui.data_mut(|d| d.insert_temp(picked, self.editor.tab));
         }
     }
 
@@ -3586,6 +3577,38 @@ END
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn selected_and_hovered_panel_tabs_always_show_close() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.editor.opened = RightTab::SURFACES.to_vec();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let frame = |app: &mut App, pos| {
+            let input = egui::RawInput { events: vec![egui::Event::PointerMoved(pos)], ..Default::default() };
+            let out = ctx.run_ui(input, |ui| app.surface_bar(ui));
+            out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == icon::X && t.fallback_color.a() > 0 => Some(t.pos),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        frame(&mut app, egui::pos2(10.0, 100.0));
+        for tab in RightTab::SURFACES {
+            let key = tab.describe().2;
+            let body = app.hot[key];
+            app.editor.tab = tab;
+            let crosses = frame(&mut app, egui::pos2(10.0, 100.0));
+            let cross = app.hot["tab-close"];
+            assert!(crosses.iter().any(|&p| cross.contains(p)), "selected {tab:?}");
+            app.editor.tab = RightTab::Launcher;
+            let crosses = frame(&mut app, body.center());
+            assert!(crosses.iter().any(|&p| cross.contains(p)), "hovered {tab:?}");
+            assert_eq!(app.hot[key], body);
+        }
     }
 
     #[test]
