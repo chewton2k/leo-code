@@ -178,6 +178,7 @@ impl App {
         self.history = history;
         self.show_settings = false;
         if self.show_agents {
+            self.clear_remote();
             self.core.set_focus(None);
             self.shown = None;
         }

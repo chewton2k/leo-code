@@ -74,12 +74,12 @@ fn vector(bytes: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_premultiplied([pixels.width() as usize, pixels.height() as usize], pixels.data()))
 }
 
-fn tile_color(name: &str) -> Color32 {
+pub(super) fn tile_color(name: &str) -> Color32 {
     let hash = name.bytes().fold(2_166_136_261_u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(16_777_619));
     TILES[hash as usize % TILES.len()]
 }
 
-fn letter(name: &str) -> String {
+pub(super) fn letter(name: &str) -> String {
     name.chars().find(|c| c.is_alphanumeric()).map_or_else(|| "?".into(), |c| c.to_uppercase().collect())
 }
 
