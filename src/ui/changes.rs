@@ -1788,9 +1788,8 @@ impl App {
                     }
                     let ink = if attention { p().danger } else if selected { p().text } else { p().muted };
                     ui.painter().text(body.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(15.0), ink);
-                    if selected || row.hovered() || tab.has_focus() || x.has_focus() || x.is_pointer_button_down_on() {
-                        ui.painter().text(cross.center(), egui::Align2::CENTER_CENTER, icon::X, crate::theme::icon_font(13.0), if x.hovered() { p().text } else { p().muted });
-                    }
+                    let cross_ink = if x.hovered() { p().text } else if selected || row.hovered() || x.has_focus() { p().muted } else { p().faint };
+                    ui.painter().text(cross.center(), egui::Align2::CENTER_CENTER, icon::X, crate::theme::icon_font(12.0), cross_ink);
                     self.hot.insert(hot, body);
                     if selected {
                         self.hot.insert("tab-close", cross);
@@ -3580,7 +3579,7 @@ END
     }
 
     #[test]
-    fn selected_and_hovered_panel_tabs_always_show_close() {
+    fn every_panel_tab_shows_close() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
@@ -3597,6 +3596,8 @@ END
             }).collect::<Vec<_>>()
         };
         frame(&mut app, egui::pos2(10.0, 100.0));
+        app.editor.tab = RightTab::Launcher;
+        assert_eq!(frame(&mut app, egui::pos2(10.0, 100.0)).len(), RightTab::SURFACES.len(), "idle tabs");
         for tab in RightTab::SURFACES {
             let key = tab.describe().2;
             let body = app.hot[key];
