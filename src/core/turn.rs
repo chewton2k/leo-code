@@ -305,7 +305,8 @@ impl Core {
             let codex_reset = st.codex_limits.as_ref().and_then(|l| l.resets_at);
             let listed = if codex_on { st.codex_models.clone() } else { vec![] };
             let agy_listed = if settings.agy.enabled { st.agy_models.clone() } else { vec![] };
-            let task_routing = settings.task_routing;
+            let task_routing = settings.task_routing || st.thread(thread).is_some_and(|t| t.auto);
+            let auto_next = st.thread(thread).and_then(|t| super::auto_next(st, t));
             let mut codex_spent = false;
             let busy_workers: Vec<String> = st.children(thread).filter(|c| c.busy()).map(|c| c.id.clone()).collect();
             let (children_busy, auto_continue) = (!busy_workers.is_empty(), settings.auto_continue);
@@ -480,7 +481,9 @@ impl Core {
                         start
                     } else {
                         let (text, images) = t.queue_take(0);
+                        let why = self.auto_apply(t, auto_next);
                         let start = self.start_request(t, text, images);
+                        super::set_why(t, why);
                         t.items.last_mut().unwrap().promoted_turn = Some(t.turn);
                         Some(start)
                     }
@@ -489,9 +492,9 @@ impl Core {
                 // tries each enabled fallback once (no ping-pong) when usage runs out or when
                 // auto_switch is enabled and a worker/thread hits a usage limit.
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why)
-                    if t.captain.as_ref().map_or(settings.auto_switch || (t.is_worker() && task_routing && t.routed_note.is_none()), |c| c.switch)
+                    if t.captain.as_ref().map_or(settings.auto_switch || (t.auto && settings.auto_move != AutoMove::Ask) || (t.is_worker() && task_routing && t.routed_note.is_none()), |c| c.switch)
                         && usage_spent(&why)
-                        && settings.fallback_providers(t.provider, &t.tried_providers).iter().any(|p| t.allows(*p)) =>
+                        && settings.fallback_providers(t.provider, &t.tried_providers).iter().any(|p| t.allows(*p) && !(t.auto && settings.auto_skip.contains(p))) =>
                 {
                     let from = t.provider;
                     if from == Provider::Codex {
@@ -500,7 +503,7 @@ impl Core {
                     if !t.tried_providers.contains(&from) {
                         t.tried_providers.push(from);
                     }
-                    let next = settings.fallback_providers(from, &t.tried_providers).into_iter().find(|p| t.allows(*p)).expect("checked above");
+                    let next = settings.fallback_providers(from, &t.tried_providers).into_iter().find(|p| t.allows(*p) && !(t.auto && settings.auto_skip.contains(p))).expect("checked above");
                     let tier = t.tier.as_deref().unwrap_or(crate::mcp::DEFAULT_TIER);
                     let listed = provider::Listed { codex_live: &live, codex: &listed, agy: &agy_listed };
                     let (model, effort) = provider::fallback_model(next, task_routing || t.is_worker(), tier, &settings, listed);

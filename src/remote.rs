@@ -1176,6 +1176,7 @@ fn validate_choice(state: &State, provider: Provider, model: Option<&str>, effor
     }
     let models = valid_models(state, provider);
     let chosen_model = match model {
+        Some(AUTO) => AUTO.to_string(),
         Some(m) if models.iter().any(|(id, _)| id == m) => m.to_string(),
         Some("default") if provider == Provider::Codex && models.is_empty() => "default".into(),
         Some(_) => return Err(400),
@@ -1208,6 +1209,7 @@ fn summary(state: &State, t: &Thread) -> Value {
         "effort": t.effort,
         "effortLabel": t.effort.as_deref().map(effort_label),
         "walled": t.walled,
+        "auto": t.auto,
         "archived": t.archived,
         "closed": state.place(t).is_some_and(|(_, closed)| closed),
         "status": t.status,
@@ -1634,6 +1636,7 @@ fn item(provider: Provider, i: &Item) -> Value {
         "text": text,
         "detail": detail,
         "diff": truncate(&i.diff, DETAIL_CAP),
+        "dispatch": i.dispatch,
         "attachments": i.attachments.len(),
         "failed": i.kind == Kind::Tool && tool_failed(provider, i),
         "thread": child,
@@ -3050,6 +3053,12 @@ fn add_project(core: &Core, home: &Path, body: &Value, peer: IpAddr) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phone_may_choose_auto() {
+        let (model, _) = validate_choice(&State::default(), Provider::Claude, Some(AUTO), None, true).unwrap();
+        assert_eq!(model, AUTO);
+    }
     use crate::core::tests::{TestDir, thread};
     use std::sync::atomic::AtomicBool;
 

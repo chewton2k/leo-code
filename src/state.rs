@@ -70,6 +70,9 @@ const EARLIER_CLAUDE_MODELS: &[(&str, &str)] = &[("claude-opus-5-5", "Opus 5.5")
 
 /// Display name for a model id: Claude from the table, Codex from its app-server's model list.
 pub fn model_label(st: &State, id: &str) -> String {
+    if id == AUTO {
+        return "Auto".into();
+    }
     let alias = match id {
         "opus" => "claude-opus-5-6",
         "sonnet" => "claude-sonnet-5-6",
@@ -159,6 +162,29 @@ pub struct Item {
     /// A short diff for an edit tool row, drawn instead of its raw input.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub diff: String,
+    /// Which model Auto sent this message to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<Dispatch>,
+}
+
+/// The model id that means "Leo picks": new threads and the picker take it in place of a real one.
+pub const AUTO: &str = "auto";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Dispatch {
+    pub provider: Provider,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+}
+
+/// When Auto leaves a provider that is running out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum AutoMove {
+    #[default]
+    Early,
+    AtLimit,
+    Ask,
 }
 
 /// Title of an `Approval` item that is an agent's question; its `detail` is the questions as JSON until answered.
@@ -225,6 +251,7 @@ impl Item {
             promoted_turn: None,
             snapshot: None,
             diff: String::new(),
+            dispatch: None,
         }
     }
 }
@@ -511,6 +538,9 @@ pub struct Thread {
     pub model: String,
     #[serde(default)]
     pub effort: Option<String>,
+    /// The person chose Auto: `provider` and `model` are what it is using now.
+    #[serde(default)]
+    pub auto: bool,
     /// Working directory override (an isolated worker's git worktree); the project path when unset.
     #[serde(default)]
     pub cwd: Option<String>,
@@ -830,6 +860,7 @@ impl Thread {
             provider: self.provider,
             model: self.model.clone(),
             effort: self.effort.clone(),
+            auto: self.auto,
             cwd: self.cwd.clone(),
             worktree_pending: self.worktree_pending,
             worktree_base: self.worktree_base.clone(),
@@ -1094,6 +1125,9 @@ pub struct Settings {
     /// Automatically move to the next enabled provider in `provider_order` when a limit or send error hits.
     pub auto_switch: bool,
     pub overload_backup: bool,
+    /// Enabled providers Auto never picks.
+    pub auto_skip: Vec<Provider>,
+    pub auto_move: AutoMove,
     /// Lead Claude threads ask for the 1-hour prompt cache instead of 5 minutes.
     pub lead_cache_1h: bool,
     pub agent_context: bool,
@@ -1202,6 +1236,8 @@ impl Default for Settings {
             provider_order: Provider::ALL.to_vec(),
             auto_switch: false,
             overload_backup: false,
+            auto_skip: vec![],
+            auto_move: AutoMove::Early,
             lead_cache_1h: true,
             agent_context: true,
             computer_use: false,
@@ -1247,7 +1283,15 @@ impl Settings {
             .filter(|&p| p != current && !skip.contains(&p) && self.prefs(p).enabled)
             .collect()
     }
+    /// Enabled providers Auto may pick, in the person's order.
+    pub fn auto_providers(&self) -> Vec<Provider> {
+        self.normalized_order().into_iter().filter(|&p| self.prefs(p).enabled && !self.auto_skip.contains(&p)).collect()
+    }
+
     pub fn model_provider(&self) -> Provider {
+        if self.model == AUTO {
+            return self.auto_providers().first().copied().unwrap_or(Provider::Claude);
+        }
         if self.model.starts_with("claude") {
             Provider::Claude
         } else if self.model.starts_with("gemini") || self.model.starts_with("agy") {
@@ -1770,7 +1814,7 @@ mod tests {
         t.items = (0..n).map(|i| Item {
             id: i.to_string(), kind: if i % 2 == 0 { Kind::User } else { Kind::Assistant },
             text: format!("Reply {i}.\n\n- one `x_{i}`\n- two\n\n```rust\nfn f{i}() {{}}\n```"), detail: "d".repeat(200), done: true,
-            attachments: vec![], approval_generation: None, promoted_turn: None, snapshot: None, diff: String::new(),
+            attachments: vec![], approval_generation: None, promoted_turn: None, snapshot: None, dispatch: None, diff: String::new(),
         }).collect();
         t
     }
@@ -1823,6 +1867,7 @@ mod tests {
             provider: Provider::Codex,
             model: "default".into(),
             effort: None,
+            auto: false,
             cwd: None,
             worktree_pending: false,
             worktree_base: None,
@@ -1946,6 +1991,7 @@ mod tests {
                 provider: Provider::Codex,
                 model: "default".into(),
                 effort: None,
+                auto: false,
                 cwd: None,
                 worktree_pending: false,
                 worktree_base: None,

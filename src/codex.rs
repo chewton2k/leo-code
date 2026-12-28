@@ -2239,6 +2239,7 @@ mod tests {
             provider: Provider::Codex,
             model: "default".into(),
             effort: None,
+            auto: false,
             cwd: None,
             worktree_pending: false,
             worktree_base: None,

@@ -121,7 +121,7 @@ fn groups(state: &State, facts: &Facts) -> Value {
             "field": "model",
             "label": "Default model",
             "note": "Where new threads start",
-            "text": format!("{model} · {effort}"),
+            "text": if settings.model == AUTO { model.clone() } else { format!("{model} · {effort}") },
             "value": {"provider": settings.model_provider().name(), "model": settings.model, "effort": settings.effort},
         }),
         json!({"action": "favorites", "label": "Favorites", "value": format!("{} starred", settings.favorite_models.len())}),
