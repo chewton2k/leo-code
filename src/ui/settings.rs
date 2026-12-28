@@ -12,14 +12,14 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky bamboo temple none strength subtle bright accent color blue green violet amber rose compact sidebar rows comfortable tools activity folded open code terminal text size plan usage clock time 12 24 hour reduce motion zoom scale transcript font size chat width reading"),
     (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone remove project model effort approvals permissions worktree local branch prefix override"),
-    (icon::DEVICE_MOBILE, "Phone", "tab-phone", "tailscale remote access phone pairing link token connect built-in sign in"),
+    (icon::DEVICES, "Environments", "tab-environments", "tailscale remote access phone tablet device pair pairing link connect built-in sign in remove level look send approve"),
     (icon::CALENDAR_BLANK, "Scheduled tasks", "tab-schedules", "schedules recurring automation cron repeat daily weekly hourly interval once later missed"),
 ];
 
-const SETTINGS_NAV: [(&str, &[usize]); 4] = [("", &[0, 5]), ("Agents", &[1, 2, SCHEDULES_TAB]), ("Code", &[6]), ("Leo Code", &[3, 7, 4])];
+const SETTINGS_NAV: [(&str, &[usize]); 5] = [("", &[0, 5]), ("Agents", &[1, 2, SCHEDULES_TAB]), ("Connections", &[ENVIRONMENTS_TAB]), ("Code", &[6]), ("Leo Code", &[3, 4])];
 
 const AGENTS_TAB: usize = 2;
-const PHONE_TAB: usize = 7;
+const ENVIRONMENTS_TAB: usize = 7;
 pub(super) const SHORTCUTS_TAB: usize = 3;
 const PROJECTS_TAB: usize = 6;
 const SCHEDULES_TAB: usize = 8;
@@ -29,7 +29,7 @@ const SETUP_DRAFT: &str = "settings-project-setup";
 const RESET_CONFIRM: &str = "settings-project-reset";
 const SAVED_AT: &str = "settings-project-saved";
 
-fn quiet(ui: &mut Ui, text: &str, color: Color32) {
+pub(super) fn quiet(ui: &mut Ui, text: &str, color: Color32) {
     ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
 }
 
@@ -766,91 +766,6 @@ impl App {
         }
     }
 
-    fn phone_page(&mut self, ui: &mut Ui) {
-        use crate::remote::Reach;
-        let saved = self.core.lock().settings.clone();
-        let mut next = saved.clone();
-        let reach = self.core.remote.get().map(|r| r.reach());
-        let https = self.core.remote.get().and_then(|r| r.https_host());
-        let paired = self.core.remote.get().is_some_and(|r| r.paired());
-        let seen = self.core.remote.get().and_then(|r| r.seen_ago());
-        let status = match (&reach, https.as_deref()) {
-            (None, _) => "Phone access is not running. Restart Leo Code.".to_string(),
-            (Some(Reach::Off), _) => "Off".into(),
-            (Some(Reach::Starting(why)), _) => why.clone(),
-            (Some(Reach::SignIn(_)), _) => "Sign in to add this Mac to your tailnet.".into(),
-            (Some(Reach::Listening(addr)), Some(host)) if !paired => format!("Listening on https://{host} ({addr}). No phone paired yet."),
-            (Some(Reach::Listening(addr)), Some(host)) => format!("Listening on https://{host} ({addr}). {}", connected(seen)),
-            (Some(Reach::Listening(addr)), None) if !paired => format!("Listening on {addr}. No phone paired yet."),
-            (Some(Reach::Listening(addr)), None) => format!("Listening on {addr}. {}", connected(seen)),
-            (Some(Reach::Failed(why)), _) => why.clone(),
-        };
-        let ready = matches!(reach, Some(Reach::Listening(_)));
-        let sign_in = match &reach {
-            Some(Reach::SignIn(url)) => Some(url.clone()),
-            _ => None,
-        };
-        let mut pair = None;
-        section(ui, "Phone access", |ui| {
-            setting(ui, true, |ui| label_with_note(ui, "Let your phone connect over Tailscale", "Leo has Tailscale built in; only your phone needs the Tailscale app. Anyone on your tailnet with the pairing link can read your chats, send messages and approve commands"), |ui| {
-                switch(ui, "Let your phone connect over Tailscale", &mut next.remote);
-            });
-            setting(ui, false, |ui| label_with_note(ui, "Status", &status), |ui| {
-                let button = ui.add_enabled(ready, egui::Button::new("Pair a phone")).on_hover_text("Signs out every phone paired so far");
-                self.hot.insert("phone-copy", button.rect);
-                if button.clicked() {
-                    pair = Some(false);
-                }
-                if https.is_some() && ui.add_enabled(ready, egui::Button::new("Pair without HTTPS")).on_hover_text("Plain http:// link, for when the https:// one will not open. No notifications with the page closed. Signs out every phone paired so far").clicked() {
-                    pair = Some(true);
-                }
-                if let Some(url) = &sign_in
-                    && ui.button("Sign in to Tailscale").clicked()
-                {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                }
-            });
-        });
-        if seen.is_some() || !ready {
-            self.pairing = None;
-        }
-        if let Some(code) = &self.pairing {
-            let mut hide = false;
-            section(ui, "Scan with your phone's camera", |ui| {
-                ui.add_space(14.0);
-                qr(ui, code);
-                ui.add_space(12.0);
-                ui.add(egui::Label::new(RichText::new("Open the link it shows in your browser. The link is also copied. Anyone who scans this code can control your agents.").size(12.0).color(p().faint)).wrap());
-                ui.add_space(8.0);
-                hide = ui.button("Hide code").clicked();
-                ui.add_space(14.0);
-            });
-            if hide {
-                self.pairing = None;
-            }
-        }
-        if paired && ready {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-        }
-        if saved.autonomous {
-            ui.add_space(8.0);
-            ui.add(egui::Label::new(RichText::new("Command approvals are set to Run freely, so agents rarely stop to ask. To approve from your phone, choose Ask first under Agents.").size(12.0).color(p().faint)).wrap());
-        }
-        if let Some(plain) = pair && let Some(remote) = self.core.remote.get() {
-            match remote.new_link(&self.core, plain) {
-                Ok(link) => {
-                    self.pairing = qrcode::QrCode::new(&link).ok();
-                    ui.ctx().copy_text(link);
-                    self.toast_as(Tone::Good, "Pairing link copied");
-                }
-                Err(why) => self.toast_as(Tone::Bad, format!("Could not make a link: {why}")),
-            }
-        }
-        if next != saved {
-            self.core.save_settings(next);
-        }
-    }
-
     fn notification_settings(&mut self, ui: &mut Ui, next: &mut crate::state::Settings) {
         let mut test = false;
         section(ui, "Notifications", |ui| {
@@ -1572,7 +1487,7 @@ impl App {
             ctx.data_mut(|d| d.remove::<String>(egui::Id::new(RESET_CONFIRM)));
             if shown == 0.0 {
                 self.settings_search.clear();
-                self.pairing = None;
+                self.leave_environments();
                 return;
             }
         }
@@ -1607,8 +1522,8 @@ impl App {
         if close || modal.should_close() && !dismissed_a_menu {
             self.show_settings = false;
         }
-        if self.settings_tab != PHONE_TAB {
-            self.pairing = None;
+        if self.settings_tab != ENVIRONMENTS_TAB {
+            self.leave_environments();
         }
         if self.settings_tab != AGENTS_TAB {
             self.settle_profile_name(ctx);
@@ -1621,6 +1536,8 @@ impl App {
             ctx.request_repaint();
         } else if self.settings_tab == SCHEDULES_TAB {
             self.schedule_windows(ctx);
+        } else if self.settings_tab == ENVIRONMENTS_TAB {
+            self.environment_windows(ctx);
         }
     }
 
@@ -2242,7 +2159,7 @@ impl App {
                         3 => self.shortcuts_page(ui),
                         5 => self.appearance_page(ui),
                         6 => self.projects_page(ui),
-                        7 => self.phone_page(ui),
+                        ENVIRONMENTS_TAB => self.environments_page(ui),
                         _ => {
                 section(ui, "About", |ui| {
                     let result = match self.updates.as_ref().map(|watch| &watch.state) {
@@ -2307,29 +2224,6 @@ impl App {
                     ui.add_space(24.0);
                 });
             });
-        }
-    }
-}
-
-fn connected(seen: Option<std::time::Duration>) -> String {
-    match seen.map(|ago| ago.as_secs()) {
-        None => "No phone has connected since Leo started.".into(),
-        Some(0..15) => "A phone is connected.".into(),
-        Some(seconds @ 15..60) => format!("A phone connected {seconds} s ago."),
-        Some(seconds) => format!("A phone connected {} min ago.", seconds / 60),
-    }
-}
-
-fn qr(ui: &mut Ui, code: &qrcode::QrCode) {
-    const MODULE: f32 = 4.0;
-    const QUIET: usize = 4;
-    let width = code.width();
-    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat((width + 2 * QUIET) as f32 * MODULE), Sense::hover());
-    ui.painter().rect_filled(rect, 8.0, crate::theme::QR_LIGHT);
-    for (i, module) in code.to_colors().into_iter().enumerate() {
-        if module == qrcode::Color::Dark {
-            let at = rect.min + egui::vec2((i % width + QUIET) as f32, (i / width + QUIET) as f32) * MODULE;
-            ui.painter().rect_filled(egui::Rect::from_min_size(at, egui::Vec2::splat(MODULE)), 0.0, crate::theme::QR_DARK);
         }
     }
 }
@@ -2400,7 +2294,7 @@ mod tests {
         let found = |query| (0..SETTINGS_TABS.len()).filter(|&i| tab_matches(i, query)).collect::<Vec<_>>();
         assert_eq!(found(" Theme "), [5]);
         assert_eq!(found("codex"), [1]);
-        assert_eq!(found("tailscale"), [7]);
+        assert_eq!(found("tailscale"), [ENVIRONMENTS_TAB]);
         assert_eq!(found("").len(), SETTINGS_TABS.len());
         assert!(found("zzz").is_empty());
     }

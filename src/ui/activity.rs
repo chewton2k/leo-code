@@ -263,19 +263,16 @@ impl App {
     }
 
     fn plan_use(&mut self, ui: &mut Ui, current: Option<Provider>) {
-        let provider = self.usage_provider.or(current).filter(|p| *p != Provider::Agy).unwrap_or(Provider::Claude);
+        let provider = self.usage_provider.or(current).unwrap_or(Provider::Claude);
         let mut picked = provider;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("What used your plan").size(12.0).color(p().muted));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let options = [(Provider::Claude, "Claude"), (Provider::Codex, "Codex")];
-                let switch = ui.scope(|ui| segmented(ui, &mut picked, &options, Some("Whose weekly plan to show")));
-                self.hot.insert("usage-codex", switch.response.rect.with_min_x(switch.response.rect.center().x));
-                if switch.inner {
-                    self.usage_provider = Some(picked);
-                }
-            });
-        });
+        ui.label(RichText::new("What used your plan").size(12.0).color(p().muted));
+        ui.add_space(6.0);
+        let options = [(Provider::Claude, "Claude"), (Provider::Codex, "Codex"), (Provider::Agy, "Antigravity")];
+        let switch = ui.scope(|ui| segmented(ui, &mut picked, &options, None));
+        self.hot.insert("usage-codex", switch.response.rect);
+        if switch.inner {
+            self.usage_provider = Some(picked);
+        }
         ui.add_space(8.0);
         let now = crate::core::unix_now();
         let (week, scheduled) = {

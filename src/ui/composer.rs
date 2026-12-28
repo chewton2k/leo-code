@@ -109,6 +109,139 @@ pub(super) fn remove_cite(draft: &mut String, pastes: &mut HashMap<String, Strin
     pastes.remove(chip);
 }
 
+fn chip_ranges(text: &str, pastes: &HashMap<String, String>) -> Vec<(usize, usize, usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut byte = 0;
+    let mut ch = 0;
+    while byte < text.len() {
+        if let Some((len, _)) = chip_at(text, byte, pastes) {
+            let chip = &text[byte..byte + len];
+            let end_ch = ch + chip.chars().count();
+            out.push((byte, byte + len, ch, end_ch, chip.to_owned()));
+            byte += len;
+            ch = end_ch;
+        } else {
+            let c = text[byte..].chars().next().unwrap();
+            byte += c.len_utf8();
+            ch += 1;
+        }
+    }
+    out
+}
+
+fn byte_at_char(text: &str, target: usize) -> usize {
+    text.char_indices().nth(target).map_or(text.len(), |(b, _)| b)
+}
+
+fn extend_newlines(draft: &str, end: usize) -> usize {
+    end + draft[end..].bytes().take(2).take_while(|&b| b == b'\n').count()
+}
+
+fn chip_delete_edit(
+    draft: &str,
+    pastes: &HashMap<String, String>,
+    sel_lo: usize,
+    sel_hi: usize,
+    key: Key,
+) -> Option<(usize, usize, Vec<String>)> {
+    let chips = chip_ranges(draft, pastes);
+    if chips.is_empty() {
+        return None;
+    }
+    if sel_lo != sel_hi {
+        let hit: Vec<_> = chips.iter().filter(|&&(_, _, cs, ce, _)| sel_lo < ce && sel_hi > cs).collect();
+        if hit.is_empty() {
+            return None;
+        }
+        let lo = byte_at_char(draft, sel_lo).min(hit.first().unwrap().0);
+        let mut hi = byte_at_char(draft, sel_hi).max(hit.last().unwrap().1);
+        let keys = hit.into_iter().map(|c| c.4.clone()).collect();
+        if hi == draft.len() || draft[hi..].starts_with('\n') {
+            hi = extend_newlines(draft, hi);
+        }
+        return Some((lo, hi, keys));
+    }
+    let c = sel_lo;
+    let target = match key {
+        Key::Backspace => {
+            let c_byte = byte_at_char(draft, c);
+            chips.iter().rev().find(|&&(_, be, cs, ce, _)| {
+                (cs < c && c <= ce)
+                    || (c > ce && c_byte > be && draft[be..c_byte].len() <= 2 && draft[be..c_byte].bytes().all(|b| b == b'\n'))
+            })
+        }
+        Key::Delete => chips.iter().find(|&&(_, _, cs, ce, _)| cs <= c && c < ce),
+        _ => None,
+    }?;
+    let hi = match key {
+        Key::Backspace if c > target.3 => byte_at_char(draft, c),
+        _ => extend_newlines(draft, target.1),
+    };
+    Some((target.0, hi, vec![target.4.clone()]))
+}
+
+pub(super) fn handle_chip_keys(
+    ui: &Ui,
+    edit_id: egui::Id,
+    draft: &mut String,
+    pastes: &mut HashMap<String, String>,
+    composing: bool,
+) -> bool {
+    if composing || pastes.is_empty() || !ui.memory(|m| m.has_focus(edit_id)) {
+        return false;
+    }
+    let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) else {
+        return false;
+    };
+    let Some(range) = state.cursor.char_range() else {
+        return false;
+    };
+    let mut changed = false;
+    let (mut sel_lo, mut sel_hi): (usize, usize) = {
+        let (a, b): (usize, usize) = (range.primary.index.into(), range.secondary.index.into());
+        (a.min(b), a.max(b))
+    };
+    ui.input_mut(|input| {
+        let mut out = Vec::with_capacity(input.events.len());
+        let mut stop = false;
+        for event in input.events.drain(..) {
+            if stop {
+                out.push(event);
+                continue;
+            }
+            let key = match &event {
+                egui::Event::Key { key: k @ (Key::Backspace | Key::Delete), pressed: true, modifiers, .. } if modifiers.is_none() => Some(*k),
+                _ => None,
+            };
+            let Some(key) = key else {
+                out.push(event);
+                continue;
+            };
+            let Some((del_lo, del_hi, removed_keys)) = chip_delete_edit(draft, pastes, sel_lo, sel_hi, key) else {
+                out.push(event);
+                stop = true;
+                continue;
+            };
+            let new_cursor = draft[..del_lo].chars().count();
+            draft.replace_range(del_lo..del_hi, "");
+            for key in removed_keys {
+                if cited(draft, pastes, &key).is_none() {
+                    pastes.remove(&key);
+                }
+            }
+            sel_lo = new_cursor;
+            sel_hi = new_cursor;
+            changed = true;
+        }
+        input.events = out;
+    });
+    if changed {
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(sel_lo))));
+        state.store(ui.ctx(), edit_id);
+    }
+    changed
+}
+
 fn chip_at<'a>(text: &str, at: usize, pastes: &'a HashMap<String, String>) -> Option<(usize, &'a str)> {
     let rest = &text[at..];
     if rest.starts_with(icon::QUOTES) {
@@ -949,6 +1082,7 @@ impl App {
                         }
                     });
                 }
+                handle_chip_keys(ui, edit_id, &mut self.draft, &mut self.pastes, composing);
                 let pastes = &self.pastes;
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
                     let mut job = draft_layout(buf.as_str(), pastes, &names, false, p().text, width);
@@ -989,7 +1123,7 @@ impl App {
                     ui.memory_mut(|m| m.set_focus_lock_filter(edit_id, keep_tab));
                 }
                 if plain_enter_sends {
-                    if busy && enter_sends && steer_mid_turn && !self.draft.trim_start().starts_with('/') {
+                    if busy && enter_sends && steer_mid_turn && !self.draft.trim_start().starts_with('/') && t.is_some_and(|t| t.provider.supports_steer()) {
                         self.steer();
                     } else {
                         self.send();
@@ -1169,7 +1303,8 @@ impl App {
             let stop = icon_button(ui, icon::STOP, label, false, !stopping).on_hover_text("Stop").on_disabled_hover_text(label);
             self.stop_prompt(t, &stop, !stopping && stop_shortcut);
             let command = is_leo_command(&self.draft);
-            let steer_first = steer_mid_turn && !has_images && !command;
+            let can_steer = !has_images && !command && t.provider.supports_steer();
+            let steer_first = steer_mid_turn && can_steer;
             if steer_first {
                 let now = icon_button(ui, icon::LIGHTNING, "Send now", true, has_draft)
                     .on_hover_text("Send now: delivered after the agent's current step")
@@ -1188,7 +1323,7 @@ impl App {
                 if queue.clicked() {
                     self.send();
                 }
-                if has_draft && !has_images && !command && icon_button(ui, icon::LIGHTNING, "Send now", false, true).on_hover_text("Send now: delivered after the agent's current step").clicked() {
+                if has_draft && can_steer && icon_button(ui, icon::LIGHTNING, "Send now", false, true).on_hover_text("Send now: delivered after the agent's current step").clicked() {
                     self.steer();
                 }
                 hint = Some(if command { (send_key, "to run") } else { ("↵", "to queue") });
@@ -1537,15 +1672,7 @@ impl App {
             for (index, text) in t.queue.iter().enumerate() {
                 ui.push_id((t.turn, index), |ui| {
                     let images = t.queue_images.get(index).map_or(&[][..], Vec::as_slice);
-                    let blocked = if !images.is_empty() {
-                        Some("Messages with images wait for the next turn")
-                    } else if t.busy() && text.starts_with('/') {
-                        Some("Commands wait for their own turn")
-                    } else if t.status == Status::Stopping || t.worktree_pending {
-                        Some("The turn can't take a message right now")
-                    } else {
-                        None
-                    };
+                    let blocked = self.core.queued_send_blocked(t, text, images);
                     ui.with_layout(Layout::top_down(Align::Max), |ui| {
                         let width = (ui.available_width() - 24.0).min(460.0);
                         let bubble = Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -1586,8 +1713,10 @@ impl App {
                                 self.focus_composer = true;
                             }
                             let send = egui::Button::new((ico(icon::ARROW_UP).color(p().muted), RichText::new("Send now").color(p().muted)));
-                            if button(ui, send, "Send now", blocked) {
-                                self.core.send_queued_now(&t.id, index, text);
+                            if button(ui, send, "Send now", blocked)
+                                && let Err(Some(why)) = self.core.send_queued_now(&t.id, index, text)
+                            {
+                                self.toast_as(Tone::Warn, why);
                             }
                             if index > 0 && button(ui, glyph(icon::ARROW_LINE_UP), "Move up", None) {
                                 self.core.queue_up(&t.id, index, text, images);
@@ -2045,5 +2174,91 @@ mod tests {
         d.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "zzpr".into(), active_range_chars: None })]);
         d.key(Key::Tab);
         assert!(!d.app.draft.contains('/'), "{}", d.app.draft);
+    }
+
+    #[test]
+    fn backspace_and_delete_remove_a_citation_as_one_block() {
+        let mut d = Draft::new(&[]);
+        let first = insert_cite(&mut d.app.draft, &mut d.app.pastes, "first quoted line").unwrap();
+        let second = insert_cite(&mut d.app.draft, &mut d.app.pastes, "second quoted line").unwrap();
+        d.write(&d.app.draft.clone(), d.app.draft.chars().count());
+
+        d.key(Key::Backspace);
+        assert_eq!(d.app.draft, format!("{first}\n\n"));
+        assert!(!d.app.pastes.contains_key(&second));
+        assert!(d.app.pastes.contains_key(&first));
+
+        d.key(Key::Backspace);
+        assert_eq!(d.app.draft, "");
+        assert!(d.app.pastes.is_empty());
+
+        let first = insert_cite(&mut d.app.draft, &mut d.app.pastes, "first quote").unwrap();
+        let second = insert_cite(&mut d.app.draft, &mut d.app.pastes, "second quote").unwrap();
+        let text = format!("{first}\n\n{second}\n\nhello");
+        let before_hello = text.chars().count() - 5;
+        d.write(&text, before_hello);
+        d.key(Key::Backspace);
+        assert_eq!(d.app.draft, format!("{first}\n\nhello"));
+        assert_eq!(d.cursor(), d.app.draft.chars().count() - 5);
+
+        d.key(Key::Backspace);
+        assert_eq!(d.app.draft, "hello");
+        assert_eq!(d.cursor(), 0);
+        assert!(d.app.pastes.is_empty());
+
+        let chip = insert_cite(&mut d.app.draft, &mut d.app.pastes, "kept quote").unwrap();
+        let text = format!("{chip}\n\nhello");
+        d.write(&text, text.chars().count());
+        d.key(Key::Backspace);
+        assert_eq!(d.app.draft, format!("{chip}\n\nhell"));
+        assert!(d.app.pastes.contains_key(&chip));
+
+        let chip_end = chip.chars().count();
+        d.write(&text, chip_end + 2);
+        d.key(Key::Delete);
+        assert_eq!(d.app.draft, format!("{chip}\n\nello"));
+        assert!(d.app.pastes.contains_key(&chip));
+
+        d.write(&text, 0);
+        d.key(Key::Delete);
+        assert_eq!(d.app.draft, "hello");
+        assert_eq!(d.cursor(), 0);
+        assert!(d.app.pastes.is_empty());
+
+        let chip = insert_cite(&mut d.app.draft, &mut d.app.pastes, "middle quote").unwrap();
+        let text = format!("{chip}\n\nhello");
+        d.write(&text, 3);
+        d.key(Key::Backspace);
+        assert_eq!(d.app.draft, "hello");
+        assert!(d.app.pastes.is_empty());
+
+        let chip = insert_cite(&mut d.app.draft, &mut d.app.pastes, "selected quote").unwrap();
+        let text = format!("{chip}\n\nhello");
+        d.write(&text, 0);
+        let id = d.edit_id();
+        let mut state = egui::TextEdit::load_state(&d.ctx, id).unwrap();
+        let len = text.chars().count();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(len - 5), egui::text::CCursor::new(len - 3))));
+        state.store(&d.ctx, id);
+        d.key(Key::Backspace);
+        assert_eq!(d.app.draft, format!("{chip}\n\nllo"));
+        assert!(d.app.pastes.contains_key(&chip));
+
+        let id = d.edit_id();
+        let mut state = egui::TextEdit::load_state(&d.ctx, id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(2), egui::text::CCursor::new(5))));
+        state.store(&d.ctx, id);
+        d.key(Key::Backspace);
+        assert_eq!(d.app.draft, "llo");
+        assert!(d.app.pastes.is_empty());
+
+        let big = "line\n".repeat(50);
+        let paste = paste_chip(&big, &d.app.pastes);
+        d.app.pastes.insert(paste.clone(), big);
+        let text = format!("{paste}\n\nask");
+        d.write(&text, paste.chars().count() + 2);
+        d.key(Key::Backspace);
+        assert_eq!(d.app.draft, "ask");
+        assert!(d.app.pastes.is_empty());
     }
 }

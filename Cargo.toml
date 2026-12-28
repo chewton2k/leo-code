@@ -1,6 +1,6 @@
 [package]
 name = "leo-code"
-version = "0.1.79"
+version = "0.1.83"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -33,3 +33,9 @@ block2 = "0.5.1"
 lto = "thin"
 codegen-units = 4
 strip = true
+
+[profile.dev.package]
+epaint = { opt-level = 2 }
+harfrust = { opt-level = 2 }
+read-fonts = { opt-level = 2 }
+skrifa = { opt-level = 2 }

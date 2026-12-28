@@ -828,9 +828,6 @@ impl App {
                 };
                 ui.set_width(300.0);
                 ui.spacing_mut().item_spacing.y = 9.0;
-                if limits.is_empty() {
-                    ui.label(tag("No usage limits reported yet"));
-                }
                 plan_rows(ui, limits);
                 ui.separator();
                 let (bar, _) = usage_row(ui, "Context", &format!("{} / {}", compact(t.context_tokens), compact(t.effective_context_window())));
@@ -919,6 +916,10 @@ impl App {
             // A wide row can overflow its own layout but cannot widen the next row.
             let rect = ui.available_rect_before_wrap();
             let mut row = ui.new_child(egui::UiBuilder::new().id_salt(&item.id).max_rect(rect));
+            let hidden = !follows && top + estimate <= view.top();
+            if hidden {
+                row.set_invisible();
+            }
             let transcript = &mut *ui;
             let ui = &mut row;
             match &item.kind {
@@ -984,7 +985,7 @@ impl App {
                     if own {
                         ui.data_mut(|d| d.insert_temp(row_id, row.response.rect));
                     }
-                    if !self.in_side_chat {
+                    if !self.in_side_chat && !hidden {
                         msg_rects.push(row.response.rect);
                     }
                     let mut fork = false;
@@ -1027,7 +1028,7 @@ impl App {
                         }
                     });
                     ui.data_mut(|d| d.insert_temp(rect_id, message.response.rect));
-                    if !self.in_side_chat {
+                    if !self.in_side_chat && !hidden {
                         msg_rects.push(message.response.rect);
                     }
                     let (mut quote, mut fork) = (false, false);
@@ -1138,11 +1139,10 @@ impl App {
             let height = used.bottom() + spacing - top;
             // A row nobody can see keeps its old space for one frame, so its new height and the scroll that
             // makes up for it take effect together.
-            let hidden = !follows && top + height.max(estimate) <= view.top();
             let bottom = if hidden { top + estimate - spacing } else { used.bottom() };
             ui.advance_cursor_after_rect(egui::Rect::from_x_y_ranges(rect.x_range(), used.top()..=bottom));
             landed |= target && (top - view.top()).abs() <= 2.0;
-            if let Some((_, at)) = flash.as_ref().filter(|(id, _)| run.iter().any(|i| &i.id == id)) {
+            if !hidden && let Some((_, at)) = flash.as_ref().filter(|(id, _)| run.iter().any(|i| &i.id == id)) {
                 let fade = ((now - at) / FIND_FLASH) as f32;
                 if fade < 1.0 {
                     let rect = egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), top - 4.0), egui::pos2(ui.max_rect().right(), top + height + 4.0));
@@ -2043,7 +2043,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         let text = if lang == super::syntax::Lang::Plain || code.len() > HIGHLIGHT_CAP {
                             egui::WidgetText::from(RichText::new(code).font(font).color(p().text))
                         } else {
-                            super::syntax::highlight_job(code, lang, font, ui.available_width(), &[], 0).into()
+                            super::syntax::cached_job(ui.ctx(), code, lang, font, &[], 0).into()
                         };
                         ui.add(egui::Label::new(text).selectable(true).wrap());
                         let area = egui::Rect::from_min_size(start, egui::vec2(available, ui.min_rect().height()));
@@ -2280,19 +2280,17 @@ pub(super) fn usage_row(ui: &mut Ui, name: &str, value: &str) -> (egui::Rect, eg
     (bar, response)
 }
 
-pub(super) fn plan_rows(ui: &mut Ui, limits: Vec<(String, f64, Option<i64>)>) {
+pub(super) fn plan_rows(ui: &mut Ui, limits: Vec<(String, Option<f64>, Option<i64>)>) {
     let now = crate::core::unix_now();
     for (window, remaining, reset) in limits {
-        let name = match window.as_str() {
-            "5h" => "Session",
-            "7d" => "Weekly",
-            other => other,
-        };
-        let (bar, response) = usage_row(ui, name, &format!("{remaining:.0}% left"));
-        plan_bar(ui, bar, remaining);
-        if let Some(even) = even_pace_left(&window, reset, now) {
-            let x = bar.left() + bar.width() * (even / 100.0) as f32;
-            ui.painter().vline(x, bar.center().y - 5.0..=bar.center().y + 5.0, Stroke::new(1.0, p().text));
+        let value = remaining.map_or_else(|| "Unknown".to_string(), |n| format!("{n:.0}% left"));
+        let (bar, response) = usage_row(ui, plan_label(&window), &value);
+        if let Some(remaining) = remaining {
+            plan_bar(ui, bar, remaining);
+            if let Some(even) = even_pace_left(&window, reset, now) {
+                let x = bar.left() + bar.width() * (even / 100.0) as f32;
+                ui.painter().vline(x, bar.center().y - 5.0..=bar.center().y + 5.0, Stroke::new(1.0, p().text));
+            }
         }
         if let Some(at) = reset {
             response.on_hover_text(format!("Resets {}. The mark is where an even pace would be.", clock(at)));
@@ -2745,6 +2743,88 @@ mod tests {
             }
             samples.sort_unstable();
             eprintln!("{count} messages of {} bytes: median {} us p95 {} us", reply.len(), samples[24], samples[47]);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_mixed_scroll() {
+        for live in [false, true] {
+            let dir = crate::core::tests::TestDir::new();
+            let store = crate::store::Store::open(dir.0.clone());
+            let lock = store.lock().unwrap();
+            let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+            let project = app.core.open_project(&dir.0.to_string_lossy());
+            let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+            let image = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon-180.png");
+            let prose = "The **parser** now handles `quoted` fields and preserves spaces between words. See [the source](https://example.com/source).\n\n".repeat(5);
+            app.details = true;
+            app.core.edit(&id, |t| {
+                for n in 0..300 {
+                    t.items.push(Item::new(Kind::User, format!("Review change {n}")));
+                    t.items.push(Item::new(Kind::Tool, "$ cargo test"));
+                    let mut edit = Item::new(Kind::Tool, "Edit lib.rs");
+                    edit.diff = "-let old = 1;\n+let new = 2;\n".repeat(4);
+                    t.items.push(edit);
+                    let code: String = (0..24).map(|k| format!("    let value_{k} = compute(\"item {n}\", {k} * 2);\n")).collect();
+                    let reply = format!("## Result {n}\n\n{prose}https://github.com/example/repo/pull/{n}\n\n```rust\nfn main() {{\n{code}}}\n```\n\n![image]({image})\n\nDone {n}.");
+                    t.items.push(Item::new(Kind::Assistant, reply));
+                }
+                for item in &mut t.items {
+                    item.done = true;
+                }
+                if live {
+                    t.status = Status::Running;
+                    t.items.last_mut().unwrap().done = false;
+                }
+            });
+            app.open_thread(project, id.clone());
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(840.0, 760.0));
+            let mut samples = Vec::new();
+            let mut passes = 0;
+            let mut seen = HashMap::new();
+            for i in 0..330 {
+                if live {
+                    app.core.lock().thread_mut(&id).unwrap().items.last_mut().unwrap().text.push_str(" more");
+                }
+                let mut events = vec![egui::Event::PointerMoved(screen.center())];
+                if i >= 30 {
+                    events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, 36.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let input = egui::RawInput { time: Some(i as f64 / 60.0), screen_rect: Some(screen), events, ..Default::default() };
+                let start = std::time::Instant::now();
+                let output = ctx.run_ui(input, |ui| {
+                    passes += usize::from(i >= 30);
+                    egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+                });
+                if i >= 30 {
+                    samples.push(start.elapsed().as_micros());
+                    for shape in &output.shapes {
+                        if let egui::Shape::Text(t) = &shape.shape
+                            && t.galley.text().starts_with("Review change ")
+                            && let Some(previous) = seen.insert(t.galley.text().to_owned(), t.pos.y)
+                        {
+                            let moved = t.pos.y - previous;
+                            assert!((-0.5..=90.0).contains(&moved), "frame {i} moved {moved} points");
+                        }
+                    }
+                }
+            }
+            samples.sort_unstable();
+            let slow = samples.iter().filter(|&&n| n >= 8000).count();
+            eprintln!(
+                "live={live} {passes} passes, {} prompts, median {} us p95 {} p99 {} max {} >=8ms {slow}",
+                seen.len(), samples[149], samples[284], samples[296], samples[299]
+            );
+            assert!(seen.len() >= 4);
+            assert!(passes <= 301, "repeated scroll layouts: {passes}");
         }
     }
 

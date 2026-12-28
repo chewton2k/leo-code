@@ -1,10 +1,10 @@
 # Phone access
 
-Leo ships with [Tailscale](https://tailscale.com) built in, so the Mac needs nothing else installed. Install the Tailscale app on your phone and sign in. In Leo, turn on **Settings → Phone**, press **Sign in to Tailscale** once, then **Pair a phone** and scan the code with the phone's camera (the link is also copied). Opening the address without that link shows nothing. You can read your agents and captains, see project icons and the desktop sky background, send messages with attached images or files, switch provider, model, and reasoning effort, stop agents, approve or deny commands, start new threads as a chat, open or create projects, and see and change some settings. Consecutive tool steps fold into a compact summary line that expands on tap. Approvals need **Command approvals** set to **Ask first**.
+Leo ships with [Tailscale](https://tailscale.com) built in, so the Mac needs nothing else installed. Install the Tailscale app on your phone and sign in. In Leo, open **Settings → Environments**, turn on **Let other devices connect**, press **Sign in to Tailscale** once, then **Pair a device**, choose what it may do and scan the code with the phone's camera (**Copy link** gives the same link). Opening the address without that link shows nothing. Depending on its level (below), a device can read your agents and captains, see project icons and the desktop sky background, send messages with attached images or files, switch provider, model, and reasoning effort, stop agents, approve or deny commands, start new threads as a chat, open or create projects, and see and change some settings. Consecutive tool steps fold into a compact summary line that expands on tap. Approvals need **Command approvals** set to **Ask first**.
 
 The Mac joins your tailnet as its own device named `leo-<computer name>`. Remove it in the Tailscale admin console when you no longer want it.
 
-It is off by default. When on, a bundled helper listens on that device, port 47433, and passes each connection to Leo, which serves the page and the JSON API below. Tailscale encrypts the connection; the listener on port 47433 speaks plain HTTP. When your tailnet has MagicDNS and HTTPS Certificates on, the helper also serves HTTPS on port 443 with a Tailscale certificate, and **Pair a phone** gives the `https://` link; **Pair without HTTPS** gives the plain one if that will not open. Phones paired on the plain address keep working until you pair again.
+It is off by default. When on, a bundled helper listens on that device, port 47433, and passes each connection to Leo, which serves the page and the JSON API below. Tailscale encrypts the connection; the listener on port 47433 speaks plain HTTP. When your tailnet has MagicDNS and HTTPS Certificates on, the helper also serves HTTPS on port 443 with a Tailscale certificate, and **Pair a device** gives the `https://` link; **Use a plain http:// link** gives the other one if that will not open. Devices paired on the plain address keep working until you remove them.
 
 The Mac must be awake. macOS may ask you to allow incoming connections.
 
@@ -13,11 +13,11 @@ The Mac must be awake. macOS may ask you to allow incoming connections.
 The page shows a banner when another agent needs approval or an answer, finishes or fails, unless this phone has notifications on and so already gets them from the system. Alerts with the page closed need HTTPS:
 
 1. In the Tailscale admin console, open **DNS** and turn on **MagicDNS** and **HTTPS Certificates**. The certificate puts this Mac's Tailscale name, `leo-<computer name>`, in public certificate logs.
-2. On the Mac, **Pair a phone** again and open the `https://` link.
-3. On iPhone (iOS 16.4 or later), tap Share, then **Add to Home Screen**, and open Leo from that icon. It normally arrives already paired; if it asks, paste the pairing link.
+2. On the Mac, **Pair a device** again, open the `https://` link, and remove the old entry.
+3. On iPhone (iOS 16.4 or later), tap Share, then **Add to Home Screen**, and open Leo from that icon. It normally arrives already paired; if it asks, pair it again from the Mac.
 4. On the phone, open **Settings** and tap **Turn on notifications**. Choose among **Needs approval**, **Finished** and **Failed**.
 
-An alert carries the kind, the thread's title and at most 120 characters of detail, such as the command waiting for approval. Detail that looks like it holds a key, password, token or `Authorization` header is left out; this is a pattern match, so it can miss one. Walled threads send the title only. It is encrypted for that phone and sent through the browser's push service (Apple, Google, Mozilla or Microsoft), which sees when alerts are sent but not what they say. There are no alerts for side chats or muted threads, and sub-agents alert only when they need approval. A thread with a goal or with workers still out reports **Finished** once, when all of it is done. The Mac must be awake. **Pair a phone** removes every subscription, so turn notifications on again afterwards.
+An alert carries the kind, the thread's title and at most 120 characters of detail, such as the command waiting for approval. Detail that looks like it holds a key, password, token or `Authorization` header is left out; this is a pattern match, so it can miss one. Walled threads send the title only. It is encrypted for that phone and sent through the browser's push service (Apple, Google, Mozilla or Microsoft), which sees when alerts are sent but not what they say. There are no alerts for side chats or muted threads, and sub-agents alert only when they need approval. A thread with a goal or with workers still out reports **Finished** once, when all of it is done. The Mac must be awake. Removing a device on the Mac stops its notifications; pairing another one changes nothing for the rest.
 
 ## Settings
 
@@ -26,23 +26,33 @@ The **Settings** tab splits phone preferences from Mac settings. Under **This ph
 ## Who gets in
 
 - Only devices on your tailnet can reach it.
-- Every `/api/` request needs `Authorization: Bearer <token>`. The pairing link carries the token after `#`. **Pair a phone** signs out every phone paired so far.
+- Every `/api/` request needs `Authorization: Bearer <key>`. Each pairing link carries a one-time secret after `#` that the phone exchanges once via `POST /api/pair` for a new device key. Pairing signs nobody out; **Remove** signs out that device only. An unused link expires after 10 minutes or when you close the dialog.
+- Each device has a level, changed only on the Mac and applied to its next request. A phone paired before this version is listed as **Phone** with **Send and approve**. Going back to an older Leo signs it out.
+
+| Level | May |
+| --- | --- |
+| Look only | read threads, changes, history, usage and settings; turn its own notifications on or off |
+| Send work (default for a new device) | also send messages and attachments, start threads, stop, archive, change a thread's model, Keep working, and ask the agent to fix a pull request |
+| Send and approve | also answer approvals and questions, create and merge pull requests, add folders and projects, change favorites and settings |
+
+- **Send work** is not a sandbox. With **Command approvals** set to **Run freely**, a message is enough to run commands.
 - On iPhone and iPad, a Safari tab on the `https://` address also keeps the token in a cookie for 10 minutes, renewed when the page loads or its Settings tab opens, because iOS copies only cookies into a Home Screen app. The app removes its copy once it has the token; add Leo after the 10 minutes and it asks for the pairing link. Leo itself never reads the cookie.
-- A subscription is accepted only for the push services of Apple, Google, Mozilla and Microsoft, at most 16 of them, and is dropped when the service says it is gone.
-- Leo keeps only a fingerprint of the token on disk. It blocks commands naming the folder that holds it when the agent has to ask Leo first. Codex runs commands inside its sandbox without asking, and the check reads command text, so it is not a sandbox of its own.
-- The link stays on the clipboard until you copy something else, where any program on the Mac can read it.
-- Anyone holding the link on your tailnet can read your chats, upload attachments (images or text/code/PDF files up to 5 MB each, 4 files / 10 MB per message), send messages, change models on idle threads, change the settings listed above, approve commands and start agents. They can also see folder names in your home folder and make any of those folders a project, then have an agent work there. Hidden folders and `Library` are refused.
+- A subscription is accepted only for the push services of Apple, Google, Mozilla and Microsoft, at most 16 of them, belongs to the device that made it, and is dropped when the service says it is gone.
+- Leo keeps only a fingerprint of each key on disk. It blocks commands naming the folder that holds it when the agent has to ask Leo first. Codex runs commands inside its sandbox without asking, and the check reads command text, so it is not a sandbox of its own.
+- After **Copy link**, the link stays on the clipboard until you copy something else, where any program on the Mac can read it.
+- Anyone holding a link on your tailnet can do what its level allows. At **Send and approve** that is to read your chats, upload attachments (images or text/code/PDF files up to 5 MB each, 4 files / 10 MB per message), send messages, change models on idle threads, change the settings listed above, approve commands and start agents. They can also see folder names in your home folder and make any of those folders a project, then have an agent work there. Hidden folders and `Library` are refused.
 - Walled threads (global captains and their jobs) stay walled, reject changing their model to Antigravity, and cannot read non-image attachments because the data directory is a denied folder. Uploading or sending a non-image attachment on a walled thread is refused with `403`.
 
 ## API
 
 | Request | Body | Result |
 | --- | --- | --- |
-| `GET /api/threads` | | `{api: 1, threads, alerts: [{seq, kind, thread, title, detail, command}], keepWorking: {mode, at, time, count, running}, projects: [{id, name}], providers: [{id, label, short, models: [{id, label}], efforts: [{id, label}], defaultModel, defaultEffort}], favorites, provider, defaultModel, defaultEffort, background, theme, reduceMotion, steerMidTurn}`. A thread is `{id, parent, home, project, title, provider, engine, model, modelLabel, effort, effortLabel, walled, archived, closed, branch, status, group, groupLabel, statusLabel, activity, lastActive, stepsDone, stepsTotal, queueCount, contextPercent, art, who, captain, keepWorking, keepWorkingAt}`; `project` is a project id |
+| `POST /api/pair` | | `{key, level}`; exchanges a pending one-time pairing secret for a new device key (consuming the link), or returns an existing device's own key. `401` if invalid, expired or already used, `500` if the device could not be saved |
+| `GET /api/threads` | | `{api: 1, level: "look"\|"send"\|"approve", threads, alerts: [{seq, kind, thread, title, detail, command}], keepWorking: {mode, at, time, count, running}, projects: [{id, name}], providers: [{id, label, short, models: [{id, label}], efforts: [{id, label}], defaultModel, defaultEffort}], favorites, provider, defaultModel, defaultEffort, background, theme, reduceMotion, steerMidTurn}`. A thread is `{id, parent, home, project, title, provider, engine, model, modelLabel, effort, effortLabel, walled, archived, closed, branch, status, group, groupLabel, statusLabel, activity, lastActive, stepsDone, stepsTotal, queueCount, contextPercent, art, who, captain, keepWorking, keepWorkingAt}`; `project` is a project id |
 | `POST /api/keep-working` | `{"mode": "time", "time": "23:00"}`, `{"mode": "review"}` or `{"mode": "off"}` | `{mode, at, time, count, running}`; lets running threads carry on until a local time or until a read-only review passes. Also stops when a reported plan window has 10% or less left. Keeps walled rules and approval settings unchanged, and cannot pause schedules. `409` when turning on with nothing running |
 | `GET /api/push` | | `{httpsHost, publicKey}`; either is null until it is known |
 | `POST /api/push/status` | `{"endpoint": "…"}` | `{subscribed, prefs: {approval, finished, failed}}` |
-| `POST /api/push/subscribe` | `{"endpoint": "…", "keys": {"p256dh": "…", "auth": "…"}, "prefs": {…}}` | `{subscribed, prefs}`; `400` for another host or an oversized field, `409` at 16 phones |
+| `POST /api/push/subscribe` | `{"endpoint": "…", "keys": {"p256dh": "…", "auth": "…"}, "prefs": {…}}` | `{subscribed, prefs}`; `400` for another host or an oversized field, `409` at 16 phones or if the endpoint belongs to another device with different keys |
 | `PATCH /api/push/prefs` | `{"endpoint": "…", "prefs": {"finished": false}}` | `{prefs}` |
 | `POST /api/push/unsubscribe` | `{"endpoint": "…"}` | `{subscribed: false}` |
 | `GET /api/settings` | | `{api: 1, version, theme, background, backgroundStrength, accent, reduceMotion, steerMidTurn, providers: [{id, label, short, enabled, priority, autoSwitch}], groups: [{label, screens: [{id, title, summary, footer, rows}]}]}`. A row with a `field` can be changed; the others are view only. No pairing token, CLI path, setup command or profile text is sent |
@@ -68,6 +78,8 @@ The **Settings** tab splits phone preferences from Mac settings. Under **This ph
 
 An item is `{id, kind, text, detail, diff, attachments, failed, thread, question, questions, waiting, answer}`. A waiting approval carries everything the Mac shows (providers cut commands at 8 KB); long text elsewhere is cut. Only the newest items are sent, at most 100, plus anything still waiting.
 
-Errors: 400 wrong request, unsupported model/effort/file type, too many attachments, or a `/leo:` command, 401 bad token, 403 turned off, refused folder, Antigravity requested on a walled thread, or non-image attachment on a walled thread, 404 no such thread, item, project, icon, scene or folder, 409 already answered, expired, thread is busy, the provider is turned off or the folder already exists, 413 body over 64 KB (over 5 MB on `POST /api/attachments`, or over 10 MB total attachments per message), 431 headers over 8 KB, 500 a new folder or attachment could not be saved.
+A request above the device's level gets `403` with `{needs, error}` and changes nothing; a route Leo does not list counts as **Send and approve**.
+
+Errors: 400 wrong request, unsupported model/effort/file type, too many attachments, or a `/leo:` command, 401 bad or removed key, 403 turned off, level too low, refused folder, Antigravity requested on a walled thread, or non-image attachment on a walled thread, 404 no such thread, item, project, icon, scene or folder, 409 already answered, expired, thread is busy, the provider is turned off or the folder already exists, 413 body over 64 KB (over 5 MB on `POST /api/attachments`, or over 10 MB total attachments per message), 431 headers over 8 KB, 500 a new folder or attachment could not be saved.
 
 The API has no terminal and no way to read arbitrary files, though a thread's items include the diffs and tool output the agent produced. Creating captains and renaming stay on the Mac.

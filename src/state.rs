@@ -41,6 +41,15 @@ impl Provider {
             Provider::Agy => &["low", "medium", "high", "xhigh"],
         }
     }
+    pub fn supports_steer(self) -> bool {
+        !matches!(self, Provider::Agy)
+    }
+    pub fn no_steer_reason(self) -> &'static str {
+        match self {
+            Provider::Agy => "Antigravity reads new messages when the turn ends",
+            _ => "This provider cannot take mid-turn messages",
+        }
+    }
 }
 
 /// Default Antigravity model aliases shown before `agy models` returns live entries.
@@ -937,6 +946,8 @@ pub struct PlanUse {
     pub claude: WeekUse,
     #[serde(default)]
     pub codex: WeekUse,
+    #[serde(default)]
+    pub agy: WeekUse,
 }
 
 impl PlanUse {
@@ -944,14 +955,14 @@ impl PlanUse {
         match provider {
             Provider::Claude => Some(&self.claude),
             Provider::Codex => Some(&self.codex),
-            Provider::Agy => None,
+            Provider::Agy => Some(&self.agy),
         }
     }
     pub fn week_mut(&mut self, provider: Provider) -> Option<&mut WeekUse> {
         match provider {
             Provider::Claude => Some(&mut self.claude),
             Provider::Codex => Some(&mut self.codex),
-            Provider::Agy => None,
+            Provider::Agy => Some(&mut self.agy),
         }
     }
 }
@@ -1009,6 +1020,8 @@ pub struct State {
     /// Latest Codex plan window, from `account/rateLimits/updated`.
     #[serde(default)]
     pub codex_limits: Option<Limits>,
+    #[serde(default)]
+    pub codex_windows: Vec<Limits>,
     #[serde(default)]
     pub claude_limits: Vec<(String, f64, Option<i64>)>,
     #[serde(default)]
@@ -1475,6 +1488,19 @@ impl State {
     pub fn working(&self, id: &str) -> bool {
         let mut all = std::iter::once(id.to_string()).chain(self.descendants(id));
         all.any(|t| self.settling.contains(&t) || self.thread(&t).is_some_and(Thread::busy))
+    }
+    pub fn working_set(&self) -> std::collections::HashSet<&str> {
+        let by_id: std::collections::HashMap<&str, &Thread> = self.threads.iter().map(|t| (t.id.as_str(), t)).collect();
+        let mut stack: Vec<&str> = self.settling.iter().map(String::as_str).chain(self.threads.iter().filter(|t| t.busy()).map(|t| t.id.as_str())).collect();
+        let mut set = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if set.insert(id)
+                && let Some(t) = by_id.get(id)
+            {
+                stack.extend(t.parent.as_deref().into_iter().chain(t.captain.as_ref().and_then(|c| c.home.as_deref())));
+            }
+        }
+        set
     }
     pub fn descendants(&self, id: &str) -> Vec<String> {
         let mut out = vec![];

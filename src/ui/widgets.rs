@@ -405,6 +405,10 @@ pub(super) fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
         ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
         ui.add_space(8.0);
     }
+    settings_card(ui, rows);
+}
+
+pub(super) fn settings_card(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
     Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -569,43 +573,35 @@ fn meter(ui: &Ui, rect: egui::Rect, percent: f64, color: Color32) {
 }
 
 /// The plan windows a provider last reported: (short label, percent remaining, reset time).
-pub(crate) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, f64, Option<i64>)> {
-    // Treat an elapsed window as replenished until the next report.
+pub(crate) fn plan_window(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().replace(['_', ' '], "").as_str() {
+        "5h" | "fivehour" | "session" | "currentsession" => Some("5h"),
+        "7d" | "sevenday" | "week" | "weekly" | "currentweek" => Some("7d"),
+        _ => None,
+    }
+}
+
+pub(crate) fn plan_label(window: &str) -> &str {
+    match window { "5h" => "Session", "7d" => "Weekly", other => other }
+}
+
+pub(crate) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, Option<f64>, Option<i64>)> {
     let now = crate::core::unix_now();
     let remaining = |used, reset: Option<i64>| if reset.is_some_and(|at| at <= now) { 100.0 } else { remaining_percent(used) };
-    match provider {
-        Provider::Claude => st
-            .claude_limits
-            .iter()
-            .map(|(name, used, reset)| {
-                let label = match name.as_str() {
-                    "five_hour" => "5h".to_string(),
-                    "seven_day" => "7d".to_string(),
-                    "" => "plan".to_string(),
-                    other => other.replace('_', " "),
-                };
-                (label, remaining(*used, *reset), *reset)
-            })
-            .collect(),
-        Provider::Agy => st
-            .agy_limits
-            .iter()
-            .map(|(label, used, reset)| (label.clone(), remaining(*used, *reset), *reset))
-            .collect(),
-        Provider::Codex => st
-            .codex_limits
-            .iter()
-            .map(|l| {
-                let label = match l.window_mins {
-                    Some(300) => "5h".to_string(),
-                    Some(10080) => "7d".to_string(),
-                    Some(n) => format!("{n}m"),
-                    None => "plan".to_string(),
-                };
-                (label, remaining(l.used_percent, l.resets_at), l.resets_at)
-            })
-            .collect(),
-    }
+    let reported: Vec<(String, f64, Option<i64>)> = match provider {
+        Provider::Claude => st.claude_limits.clone(),
+        Provider::Agy => st.agy_limits.clone(),
+        Provider::Codex => {
+            let windows = if st.codex_windows.is_empty() { st.codex_limits.iter().collect::<Vec<_>>() } else { st.codex_windows.iter().collect() };
+            windows.into_iter().map(|l| (match l.window_mins { Some(300) => "5h".into(), Some(10080) => "7d".into(), Some(n) => format!("{n}m"), None => "plan".into() }, l.used_percent, l.resets_at)).collect()
+        }
+    };
+    let mut rows: Vec<_> = ["5h", "7d"].into_iter().map(|window| {
+        let found = reported.iter().find(|(name, _, _)| plan_window(name) == Some(window));
+        (window.to_string(), found.map(|(_, used, reset)| remaining(*used, *reset)), found.and_then(|(_, _, reset)| *reset))
+    }).collect();
+    rows.extend(reported.into_iter().filter(|(name, _, _)| plan_window(name).is_none()).map(|(name, used, reset)| (name.replace('_', " "), Some(remaining(used, reset)), reset)));
+    rows
 }
 
 pub(super) fn search_bar(ui: &mut Ui, search_id: egui::Id, query: &mut String, hint: &'static str) {
@@ -780,10 +776,14 @@ mod tests {
             codex_limits: Some(Limits { used_percent: 92.0, window_mins: Some(300), resets_at: future }),
             ..State::default()
         };
-        assert_eq!(plan_limits(&st, Provider::Claude), [("5h".into(), 25.0, future), ("7d".into(), 100.0, past)]);
-        assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), 8.0, future)]);
+        assert_eq!(plan_limits(&st, Provider::Claude), [("5h".into(), Some(25.0), future), ("7d".into(), Some(100.0), past)]);
+        assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), Some(8.0), future), ("7d".into(), None, None)]);
+        st.agy_limits = vec![("Weekly".into(), 60.0, future), ("Session".into(), 20.0, future)];
+        assert_eq!(plan_limits(&st, Provider::Agy), [("5h".into(), Some(80.0), future), ("7d".into(), Some(40.0), future)]);
+        st.claude_limits.reverse();
+        assert_eq!(plan_limits(&st, Provider::Claude), [("5h".into(), Some(25.0), future), ("7d".into(), Some(100.0), past)]);
         st.codex_limits.as_mut().unwrap().used_percent = 102.0;
-        assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), 0.0, future)]);
+        assert_eq!(plan_limits(&st, Provider::Codex), [("5h".into(), Some(0.0), future), ("7d".into(), None, None)]);
     }
 }
 

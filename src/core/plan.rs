@@ -167,6 +167,9 @@ mod tests {
         let project = core.lock().thread(&lead).unwrap().project.clone();
         let worker = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
         core.edit(&lead, |t| t.title = "Retry uploads".into());
+        core.week_reading(Provider::Agy, 10.0, None);
+        core.plan_ran(Provider::Agy, &lead);
+        core.week_reading(Provider::Agy, 15.0, None);
         core.week_reading(Provider::Codex, 3.0, None);
         core.plan_ran(Provider::Codex, &worker);
         core.plan_ran(Provider::Claude, &lead);
@@ -176,5 +179,6 @@ mod tests {
         let shares = &saved.plan_use.codex.days.last().unwrap().shares;
         assert_eq!((shares.len(), shares[0].thread.as_str(), shares[0].title.as_str(), shares[0].percent), (1, lead.as_str(), "Retry uploads", 5.0));
         assert!(saved.plan_use.claude.days.is_empty());
+        assert_eq!(saved.plan_use.agy.days.last().unwrap().shares[0].percent, 5.0);
     }
 }

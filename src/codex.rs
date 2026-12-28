@@ -266,7 +266,7 @@ fn model_picks(result: &Value) -> HashMap<&'static str, String> {
 }
 
 fn record_limits(core: &Core, snapshot: &Value) {
-    let binding = ["primary", "secondary"]
+    let windows: Vec<_> = ["primary", "secondary"]
         .into_iter()
         .filter_map(|name| rate_window(&snapshot[name]).map(|limits| (name, limits)))
         .map(|(name, limits)| {
@@ -276,9 +276,9 @@ fn record_limits(core: &Core, snapshot: &Value) {
             }
             limits
         })
-        .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent));
-    if let Some(limits) = binding {
-        core.update(|st| st.codex_limits = Some(limits));
+        .collect();
+    if let Some(binding) = windows.iter().max_by(|a, b| a.used_percent.total_cmp(&b.used_percent)).cloned() {
+        core.update(|st| { st.codex_limits = Some(binding); st.codex_windows = windows; });
     }
 }
 
@@ -710,6 +710,12 @@ pub fn steer(core: &Core, id: &str, number: u64, text: &str) -> Result<(), Strin
     let params = {
         let turns = srv.turns.lock().unwrap();
         let (session, turn) = turns.iter().find(|(_, t)| t.leo_id == id && t.number == number).ok_or("Codex is not running this turn")?;
+        if turn.interrupt_requested {
+            return Err("Codex is stopping this turn".into());
+        }
+        if turn.start_unconfirmed {
+            return Err("Codex has not confirmed this turn yet".into());
+        }
         steer_params(session, turn.remote_id.as_deref().ok_or("Codex has not started this turn yet")?, text)
     };
     srv.request("turn/steer", params, Duration::from_secs(10)).map(|_| ())
@@ -2015,18 +2021,20 @@ mod tests {
         let (core, _) = thread(&dir);
         let (srv, _reader) = fake_server();
         core.update(|st| st.settings.usage_warn = 80);
-        let primary = json!({"usedPercent": 90, "windowDurationMins": 300, "resetsAt": 1_800_000_000});
-        let secondary = json!({"usedPercent": 97, "windowDurationMins": 10_080, "resetsAt": 1_800_600_000});
+        let now = crate::core::unix_now();
+        let primary = json!({"usedPercent": 90, "windowDurationMins": 300, "resetsAt": now + 3600});
+        let secondary = json!({"usedPercent": 97, "windowDurationMins": 10_080, "resetsAt": now + 86_400});
         let notice = |primary: Value, secondary: Value| {
             json!({"method": "account/rateLimits/updated", "params": {"rateLimits": {"primary": primary, "secondary": secondary}}})
         };
         dispatch(&core, &srv, &notice(primary.clone(), secondary));
-        assert_eq!(core.lock().codex_limits, Some(Limits { used_percent: 97.0, window_mins: Some(10_080), resets_at: Some(1_800_600_000) }));
+        assert_eq!(core.lock().codex_limits, Some(Limits { used_percent: 97.0, window_mins: Some(10_080), resets_at: Some(now + 86_400) }));
+        assert_eq!(crate::ui::plan_limits(&core.lock(), Provider::Codex).iter().map(|(label, remaining, _)| (label.as_str(), *remaining)).collect::<Vec<_>>(), [("5h", Some(10.0)), ("7d", Some(3.0))]);
         let warnings = core.take_usage_warnings();
         assert_eq!(warnings.len(), 2);
         assert!(warnings[0].starts_with("Codex plan has 10% left") && warnings[1].starts_with("Codex plan has 3% left"));
         dispatch(&core, &srv, &notice(primary, Value::Null));
-        assert_eq!(core.lock().codex_limits, Some(Limits { used_percent: 90.0, window_mins: Some(300), resets_at: Some(1_800_000_000) }));
+        assert_eq!(core.lock().codex_limits, Some(Limits { used_percent: 90.0, window_mins: Some(300), resets_at: Some(now + 3600) }));
         assert!(core.take_usage_warnings().is_empty());
     }
 
@@ -2719,6 +2727,37 @@ mod tests {
             steer_params("thr", "turn-1", "use the cache"),
             json!({"threadId": "thr", "expectedTurnId": "turn-1", "input": [{"type": "text", "text": "use the cache"}]})
         );
+    }
+
+    #[test]
+    fn steer_refuses_interrupting_or_unconfirmed_turns_and_sends_active_ones() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, reader) = fake_server();
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        srv.turns.lock().unwrap().insert(
+            "session".into(),
+            ActiveTurn { leo_id: id.clone(), number: 1, request: 1, remote_id: Some("r".into()), interrupt_requested: true, ..ActiveTurn::default() },
+        );
+        assert_eq!(steer(&core, &id, 1, "hi"), Err("Codex is stopping this turn".into()));
+
+        srv.turns.lock().unwrap().get_mut("session").unwrap().interrupt_requested = false;
+        srv.turns.lock().unwrap().get_mut("session").unwrap().start_unconfirmed = true;
+        assert_eq!(steer(&core, &id, 1, "hi"), Err("Codex has not confirmed this turn yet".into()));
+
+        srv.turns.lock().unwrap().get_mut("session").unwrap().start_unconfirmed = false;
+        let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+        let server = std::thread::spawn(move || {
+            let line = BufReader::new(reader).lines().next().unwrap().unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "turn/steer");
+            assert_eq!(request["params"]["expectedTurnId"], "r");
+            dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"turnId": "r"}}));
+        });
+        assert_eq!(steer(&core, &id, 1, "hi"), Ok(()));
+        core.codex.lock().unwrap().take();
+        drop(srv);
+        server.join().unwrap();
     }
 
     fn open_borrowed(loaded: bool, answer: &'static str) -> (Result<String, String>, Vec<String>) {

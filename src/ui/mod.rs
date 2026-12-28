@@ -20,6 +20,7 @@ mod compare;
 mod composer;
 mod details;
 mod diff;
+mod environments;
 mod git_history;
 mod history;
 pub(crate) use history::past_matches;
@@ -184,6 +185,9 @@ pub struct App {
     git_project: Option<String>,
     git_thread: Option<String>,
     changes_at: Option<Instant>,
+    active_at: Instant,
+    agents_busy: bool,
+    listed: Option<Arc<sidebar::SidebarList>>,
     changes_job: Option<(String, Job<Result<crate::git::ChangeView, String>>)>,
     git_job: Option<GitJob>,
     review: diff::Review,
@@ -257,7 +261,7 @@ pub struct App {
     diag: Diag,
     keys: Keys,
     recording: Option<Action>,
-    pairing: Option<qrcode::QrCode>,
+    environments: environments::Panel,
     rebind_refused: Option<String>,
 }
 
@@ -360,7 +364,7 @@ impl App {
         let mut app = App {
             keys: Keys::new(&settings.shortcuts),
             recording: None,
-            pairing: None,
+            environments: Default::default(),
             rebind_refused: None,
             core,
             _lock: lock,
@@ -430,6 +434,9 @@ impl App {
             git_project: None,
             git_thread: None,
             changes_at: None,
+            active_at: Instant::now(),
+            agents_busy: false,
+            listed: None,
             changes_job: None,
             git_job: None,
             review: Default::default(),
@@ -935,8 +942,9 @@ impl App {
             });
             if let Some((id, text)) = next
                 && self.keys.consume(ctx, Action::SendQueued)
+                && let Err(Some(why)) = self.core.send_queued_now(&id, 0, &text)
             {
-                self.core.send_queued_now(&id, 0, &text);
+                self.toast_as(Tone::Warn, why);
             }
             for (action, back) in [(Action::PrevPrompt, true), (Action::NextPrompt, false)] {
                 if self.keys.consume(ctx, action) {
@@ -1074,7 +1082,8 @@ impl App {
             .collect();
         let visible = sidebar::matching_threads(&scope, &st.projects, &query);
         let leads = scope.iter().copied().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).collect();
-        let threads = sidebar::arrange(leads, st.settings.sidebar_sort, |t| sidebar::agent_counts(&t.id, &st.threads).1 > 0, |t| self.thread_unread(t));
+        let agents = sidebar::agent_counts(&st.threads);
+        let threads = sidebar::arrange(leads, st.settings.sidebar_sort, |t| agents.get(t.id.as_str()).is_some_and(|c| c.1 > 0), |t| self.thread_unread(t));
         let len = threads.len();
         if len == 0 {
             return;
@@ -1734,6 +1743,11 @@ impl App {
                     self.toast_usage(text);
                 }
                 self.show_settled_pulls();
+                for (thread, text) in self.core.take_steer_notices() {
+                    if self.thread.as_deref() == Some(thread.as_str()) {
+                        self.toast_as(Tone::Warn, text);
+                    }
+                }
                 return self.last_pending;
             }
             let pending = pending_approvals(&st);
@@ -1806,6 +1820,11 @@ impl App {
             self.toast_usage(text);
         }
         self.show_settled_pulls();
+        for (thread, text) in self.core.take_steer_notices() {
+            if self.thread.as_deref() == Some(thread.as_str()) {
+                self.toast_as(Tone::Warn, text);
+            }
+        }
         let want_awake = keep_awake && !busy.is_empty();
         if want_awake && self.awake.is_none() {
             // caffeinate exits by itself if leo dies (-w), so it can never outlive us.

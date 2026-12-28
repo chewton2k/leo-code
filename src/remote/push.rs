@@ -1,11 +1,11 @@
-use super::fingerprint;
+use super::{fingerprint, same};
 use crate::core::{MEASUREMENT_CANCELLED, still_working, unix_now};
 use crate::memory::looks_secret;
 use crate::state::*;
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -218,8 +218,9 @@ impl AlertTracker {
             return Vec::new();
         }
         let mut alerts = Vec::new();
+        let held = still_working(state);
         for t in &state.threads {
-            let status = if t.status == Status::Idle && still_working(state, t) { Status::Running } else { t.status };
+            let status = if held.contains(t.id.as_str()) { Status::Running } else { t.status };
             if self.last.get(&t.id) == Some(&status) {
                 continue;
             }
@@ -244,7 +245,7 @@ impl AlertTracker {
 
 #[derive(Default)]
 struct Subs {
-    owner: String,
+    owners: HashSet<String>,
     list: Vec<PushSub>,
 }
 
@@ -260,20 +261,21 @@ pub(super) struct PushHub {
 }
 
 impl PushHub {
-    pub(super) fn load(store: &Store, owner: &str) -> PushHub {
+    pub(super) fn load<'a>(store: &Store, owners: impl IntoIterator<Item = &'a str>) -> PushHub {
+        let owners: HashSet<String> = owners.into_iter().map(str::to_owned).collect();
         let vapid = store.read_secret(VAPID_FILE).and_then(|raw| serde_json::from_str::<VapidKeys>(&raw).ok()).filter(|k| !k.public.is_empty() && !k.private.is_empty());
         let list = store
             .read_secret(SUBS_FILE)
             .and_then(|raw| serde_json::from_str::<Vec<PushSub>>(&raw).ok())
             .unwrap_or_default()
             .into_iter()
-            .filter(|s| s.token == owner)
+            .filter(|s| owners.contains(&s.token))
             .filter(|s| valid_push_endpoint(&s.endpoint) && valid_key(&s.p256dh, P256DH_CAP) && valid_key(&s.auth, AUTH_CAP))
             .take(PUSH_SUB_CAP)
             .collect();
         PushHub {
             vapid: Mutex::new(vapid),
-            subs: Mutex::new(Subs { owner: owner.to_string(), list }),
+            subs: Mutex::new(Subs { owners, list }),
             tracker: Mutex::default(),
             pending: Mutex::default(),
             recent: Mutex::default(),
@@ -344,7 +346,7 @@ impl PushHub {
         let subs = self.subs.lock().unwrap();
         for alert in alerts {
             let payload = alert.payload().to_string();
-            for sub in subs.list.iter().filter(|sub| sub.token == subs.owner && sub.prefs.allows(alert.kind)) {
+            for sub in subs.list.iter().filter(|sub| subs.owners.contains(&sub.token) && sub.prefs.allows(alert.kind)) {
                 let job_id = uuid::Uuid::new_v4().simple().to_string();
                 {
                     let mut flight = self.in_flight.lock().unwrap();
@@ -410,12 +412,23 @@ impl PushHub {
         store.save_secret(SUBS_FILE, &encoded)
     }
 
+    pub(super) fn add_owner(&self, owner: &str) {
+        self.subs.lock().unwrap().owners.insert(owner.to_string());
+    }
+
     pub(super) fn revoke(&self, store: &Store, owner: &str) {
         let mut subs = self.subs.lock().unwrap();
-        subs.owner = owner.to_string();
-        subs.list.clear();
-        self.in_flight.lock().unwrap().clear();
-        self.outbox.lock().unwrap().retain(|line| !line.starts_with("{\"push\""));
+        subs.owners.remove(owner);
+        let (gone, kept): (Vec<PushSub>, Vec<PushSub>) = std::mem::take(&mut subs.list).into_iter().partition(|s| s.token == owner);
+        subs.list = kept;
+        if gone.is_empty() {
+            return;
+        }
+        self.in_flight.lock().unwrap().retain(|_, id| !gone.iter().any(|s| &s.id == id));
+        self.outbox.lock().unwrap().retain(|line| {
+            let endpoint = serde_json::from_str::<Value>(line).ok().and_then(|v| v["push"]["endpoint"].as_str().map(str::to_owned));
+            !endpoint.is_some_and(|endpoint| gone.iter().any(|s| s.endpoint == endpoint))
+        });
         let _ = self.save_subs(store, &subs.list);
     }
 
@@ -428,14 +441,14 @@ impl PushHub {
         }
     }
 
-    pub(super) fn status(&self, body: &Value) -> Result<Value, u16> {
+    pub(super) fn status(&self, body: &Value, token: &str) -> Result<Value, u16> {
         let endpoint = body.get("endpoint").and_then(Value::as_str).unwrap_or("");
         if endpoint.is_empty() {
             return Ok(json!({"subscribed": false, "prefs": PushPrefs::default()}));
         }
         let id = sub_id_for(endpoint);
         let subs = self.subs.lock().unwrap();
-        match subs.list.iter().find(|s| s.id == id) {
+        match subs.list.iter().find(|s| s.id == id && s.token == token) {
             Some(sub) => Ok(json!({"subscribed": true, "prefs": sub.prefs})),
             None => Ok(json!({"subscribed": false, "prefs": PushPrefs::default()})),
         }
@@ -458,13 +471,17 @@ impl PushHub {
         };
         let id = sub_id_for(endpoint);
         let mut subs = self.subs.lock().unwrap();
-        if subs.owner != token {
+        if !subs.owners.contains(token) {
             return Err(401);
         }
         let updated = if let Some(existing) = subs.list.iter_mut().find(|s| s.id == id) {
+            if existing.token != token && (!same(existing.p256dh.as_bytes(), p256dh.as_bytes()) || !same(existing.auth.as_bytes(), auth.as_bytes())) {
+                return Err(409);
+            }
             existing.endpoint = endpoint.to_string();
             existing.p256dh = p256dh.to_string();
             existing.auth = auth.to_string();
+            existing.token = token.to_string();
             if body.get("prefs").is_some_and(|v| !v.is_null()) {
                 existing.prefs = prefs;
             }
@@ -480,24 +497,24 @@ impl PushHub {
         Ok(json!({"subscribed": true, "prefs": updated}))
     }
 
-    pub(super) fn update_prefs(&self, store: &Store, body: &Value) -> Result<Value, u16> {
+    pub(super) fn update_prefs(&self, store: &Store, body: &Value, token: &str) -> Result<Value, u16> {
         let endpoint = body.get("endpoint").and_then(Value::as_str).ok_or(400u16)?;
         let patch = body.get("prefs").ok_or(400u16)?;
         let id = sub_id_for(endpoint);
         let mut subs = self.subs.lock().unwrap();
-        let Some(existing) = subs.list.iter_mut().find(|s| s.id == id) else { return Err(404) };
+        let Some(existing) = subs.list.iter_mut().find(|s| s.id == id && s.token == token) else { return Err(404) };
         let next = existing.prefs.merge(patch)?;
         existing.prefs = next;
         self.save_subs(store, &subs.list).map_err(|_| 500u16)?;
         Ok(json!({"prefs": next}))
     }
 
-    pub(super) fn unsubscribe(&self, store: &Store, body: &Value) -> Result<Value, u16> {
+    pub(super) fn unsubscribe(&self, store: &Store, body: &Value, token: &str) -> Result<Value, u16> {
         let endpoint = body.get("endpoint").and_then(Value::as_str).ok_or(400u16)?;
         let id = sub_id_for(endpoint);
         let mut subs = self.subs.lock().unwrap();
         let before = subs.list.len();
-        subs.list.retain(|s| s.id != id);
+        subs.list.retain(|s| s.id != id || s.token != token);
         if subs.list.len() != before {
             self.save_subs(store, &subs.list).map_err(|_| 500u16)?;
         }
@@ -572,7 +589,7 @@ mod tests {
     fn subscriptions_enforce_cap_field_sizes_410_drop_and_reset_clear() {
         let dir = TestDir::new();
         let store = Store::open(dir.0.clone());
-        let hub = PushHub::load(&store, "T");
+        let hub = PushHub::load(&store, ["T"]);
         assert_eq!(hub.subscribe(&store, &json!({"endpoint": "https://evil.example/x", "keys": {"p256dh": "abc", "auth": "def"}}), "T"), Err(400));
         assert_eq!(hub.subscribe(&store, &json!({"endpoint": "https://fcm.googleapis.com/1", "keys": {"p256dh": "a".repeat(P256DH_CAP + 1), "auth": "def"}}), "T"), Err(400));
         assert_eq!(hub.subscribe(&store, &json!({"endpoint": "https://fcm.googleapis.com/1", "keys": {"p256dh": "abc", "auth": "bad space"}}), "T"), Err(400));
@@ -584,47 +601,47 @@ mod tests {
         assert_eq!(hub.subscribe(&store, &json!({"endpoint": "https://fcm.googleapis.com/fcm/send/extra", "keys": {"p256dh": "abc", "auth": "def"}}), "T"), Err(409));
 
         let first = "https://fcm.googleapis.com/fcm/send/0";
-        let updated = hub.update_prefs(&store, &json!({"endpoint": first, "prefs": {"finished": false}})).unwrap();
+        let updated = hub.update_prefs(&store, &json!({"endpoint": first, "prefs": {"finished": false}}), "T").unwrap();
         assert_eq!(updated["prefs"], json!({"approval": true, "finished": false, "failed": true}));
-        let st = hub.status(&json!({"endpoint": first})).unwrap();
+        let st = hub.status(&json!({"endpoint": first}), "T").unwrap();
         assert_eq!((st["subscribed"].as_bool(), st["prefs"]["finished"].as_bool()), (Some(true), Some(false)));
 
-        let reloaded = PushHub::load(&store, "T");
-        assert_eq!(reloaded.status(&json!({"endpoint": first})).unwrap()["prefs"]["finished"], false);
+        let reloaded = PushHub::load(&store, ["T"]);
+        assert_eq!(reloaded.status(&json!({"endpoint": first}), "T").unwrap()["prefs"]["finished"], false);
 
         let sub_id = sub_id_for(first);
         reloaded.in_flight.lock().unwrap().insert("job-gone".into(), sub_id);
         reloaded.handle_helper_line(r#"{"push_result":{"id":"job-gone","status":410}}"#, &store);
-        assert_eq!(reloaded.status(&json!({"endpoint": first})).unwrap()["subscribed"], false);
+        assert_eq!(reloaded.status(&json!({"endpoint": first}), "T").unwrap()["subscribed"], false);
 
-        reloaded.revoke(&store, "T2");
+        reloaded.revoke(&store, "T");
         assert_eq!(reloaded.subs.lock().unwrap().list.len(), 0);
-        assert_eq!(PushHub::load(&store, "T2").subs.lock().unwrap().list.len(), 0);
+        assert_eq!(PushHub::load(&store, ["T"]).subs.lock().unwrap().list.len(), 0);
     }
 
     #[test]
     fn a_revoked_token_keeps_no_subscription_and_cannot_add_one() {
         let dir = TestDir::new();
         let store = Store::open(dir.0.clone());
-        let hub = PushHub::load(&store, "old");
+        let hub = PushHub::load(&store, ["old"]);
         let sub = json!({"endpoint": "https://web.push.apple.com/a", "keys": {"p256dh": "abc", "auth": "def"}});
         hub.subscribe(&store, &sub, "old").unwrap();
         let unrevoked = store.read_secret(SUBS_FILE).unwrap();
-        assert!(PushHub::load(&store, "new").subs.lock().unwrap().list.is_empty());
+        assert!(PushHub::load(&store, ["new"]).subs.lock().unwrap().list.is_empty());
 
-        hub.revoke(&store, "new");
+        hub.revoke(&store, "old");
         assert_eq!(hub.subscribe(&store, &sub, "old"), Err(401));
         assert!(hub.subs.lock().unwrap().list.is_empty());
         store.save_secret(SUBS_FILE, &unrevoked).unwrap();
-        assert!(PushHub::load(&store, "new").subs.lock().unwrap().list.is_empty());
-        assert_eq!(PushHub::load(&store, "old").subs.lock().unwrap().list.len(), 1);
+        assert!(PushHub::load(&store, ["new"]).subs.lock().unwrap().list.is_empty());
+        assert_eq!(PushHub::load(&store, ["old"]).subs.lock().unwrap().list.len(), 1);
     }
 
     #[test]
     fn refused_and_unsent_pushes_are_reported() {
         let dir = TestDir::new();
         let store = Store::open(dir.0.clone());
-        let hub = PushHub::load(&store, "T");
+        let hub = PushHub::load(&store, ["T"]);
         let report = |status: u16| hub.handle_helper_line(&format!(r#"{{"push_result":{{"id":"j","status":{status}}}}}"#), &store);
         assert_eq!(report(201), None);
         assert_eq!(report(403).as_deref(), Some("notification to subscription unknown was refused with status 403"));
@@ -781,7 +798,7 @@ mod tests {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         core.update(|st| st.settings.remote = true);
-        let hub = PushHub::load(&core.store, "T");
+        let hub = PushHub::load(&core.store, ["T"]);
         hub.handle_helper_line(r#"{"vapid":{"public":"PUB","private":"PRIV"}}"#, &core.store);
         hub.subscribe(&core.store, &json!({"endpoint": "https://web.push.apple.com/a", "keys": {"p256dh": "abc", "auth": "def"}, "prefs": {"finished": false}}), "T").unwrap();
         hub.observe_state(&core.lock());
@@ -809,11 +826,28 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = TestDir::new();
         let store = Store::open(dir.0.clone());
-        let hub = PushHub::load(&store, "T");
+        let hub = PushHub::load(&store, ["T"]);
         hub.handle_helper_line(r#"{"vapid":{"public":"PUB_KEY_123","private":"PRIV_KEY_456"}}"#, &store);
         assert_eq!(hub.public_key().as_deref(), Some("PUB_KEY_123"));
         let mode = std::fs::metadata(store.dir().join("mcp").join(VAPID_FILE)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        assert_eq!(PushHub::load(&store, "T").public_key().as_deref(), Some("PUB_KEY_123"));
+        assert_eq!(PushHub::load(&store, ["T"]).public_key().as_deref(), Some("PUB_KEY_123"));
+    }
+
+    #[test]
+    fn subscribe_refuses_takeover_with_different_keys_but_allows_same_keys() {
+        let dir = TestDir::new();
+        let store = Store::open(dir.0.clone());
+        let hub = PushHub::load(&store, ["A", "B"]);
+        let ep = "https://web.push.apple.com/shared";
+        hub.subscribe(&store, &json!({"endpoint": ep, "keys": {"p256dh": "p1", "auth": "a1"}}), "A").unwrap();
+        assert_eq!(hub.subscribe(&store, &json!({"endpoint": ep, "keys": {"p256dh": "p2", "auth": "a1"}}), "B"), Err(409));
+        assert_eq!(hub.subscribe(&store, &json!({"endpoint": ep, "keys": {"p256dh": "p1", "auth": "a2"}}), "B"), Err(409));
+        assert_eq!(hub.status(&json!({"endpoint": ep}), "A").unwrap()["subscribed"], true);
+        assert_eq!(hub.status(&json!({"endpoint": ep}), "B").unwrap()["subscribed"], false);
+
+        assert_eq!(hub.subscribe(&store, &json!({"endpoint": ep, "keys": {"p256dh": "p1", "auth": "a1"}}), "B").unwrap()["subscribed"], true);
+        assert_eq!(hub.status(&json!({"endpoint": ep}), "A").unwrap()["subscribed"], false);
+        assert_eq!(hub.status(&json!({"endpoint": ep}), "B").unwrap()["subscribed"], true);
     }
 }

@@ -9,6 +9,21 @@ const agentsDot = byId("agents-dot");
 const composeFab = byId("compose-fab");
 const headerActions = byId("header-actions");
 const addProjectBtn = byId("add-project-btn");
+const LEVELS = ["look", "send", "approve"];
+const NOT_ALLOWED = "This device is not allowed to do that. Change it on your Mac in Settings, Environments.";
+let level = "approve";
+const may = (need) => LEVELS.indexOf(level) >= LEVELS.indexOf(need);
+
+function setLevel(value) {
+  if (value === undefined) return;
+  const next = LEVELS.includes(value) ? value : "look";
+  if (next === level) return;
+  level = next;
+  composeFab.hidden = !may("send");
+  if (view.name === "home") addProjectBtn.hidden = headerActions.hidden = !may("approve");
+  lastPickerSig = "";
+  updateComposerControls(false);
+}
 const changesBtn = byId("changes-btn");
 const stopBtn = byId("stop");
 const pillDivider = byId("pill-divider");
@@ -177,6 +192,8 @@ const measureCanvas = document.createElement("canvas");
 const measureCtx = measureCanvas.getContext("2d");
 
 let token = stored();
+let pairing = false;
+let pairingReq = 0;
 let view = { name: "home", arg: "" };
 let current = "";
 let rev = "";
@@ -615,7 +632,7 @@ async function changePush(failure, change) {
     await change();
   } catch (error) {
     if (error === 401) return signedOut();
-    pushState.error = error === 409 ? "Too many phones are subscribed. Pair again on your Mac to clear old ones." : failure;
+    pushState.error = error === 409 ? "Too many phones are subscribed. Remove old devices on your Mac." : failure;
   }
   pushState.busy = false;
   paintSettings();
@@ -709,7 +726,7 @@ function notifyCopy(mode) {
     return {
       heading: "Add Leo to your Home Screen",
       copy: "On iPhone, notifications only work in the Home Screen app.",
-      hint: "Tap Share, then Add to Home Screen. Open Leo from its icon. If it asks to pair, paste the link from your Mac.",
+      hint: "Tap Share, then Add to Home Screen. Open Leo from its icon. If it asks to pair, choose Pair a device on your Mac again.",
     };
   }
   if (mode === "denied") {
@@ -777,6 +794,50 @@ function syncPushSwitches() {
   }
 }
 
+async function exchangePair(candidate) {
+  const response = await fetch("/api/pair", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + candidate },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw response.status;
+  const data = await response.json();
+  if (!data || typeof data.key !== "string" || !data.key) throw 500;
+  return data;
+}
+
+async function pairFromHash(candidate) {
+  const req = ++pairingReq;
+  pairing = true;
+  try {
+    const paired = await exchangePair(candidate);
+    if (req !== pairingReq) return;
+    pairing = false;
+    const changed = paired.key !== token;
+    token = paired.key;
+    keep(token);
+    setLevel(paired.level);
+    if (changed) {
+      pushState.loaded = false;
+      pushState.subscribed = false;
+      revokeAllMedia();
+    }
+    note("");
+    route();
+  } catch (error) {
+    if (req !== pairingReq) return;
+    pairing = false;
+    route();
+    note(pairFailure(error), "error");
+  }
+}
+
+function pairFailure(error) {
+  return error === 401
+    ? "That pairing link is no longer valid. On your Mac, choose Pair a device."
+    : "Could not finish pairing. Check that your Mac is reachable, then pair again.";
+}
+
 function pairCard(title, message) {
   const form = el("form", "pair-form");
   const input = el("input", "pair-input");
@@ -794,19 +855,20 @@ function pairCard(title, message) {
     if (!candidate) return note("Paste the full pairing link or token from Leo on your Mac.", "error");
     submitBtn.disabled = true;
     try {
-      const response = await fetch("/api/threads", { headers: { Authorization: "Bearer " + candidate }, signal: AbortSignal.timeout(10000) });
-      if (!response.ok) throw response.status;
-      token = candidate;
+      const paired = await exchangePair(candidate);
+      token = paired.key;
       keep(token);
+      setLevel(paired.level);
       note("");
       route();
-    } catch {
-      note("That pairing link is no longer valid. Choose Pair a phone on your Mac.", "error");
+    } catch (error) {
+      note(pairFailure(error), "error");
     }
     submitBtn.disabled = false;
   });
   form.append(input, submitBtn);
-  return stateCard(title, message, null, form);
+  const tip = isStandalone() ? " Scanning the code opens your browser instead of this app, so use Copy link and paste it here." : "";
+  return stateCard(title, message + tip, null, form);
 }
 
 const tooLong = (text) => new TextEncoder().encode(text).length > 32000;
@@ -1219,8 +1281,8 @@ function updateComposerControls(animateLayout) {
   const key = draftKey();
   const opened = view.name === "thread" && current ? activeThread || rowPreview.get(decodeURIComponent(current)) : null;
   const locked = Boolean(opened?.archived || opened?.closed);
-  const visible = Boolean(key) && !locked;
-  setComposerVisible(visible, locked);
+  const visible = Boolean(key) && !locked && may("send");
+  setComposerVisible(visible, locked || Boolean(opened && !may("send")));
   syncReadonly(opened);
   if (!visible) return;
   const busy = Boolean(activeThread?.busy);
@@ -1505,6 +1567,7 @@ async function uploadSelectedFiles(files) {
         signal: AbortSignal.timeout(30000),
       });
       if (response.status === 401) return signedOut();
+      if (response.status === 403 && (await response.json().catch(() => null))?.needs) throw "level";
       if (!response.ok) throw response.status;
       const saved = await response.json();
       entry.id = saved.id;
@@ -1516,6 +1579,7 @@ async function uploadSelectedFiles(files) {
       removePendingFile(key, localId);
       updateComposerControls(false);
       if (error === 413) note(`${entry.name} is over 5 MB.`, "error");
+      else if (error === "level") note(NOT_ALLOWED, "error");
       else if (error === 403) note(WALLED_FILE, "error");
       else if (error === 400) note(`${entry.name} is not a supported file type.`, "error");
       else note(`Could not upload ${entry.name}. Try again.`, "error");
@@ -1638,7 +1702,7 @@ function closeActionSheet(returnFocus = true) {
 }
 
 function openProjectSheet() {
-  if (!projectsCache.length) return go("add", 1);
+  if (!projectsCache.length) return may("approve") ? go("add", 1) : undefined;
   if (projectsCache.length === 1) return go("new=" + projectsCache[0].id);
   lastFocusedBeforeSheet = document.activeElement;
   const card = el("div", "group");
@@ -1655,7 +1719,7 @@ function openProjectSheet() {
     go("add", 1);
   });
   addRow.append(icon("folderPlus", "glyph"), el("span", "name", "Add project"), icon("chevron", "row-chevron"));
-  card.append(addRow);
+  if (may("approve")) card.append(addRow);
   projectList.replaceChildren(card);
   projectSheetOpen = true;
   projectSheet.setAttribute("aria-hidden", "false");
@@ -1926,7 +1990,7 @@ function renderPicker() {
         star.setAttribute("aria-pressed", String(fav));
         star.setAttribute("aria-label", fav ? `Remove ${model.label} from favorites` : `Add ${model.label} to favorites`);
         star.append(icon("star", ""));
-        wrap.append(pick, star);
+        wrap.append(pick, ...(may("approve") ? [star] : []));
         return wrap;
       }),
     );
@@ -2131,9 +2195,13 @@ async function api(path, body, method, timeoutMs) {
     options.body = JSON.stringify(body);
   }
   const response = await authed(path, options);
+  if (response.status === 403 && (await response.json().catch(() => null))?.needs) throw "level";
   if (!response.ok) throw response.status;
   const data = response.status === 202 ? null : await response.json();
-  if (path === "/api/threads") observeAlerts(data);
+  if (path === "/api/threads") {
+    setLevel(data.level);
+    observeAlerts(data);
+  }
   return data;
 }
 
@@ -2172,7 +2240,7 @@ async function act(thread, action, body, key, refused) {
     if (error === 401) signedOut();
     else {
       done = false;
-      note(refused[error] || "That did not go through. Try again.", "error");
+      note(error === "level" ? NOT_ALLOWED : refused[error] || "That did not go through. Try again.", "error");
     }
   }
   sending.delete(key);
@@ -2280,7 +2348,7 @@ function runSwipeAction(thread, mode) {
 
 function attachSwipe(node, thread) {
   const mode = rowPrefs().swipe;
-  if (mode === "off" || thread.archived || thread.closed) return node;
+  if (mode === "off" || !may("send") || thread.archived || thread.closed) return node;
   if (mode === "archive" && (thread.parent || thread.captain)) return node;
   if (mode === "stop" && thread.status !== "Running" && thread.status !== "WaitingApproval") return node;
   const wrap = el("div", "swipe-wrap");
@@ -2438,7 +2506,7 @@ function showHome(data) {
     section.append(sectionLabel("Projects"));
     if (!projects.length) {
       const card = el("div", "group");
-      card.append(el("p", "hint", "No projects yet. Tap Add project to start an agent."));
+      card.append(el("p", "hint", may("approve") ? "No projects yet. Tap Add project to start an agent." : "No projects yet. Add one on your Mac."));
       section.append(card);
     }
     for (const project of projects) {
@@ -2452,7 +2520,7 @@ function showHome(data) {
       start.lastChild.append(shape("path", { d: "M12 5v14M5 12h14" }));
       head.append(projectMark(project), el("h3", "", project.name));
       if (roots.length) head.append(el("span", "project-count", String(roots.length)));
-      head.append(start);
+      if (may("send")) head.append(start);
       card.append(head);
       for (const root of roots) {
         card.append(...[[root, 0], ...under(root.id, 1)].map((found) => worker(found)));
@@ -2489,7 +2557,7 @@ function keepWorkingBlock(data) {
   section.append(sectionLabel("While you\u2019re away", active ? { group: "working" } : {}));
   const card = el("div", "group");
   const row = button("", "row setting", () => openKeepWorkingSheet());
-  row.disabled = offline || (!running && !active);
+  row.disabled = offline || !may("send") || (!running && !active);
   const label = el("span", "label");
   label.append(
     el("span", "name", "Keep working"),
@@ -2858,7 +2926,7 @@ function showUsage(data) {
   const drawKey = "usage:" + JSON.stringify(
     providers.map((p) => [
       p.id,
-      (p.limits || []).map((w) => [w.window, w.label, Math.round(Number(w.remaining) || 0), w.resetsAt]),
+      (p.limits || []).map((w) => [w.window, w.label, w.remaining === null ? null : Math.round(Number(w.remaining) || 0), w.resetsAt]),
     ]),
   );
   const rebuilt = draw(data, () => {
@@ -2887,17 +2955,17 @@ function showUsage(data) {
         return card;
       }
       for (const win of prov.limits) {
-        const rem = Math.max(0, Math.min(100, Number(win.remaining) || 0));
-        const low = rem <= LOW_PLAN_PERCENT;
+        const rem = typeof win.remaining === "number" ? Math.max(0, Math.min(100, win.remaining)) : null;
+        const low = rem !== null && rem <= LOW_PLAN_PERCENT;
         const wrap = el("div", "usage-window");
         const top = el("div", "usage-row");
         top.append(
           el("span", "usage-label", win.label || win.window || "Plan"),
-          el("span", low ? "usage-pct is-low" : "usage-pct", `${Math.round(rem)}% left`),
+          el("span", low ? "usage-pct is-low" : "usage-pct", rem === null ? "Unknown" : `${Math.round(rem)}% left`),
         );
         const track = el("div", "usage-track");
         const fill = el("div", `usage-fill ${prov.id}${low ? " is-low" : ""}`);
-        fill.style.width = `${rem}%`;
+        fill.style.width = `${rem ?? 0}%`;
         track.append(fill);
         let markEl = null;
         if (typeof win.paceLeft === "number") {
@@ -2907,7 +2975,7 @@ function showUsage(data) {
         }
         wrap.append(top, track);
         const resetCopy = usageResetCopy(win, now);
-        const pace = paceText(rem, win.paceLeft);
+        const pace = rem === null ? null : paceText(rem, win.paceLeft);
         let paceEl = null;
         if (resetCopy || pace) {
           const meta = el("div", "usage-meta");
@@ -3391,7 +3459,7 @@ function settingsScreens() {
 }
 
 const allScreens = () => (settingsData ? settingsScreens().flatMap((group) => group.screens) : []);
-const editable = (row) => Boolean(row.field || row.local !== undefined || row.action);
+const editable = (row) => Boolean(row.local !== undefined || (may("approve") && (row.field || row.action)));
 const canChange = (screen) => (screen.editable !== undefined ? screen.editable : (screen.rows || []).some(editable));
 const settingsRow = (field) => allScreens().flatMap((screen) => screen.rows || []).find((row) => row.field === field);
 
@@ -3467,7 +3535,7 @@ function settingRow(first) {
   const value = el("span", "setting-value");
   const current = () => (saving.has(row.field) ? saving.get(row.field) : row.value);
   const change = (next) => (row.field ? saveSetting(row.field, next) : setLook({ [row.local]: next }));
-  const locked = () => Boolean(row.fixed || (row.field && offline));
+  const locked = () => Boolean(row.fixed || (row.field && offline) || ((row.field || row.action) && !may("approve")));
   let node;
   let update = () => {};
 
@@ -3991,7 +4059,7 @@ async function signOutPhone() {
   }
   signedOut("manual");
   if (pushFailed) {
-    note("Signed out, but could not turn off push notifications. Pair again on your Mac to clear them.", "error");
+    note("Signed out, but could not turn off push notifications. Remove this device on your Mac to clear them.", "error");
   }
 }
 
@@ -4264,7 +4332,7 @@ async function submit(key, control, path, body, refused, done) {
     done(made, view === at);
   } catch (error) {
     if (error === 401) signedOut();
-    else if (view === at) note(refused[error] || "That did not go through. Try again.", "error");
+    else if (view === at) note(error === "level" ? NOT_ALLOWED : refused[error] || "That did not go through. Try again.", "error");
   }
   sending.delete(key);
   control.disabled = false;
@@ -4610,13 +4678,13 @@ function place(nodes) {
 }
 
 function syncReadonly(thread) {
-  const locked = Boolean(thread?.archived || thread?.closed);
+  const locked = Boolean(thread && (thread.archived || thread.closed || !may("send")));
   readonlyBar.classList.toggle("is-visible", locked);
   readonlyBar.setAttribute("aria-hidden", String(!locked));
   readonlyBar.inert = !locked;
   if (!locked) return;
-  byId("readonly-text").textContent = thread.closed ? "This project is closed on your Mac" : "This thread is archived";
-  unarchiveBtn.hidden = !thread.archived || Boolean(thread.parent);
+  byId("readonly-text").textContent = thread.closed ? "This project is closed on your Mac" : thread.archived ? "This thread is archived" : "This device can only look";
+  unarchiveBtn.hidden = !may("send") || !thread.archived || Boolean(thread.parent);
   unarchiveBtn.disabled = sending.has("unarchive" + current);
   document.documentElement.style.setProperty("--composer-h", `${readonlyBar.offsetHeight + 12}px`);
 }
@@ -4675,7 +4743,7 @@ function splitFilePath(path) {
 }
 
 function syncChangesBar(data) {
-  const show = Boolean(view.name === "changes" && data && !data.readonly && data.hasRepo && !data.prError);
+  const show = Boolean(may("send") && view.name === "changes" && data && !data.readonly && data.hasRepo && !data.prError);
   if (!show) {
     changesBar.classList.remove("is-visible");
     changesBar.setAttribute("aria-hidden", "true");
@@ -4739,6 +4807,10 @@ function syncChangesBar(data) {
       disabled = false;
       onClick = () => openMergeSheet(openPr, data);
     }
+  }
+  if (!disabled && btnLabel !== "Fix" && !may("approve")) {
+    text = btnLabel === "Merge" ? "Merge on your Mac" : "Create it on your Mac";
+    disabled = true;
   }
   changesBarText.textContent = text;
   changesBarBtn.textContent = btnLabel;
@@ -5105,12 +5177,12 @@ function showThread(data) {
   if (data.background) syncSky(data.background);
   headerFromThread(thread);
   workers = thread.workers;
-  const showStop = !locked && Boolean(thread.busy || workers);
+  const showStop = may("send") && !locked && Boolean(thread.busy || workers);
   stopBtn.hidden = !showStop;
   stopBtn.disabled = sending.has("stop" + current);
   renderChangesPill(thread);
   const showChangesBtn = !changesBtn.hidden;
-  const showNewBtn = !thread.closed;
+  const showNewBtn = may("send") && !thread.closed;
   chatNewBtn.hidden = !showNewBtn;
   pillDivider.hidden = !((showChangesBtn || showStop) && showNewBtn);
   headerActions.hidden = !showChangesBtn && !showStop && !showNewBtn;
@@ -5121,7 +5193,7 @@ function showThread(data) {
     rev = data.rev;
   }
   const outbound = pendingOutbound.get(current) || [];
-  const key = current + JSON.stringify([locked, items, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound]);
+  const key = current + JSON.stringify([level, locked, items, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound]);
   if (key === shown) return;
   const isInitial = seededThread !== current;
   const atEnd = isInitial || pinnedToBottom;
@@ -5150,7 +5222,7 @@ function showThread(data) {
     seenItemIds.add(item.id);
     let enriched = item;
     if (item.kind === "child") enriched = { ...item, agent: crew.get(item.thread) };
-    else if (locked && item.waiting) enriched = { ...item, locked: true };
+    else if ((locked || !may("approve")) && item.waiting) enriched = { ...item, locked: true };
     nodes.push(cached(item.id, enriched, () => entry(enriched), isNew));
     i += 1;
   }
@@ -5185,7 +5257,7 @@ function showThread(data) {
   if (atEnd) {
     content.scrollTop = content.scrollHeight;
     pinnedToBottom = true;
-    const question = isInitial && !locked && items.findLast((item) => item.waiting && item.questions && !item.locked);
+    const question = isInitial && !locked && may("approve") && items.findLast((item) => item.waiting && item.questions && !item.locked);
     const lastUser = isInitial && !question && chatPrefs().openAtLast && items.findLast((item) => item.kind === "user");
     const target = question || lastUser;
     const top = target && built.get(target.id) ? Math.max(0, built.get(target.id).node.offsetTop - 108) : Infinity;
@@ -5255,6 +5327,10 @@ async function poll() {
     if (mine !== round) return;
     const status = typeof error === "number" ? error : error?.status;
     if (status === 401) return signedOut();
+    if (at.name === "add" && error === "level") {
+      content.replaceChildren(stateCard("Not allowed", NOT_ALLOWED));
+      return;
+    }
     if (at.name === "add" && (status === 403 || status === 404)) {
       content.replaceChildren(
         stateCard(
@@ -5319,14 +5395,16 @@ function signedOut(reason) {
   dismissBanner();
   pushState.subscribed = false;
   pushState.endpoint = "";
+  level = "approve";
+  composeFab.hidden = false;
   closeInfoSheet(false);
   closePicker(false);
   closeProjectSheet(false);
   closeActionSheet(false);
   revokeAllMedia();
   const body = reason === "manual"
-    ? "You signed out of this phone. On your Mac, choose Pair a phone to get back in, then scan the code or paste the link below."
-    : "This link no longer works. On your Mac, choose Pair a phone, then scan the code or paste the link below.";
+    ? "You signed out of this phone. On your Mac, open Settings, Environments, and choose Pair a device to get back in, then scan the code or paste the link below."
+    : "This link no longer works. On your Mac, open Settings, Environments, choose Pair a device, then scan the code or paste the link below.";
   content.replaceChildren(pairCard("Phone signed out", body));
   shown = "";
   activeThread = null;
@@ -5372,10 +5450,21 @@ function applyNavAnimation(dir) {
 
 function route() {
   const hash = new URLSearchParams(location.hash.slice(1));
-  if (hash.get("token")) {
-    token = hash.get("token");
-    keep(token);
+  if (hash.has("token")) {
+    const candidate = (hash.get("token") || "").trim();
     history.replaceState(null, "", "/");
+    if (candidate) {
+      if (!token) {
+        byId("title").textContent = "Leo Code";
+        byId("back").hidden = true;
+        setTabbarVisible(false);
+        setComposerVisible(false);
+        headerActions.hidden = true;
+        content.replaceChildren(loadingSkeleton());
+      }
+      pairFromHash(candidate);
+      return;
+    }
   }
   closeInfoSheet(false);
   closePicker(false);
@@ -5425,13 +5514,13 @@ function route() {
   byId("agent").hidden = true;
   byId("agent").dataset.face = "";
   subtitle("");
-  addProjectBtn.hidden = !(view.name === "home" && token);
+  addProjectBtn.hidden = !(view.name === "home" && token && may("approve"));
   changesBtn.hidden = true;
   changesBtn.dataset.sig = "";
   stopBtn.hidden = true;
   pillDivider.hidden = true;
   chatNewBtn.hidden = true;
-  headerActions.hidden = !(view.name === "home" && token);
+  headerActions.hidden = !(view.name === "home" && token && may("approve"));
   byId("title").textContent = {
     home: "Threads",
     agents: "Agents",
@@ -5476,10 +5565,13 @@ function route() {
     if (prevView.name !== view.name || prevView.arg !== view.arg) {
       if (!chatView) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
     }
+  } else if (pairing) {
+    byId("title").textContent = "Leo Code";
+    content.replaceChildren(loadingSkeleton());
   } else {
     byId("title").textContent = "Leo Code";
     content.replaceChildren(
-      pairCard("Pair this phone", "On your Mac, open Settings, Phone, choose Pair a phone, then scan the code or paste the link below."),
+      pairCard("Pair this phone", "On your Mac, open Settings, Environments, choose Pair a device, then scan the code or paste the link below."),
     );
     note("");
   }
@@ -5724,16 +5816,19 @@ composer.addEventListener("submit", async (event) => {
   const reqId = draftId(thread, text, attachments);
   const sendMode = altMode || chatPrefs().run;
   const hasImages = files.some((f) => f.image);
-  const effectiveMode = sendMode === "steer" && hasImages ? "queue" : sendMode;
+  const noSteer = sendMode === "steer" && activeThread?.busy && activeThread?.engine === "agy";
+  const effectiveMode = sendMode === "steer" && (hasImages || noSteer) ? "queue" : sendMode;
   const body = { text, id: reqId, mode: effectiveMode };
   if (attachments.length) body.attachments = attachments;
-  if (altMode) {
+  if (altMode || noSteer) {
     const msg = effectiveMode === "steer"
       ? "Sent as Steer"
       : sendMode === "steer" && hasImages
         ? "Queued (messages with images cannot steer)"
-        : "Sent as Queue";
-    note(msg, "good");
+        : noSteer
+          ? "Queued (Antigravity reads new messages when the turn ends)"
+          : "Sent as Queue";
+    note(msg, noSteer ? undefined : "good");
     noteClearTimer = setTimeout(() => note(""), 2200);
   }
   const savedDraftText = message.value;
@@ -5801,7 +5896,7 @@ window.addEventListener("popstate", () => {
   route();
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && token) {
+  if (document.visibilityState === "visible" && token && !pairing) {
     failures = 0;
     poll();
   }
