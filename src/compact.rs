@@ -248,7 +248,7 @@ fn noise(line: &str) -> bool {
     line.contains('\r') || cargo || npm
 }
 
-fn strip_ansi(text: &str) -> String {
+pub(crate) fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {

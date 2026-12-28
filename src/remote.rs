@@ -840,6 +840,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             Ok(out) => answer(200, out),
             Err((code, msg)) => answer(code, json!({"error": msg})),
         },
+        ("GET", ["api", "threads", id, "run"]) => match script_json(core, id) {
+            Ok(out) => answer(200, out),
+            Err((code, msg)) => answer(code, json!({"error": msg})),
+        },
         ("GET", ["api", "threads", id, "files"]) => match thread_files_json(core, id, &request.query) {
             Ok(out) => answer(200, out),
             Err((code, msg)) => answer(code, json!({"error": msg})),
@@ -878,6 +882,8 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             let outcome = match body {
                 Err(code) => Err(answer(code, json!({"error": "Invalid JSON request body."}))),
                 Ok(body) => match rest {
+                    ["threads", id, "run"] => script_start(core, remote, id, &body, &request.token, peer).map(|()| (202, json!({}))),
+                    ["threads", id, "run", "stop"] => script_stop(core, remote, id, &request.token, peer).map(|()| (200, json!({}))),
                     ["threads", id, "commit"] => git_commit(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "push"] => git_push(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "discard"] => git_discard(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
@@ -1542,6 +1548,8 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, t: &Thread) -> Value
     out["queue"] = json!(t.queue);
     out["hasRepo"] = json!(has_repo);
     out["hasFolder"] = json!(!cwd.is_empty());
+    out["hasScripts"] = json!(!t.walled && state.project(&t.project).is_some_and(|p| !p.scripts.is_empty()));
+    out["scriptRunning"] = json!(core.script_run(&t.id).is_some_and(|r| r.running()));
     out["changes"] = totals.map_or(Value::Null, |(added, removed)| json!({"added": added, "removed": removed}));
     let open = shown(state, t);
     out["crew"] = state.crew(&t.id).filter(|c| if open { shown(state, c) } else { readable(state, &c.id).is_some() }).map(|c| summary(state, c)).collect();
@@ -2844,6 +2852,52 @@ fn git_undo(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &s
     Ok(json!({"files": offer["files"]}))
 }
 
+const SCRIPT_LINES: usize = 400;
+
+fn script_thread(core: &Core, id: &str) -> Result<Vec<String>, (u16, String)> {
+    let state = core.lock();
+    let t = visible(&state, id).ok_or((404, "Thread not found.".to_string()))?;
+    if t.walled {
+        return Err((403, "Scripts on a walled thread run on your Mac.".into()));
+    }
+    Ok(state.project(&t.project).map(|p| p.scripts.clone()).unwrap_or_default())
+}
+
+fn script_output(raw: &str) -> (String, bool) {
+    let plain = crate::compact::strip_ansi(raw);
+    let lines: Vec<&str> = plain.lines().map(|line| line.trim_end_matches('\r').rsplit('\r').next().unwrap_or_default()).collect();
+    let cut = lines.len().saturating_sub(SCRIPT_LINES);
+    let (shown, redacted) = redact_secret_lines(lines[cut..].to_vec());
+    (shown.join("\n").trim_matches('\n').to_string(), redacted)
+}
+
+fn script_json(core: &Arc<Core>, id: &str) -> Result<Value, (u16, String)> {
+    let scripts = script_thread(core, id)?;
+    let run = core.script_run(id).map_or(Value::Null, |run| {
+        let (output, redacted) = script_output(&run.output());
+        json!({"script": run.script, "running": run.running(), "seconds": run.seconds(), "ended": run.ended(), "output": output, "redacted": redacted})
+    });
+    Ok(json!({"scripts": scripts, "run": run, "blocked": core.script_dir(id).err()}))
+}
+
+fn script_start(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<(), Reply> {
+    script_thread(core, id).map_err(refused)?;
+    let script = said(body, "script")?;
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
+    core.run_script(id, script).map_err(|e| refused((409, e)))?;
+    core.notice(id, format!("Started from your phone: {script}"));
+    core.log_event("remote", id, json!({"action": "run", "script": script, "peer": peer.ip.to_string()}));
+    Ok(())
+}
+
+fn script_stop(core: &Arc<Core>, remote: &Remote, id: &str, token: &str, peer: &Peer) -> Result<(), Reply> {
+    script_thread(core, id).map_err(refused)?;
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
+    core.stop_script(id);
+    core.log_event("remote", id, json!({"action": "run_stop", "peer": peer.ip.to_string()}));
+    Ok(())
+}
+
 fn pr_thread_cwd(core: &Core, id: &str, allow_walled: bool) -> Result<(String, bool), (u16, String)> {
     let state = core.lock();
     let t = visible(&state, id).ok_or((404, "Thread not found.".into()))?;
@@ -3603,6 +3657,9 @@ mod tests {
                 ("POST", at("push"), json!({}), Approve, 409),
                 ("POST", at("discard"), json!({}), Approve, 409),
                 ("POST", at("undo"), json!({}), Approve, 409),
+                ("GET", at("run"), Value::Null, Approve, 200),
+                ("POST", at("run"), json!({}), Approve, 400),
+                ("POST", at("run/stop"), json!({}), Approve, 200),
                 ("POST", at("pr/merge"), json!({}), Approve, 409),
                 ("GET", "/api/devices".into(), Value::Null, Approve, 404),
                 ("POST", "/api/devices".into(), json!({"level": "approve"}), Approve, 404),
@@ -4985,6 +5042,54 @@ mod tests {
         assert_eq!(r.send(&at("undo"), json!({"item": undo["item"], "files": undo["files"]})).0, 200);
         assert_eq!(read("app.txt"), "moved\n");
         assert!(!repo.join("new.txt").exists());
+    }
+
+    #[test]
+    fn the_phone_runs_only_saved_scripts_and_can_stop_them() {
+        let r = Running::new();
+        let folder = r._dir.0.join("app");
+        std::fs::create_dir_all(&folder).unwrap();
+        r.core.edit(&r.id, |t| t.cwd = Some(folder.to_string_lossy().into_owned()));
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let prints = "printf 'one\\rtwo\\n\\033[31mred\\033[0m\\nAWS=AKIAIOSFODNN7EXAMPLE\\n'; touch ran";
+        r.core.set_project_scripts(&project, vec![prints.into(), "sleep 60".into()]);
+        let at = |what: &str| format!("/api/threads/{}/{what}", r.id);
+        let finished = || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let run = r.get(&at("run")).1["run"].clone();
+                if run["running"] == false {
+                    return run;
+                }
+                assert!(Instant::now() < deadline, "{run}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+
+        assert_eq!(r.send(&at("run"), json!({"script": "touch ran"})).0, 409);
+        r.core.edit(&r.id, |t| t.walled = true);
+        assert_eq!((r.get(&at("run")).0, r.send(&at("run"), json!({"script": prints})).0), (403, 403));
+        r.core.edit(&r.id, |t| {
+            t.walled = false;
+            t.harness.pull.fixing = Some(Default::default());
+        });
+        assert!(r.get(&at("run")).1["blocked"].as_str().unwrap().contains("fixing"));
+        assert_eq!(r.send(&at("run"), json!({"script": prints})).0, 409);
+        r.core.edit(&r.id, |t| t.harness.pull.fixing = None);
+        assert!(!folder.join("ran").exists(), "nothing refused may run");
+
+        assert_eq!(r.send(&at("run"), json!({"script": prints})).0, 202);
+        let run = finished();
+        assert_eq!((run["ended"].as_str(), run["redacted"].as_bool()), (Some("finished"), Some(true)), "{run}");
+        let output = run["output"].as_str().unwrap();
+        assert!(output.contains("two\nred\n") && !output.contains("one") && !output.contains("AKIA"), "{output:?}");
+        assert!(r.core.lock().thread(&r.id).unwrap().items.iter().any(|i| i.text.contains("from your phone")));
+
+        assert_eq!(r.send(&at("run"), json!({"script": "sleep 60"})).0, 202);
+        assert_eq!(r.send(&at("run"), json!({"script": "sleep 60"})).0, 409);
+        assert_eq!(r.read()["thread"]["scriptRunning"], true);
+        assert_eq!(r.send(&at("run/stop"), json!({})).0, 200);
+        assert_eq!(finished()["ended"], "stopped");
     }
 
     #[test]

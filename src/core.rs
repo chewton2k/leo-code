@@ -13,6 +13,7 @@ mod plan;
 mod provider;
 pub(crate) mod pulls;
 mod review;
+mod run;
 pub(crate) mod schedule;
 mod turn;
 pub(crate) use review::{Finding, reviewer_for};
@@ -434,9 +435,33 @@ fn run_shell(
     on_spawn: impl FnOnce(u32),
     stop: impl Fn() -> bool,
 ) -> Result<String, (String, String)> {
+    let tail = Arc::new(Mutex::new(String::new()));
+    let kept = tail.clone();
+    let ran = run_shell_into(cmd, dir, envs, errors, timeout, on_spawn, stop, move |bytes| {
+        push_tail(&mut kept.lock().unwrap_or_else(|e| e.into_inner()), &String::from_utf8_lossy(bytes));
+    });
+    let out = std::mem::take(&mut *tail.lock().unwrap_or_else(|e| e.into_inner()));
+    match ran {
+        Ok(()) => Ok(out),
+        Err(why) => Err((why, out)),
+    }
+}
+
+/// `run_shell`, handing what the command prints to `keep` as it arrives.
+#[allow(clippy::too_many_arguments)]
+fn run_shell_into(
+    cmd: &str,
+    dir: &str,
+    envs: &[(&str, &str)],
+    errors: bool,
+    timeout: Duration,
+    on_spawn: impl FnOnce(u32),
+    stop: impl Fn() -> bool,
+    mut keep: impl FnMut(&[u8]) + Send + 'static,
+) -> Result<(), String> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
-    let start_error = |e: std::io::Error| (format!("could not start it: {e}"), String::new());
+    let start_error = |e: std::io::Error| format!("could not start it: {e}");
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     let (mut reader, writer) = std::io::pipe().map_err(start_error)?;
     let mut command = Command::new(shell);
@@ -448,8 +473,6 @@ fn run_shell(
     // The command holds the pipe's write ends; the reader only sees the end once they are gone.
     drop(command);
     on_spawn(child.id());
-    let tail = Arc::new(Mutex::new(String::new()));
-    let kept = tail.clone();
     // Drained on its own thread so a chatty command never blocks on a full pipe.
     let drain = std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -457,7 +480,7 @@ fn run_shell(
             if n == 0 {
                 break;
             }
-            push_tail(&mut kept.lock().unwrap_or_else(|e| e.into_inner()), &String::from_utf8_lossy(&buf[..n]));
+            keep(&buf[..n]);
         }
     });
     let deadline = Instant::now() + timeout;
@@ -479,11 +502,7 @@ fn run_shell(
     while !drain.is_finished() && Instant::now() < grace {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let out = std::mem::take(&mut *tail.lock().unwrap_or_else(|e| e.into_inner()));
-    match failed {
-        None => Ok(out),
-        Some(why) => Err((why, out)),
-    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// Run a metric command: the last number it prints, or why it failed (non-zero exit, no number, timeout).
@@ -600,6 +619,8 @@ pub struct Core {
     setting_up: Mutex<HashSet<String>>,
     /// Active worktree comparisons, locked after `state`.
     change_turns: Mutex<HashMap<String, ChangeTurn>>,
+    /// Thread -> its latest project script. Locked after `state`.
+    runs: Mutex<HashMap<String, Arc<run::Run>>>,
     /// Thread -> (run token, pid of its running goal metric; 0 until spawned). Locked innermost, after `state`.
     metrics: Mutex<HashMap<String, (u64, u32)>>,
     /// Thread -> the turn already warned about silence.
@@ -742,6 +763,7 @@ impl Core {
             setting_up: Mutex::new(HashSet::new()),
             change_turns: Mutex::new(HashMap::new()),
             metrics: Mutex::new(HashMap::new()),
+            runs: Mutex::default(),
             stalled: Mutex::new(HashMap::new()),
             retried: Mutex::new(HashMap::new()),
             fix_shells: Mutex::new(Vec::new()),
@@ -3072,6 +3094,10 @@ impl Core {
 
     /// Archive or restore a thread together with its workers.
     pub fn set_archived(self: &Arc<Self>, thread: &str, archived: bool) {
+        if archived {
+            let family = self.lock().family_ids(thread);
+            family.iter().for_each(|id| self.stop_script(id));
+        }
         let sides = if archived {
             let st = self.lock();
             st.family_ids(thread).into_iter().filter(|id| st.thread(id).is_some_and(Thread::is_side_chat)).collect()
@@ -3109,6 +3135,8 @@ impl Core {
 
     fn delete_inner(self: &Arc<Self>, thread: &str, force: bool) {
         self.cancel(thread);
+        let family = self.lock().family_ids(thread);
+        family.iter().for_each(|id| self.stop_script(id));
         let (worktrees, undo_refs) = self.update(|st| {
             let ids = st.family_ids(thread);
             if let Some(endpoint) = self.mcp.get() {

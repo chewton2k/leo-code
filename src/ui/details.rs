@@ -269,6 +269,13 @@ impl App {
     fn script_rows(&mut self, ui: &mut Ui) {
         let Some(project) = self.project.clone() else { return };
         let Some(scripts) = self.core.lock().project(&project).map(|p| p.scripts.clone()) else { return };
+        let running = self.thread.as_deref().and_then(|id| self.core.script_run(id)).filter(|run| run.running());
+        if let Some((run, id)) = running.zip(self.thread.clone()) {
+            let label = format!("Stop {}", run.script);
+            if line(ui, &label, icon::STOP, p().agent, |ui| name(ui, &label)).clicked() {
+                self.core.stop_script(&id);
+            }
+        }
         let mut remove = None;
         for (i, script) in scripts.iter().enumerate() {
             let run = line(ui, script, icon::PLAY, p().muted, |ui| {

@@ -45,6 +45,8 @@ const changesBarBtn = byId("changes-bar-btn");
 const changesBarAlt = byId("changes-bar-alt");
 const commitMessage = byId("commit-message");
 const undoBtn = byId("undo-btn");
+const runBtn = byId("run-btn");
+const runStop = byId("run-stop");
 const fileBar = byId("file-bar");
 const fileAskBtn = byId("file-ask-btn");
 const actionSheet = byId("action-sheet");
@@ -175,6 +177,7 @@ const PATHS = {
   stopcircle: ["M9 9h6v6H9z"],
   checkcircle: ["M8.5 12.5l2.5 2.5 4.5-5"],
   stop: ["M7 7h10v10H7z"],
+  play: ["M8 5l11 7-11 7z"],
   refresh: ["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"],
   gauge: ["M12 14l4-4", "M3.34 19a10 10 0 1 1 17.32 0"],
   lock: ["M7 11V8a5 5 0 0 1 10 0v3", "M5 11h14v10H5z"],
@@ -923,6 +926,7 @@ function viewKey(v) {
   if (v.name === "add") return "add:" + v.arg;
   if (v.name === "files") return "files:" + v.arg + ":" + (v.dir || "");
   if (v.name === "file") return "file:" + v.arg + ":" + (v.path || "");
+  if (v.name === "run") return "run:" + v.arg;
   return v.name;
 }
 
@@ -5223,6 +5227,10 @@ function syncChangesBar(data) {
     changesBarBtn.disabled = !action.run;
     changesBarBtn.onclick = action.run || null;
   }
+  showChangesBar();
+}
+
+function showChangesBar() {
   changesBar.classList.add("is-visible");
   changesBar.setAttribute("aria-hidden", "false");
   changesBar.inert = false;
@@ -5321,6 +5329,136 @@ function committedCard(data, done) {
   card.append(row);
   section.append(card);
   return section;
+}
+
+function clock(seconds) {
+  const s = Math.max(0, Math.floor(seconds || 0));
+  const tail = `${String(Math.floor(s / 60) % 60)}:${String(s % 60).padStart(2, "0")}`;
+  return s < 3600 ? tail : `${Math.floor(s / 3600)}:${tail.padStart(5, "0")}`;
+}
+
+function runState(run) {
+  if (run.running) return `Running for ${clock(run.seconds)}`;
+  const how = run.ended === "finished" ? "Finished" : run.ended === "stopped" ? "Stopped" : `Failed, ${run.ended},`;
+  return `${how} after ${clock(run.seconds)}`;
+}
+
+async function startScript(script) {
+  const thread = current;
+  const key = `run:${thread}`;
+  if (actionInFlight.has(key)) return;
+  actionInFlight.add(key);
+  try {
+    await apiAction(`/api/threads/${thread}/run`, { script });
+    viewCache.delete("run:" + thread);
+    if (current === thread) {
+      if (view.name === "run") await poll();
+      else go("run=" + thread);
+    }
+  } catch (error) {
+    if (error?.status === 401) signedOut();
+    else note(error?.message || "Could not run the script.", "error");
+  } finally {
+    actionInFlight.delete(key);
+  }
+}
+
+async function openRunSheet() {
+  const thread = current;
+  const loading = openActionSheet("Run on your Mac", [loadingSkeleton()]);
+  let data;
+  try {
+    data = await apiAction(`/api/threads/${thread}/run`);
+  } catch (error) {
+    if (error?.status === 401) return signedOut();
+    if (actionSheetOpen && actionSheetToken === loading) closeActionSheet(true);
+    return note(error?.message || "Could not load the scripts.", "error");
+  }
+  if (!actionSheetOpen || actionSheetToken !== loading) return;
+  if (data.run?.running) {
+    closeActionSheet(false);
+    return go("run=" + thread);
+  }
+  const card = el("div", "group flat");
+  for (const script of data.scripts) {
+    const row = button("", "row", () => {
+      closeActionSheet(true);
+      startScript(script);
+    });
+    row.disabled = Boolean(data.blocked);
+    const label = el("span", "label");
+    label.append(el("span", "name script-name", script), el("span", "meta", "Saved script"));
+    row.append(icon("play", "glyph"), label);
+    card.append(row);
+  }
+  if (data.run) {
+    const row = button("", "row", () => {
+      closeActionSheet(false);
+      go("run=" + thread);
+    });
+    const label = el("span", "label");
+    label.append(el("span", "name", "Last output"), el("span", "meta meta-clip", `${data.run.script} \u00b7 ${runState(data.run)}`));
+    row.append(icon("file", "glyph"), label, icon("chevron", "row-chevron"));
+    card.append(row);
+  }
+  const nodes = data.blocked ? [el("p", "sheet-warn", data.blocked), card] : [card];
+  nodes.push(el("p", "setting-footer", "Add or change scripts on your Mac."));
+  openActionSheet("Run on your Mac", nodes);
+}
+
+function showRun(data) {
+  viewCache.set("run:" + current, data);
+  const run = data.run;
+  const thread = current;
+  runStop.hidden = !run?.running || !may("approve");
+  headerActions.hidden = runStop.hidden;
+  runStop.onclick = async () => {
+    runStop.disabled = true;
+    try {
+      await apiAction(`/api/threads/${thread}/run/stop`, {});
+    } catch (error) {
+      if (error?.status === 401) return signedOut();
+      note(error?.message || "Could not stop the script.", "error");
+    }
+    if (current === thread) await poll();
+    runStop.disabled = false;
+  };
+  byId("title").textContent = run?.script || "Run";
+  if (!run) {
+    hideChangesBar();
+    draw(data, () => [stateCard("Nothing has run yet", "Choose a script with the Run button in the thread.", stateIcon("play"))], "run:none:" + thread);
+    return;
+  }
+  let box = content.querySelector(".run-view");
+  if (!box || box.dataset.thread !== thread) {
+    box = el("section", "block run-view");
+    box.dataset.thread = thread;
+    const live = el("div", "run-live");
+    live.append(el("span", "run-dot"), el("span", "run-state"));
+    box.append(live, el("p", "file-note"), el("pre", "run-output"));
+    content.replaceChildren(box);
+    shown = "run:" + thread;
+  }
+  const [live, hint, output] = box.children;
+  live.dataset.state = run.running ? "running" : run.ended === "finished" || run.ended === "stopped" ? "done" : "failed";
+  live.lastChild.textContent = runState(run);
+  hint.textContent = run.redacted ? "Lines that looked like secrets were hidden." : "";
+  hint.hidden = !run.redacted;
+  const text = run.output || (run.running ? "Waiting for output\u2026" : "It printed nothing.");
+  if (output.textContent !== text) {
+    const follow = content.scrollHeight - content.scrollTop - content.clientHeight < 80;
+    output.textContent = text;
+    if (follow) content.scrollTop = content.scrollHeight;
+  }
+  if (run.running || !may("approve") || data.blocked || !data.scripts.includes(run.script)) return hideChangesBar();
+  changesBar.classList.add("is-form");
+  changesBarText.hidden = true;
+  commitMessage.hidden = true;
+  changesBarAlt.hidden = true;
+  changesBarBtn.textContent = "Run again";
+  changesBarBtn.disabled = false;
+  changesBarBtn.onclick = () => startScript(run.script);
+  showChangesBar();
 }
 
 function checkVisual(state) {
@@ -5974,11 +6112,15 @@ function showThread(data) {
   const showFilesBtn = Boolean(thread.hasFolder) && !thread.hasRepo;
   filesBtn.hidden = !showFilesBtn;
   renderChangesPill(thread);
+  const showRunBtn = may("approve") && !locked && Boolean(thread.hasScripts);
+  runBtn.hidden = !showRunBtn;
+  runBtn.classList.toggle("is-running", Boolean(thread.scriptRunning));
+  runBtn.setAttribute("aria-label", thread.scriptRunning ? "Running script" : "Run");
   const showChangesBtn = !changesBtn.hidden;
   const showNewBtn = may("send") && !thread.closed;
   chatNewBtn.hidden = !showNewBtn;
-  pillDivider.hidden = !((showFilesBtn || showChangesBtn || showStop) && showNewBtn);
-  headerActions.hidden = !showFilesBtn && !showChangesBtn && !showStop && !showNewBtn;
+  pillDivider.hidden = !((showFilesBtn || showRunBtn || showChangesBtn || showStop) && showNewBtn);
+  headerActions.hidden = !showFilesBtn && !showRunBtn && !showChangesBtn && !showStop && !showNewBtn;
   updateComposerControls(false);
   if (pickerOpen) renderPicker();
   if (data.items) {
@@ -6077,6 +6219,7 @@ const screens = {
   changes: showChanges,
   files: showFiles,
   file: showFile,
+  run: showRun,
   new: showNew,
   add: showAdd,
   settings: showSettings,
@@ -6086,6 +6229,7 @@ const screens = {
 function fetched(at) {
   if (at.name === "thread") return api(`/api/threads/${at.arg}?rev=${rev}`);
   if (at.name === "changes") return apiAction(`/api/threads/${at.arg}/changes`, undefined, 30000);
+  if (at.name === "run") return apiAction(`/api/threads/${at.arg}/run`);
   if (at.name === "files") {
     const params = new URLSearchParams();
     if (filesQuery.trim()) params.set("q", filesQuery.trim());
@@ -6249,6 +6393,7 @@ function signedOut(reason) {
 
 function parse(hash) {
   if (hash.get("changes")) return { name: "changes", arg: encodeURIComponent(hash.get("changes")) };
+  if (hash.get("run")) return { name: "run", arg: encodeURIComponent(hash.get("run")) };
   if (hash.get("files")) return { name: "files", arg: encodeURIComponent(hash.get("files")), dir: hash.get("dir") || "" };
   if (hash.get("file")) return { name: "file", arg: encodeURIComponent(hash.get("file")), path: hash.get("path") || "" };
   if (hash.get("t")) return { name: "thread", arg: encodeURIComponent(hash.get("t")) };
@@ -6308,7 +6453,7 @@ function route() {
   if (shown && view.name !== "thread") scrolled.set(view.name + view.arg, content.scrollTop);
   const prevView = view;
   view = parse(new URLSearchParams(location.hash.slice(1)));
-  current = (view.name === "thread" || view.name === "changes" || view.name === "files" || view.name === "file") ? view.arg : "";
+  current = (view.name === "thread" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "run") ? view.arg : "";
   if (view.name === "changes" && changesThread !== current) {
     changesThread = current;
     changesData = null;
@@ -6354,9 +6499,9 @@ function route() {
   headerEl.dataset.mode = tabView ? "tab" : chatView ? "chat" : "sub";
   headerEl.classList.remove("is-scrolled");
   content.classList.toggle("chat", chatView);
-  content.classList.toggle("sub", view.name === "add" || view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file");
+  content.classList.toggle("sub", view.name === "add" || view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "run");
   content.classList.remove("tabbed");
-  content.classList.toggle("barred", view.name === "changes" || view.name === "file");
+  content.classList.toggle("barred", view.name === "changes" || view.name === "file" || view.name === "run");
   if (view.name !== "changes") syncChangesBar(null);
   if (view.name !== "file") syncFileBar(null);
   applyNavAnimation(navDir);
@@ -6373,6 +6518,9 @@ function route() {
   changesBtn.hidden = true;
   changesBtn.dataset.sig = "";
   undoBtn.hidden = true;
+  runBtn.hidden = true;
+  runStop.hidden = true;
+  runStop.disabled = false;
   stopBtn.hidden = true;
   pillDivider.hidden = true;
   chatNewBtn.hidden = true;
@@ -6387,6 +6535,7 @@ function route() {
     thread: "",
     changes: "Changes",
     files: "Files",
+    run: "Run",
     file: (view.path || "").split("/").pop() || "File",
     new: "New thread",
     add: "Add project",
@@ -6405,6 +6554,9 @@ function route() {
   } else if (view.name === "changes") {
     const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get("thread:" + current)?.thread;
     if (preview) subtitle(preview.captain?.name || preview.title || "");
+  } else if (view.name === "run") {
+    const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get("thread:" + current)?.thread;
+    subtitle(preview?.captain?.name || preview?.title || "");
   } else if (view.name === "files") {
     const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get("thread:" + current)?.thread;
     subtitle(view.dir || preview?.captain?.name || preview?.title || "");
@@ -6686,7 +6838,7 @@ window.addEventListener("keydown", (event) => {
     else if (infoSheetOpen) closeInfoSheet(true);
     else if (pickerOpen) closePicker(true);
     else if (projectSheetOpen) closeProjectSheet(true);
-    else if (view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file") byId("back").click();
+    else if (view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "run") byId("back").click();
     else if (view.name === "settings" && searching) toggleSearch();
   }
 });
@@ -6726,7 +6878,7 @@ byId("back").addEventListener("click", () => {
   navDir = "back";
   if (history.state?.depth > 0) history.back();
   else if (view.name === "setting") replace("tab=settings", "back");
-  else if (view.name === "changes") replace("t=" + decodeURIComponent(current), "back");
+  else if (view.name === "changes" || view.name === "run") replace("t=" + decodeURIComponent(current), "back");
   else if (view.name === "file") {
     const slash = (view.path || "").lastIndexOf("/");
     replace(filesHash(current, slash > 0 ? view.path.slice(0, slash) : ""), "back");
@@ -6810,6 +6962,10 @@ if (mediaViewerStage) {
     panning = false;
   }, { passive: true });
 }
+runBtn.addEventListener("click", () => {
+  if (activeThread?.scriptRunning) go("run=" + current);
+  else openRunSheet();
+});
 filesBtn.addEventListener("click", () => {
   if (current) go(filesHash(current, ""));
 });
