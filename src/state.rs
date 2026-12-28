@@ -985,6 +985,7 @@ pub struct Settings {
     pub panel_order: Vec<String>,
     pub reduce_motion: bool,
     pub remote: bool,
+    pub stay_reachable: bool,
     /// System notification when an agent finishes or needs you while leo is in the background.
     pub notify: bool,
     pub notify_finished: bool,
@@ -1100,6 +1101,7 @@ impl Default for Settings {
             panel_order: vec![],
             reduce_motion: false,
             remote: false,
+            stay_reachable: true,
             notify: true,
             notify_finished: true,
             notify_approval: true,

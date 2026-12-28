@@ -118,6 +118,9 @@ impl App {
             setting(ui, false, |ui| label_with_note(ui, "Let other devices connect", "Over Tailscale only. Turning this off disconnects all of them."), |ui| {
                 switch(ui, "Let other devices connect", &mut next.remote);
             });
+            setting(ui, true, |ui| label_with_note(ui, "Stay reachable while plugged in", "Stops this Mac sleeping so paired devices can connect. Closing the lid still sleeps it."), |ui| {
+                switch(ui, "Stay reachable while plugged in", &mut next.stay_reachable);
+            });
         });
 
         ui.add_space(28.0);
