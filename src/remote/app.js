@@ -77,6 +77,7 @@ const mediaViewer = byId("media-viewer");
 const mediaViewerTitle = byId("media-viewer-title");
 const mediaViewerNote = byId("media-viewer-note");
 const mediaViewerZoom = byId("media-viewer-zoom");
+const mediaViewerFit = byId("media-viewer-fit");
 const mediaViewerStage = byId("media-viewer-stage");
 const mediaViewerClose = byId("media-viewer-close");
 const skyEl = byId("sky");
@@ -101,6 +102,7 @@ const mediaCache = new Map();
 const MEDIA_CACHE_CAP = 64;
 const MOCKUP_CSP = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; style-src \'unsafe-inline\'; img-src data:; font-src data:;">';
 let mediaViewerOpen = false;
+let mediaCloseTimer = 0;
 let mediaViewState = { scale: 1, x: 0, y: 0, img: null, lastTap: 0 };
 const seenItemIds = new Set();
 const pendingModelQueue = new Map();
@@ -193,6 +195,7 @@ const PATHS = {
 };
 const MAX_FILES = 4;
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const DESKTOP_MOCKUP_WIDTH = 980;
 const MAX_TOTAL_BYTES = 10 * 1024 * 1024;
 const LOW_PLAN_PERCENT = 10;
 const LEO_ONLY = "Commands starting with /leo: only work on your Mac.";
@@ -2188,14 +2191,40 @@ function paintViewerTransform(animate) {
   mediaZoomLabel();
 }
 
+const hasViewport = (html) => /<meta\b[^>]*\bname\s*=\s*["']?viewport\b/i.test(html);
+
+function mockupFrame(html, title) {
+  const frame = el("iframe");
+  frame.setAttribute("sandbox", "");
+  frame.setAttribute("referrerpolicy", "no-referrer");
+  frame.title = title;
+  frame.srcdoc = html;
+  return frame;
+}
+
+function fitMockup(box, frame, desktop) {
+  if (!desktop || !box.clientWidth) {
+    frame.style.width = frame.style.height = frame.style.transform = "";
+    return;
+  }
+  const width = Math.max(box.clientWidth, DESKTOP_MOCKUP_WIDTH);
+  const scale = box.clientWidth / width;
+  frame.style.width = `${width}px`;
+  frame.style.height = `${box.clientHeight / scale}px`;
+  frame.style.transform = `scale(${scale})`;
+}
+
 function closeMediaViewer() {
   if (!mediaViewerOpen || !mediaViewer) return;
   mediaViewerOpen = false;
   mediaViewer.classList.remove("is-open");
   mediaViewer.setAttribute("aria-hidden", "true");
   mediaViewState = { scale: 1, x: 0, y: 0, img: null, lastTap: 0 };
-  mediaViewerStage.replaceChildren();
-  mediaViewer.hidden = true;
+  clearTimeout(mediaCloseTimer);
+  mediaCloseTimer = setTimeout(() => {
+    mediaViewerStage.replaceChildren();
+    mediaViewer.hidden = true;
+  }, reducedMotion() ? 0 : 180);
   if (lastFocusedBeforeSheet?.focus) lastFocusedBeforeSheet.focus();
 }
 
@@ -2207,14 +2236,24 @@ function openMediaViewer(slot, name) {
   mediaViewerNote.textContent = slot.kind === "html" ? "Scripts disabled" : "";
   mediaViewerZoom.hidden = true;
   mediaViewState = { scale: 1, x: 0, y: 0, img: null, lastTap: 0 };
+  clearTimeout(mediaCloseTimer);
   mediaViewerStage.replaceChildren();
+  mediaViewerFit.hidden = slot.kind !== "html";
   if (slot.kind === "html") {
-    const frame = el("iframe");
-    frame.setAttribute("sandbox", "");
-    frame.setAttribute("referrerpolicy", "no-referrer");
-    frame.title = name || "HTML mockup";
-    frame.srcdoc = slot.html;
-    mediaViewerStage.append(frame);
+    const box = el("div", "media-fit");
+    const frame = mockupFrame(slot.html, name || "HTML mockup");
+    box.append(frame);
+    mediaViewerStage.append(box);
+    let desktop = !hasViewport(slot.html);
+    const paint = () => {
+      mediaViewerFit.textContent = desktop ? "Phone width" : "Desktop width";
+      fitMockup(box, frame, desktop);
+    };
+    mediaViewerFit.onclick = () => {
+      desktop = !desktop;
+      paint();
+    };
+    new ResizeObserver(paint).observe(box);
   } else {
     const img = el("img");
     img.src = slot.url;
@@ -2288,14 +2327,12 @@ function mediaCardNode(threadId, itemId, entry) {
     }
     hit.disabled = false;
     if (isHtml) {
-      const iframe = el("iframe");
-      iframe.setAttribute("sandbox", "");
-      iframe.setAttribute("referrerpolicy", "no-referrer");
+      const iframe = mockupFrame(slot.html, entry.name || "HTML mockup");
       iframe.setAttribute("tabindex", "-1");
-      iframe.title = entry.name || "HTML mockup";
-      iframe.srcdoc = slot.html;
       placeholder.remove();
       frameBox.insertBefore(iframe, hit);
+      const desktop = !hasViewport(slot.html);
+      new ResizeObserver(() => fitMockup(frameBox, iframe, desktop)).observe(frameBox);
     } else {
       const img = el("img");
       img.alt = entry.name || "Image";
@@ -5510,7 +5547,10 @@ function showThread(data) {
     let enriched = item;
     if (item.kind === "child") enriched = { ...item, agent: crew.get(item.thread) };
     else if ((locked || !may("approve")) && item.waiting) enriched = { ...item, locked: true };
-    nodes.push(cached(item.id, enriched, () => entry(enriched), isNew));
+    const node = cached(item.id, enriched, () => entry(enriched), isNew);
+    const echo = isNew && item.kind === "user" && outbound.find((o) => o.text === stripAttachmentRefs(item.text));
+    if (echo) node.style.animationDelay = `${Math.round(echo.at - performance.now())}ms`;
+    nodes.push(node);
     i += 1;
   }
   seededThread = current;
@@ -6369,6 +6409,7 @@ composer.addEventListener("submit", async (event) => {
   const savedDraftText = message.value;
   const outItem = {
     id: reqId,
+    at: performance.now(),
     text,
     files: sentLabels,
     confirmed: false,
