@@ -975,6 +975,10 @@ impl Remote {
             envs.in_flight_total += 1;
             *envs.in_flight.entry(mac.id.clone()).or_insert(0) += 1;
             envs.listing_in_flight.insert(mac.id.clone());
+            // A first look is not yet a failure.
+            if matches!(envs.statuses.get(mac_id), Some(MacState::Offline(why)) if why == "Not checked yet") {
+                envs.statuses.insert(mac.id.clone(), MacState::Checking);
+            }
             (mac, endpoint)
         };
         let core = core.clone();

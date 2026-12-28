@@ -327,111 +327,13 @@ pub(super) fn to_draw_thread(meta: &RemoteThreadSummary, tr: Option<&RemoteTrans
     thread
 }
 
-fn is_safe_web_url(url: &str) -> bool {
-    let url = url.trim();
-    url.starts_with("https://") || url.starts_with("http://")
-}
-
-/// Strips image syntax and non-http(s) links from remote markdown outside code blocks so it cannot
-/// load local assets or open local paths/custom URI schemes.
-pub(super) fn sanitize_remote_markdown(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut fence: Option<(u8, usize)> = None;
-    for line in text.split_inclusive('\n') {
-        let was_fenced = fence.is_some();
-        let flipped = thread::code_fence(line, &mut fence);
-        if was_fenced || flipped {
-            out.push_str(line);
-            continue;
-        }
-        if is_unsafe_ref_def(line) {
-            continue;
-        }
-        out.push_str(&sanitize_markdown_line(line));
-    }
-    out
-}
-
-fn is_unsafe_ref_def(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    if !trimmed.starts_with('[') {
-        return false;
-    }
-    let Some((_, rest)) = trimmed.split_once("]:") else { return false };
-    let target = rest.split_whitespace().next().unwrap_or("");
-    let target = target.trim_start_matches('<').trim_end_matches('>');
-    !target.is_empty() && !is_safe_web_url(target)
-}
-
-fn sanitize_markdown_line(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_code = false;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            in_code = !in_code;
-            out.push('`');
-            i += 1;
-            continue;
-        }
-        if in_code {
-            let ch = line[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if bytes[i] == b'!' && line[i..].starts_with("![")
-            && let Some((label, _target, consumed)) = parse_md_link(&line[i + 1..])
-        {
-            if label.is_empty() {
-                out.push_str("[image]");
-            } else {
-                out.push_str("[image: ");
-                out.push_str(label);
-                out.push(']');
-            }
-            i += 1 + consumed;
-            continue;
-        }
-        if bytes[i] == b'['
-            && let Some((label, target, consumed)) = parse_md_link(&line[i..])
-        {
-            if is_safe_web_url(target) {
-                out.push_str(&line[i..i + consumed]);
-            } else {
-                out.push_str(label);
-            }
-            i += consumed;
-            continue;
-        }
-        if bytes[i] == b'<'
-            && let Some(end) = line[i + 1..].find('>')
-        {
-            let inner = &line[i + 1..i + 1 + end];
-            if inner.contains("://") && !is_safe_web_url(inner) {
-                out.push_str(inner);
-                i += end + 2;
-                continue;
-            }
-        }
-        let ch = line[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn parse_md_link(s: &str) -> Option<(&str, &str, usize)> {
-    if !s.starts_with('[') {
-        return None;
-    }
-    let mid = s.find("](")?;
-    let label = &s[1..mid];
-    let rest = &s[mid + 2..];
-    let end = rest.find(')')?;
-    let target = rest[..end].trim().trim_start_matches('<').trim_end_matches('>');
-    Some((label, target, mid + 2 + end + 1))
+/// A reply from another Mac, drawn so its links can only open the web: anything else would name a
+/// file or an app on this one.
+fn remote_markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, hovered: bool) {
+    thread::markdown(ui, cache, id, text, p().text, hovered);
+    ui.ctx().output_mut(|out| {
+        out.commands.retain(|command| !matches!(command, egui::OutputCommand::OpenUrl(open) if !(open.url.starts_with("https://") || open.url.starts_with("http://"))));
+    });
 }
 
 fn offline_duration(seen: i64, now: i64) -> String {
@@ -495,11 +397,18 @@ fn mac_header_row(ui: &mut Ui, id: impl egui::AsIdSalt, label: &str, state: Opti
     row_ui.spacing_mut().item_spacing.x = 6.0;
     let text_color = if resp.hovered() { p().text } else { p().faint };
     row_ui.label(ico(icon::LAPTOP).size(14.0).color(text_color));
-    row_ui.add(egui::Label::new(RichText::new(label).font(medium(12.0)).color(text_color)).truncate());
+    let away = matches!(state, Some(MacState::Offline(_))).then(|| row_ui.painter().layout_no_wrap(offline_duration(seen, now), egui::FontId::proportional(11.5), p().faint));
+    // The dot, the time away and the caret keep their room; a long name is what gives way.
+    let kept = state.map_or(0.0, |_| 16.0) + away.as_ref().map_or(0.0, |text| text.size().x + 6.0) + 20.0;
+    let room = (row_ui.available_width() - kept).max(0.0);
+    row_ui.scope(|ui| {
+        ui.set_max_width(room);
+        ui.add(egui::Label::new(RichText::new(label).font(medium(12.0)).color(text_color)).truncate());
+    });
     if let Some(state) = state {
         mac_dot(&mut row_ui, state, p().faint);
-        if matches!(state, MacState::Offline(_)) {
-            row_ui.label(RichText::new(offline_duration(seen, now)).size(11.5).color(p().faint));
+        if let Some(away) = away {
+            row_ui.label(away);
         }
     }
     row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -637,12 +546,20 @@ impl App {
         }
         for snap in &snaps {
             let needs_parse = self.remote_ui.parsed_listings.get(&snap.mac.id).is_none_or(|(ver, _)| *ver != snap.listing_ver);
-            if needs_parse && let Some((ver, _, val)) = remote.cached_listing(&snap.mac.id) {
-                self.remote_ui.parsed_listings.insert(snap.mac.id.clone(), (ver, parse_listing(&val)));
+            if needs_parse {
+                match remote.cached_listing(&snap.mac.id) {
+                    Some((ver, _, val)) => {
+                        self.remote_ui.parsed_listings.insert(snap.mac.id.clone(), (ver, parse_listing(&val)));
+                    }
+                    // The other Mac took its access back: what it showed goes too.
+                    None => {
+                        self.remote_ui.parsed_listings.remove(&snap.mac.id);
+                        self.remote_ui.parsed_transcript.take_if(|(mac, ..)| *mac == snap.mac.id);
+                    }
+                }
             }
         }
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        if !focused || !remote.desktop_ready() {
+        if !remote.desktop_ready() {
             return;
         }
         let mut next_wake = LISTING_POLL_EVERY;
@@ -878,16 +795,17 @@ impl App {
                             });
                         });
                     });
-                    ui.add_space(8.0);
                 }
-                Frame::new().fill(p().tint).corner_radius(12).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(ico(icon::LAPTOP).size(14.0).color(p().faint));
-                        ui.add(egui::Label::new(RichText::new(format!("Read only · Open {mac_name} to send messages, stop or approve.")).size(13.0).color(p().muted)).wrap());
+                if !offline {
+                    Frame::new().fill(p().tint).corner_radius(12).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(ico(icon::LAPTOP).size(14.0).color(p().faint));
+                            ui.add(egui::Label::new(RichText::new(format!("Read only · Open {mac_name} to send messages, stop or approve.")).size(13.0).color(p().muted)).wrap());
+                        });
                     });
-                });
+                }
                 ui.add_space(16.0);
             });
         });
@@ -1122,17 +1040,23 @@ impl App {
             match &item.kind {
                 Kind::User => {
                     let width = (ui.available_width() * 0.86 - 24.0).max(0.0);
+                    let galley = ui.painter().layout_job(composer::skill_layout(&item.text, &Default::default(), true, p().text, width));
+                    let note = (first.attachment_count > 0).then(|| {
+                        let noun = if first.attachment_count == 1 { "attachment" } else { "attachments" };
+                        format!("{} {noun} on {mac_name}", first.attachment_count)
+                    });
+                    let note_width = note.as_ref().map_or(0.0, |note| ui.painter().layout_no_wrap(note.clone(), mono(11.0), p().faint).size().x);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         Frame::new().fill(p().prompt).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                            ui.set_max_width(width);
+                            // Hugs its words, as a message typed here does.
+                            ui.set_width(galley.size().x.max(note_width).min(width));
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 4.0;
-                                if first.attachment_count > 0 {
-                                    let noun = if first.attachment_count == 1 { "attachment" } else { "attachments" };
-                                    ui.label(tag(&format!("{} {noun} on {mac_name}", first.attachment_count)));
+                                if let Some(note) = note {
+                                    ui.label(tag(&note));
                                 }
                                 if !item.text.is_empty() {
-                                    ui.add(egui::Label::new(RichText::new(&item.text).font(writing(15.0)).color(p().text)).wrap());
+                                    ui.add(egui::Label::new(galley));
                                 }
                             });
                         });
@@ -1142,11 +1066,26 @@ impl App {
                     let width = ui.available_width();
                     let rect_id = ui.make_persistent_id(("remote-msg", &item.id));
                     let hovered = ui.data(|d| d.get_temp::<egui::Rect>(rect_id)).is_some_and(|r| ui.rect_contains_pointer(r));
-                    let safe = sanitize_remote_markdown(&item.text);
                     let resp = ui.scope(|ui| {
                         ui.set_max_width(width);
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(15.5));
-                        thread::markdown(ui, &mut self.remote_ui.md, &format!("r:{}", item.id), &safe, p().text, hovered);
+                        for (n, part) in super::media::parts(&item.text, !item.done).into_iter().enumerate() {
+                            match part {
+                                super::media::Part::Text(text) => {
+                                    ui.scope(|ui| remote_markdown(ui, &mut self.remote_ui.md, &format!("r:{}:{n}", item.id), text, hovered));
+                                }
+                                // The file is on the other Mac, so only its name can be shown here.
+                                super::media::Part::File { name, target } => {
+                                    let glyph = if super::media::is_page(std::path::Path::new(target)) == Some(true) { icon::BROWSER } else { icon::IMAGE };
+                                    Frame::new().fill(p().tint).corner_radius(10).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(ico(glyph).color(p().muted));
+                                            ui.add(egui::Label::new(RichText::new(format!("{name} · on {mac_name}")).size(13.0).color(p().muted)).truncate());
+                                        });
+                                    });
+                                }
+                            }
+                        }
                     });
                     ui.data_mut(|d| d.insert_temp(rect_id, resp.response.rect));
                 }
@@ -1360,23 +1299,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_markdown_neutralizes_images_and_local_links_but_keeps_code_and_https() {
-        let input = "Look at ![pic](file:///etc/passwd) and [secret](/Users/me/.ssh/id_rsa) and [bad](javascript:alert(1)) and <file:///tmp/x> and [ok](https://example.com/doc).\n```\n![keep](file:///code)\n```\nInline `![keep](file:///inline)` stays.";
-        let out = sanitize_remote_markdown(input);
-        assert!(out.contains("[image: pic]"));
-        assert!(!out.contains("file:///etc/passwd"));
-        assert!(!out.contains("/Users/me/.ssh/id_rsa"));
-        assert!(out.contains("secret"));
-        assert!(!out.contains("javascript:alert(1)"));
-        assert!(out.contains("bad"));
-        assert!(!out.contains("<file:///tmp/x>"));
-        assert!(out.contains("[ok](https://example.com/doc)"));
-        assert!(out.contains("![keep](file:///code)"));
-        assert!(out.contains("![keep](file:///inline)"));
-        let ref_attack = "Click [here][x]\n\n[x]: file:///etc/passwd\n[ok]: https://example.com\n";
-        let cleaned = sanitize_remote_markdown(ref_attack);
-        assert!(!cleaned.contains("file:///etc/passwd"));
-        assert!(cleaned.contains("[ok]: https://example.com"));
+    fn a_link_from_another_mac_only_opens_the_web() {
+        let opened = |text: &str| {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut cache = egui_commonmark::CommonMarkCache::default();
+            let mut at = egui::Pos2::ZERO;
+            let mut frame = |events: Vec<egui::Event>, at: &mut egui::Pos2| {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let drawn = ui.scope(|ui| remote_markdown(ui, &mut cache, "m", text, false));
+                        *at = drawn.response.rect.left_top() + egui::vec2(6.0, 9.0);
+                    });
+                })
+            };
+            frame(vec![], &mut at);
+            frame(vec![], &mut at);
+            let pos = at;
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(vec![egui::Event::PointerMoved(pos), button(true)], &mut at);
+            let clicked = frame(vec![button(false)], &mut at);
+            clicked.platform_output.commands.iter().filter_map(|c| match c {
+                egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(opened("[docs](https://example.com/doc)"), ["https://example.com/doc"], "the click lands on the link");
+        for hostile in [
+            "[secret](file:///etc/passwd)",
+            "` [secret](file:///etc/passwd)",
+            "[secret](\nfile:///etc/passwd)",
+            "[secret][x]\n\n[x]:\n  file:///etc/passwd",
+            "<file:/etc/passwd>",
+            "[app](x-apple.systempreferences:)",
+        ] {
+            assert!(opened(hostile).is_empty(), "{hostile}");
+        }
     }
 
     #[test]
