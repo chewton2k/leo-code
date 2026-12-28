@@ -3,6 +3,8 @@
 const byId = (id) => document.getElementById(id);
 const headerEl = byId("header");
 const content = byId("content");
+const ptrEl = byId("ptr");
+const ptrArc = ptrEl?.querySelector(".ptr-arc");
 const tabbar = byId("tabbar");
 const tabIndicator = byId("tab-indicator");
 const agentsDot = byId("agents-dot");
@@ -238,6 +240,12 @@ let catalogLoaded = false;
 let seededThread = "";
 let pendingKey = "";
 let usageCache = null;
+let usageMetaEl = null;
+let ptrState = { active: false, pulling: false, refreshing: false, startX: 0, startY: 0, pull: 0, runId: 0 };
+const PTR_THRESHOLD = 60;
+const PTR_MAX = 88;
+const PTR_CIRC = 50.27;
+const PTR_USAGE_TIMEOUT_MS = 12000;
 let navDir = "";
 let lastDepth = history.state?.depth || 0;
 let pinnedToBottom = true;
@@ -2916,6 +2924,26 @@ function usageResetCopy(win, now) {
   return used > 0 ? `+${used}% in ${dur}` : `Resets in ${dur}`;
 }
 
+function usageMetaCopy(data) {
+  const failed = Array.isArray(data?.failed) ? data.failed.filter(Boolean) : [];
+  if (data?.refreshing) return { text: "Updating limits…", error: false };
+  if (failed.length) {
+    const names = failed.join(", ");
+    const base = `Could not refresh ${names}.`;
+    return { text: typeof data?.updatedAt === "number" ? `${base} Updated ${formatClock(data.updatedAt)}` : base, error: true };
+  }
+  if (typeof data?.updatedAt === "number") return { text: `Updated ${formatClock(data.updatedAt)}`, error: false };
+  return { text: "", error: false };
+}
+
+function syncUsageMeta(data) {
+  const meta = usageMetaCopy(data);
+  if (!usageMetaEl) return;
+  usageMetaEl.hidden = !meta.text;
+  usageMetaEl.textContent = meta.text;
+  usageMetaEl.classList.toggle("is-error", meta.error);
+}
+
 function showUsage(data) {
   usageCache = data;
   viewCache.set("usage", data);
@@ -2931,6 +2959,7 @@ function showUsage(data) {
   );
   const rebuilt = draw(data, () => {
     usageResetEls.clear();
+    usageMetaEl = el("p", "usage-updated");
     if (!hasAny) {
       const pills = providers.length ? el("div", "provider-pills") : null;
       if (pills) {
@@ -2943,9 +2972,9 @@ function showUsage(data) {
       const copy = providers.length
         ? "Plan limits appear here after Claude, Codex, or Antigravity runs on your Mac."
         : "Enable a provider in Settings on your Mac to see its plan limits.";
-      return [stateCard("No limit data yet", copy, stateIcon("gauge"), pills)];
+      return [usageMetaEl, stateCard("No limit data yet", copy, stateIcon("gauge"), pills)];
     }
-    return providers.map((prov) => {
+    const cards = providers.map((prov) => {
       const card = el("section", "usage-card");
       const head = el("div", "usage-head");
       head.append(logo(prov.id), el("h3", "", providerDisplayName(prov)));
@@ -3001,7 +3030,9 @@ function showUsage(data) {
       }
       return card;
     });
+    return [usageMetaEl, ...cards];
   }, drawKey);
+  syncUsageMeta(data);
   if (!rebuilt) {
     for (const prov of providers) {
       for (const win of prov.limits || []) {
@@ -5449,6 +5480,9 @@ function applyNavAnimation(dir) {
 }
 
 function route() {
+  ptrState.runId += 1;
+  ptrState.refreshing = false;
+  ptrReset(false);
   const hash = new URLSearchParams(location.hash.slice(1));
   if (hash.has("token")) {
     const candidate = (hash.get("token") || "").trim();
@@ -5607,6 +5641,176 @@ content.addEventListener("scroll", () => {
     if (pinnedToBottom) setJumpVisible(false);
   }
 }, { passive: true });
+
+function ptrEligible() {
+  if (!token || pairing || ptrState.refreshing) return false;
+  if (pickerOpen || projectSheetOpen || actionSheetOpen || infoSheetOpen) return false;
+  return view.name === "home" || view.name === "usage" || view.name === "thread";
+}
+
+function ptrTopOffset() {
+  const rect = headerEl.getBoundingClientRect();
+  document.documentElement.style.setProperty("--ptr-top", `${Math.max(58, Math.round(rect.bottom))}px`);
+}
+
+function ptrPaintPull(pull) {
+  if (!ptrEl || !ptrArc) return;
+  const ratio = Math.min(1, pull / PTR_THRESHOLD);
+  const y = Math.round(pull * 0.85 - 40);
+  const scale = (0.75 + 0.25 * ratio).toFixed(3);
+  ptrEl.style.opacity = String(Math.min(1, ratio * 1.15));
+  ptrEl.style.transform = `translate(-50%, ${y}px) scale(${scale})`;
+  ptrArc.style.strokeDashoffset = String((PTR_CIRC * (1 - ratio * 0.82)).toFixed(2));
+  content.style.transform = pull > 0 && !reducedMotion() ? `translateY(${Math.round(pull * 0.45)}px)` : "";
+}
+
+function ptrReset(animate) {
+  ptrState.active = false;
+  ptrState.pulling = false;
+  ptrState.pull = 0;
+  if (!ptrEl) return;
+  ptrEl.classList.remove("is-pulling", "is-refreshing");
+  ptrEl.style.opacity = "";
+  ptrEl.style.transform = "";
+  if (ptrArc) ptrArc.style.strokeDashoffset = "";
+  content.classList.remove("is-ptr-pulling");
+  if (animate && !reducedMotion()) {
+    content.classList.add("is-ptr-settling");
+    content.style.transform = "";
+    setTimeout(() => content.classList.remove("is-ptr-settling"), 320);
+  } else {
+    content.classList.remove("is-ptr-settling");
+    content.style.transform = "";
+  }
+}
+
+async function ptrRunRefresh() {
+  if (ptrState.refreshing || !ptrEl) return;
+  const at = { ...view };
+  const threadId = current;
+  const runId = ++ptrState.runId;
+  ptrState.refreshing = true;
+  ptrTopOffset();
+  ptrEl.classList.remove("is-pulling");
+  ptrEl.classList.add("is-refreshing");
+  ptrEl.style.opacity = "";
+  ptrEl.style.transform = "";
+  content.classList.remove("is-ptr-pulling");
+  if (!reducedMotion()) {
+    content.classList.add("is-ptr-settling");
+    content.style.transform = "";
+    setTimeout(() => content.classList.remove("is-ptr-settling"), 320);
+  } else {
+    content.style.transform = "";
+  }
+  const done = () => {
+    if (runId !== ptrState.runId) return;
+    ptrState.refreshing = false;
+    ptrReset(true);
+  };
+  try {
+    if (at.name === "usage") {
+      let data = await api("/api/usage?refresh=1");
+      if (runId !== ptrState.runId || view.name !== "usage") return;
+      showUsage(data);
+      const deadline = Date.now() + PTR_USAGE_TIMEOUT_MS;
+      while (data.refreshing && Date.now() < deadline && runId === ptrState.runId && view.name === "usage") {
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        if (runId !== ptrState.runId || view.name !== "usage") break;
+        data = await api("/api/usage");
+        if (runId !== ptrState.runId || view.name !== "usage") break;
+        showUsage(data);
+      }
+      if (runId === ptrState.runId && view.name === "usage") {
+        const failed = Array.isArray(data.failed) ? data.failed.filter(Boolean) : [];
+        if (failed.length) note(`Could not refresh ${failed.join(", ")} limits.`, "error");
+        else if (data.refreshing) note("Still updating limits on your Mac.");
+      }
+    } else if (at.name === "thread") {
+      const data = await api(`/api/threads/${threadId}?rev=`);
+      if (runId === ptrState.runId && view.name === "thread" && current === threadId) {
+        showThread(data);
+      }
+    } else {
+      const data = await api("/api/threads");
+      if (runId === ptrState.runId && view.name === "home") {
+        showHome(data);
+      }
+    }
+    if (failures) {
+      failures = 0;
+      note("");
+    }
+  } catch (error) {
+    if (runId !== ptrState.runId) return;
+    const status = typeof error === "number" ? error : error?.status;
+    if (status === 401) {
+      done();
+      return signedOut();
+    }
+    note("Could not refresh. Check your Mac connection.", "error");
+  } finally {
+    done();
+  }
+}
+
+content.addEventListener("touchstart", (e) => {
+  if (!ptrEligible() || e.touches.length !== 1 || content.scrollTop > 0) return;
+  const t = e.touches[0];
+  ptrState.active = true;
+  ptrState.pulling = false;
+  ptrState.startX = t.clientX;
+  ptrState.startY = t.clientY;
+  ptrState.pull = 0;
+}, { passive: true });
+
+content.addEventListener("touchmove", (e) => {
+  if (!ptrState.active) return;
+  if (e.touches.length !== 1 || !ptrEligible()) {
+    ptrReset(true);
+    return;
+  }
+  const t = e.touches[0];
+  const dx = t.clientX - ptrState.startX;
+  const dy = t.clientY - ptrState.startY;
+  if (!ptrState.pulling) {
+    if (dy <= 0 || content.scrollTop > 0) {
+      ptrState.active = false;
+      return;
+    }
+    if (Math.abs(dx) > Math.abs(dy)) {
+      ptrState.active = false;
+      return;
+    }
+    if (dy < 8) return;
+    ptrState.pulling = true;
+    ptrTopOffset();
+    ptrEl?.classList.add("is-pulling");
+    content.classList.add("is-ptr-pulling");
+  }
+  if (dy <= 0) {
+    ptrReset(false);
+    return;
+  }
+  e.preventDefault();
+  const pull = PTR_MAX * (1 - Math.exp(-dy / 140));
+  ptrState.pull = pull;
+  ptrPaintPull(pull);
+}, { passive: false });
+
+const ptrEnd = () => {
+  if (!ptrState.active && !ptrState.pulling) return;
+  const trigger = ptrState.pulling && ptrState.pull >= PTR_THRESHOLD;
+  ptrState.active = false;
+  ptrState.pulling = false;
+  if (trigger) {
+    ptrRunRefresh();
+  } else {
+    ptrReset(true);
+  }
+};
+content.addEventListener("touchend", ptrEnd, { passive: true });
+content.addEventListener("touchcancel", ptrEnd, { passive: true });
 
 jumpLatestBtn.addEventListener("click", () => {
   pinnedToBottom = true;

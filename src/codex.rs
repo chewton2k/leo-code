@@ -278,6 +278,7 @@ fn record_limits(core: &Core, snapshot: &Value) {
         })
         .collect();
     if let Some(binding) = windows.iter().max_by(|a, b| a.used_percent.total_cmp(&b.used_percent)).cloned() {
+        core.note_plan_updated();
         core.update(|st| { st.codex_limits = Some(binding); st.codex_windows = windows; });
     }
 }

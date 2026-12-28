@@ -27,6 +27,7 @@ const UPLOAD_CACHE_CAP: usize = 64;
 const ICON_CACHE_CAP: usize = 128;
 const ICON_TTL: Duration = Duration::from_secs(60);
 const TOTALS_TTL: Duration = Duration::from_secs(15);
+const USAGE_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
 const DIFF_FILES_CAP: usize = 200;
 const DIFF_LINES_CAP: usize = 400;
 const DIFF_LINE_BYTES: usize = 500;
@@ -113,9 +114,12 @@ pub struct Remote {
     skies: Mutex<Skies>,
     totals: Mutex<Totals>,
     storage: Mutex<(Option<Instant>, Option<settings::Usage>)>,
+    usage_refresh: Mutex<Option<Instant>>,
     push: push::PushHub,
     #[cfg(test)]
     gh_mock: Mutex<Option<GhMock>>,
+    #[cfg(test)]
+    usage_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Remote {
@@ -134,9 +138,12 @@ impl Remote {
             skies: Mutex::default(),
             totals: Mutex::default(),
             storage: Mutex::default(),
+            usage_refresh: Mutex::default(),
             push,
             #[cfg(test)]
             gh_mock: Mutex::default(),
+            #[cfg(test)]
+            usage_hook: Mutex::default(),
         }
     }
 
@@ -697,7 +704,12 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
             out["level"] = json!(level);
             answer(200, out)
         }
-        ("GET", ["api", "usage"]) => answer(200, usage_json(&core.lock())),
+        ("GET", ["api", "usage"]) => {
+            if request.query.split('&').any(|part| part == "refresh=1") {
+                maybe_refresh_usage(core, remote);
+            }
+            answer(200, usage_json(&core.lock(), core))
+        },
         ("GET", ["api", "push"]) => answer(200, json!({
             "httpsHost": remote.https_host(),
             "publicKey": remote.push.public_key(),
@@ -1250,12 +1262,39 @@ fn set_keep_working(core: &Arc<Core>, body: &Value, peer: IpAddr) -> Result<Valu
     }
 }
 
-fn usage_json(state: &State) -> Value {
+fn maybe_refresh_usage(core: &Arc<Core>, remote: &Remote) -> bool {
+    {
+        let mut last = remote.usage_refresh.lock().unwrap();
+        if last.is_some_and(|at| at.elapsed() < USAGE_REFRESH_COOLDOWN) {
+            return false;
+        }
+        *last = Some(Instant::now());
+    }
+    #[cfg(test)]
+    {
+        if let Some(hook) = remote.usage_hook.lock().unwrap().clone() {
+            hook();
+        }
+        let _ = core;
+    }
+    #[cfg(not(test))]
+    core.load_usage();
+    true
+}
+
+fn usage_json(state: &State, core: &Core) -> Value {
     let now = crate::core::unix_now();
+    let mut refreshing = false;
+    let mut failed = Vec::new();
     let providers: Vec<Value> = Provider::ALL
         .into_iter()
         .filter(|&p| state.settings.prefs(p).enabled)
         .map(|p| {
+            match core.plan_fetching(p) {
+                Some(false) => refreshing = true,
+                Some(true) => failed.push(p.short_label()),
+                None => {}
+            }
             let limits: Vec<Value> = crate::ui::plan_limits(state, p)
                 .into_iter()
                 .map(|(window, remaining, reset)| {
@@ -1278,7 +1317,13 @@ fn usage_json(state: &State) -> Value {
             })
         })
         .collect();
-    json!({ "now": now, "providers": providers })
+    json!({
+        "now": now,
+        "updatedAt": core.plan_updated(),
+        "refreshing": refreshing,
+        "failed": failed,
+        "providers": providers,
+    })
 }
 
 fn set_favorite(core: &Core, body: &Value, peer: IpAddr) -> Result<Value, u16> {
@@ -3122,6 +3167,44 @@ mod tests {
         assert_eq!(agy["limits"][0]["remaining"], 90.0);
         assert_eq!(agy["limits"][1]["label"], "Weekly");
         assert_eq!(agy["limits"][1]["remaining"], 60.0);
+    }
+
+    #[test]
+    fn usage_refresh_is_rate_limited_and_reports_status() {
+        let r = Running::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        *r.core.remote.get().unwrap().usage_hook.lock().unwrap() = Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        assert_eq!(r.get("/api/usage").0, 200);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let (code, first) = r.get("/api/usage?refresh=1");
+        assert_eq!(code, 200);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(first["refreshing"], false);
+        assert_eq!(first["failed"], json!([]));
+        assert!(first["updatedAt"].is_null());
+
+        assert_eq!(r.get("/api/usage?refresh=1").0, 200);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        r.core.plan_fetch(Provider::Claude, Some(false));
+        r.core.plan_fetch(Provider::Codex, Some(true));
+        let (_, mid) = r.get("/api/usage");
+        assert_eq!(mid["refreshing"], true);
+        assert_eq!(mid["failed"], json!(["Codex"]));
+
+        r.core.plan_fetch(Provider::Claude, None);
+        let (_, done) = r.get("/api/usage");
+        assert_eq!(done["refreshing"], false);
+        assert!(done["updatedAt"].as_i64().is_some());
+
+        *r.core.remote.get().unwrap().usage_refresh.lock().unwrap() = Instant::now().checked_sub(USAGE_REFRESH_COOLDOWN);
+        assert_eq!(r.get("/api/usage?refresh=1").0, 200);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
     }
 
     #[test]

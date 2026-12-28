@@ -506,6 +506,7 @@ fn record_window(core: &Core, window: String, percent: f64, resets_at: Option<i6
     if window == "seven_day" {
         core.week_reading(Provider::Claude, percent, resets_at);
     }
+    core.note_plan_updated();
     core.update(|st| upsert_limit(&mut st.claude_limits, window, percent, resets_at));
 }
 

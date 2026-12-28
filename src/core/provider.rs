@@ -13,14 +13,14 @@ impl Core {
             let st = self.lock();
             Provider::ALL.map(|provider| st.settings.prefs(provider).enabled)
         };
-        if claude_on {
+        if claude_on && self.plan_fetching(Provider::Claude) != Some(false) {
             claude::load_usage(self);
         }
-        if codex_on {
+        if codex_on && self.plan_fetching(Provider::Codex) != Some(false) {
             codex::load_usage(self);
         }
-        if agy_on {
-            crate::agy::load_models(self);
+        if agy_on && self.plan_fetching(Provider::Agy) != Some(false) {
+            crate::agy::load_usage(self);
         }
     }
 
