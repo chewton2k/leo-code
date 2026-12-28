@@ -1,6 +1,6 @@
 # Phone access
 
-Leo ships with [Tailscale](https://tailscale.com) built in, so the Mac needs nothing else installed. Install the Tailscale app on your phone and sign in. In Leo, open **Settings → Environments**, turn on **Let other devices connect**, press **Sign in to Tailscale** once, then **Pair a device**, choose what it may do and scan the code with the phone's camera (**Copy link** gives the same link). Opening the address without that link shows nothing. Depending on its level (below), a device can read your agents and captains, see project icons and the desktop sky background, send messages with attached images or files, switch provider, model, and reasoning effort, stop agents, approve or deny commands, start new threads as a chat, open or create projects, and see and change some settings. Consecutive tool steps fold into a compact summary line that expands on tap. Approvals need **Command approvals** set to **Ask first**.
+Leo ships with [Tailscale](https://tailscale.com) built in, so the Mac needs nothing else installed. Install the Tailscale app on your phone and sign in. In Leo, open **Settings → Environments**, turn on **Let other devices connect**, press **Sign in to Tailscale** once, then **Pair a device**, choose what it may do and scan the code with the phone's camera (**Copy link** gives the same link). Opening the address without that link shows nothing. Depending on its level (below), a device can read your agents and captains, browse and read a thread's files (**All files** under Changes) and the log of a failed check, see project icons and the desktop sky background, send messages with attached images or files, switch provider, model, and reasoning effort, stop agents, approve or deny commands, start new threads as a chat, open or create projects, and see and change some settings. Consecutive tool steps fold into a compact summary line that expands on tap. Approvals need **Command approvals** set to **Ask first**.
 
 The Mac joins your tailnet as its own device named `leo-<computer name>`. Remove it in the Tailscale admin console when you no longer want it.
 
@@ -34,7 +34,7 @@ The **Settings** tab splits phone preferences from Mac settings. Under **This ph
 
 | Level | May |
 | --- | --- |
-| Look only | read threads, changes, history, usage and settings; turn its own notifications on or off |
+| Look only | read threads, files, changes, check logs, history, usage and settings; turn its own notifications on or off |
 | Send work (default for a new device) | also send messages and attachments, start threads, stop, archive, change a thread's model, Keep working, and ask the agent to fix a pull request |
 | Send and approve | also answer approvals and questions, create and merge pull requests, add folders and projects, change favorites and settings |
 
@@ -69,6 +69,9 @@ The **Settings** tab splits phone preferences from Mac settings. Under **This ph
 | `POST /api/favorites` | `{"provider": "claude", "model": "…", "favorite": true}` | `{favorites}`; validates provider and model against the enabled catalog and updates the desktop's `settings.favorite_models` list |
 | `GET /api/threads/{id}?rev=…` | | `{thread, rev, items, background}`; `items` is null when `rev` has not changed. `thread` adds `busy`, `workers`, `queue`, `crew` (its workers and jobs), `hasRepo` and cached `changes: {added, removed}` |
 | `GET /api/threads/{id}/changes` | | `{title, walled, hasRepo, branch, provider, busy, readonly, totals, files, pr, prError, diffError}`; uses the thread's folder on the Mac only (never a path, branch or repo from the request) and reuses the desktop git/gh helpers |
+| `GET /api/threads/{id}/files?dir=…&q=…` | | `{title, dir, query, hasRepo, entries: [{path, name, dir, isDir, changed}], more}`; read-only browser for the thread's folder one level at a time or search across it. Resolves paths relative to the thread's folder, refuses `..`/absolute paths/symlinks escaping it, hides and refuses git-ignored files, `.git`, secret-looking files (`.env*`, keys, certificates, credentials), and walls |
+| `GET /api/threads/{id}/file?path=…` | | `{title, path, name, dir, size, binary, cut, redacted, changed, readonly, lines}`; read-only text preview capped at 128 KB / 2,000 lines with binary detection and line redaction via the secret filter. Same path, git-ignore, secret, and wall checks as `/files` |
+| `GET /api/threads/{id}/pr/check-log?name=…` | | `{name, prNumber, log, cut, outside}`; returns the sanitized tail of a failed GitHub Actions check log on the current branch's pull request |
 | `POST /api/threads/{id}/pr/create` | `{"title": "…", "body": "…"}` | `{url, pr}`; pushes the current branch and opens a PR via `gh`. `403` on walled threads, `409` if a PR already exists or outside a git repo |
 | `POST /api/threads/{id}/pr/fix` | `{"id": "…"}` | 202; sends failing PR check names to the thread's agent without loosening walled rules |
 | `POST /api/threads/{id}/pr/merge` | `{"number": 42, "head": "…", "confirm": true, "settle": true}` | `{merged, number, settled}`; requires explicit `confirm: true` and re-checks PR state, checks and head SHA (`--match-head-commit`). `403` on walled threads, `409` if head moved, not open, draft, conflicting or checks failed/pending |
