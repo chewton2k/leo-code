@@ -41,6 +41,15 @@ impl Provider {
             Provider::Agy => &["low", "medium", "high", "xhigh"],
         }
     }
+    pub fn supports_steer(self) -> bool {
+        !matches!(self, Provider::Agy)
+    }
+    pub fn no_steer_reason(self) -> &'static str {
+        match self {
+            Provider::Agy => "Antigravity reads new messages when the turn ends",
+            _ => "This provider cannot take mid-turn messages",
+        }
+    }
 }
 
 /// Default Antigravity model aliases shown before `agy models` returns live entries.

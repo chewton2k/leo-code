@@ -673,6 +673,12 @@ pub fn steer(core: &Core, id: &str, number: u64, text: &str) -> Result<(), Strin
     let params = {
         let turns = srv.turns.lock().unwrap();
         let (session, turn) = turns.iter().find(|(_, t)| t.leo_id == id && t.number == number).ok_or("Codex is not running this turn")?;
+        if turn.interrupt_requested {
+            return Err("Codex is stopping this turn".into());
+        }
+        if turn.start_unconfirmed {
+            return Err("Codex has not confirmed this turn yet".into());
+        }
         steer_params(session, turn.remote_id.as_deref().ok_or("Codex has not started this turn yet")?, text)
     };
     srv.request("turn/steer", params, Duration::from_secs(10)).map(|_| ())
@@ -2615,6 +2621,37 @@ mod tests {
             steer_params("thr", "turn-1", "use the cache"),
             json!({"threadId": "thr", "expectedTurnId": "turn-1", "input": [{"type": "text", "text": "use the cache"}]})
         );
+    }
+
+    #[test]
+    fn steer_refuses_interrupting_or_unconfirmed_turns_and_sends_active_ones() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, reader) = fake_server();
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        srv.turns.lock().unwrap().insert(
+            "session".into(),
+            ActiveTurn { leo_id: id.clone(), number: 1, request: 1, remote_id: Some("r".into()), interrupt_requested: true, ..ActiveTurn::default() },
+        );
+        assert_eq!(steer(&core, &id, 1, "hi"), Err("Codex is stopping this turn".into()));
+
+        srv.turns.lock().unwrap().get_mut("session").unwrap().interrupt_requested = false;
+        srv.turns.lock().unwrap().get_mut("session").unwrap().start_unconfirmed = true;
+        assert_eq!(steer(&core, &id, 1, "hi"), Err("Codex has not confirmed this turn yet".into()));
+
+        srv.turns.lock().unwrap().get_mut("session").unwrap().start_unconfirmed = false;
+        let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+        let server = std::thread::spawn(move || {
+            let line = BufReader::new(reader).lines().next().unwrap().unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "turn/steer");
+            assert_eq!(request["params"]["expectedTurnId"], "r");
+            dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"turnId": "r"}}));
+        });
+        assert_eq!(steer(&core, &id, 1, "hi"), Ok(()));
+        core.codex.lock().unwrap().take();
+        drop(srv);
+        server.join().unwrap();
     }
 
     fn open_borrowed(loaded: bool, answer: &'static str) -> (Result<String, String>, Vec<String>) {

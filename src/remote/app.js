@@ -5724,16 +5724,19 @@ composer.addEventListener("submit", async (event) => {
   const reqId = draftId(thread, text, attachments);
   const sendMode = altMode || chatPrefs().run;
   const hasImages = files.some((f) => f.image);
-  const effectiveMode = sendMode === "steer" && hasImages ? "queue" : sendMode;
+  const noSteer = sendMode === "steer" && activeThread?.busy && activeThread?.engine === "agy";
+  const effectiveMode = sendMode === "steer" && (hasImages || noSteer) ? "queue" : sendMode;
   const body = { text, id: reqId, mode: effectiveMode };
   if (attachments.length) body.attachments = attachments;
-  if (altMode) {
+  if (altMode || noSteer) {
     const msg = effectiveMode === "steer"
       ? "Sent as Steer"
       : sendMode === "steer" && hasImages
         ? "Queued (messages with images cannot steer)"
-        : "Sent as Queue";
-    note(msg, "good");
+        : noSteer
+          ? "Queued (Antigravity reads new messages when the turn ends)"
+          : "Sent as Queue";
+    note(msg, noSteer ? undefined : "good");
     noteClearTimer = setTimeout(() => note(""), 2200);
   }
   const savedDraftText = message.value;

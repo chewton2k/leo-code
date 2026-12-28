@@ -697,7 +697,7 @@ fn user_line(text: &str) -> Value {
 }
 
 pub fn steer(_core: &Core, _id: &str, _turn: u64, _text: &str) -> Result<(), String> {
-    Err("Antigravity reads new messages when the turn ends".into())
+    Err(Provider::Agy.no_steer_reason().into())
 }
 
 pub fn interrupt(core: &Core, id: &str, turn: u64) {
