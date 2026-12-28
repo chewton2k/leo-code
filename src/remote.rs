@@ -1925,6 +1925,8 @@ fn is_secret_name(name: &str) -> bool {
                 | ".pgpass"
                 | ".git-credentials"
                 | ".htpasswd"
+                | ".credentials.json"
+                | "auth.json"
                 | ".secret"
                 | ".secrets"
                 | ".credentials"
@@ -1956,7 +1958,7 @@ fn is_secret_name(name: &str) -> bool {
     }
     const EXTENSIONS: &[&str] = &[
         ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".truststore",
-        ".crt", ".cer", ".der", ".p8", ".kdbx", ".ovpn", ".ppk", ".gpg", ".asc",
+        ".crt", ".cer", ".der", ".p8", ".kdbx", ".ovpn", ".ppk", ".gpg", ".asc", ".tfvars", ".tfstate", ".tfstate.backup",
     ];
     EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) || crate::memory::looks_secret(name)
 }
@@ -2013,7 +2015,8 @@ fn thread_folder(core: &Core, id: &str) -> Result<ThreadFolder, (u16, String)> {
     if !cwd.is_dir() {
         return Err((404, "This thread's folder is not available.".into()));
     }
-    let walls = state.walls(t, core.store.dir());
+    let mut walls = state.walls(t, core.store.dir());
+    walls.extend(private_paths(core.store.dir(), &cwd, vec![]));
     let title = if t.title.is_empty() { t.name.clone() } else { t.title.clone() };
     let closed = state.place(t).is_some_and(|(_, closed)| closed);
     Ok(ThreadFolder {
@@ -2136,7 +2139,7 @@ fn list_files_git(folder: &ThreadFolder, cwd_str: &str, dir_rel: &str, query: &s
             hits.push((!name_hit, raw_rel.len(), raw_rel.to_string()));
         }
         hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then_with(|| a.2.to_ascii_lowercase().cmp(&b.2.to_ascii_lowercase())));
-        let more = hits.len() > FILES_LIST_CAP;
+        let more = hits.len() > FILES_LIST_CAP || scanned >= FILES_SCAN_CAP;
         let entries = hits
             .into_iter()
             .take(FILES_LIST_CAP)
@@ -2201,7 +2204,7 @@ fn list_files_git(folder: &ThreadFolder, cwd_str: &str, dir_rel: &str, query: &s
         }
     }
     let total = dirs.len() + files.len();
-    let more = total > FILES_LIST_CAP;
+    let more = total > FILES_LIST_CAP || scanned >= FILES_SCAN_CAP;
     let mut entries = Vec::with_capacity(total.min(FILES_LIST_CAP));
     for path in dirs.into_values() {
         if entries.len() >= FILES_LIST_CAP {
@@ -2257,13 +2260,13 @@ fn list_files_walk(folder: &ThreadFolder, dir_rel: &Path, query: &str) -> Result
                     {
                         queue.push_back((rel, depth + 1));
                     }
-                } else if ft.is_file() && rel_s.to_ascii_lowercase().contains(&needle) {
-                    if let Some((real, _)) = safe_canonical_child(folder, &rel)
-                        && real.is_file()
-                    {
-                        let name_hit = name.to_ascii_lowercase().contains(&needle);
-                        hits.push((!name_hit, rel_s.len(), rel_s.to_string()));
-                    }
+                } else if ft.is_file()
+                    && rel_s.to_ascii_lowercase().contains(&needle)
+                    && let Some((real, _)) = safe_canonical_child(folder, &rel)
+                    && real.is_file()
+                {
+                    let name_hit = name.to_ascii_lowercase().contains(&needle);
+                    hits.push((!name_hit, rel_s.len(), rel_s.to_string()));
                 }
             }
         }
@@ -5311,6 +5314,7 @@ mod tests {
         std::fs::write(cwd_repo.join("README.md"), "hello\n").unwrap();
         git_in(&cwd_repo, &["add", "-A"]);
         git_in(&cwd_repo, &["commit", "-m", "tree"]);
+        std::fs::write(cwd_repo.join("app.txt"), "changed again\n").unwrap();
         std::fs::write(cwd_repo.join("src/main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
         std::fs::write(cwd_repo.join("src/new.rs"), "pub fn added() {}\n").unwrap();
         r.core.edit(&r.id, |t| t.cwd = Some(cwd_repo.to_string_lossy().to_string()));
@@ -5415,6 +5419,20 @@ mod tests {
         }
 
         assert_eq!(r.get(&format!("/api/threads/{}/file?path=src/ok.rs", r.id)).0, 200);
+    }
+
+    #[test]
+    fn a_folder_holding_leos_data_never_shows_it() {
+        let r = Running::new();
+        let data = r.core.store.dir().canonicalize().unwrap();
+        std::fs::write(data.join("probe.txt"), "private\n").unwrap();
+        let holder = data.parent().unwrap().to_path_buf();
+        r.core.edit(&r.id, |t| t.cwd = Some(holder.to_string_lossy().to_string()));
+        let name = data.file_name().unwrap().to_string_lossy().into_owned();
+        let (code, listed) = r.get(&format!("/api/threads/{}/files", r.id));
+        assert_eq!(code, 200);
+        assert!(listed["entries"].as_array().unwrap().iter().all(|e| e["name"] != name.as_str()), "{listed}");
+        assert_eq!(r.get(&format!("/api/threads/{}/file?path={name}/probe.txt", r.id)).0, 403);
     }
 
     #[test]

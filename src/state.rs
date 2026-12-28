@@ -1403,13 +1403,8 @@ impl State {
         let own = real(thread_dir(self, t).into());
         let user = std::env::var_os("HOME").map(std::path::PathBuf::from);
         if !t.walled {
-            let secrets = user.iter().flat_map(|home| SECRETS.map(|name| home.join(name)));
             let copied = self.project(&t.project).map(|p| crate::git::copied_files(&p.path, &thread_dir(self, t))).unwrap_or_default();
-            let mut walls = vec![];
-            for wall in secrets.chain([data.to_path_buf()]).chain(copied).filter(|p| p.exists()).map(real) {
-                carve(wall, std::slice::from_ref(&own), &mut walls);
-            }
-            return walls;
+            return private_paths(data, &own, copied);
         }
         let mut keep = vec![own.clone()];
         if let Some(p) = self.project(&t.project) {
@@ -1504,6 +1499,19 @@ impl State {
         }
         out
     }
+}
+
+/// The key stores, Leo's own data and `more`, minus the folder `own`: walls a fix runs behind, and
+/// what a phone is never shown even from a thread whose folder holds them.
+pub(crate) fn private_paths(data: &std::path::Path, own: &std::path::Path, more: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let user = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let secrets = user.iter().flat_map(|home| SECRETS.map(|name| home.join(name)));
+    let keep = [own.to_path_buf()];
+    let mut walls = vec![];
+    for wall in secrets.chain([data.to_path_buf()]).chain(more).filter(|p| p.exists()) {
+        carve(wall.canonicalize().unwrap_or(wall), &keep, &mut walls);
+    }
+    walls
 }
 
 fn carve(wall: std::path::PathBuf, keep: &[std::path::PathBuf], walls: &mut Vec<std::path::PathBuf>) {
