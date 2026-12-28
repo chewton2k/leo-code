@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 const MACS_FILE: &str = "env-macs";
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 const MAX_FORWARD_REPLY_BYTES: usize = 512 * 1024;
-const MAX_CACHE_LISTING_BYTES: usize = 256 * 1024;
+const MAX_CACHE_LISTING_BYTES: usize = MAX_FORWARD_REPLY_BYTES;
 const MAX_CACHE_TRANSCRIPTS: usize = 8;
 const MAX_CACHE_TRANSCRIPTS_BYTES: usize = 512 * 1024;
 const MAX_LINE_BYTES: usize = 256;
@@ -140,11 +140,7 @@ impl MacCache {
         }
         while self.transcripts.len() >= MAX_CACHE_TRANSCRIPTS || self.transcripts_bytes + size > MAX_CACHE_TRANSCRIPTS_BYTES {
             let Some(oldest) = self.transcripts.iter().min_by_key(|(_, (ts, _, _))| *ts).map(|(k, _)| k.clone()) else { break };
-            if let Some((_, old_size, _)) = self.transcripts.remove(&oldest) {
-                self.transcripts_bytes = self.transcripts_bytes.saturating_sub(old_size);
-            }
-            self.transcript_revs.remove(&oldest);
-            self.transcript_vers.remove(&oldest);
+            self.drop_transcript(&oldest);
         }
         self.transcripts_bytes += size;
         if let Some(rev) = val["rev"].as_str().filter(|r| !r.is_empty() && r.len() <= SEG_CAP) {
@@ -153,6 +149,14 @@ impl MacCache {
         let next_ver = self.transcript_vers.get(id).copied().unwrap_or(0).wrapping_add(1);
         self.transcript_vers.insert(id.to_string(), next_ver);
         self.transcripts.insert(id.to_string(), (now, size, val.clone()));
+    }
+
+    fn drop_transcript(&mut self, id: &str) {
+        if let Some((_, size, _)) = self.transcripts.remove(id) {
+            self.transcripts_bytes = self.transcripts_bytes.saturating_sub(size);
+        }
+        self.transcript_revs.remove(id);
+        self.transcript_vers.remove(id);
     }
 
     fn touch_transcript(&mut self, id: &str, now: i64) {
@@ -171,6 +175,8 @@ pub(super) struct Envs {
     in_flight_total: usize,
     listing_in_flight: HashSet<String>,
     transcript_in_flight: HashSet<(String, String)>,
+    /// Macs that answered 401: nothing more is asked of them, and replies already on the way are dropped.
+    revoked: HashSet<String>,
     dial: Option<(SocketAddr, String)>,
     peers: Vec<PeerInfo>,
     peers_loading: bool,
@@ -180,6 +186,16 @@ pub(super) struct Envs {
 }
 
 impl Envs {
+    fn revoke(&mut self, id: &str) {
+        self.statuses.insert(id.to_string(), MacState::Offline("Removed on the other Mac".into()));
+        self.caches.remove(id);
+        self.revoked.insert(id.to_string());
+    }
+
+    fn still_paired(&self, mac: &LinkedMac) -> bool {
+        !self.revoked.contains(&mac.id) && self.list.iter().any(|m| m.id == mac.id && m.key == mac.key)
+    }
+
     pub(super) fn load(store: &Store) -> Envs {
         let mut envs = Envs::default();
         match store.try_read_secret(MACS_FILE) {
@@ -861,9 +877,7 @@ pub(super) fn forward(
     let latency = started.elapsed().as_millis() as u64;
     let now = unix_now();
     if status == 401 {
-        let mut envs = remote.envs.lock().unwrap();
-        envs.statuses.insert(mac.id.clone(), MacState::Offline("Removed on the other Mac".into()));
-        envs.caches.remove(&mac.id);
+        remote.envs.lock().unwrap().revoke(&mac.id);
         core.log_event("remote", "", json!({"action": "forward", "mac": mac.id, "method": method, "path": spec.log_path, "status": 502, "peer": peer_ip.to_string()}));
         return answer(502, json!({"error": "Removed on the other Mac. Remove it in Environments and pair again.", "removed": true}));
     }
@@ -949,6 +963,12 @@ impl Remote {
         Some((cache.listing_ver, *at, val.clone()))
     }
 
+    pub fn transcript_ver(&self, mac_id: &str, thread_id: &str) -> Option<u64> {
+        let envs = self.envs.lock().unwrap();
+        let cache = envs.caches.get(mac_id)?;
+        cache.transcripts.contains_key(thread_id).then(|| cache.transcript_vers.get(thread_id).copied().unwrap_or(0))
+    }
+
     pub fn cached_transcript(&self, mac_id: &str, thread_id: &str) -> Option<(u64, i64, Value)> {
         let envs = self.envs.lock().unwrap();
         let cache = envs.caches.get(mac_id)?;
@@ -960,7 +980,7 @@ impl Remote {
     pub fn desktop_poll_listing(&self, core: &Arc<Core>, mac_id: &str) {
         let (mac, endpoint) = {
             let mut envs = self.envs.lock().unwrap();
-            if envs.listing_in_flight.contains(mac_id) {
+            if envs.listing_in_flight.contains(mac_id) || envs.revoked.contains(mac_id) {
                 return;
             }
             let Some(mac) = envs.list.iter().find(|m| m.id == mac_id).cloned() else { return };
@@ -1008,7 +1028,7 @@ impl Remote {
                         envs.in_flight.remove(&mac.id);
                     }
                 }
-                if !envs.list.iter().any(|m| m.id == mac.id) {
+                if !envs.still_paired(&mac) {
                     return;
                 }
                 match outcome {
@@ -1025,10 +1045,7 @@ impl Remote {
                             envs.statuses.insert(mac.id.clone(), MacState::Offline("Invalid response".into()));
                         }
                     }
-                    Ok((401, _)) => {
-                        envs.statuses.insert(mac.id.clone(), MacState::Offline("Removed on the other Mac".into()));
-                        envs.caches.remove(&mac.id);
-                    }
+                    Ok((401, _)) => envs.revoke(&mac.id),
                     Ok((code, _)) => {
                         envs.statuses.insert(mac.id.clone(), MacState::Offline(format!("Refused (HTTP {code})")));
                     }
@@ -1048,7 +1065,7 @@ impl Remote {
         let key = (mac_id.to_string(), thread_id.to_string());
         let (mac, endpoint, rev) = {
             let mut envs = self.envs.lock().unwrap();
-            if envs.transcript_in_flight.contains(&key) {
+            if envs.transcript_in_flight.contains(&key) || envs.revoked.contains(mac_id) {
                 return;
             }
             let Some(mac) = envs.list.iter().find(|m| m.id == mac_id).cloned() else { return };
@@ -1100,7 +1117,7 @@ impl Remote {
                         envs.in_flight.remove(&mac.id);
                     }
                 }
-                if !envs.list.iter().any(|m| m.id == mac.id) {
+                if !envs.still_paired(&mac) {
                     return;
                 }
                 match outcome {
@@ -1119,14 +1136,14 @@ impl Remote {
                             }
                         }
                     }
-                    Ok((401, _)) => {
-                        envs.statuses.insert(mac.id.clone(), MacState::Offline("Removed on the other Mac".into()));
-                        envs.caches.remove(&mac.id);
+                    Ok((401, _)) => envs.revoke(&mac.id),
+                    Ok((404, _)) => {
+                        if let Some(cache) = envs.caches.get_mut(&mac.id) {
+                            cache.drop_transcript(&tid);
+                        }
                     }
                     Ok((code, _)) => {
-                        if code != 404 {
-                            envs.statuses.insert(mac.id.clone(), MacState::Offline(format!("Refused (HTTP {code})")));
-                        }
+                        envs.statuses.insert(mac.id.clone(), MacState::Offline(format!("Refused (HTTP {code})")));
                     }
                     Err(why) => {
                         envs.statuses.insert(mac.id.clone(), MacState::Offline(why));
@@ -1191,10 +1208,12 @@ impl Remote {
             for old in next.iter().filter(|m| m.host == mac.host) {
                 envs.statuses.remove(&old.id);
                 envs.caches.remove(&old.id);
+                envs.revoked.remove(&old.id);
             }
             next.retain(|m| m.host != mac.host);
             next.push(mac.clone());
             save_macs(&core.store, &next).map_err(PairError::Save)?;
+            envs.revoked.remove(&mac.id);
             envs.statuses.insert(mac.id.clone(), MacState::Online);
             envs.list = next;
         }
@@ -1262,6 +1281,7 @@ impl Remote {
                     let Some(m) = next.iter_mut().find(|m| m.id == id) else { continue };
                     match res {
                         Ok((name, level, version)) => {
+                            envs.revoked.remove(&id);
                             envs.statuses.insert(id.clone(), MacState::Online);
                             envs.caches.entry(id).or_default().latency_ms = Some(latency_ms);
                             dirty |= m.name != name || m.level != level || m.version != version;
@@ -1270,11 +1290,9 @@ impl Remote {
                             m.version = version;
                             m.seen = now;
                         }
-                        Err((state, revoked)) => {
-                            envs.statuses.insert(id.clone(), state);
-                            if revoked {
-                                envs.caches.remove(&id);
-                            }
+                        Err((_, true)) => envs.revoke(&id),
+                        Err((state, false)) => {
+                            envs.statuses.insert(id, state);
                         }
                     }
                 }
@@ -1295,6 +1313,7 @@ impl Remote {
         save_macs(&core.store, &next)?;
         envs.statuses.remove(id);
         envs.caches.remove(id);
+        envs.revoked.remove(id);
         envs.list = next;
         Ok(Some((removed.name, removed.host, removed.key)))
     }
@@ -1579,6 +1598,59 @@ pub(super) mod tests {
 
     pub(crate) fn set_status_for_test(remote: &Remote, mac_id: &str, state: MacState) {
         remote.envs.lock().unwrap().statuses.insert(mac_id.to_string(), state);
+    }
+
+    #[test]
+    fn a_deleted_thread_and_a_removed_pairing_leave_nothing_behind() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (reply, replies) = std::sync::mpsc::channel::<&str>();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut byte = [0u8];
+                while stream.read_exact(&mut byte).is_ok() && byte[0] != b'\n' {}
+                stream.write_all(b"OK\n").unwrap();
+                let _ = stream.read(&mut [0u8; 1024]);
+                let Ok(status) = replies.recv() else { break };
+                let body = r#"{"thread":{"id":"t1"},"rev":"r2","items":[]}"#;
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            }
+        });
+        let dir = TestDir::new();
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        assert!(core.remote.set(Remote::load(&core)).is_ok());
+        let remote = core.remote.get().unwrap();
+        remote.set_dial_endpoint(Some((addr, "s".into())));
+        let settle = || {
+            let until = Instant::now() + IO_TIMEOUT;
+            while remote.envs.lock().unwrap().in_flight_total > 0 {
+                assert!(Instant::now() < until);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        let mac = add_mac_for_test(remote, &core, "leo-studio", "Mac Studio", Level::Look, "k1");
+        seed_transcript_for_test(remote, &mac, "t1", 1, json!({"rev": "r1", "items": []}));
+        reply.send("404 Not Found").unwrap();
+        remote.desktop_poll_transcript(&core, &mac, "t1", false);
+        settle();
+        assert_eq!(remote.transcript_ver(&mac, "t1"), None, "a deleted thread is dropped");
+
+        reply.send("401 Unauthorized").unwrap();
+        remote.desktop_poll_listing(&core, &mac);
+        settle();
+        remote.desktop_poll_listing(&core, &mac);
+        remote.desktop_poll_transcript(&core, &mac, "t1", false);
+        assert_eq!(remote.envs.lock().unwrap().in_flight_total, 0, "a Mac that removed us is not asked again");
+
+        let late = add_mac_for_test(remote, &core, "leo-mini", "Mac mini", Level::Look, "k2");
+        remote.desktop_poll_transcript(&core, &late, "t1", false);
+        remote.envs.lock().unwrap().revoke(&late);
+        reply.send("200 OK").unwrap();
+        settle();
+        assert_eq!(remote.transcript_ver(&late, "t1"), None, "a reply already on the way is ignored");
+        assert!(remote.desktop_snapshots().iter().all(|snap| snap.state != MacState::Online));
     }
 
     #[test]

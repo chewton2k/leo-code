@@ -8,7 +8,7 @@ const TRANSCRIPT_POLL_ONLINE: Duration = Duration::from_secs(5);
 const TRANSCRIPT_POLL_OFFLINE: Duration = Duration::from_secs(30);
 const MAX_REMOTE_PROJECTS: usize = 100;
 const MAX_REMOTE_THREADS: usize = 256;
-const MAX_REMOTE_ITEMS: usize = 100;
+const MAX_REMOTE_ITEMS: usize = 200;
 const MAX_NAME_CHARS: usize = 120;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_TEXT_CHARS: usize = 20_000;
@@ -83,8 +83,12 @@ pub(super) struct RemoteTranscript {
 #[derive(Default)]
 pub(super) struct RemoteUi {
     pub(super) selected: Option<RemoteRef>,
-    parsed_listings: HashMap<String, (u64, ParsedListing)>,
-    parsed_transcript: Option<(String, String, u64, RemoteTranscript)>,
+    parsed_listings: HashMap<String, (u64, Arc<ParsedListing>)>,
+    parsed_transcript: Option<(String, String, u64, Arc<RemoteTranscript>)>,
+    heights: HashMap<String, f32>,
+    heights_for: (u32, bool, bool),
+    jump: Option<String>,
+    flash: Option<(String, f64)>,
     md: egui_commonmark::CommonMarkCache,
     expanded: HashSet<String>,
     pub(super) tool_toggles: HashMap<String, bool>,
@@ -186,6 +190,8 @@ fn parse_summary(v: &Value) -> Option<RemoteThreadSummary> {
 }
 
 pub(super) fn parse_listing(val: &Value) -> ParsedListing {
+    // A repeated id would draw its rows once per copy.
+    let (mut project_ids, mut thread_ids) = (HashSet::new(), HashSet::new());
     let projects = val["projects"]
         .as_array()
         .into_iter()
@@ -194,7 +200,7 @@ pub(super) fn parse_listing(val: &Value) -> ParsedListing {
         .filter_map(|p| {
             let id = clean_line(p["id"].as_str()?, 128);
             let name = clean_line(p["name"].as_str().unwrap_or(""), MAX_NAME_CHARS);
-            (!id.is_empty() && !name.is_empty()).then_some(RemoteProject { id, name })
+            (!id.is_empty() && !name.is_empty() && project_ids.insert(id.clone())).then_some(RemoteProject { id, name })
         })
         .collect();
     let threads = val["threads"]
@@ -203,6 +209,7 @@ pub(super) fn parse_listing(val: &Value) -> ParsedListing {
         .flatten()
         .take(MAX_REMOTE_THREADS)
         .filter_map(parse_summary)
+        .filter(|t| thread_ids.insert(t.id.clone()))
         .collect();
     ParsedListing { projects, threads }
 }
@@ -276,12 +283,12 @@ pub(super) fn parse_transcript(fetched_at: i64, val: &Value) -> Option<RemoteTra
         (Some(a), Some(r)) => Some((a as usize, r as usize)),
         _ => None,
     };
-    let items = val["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(MAX_REMOTE_ITEMS)
+    let all = val["items"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut item_ids = HashSet::new();
+    let items = all[all.len().saturating_sub(MAX_REMOTE_ITEMS)..]
+        .iter()
         .filter_map(parse_item)
+        .filter(|i| item_ids.insert(i.item.id.clone()))
         .collect();
     Some(RemoteTranscript { summary, folder, context_tokens, context_window, changes, items, fetched_at })
 }
@@ -486,6 +493,9 @@ impl App {
         self.remote_ui.find = None;
         self.remote_ui.prompt_step = None;
         self.remote_ui.parsed_transcript = None;
+        self.remote_ui.heights.clear();
+        self.remote_ui.jump = None;
+        self.remote_ui.flash = None;
         self.remote_ui.selected = Some(RemoteRef { mac_id: mac_id.clone(), thread_id: thread_id.clone() });
         self.remote_ui.last_transcript_poll = Some((mac_id.clone(), thread_id.clone(), Instant::now()));
         if !self.remote_ui.overview_initialized {
@@ -549,7 +559,7 @@ impl App {
             if needs_parse {
                 match remote.cached_listing(&snap.mac.id) {
                     Some((ver, _, val)) => {
-                        self.remote_ui.parsed_listings.insert(snap.mac.id.clone(), (ver, parse_listing(&val)));
+                        self.remote_ui.parsed_listings.insert(snap.mac.id.clone(), (ver, Arc::new(parse_listing(&val))));
                     }
                     // The other Mac took its access back: what it showed goes too.
                     None => {
@@ -584,11 +594,16 @@ impl App {
             } else if let Some(e) = elapsed {
                 next_wake = next_wake.min(interval.saturating_sub(e));
             }
-            let needs_parse = self.remote_ui.parsed_transcript.as_ref().is_none_or(|(m, t, ver, _)| {
-                *m != sel.mac_id || *t != sel.thread_id || remote.cached_transcript(&sel.mac_id, &sel.thread_id).is_some_and(|(cv, _, _)| cv != *ver)
-            });
-            if needs_parse && let Some((ver, at, val)) = remote.cached_transcript(&sel.mac_id, &sel.thread_id) && let Some(parsed) = parse_transcript(at, &val) {
-                self.remote_ui.parsed_transcript = Some((sel.mac_id, sel.thread_id, ver, parsed));
+            let held = self.remote_ui.parsed_transcript.as_ref().filter(|(m, t, ..)| *m == sel.mac_id && *t == sel.thread_id).map(|(_, _, ver, _)| *ver);
+            match remote.transcript_ver(&sel.mac_id, &sel.thread_id) {
+                // Gone from the cache: access was removed, or the thread was deleted over there.
+                None => self.remote_ui.parsed_transcript = None,
+                Some(ver) if held != Some(ver) => {
+                    if let Some((ver, at, val)) = remote.cached_transcript(&sel.mac_id, &sel.thread_id) && let Some(parsed) = parse_transcript(at, &val) {
+                        self.remote_ui.parsed_transcript = Some((sel.mac_id, sel.thread_id, ver, Arc::new(parsed)));
+                    }
+                }
+                Some(_) => {}
             }
         }
         ctx.request_repaint_after(next_wake.max(Duration::from_secs(1)));
@@ -644,6 +659,22 @@ impl App {
                     Some(listing) => {
                         let projects = &listing.projects;
                         let threads = &listing.threads;
+                        // Captains belong to no project.
+                        let captains: Vec<&RemoteThreadSummary> = threads
+                            .iter()
+                            .filter(|t| t.parent.is_none() && !projects.iter().any(|p| p.id == t.project))
+                            .filter(|t| !filtering || t.title.to_lowercase().contains(&query))
+                            .collect();
+                        if !captains.is_empty() {
+                            matched_threads += captains.len();
+                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), Layout::left_to_right(Align::Center), |ui| {
+                                ui.add_space(14.0);
+                                ui.label(RichText::new("Captains").size(12.5).color(p().faint));
+                            });
+                            for t in captains {
+                                self.remote_thread_row(ui, &snap.mac.id, t, offline);
+                            }
+                        }
                         for proj in projects {
                             let proj_threads: Vec<&RemoteThreadSummary> = threads
                                 .iter()
@@ -763,7 +794,7 @@ impl App {
         let overview = egui::Panel::right("remote-overview-card").frame(Frame::NONE).show_separator_line(false).resizable(false).exact_size(details::CARD_WIDTH);
         overview.show_collapsible(ui, &mut { show_card }, |ui| {
             Frame::new().outer_margin(Margin { left: 0, right: 12, top: 8, bottom: 8 }).show(ui, |ui| {
-                self.remote_overview_content(ui, &snap, transcript.as_ref(), meta.as_ref());
+                self.remote_overview_content(ui, &snap, transcript.as_deref(), meta.as_ref());
             });
         });
         let available = ui.available_rect_before_wrap();
@@ -820,7 +851,10 @@ impl App {
                     None => {
                         ui.vertical_centered(|ui| {
                             ui.add_space(48.0);
-                            let msg = if offline {
+                            let listed = self.remote_ui.parsed_listings.get(&sel.mac_id);
+                            let msg = if !offline && listed.is_some_and(|(_, l)| !l.threads.iter().any(|t| t.id == sel.thread_id)) {
+                                format!("This thread is no longer on {mac_name}.")
+                            } else if offline {
                                 format!("No cached transcript from {mac_name} yet.")
                             } else {
                                 format!("Loading transcript from {mac_name}…")
@@ -857,6 +891,7 @@ impl App {
             });
         });
         self.remote_ui.prompt_step = None;
+        self.remote_ui.jump = None;
     }
 
     fn remote_header(&mut self, ui: &mut Ui, snap: &MacSnapshot, meta: Option<&RemoteThreadSummary>) {
@@ -925,7 +960,8 @@ impl App {
                     edit.request_focus();
                     find.focused = true;
                 }
-                let hits = thread::find_matches(tr.items.iter().map(|i| i.item.text.as_str()), &find.query);
+                let shown: Vec<&RemoteItem> = tr.items.iter().filter(|i| self.details || i.item.kind != Kind::Thinking).collect();
+                let hits = thread::find_matches(shown.iter().map(|i| i.item.text.as_str()), &find.query);
                 let (enter, up, down) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
                 if edit.changed() {
                     find.at = 0;
@@ -938,6 +974,7 @@ impl App {
                 }
                 if let Some(at) = step {
                     find.at = at;
+                    self.remote_ui.jump = hits.get(at).map(|&hit| shown[hit].item.id.clone());
                 }
                 let label = match (find.query.is_empty(), hits.len()) {
                     (true, _) => String::new(),
@@ -1034,10 +1071,44 @@ impl App {
         ui.spacing_mut().item_spacing.y = 16.0;
         let mac_name = snap.mac.name.clone();
         let shown: Vec<&RemoteItem> = tr.items.iter().filter(|i| self.details || i.item.kind != Kind::Thinking).collect();
+        let view = ui.clip_rect();
+        let margin = view.height() * 0.5;
+        let heights_for = (ui.available_width().round() as u32, self.details, self.tools_open);
+        if self.remote_ui.heights_for != heights_for {
+            self.remote_ui.heights.clear();
+            self.remote_ui.heights_for = heights_for;
+        }
+        let jump = self.remote_ui.jump.take();
+        let now = ui.input(|i| i.time);
+        if let Some(id) = &jump {
+            self.remote_ui.flash = Some((id.clone(), now));
+        }
+        let step = self.remote_ui.prompt_step.take();
+        let mut prompt = None;
+        let scroll_to = |ui: &mut Ui, top: f32| ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), top), egui::vec2(1.0, 1.0)), Some(Align::TOP));
         for run in shown.chunk_by(|l, r| l.item.kind == Kind::Tool && r.item.kind == Kind::Tool) {
             let first = run[0];
             let item = &first.item;
-            match &item.kind {
+            let top = ui.cursor().top();
+            if jump.as_ref().is_some_and(|id| run.iter().any(|r| &r.item.id == id)) {
+                scroll_to(ui, top);
+            }
+            if item.kind == Kind::User {
+                match step {
+                    Some(true) if top < view.top() - 4.0 => prompt = Some(top),
+                    Some(false) if prompt.is_none() && top > view.top() + thread::PROMPT_SLACK => prompt = Some(top),
+                    _ => {}
+                }
+            }
+            if let Some(&height) = self.remote_ui.heights.get(&item.id)
+                && (top + height < view.top() - margin || top > view.bottom() + margin)
+            {
+                ui.add_space(height);
+                continue;
+            }
+            let backdrop = ui.painter().add(egui::Shape::Noop);
+            // Its own child, so one row's spacing cannot leak into the next.
+            ui.push_id(&item.id, |ui| match &item.kind {
                 Kind::User => {
                     let width = (ui.available_width() * 0.86 - 24.0).max(0.0);
                     let galley = ui.painter().layout_job(composer::skill_layout(&item.text, &Default::default(), true, p().text, width));
@@ -1221,7 +1292,23 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(&item.text).color(p().muted)).wrap());
                     });
                 }
+            });
+            let height = ui.cursor().top() - top;
+            if let Some((id, at)) = &self.remote_ui.flash
+                && run.iter().any(|r| &r.item.id == id)
+            {
+                let fade = ((now - at) / thread::FIND_FLASH) as f32;
+                if fade < 1.0 {
+                    let bottom = ui.cursor().top() - ui.spacing().item_spacing.y + 4.0;
+                    let rect = egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), top - 4.0), egui::pos2(ui.max_rect().right(), bottom)).expand2(egui::vec2(10.0, 0.0));
+                    ui.painter().set(backdrop, egui::Shape::rect_filled(rect, 8, p().tint.gamma_multiply(1.0 - fade)));
+                    ui.ctx().request_repaint();
+                }
             }
+            self.remote_ui.heights.insert(item.id.clone(), height);
+        }
+        if let Some(top) = prompt {
+            scroll_to(ui, top);
         }
     }
 
@@ -1440,6 +1527,24 @@ mod tests {
         assert!(draw.cwd.is_none());
         assert!(draw.items.iter().all(|i| i.attachments.is_empty() && i.snapshot.is_none()));
         assert!(!draw.items[2].done);
+    }
+
+    #[test]
+    fn repeated_ids_are_drawn_once_and_the_newest_items_are_kept() {
+        let parsed = parse_listing(&serde_json::json!({
+            "projects": [{"id": "p", "name": "a"}, {"id": "p", "name": "b"}],
+            "threads": [{"id": "t", "project": "p"}, {"id": "t", "project": "p"}]
+        }));
+        assert_eq!((parsed.projects.len(), parsed.threads.len()), (1, 1));
+        let newest = format!("i{}", MAX_REMOTE_ITEMS + 4);
+        let items: Vec<Value> = (0..MAX_REMOTE_ITEMS + 5)
+            .map(|i| format!("i{i}"))
+            .chain([newest.clone()])
+            .map(|id| serde_json::json!({"id": id, "kind": "user"}))
+            .collect();
+        let tr = parse_transcript(0, &serde_json::json!({"thread": {"id": "t"}, "items": items})).unwrap();
+        assert_eq!(tr.items.len(), MAX_REMOTE_ITEMS - 1);
+        assert_eq!(tr.items.last().map(|i| i.item.id.clone()), Some(newest));
     }
 
     #[test]

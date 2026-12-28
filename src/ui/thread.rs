@@ -29,11 +29,11 @@ const SETTLING: &str = "transcript-settling";
 const SCROLL_STUCK: &str = "transcript-stuck-to-end";
 /// Temp data: (item id, time) of the match to flash.
 const FIND_HIT: &str = "thread-find-hit";
-const FIND_FLASH: f64 = 1.5;
+pub(super) const FIND_FLASH: f64 = 1.5;
 const HIGHLIGHT_CAP: usize = 20_000;
 #[cfg(test)]
 const QUOTE_LINES: usize = 12;
-const PROMPT_SLACK: f32 = 24.0;
+pub(super) const PROMPT_SLACK: f32 = 24.0;
 
 pub(super) fn transcript_area(
     ui: &mut Ui,
@@ -1204,7 +1204,7 @@ impl App {
             if !hidden && let Some((_, at)) = flash.as_ref().filter(|(id, _)| run.iter().any(|i| &i.id == id)) {
                 let fade = ((now - at) / FIND_FLASH) as f32;
                 if fade < 1.0 {
-                    let rect = egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), top - 4.0), egui::pos2(ui.max_rect().right(), top + height + 4.0));
+                    let rect = egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), top - 4.0), egui::pos2(ui.max_rect().right(), top + height + 4.0)).expand2(egui::vec2(10.0, 0.0));
                     ui.painter().set(backdrop, egui::Shape::rect_filled(rect, 8, p().tint.gamma_multiply(1.0 - fade)));
                     ui.ctx().request_repaint();
                 }
