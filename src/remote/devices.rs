@@ -46,7 +46,7 @@ pub(super) fn needs(method: &str, parts: &[&str]) -> Level {
     use Level::{Approve, Look, Send};
     match (method, parts) {
         ("GET", ["api", "threads" | "usage" | "push" | "settings" | "env"]) => Look,
-        ("GET", ["api", "threads", _] | ["api", "threads", _, "changes"] | ["api", "threads", _, "media", _, _]) => Look,
+        ("GET", ["api", "threads", _] | ["api", "threads", _, "changes" | "files" | "file"] | ["api", "threads", _, "pr", "check-log"] | ["api", "threads", _, "media", _, _]) => Look,
         ("GET", ["api", "projects", _, "icon"] | ["api", "sky", _]) => Look,
         ("POST", ["api", "history"] | ["api", "push", "status" | "subscribe" | "unsubscribe"]) => Look,
         ("POST", ["api", "env", "unlink"]) => Look,

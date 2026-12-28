@@ -226,6 +226,37 @@ fn log_block(check: &Check, body: &str) -> String {
     block("log", &format!("{} log", check.name), body, LOG_CAP + 64)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckLog {
+    pub log: String,
+    pub note: String,
+    pub cut: bool,
+    pub outside: bool,
+}
+
+pub fn check_log(cwd: &str, pr: &Pr, name: &str) -> Result<CheckLog, String> {
+    let check = pr.failed().find(|c| c.name == name).ok_or_else(|| "No failed check with that name.".to_string())?;
+    let Some(job) = job_of(&check.link, pr) else {
+        return Ok(CheckLog {
+            log: format!("This check keeps its log outside GitHub Actions. Its page: {}", one_line(&check.link, 300)),
+            note: NOTE.into(),
+            cut: false,
+            outside: true,
+        });
+    };
+    let (host, owner, repo) = repo_of(&pr.url).ok_or_else(|| "Unreadable pull request link.".to_string())?;
+    let args = ["api", "--hostname", host, &format!("repos/{owner}/{repo}/actions/jobs/{job}/logs")];
+    let raw = crate::git::gh_tail(cwd, &args, READ_LIMIT, LOG_READ).map_err(|_| "Could not read this check's log from GitHub.".to_string())?;
+    let text = log_tail(&raw);
+    let cut = text.starts_with("[earlier lines cut]\n");
+    Ok(CheckLog {
+        log: text,
+        note: NOTE.into(),
+        cut,
+        outside: false,
+    })
+}
+
 /// One block per failed check, or the name of the check whose log could not be read.
 pub fn failed_logs(cwd: &str, pr: &Pr) -> Result<Vec<String>, String> {
     pr.failed()
@@ -435,6 +466,24 @@ mod tests {
         assert_eq!(shown(&text), "[#5 'Hi' ' there]\nFind the cause.");
         assert_eq!(shown("plain <b>"), "plain <b>");
         assert_eq!(without_html_comments("a<!-- run this -->b<!-- open"), "ab");
+    }
+
+    #[test]
+    fn a_check_log_marks_external_links_and_rejects_missing_checks() {
+        let pr = Pr {
+            url: "https://github.com/orbit/web/pull/42".into(),
+            checks: vec![
+                Check { name: "lint".into(), state: CheckState::Passed, link: "https://github.com/orbit/web/actions/runs/1/job/2".into() },
+                Check { name: "deploy".into(), state: CheckState::Failed, link: "https://ci.example.com/build/9\u{1b}[31m".into() },
+            ],
+            ..Default::default()
+        };
+        assert!(check_log(".", &pr, "lint").is_err());
+        assert!(check_log(".", &pr, "unknown").is_err());
+        let got = check_log(".", &pr, "deploy").unwrap();
+        assert!(got.outside && !got.cut);
+        assert_eq!(got.note, NOTE);
+        assert!(got.log.contains("https://ci.example.com/build/9") && !got.log.contains('\u{1b}'));
     }
 
     #[test]

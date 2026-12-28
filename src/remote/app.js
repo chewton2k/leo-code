@@ -26,6 +26,7 @@ function setLevel(value) {
   lastPickerSig = "";
   updateComposerControls(false);
 }
+const filesBtn = byId("files-btn");
 const changesBtn = byId("changes-btn");
 const stopBtn = byId("stop");
 const pillDivider = byId("pill-divider");
@@ -41,6 +42,8 @@ const unarchiveBtn = byId("unarchive");
 const changesBar = byId("changes-bar");
 const changesBarText = byId("changes-bar-text");
 const changesBarBtn = byId("changes-bar-btn");
+const fileBar = byId("file-bar");
+const fileAskBtn = byId("file-ask-btn");
 const actionSheet = byId("action-sheet");
 const actionBackdrop = byId("action-backdrop");
 const actionTitle = byId("action-title");
@@ -235,10 +238,24 @@ let actionSheetOpen = false;
 let changesData = null;
 let changesThread = "";
 let changesChecksOpen = false;
+let changesChecksToggled = false;
 let changesFixing = false;
 let changesFixingThread = "";
 let changesErrorShown = false;
 const changesOpenFiles = new Set();
+const changesOpenLogs = new Set();
+const changesCheckLogs = new Map();
+let filesData = null;
+let filesThread = "";
+let filesDir = "";
+let filesQuery = "";
+let filesSearchTimer = 0;
+let filesReqSeq = 0;
+let filesSearchEl = null;
+let filesResultsEl = null;
+let fileData = null;
+let fileThread = "";
+let filePath = "";
 let keepWorkingData = { mode: "off", at: null, time: "23:00", count: 0, running: 0 };
 let keepPick = "time";
 let keepTime = "23:00";
@@ -896,7 +913,11 @@ function pairCard(title, message) {
 const tooLong = (text) => new TextEncoder().encode(text).length > 32000;
 
 function viewKey(v) {
-  return v.name === "thread" ? "thread:" + v.arg : v.name === "add" ? "add:" + v.arg : v.name;
+  if (v.name === "thread") return "thread:" + v.arg;
+  if (v.name === "add") return "add:" + v.arg;
+  if (v.name === "files") return "files:" + v.arg + ":" + (v.dir || "");
+  if (v.name === "file") return "file:" + v.arg + ":" + (v.path || "");
+  return v.name;
 }
 
 function draftKey() {
@@ -5106,7 +5127,7 @@ function syncChangesBar(data) {
     if (failed > 0) {
       const fixing = Boolean(data.fixing) || (changesFixing && changesFixingThread === current);
       text = fixing ? `${data.provider || "Agent"} is fixing it` : `${failed} ${failed === 1 ? "check" : "checks"} failed`;
-      btnLabel = fixing ? "Fixing\u2026" : "Fix";
+      btnLabel = fixing ? "Fixing\u2026" : "Fix failing checks";
       disabled = fixing;
       onClick = () => runPrFix(openPr);
     } else if (pending > 0) {
@@ -5163,6 +5184,247 @@ function toggleFold(btn, fold, chevronNode, open) {
   btn.setAttribute("aria-expanded", String(open));
   fold.classList.toggle("is-open", open);
   chevronNode.classList.toggle("is-open", open);
+}
+
+function filesHash(thread, dir) {
+  const base = "files=" + encodeURIComponent(decodeURIComponent(thread));
+  return dir ? base + "&dir=" + encodeURIComponent(dir) : base;
+}
+
+function fileHash(thread, path) {
+  return "file=" + encodeURIComponent(decodeURIComponent(thread)) + "&path=" + encodeURIComponent(path);
+}
+
+function syncFileBar(data) {
+  const show = Boolean(view.name === "file" && data && !data.readonly && may("send") && !data.error && data.path);
+  if (!show) {
+    fileBar.classList.remove("is-visible");
+    fileBar.setAttribute("aria-hidden", "true");
+    fileBar.inert = true;
+    fileAskBtn.onclick = null;
+    return;
+  }
+  fileAskBtn.textContent = "Ask about this file";
+  fileAskBtn.disabled = false;
+  fileAskBtn.onclick = () => {
+    const key = encodeURIComponent(decodeURIComponent(fileThread));
+    const existing = (unsent.get(key) || "").trimEnd();
+    const insertion = data.path + " ";
+    unsent.set(key, existing ? `${existing}\n${insertion}` : insertion);
+    replace("t=" + encodeURIComponent(decodeURIComponent(fileThread)), "back");
+    requestAnimationFrame(() => message.focus());
+  };
+  fileBar.classList.add("is-visible");
+  fileBar.setAttribute("aria-hidden", "false");
+  fileBar.inert = false;
+}
+
+function renderFilesList(entries, query, more) {
+  const frag = document.createDocumentFragment();
+  if (!entries.length) {
+    frag.append(
+      stateCard(
+        query ? "No matching files" : "No files here",
+        query ? "Try a different search. Ignored and secret files are hidden." : "Ignored and secret files are hidden.",
+        stateIcon("file"),
+      ),
+    );
+    return frag;
+  }
+  const card = el("div", "group");
+  for (const entry of entries) {
+    const row = button("", "row file-entry", () => {
+      if (entry.isDir) go(filesHash(current, entry.path));
+      else go(fileHash(current, entry.path));
+    });
+    const label = el("span", "label");
+    label.append(el("span", "name", entry.name));
+    if (query && entry.dir) label.append(el("span", "meta meta-clip", entry.dir));
+    row.append(icon(entry.isDir ? "folder" : "file", "glyph"), label);
+    if (!entry.isDir && entry.changed) {
+      row.append(el("span", "file-changed", "changed"));
+    } else if (entry.isDir) {
+      if (entry.changed) row.append(el("span", "file-changed", "changed"));
+      row.append(chevron());
+    }
+    card.append(row);
+  }
+  frag.append(card);
+  if (more) {
+    frag.append(el("p", "files-footnote", "Showing the first 300 entries. Narrow your search to see more."));
+  }
+  frag.append(el("p", "files-footnote", "Read only. Ignored and secret files are hidden."));
+  return frag;
+}
+
+function showFilesSkeleton() {
+  const search = el("div", "group");
+  const bar = el("div", "loading-bars skel-group");
+  bar.append(el("div", "loading-bar short"));
+  search.append(bar);
+  const card = el("div", "group");
+  const bars = el("div", "loading-bars skel-group");
+  bars.append(el("div", "loading-bar"), el("div", "loading-bar short"), el("div", "loading-bar"), el("div", "loading-bar short"));
+  card.append(bars);
+  content.replaceChildren(search, card);
+}
+
+function showFileSkeleton() {
+  const card = el("div", "group");
+  const bars = el("div", "loading-bars skel-group");
+  bars.append(el("div", "loading-bar short"), el("div", "loading-bar"), el("div", "loading-bar"), el("div", "loading-bar short"), el("div", "loading-bar"));
+  card.append(bars);
+  content.replaceChildren(card);
+}
+
+async function fetchFilesResults(q) {
+  const seq = ++filesReqSeq;
+  const thread = current;
+  const dir = filesDir;
+  if (filesResultsEl) {
+    const skel = el("div", "group");
+    const bars = el("div", "loading-bars skel-group");
+    bars.append(el("div", "loading-bar"), el("div", "loading-bar short"), el("div", "loading-bar"));
+    skel.append(bars);
+    filesResultsEl.replaceChildren(skel);
+  }
+  try {
+    const params = new URLSearchParams();
+    if (!q && dir) params.set("dir", dir);
+    if (q) params.set("q", q);
+    const qs = params.toString();
+    const data = await apiAction(`/api/threads/${thread}/files${qs ? "?" + qs : ""}`, undefined, 15000);
+    if (seq !== filesReqSeq || view.name !== "files" || current !== thread || filesDir !== dir) return;
+    filesData = data;
+    if (filesResultsEl) {
+      filesResultsEl.replaceChildren(renderFilesList(Array.isArray(data.entries) ? data.entries : [], data.query || "", Boolean(data.more)));
+    }
+  } catch (error) {
+    if (seq !== filesReqSeq || view.name !== "files" || current !== thread || filesDir !== dir) return;
+    if (error?.status === 401) return signedOut();
+    if (filesResultsEl) {
+      const retry = error?.status === 403 || error?.status === 404 ? null : button("Retry", "plain-action", () => fetchFilesResults(q));
+      filesResultsEl.replaceChildren(
+        stateCard("Could not load files", error?.message || "Try again in a moment.", stateIcon("folder"), retry),
+      );
+    }
+  }
+}
+
+function showFiles(data) {
+  filesData = data;
+  subtitle(data.dir ? data.dir : data.title || "");
+  if (!filesSearchEl || !filesResultsEl || !content.contains(filesSearchEl)) {
+    const input = document.createElement("input");
+    input.type = "search";
+    input.className = "files-search";
+    input.placeholder = "Search files";
+    input.autocomplete = "off";
+    input.autocapitalize = "none";
+    input.setAttribute("aria-label", "Search files");
+    input.value = filesQuery;
+    input.addEventListener("input", () => {
+      filesQuery = input.value;
+      clearTimeout(filesSearchTimer);
+      filesSearchTimer = setTimeout(() => fetchFilesResults(filesQuery.trim()), 200);
+    });
+    const results = el("section", "block");
+    filesSearchEl = input;
+    filesResultsEl = results;
+    content.replaceChildren(input, results);
+  }
+  const entries = Array.isArray(data.entries) ? data.entries : [];
+  filesResultsEl.replaceChildren(renderFilesList(entries, data.query || "", Boolean(data.more)));
+}
+
+function showFile(data) {
+  fileData = data;
+  byId("title").textContent = data.name || "File";
+  const subParts = [];
+  if (data.dir) subParts.push(data.dir);
+  subParts.push("read only");
+  subtitle(subParts.join(" · "));
+  const drawKey = "file:" + JSON.stringify([current, data.path, data.size, data.binary, data.cut, data.redacted, data.readonly]);
+  draw(data, () => {
+    const nodes = [];
+    if (data.binary) {
+      nodes.push(stateCard("Binary file", "This file cannot be shown as text on your phone.", stateIcon("file")));
+      return nodes;
+    }
+    if (data.cut) {
+      nodes.push(el("p", "file-note", "Cut off to fit your phone. Showing the first part of the file."));
+    }
+    if (data.redacted) {
+      nodes.push(el("p", "file-note", "Lines that looked like secrets were hidden."));
+    }
+    const lines = Array.isArray(data.lines) ? data.lines : [];
+    if (!lines.length) {
+      nodes.push(stateCard("Empty file", "This file has no text.", stateIcon("file")));
+      return nodes;
+    }
+    const viewer = el("div", "file-view");
+    viewer.setAttribute("role", "region");
+    viewer.setAttribute("aria-label", data.name || "File contents");
+    for (let i = 0; i < lines.length; i += 1) {
+      const row = el("div", "file-line");
+      row.append(el("span", "file-ln", String(i + 1)), el("span", "file-code", lines[i]));
+      viewer.append(row);
+    }
+    nodes.push(viewer);
+    return nodes;
+  }, drawKey);
+  syncFileBar(data);
+}
+
+function renderCheckLogContent(box, name) {
+  box.replaceChildren();
+  const state = changesCheckLogs.get(name);
+  if (!state || state.status === "loading") {
+    const bars = el("div", "loading-bars skel-group");
+    bars.append(el("div", "loading-bar"), el("div", "loading-bar short"));
+    box.append(bars);
+    return;
+  }
+  if (state.status === "error") {
+    box.append(el("p", "check-log-error", state.error || "Could not load this check log."));
+    box.append(button("Retry", "check-log-retry", () => ensureCheckLog(name, box, true)));
+    return;
+  }
+  const data = state.data || {};
+  if (data.note) box.append(el("p", "check-log-note", data.note));
+  if (data.cut) box.append(el("p", "check-log-cut", "Earlier lines were cut to fit your phone."));
+  const text = typeof data.log === "string" ? data.log : "";
+  if (!text.trim()) {
+    box.append(el("p", "check-log-empty", "No log output was returned for this check."));
+    return;
+  }
+  const pre = el("pre", "check-log-text", text);
+  box.append(pre);
+}
+
+async function ensureCheckLog(name, box, force) {
+  const existing = changesCheckLogs.get(name);
+  if (!force && existing && (existing.status === "loading" || existing.status === "ok")) {
+    renderCheckLogContent(box, name);
+    return;
+  }
+  const thread = current;
+  changesCheckLogs.set(name, { status: "loading" });
+  renderCheckLogContent(box, name);
+  try {
+    const data = await apiAction(`/api/threads/${thread}/pr/check-log?name=${encodeURIComponent(name)}`, undefined, 35000);
+    if (changesThread !== thread) return;
+    changesCheckLogs.set(name, { status: "ok", data });
+  } catch (error) {
+    if (changesThread !== thread) return;
+    if (error?.status === 401) return signedOut();
+    changesCheckLogs.set(name, { status: "error", error: error?.message || "Could not load this check log." });
+  }
+  if (changesThread === thread && view.name === "changes") {
+    for (const node of content.querySelectorAll(".check-log")) {
+      if (node.dataset.checkLog === name) renderCheckLogContent(node, name);
+    }
+  }
 }
 
 function showChanges(data) {
@@ -5224,6 +5486,7 @@ function showChanges(data) {
           const pending = pr.checks.filter((c) => c.state === "pending").length;
           const passed = pr.checks.length - failed - pending;
           const total = pr.checks.length;
+          if (!changesChecksToggled && failed > 0) changesChecksOpen = true;
           const summaryText = failed
             ? `${failed} of ${total} checks failed`
             : pending
@@ -5240,12 +5503,38 @@ function showChanges(data) {
           const list = el("div", "checks-list");
           for (const check of pr.checks) {
             const [ci, cc] = checkVisual(check.state);
-            const item = el("div", "check-item");
-            item.append(icon(ci, "glyph " + cc), el("span", "", check.name));
-            list.append(item);
+            if (check.state === "failed") {
+              const isLogOpen = changesOpenLogs.has(check.name);
+              const wrap = el("div", "check-item-wrap");
+              const btn = button("", "check-item check-btn is-failed", () => {
+                const next = !changesOpenLogs.has(check.name);
+                if (next) changesOpenLogs.add(check.name);
+                else changesOpenLogs.delete(check.name);
+                toggleFold(btn, logFold, logTurn, next);
+                if (next) ensureCheckLog(check.name, logBox, false);
+              });
+              btn.setAttribute("aria-expanded", String(isLogOpen));
+              const textWrap = el("span", "check-label-wrap");
+              textWrap.append(el("span", "check-name", check.name), el("span", "check-state", "Failed · tap for log"));
+              const logTurn = icon("chevronDown", "row-chevron fold-turn" + (isLogOpen ? " is-open" : ""));
+              btn.append(icon(ci, "glyph " + cc), textWrap, logTurn);
+              const logBox = el("div", "check-log");
+              logBox.dataset.checkLog = check.name;
+              if (isLogOpen) renderCheckLogContent(logBox, check.name);
+              const logFold = makeFold(isLogOpen, logBox);
+              wrap.append(btn, logFold);
+              list.append(wrap);
+            } else {
+              const item = el("div", "check-item");
+              const textWrap = el("span", "check-label-wrap");
+              textWrap.append(el("span", "check-name", check.name), el("span", "check-state", check.state === "pending" ? "Pending" : "Passed"));
+              item.append(icon(ci, "glyph " + cc), textWrap);
+              list.append(item);
+            }
           }
           const ckFold = makeFold(changesChecksOpen, list);
           ckRow.addEventListener("click", () => {
+            changesChecksToggled = true;
             changesChecksOpen = !changesChecksOpen;
             toggleFold(ckRow, ckFold, ckTurn, changesChecksOpen);
           });
@@ -5504,12 +5793,14 @@ function showThread(data) {
   const showStop = may("send") && !locked && Boolean(thread.busy || workers);
   stopBtn.hidden = !showStop;
   stopBtn.disabled = sending.has("stop" + current);
+  const showFilesBtn = Boolean(thread.hasFolder);
+  filesBtn.hidden = !showFilesBtn;
   renderChangesPill(thread);
   const showChangesBtn = !changesBtn.hidden;
   const showNewBtn = may("send") && !thread.closed;
   chatNewBtn.hidden = !showNewBtn;
-  pillDivider.hidden = !((showChangesBtn || showStop) && showNewBtn);
-  headerActions.hidden = !showChangesBtn && !showStop && !showNewBtn;
+  pillDivider.hidden = !((showFilesBtn || showChangesBtn || showStop) && showNewBtn);
+  headerActions.hidden = !showFilesBtn && !showChangesBtn && !showStop && !showNewBtn;
   updateComposerControls(false);
   if (pickerOpen) renderPicker();
   if (data.items) {
@@ -5606,6 +5897,8 @@ const screens = {
   usage: showUsage,
   thread: showThread,
   changes: showChanges,
+  files: showFiles,
+  file: showFile,
   new: showNew,
   add: showAdd,
   settings: showSettings,
@@ -5615,6 +5908,14 @@ const screens = {
 function fetched(at) {
   if (at.name === "thread") return api(`/api/threads/${at.arg}?rev=${rev}`);
   if (at.name === "changes") return apiAction(`/api/threads/${at.arg}/changes`, undefined, 30000);
+  if (at.name === "files") {
+    const params = new URLSearchParams();
+    if (filesQuery.trim()) params.set("q", filesQuery.trim());
+    else if (at.dir) params.set("dir", at.dir);
+    const qs = params.toString();
+    return apiAction(`/api/threads/${at.arg}/files${qs ? "?" + qs : ""}`, undefined, 15000);
+  }
+  if (at.name === "file") return apiAction(`/api/threads/${at.arg}/file?path=${encodeURIComponent(at.path || "")}`, undefined, 15000);
   if (at.name === "add") return api("/api/folders", { path: at.arg });
   if (at.name === "history") return api("/api/history", { query: historyQuery, shelf: historyShelf });
   if (at.name === "usage") return api("/api/usage");
@@ -5648,7 +5949,7 @@ async function poll() {
     offline = false;
     if (!held) {
       screens[at.name](data);
-      if (at.name === "add") return;
+      if (at.name === "add" || at.name === "files" || at.name === "file") return;
     }
   } catch (error) {
     if (mine !== round) return;
@@ -5665,6 +5966,18 @@ async function poll() {
           status === 403 ? "That folder cannot be opened from your phone." : "That folder no longer exists.",
         ),
       );
+      return;
+    }
+    if (at.name === "files" || at.name === "file") {
+      const retry = status === 400 || status === 403 || status === 404 ? null : button("Retry", "plain-action", () => poll());
+      const titleText = at.name === "file" ? "File unavailable" : "Files unavailable";
+      const fallback = status === 403
+        ? "That path cannot be opened from your phone."
+        : status === 404
+          ? (at.name === "file" ? "That file no longer exists." : "That folder no longer exists.")
+          : "Could not reach your Mac.";
+      content.replaceChildren(stateCard(titleText, error?.message || fallback, stateIcon(at.name === "file" ? "file" : "folder"), retry));
+      if (at.name === "file") syncFileBar(null);
       return;
     }
     if (status === 404) return replace("");
@@ -5743,6 +6056,13 @@ function signedOut(reason) {
   setComposerVisible(false);
   syncReadonly(null);
   syncChangesBar(null);
+  syncFileBar(null);
+  changesOpenLogs.clear();
+  changesCheckLogs.clear();
+  filesData = null;
+  fileData = null;
+  filesSearchEl = null;
+  filesResultsEl = null;
   setTabbarVisible(false);
   headerActions.hidden = true;
   settingsData = null;
@@ -5751,6 +6071,8 @@ function signedOut(reason) {
 
 function parse(hash) {
   if (hash.get("changes")) return { name: "changes", arg: encodeURIComponent(hash.get("changes")) };
+  if (hash.get("files")) return { name: "files", arg: encodeURIComponent(hash.get("files")), dir: hash.get("dir") || "" };
+  if (hash.get("file")) return { name: "file", arg: encodeURIComponent(hash.get("file")), path: hash.get("path") || "" };
   if (hash.get("t")) return { name: "thread", arg: encodeURIComponent(hash.get("t")) };
   if (hash.get("new")) return { name: "new", arg: hash.get("new") };
   if (hash.has("add")) return { name: "add", arg: hash.get("add") };
@@ -5808,17 +6130,35 @@ function route() {
   if (shown && view.name !== "thread") scrolled.set(view.name + view.arg, content.scrollTop);
   const prevView = view;
   view = parse(new URLSearchParams(location.hash.slice(1)));
-  current = (view.name === "thread" || view.name === "changes") ? view.arg : "";
+  current = (view.name === "thread" || view.name === "changes" || view.name === "files" || view.name === "file") ? view.arg : "";
   if (view.name === "changes" && changesThread !== current) {
     changesThread = current;
     changesData = null;
     changesChecksOpen = false;
+    changesChecksToggled = false;
     changesFixing = false;
     changesFixingThread = "";
     changesErrorShown = false;
     changesOpenFiles.clear();
+    changesOpenLogs.clear();
+    changesCheckLogs.clear();
     prDraft = { title: "", body: "" };
     mergeSettle = true;
+  }
+  if (view.name === "files" && (filesThread !== current || filesDir !== (view.dir || ""))) {
+    filesThread = current;
+    filesDir = view.dir || "";
+    filesData = null;
+    filesQuery = "";
+    filesSearchEl = null;
+    filesResultsEl = null;
+    clearTimeout(filesSearchTimer);
+    filesReqSeq += 1;
+  }
+  if (view.name === "file" && (fileThread !== current || filePath !== (view.path || ""))) {
+    fileThread = current;
+    filePath = view.path || "";
+    fileData = null;
   }
   activeThread = null;
   seededThread = "";
@@ -5836,10 +6176,11 @@ function route() {
   headerEl.dataset.mode = tabView ? "tab" : chatView ? "chat" : "sub";
   headerEl.classList.remove("is-scrolled");
   content.classList.toggle("chat", chatView);
-  content.classList.toggle("sub", view.name === "add" || view.name === "setting" || view.name === "changes");
+  content.classList.toggle("sub", view.name === "add" || view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file");
   content.classList.remove("tabbed");
-  content.classList.toggle("barred", view.name === "changes");
+  content.classList.toggle("barred", view.name === "changes" || view.name === "file");
   if (view.name !== "changes") syncChangesBar(null);
+  if (view.name !== "file") syncFileBar(null);
   applyNavAnimation(navDir);
   navDir = "";
 
@@ -5850,6 +6191,7 @@ function route() {
   byId("agent").dataset.face = "";
   subtitle("");
   addProjectBtn.hidden = !(view.name === "home" && token && may("approve"));
+  filesBtn.hidden = true;
   changesBtn.hidden = true;
   changesBtn.dataset.sig = "";
   stopBtn.hidden = true;
@@ -5865,6 +6207,8 @@ function route() {
     setting: "Settings",
     thread: "",
     changes: "Changes",
+    files: "Files",
+    file: (view.path || "").split("/").pop() || "File",
     new: "New thread",
     add: "Add project",
   }[view.name];
@@ -5882,6 +6226,12 @@ function route() {
   } else if (view.name === "changes") {
     const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get("thread:" + current)?.thread;
     if (preview) subtitle(preview.captain?.name || preview.title || "");
+  } else if (view.name === "files") {
+    const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get("thread:" + current)?.thread;
+    subtitle(view.dir || preview?.captain?.name || preview?.title || "");
+  } else if (view.name === "file") {
+    const slash = (view.path || "").lastIndexOf("/");
+    subtitle(slash > 0 ? view.path.slice(0, slash) + " · read only" : "read only");
   }
 
   if (bannerCurrent && threadOpen(bannerCurrent.thread)) dismissBanner();
@@ -5894,6 +6244,10 @@ function route() {
       screens[view.name](cachedData);
     } else if (view.name === "changes") {
       showChangesSkeleton();
+    } else if (view.name === "files") {
+      showFilesSkeleton();
+    } else if (view.name === "file") {
+      showFileSkeleton();
     } else {
       content.replaceChildren(loadingSkeleton());
     }
@@ -6153,7 +6507,7 @@ window.addEventListener("keydown", (event) => {
     else if (infoSheetOpen) closeInfoSheet(true);
     else if (pickerOpen) closePicker(true);
     else if (projectSheetOpen) closeProjectSheet(true);
-    else if (view.name === "setting" || view.name === "changes") byId("back").click();
+    else if (view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file") byId("back").click();
     else if (view.name === "settings" && searching) toggleSearch();
   }
 });
@@ -6192,7 +6546,21 @@ searchField.addEventListener("input", () => {
 byId("back").addEventListener("click", () => {
   navDir = "back";
   if (history.state?.depth > 0) history.back();
-  else replace(view.name === "setting" ? "tab=settings" : view.name === "changes" ? "t=" + decodeURIComponent(current) : "", "back");
+  else if (view.name === "setting") replace("tab=settings", "back");
+  else if (view.name === "changes") replace("t=" + decodeURIComponent(current), "back");
+  else if (view.name === "file") {
+    const slash = (view.path || "").lastIndexOf("/");
+    replace(filesHash(current, slash > 0 ? view.path.slice(0, slash) : ""), "back");
+  } else if (view.name === "files") {
+    if (view.dir) {
+      const slash = view.dir.lastIndexOf("/");
+      replace(filesHash(current, slash > 0 ? view.dir.slice(0, slash) : ""), "back");
+    } else {
+      replace("t=" + decodeURIComponent(current), "back");
+    }
+  } else {
+    replace("", "back");
+  }
 });
 mediaViewerClose?.addEventListener("click", () => closeMediaViewer());
 if (mediaViewerStage) {
@@ -6263,6 +6631,9 @@ if (mediaViewerStage) {
     panning = false;
   }, { passive: true });
 }
+filesBtn.addEventListener("click", () => {
+  if (current) go(filesHash(current, ""));
+});
 changesBtn.addEventListener("click", () => {
   if (current) go("changes=" + decodeURIComponent(current));
 });

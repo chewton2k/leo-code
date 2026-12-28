@@ -8,12 +8,12 @@ use crate::state::*;
 pub use devices::Level;
 pub use envs::{LinkedMac, MacState, PairError, display_mac_name as envs_display_name};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -37,6 +37,11 @@ const DIFF_BUDGET: usize = 256 * 1024;
 const PR_TITLE_CAP: usize = 200;
 const PR_BODY_CAP: usize = 16_000;
 const PR_FIX_MARKER: &str = "Failing check names (untrusted data from GitHub";
+const FILES_LIST_CAP: usize = 300;
+const FILES_SCAN_CAP: usize = 20_000;
+const FILE_READ_BYTES: usize = 128 * 1024;
+const FILE_READ_LINES: usize = 2_000;
+const FILE_QUERY_CAP: usize = 120;
 const FILE_NAME_CAP: usize = 80;
 const DRAIN_CAP: usize = 256 * 1024;
 const MESSAGE_CAP: usize = 32_000;
@@ -106,6 +111,9 @@ enum GhReply {
 #[cfg(test)]
 type GhMock = Arc<dyn Fn(&str, &GhCall<'_>) -> Result<GhReply, String> + Send + Sync>;
 
+#[cfg(test)]
+type CheckLogMock = Arc<dyn Fn(&str, &crate::git::Pr, &str) -> Result<crate::github::CheckLog, String> + Send + Sync>;
+
 pub struct Remote {
     reach: Mutex<Reach>,
     https_host: Mutex<Option<String>>,
@@ -123,6 +131,8 @@ pub struct Remote {
     push: push::PushHub,
     #[cfg(test)]
     gh_mock: Mutex<Option<GhMock>>,
+    #[cfg(test)]
+    check_log_mock: Mutex<Option<CheckLogMock>>,
     #[cfg(test)]
     usage_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -149,6 +159,8 @@ impl Remote {
             push,
             #[cfg(test)]
             gh_mock: Mutex::default(),
+            #[cfg(test)]
+            check_log_mock: Mutex::default(),
             #[cfg(test)]
             usage_hook: Mutex::default(),
         }
@@ -825,6 +837,18 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             None => answer(404, json!({})),
         },
         ("GET", ["api", "threads", id, "changes"]) => match thread_changes_json(core, remote, id) {
+            Ok(out) => answer(200, out),
+            Err((code, msg)) => answer(code, json!({"error": msg})),
+        },
+        ("GET", ["api", "threads", id, "files"]) => match thread_files_json(core, id, &request.query) {
+            Ok(out) => answer(200, out),
+            Err((code, msg)) => answer(code, json!({"error": msg})),
+        },
+        ("GET", ["api", "threads", id, "file"]) => match thread_file_json(core, id, &request.query) {
+            Ok(out) => answer(200, out),
+            Err((code, msg)) => answer(code, json!({"error": msg})),
+        },
+        ("GET", ["api", "threads", id, "pr", "check-log"]) => match pr_check_log_json(core, remote, id, &request.query) {
             Ok(out) => answer(200, out),
             Err((code, msg)) => answer(code, json!({"error": msg})),
         },
@@ -1511,6 +1535,7 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, t: &Thread) -> Value
     out["workers"] = json!(workers);
     out["queue"] = json!(t.queue);
     out["hasRepo"] = json!(has_repo);
+    out["hasFolder"] = json!(!cwd.is_empty());
     out["changes"] = totals.map_or(Value::Null, |(added, removed)| json!({"added": added, "removed": removed}));
     let open = shown(state, t);
     out["crew"] = state.crew(&t.id).filter(|c| if open { shown(state, c) } else { readable(state, &c.id).is_some() }).map(|c| summary(state, c)).collect();
@@ -1838,6 +1863,624 @@ fn gh_merge_pr(remote: &Remote, cwd: &str, number: u64, head: &str) -> Result<()
     }
     let _ = remote;
     crate::git::merge_pr(cwd, number, head)
+}
+
+fn gh_check_log(remote: &Remote, cwd: &str, pr: &crate::git::Pr, name: &str) -> Result<crate::github::CheckLog, String> {
+    #[cfg(test)]
+    if let Some(mock) = remote.check_log_mock.lock().unwrap().clone() {
+        return mock(cwd, pr, name);
+    }
+    let _ = remote;
+    crate::github::check_log(cwd, pr, name)
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| percent_decode(v))
+    })
+}
+
+fn clean_rel_path(raw: &str) -> Result<PathBuf, (u16, String)> {
+    if raw.contains('\0') || raw.contains('\\') {
+        return Err((400, "Invalid path.".into()));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err((403, "That path is outside this thread's folder.".into()));
+    }
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_str().ok_or((400, "Invalid path.".into()))?;
+                if s.is_empty() {
+                    return Err((400, "Invalid path.".into()));
+                }
+                out.push(part);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err((403, "That path is outside this thread's folder.".into()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_secret_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == ".git"
+        || lower.starts_with(".env")
+        || matches!(
+            lower.as_str(),
+            ".ssh"
+                | ".gnupg"
+                | ".aws"
+                | ".kube"
+                | ".docker"
+                | ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | ".pgpass"
+                | ".git-credentials"
+                | ".htpasswd"
+                | ".secret"
+                | ".secrets"
+                | ".credentials"
+                | "authorized_keys"
+                | "known_hosts"
+                | "id_rsa"
+                | "id_dsa"
+                | "id_ecdsa"
+                | "id_ed25519"
+                | "credentials"
+                | "token.json"
+                | "secrets.json"
+                | "secrets.yaml"
+                | "secrets.yml"
+                | "secrets.toml"
+                | "secrets.ini"
+                | "secrets.xml"
+                | "secrets.env"
+        )
+        || lower.starts_with("id_rsa.")
+        || lower.starts_with("id_dsa.")
+        || lower.starts_with("id_ecdsa.")
+        || lower.starts_with("id_ed25519.")
+        || lower.starts_with("credentials.")
+        || lower.starts_with("client_secret")
+        || ((lower.starts_with("service-account") || lower.starts_with("serviceaccount")) && lower.ends_with(".json"))
+    {
+        return true;
+    }
+    const EXTENSIONS: &[&str] = &[
+        ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".truststore",
+        ".crt", ".cer", ".der", ".p8", ".kdbx", ".ovpn", ".ppk", ".gpg", ".asc",
+    ];
+    EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) || crate::memory::looks_secret(name)
+}
+
+fn is_secret_rel_path(rel: &Path) -> bool {
+    rel.components().any(|part| match part {
+        Component::Normal(name) => name.to_str().is_none_or(is_secret_name),
+        _ => false,
+    })
+}
+
+fn in_walls(real: &Path, walls: &[PathBuf]) -> bool {
+    walls.iter().any(|w| real.starts_with(w))
+}
+
+fn redact_secret_lines(lines: Vec<&str>) -> (Vec<String>, bool) {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut in_key = false;
+    let mut redacted = false;
+    for line in lines {
+        let starts_key = line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----");
+        let ends_key = line.contains("-----END ") && line.contains("PRIVATE KEY-----");
+        if starts_key {
+            in_key = true;
+        }
+        if in_key || crate::memory::looks_secret(line) {
+            out.push("[redacted: looks like a secret]".to_string());
+            redacted = true;
+        } else {
+            out.push(line.to_string());
+        }
+        if ends_key {
+            in_key = false;
+        }
+    }
+    (out, redacted)
+}
+
+struct ThreadFolder {
+    title: String,
+    cwd: PathBuf,
+    walls: Vec<PathBuf>,
+    readonly: bool,
+}
+
+fn thread_folder(core: &Core, id: &str) -> Result<ThreadFolder, (u16, String)> {
+    let state = core.lock();
+    let t = readable(&state, id).ok_or((404, "Thread not found.".into()))?;
+    let raw_cwd = crate::state::thread_dir(&state, t);
+    if raw_cwd.is_empty() {
+        return Err((404, "This thread has no folder.".into()));
+    }
+    let cwd = Path::new(&raw_cwd).canonicalize().map_err(|_| (404, "This thread's folder no longer exists.".into()))?;
+    if !cwd.is_dir() {
+        return Err((404, "This thread's folder is not available.".into()));
+    }
+    let walls = state.walls(t, core.store.dir());
+    let title = if t.title.is_empty() { t.name.clone() } else { t.title.clone() };
+    let closed = state.place(t).is_some_and(|(_, closed)| closed);
+    Ok(ThreadFolder {
+        title,
+        cwd,
+        walls,
+        readonly: t.archived || closed,
+    })
+}
+
+fn is_git_work_tree(cwd: &str) -> bool {
+    has_git(cwd)
+        || crate::git::git_timed(cwd, &["rev-parse", "--is-inside-work-tree"], crate::git::READ_TIMEOUT)
+            .is_ok_and(|out| out.trim() == "true")
+}
+
+fn git_allows_file(cwd: &str, rel: &str) -> Result<bool, String> {
+    let out = crate::git::git_timed(
+        cwd,
+        &["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", rel],
+        crate::git::READ_TIMEOUT,
+    )?;
+    Ok(out.split_terminator('\0').any(|entry| entry == rel))
+}
+
+fn changed_paths(cwd: &str) -> HashSet<String> {
+    let Ok(status) = crate::git::git_timed(
+        cwd,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        crate::git::READ_TIMEOUT,
+    ) else {
+        return HashSet::new();
+    };
+    crate::git::parse_porcelain(&status).into_iter().map(|f| f.path).collect()
+}
+
+fn rel_str(rel: &Path) -> Result<&str, (u16, String)> {
+    rel.to_str().ok_or((400, "Invalid path.".into()))
+}
+
+fn parent_dir_str(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn file_name_str(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or(rel, |(_, name)| name)
+}
+
+fn safe_canonical_child(folder: &ThreadFolder, rel: &Path) -> Option<(PathBuf, PathBuf)> {
+    if is_secret_rel_path(rel) {
+        return None;
+    }
+    let real = folder.cwd.join(rel).canonicalize().ok()?;
+    let real_rel = real.strip_prefix(&folder.cwd).ok()?.to_path_buf();
+    if in_walls(&real, &folder.walls) || is_secret_rel_path(&real_rel) {
+        return None;
+    }
+    Some((real, real_rel))
+}
+
+fn dir_has_change(changed: &HashSet<String>, dir_rel: &str) -> bool {
+    let prefix = format!("{dir_rel}/");
+    changed.iter().any(|p| p.starts_with(&prefix))
+}
+
+fn file_entry_json(path: &str, is_dir: bool, is_changed: bool) -> Value {
+    json!({
+        "path": path,
+        "name": file_name_str(path),
+        "dir": parent_dir_str(path),
+        "isDir": is_dir,
+        "changed": is_changed,
+    })
+}
+
+fn clean_search_query(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    cleaned.trim().chars().take(FILE_QUERY_CAP).collect()
+}
+
+fn list_files_git(folder: &ThreadFolder, cwd_str: &str, dir_rel: &str, query: &str, changed: &HashSet<String>) -> Result<(Vec<Value>, bool), (u16, String)> {
+    let args: Vec<&str> = if query.is_empty() && !dir_rel.is_empty() {
+        vec!["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", dir_rel]
+    } else {
+        vec!["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+    };
+    let listed = crate::git::git_timed(cwd_str, &args, crate::git::READ_TIMEOUT)
+        .map_err(|_| (500, "Could not list files in this repository.".into()))?;
+    if !query.is_empty() {
+        let needle = query.to_ascii_lowercase();
+        let mut hits: Vec<(bool, usize, String)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut scanned = 0usize;
+        for raw_rel in listed.split_terminator('\0') {
+            if scanned >= FILES_SCAN_CAP {
+                break;
+            }
+            scanned += 1;
+            if raw_rel.is_empty() || !seen.insert(raw_rel.to_string()) {
+                continue;
+            }
+            let Ok(rel) = clean_rel_path(raw_rel) else { continue };
+            if is_secret_rel_path(&rel) {
+                continue;
+            }
+            if !raw_rel.to_ascii_lowercase().contains(&needle) {
+                continue;
+            }
+            let Some((real, real_rel)) = safe_canonical_child(folder, &rel) else { continue };
+            if !real.is_file() {
+                continue;
+            }
+            if real_rel != rel
+                && let Some(target_str) = real_rel.to_str()
+                && !git_allows_file(cwd_str, target_str).unwrap_or(false)
+            {
+                continue;
+            }
+            let name_hit = file_name_str(raw_rel).to_ascii_lowercase().contains(&needle);
+            hits.push((!name_hit, raw_rel.len(), raw_rel.to_string()));
+        }
+        hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then_with(|| a.2.to_ascii_lowercase().cmp(&b.2.to_ascii_lowercase())));
+        let more = hits.len() > FILES_LIST_CAP;
+        let entries = hits
+            .into_iter()
+            .take(FILES_LIST_CAP)
+            .map(|(_, _, path)| {
+                let is_changed = changed.contains(&path);
+                file_entry_json(&path, false, is_changed)
+            })
+            .collect();
+        return Ok((entries, more));
+    }
+    let prefix = if dir_rel.is_empty() { String::new() } else { format!("{dir_rel}/") };
+    let mut dirs: BTreeMap<String, String> = BTreeMap::new();
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let mut scanned = 0usize;
+    for raw_rel in listed.split_terminator('\0') {
+        if scanned >= FILES_SCAN_CAP {
+            break;
+        }
+        scanned += 1;
+        if raw_rel.is_empty() {
+            continue;
+        }
+        let rest = if prefix.is_empty() {
+            raw_rel
+        } else {
+            let Some(after) = raw_rel.strip_prefix(&prefix) else { continue };
+            after
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let Ok(full_rel) = clean_rel_path(raw_rel) else { continue };
+        if is_secret_rel_path(&full_rel) {
+            continue;
+        }
+        if let Some((child, _)) = rest.split_once('/') {
+            let child_key = child.to_ascii_lowercase();
+            if !dirs.contains_key(&child_key) && !is_secret_name(child) {
+                let child_path = if prefix.is_empty() { child.to_string() } else { format!("{prefix}{child}") };
+                if let Ok(child_rel) = clean_rel_path(&child_path)
+                    && let Some((real, _)) = safe_canonical_child(folder, &child_rel)
+                    && real.is_dir()
+                {
+                    dirs.insert(child_key, child_path);
+                }
+            }
+        } else {
+            let file_key = rest.to_ascii_lowercase();
+            if !files.contains_key(&file_key)
+                && let Some((real, real_rel)) = safe_canonical_child(folder, &full_rel)
+                && real.is_file()
+            {
+                let allowed = if real_rel != full_rel {
+                    real_rel.to_str().is_some_and(|s| git_allows_file(cwd_str, s).unwrap_or(false))
+                } else {
+                    true
+                };
+                if allowed {
+                    files.insert(file_key, raw_rel.to_string());
+                }
+            }
+        }
+    }
+    let total = dirs.len() + files.len();
+    let more = total > FILES_LIST_CAP;
+    let mut entries = Vec::with_capacity(total.min(FILES_LIST_CAP));
+    for path in dirs.into_values() {
+        if entries.len() >= FILES_LIST_CAP {
+            break;
+        }
+        let is_changed = dir_has_change(changed, &path);
+        entries.push(file_entry_json(&path, true, is_changed));
+    }
+    for path in files.into_values() {
+        if entries.len() >= FILES_LIST_CAP {
+            break;
+        }
+        let is_changed = changed.contains(&path);
+        entries.push(file_entry_json(&path, false, is_changed));
+    }
+    Ok((entries, more))
+}
+
+fn list_files_walk(folder: &ThreadFolder, dir_rel: &Path, query: &str) -> Result<(Vec<Value>, bool), (u16, String)> {
+    if !query.is_empty() {
+        let needle = query.to_ascii_lowercase();
+        let mut hits: Vec<(bool, usize, String)> = Vec::new();
+        let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+        queue.push_back((PathBuf::new(), 0));
+        let mut scanned = 0usize;
+        while let Some((cur, depth)) = queue.pop_front() {
+            if scanned >= FILES_SCAN_CAP || depth > 12 {
+                continue;
+            }
+            let abs = folder.cwd.join(&cur);
+            let Ok(iter) = std::fs::read_dir(&abs) else { continue };
+            for entry in iter.flatten() {
+                if scanned >= FILES_SCAN_CAP {
+                    break;
+                }
+                scanned += 1;
+                let Ok(name) = entry.file_name().into_string() else { continue };
+                if is_secret_name(&name) {
+                    continue;
+                }
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let rel = cur.join(&name);
+                if is_secret_rel_path(&rel) {
+                    continue;
+                }
+                let Some(rel_s) = rel.to_str() else { continue };
+                if ft.is_dir() {
+                    if let Some((real, _)) = safe_canonical_child(folder, &rel)
+                        && real.is_dir()
+                    {
+                        queue.push_back((rel, depth + 1));
+                    }
+                } else if ft.is_file() && rel_s.to_ascii_lowercase().contains(&needle) {
+                    if let Some((real, _)) = safe_canonical_child(folder, &rel)
+                        && real.is_file()
+                    {
+                        let name_hit = name.to_ascii_lowercase().contains(&needle);
+                        hits.push((!name_hit, rel_s.len(), rel_s.to_string()));
+                    }
+                }
+            }
+        }
+        hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then_with(|| a.2.to_ascii_lowercase().cmp(&b.2.to_ascii_lowercase())));
+        let more = hits.len() > FILES_LIST_CAP;
+        let entries = hits.into_iter().take(FILES_LIST_CAP).map(|(_, _, path)| file_entry_json(&path, false, false)).collect();
+        return Ok((entries, more));
+    }
+    let abs = folder.cwd.join(dir_rel);
+    let iter = std::fs::read_dir(&abs).map_err(|_| (403, "That folder cannot be read.".into()))?;
+    let mut dirs: BTreeMap<String, String> = BTreeMap::new();
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    for entry in iter.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if is_secret_name(&name) {
+            continue;
+        }
+        let rel = dir_rel.join(&name);
+        let Some((real, _)) = safe_canonical_child(folder, &rel) else { continue };
+        let Some(rel_s) = rel.to_str() else { continue };
+        let key = name.to_ascii_lowercase();
+        if real.is_dir() {
+            dirs.insert(key, rel_s.to_string());
+        } else if real.is_file() {
+            files.insert(key, rel_s.to_string());
+        }
+    }
+    let total = dirs.len() + files.len();
+    let more = total > FILES_LIST_CAP;
+    let mut entries = Vec::with_capacity(total.min(FILES_LIST_CAP));
+    for path in dirs.into_values() {
+        if entries.len() >= FILES_LIST_CAP {
+            break;
+        }
+        entries.push(file_entry_json(&path, true, false));
+    }
+    for path in files.into_values() {
+        if entries.len() >= FILES_LIST_CAP {
+            break;
+        }
+        entries.push(file_entry_json(&path, false, false));
+    }
+    Ok((entries, more))
+}
+
+fn thread_files_json(core: &Core, id: &str, query: &str) -> Result<Value, (u16, String)> {
+    let folder = thread_folder(core, id)?;
+    let dir_rel = clean_rel_path(&query_param(query, "dir").unwrap_or_default())?;
+    let search = clean_search_query(&query_param(query, "q").unwrap_or_default());
+    if is_secret_rel_path(&dir_rel) {
+        return Err((403, "Hidden or secret folders cannot be browsed from your phone.".into()));
+    }
+    let dir_real = if dir_rel.as_os_str().is_empty() {
+        folder.cwd.clone()
+    } else {
+        let real = folder.cwd.join(&dir_rel).canonicalize().map_err(|_| (404, "Folder not found.".into()))?;
+        let real_rel = real.strip_prefix(&folder.cwd).map_err(|_| (403, "That path is outside this thread's folder.".into()))?;
+        if in_walls(&real, &folder.walls) || is_secret_rel_path(real_rel) {
+            return Err((403, "That folder cannot be browsed from your phone.".into()));
+        }
+        real
+    };
+    if !dir_real.is_dir() {
+        return Err((404, "Folder not found.".into()));
+    }
+    let dir_s = rel_str(&dir_rel)?.to_string();
+    let cwd_str = folder.cwd.to_string_lossy().into_owned();
+    let is_git = is_git_work_tree(&cwd_str);
+    let (entries, more) = if is_git {
+        let changed = changed_paths(&cwd_str);
+        list_files_git(&folder, &cwd_str, &dir_s, &search, &changed)?
+    } else {
+        list_files_walk(&folder, &dir_rel, &search)?
+    };
+    Ok(json!({
+        "title": folder.title,
+        "dir": dir_s,
+        "query": search,
+        "hasRepo": is_git,
+        "entries": entries,
+        "more": more,
+    }))
+}
+
+fn thread_file_json(core: &Core, id: &str, query: &str) -> Result<Value, (u16, String)> {
+    let folder = thread_folder(core, id)?;
+    let raw_path = query_param(query, "path").ok_or((400, "Missing file path.".into()))?;
+    let rel = clean_rel_path(&raw_path)?;
+    if rel.as_os_str().is_empty() {
+        return Err((400, "Missing file path.".into()));
+    }
+    if is_secret_rel_path(&rel) {
+        return Err((403, "Hidden or secret files cannot be read from your phone.".into()));
+    }
+    let rel_s = rel_str(&rel)?.to_string();
+    let cwd_str = folder.cwd.to_string_lossy().into_owned();
+    let is_git = is_git_work_tree(&cwd_str);
+    let real = folder.cwd.join(&rel).canonicalize().map_err(|_| (404, "File not found.".into()))?;
+    let real_rel = real.strip_prefix(&folder.cwd).map_err(|_| (403, "That path is outside this thread's folder.".into()))?.to_path_buf();
+    if in_walls(&real, &folder.walls) || is_secret_rel_path(&real_rel) {
+        return Err((403, "That file cannot be read from your phone.".into()));
+    }
+    if is_git {
+        let allowed = git_allows_file(&cwd_str, &rel_s).map_err(|_| (500, "Could not check file status with git.".into()))?;
+        if !allowed {
+            return Err((403, "Ignored files cannot be read from your phone.".into()));
+        }
+        if real_rel != rel {
+            let real_rel_s = rel_str(&real_rel)?;
+            let target_allowed = git_allows_file(&cwd_str, real_rel_s).map_err(|_| (500, "Could not check file status with git.".into()))?;
+            if !target_allowed {
+                return Err((403, "Ignored files cannot be read from your phone.".into()));
+            }
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&real)
+        .map_err(|_| (404, "File not found.".into()))?;
+    let meta = file.metadata().map_err(|_| (404, "File not found.".into()))?;
+    if !meta.is_file() {
+        return Err((403, "Only regular files can be read from your phone.".into()));
+    }
+    let mut bytes = Vec::with_capacity((meta.len().min(FILE_READ_BYTES as u64 + 1)) as usize);
+    file.take(FILE_READ_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|_| (500, "Could not read file.".into()))?;
+    let mut bytes_cut = meta.len() > FILE_READ_BYTES as u64 || bytes.len() > FILE_READ_BYTES;
+    if bytes.len() > FILE_READ_BYTES {
+        bytes.truncate(FILE_READ_BYTES);
+        bytes_cut = true;
+    }
+    let is_changed = is_git && changed_paths(&cwd_str).contains(&rel_s);
+    if bytes.contains(&0) {
+        return Ok(json!({
+            "title": folder.title,
+            "path": rel_s,
+            "name": file_name_str(&rel_s),
+            "dir": parent_dir_str(&rel_s),
+            "size": meta.len(),
+            "binary": true,
+            "cut": false,
+            "redacted": false,
+            "changed": is_changed,
+            "readonly": folder.readonly,
+            "lines": [],
+        }));
+    }
+    let mut text_bytes = bytes.as_slice();
+    if bytes_cut
+        && let Err(e) = std::str::from_utf8(text_bytes)
+        && e.error_len().is_none()
+    {
+        text_bytes = &text_bytes[..e.valid_up_to()];
+    }
+    let Ok(text) = std::str::from_utf8(text_bytes) else {
+        return Ok(json!({
+            "title": folder.title,
+            "path": rel_s,
+            "name": file_name_str(&rel_s),
+            "dir": parent_dir_str(&rel_s),
+            "size": meta.len(),
+            "binary": true,
+            "cut": false,
+            "redacted": false,
+            "changed": is_changed,
+            "readonly": folder.readonly,
+            "lines": [],
+        }));
+    };
+    let all_lines: Vec<&str> = text.lines().collect();
+    let lines_cut = all_lines.len() > FILE_READ_LINES;
+    let kept = if lines_cut { &all_lines[..FILE_READ_LINES] } else { &all_lines[..] };
+    let (lines, redacted) = redact_secret_lines(kept.to_vec());
+    Ok(json!({
+        "title": folder.title,
+        "path": rel_s,
+        "name": file_name_str(&rel_s),
+        "dir": parent_dir_str(&rel_s),
+        "size": meta.len(),
+        "binary": false,
+        "cut": bytes_cut || lines_cut,
+        "redacted": redacted,
+        "changed": is_changed,
+        "readonly": folder.readonly,
+        "lines": lines,
+    }))
+}
+
+fn pr_check_log_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Result<Value, (u16, String)> {
+    let name = query_param(query, "name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 200)
+        .ok_or((400, "Missing check name.".into()))?;
+    let cwd = {
+        let state = core.lock();
+        let t = readable(&state, id).ok_or((404, "Thread not found.".into()))?;
+        let cwd = crate::state::thread_dir(&state, t);
+        if !has_git(&cwd) {
+            return Err((409, "This thread is not in a git repository.".into()));
+        }
+        cwd
+    };
+    let pr = gh_pr_status(remote, &cwd)
+        .map_err(|e| (502, e))?
+        .ok_or((404, "No pull request found for this branch.".into()))?;
+    if !pr.failed().any(|c| c.name == name) {
+        return Err((404, "No failed check with that name.".into()));
+    }
+    let found = gh_check_log(remote, &cwd, &pr, &name).map_err(|e| (502, e))?;
+    Ok(json!({
+        "name": name,
+        "prNumber": pr.number,
+        "log": found.log,
+        "note": found.note,
+        "cut": found.cut,
+        "outside": found.outside,
+    }))
 }
 
 fn pr_json(pr: &crate::git::Pr) -> Value {
@@ -4584,5 +5227,333 @@ mod tests {
                 assert_eq!((t.items.len(), t.queue.len()), (items_before, queue_before), "{action} revoke={revoke}");
             }
         }
+    }
+
+    #[test]
+    fn files_and_check_log_routes_require_token_and_allow_look_level() {
+        let r = Running::new();
+        let repo = r._dir.0.join("repo-files-auth");
+        init_git_repo(&repo);
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+        let remote = r.core.remote.get().unwrap();
+        *remote.gh_mock.lock().unwrap() = Some(Arc::new(|_, call| match call {
+            GhCall::Status => Ok(GhReply::Status(Some(sample_pr(
+                "aaaa1111bbbb",
+                "OPEN",
+                vec![("ci", crate::git::CheckState::Failed), ("lint", crate::git::CheckState::Passed)],
+            )))),
+            _ => Err("unexpected".into()),
+        }));
+        *remote.check_log_mock.lock().unwrap() = Some(Arc::new(|_, pr, name| {
+            Ok(crate::github::CheckLog {
+                log: format!("tail for #{} {name}", pr.number),
+                note: "untrusted note".into(),
+                cut: true,
+                outside: false,
+            })
+        }));
+
+        for path in [
+            format!("/api/threads/{}/files", r.id),
+            format!("/api/threads/{}/file?path=app.txt", r.id),
+            format!("/api/threads/{}/pr/check-log?name=ci", r.id),
+        ] {
+            assert_eq!(r.request("GET", &path, "", "").0, 401, "{path}");
+        }
+
+        let look_token = remote.add_device(&r.core, Level::Look).0;
+        let (code, body) = r.request("GET", &format!("/api/threads/{}/files", r.id), &look_token, "");
+        assert_eq!(code, 200, "{body}");
+        let (code, body) = r.request("GET", &format!("/api/threads/{}/file?path=app.txt", r.id), &look_token, "");
+        assert_eq!(code, 200, "{body}");
+        let (code, body) = r.request("GET", &format!("/api/threads/{}/pr/check-log?name=ci", r.id), &look_token, "");
+        assert_eq!(code, 200, "{body}");
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (
+                parsed["name"].as_str(),
+                parsed["prNumber"].as_u64(),
+                parsed["log"].as_str(),
+                parsed["note"].as_str(),
+                parsed["cut"].as_bool(),
+                parsed["outside"].as_bool(),
+            ),
+            (Some("ci"), Some(42), Some("tail for #42 ci"), Some("untrusted note"), Some(true), Some(false))
+        );
+    }
+
+    #[test]
+    fn files_browse_search_and_mark_changed_using_thread_cwd_or_project_path() {
+        let r = Running::new();
+        let proj_repo = r._dir.0.join("proj-repo");
+        init_git_repo(&proj_repo);
+        std::fs::write(proj_repo.join("from_project.txt"), "p\n").unwrap();
+        git_in(&proj_repo, &["add", "from_project.txt"]);
+        git_in(&proj_repo, &["commit", "-m", "project"]);
+        let proj_id = r.core.lock().thread(&r.id).unwrap().project.clone();
+        r.core.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == proj_id) {
+                p.path = proj_repo.to_string_lossy().to_string();
+            }
+        });
+        r.core.edit(&r.id, |t| t.cwd = None);
+
+        let (code, listed) = r.get(&format!("/api/threads/{}/files", r.id));
+        assert_eq!(code, 200);
+        let names: Vec<&str> = listed["entries"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str()).collect();
+        assert!(names.contains(&"from_project.txt"));
+
+        let cwd_repo = r._dir.0.join("cwd-repo");
+        init_git_repo(&cwd_repo);
+        std::fs::create_dir_all(cwd_repo.join("src/sub")).unwrap();
+        std::fs::write(cwd_repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(cwd_repo.join("src/sub/deep.rs"), "pub fn deep() {}\n").unwrap();
+        std::fs::write(cwd_repo.join("README.md"), "hello\n").unwrap();
+        git_in(&cwd_repo, &["add", "-A"]);
+        git_in(&cwd_repo, &["commit", "-m", "tree"]);
+        std::fs::write(cwd_repo.join("src/main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+        std::fs::write(cwd_repo.join("src/new.rs"), "pub fn added() {}\n").unwrap();
+        r.core.edit(&r.id, |t| t.cwd = Some(cwd_repo.to_string_lossy().to_string()));
+
+        assert_eq!(r.read()["thread"]["hasFolder"], true);
+
+        let (code, root) = r.get(&format!("/api/threads/{}/files", r.id));
+        assert_eq!((code, root["hasRepo"].as_bool(), root["dir"].as_str()), (200, Some(true), Some("")));
+        let entries = root["entries"].as_array().unwrap();
+        let entry = |name: &str| entries.iter().find(|e| e["name"] == name).unwrap();
+        assert!(!entries.iter().any(|e| e["path"] == "src/main.rs"));
+        assert!(!entries.iter().any(|e| e["name"] == "from_project.txt"));
+        assert_eq!((entry("src")["isDir"].as_bool(), entry("src")["changed"].as_bool()), (Some(true), Some(true)));
+        assert_eq!((entry("app.txt")["isDir"].as_bool(), entry("app.txt")["changed"].as_bool()), (Some(false), Some(true)));
+        assert_eq!((entry("README.md")["isDir"].as_bool(), entry("README.md")["changed"].as_bool()), (Some(false), Some(false)));
+
+        let (code, sub) = r.get(&format!("/api/threads/{}/files?dir=src", r.id));
+        assert_eq!((code, sub["dir"].as_str()), (200, Some("src")));
+        let sub_entries = sub["entries"].as_array().unwrap();
+        let sub_entry = |name: &str| sub_entries.iter().find(|e| e["name"] == name).unwrap();
+        assert_eq!((sub_entry("sub")["isDir"].as_bool(), sub_entry("sub")["changed"].as_bool()), (Some(true), Some(false)));
+        assert_eq!((sub_entry("main.rs")["changed"].as_bool(), sub_entry("new.rs")["changed"].as_bool()), (Some(true), Some(true)));
+
+        let (code, found) = r.get(&format!("/api/threads/{}/files?q=deep", r.id));
+        assert_eq!(code, 200);
+        let hits = found["entries"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0]["path"].as_str(), hits[0]["isDir"].as_bool()), (Some("src/sub/deep.rs"), Some(false)));
+    }
+
+    #[test]
+    fn files_block_traversal_symlinks_gitignored_git_dir_and_secrets() {
+        let r = Running::new();
+        let outside = r._dir.0.join("outside.txt");
+        std::fs::write(&outside, "secret outside\n").unwrap();
+        let repo = r._dir.0.join("repo-sec");
+        init_git_repo(&repo);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join(".gitignore"), "ignored.txt\nbuild/\n.env\n.env.local\n").unwrap();
+        std::fs::write(repo.join("ignored.txt"), "nope\n").unwrap();
+        std::fs::create_dir_all(repo.join("build")).unwrap();
+        std::fs::write(repo.join("build/out.txt"), "nope\n").unwrap();
+        std::fs::write(repo.join(".env"), "API_KEY=123\n").unwrap();
+        std::fs::write(repo.join(".env.local"), "SECRET=456\n").unwrap();
+        std::fs::write(repo.join("server.key"), "key\n").unwrap();
+        std::fs::write(repo.join("cert.pem"), "pem\n").unwrap();
+        std::fs::write(repo.join("ca.crt"), "crt\n").unwrap();
+        std::fs::write(repo.join("credentials.json"), "{}\n").unwrap();
+        std::fs::write(repo.join("id_rsa"), "ssh\n").unwrap();
+        std::fs::write(repo.join(".netrc"), "login\n").unwrap();
+        std::fs::write(repo.join("src/ok.rs"), "pub const OK: u8 = 1;\n").unwrap();
+        git_in(&repo, &["add", ".gitignore", "src/ok.rs"]);
+        git_in(&repo, &["add", "-f", "server.key", "cert.pem", "ca.crt", "credentials.json", "id_rsa", ".netrc"]);
+        std::os::unix::fs::symlink(&outside, repo.join("escape_link")).unwrap();
+        std::os::unix::fs::symlink(&r._dir.0, repo.join("escape_dir")).unwrap();
+        std::os::unix::fs::symlink(repo.join("ignored.txt"), repo.join("link_ignored")).unwrap();
+        std::os::unix::fs::symlink(repo.join(".env"), repo.join("link_env")).unwrap();
+        git_in(&repo, &["add", "escape_link", "link_ignored", "link_env"]);
+        git_in(&repo, &["commit", "-m", "sec"]);
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+
+        let (code, listed) = r.get(&format!("/api/threads/{}/files", r.id));
+        assert_eq!(code, 200);
+        let names: Vec<&str> = listed["entries"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str()).collect();
+        for hidden in [
+            ".git", ".env", ".env.local", "ignored.txt", "build", "server.key", "cert.pem",
+            "ca.crt", "credentials.json", "id_rsa", ".netrc", "escape_link", "escape_dir",
+            "link_ignored", "link_env",
+        ] {
+            assert!(!names.contains(&hidden), "{hidden} should be hidden: {names:?}");
+        }
+        assert!(names.contains(&"src") && names.contains(&"app.txt"));
+
+        for bad in [
+            "/etc/passwd",
+            "../outside.txt",
+            "src/../../outside.txt",
+            "src%5Cok.rs",
+            "app.txt%00.rs",
+            ".git/config",
+            ".env",
+            ".env.local",
+            "ignored.txt",
+            "build/out.txt",
+            "server.key",
+            "cert.pem",
+            "ca.crt",
+            "credentials.json",
+            "id_rsa",
+            ".netrc",
+            "escape_link",
+            "link_ignored",
+            "link_env",
+        ] {
+            let (code, _) = r.get(&format!("/api/threads/{}/file?path={bad}", r.id));
+            assert!(matches!(code, 400 | 403), "expected refusal for {bad}, got {code}");
+        }
+
+        for bad_dir in ["/etc", "..", "src/..", ".git", "escape_dir"] {
+            let (code, _) = r.get(&format!("/api/threads/{}/files?dir={bad_dir}", r.id));
+            assert_eq!(code, 403, "expected 403 for dir={bad_dir}, got {code}");
+        }
+
+        assert_eq!(r.get(&format!("/api/threads/{}/file?path=src/ok.rs", r.id)).0, 200);
+    }
+
+    #[test]
+    fn files_enforce_walled_threads_and_walls() {
+        let r = Running::new();
+        let other = r._dir.0.join("other-project");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("private.txt"), "top secret\n").unwrap();
+        let other_id = r.core.open_project(&other.to_string_lossy());
+        let _ = other_id;
+
+        let repo = r._dir.0.join("walled-repo");
+        init_git_repo(&repo);
+        std::fs::write(repo.join("ok.txt"), "allowed\n").unwrap();
+        std::os::unix::fs::symlink(other.join("private.txt"), repo.join("to_other.txt")).unwrap();
+        std::os::unix::fs::symlink(r.core.store.dir(), repo.join("to_store")).unwrap();
+        git_in(&repo, &["add", "ok.txt", "to_other.txt"]);
+        git_in(&repo, &["commit", "-m", "walled"]);
+        r.core.edit(&r.id, |t| {
+            t.cwd = Some(repo.to_string_lossy().to_string());
+            t.walled = true;
+        });
+
+        let (code, listed) = r.get(&format!("/api/threads/{}/files", r.id));
+        assert_eq!(code, 200);
+        let names: Vec<&str> = listed["entries"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str()).collect();
+        assert!(names.contains(&"ok.txt"));
+        assert!(!names.contains(&"to_other.txt") && !names.contains(&"to_store"));
+
+        assert_eq!(r.get(&format!("/api/threads/{}/file?path=to_other.txt", r.id)).0, 403);
+        assert_eq!(r.get(&format!("/api/threads/{}/files?dir=to_store", r.id)).0, 403);
+        assert_eq!(r.get(&format!("/api/threads/{}/file?path=ok.txt", r.id)).0, 200);
+
+        let inside_wall = repo.join("secret-wall");
+        std::fs::create_dir_all(&inside_wall).unwrap();
+        std::fs::write(inside_wall.join("note.txt"), "nope\n").unwrap();
+        let folder = ThreadFolder {
+            title: "t".into(),
+            cwd: repo.canonicalize().unwrap(),
+            walls: vec![inside_wall.canonicalize().unwrap()],
+            readonly: false,
+        };
+        assert!(safe_canonical_child(&folder, Path::new("secret-wall/note.txt")).is_none());
+        assert!(safe_canonical_child(&folder, Path::new("secret-wall")).is_none());
+        assert!(safe_canonical_child(&folder, Path::new("ok.txt")).is_some());
+    }
+
+    #[test]
+    fn file_read_caps_size_detects_binary_and_redacts_secrets() {
+        let r = Running::new();
+        let repo = r._dir.0.join("repo-read");
+        init_git_repo(&repo);
+        std::fs::write(repo.join("empty.txt"), "").unwrap();
+        std::fs::write(repo.join("bin.dat"), b"abc\x00def").unwrap();
+        std::fs::write(repo.join("big.txt"), "a".repeat(FILE_READ_BYTES + 128)).unwrap();
+        let many: String = (1..=FILE_READ_LINES + 50).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(repo.join("many.txt"), many).unwrap();
+        let secret_body = "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEFAKEKEYDATA\n-----END RSA PRIVATE KEY-----\nmiddle\nAWS=AKIAIOSFODNN7EXAMPLE\nafter\n";
+        std::fs::write(repo.join("notes.txt"), secret_body).unwrap();
+        git_in(&repo, &["add", "-A"]);
+        git_in(&repo, &["commit", "-m", "read fixtures"]);
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+
+        let (code, empty) = r.get(&format!("/api/threads/{}/file?path=empty.txt", r.id));
+        assert_eq!((code, empty["binary"].as_bool(), empty["cut"].as_bool()), (200, Some(false), Some(false)));
+        assert_eq!(empty["lines"].as_array().unwrap().len(), 0);
+
+        let (code, bin) = r.get(&format!("/api/threads/{}/file?path=bin.dat", r.id));
+        assert_eq!((code, bin["binary"].as_bool()), (200, Some(true)));
+        assert_eq!(bin["lines"].as_array().unwrap().len(), 0);
+
+        let (code, big) = r.get(&format!("/api/threads/{}/file?path=big.txt", r.id));
+        assert_eq!((code, big["cut"].as_bool(), big["binary"].as_bool()), (200, Some(true), Some(false)));
+
+        let (code, many_res) = r.get(&format!("/api/threads/{}/file?path=many.txt", r.id));
+        assert_eq!((code, many_res["cut"].as_bool()), (200, Some(true)));
+        assert_eq!(many_res["lines"].as_array().unwrap().len(), FILE_READ_LINES);
+
+        let (code, notes) = r.get(&format!("/api/threads/{}/file?path=notes.txt", r.id));
+        assert_eq!((code, notes["redacted"].as_bool()), (200, Some(true)));
+        let text = notes["lines"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("before") && text.contains("middle") && text.contains("after"));
+        assert!(!text.contains("MIIEFAKEKEYDATA") && !text.contains("AKIAIOSFODNN7EXAMPLE"));
+
+        assert_eq!(r.get(&format!("/api/threads/{}/file?path=missing.txt", r.id)).0, 404);
+        std::fs::create_dir_all(repo.join("dir")).unwrap();
+        assert_eq!(r.get(&format!("/api/threads/{}/file?path=dir", r.id)).0, 403);
+    }
+
+    #[test]
+    fn pr_check_log_rejects_non_failed_missing_and_non_git() {
+        let r = Running::new();
+        assert_eq!(r.get(&format!("/api/threads/{}/pr/check-log?name=ci", r.id)).0, 409);
+
+        let side = r.core.open_side_chat(&r.id).unwrap();
+        assert_eq!(r.get(&format!("/api/threads/{side}/pr/check-log?name=ci")).0, 404);
+
+        let repo = r._dir.0.join("repo-check-log");
+        init_git_repo(&repo);
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+        let remote = r.core.remote.get().unwrap();
+        *remote.gh_mock.lock().unwrap() = Some(Arc::new(|_, call| match call {
+            GhCall::Status => Ok(GhReply::Status(Some(sample_pr(
+                "aaaa1111bbbb",
+                "OPEN",
+                vec![("lint", crate::git::CheckState::Passed), ("test", crate::git::CheckState::Failed)],
+            )))),
+            _ => Err("unexpected".into()),
+        }));
+        assert_eq!(r.get(&format!("/api/threads/{}/pr/check-log?name=lint", r.id)).0, 404);
+        assert_eq!(r.get(&format!("/api/threads/{}/pr/check-log?name=missing", r.id)).0, 404);
+        assert_eq!(r.get(&format!("/api/threads/{}/pr/check-log", r.id)).0, 400);
+    }
+
+    #[test]
+    fn non_git_folder_browse_and_search_hide_secrets_and_escapes() {
+        let r = Running::new();
+        let outside = r._dir.0.join("ng-outside.txt");
+        std::fs::write(&outside, "outside\n").unwrap();
+        let folder = r._dir.0.join("plain-folder");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("hello.txt"), "world\n").unwrap();
+        std::fs::write(folder.join("sub/needle.txt"), "found\n").unwrap();
+        std::fs::write(folder.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(folder.join("private.key"), "key\n").unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("escape")).unwrap();
+        r.core.edit(&r.id, |t| t.cwd = Some(folder.to_string_lossy().to_string()));
+
+        let (code, listed) = r.get(&format!("/api/threads/{}/files", r.id));
+        assert_eq!((code, listed["hasRepo"].as_bool()), (200, Some(false)));
+        let names: Vec<&str> = listed["entries"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str()).collect();
+        assert!(names.contains(&"sub") && names.contains(&"hello.txt"));
+        assert!(!names.contains(&".env") && !names.contains(&"private.key") && !names.contains(&"escape"));
+
+        let (code, searched) = r.get(&format!("/api/threads/{}/files?q=needle", r.id));
+        assert_eq!(code, 200);
+        assert_eq!(searched["entries"][0]["path"].as_str(), Some("sub/needle.txt"));
+        assert_eq!(r.get(&format!("/api/threads/{}/file?path=escape", r.id)).0, 403);
+        assert_eq!(r.get(&format!("/api/threads/{}/file?path=.env", r.id)).0, 403);
+        assert_eq!(r.get(&format!("/api/threads/{}/file?path=hello.txt", r.id)).0, 200);
     }
 }
