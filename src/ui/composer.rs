@@ -519,6 +519,10 @@ pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: boo
     job
 }
 
+pub(super) fn typing(ui: &Ui) -> bool {
+    ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))))
+}
+
 pub(super) fn ime_composing_for(ui: &Ui, id: egui::Id) -> bool {
     let id = id.with("composer-ime");
     let was = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
@@ -1007,7 +1011,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 // Ordinary typing can return to an unfocused draft without taking Escape from the app.
-                let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
+                let typing = typing(ui);
                 let terminal_focused = self.terminal_focused();
                 let preview_id = edit_id.with("md-preview");
                 let mut preview = ui.data(|d| d.get_temp::<bool>(preview_id)).unwrap_or(false);

@@ -1011,9 +1011,11 @@ impl App {
         }
         let [n, o, d, j, tick] = [Action::NewThread, Action::OpenProject, Action::Changes, Action::Waiting, Action::Terminal]
             .map(|action| self.keys.consume(ctx, action));
+        // Another Mac's composer reads its own ⌘↵.
+        let remote_open = self.remote_open();
         let (enter, esc) = ctx.input_mut(|i| {
             (
-                i.consume_shortcut(&K::new(M::COMMAND, Key::Enter)),
+                !remote_open && i.consume_shortcut(&K::new(M::COMMAND, Key::Enter)),
                 !escape_taken && (self.show_settings || !terminal_focused)
                     && i.events.iter().any(first_escape) && i.consume_key(M::NONE, Key::Escape),
             )

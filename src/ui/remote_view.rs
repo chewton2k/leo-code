@@ -1349,7 +1349,9 @@ impl App {
                             let new_selected = self.remote_ui.selected.as_ref()
                                 == Some(&RemoteTarget::NewThread { mac_id: snap.mac.id.clone(), project_id: proj.id.clone() });
                             let mut plus_clicked = false;
+                            let mut plus_rect = None;
                             let prow = row_of(ui, if self.compact_sidebar { 26.0 } else { 30.0 }, &proj.name, new_selected, 0.0, |ui| {
+                                ui.spacing_mut().interact_size.y = 20.0;
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 let (space, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::hover());
                                 let glyph = ui.painter().layout_no_wrap(icon::CARET_RIGHT.to_string(), icon_font(12.0), p().faint);
@@ -1359,19 +1361,24 @@ impl App {
                                 remote_project_tile(ui, &proj.name, 18.0);
                                 ui.add_space(4.0);
                                 if can_create {
-                                    let room = (ui.available_width() - 24.0).max(0.0);
-                                    ui.allocate_ui_with_layout(egui::vec2(room, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                                        ui.set_max_width(room);
+                                    let size = egui::vec2((ui.available_width() - 27.0).max(0.0), 24.0);
+                                    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                                        ui.set_min_size(size);
+                                        ui.set_max_width(size.x);
                                         ui.add(egui::Label::new(RichText::new(&proj.name).size(14.0).color(if new_selected { p().text } else { p().muted })).truncate().selectable(false));
                                     });
-                                    let add = ui.add_sized([22.0, 20.0], egui::Button::new(ico(icon::PLUS).size(13.0).color(p().muted)).frame(false))
+                                    let add = ui.add_sized([23.0, 20.0], egui::Button::new(ico(icon::PLUS).size(13.0).color(p().muted)).frame(false))
                                         .on_hover_text(format!("New thread on {}", snap.mac.name));
                                     add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New thread"));
+                                    plus_rect = Some(add.rect);
                                     plus_clicked = add.clicked();
                                 } else {
                                     ui.add(egui::Label::new(RichText::new(&proj.name).size(14.0).color(p().muted)).truncate().selectable(false));
                                 }
                             });
+                            if let Some(rect) = plus_rect {
+                                self.hot.insert("remote-new", rect);
+                            }
                             if can_create {
                                 prow.context_menu(|ui| {
                                     menu_rows(ui);
@@ -1539,6 +1546,7 @@ impl App {
         let available = ui.available_rect_before_wrap();
         let covered = right - available.right();
         let footer = egui::Panel::bottom("remote-footer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {
+            ui.set_max_height(available.height());
             column_beside(ui, covered, |ui| {
                 ui.add_space(6.0);
                 if offline {
@@ -1555,14 +1563,14 @@ impl App {
         if (footer.response.rect.bottom() - available.bottom()).abs() > 0.5 {
             ui.ctx().request_discard("remote footer height changed");
         }
-        let body_rect = ui.available_rect_before_wrap();
-        let mut content = ui.new_child(egui::UiBuilder::new().max_rect(body_rect.with_max_x((body_rect.right() - covered).max(body_rect.left()))));
-        content.vertical_centered(|ui| {
-            let space = (ui.available_height() * 0.35).max(32.0);
-            ui.add_space(space);
-            ui.label(RichText::new("What should an agent do?").font(medium(20.0)).color(p().text));
-            ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(format!("{project_name} on {mac_name}")).size(13.5).color(p().muted)).truncate());
+        column_beside(ui, covered, |ui| {
+            ui.vertical_centered(|ui| {
+                let space = (ui.available_height() * 0.35).max(32.0);
+                ui.add_space(space);
+                ui.label(RichText::new("What should an agent do?").font(medium(20.0)).color(p().text));
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(format!("{project_name} on {mac_name}")).size(13.5).color(p().muted)).truncate());
+            });
         });
     }
 
@@ -1609,10 +1617,7 @@ impl App {
             .outer_margin(Margin { bottom: 16, ..Default::default() })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if self.remote_ui.focus_composer && !self.terminal_focused() && ui.memory(|m| m.top_modal_layer().is_none()) {
-                    ui.memory_mut(|m| m.request_focus(edit_id));
-                    self.remote_ui.focus_composer = false;
-                }
+                self.focus_remote_composer(ui, edit_id);
                 let composing = composer::ime_composing_for(ui, edit_id);
                 let focused = ui.memory(|m| m.has_focus(edit_id));
                 let can_send_key = !offline && !sending && choice.is_some() && !composing && focused;
@@ -1685,6 +1690,20 @@ impl App {
         }
         if send_now {
             self.submit_remote_new_thread(mac_id, project_id);
+        }
+    }
+
+    /// Takes the cursor when a thread is opened, and when typing starts with nothing focused.
+    fn focus_remote_composer(&mut self, ui: &Ui, edit_id: egui::Id) {
+        let free = !self.terminal_focused() && ui.memory(|m| m.top_modal_layer().is_none());
+        if free && (self.remote_ui.focus_composer || composer::typing(ui) && ui.memory(|m| m.focused().is_none())) {
+            ui.memory_mut(|m| m.request_focus(edit_id));
+            // The click that opened this view counts as a click outside the box and takes the cursor back, so ask again.
+            if ui.input(|i| i.pointer.any_click()) {
+                ui.ctx().request_repaint();
+            } else {
+                self.remote_ui.focus_composer = false;
+            }
         }
     }
 
@@ -1807,6 +1826,7 @@ impl App {
                 .map(|i| (i.item.id.clone(), i.questions.clone().unwrap_or_default()))
         });
         let footer = egui::Panel::bottom("remote-footer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {
+            ui.set_max_height(available.height());
             column_beside(ui, covered, |ui| {
                 ui.add_space(6.0);
                 if offline {
@@ -1987,10 +2007,7 @@ impl App {
             .outer_margin(Margin { bottom: 16, ..Default::default() })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if self.remote_ui.focus_composer && !self.terminal_focused() && ui.memory(|m| m.top_modal_layer().is_none()) {
-                    ui.memory_mut(|m| m.request_focus(edit_id));
-                    self.remote_ui.focus_composer = false;
-                }
+                self.focus_remote_composer(ui, edit_id);
                 let composing = composer::ime_composing_for(ui, edit_id);
                 let focused = ui.memory(|m| m.has_focus(edit_id));
                 if !offline && !sending && !composing && focused {
@@ -2050,6 +2067,7 @@ impl App {
                             let stop = icon_button(ui, icon::STOP, stop_label, false, !stopping && !offline)
                                 .on_hover_text(stop_label)
                                 .on_disabled_hover_text(if offline { "Offline" } else { stop_label });
+                            self.hot.insert("remote-stop", stop.rect);
                             if stop.clicked() {
                                 stop_now = true;
                             }
@@ -2259,6 +2277,7 @@ impl App {
                             "Next"
                         };
                         let send = ui.add_enabled(ready && !sending && !decided, primary_button(send_label));
+                        self.hot.insert("question-send", send.rect);
                         forward |= send.clicked();
                         skip = !sending && !decided && ui.button("Skip").on_hover_text("Tell the agent to decide").clicked();
                         back = step > 0 && !sending && !decided && ui.button("Back").clicked();
@@ -2680,6 +2699,7 @@ impl App {
                                     } else {
                                         ui.horizontal(|ui| {
                                             let allow = ui.add_enabled(!sending, primary_button(&format!("Allow on {mac_name}")));
+                                            self.hot.insert("allow", allow.rect);
                                             if allow.clicked() {
                                                 action = Some(true);
                                             }
@@ -2947,6 +2967,28 @@ mod tests {
         assert!(app.thread.is_none());
         assert_eq!(app.core.lock().thread(&local_id).unwrap().status, Status::Running);
         assert_eq!(app.core.lock().thread(&local_id).unwrap().queue, ["queued"]);
+    }
+
+    #[test]
+    fn command_enter_is_left_for_the_other_macs_composer() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        let left = |app: &mut App| {
+            let modifiers = egui::Modifiers::COMMAND;
+            let key = egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers };
+            let mut left = false;
+            let _ = ctx.run_ui(egui::RawInput { events: vec![key], modifiers, ..Default::default() }, |ui| {
+                app.shortcuts(ui);
+                left = ui.input_mut(|i| i.consume_key(modifiers, Key::Enter));
+            });
+            left
+        };
+        assert!(!left(&mut app));
+        app.open_remote_thread("mac-1".into(), "t1".into());
+        assert!(left(&mut app));
     }
 
     #[test]
