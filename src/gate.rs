@@ -1365,6 +1365,9 @@ mod tests {
             ("cat ~/.ssh/id_ed25519", "block"),
             ("cat \"$HOME/Library/Application Support/leo-code/mcp/phone-token-hash\"", "block"),
             ("cat \"$HOME/Library/Application Support/leo-code/mcp/phone-devices\"", "block"),
+            ("cat \"$HOME/Library/Application Support/leo-code/mcp/env-macs\"", "block"),
+            ("echo x > ~/Library/Application\\ Support/leo-code/mcp/env-macs", "block"),
+            ("cp \"$LEO_DATA_DIR/mcp/env-macs\" /tmp/x", "block"),
             ("echo x > ~/Library/Application\\ Support/leo-code/mcp/phone-token-hash", "block"),
             ("cat \"$HOME/Library/Application Support/leo-code/mcp/tailnet/tailscaled.state\"", "block"),
             ("echo x > \"${HOME}/Library/Application Support/leo-code/mcp/phone-token-hash\"", "block"),
@@ -1652,6 +1655,11 @@ mod tests {
                 assert_eq!(kind(judge("Bash", &json!({"command": command, "dangerouslyDisableSandbox": true}), p)), "block", "{command}");
             }
             assert_eq!(kind(judge("Write", &json!({"file_path": data}), p)), "block");
+            let env_macs = crate::store::Store::default_dir().join("mcp").join("env-macs");
+            assert_eq!(kind(judge("Read", &json!({"file_path": env_macs}), p)), "block");
+            assert_eq!(kind(judge("Grep", &json!({"pattern": "key", "path": env_macs}), p)), "block");
+            assert_eq!(kind(judge("Write", &json!({"file_path": env_macs}), p)), "block");
+            assert_eq!(kind(judge("Edit", &json!({"file_path": env_macs}), p)), "block");
         }
         assert_eq!(judge("Read", &json!({"file_path": "/etc/hosts"}), p), Verdict::Allow);
         assert_eq!(kind(judge("Read", &json!({"file_path": "~/.ssh/id_ed25519"}), p)), "block");

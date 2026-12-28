@@ -1461,7 +1461,7 @@ impl eframe::App for App {
         }
         self.settings_modal(&ctx);
         self.removal_modal(&ctx);
-        for id in ["issues", "import-project", "schedule-form", sidebar::REMOVE] {
+        for id in ["issues", "import-project", "schedule-form", "pair-device", "add-mac", "remove-mac", sidebar::REMOVE] {
             linger(&ctx, egui::Id::new(id));
         }
         if let Some(text) = self.diag.take_copy() {

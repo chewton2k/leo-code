@@ -1,10 +1,12 @@
 mod devices;
+mod envs;
 mod push;
 mod settings;
 
 use crate::core::Core;
 use crate::state::*;
 pub use devices::Level;
+pub use envs::{LinkedMac, MacState, PairError, display_mac_name as envs_display_name};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -108,6 +110,7 @@ pub struct Remote {
     reach: Mutex<Reach>,
     https_host: Mutex<Option<String>>,
     devices: Mutex<devices::Devices>,
+    envs: Mutex<envs::Envs>,
     run: String,
     home: PathBuf,
     sent: Mutex<VecDeque<String>>,
@@ -127,11 +130,13 @@ pub struct Remote {
 impl Remote {
     fn load(core: &Core) -> Remote {
         let devices = devices::Devices::load(&core.store);
+        let envs = envs::Envs::load(&core.store);
         let push = push::PushHub::load(&core.store, devices.hashes());
         Remote {
             reach: Mutex::new(Reach::Off),
             https_host: Mutex::new(None),
             devices: Mutex::new(devices),
+            envs: Mutex::new(envs),
             run: uuid::Uuid::new_v4().simple().to_string(),
             home: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
             sent: Mutex::default(),
@@ -235,6 +240,7 @@ fn supervise(core: &Weak<Core>) {
                 }
             }
             changed |= remote.set_https_host(helper.https_host());
+            remote.set_dial_endpoint(helper.dial_endpoint());
             remote.push.ensure_vapid();
             remote.push.dispatch();
             for cmd in remote.push.drain_commands() {
@@ -244,6 +250,7 @@ fn supervise(core: &Weak<Core>) {
             }
         } else {
             changed |= remote.set_https_host(None);
+            remote.set_dial_endpoint(None);
             remote.push.helper_gone();
         }
         if changed {
@@ -272,6 +279,7 @@ struct Helper {
     secret: String,
     said: Arc<Mutex<Reach>>,
     https: Arc<Mutex<Option<String>>>,
+    dial: Arc<Mutex<Option<SocketAddr>>>,
     events: Arc<Mutex<VecDeque<String>>>,
 }
 
@@ -300,11 +308,14 @@ impl Helper {
             .spawn()?;
         let said = Arc::new(Mutex::new(Reach::Starting("Connecting to your tailnet".into())));
         let https = Arc::new(Mutex::new(None));
+        let dial = Arc::new(Mutex::new(None));
         let events = Arc::new(Mutex::new(VecDeque::new()));
-        let (output, latest, latest_https, queue) = (child.stdout.take(), said.clone(), https.clone(), events.clone());
+        let (output, latest, latest_https, latest_dial, queue) = (child.stdout.take(), said.clone(), https.clone(), dial.clone(), events.clone());
         let reader = std::thread::spawn(move || {
             for line in output.into_iter().flat_map(|out| BufReader::new(out).lines().map_while(Result::ok)) {
-                if let Some(reach) = heard(&line) {
+                if let Some(addr) = envs::valid_dial_addr(&line) {
+                    *latest_dial.lock().unwrap() = Some(addr);
+                } else if let Some(reach) = heard(&line) {
                     *latest_https.lock().unwrap() = secure_host(&line);
                     *latest.lock().unwrap() = reach;
                 } else {
@@ -321,11 +332,15 @@ impl Helper {
             writeln!(input, "{secret}")?;
             input.flush()?;
         }
-        Ok(Helper { child, stdin, reader: Some(reader), listener, secret, said, https, events })
+        Ok(Helper { child, stdin, reader: Some(reader), listener, secret, said, https, dial, events })
     }
 
     fn https_host(&self) -> Option<String> {
         self.https.lock().unwrap().clone()
+    }
+
+    fn dial_endpoint(&self) -> Option<(SocketAddr, String)> {
+        self.dial.lock().unwrap().map(|addr| (addr, self.secret.clone()))
     }
 
     fn drain_events(&self) -> Vec<String> {
@@ -424,6 +439,19 @@ impl Drop for Slot {
     }
 }
 
+#[derive(Clone, Debug)]
+struct Peer {
+    ip: IpAddr,
+    machine_id: Option<String>,
+}
+
+fn valid_machine_id(raw: &str) -> Option<String> {
+    if raw == "-" || raw.is_empty() || raw.len() > 128 {
+        return None;
+    }
+    raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')).then(|| raw.to_string())
+}
+
 fn receive(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, relay: Option<&str>) -> bool {
     let mut wait = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     if unsafe { libc::poll(&mut wait, 1, WAIT.as_millis() as libc::c_int) } == 0 {
@@ -438,10 +466,10 @@ fn receive(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, re
                     let mut stream = stream;
                     let from = match &secret {
                         Some(secret) => relayed_peer(&mut stream, secret),
-                        None => Some(peer.ip()),
+                        None => Some(Peer { ip: peer.ip(), machine_id: None }),
                     };
                     if let Some(from) = from {
-                        converse(&core, stream, from);
+                        converse(&core, stream, &from);
                     }
                     drop(slot);
                 });
@@ -452,7 +480,7 @@ fn receive(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, re
     }
 }
 
-fn relayed_peer(stream: &mut TcpStream, secret: &str) -> Option<IpAddr> {
+fn relayed_peer(stream: &mut TcpStream, secret: &str) -> Option<Peer> {
     stream.set_nonblocking(false).ok()?;
     let deadline = Instant::now() + IO_LIMIT;
     let (mut line, mut byte) = (Vec::new(), [0; 1]);
@@ -461,9 +489,15 @@ fn relayed_peer(stream: &mut TcpStream, secret: &str) -> Option<IpAddr> {
             return None;
         }
         if byte[0] == b'\n' {
-            let (given, peer) = std::str::from_utf8(&line).ok()?.split_once(' ')?;
-            let peer: Ipv4Addr = peer.parse().ok()?;
-            return (same(given.as_bytes(), secret.as_bytes()) && tailnet(peer)).then_some(IpAddr::V4(peer));
+            let mut parts = std::str::from_utf8(&line).ok()?.split(' ');
+            let (Some(given), Some(raw_ip)) = (parts.next(), parts.next()) else { return None };
+            let raw_machine = parts.next();
+            if parts.next().is_some() {
+                return None;
+            }
+            let peer: Ipv4Addr = raw_ip.parse().ok()?;
+            let machine_id = raw_machine.and_then(valid_machine_id);
+            return (same(given.as_bytes(), secret.as_bytes()) && tailnet(peer)).then_some(Peer { ip: IpAddr::V4(peer), machine_id });
         }
         line.push(byte[0]);
     }
@@ -500,25 +534,36 @@ fn lacking(level: Level, request: &Request) -> Option<Reply> {
     (level < needed).then(|| answer(403, json!({"needs": needed, "error": LEVEL_REFUSED})))
 }
 
-fn ensure_allowed(core: &Core, remote: &Remote, token: &str, needed: Level) -> Result<(), Reply> {
+fn ensure_allowed(core: &Core, remote: &Remote, token: &str, machine_id: Option<&str>, needed: Level) -> Result<(), Reply> {
     if !core.lock().settings.remote {
         return Err(answer(403, json!({})));
     }
-    match remote.level_of(token) {
+    match remote.level_of(token, machine_id) {
         Some(level) if level >= needed => Ok(()),
         Some(_) => Err(answer(403, json!({"needs": needed, "error": LEVEL_REFUSED}))),
         None => Err(answer(401, json!({}))),
     }
 }
 
-fn turned_away(core: &Core, request: &Request) -> Option<Reply> {
+fn turned_away(core: &Core, request: &Request, peer: &Peer) -> Option<Reply> {
     if !request.path.starts_with("/api/") {
         return None;
     }
+    let machine = peer.machine_id.as_deref();
     if request.method == "POST" && request.path == "/api/pair" {
-        return (!core.remote.get().is_some_and(|r| r.can_pair(&request.token))).then(|| answer(401, json!({})));
+        return (!core.remote.get().is_some_and(|r| r.can_pair(&request.token, machine))).then(|| answer(401, json!({})));
     }
-    match core.remote.get().and_then(|r| r.level_of(&request.token)) {
+    if request.method == "POST" && request.path == "/api/pair/mac" {
+        let Some(remote) = core.remote.get() else { return Some(answer(401, json!({}))) };
+        if !remote.has_code_offer() {
+            return Some(answer(401, json!({"error": "This code is not valid or has expired."})));
+        }
+        if machine.is_none() {
+            return Some(answer(403, json!({"error": "Tailscale identity could not be verified."})));
+        }
+        return None;
+    }
+    match core.remote.get().and_then(|r| r.level_of(&request.token, machine)) {
         Some(level) => lacking(level, request),
         None => Some(answer(401, json!({}))),
     }
@@ -528,7 +573,7 @@ fn is_upload(request: &Request) -> bool {
     request.method == "POST" && request.path == "/api/attachments"
 }
 
-fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: IpAddr) {
+fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: &Peer) {
     if stream.set_nonblocking(false).is_err() || stream.set_write_timeout(Some(IO_LIMIT)).is_err() {
         return;
     }
@@ -539,7 +584,7 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: IpAddr) {
             media_path = request.path.starts_with("/api/threads/");
             if !core.lock().settings.remote {
                 answer(403, json!({}))
-            } else if let Some(refusal) = turned_away(core, &request) {
+            } else if let Some(refusal) = turned_away(core, &request, peer) {
                 refusal
             } else if is_upload(&request) {
                 if length == 0 {
@@ -663,10 +708,12 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
     Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, agent, file_name, thread_id, body: vec![] }, length))
 }
 
-fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
+fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
     if !core.lock().settings.remote {
         return answer(403, json!({}));
     }
+    let ip = peer.ip;
+    let machine = peer.machine_id.as_deref();
     let parts: Vec<&str> = request.path.split('/').skip(1).collect();
     let file = match (request.method.as_str(), parts.as_slice()) {
         ("GET", [""]) => Some(("text/html; charset=utf-8", include_str!("remote/page.html"))),
@@ -696,17 +743,52 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
     }
     let Some(remote) = core.remote.get() else { return answer(401, json!({})) };
     if request.method == "POST" && parts == ["api", "pair"] {
-        return match remote.claim(core, &request.token, &request.agent) {
+        return match remote.claim(core, &request.token, &request.agent, machine) {
             Ok(Some((key, level))) => answer(200, json!({"key": key, "level": level})),
             Ok(None) => answer(401, json!({})),
             Err(why) => answer(500, json!({"error": why})),
         };
     }
-    let Some(level) = remote.admit(core, &request.token) else { return answer(401, json!({})) };
+    if request.method == "POST" && parts == ["api", "pair", "mac"] {
+        let Some(machine_id) = machine else {
+            return answer(403, json!({"error": "Tailscale identity could not be verified."}));
+        };
+        let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
+            return answer(400, json!({"error": "Invalid JSON request body."}));
+        };
+        let code = body["code"].as_str().unwrap_or("");
+        let name = body["name"].as_str().unwrap_or("Mac");
+        return match remote.claim_code(core, code, name, machine_id) {
+            Ok(devices::ClaimCode::Paired { key, level, id }) => answer(200, json!({
+                "key": key,
+                "level": level,
+                "id": id,
+                "name": crate::machine::name(),
+                "version": env!("CARGO_PKG_VERSION"),
+            })),
+            Ok(devices::ClaimCode::BadCode { tries_left }) => {
+                let error = if tries_left == 0 {
+                    "Too many wrong codes. Make a new code on the other Mac."
+                } else {
+                    "That code did not match."
+                };
+                answer(401, json!({"error": error, "triesLeft": tries_left}))
+            }
+            Ok(devices::ClaimCode::Expired) => answer(401, json!({"error": "This code is not valid or has expired."})),
+            Err(why) => answer(500, json!({"error": why})),
+        };
+    }
+    let Some(level) = remote.admit(core, &request.token, machine) else { return answer(401, json!({})) };
     if let Some(refusal) = lacking(level, request) {
         return refusal;
     }
     match (request.method.as_str(), parts.as_slice()) {
+        ("GET", ["api", "env"]) => answer(200, json!({
+            "api": 1,
+            "name": crate::machine::name(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "level": level,
+        })),
         ("GET", ["api", "threads"]) => {
             let mut out = listing(&core.lock());
             out["alerts"] = remote.push.recent();
@@ -733,7 +815,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         ("GET", ["api", "settings"]) => answer(200, settings::read(core, remote)),
         ("PATCH", ["api", "settings"]) => {
             let body = serde_json::from_slice(&request.body).map_err(|_| 400);
-            match body.and_then(|body| settings::change(core, remote, &body, peer)) {
+            match body.and_then(|body| settings::change(core, remote, &body, ip)) {
                 Ok(out) => answer(200, out),
                 Err(code) => answer(code, json!({})),
             }
@@ -758,9 +840,13 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
             Ok(bytes) => (200, "image/png", bytes),
             Err(code) => answer(code, json!({})),
         },
-        ("POST", ["api", "attachments"]) => match upload_attachment(core, remote, request, peer) {
+        ("POST", ["api", "attachments"]) => match upload_attachment(core, remote, request, ip) {
             Ok(made) => answer(200, made),
             Err(code) => answer(code, json!({})),
+        },
+        ("POST", ["api", "env", "unlink"]) => match remote.remove_by_token(core, &request.token, machine) {
+            Ok(removed) => answer(200, json!({"removed": removed})),
+            Err(why) => answer(500, json!({"error": why})),
         },
         ("POST", ["api", rest @ ..]) => {
             let body = if request.body.is_empty() { Ok(Value::Null) } else { serde_json::from_slice(&request.body).map_err(|_| 400) };
@@ -771,11 +857,11 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
                     ["threads", id, "pr", "create"] => pr_create(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "pr", "fix"] => pr_fix(core, remote, id, &body, &request.token, peer).map(|()| (202, json!({}))),
                     ["threads", id, "pr", "merge"] => pr_merge(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
-                    ["keep-working"] => set_keep_working(core, &body, peer).map(|out| (200, out)).map_err(reply_err),
-                    ["threads", id, action @ ..] => act(core, remote, id, action, &body, peer).map(|()| (202, json!({}))).map_err(|c| answer(c, json!({}))),
-                    ["projects", id, "threads"] => begin(core, remote, id, &body, peer).map(|made| (200, made)).map_err(|c| answer(c, json!({}))),
-                    ["projects"] => add_project(core, &remote.home, &body, peer).map(|made| (200, made)).map_err(|c| answer(c, json!({}))),
-                    ["favorites"] => set_favorite(core, &body, peer).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
+                    ["keep-working"] => set_keep_working(core, &body, ip).map(|out| (200, out)).map_err(reply_err),
+                    ["threads", id, action @ ..] => act(core, remote, id, action, &body, ip).map(|()| (202, json!({}))).map_err(|c| answer(c, json!({}))),
+                    ["projects", id, "threads"] => begin(core, remote, id, &body, ip).map(|made| (200, made)).map_err(|c| answer(c, json!({}))),
+                    ["projects"] => add_project(core, &remote.home, &body, ip).map(|made| (200, made)).map_err(|c| answer(c, json!({}))),
+                    ["favorites"] => set_favorite(core, &body, ip).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
                     ["folders"] => folders(&remote.home, &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["history"] => past(&core.lock(), &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["push", "status"] => remote.push.status(&body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
@@ -1956,7 +2042,7 @@ fn pr_thread_cwd(core: &Core, id: &str, allow_walled: bool) -> Result<(String, b
     Ok((cwd, state.settings.prefs(t.provider).enabled))
 }
 
-fn pr_create(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: IpAddr) -> Result<Value, Reply> {
+fn pr_create(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
     let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
     let (cwd, _) = pr_thread_cwd(core, id, false).map_err(|(c, m)| err(c, &m))?;
     let title = match body.get("title") {
@@ -1985,14 +2071,14 @@ fn pr_create(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &
     {
         return Err(err(409, "A pull request already exists for this branch."));
     }
-    ensure_allowed(core, remote, token, Level::Approve)?;
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
     let url = gh_create_pr(remote, &cwd, title, description).map_err(|e| err(502, &e))?;
     let pr = gh_pr_status(remote, &cwd).ok().flatten().map(|p| pr_json(&p));
-    core.log_event("remote", id, json!({"action": "pr create", "url": url, "peer": peer.to_string()}));
+    core.log_event("remote", id, json!({"action": "pr create", "url": url, "peer": peer.ip.to_string()}));
     Ok(json!({"url": url, "pr": pr}))
 }
 
-fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: IpAddr) -> Result<(), Reply> {
+fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<(), Reply> {
     let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
     let (cwd, provider_on) = pr_thread_cwd(core, id, true).map_err(|(c, m)| err(c, &m))?;
     if !provider_on {
@@ -2015,7 +2101,7 @@ fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str
     if failed.is_empty() {
         return Err(err(409, "No failing checks found on this pull request."));
     }
-    ensure_allowed(core, remote, token, Level::Send)?;
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Send)?;
     if remote.repeated(&format!("fix {id}"), body) {
         return Ok(());
     }
@@ -2029,11 +2115,11 @@ fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str
         list.join("\n")
     );
     core.send_with(id, &prompt, vec![]);
-    core.log_event("remote", id, json!({"action": "pr fix", "number": pr.number, "checks": failed, "peer": peer.to_string()}));
+    core.log_event("remote", id, json!({"action": "pr fix", "number": pr.number, "checks": failed, "peer": peer.ip.to_string()}));
     Ok(())
 }
 
-fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: IpAddr) -> Result<Value, Reply> {
+fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
     let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
     let (cwd, _) = pr_thread_cwd(core, id, false).map_err(|(c, m)| err(c, &m))?;
     if body["confirm"].as_bool() != Some(true) {
@@ -2077,7 +2163,7 @@ fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &s
     if pr.count(crate::git::CheckState::Pending) > 0 {
         return Err(err(409, "Cannot merge while checks are still running."));
     }
-    ensure_allowed(core, remote, token, Level::Approve)?;
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
     gh_merge_pr(remote, &cwd, pr.number, &pr.head).map_err(|e| {
         let code = if e.to_lowercase().contains("head") || e.to_lowercase().contains("conflict") { 409 } else { 502 };
         err(code, &e)
@@ -2096,7 +2182,7 @@ fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &s
         clear_keep_modes(core, vec![modes]);
         core.set_archived(id, true);
     }
-    core.log_event("remote", id, json!({"action": "pr merge", "number": pr.number, "head": pr.head, "base": pr.base, "settled": settled, "peer": peer.to_string()}));
+    core.log_event("remote", id, json!({"action": "pr merge", "number": pr.number, "head": pr.head, "base": pr.base, "settled": settled, "peer": peer.ip.to_string()}));
     Ok(json!({"merged": true, "number": pr.number, "settled": settled}))
 }
 
@@ -2447,10 +2533,99 @@ mod tests {
             running.raw(&format!("{preface}GET /api/threads/{} HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {token}\r\n\r\n", running.id)).0
         };
         assert_eq!(ask("s3cret 100.101.2.3\n", &running.token), 200);
+        assert_eq!(ask("s3cret 100.101.2.3 node-abc\n", &running.token), 200);
         assert_eq!(ask("s3cret 100.101.2.3\n", "guess"), 401);
-        for refused in ["", "wrong 100.101.2.3\n", "s3cret 192.168.1.4\n", "s3cret\n"] {
+        for refused in ["", "wrong 100.101.2.3\n", "s3cret 192.168.1.4\n", "s3cret\n", "s3cret 100.101.2.3 node-abc extra\n"] {
             assert_eq!(ask(refused, &running.token), 0, "{refused:?}");
         }
+    }
+
+    #[test]
+    fn mac_pairing_end_to_end_enforces_code_machine_id_headers_and_unlink() {
+        let mac_a = Running::relayed(Some("secret-a"));
+        let mac_b = Running::relayed(Some("secret-b"));
+        let remote_a = mac_a.core.remote.get().unwrap();
+        let remote_b = mac_b.core.remote.get().unwrap();
+        remote_b.set_reach(Reach::Listening("100.101.2.4:47433".parse().unwrap()));
+
+        let open_relayed = |addr: SocketAddr, secret: &str, ip: &str, machine: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            writeln!(s, "{secret} {ip} {machine}").unwrap();
+            s
+        };
+
+        let s = open_relayed(mac_b.addr, "secret-b", "100.101.2.3", "node-a");
+        assert!(matches!(
+            envs::tests::pair_with_stream_for_test(remote_b, &mac_b.core, s, "leo-mac-b", "2222-2222"),
+            Err(PairError::BadCode { .. })
+        ));
+
+        let (code, offer_id) = remote_b.pair_mac(&mac_b.core, Level::Look).unwrap();
+        let payload = format!("{{\"code\":\"{code}\",\"name\":\"A\"}}");
+        let (forged_status, _) = mac_b.raw(&format!(
+            "POST /api/pair/mac HTTP/1.1\r\nHost: leo-mac-b\r\nX-Tailscale-Machine: node-a\r\nX-Machine-Id: node-a\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        ));
+        assert_eq!(forged_status, 0);
+
+        let no_machine_req = format!(
+            "secret-b 100.101.2.3 -\nPOST /api/pair/mac HTTP/1.1\r\nHost: leo-mac-b\r\nX-Tailscale-Machine: node-a\r\nX-Machine-Id: node-a\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        assert_eq!(mac_b.raw(&no_machine_req).0, 403);
+        assert_eq!(remote_b.code_pairing_status(&offer_id).map(|(_, t)| t), Some(devices::MAX_CODE_TRIES));
+
+        let s = open_relayed(mac_b.addr, "secret-b", "100.101.2.3", "node-a");
+        let linked = envs::tests::pair_with_stream_for_test(remote_a, &mac_a.core, s, "leo-mac-b", &code).unwrap();
+        assert_eq!(linked.level, Level::Look);
+        let key = envs::tests::key_of_for_test(&linked).to_string();
+
+        let s = open_relayed(mac_b.addr, "secret-b", "100.101.2.3", "node-a");
+        assert!(matches!(
+            envs::tests::pair_with_stream_for_test(remote_a, &mac_a.core, s, "leo-mac-b", &code),
+            Err(PairError::BadCode { .. })
+        ));
+
+        let s = open_relayed(mac_b.addr, "secret-b", "100.101.2.3", "node-a");
+        let (name, level, version) = envs::tests::check_with_stream_for_test(s, &linked).unwrap();
+        assert!(!name.is_empty());
+        assert_eq!(level, Level::Look);
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+
+        let s = open_relayed(mac_b.addr, "secret-b", "100.101.2.9", "node-evil");
+        assert_eq!(
+            envs::tests::check_with_stream_for_test(s, &linked),
+            Err(MacState::Offline("Removed on the other Mac".into()))
+        );
+
+        let spoof_header = format!(
+            "secret-b 100.101.2.9 node-evil\nGET /api/env HTTP/1.1\r\nHost: leo-mac-b\r\nAuthorization: Bearer {key}\r\nX-Tailscale-Machine: node-a\r\nX-Machine-Id: node-a\r\nX-Forwarded-For: 100.101.2.3\r\n\r\n"
+        );
+        assert_eq!(mac_b.raw(&spoof_header).0, 401);
+
+        let make_code_req = format!(
+            "secret-b 100.101.2.3 node-a\nPOST /api/devices/pair HTTP/1.1\r\nHost: leo-mac-b\r\nAuthorization: Bearer {key}\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        assert_eq!(mac_b.raw(&make_code_req).0, 403);
+
+        let s = open_relayed(mac_b.addr, "secret-b", "100.101.2.3", "node-a");
+        envs::tests::unlink_with_stream_for_test(s, "leo-mac-b", &key).unwrap();
+        assert!(remote_b.devices().iter().all(|d| d.id != offer_id));
+
+        let (code2, offer_id2) = remote_b.pair_mac(&mac_b.core, Level::Send).unwrap();
+        let s = open_relayed(mac_b.addr, "secret-b", "100.101.2.3", "node-a");
+        let linked2 = envs::tests::pair_with_stream_for_test(remote_a, &mac_a.core, s, "leo-mac-b", &code2).unwrap();
+        let dead_addr = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        remote_a.set_dial_endpoint(Some((dead_addr, "s".into())));
+        let (name, host, key2) = remote_a.remove_linked_mac(&mac_a.core, &linked2.id).unwrap().unwrap();
+        assert!(remote_a.linked_macs().is_empty());
+        assert!(remote_a.unlink_remote_mac(&host, &key2).is_err());
+        assert_eq!(name, linked2.name);
+        assert!(remote_b.devices().iter().any(|d| d.id == offer_id2));
     }
 
     #[test]
@@ -2697,8 +2872,8 @@ mod tests {
         let subs = r.core.store.read_secret("push-subs").unwrap();
         assert!(subs.contains(mine) && !subs.contains(theirs));
         let reloaded = Remote::load(&r.core);
-        assert_eq!(reloaded.level_of(&r.token), Some(Level::Approve));
-        assert_eq!(reloaded.level_of(&token), None);
+        assert_eq!(reloaded.level_of(&r.token, None), Some(Level::Approve));
+        assert_eq!(reloaded.level_of(&token, None), None);
     }
 
     #[test]
@@ -4315,7 +4490,7 @@ mod tests {
         let (link, id) = remote.pair(&r.core, Level::Look, true).unwrap();
         let offer = link.split_once("#token=").unwrap().1.to_string();
 
-        assert_eq!(remote.level_of(&offer), None);
+        assert_eq!(remote.level_of(&offer, None), None);
         assert_eq!(r.request("GET", "/api/threads", &offer, "").0, 401);
         assert_eq!(r.request("GET", "/api/pair", &offer, "").0, 401);
         assert_eq!(r.request("POST", "/api/pair", "", "").0, 401);
