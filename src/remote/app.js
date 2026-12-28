@@ -192,6 +192,8 @@ const measureCanvas = document.createElement("canvas");
 const measureCtx = measureCanvas.getContext("2d");
 
 let token = stored();
+let pairing = false;
+let pairingReq = 0;
 let view = { name: "home", arg: "" };
 let current = "";
 let rev = "";
@@ -792,6 +794,49 @@ function syncPushSwitches() {
   }
 }
 
+async function exchangePair(candidate) {
+  const response = await fetch("/api/pair", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + candidate },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw response.status;
+  const data = await response.json();
+  if (!data || typeof data.key !== "string" || !data.key) throw 500;
+  return data;
+}
+
+async function pairFromHash(candidate) {
+  const req = ++pairingReq;
+  pairing = true;
+  try {
+    const paired = await exchangePair(candidate);
+    if (req !== pairingReq) return;
+    pairing = false;
+    const changed = paired.key !== token;
+    token = paired.key;
+    keep(token);
+    setLevel(paired.level);
+    if (changed) {
+      pushState.loaded = false;
+      pushState.subscribed = false;
+      revokeAllMedia();
+    }
+    note("");
+    route();
+  } catch (error) {
+    if (req !== pairingReq) return;
+    pairing = false;
+    route();
+    note(
+      error === 500
+        ? "Could not finish pairing on your Mac. Try again."
+        : "That pairing link is no longer valid. On your Mac, choose Pair a device.",
+      "error",
+    );
+  }
+}
+
 function pairCard(title, message) {
   const form = el("form", "pair-form");
   const input = el("input", "pair-input");
@@ -809,14 +854,19 @@ function pairCard(title, message) {
     if (!candidate) return note("Paste the full pairing link or token from Leo on your Mac.", "error");
     submitBtn.disabled = true;
     try {
-      const response = await fetch("/api/threads", { headers: { Authorization: "Bearer " + candidate }, signal: AbortSignal.timeout(10000) });
-      if (!response.ok) throw response.status;
-      token = candidate;
+      const paired = await exchangePair(candidate);
+      token = paired.key;
       keep(token);
+      setLevel(paired.level);
       note("");
       route();
-    } catch {
-      note("That pairing link is no longer valid. On your Mac, choose Pair a device.", "error");
+    } catch (error) {
+      note(
+        error === 500
+          ? "Could not finish pairing on your Mac. Try again."
+          : "That pairing link is no longer valid. On your Mac, choose Pair a device.",
+        "error",
+      );
     }
     submitBtn.disabled = false;
   });
@@ -1520,6 +1570,7 @@ async function uploadSelectedFiles(files) {
         signal: AbortSignal.timeout(30000),
       });
       if (response.status === 401) return signedOut();
+      if (response.status === 403 && (await response.json().catch(() => null))?.needs) throw "level";
       if (!response.ok) throw response.status;
       const saved = await response.json();
       entry.id = saved.id;
@@ -1531,6 +1582,7 @@ async function uploadSelectedFiles(files) {
       removePendingFile(key, localId);
       updateComposerControls(false);
       if (error === 413) note(`${entry.name} is over 5 MB.`, "error");
+      else if (error === "level") note(NOT_ALLOWED, "error");
       else if (error === 403) note(WALLED_FILE, "error");
       else if (error === 400) note(`${entry.name} is not a supported file type.`, "error");
       else note(`Could not upload ${entry.name}. Try again.`, "error");
@@ -5401,10 +5453,21 @@ function applyNavAnimation(dir) {
 
 function route() {
   const hash = new URLSearchParams(location.hash.slice(1));
-  if (hash.get("token")) {
-    token = hash.get("token");
-    keep(token);
+  if (hash.has("token")) {
+    const candidate = (hash.get("token") || "").trim();
     history.replaceState(null, "", "/");
+    if (candidate) {
+      if (!token) {
+        byId("title").textContent = "Leo Code";
+        byId("back").hidden = true;
+        setTabbarVisible(false);
+        setComposerVisible(false);
+        headerActions.hidden = true;
+        content.replaceChildren(loadingSkeleton());
+      }
+      pairFromHash(candidate);
+      return;
+    }
   }
   closeInfoSheet(false);
   closePicker(false);
@@ -5505,6 +5568,9 @@ function route() {
     if (prevView.name !== view.name || prevView.arg !== view.arg) {
       if (!chatView) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
     }
+  } else if (pairing) {
+    byId("title").textContent = "Leo Code";
+    content.replaceChildren(loadingSkeleton());
   } else {
     byId("title").textContent = "Leo Code";
     content.replaceChildren(
@@ -5830,7 +5896,7 @@ window.addEventListener("popstate", () => {
   route();
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && token) {
+  if (document.visibilityState === "visible" && token && !pairing) {
     failures = 0;
     poll();
   }

@@ -310,7 +310,15 @@ impl Store {
     }
 
     pub fn read_secret(&self, name: &str) -> Option<String> {
-        fs::read_to_string(self.dir.join("mcp").join(name)).ok()
+        self.try_read_secret(name).ok().flatten()
+    }
+
+    pub fn try_read_secret(&self, name: &str) -> std::io::Result<Option<String>> {
+        match fs::read_to_string(self.dir.join("mcp").join(name)) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn remove_secret(&self, name: &str) {

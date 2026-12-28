@@ -483,16 +483,31 @@ fn answer(code: u16, body: Value) -> Reply {
     (code, "application/json", body.to_string().into_bytes())
 }
 
+const LEVEL_REFUSED: &str = "This device is not allowed to do that. Change it on your Mac in Settings → Environments.";
+
 fn lacking(level: Level, request: &Request) -> Option<Reply> {
     let parts: Vec<&str> = request.path.split('/').skip(1).collect();
     let needed = devices::needs(&request.method, &parts);
-    let why = "This device is not allowed to do that. Change it on your Mac in Settings → Environments.";
-    (level < needed).then(|| answer(403, json!({"needs": needed, "error": why})))
+    (level < needed).then(|| answer(403, json!({"needs": needed, "error": LEVEL_REFUSED})))
+}
+
+fn ensure_allowed(core: &Core, remote: &Remote, token: &str, needed: Level) -> Result<(), Reply> {
+    if !core.lock().settings.remote {
+        return Err(answer(403, json!({})));
+    }
+    match remote.level_of(token) {
+        Some(level) if level >= needed => Ok(()),
+        Some(_) => Err(answer(403, json!({"needs": needed, "error": LEVEL_REFUSED}))),
+        None => Err(answer(401, json!({}))),
+    }
 }
 
 fn turned_away(core: &Core, request: &Request) -> Option<Reply> {
     if !request.path.starts_with("/api/") {
         return None;
+    }
+    if request.method == "POST" && request.path == "/api/pair" {
+        return (!core.remote.get().is_some_and(|r| r.can_pair(&request.token))).then(|| answer(401, json!({})));
     }
     match core.remote.get().and_then(|r| r.level_of(&request.token)) {
         Some(level) => lacking(level, request),
@@ -664,7 +679,14 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         return answer(200, crate::ui::web_art());
     }
     let Some(remote) = core.remote.get() else { return answer(401, json!({})) };
-    let Some(level) = remote.admit(core, &request.token, &request.agent) else { return answer(401, json!({})) };
+    if request.method == "POST" && parts == ["api", "pair"] {
+        return match remote.claim(core, &request.token, &request.agent) {
+            Ok(Some((key, level))) => answer(200, json!({"key": key, "level": level})),
+            Ok(None) => answer(401, json!({})),
+            Err(why) => answer(500, json!({"error": why})),
+        };
+    }
+    let Some(level) = remote.admit(core, &request.token) else { return answer(401, json!({})) };
     if let Some(refusal) = lacking(level, request) {
         return refusal;
     }
@@ -717,29 +739,29 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         },
         ("POST", ["api", rest @ ..]) => {
             let body = if request.body.is_empty() { Ok(Value::Null) } else { serde_json::from_slice(&request.body).map_err(|_| 400) };
+            let reply_err = |(code, msg): (u16, String)| if msg.is_empty() { answer(code, json!({})) } else { answer(code, json!({"error": msg})) };
             let outcome = match body {
-                Err(code) => Err((code, "Invalid JSON request body.".into())),
+                Err(code) => Err(answer(code, json!({"error": "Invalid JSON request body."}))),
                 Ok(body) => match rest {
-                    ["threads", id, "pr", "create"] => pr_create(core, remote, id, &body, peer).map(|out| (200, out)),
-                    ["threads", id, "pr", "fix"] => pr_fix(core, remote, id, &body, peer).map(|()| (202, json!({}))),
-                    ["threads", id, "pr", "merge"] => pr_merge(core, remote, id, &body, peer).map(|out| (200, out)),
-                    ["keep-working"] => set_keep_working(core, &body, peer).map(|out| (200, out)),
-                    ["threads", id, action @ ..] => act(core, remote, id, action, &body, peer).map(|()| (202, json!({}))).map_err(|c| (c, String::new())),
-                    ["projects", id, "threads"] => begin(core, remote, id, &body, peer).map(|made| (200, made)).map_err(|c| (c, String::new())),
-                    ["projects"] => add_project(core, &remote.home, &body, peer).map(|made| (200, made)).map_err(|c| (c, String::new())),
-                    ["favorites"] => set_favorite(core, &body, peer).map(|out| (200, out)).map_err(|c| (c, String::new())),
-                    ["folders"] => folders(&remote.home, &body).map(|found| (200, found)).map_err(|c| (c, String::new())),
-                    ["history"] => past(&core.lock(), &body).map(|found| (200, found)).map_err(|c| (c, String::new())),
-                    ["push", "status"] => remote.push.status(&body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| (c, String::new())),
-                    ["push", "subscribe"] => remote.push.subscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| (c, String::new())),
-                    ["push", "unsubscribe"] => remote.push.unsubscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| (c, String::new())),
-                    _ => Err((404, String::new())),
+                    ["threads", id, "pr", "create"] => pr_create(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
+                    ["threads", id, "pr", "fix"] => pr_fix(core, remote, id, &body, &request.token, peer).map(|()| (202, json!({}))),
+                    ["threads", id, "pr", "merge"] => pr_merge(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
+                    ["keep-working"] => set_keep_working(core, &body, peer).map(|out| (200, out)).map_err(reply_err),
+                    ["threads", id, action @ ..] => act(core, remote, id, action, &body, peer).map(|()| (202, json!({}))).map_err(|c| answer(c, json!({}))),
+                    ["projects", id, "threads"] => begin(core, remote, id, &body, peer).map(|made| (200, made)).map_err(|c| answer(c, json!({}))),
+                    ["projects"] => add_project(core, &remote.home, &body, peer).map(|made| (200, made)).map_err(|c| answer(c, json!({}))),
+                    ["favorites"] => set_favorite(core, &body, peer).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
+                    ["folders"] => folders(&remote.home, &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
+                    ["history"] => past(&core.lock(), &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
+                    ["push", "status"] => remote.push.status(&body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
+                    ["push", "subscribe"] => remote.push.subscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
+                    ["push", "unsubscribe"] => remote.push.unsubscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
+                    _ => Err(answer(404, json!({}))),
                 },
             };
             match outcome {
                 Ok((code, out)) => answer(code, out),
-                Err((code, msg)) if msg.is_empty() => answer(code, json!({})),
-                Err((code, msg)) => answer(code, json!({"error": msg})),
+                Err(reply) => reply,
             }
         }
         _ => answer(404, json!({})),
@@ -1750,50 +1772,53 @@ fn pr_thread_cwd(core: &Core, id: &str, allow_walled: bool) -> Result<(String, b
     Ok((cwd, state.settings.prefs(t.provider).enabled))
 }
 
-fn pr_create(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, peer: IpAddr) -> Result<Value, (u16, String)> {
-    let (cwd, _) = pr_thread_cwd(core, id, false)?;
+fn pr_create(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: IpAddr) -> Result<Value, Reply> {
+    let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
+    let (cwd, _) = pr_thread_cwd(core, id, false).map_err(|(c, m)| err(c, &m))?;
     let title = match body.get("title") {
         None | Some(Value::Null) => "",
         Some(Value::String(s)) => s.trim(),
-        Some(_) => return Err((400, "Title must be text.".into())),
+        Some(_) => return Err(err(400, "Title must be text.")),
     };
     let description = match body.get("body") {
         None | Some(Value::Null) => "",
         Some(Value::String(s)) => s.trim(),
-        Some(_) => return Err((400, "Description must be text.".into())),
+        Some(_) => return Err(err(400, "Description must be text.")),
     };
     if title.len() > PR_TITLE_CAP || title.chars().any(char::is_control) {
-        return Err((400, "Title is too long or contains control characters.".into()));
+        return Err(err(400, "Title is too long or contains control characters."));
     }
     if description.len() > PR_BODY_CAP {
-        return Err((400, "Description is too long.".into()));
+        return Err(err(400, "Description is too long."));
     }
     if let (Some(branch), Some(default)) = (crate::git::current_branch(&cwd), crate::git::default_branch(&cwd))
         && branch == default
     {
-        return Err((409, format!("Switch off the default branch ({branch}) before creating a pull request.")));
+        return Err(err(409, &format!("Switch off the default branch ({branch}) before creating a pull request.")));
     }
     if let Ok(Some(pr)) = gh_pr_status(remote, &cwd)
         && pr.state == "OPEN"
     {
-        return Err((409, "A pull request already exists for this branch.".into()));
+        return Err(err(409, "A pull request already exists for this branch."));
     }
-    let url = gh_create_pr(remote, &cwd, title, description).map_err(|e| (502, e))?;
+    ensure_allowed(core, remote, token, Level::Approve)?;
+    let url = gh_create_pr(remote, &cwd, title, description).map_err(|e| err(502, &e))?;
     let pr = gh_pr_status(remote, &cwd).ok().flatten().map(|p| pr_json(&p));
     core.log_event("remote", id, json!({"action": "pr create", "url": url, "peer": peer.to_string()}));
     Ok(json!({"url": url, "pr": pr}))
 }
 
-fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, peer: IpAddr) -> Result<(), (u16, String)> {
-    let (cwd, provider_on) = pr_thread_cwd(core, id, true)?;
+fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: IpAddr) -> Result<(), Reply> {
+    let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
+    let (cwd, provider_on) = pr_thread_cwd(core, id, true).map_err(|(c, m)| err(c, &m))?;
     if !provider_on {
-        return Err((409, "That provider is turned off in Settings on your Mac.".into()));
+        return Err(err(409, "That provider is turned off in Settings on your Mac."));
     }
     let pr = gh_pr_status(remote, &cwd)
-        .map_err(|e| (502, e))?
-        .ok_or((404, "No pull request found for this branch.".into()))?;
+        .map_err(|e| err(502, &e))?
+        .ok_or_else(|| err(404, "No pull request found for this branch."))?;
     if pr.state != "OPEN" {
-        return Err((409, "This pull request is no longer open.".into()));
+        return Err(err(409, "This pull request is no longer open."));
     }
     let failed: Vec<String> = pr
         .checks
@@ -1804,8 +1829,9 @@ fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, peer: IpAdd
         .take(20)
         .collect();
     if failed.is_empty() {
-        return Err((409, "No failing checks found on this pull request.".into()));
+        return Err(err(409, "No failing checks found on this pull request."));
     }
+    ensure_allowed(core, remote, token, Level::Send)?;
     if remote.repeated(&format!("fix {id}"), body) {
         return Ok(());
     }
@@ -1823,52 +1849,54 @@ fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, peer: IpAdd
     Ok(())
 }
 
-fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, peer: IpAddr) -> Result<Value, (u16, String)> {
-    let (cwd, _) = pr_thread_cwd(core, id, false)?;
+fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: IpAddr) -> Result<Value, Reply> {
+    let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
+    let (cwd, _) = pr_thread_cwd(core, id, false).map_err(|(c, m)| err(c, &m))?;
     if body["confirm"].as_bool() != Some(true) {
-        return Err((400, "Confirm before merging this pull request.".into()));
+        return Err(err(400, "Confirm before merging this pull request."));
     }
-    let number = body["number"].as_u64().filter(|n| *n > 0).ok_or((400, "Missing pull request number.".into()))?;
+    let number = body["number"].as_u64().filter(|n| *n > 0).ok_or_else(|| err(400, "Missing pull request number."))?;
     let head = body["head"]
         .as_str()
         .filter(|h| (7..=64).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or((400, "Missing pull request commit.".into()))?;
+        .ok_or_else(|| err(400, "Missing pull request commit."))?;
     let base = body["base"]
         .as_str()
         .map(str::trim)
         .filter(|b| !b.is_empty() && b.len() <= 255 && !b.chars().any(char::is_control))
-        .ok_or((400, "Missing pull request base branch.".into()))?;
+        .ok_or_else(|| err(400, "Missing pull request base branch."))?;
     let settle = body["settle"].as_bool().unwrap_or(false);
     let pr = gh_pr_status(remote, &cwd)
-        .map_err(|e| (502, e))?
-        .ok_or((404, "No pull request found for this branch.".into()))?;
+        .map_err(|e| err(502, &e))?
+        .ok_or_else(|| err(404, "No pull request found for this branch."))?;
     if pr.number != number {
-        return Err((409, "The pull request on this branch changed. Refresh before merging.".into()));
+        return Err(err(409, "The pull request on this branch changed. Refresh before merging."));
     }
     if pr.state != "OPEN" {
-        return Err((409, "This pull request is no longer open.".into()));
+        return Err(err(409, "This pull request is no longer open."));
     }
     if pr.head != head {
-        return Err((409, "The pull request moved to a new commit. Refresh before merging.".into()));
+        return Err(err(409, "The pull request moved to a new commit. Refresh before merging."));
     }
     if pr.base != base {
-        return Err((409, "The pull request target branch changed. Refresh before merging.".into()));
+        return Err(err(409, "The pull request target branch changed. Refresh before merging."));
     }
     if pr.draft {
-        return Err((409, "Draft pull requests cannot be merged.".into()));
+        return Err(err(409, "Draft pull requests cannot be merged."));
     }
     if pr.conflicting {
-        return Err((409, "This pull request has merge conflicts.".into()));
+        return Err(err(409, "This pull request has merge conflicts."));
     }
     if pr.count(crate::git::CheckState::Failed) > 0 {
-        return Err((409, "Cannot merge while checks are failing.".into()));
+        return Err(err(409, "Cannot merge while checks are failing."));
     }
     if pr.count(crate::git::CheckState::Pending) > 0 {
-        return Err((409, "Cannot merge while checks are still running.".into()));
+        return Err(err(409, "Cannot merge while checks are still running."));
     }
+    ensure_allowed(core, remote, token, Level::Approve)?;
     gh_merge_pr(remote, &cwd, pr.number, &pr.head).map_err(|e| {
         let code = if e.to_lowercase().contains("head") || e.to_lowercase().contains("conflict") { 409 } else { 502 };
-        (code, e)
+        err(code, &e)
     })?;
     let settle_info = if settle {
         let state = core.lock();
@@ -3906,5 +3934,109 @@ mod tests {
         let page = include_str!("remote/page.html");
         let script = include_str!("remote/app.js");
         assert!(!page.to_lowercase().contains("pause schedules") && !script.to_lowercase().contains("pause schedules"));
+    }
+
+    #[test]
+    fn pairing_link_works_once_and_mints_a_separate_device_key() {
+        let r = Running::new();
+        let remote = r.core.remote.get().unwrap();
+        assert!(remote.set_reach(Reach::Listening("100.101.2.3:47433".parse().unwrap())));
+        let (link, id) = remote.pair(&r.core, Level::Look, true).unwrap();
+        let offer = link.split_once("#token=").unwrap().1.to_string();
+
+        assert_eq!(remote.level_of(&offer), None);
+        assert_eq!(r.request("GET", "/api/threads", &offer, "").0, 401);
+        assert_eq!(r.request("GET", "/api/pair", &offer, "").0, 401);
+        assert_eq!(r.request("POST", "/api/pair", "", "").0, 401);
+        assert_eq!(r.request("POST", "/api/pair", "wrong", "").0, 401);
+        assert_eq!(
+            r.raw(&format!("POST /api/pair HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer wrong\r\nContent-Length: {}\r\n\r\n", BODY_CAP + 1)).0,
+            401
+        );
+
+        let path = r._dir.0.join("mcp").join("phone-devices");
+        let saved_devices = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("block")).unwrap();
+        assert_eq!(r.request("POST", "/api/pair", &offer, "").0, 500);
+        assert!(remote.pairing_left(&id).is_some());
+        assert!(!remote.devices().iter().any(|d| d.id == id));
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, saved_devices).unwrap();
+
+        let (code, body) = r.request("POST", "/api/pair", &offer, "");
+        assert_eq!(code, 200);
+        let paired: Value = serde_json::from_str(&body).unwrap();
+        let key = paired["key"].as_str().unwrap().to_string();
+        assert_eq!(paired["level"], json!("look"));
+        assert_ne!(key, offer);
+        assert!(remote.pairing_left(&id).is_none());
+        assert!(remote.devices().iter().any(|d| d.id == id));
+
+        assert_eq!(r.request("POST", "/api/pair", &offer, "").0, 401);
+        assert_eq!(r.request("GET", "/api/threads", &offer, "").0, 401);
+        assert_eq!(r.request("GET", "/api/threads", &key, "").0, 200);
+
+        let (code, same_body) = r.request("POST", "/api/pair", &key, "");
+        assert_eq!(code, 200);
+        let same: Value = serde_json::from_str(&same_body).unwrap();
+        assert_eq!((same["key"].as_str(), same["level"].clone()), (Some(key.as_str()), json!("look")));
+        let stored = r.core.store.read_secret("phone-devices").unwrap();
+        assert!(stored.contains(&fingerprint(&key)) && !stored.contains(&key) && !stored.contains(&offer));
+    }
+
+    #[test]
+    fn pr_actions_recheck_device_level_and_removal_before_side_effects() {
+        let r = Running::new();
+        let repo = r._dir.0.join("repo-recheck");
+        init_git_repo(&repo);
+        git_in(&repo, &["checkout", "-b", "feat/recheck"]);
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+
+        for (action, initial, lowered, needs, pr_reply, body) in [
+            ("create", Level::Approve, Level::Send, json!("approve"), None, json!({"title": "T"})),
+            ("fix", Level::Send, Level::Look, json!("send"), Some(sample_pr("aaaa1111bbbb", "OPEN", vec![("ci", crate::git::CheckState::Failed)])), json!({"id": "f1"})),
+            ("merge", Level::Approve, Level::Send, json!("approve"), Some(sample_pr("aaaa1111bbbb", "OPEN", vec![("ci", crate::git::CheckState::Passed)])), json!({"number": 42, "head": "aaaa1111bbbb", "base": "main", "confirm": true})),
+        ] {
+            for revoke in [false, true] {
+                let remote = r.core.remote.get().unwrap();
+                let (token, id) = remote.add_device(&r.core, initial);
+                let side_effects = Arc::new(Mutex::new(0usize));
+                let (se, core_ref, dev_id, reply) = (side_effects.clone(), r.core.clone(), id.clone(), pr_reply.clone());
+                *remote.gh_mock.lock().unwrap() = Some(Arc::new(move |_, call| match call {
+                    GhCall::Status => {
+                        if let Some(rem) = core_ref.remote.get() {
+                            if revoke {
+                                rem.remove_device(&core_ref, &dev_id).unwrap();
+                            } else {
+                                rem.set_level(&core_ref, &dev_id, lowered).unwrap();
+                            }
+                        }
+                        Ok(GhReply::Status(reply.clone()))
+                    }
+                    GhCall::Create { .. } => {
+                        *se.lock().unwrap() += 1;
+                        Ok(GhReply::Created("https://github.com/org/repo/pull/42".into()))
+                    }
+                    GhCall::Merge { .. } => {
+                        *se.lock().unwrap() += 1;
+                        Ok(GhReply::Merged)
+                    }
+                }));
+                let items_before = r.core.lock().thread(&r.id).unwrap().items.len();
+                let queue_before = r.core.lock().thread(&r.id).unwrap().queue.len();
+                let (code, out) = r.request("POST", &format!("/api/threads/{}/pr/{action}", r.id), &token, &body.to_string());
+                if revoke {
+                    assert_eq!(code, 401, "{action} revoke");
+                } else {
+                    assert_eq!(code, 403, "{action} downgrade");
+                    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["needs"], needs, "{action} downgrade");
+                }
+                assert_eq!(*side_effects.lock().unwrap(), 0, "{action} revoke={revoke}");
+                let st = r.core.lock();
+                let t = st.thread(&r.id).unwrap();
+                assert_eq!((t.items.len(), t.queue.len()), (items_before, queue_before), "{action} revoke={revoke}");
+            }
+        }
     }
 }

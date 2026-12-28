@@ -354,7 +354,7 @@ impl App {
         });
         if remove {
             if let Err(why) = remote.remove_device(&core, &device.id) {
-                self.toast_as(Tone::Bad, format!("{} is signed out, but the change could not be saved: {why}", device.name));
+                self.toast_as(Tone::Bad, format!("Could not remove {}: {why}", device.name));
             }
             self.environments.removing = None;
         } else if keep || modal.should_close() {

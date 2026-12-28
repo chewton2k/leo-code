@@ -26,7 +26,7 @@ The **Settings** tab splits phone preferences from Mac settings. Under **This ph
 ## Who gets in
 
 - Only devices on your tailnet can reach it.
-- Every `/api/` request needs `Authorization: Bearer <key>`. Each pairing link carries a new key after `#`, for one device. Pairing signs nobody out; **Remove** signs out that device only. An unused link expires after 10 minutes or when you close the dialog.
+- Every `/api/` request needs `Authorization: Bearer <key>`. Each pairing link carries a one-time secret after `#` that the phone exchanges once via `POST /api/pair` for a new device key. Pairing signs nobody out; **Remove** signs out that device only. An unused link expires after 10 minutes or when you close the dialog.
 - Each device has a level, changed only on the Mac and applied to its next request. A phone paired before this version is listed as **Phone** with **Send and approve**. Going back to an older Leo signs it out.
 
 | Level | May |
@@ -47,11 +47,12 @@ The **Settings** tab splits phone preferences from Mac settings. Under **This ph
 
 | Request | Body | Result |
 | --- | --- | --- |
+| `POST /api/pair` | | `{key, level}`; exchanges a pending one-time pairing secret for a new device key (consuming the link), or returns an existing device's own key. `401` if invalid, expired or already used, `500` if the device could not be saved |
 | `GET /api/threads` | | `{api: 1, level: "look"\|"send"\|"approve", threads, alerts: [{seq, kind, thread, title, detail, command}], keepWorking: {mode, at, time, count, running}, projects: [{id, name}], providers: [{id, label, short, models: [{id, label}], efforts: [{id, label}], defaultModel, defaultEffort}], favorites, provider, defaultModel, defaultEffort, background, theme, reduceMotion, steerMidTurn}`. A thread is `{id, parent, home, project, title, provider, engine, model, modelLabel, effort, effortLabel, walled, archived, closed, branch, status, group, groupLabel, statusLabel, activity, lastActive, stepsDone, stepsTotal, queueCount, contextPercent, art, who, captain, keepWorking, keepWorkingAt}`; `project` is a project id |
 | `POST /api/keep-working` | `{"mode": "time", "time": "23:00"}`, `{"mode": "review"}` or `{"mode": "off"}` | `{mode, at, time, count, running}`; lets running threads carry on until a local time or until a read-only review passes. Also stops when a reported plan window has 10% or less left. Keeps walled rules and approval settings unchanged, and cannot pause schedules. `409` when turning on with nothing running |
 | `GET /api/push` | | `{httpsHost, publicKey}`; either is null until it is known |
 | `POST /api/push/status` | `{"endpoint": "…"}` | `{subscribed, prefs: {approval, finished, failed}}` |
-| `POST /api/push/subscribe` | `{"endpoint": "…", "keys": {"p256dh": "…", "auth": "…"}, "prefs": {…}}` | `{subscribed, prefs}`; `400` for another host or an oversized field, `409` at 16 phones |
+| `POST /api/push/subscribe` | `{"endpoint": "…", "keys": {"p256dh": "…", "auth": "…"}, "prefs": {…}}` | `{subscribed, prefs}`; `400` for another host or an oversized field, `409` at 16 phones or if the endpoint belongs to another device with different keys |
 | `PATCH /api/push/prefs` | `{"endpoint": "…", "prefs": {"finished": false}}` | `{prefs}` |
 | `POST /api/push/unsubscribe` | `{"endpoint": "…"}` | `{subscribed: false}` |
 | `GET /api/settings` | | `{api: 1, version, theme, background, backgroundStrength, accent, reduceMotion, steerMidTurn, providers: [{id, label, short, enabled, priority, autoSwitch}], groups: [{label, screens: [{id, title, summary, footer, rows}]}]}`. A row with a `field` can be changed; the others are view only. No pairing token, CLI path, setup command or profile text is sent |

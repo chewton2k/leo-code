@@ -1,4 +1,4 @@
-use super::fingerprint;
+use super::{fingerprint, same};
 use crate::core::{MEASUREMENT_CANCELLED, still_working, unix_now};
 use crate::memory::looks_secret;
 use crate::state::*;
@@ -474,6 +474,9 @@ impl PushHub {
             return Err(401);
         }
         let updated = if let Some(existing) = subs.list.iter_mut().find(|s| s.id == id) {
+            if existing.token != token && (!same(existing.p256dh.as_bytes(), p256dh.as_bytes()) || !same(existing.auth.as_bytes(), auth.as_bytes())) {
+                return Err(409);
+            }
             existing.endpoint = endpoint.to_string();
             existing.p256dh = p256dh.to_string();
             existing.auth = auth.to_string();
@@ -828,5 +831,22 @@ mod tests {
         let mode = std::fs::metadata(store.dir().join("mcp").join(VAPID_FILE)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(PushHub::load(&store, ["T"]).public_key().as_deref(), Some("PUB_KEY_123"));
+    }
+
+    #[test]
+    fn subscribe_refuses_takeover_with_different_keys_but_allows_same_keys() {
+        let dir = TestDir::new();
+        let store = Store::open(dir.0.clone());
+        let hub = PushHub::load(&store, ["A", "B"]);
+        let ep = "https://web.push.apple.com/shared";
+        hub.subscribe(&store, &json!({"endpoint": ep, "keys": {"p256dh": "p1", "auth": "a1"}}), "A").unwrap();
+        assert_eq!(hub.subscribe(&store, &json!({"endpoint": ep, "keys": {"p256dh": "p2", "auth": "a1"}}), "B"), Err(409));
+        assert_eq!(hub.subscribe(&store, &json!({"endpoint": ep, "keys": {"p256dh": "p1", "auth": "a2"}}), "B"), Err(409));
+        assert_eq!(hub.status(&json!({"endpoint": ep}), "A").unwrap()["subscribed"], true);
+        assert_eq!(hub.status(&json!({"endpoint": ep}), "B").unwrap()["subscribed"], false);
+
+        assert_eq!(hub.subscribe(&store, &json!({"endpoint": ep, "keys": {"p256dh": "p1", "auth": "a1"}}), "B").unwrap()["subscribed"], true);
+        assert_eq!(hub.status(&json!({"endpoint": ep}), "A").unwrap()["subscribed"], false);
+        assert_eq!(hub.status(&json!({"endpoint": ep}), "B").unwrap()["subscribed"], true);
     }
 }

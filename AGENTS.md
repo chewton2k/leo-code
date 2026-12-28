@@ -16,7 +16,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 |---|---|
 | `src/main.rs` | window options, startup |
 | `src/update.rs` | verifies and installs signed macOS app updates |
-| `src/remote.rs` | opt-in phone access over Tailscale: listener, pairing token, JSON API and the page in `src/remote/` |
+| `src/remote.rs` | opt-in phone access over Tailscale: listener, pairing exchange, JSON API and the page in `src/remote/` |
 | `src/remote/devices.rs` | paired devices, their keys and levels, and the level each phone route needs |
 | `src/remote/push.rs` | which thread changes alert the phone, push subscriptions and keys |
 | `tailnet/` | Go helper that joins the tailnet with `tsnet`, relays phone connections to the app and sends web push |
