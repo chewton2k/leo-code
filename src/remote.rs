@@ -529,6 +529,8 @@ struct Request {
     agent: String,
     file_name: String,
     thread_id: String,
+    /// The level of the phone behind a request another Mac passed on.
+    relayed: Option<Level>,
     body: Vec<u8>,
 }
 
@@ -562,6 +564,9 @@ fn turned_away(core: &Core, request: &Request, peer: &Peer) -> Option<Reply> {
         return None;
     }
     let machine = peer.machine_id.as_deref();
+    if request.method == "POST" && (request.path == "/api/pair" || request.path == "/api/pair/mac") && request.relayed.is_some() {
+        return Some(answer(403, json!({"error": "Passed-on requests cannot pair devices."})));
+    }
     if request.method == "POST" && request.path == "/api/pair" {
         return (!core.remote.get().is_some_and(|r| r.can_pair(&request.token, machine))).then(|| answer(401, json!({})));
     }
@@ -699,7 +704,7 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
         return Err(400);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let (mut token, mut agent, mut file_name, mut thread_id, mut length) = (String::new(), String::new(), String::new(), String::new(), 0);
+    let (mut token, mut agent, mut file_name, mut thread_id, mut relayed, mut length) = (String::new(), String::new(), String::new(), String::new(), None, 0);
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
         let value = value.trim();
@@ -711,13 +716,15 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
             file_name = value.chars().take(256).collect();
         } else if name.eq_ignore_ascii_case("x-thread-id") {
             thread_id = value.chars().take(128).collect();
+        } else if name.eq_ignore_ascii_case("x-leo-relayed") {
+            relayed = Some(serde_json::from_value(json!(value)).unwrap_or(Level::Look));
         } else if name.eq_ignore_ascii_case("content-length") {
             length = value.parse::<usize>().map_err(|_| 413u16)?;
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(400);
         }
     }
-    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, agent, file_name, thread_id, body: vec![] }, length))
+    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, agent, file_name, thread_id, relayed, body: vec![] }, length))
 }
 
 fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
@@ -791,6 +798,17 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
         };
     }
     let Some(level) = remote.admit(core, &request.token, machine) else { return answer(401, json!({})) };
+    let level = request.relayed.map_or(level, |phone| level.min(phone));
+    let is_mac = remote.is_mac_caller(&request.token, machine);
+    if (request.relayed.is_some() || is_mac) && matches!(parts.as_slice(), ["api", "envs", ..]) {
+        return answer(403, json!({"error": "Passed-on requests cannot be passed on again."}));
+    }
+    if request.relayed.is_some()
+        && let ["api", rest @ ..] = parts.as_slice()
+        && envs::forward_spec(&request.method, rest).is_none()
+    {
+        return answer(403, json!({"error": "This action cannot be passed on to another Mac."}));
+    }
     if let Some(refusal) = lacking(level, request) {
         return refusal;
     }
@@ -801,6 +819,39 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             "version": env!("CARGO_PKG_VERSION"),
             "level": level,
         })),
+        ("GET", ["api", "envs"]) => {
+            remote.recheck_mac_statuses(core);
+            answer(200, envs::envs_json(core, remote, level))
+        }
+        ("POST", ["api", "envs", "refresh"]) => {
+            remote.refresh_mac_statuses(core);
+            answer(200, envs::envs_json(core, remote, level))
+        }
+        ("GET", ["api", "envs", "peers"]) => {
+            remote.refresh_peers(core);
+            let (peers, loading, error) = remote.peers_snapshot();
+            answer(200, json!({"peers": peers, "loading": loading, "error": error}))
+        }
+        ("POST", ["api", "envs", "pair"]) => {
+            let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
+                return answer(400, json!({"error": "Invalid JSON request body."}));
+            };
+            envs::pair_mac_reply(core, remote, &body, level)
+        }
+        ("POST", ["api", "envs", mac_id, "remove"]) => {
+            match remote.remove_linked_mac(core, mac_id) {
+                Ok(Some((name, host, key))) => {
+                    let remote_removed = remote.unlink_remote_mac(&host, &key).is_ok();
+                    core.log_event("remote", "", json!({"action": "env remove", "mac": mac_id, "remoteRemoved": remote_removed, "peer": ip.to_string()}));
+                    answer(200, json!({"removed": true, "name": name, "remoteRemoved": remote_removed}))
+                }
+                Ok(None) => answer(404, json!({"error": "That Mac is not linked."})),
+                Err(why) => answer(500, json!({"error": why})),
+            }
+        }
+        (method, ["api", "envs", mac_id, rest @ ..]) => {
+            envs::forward(core, remote, mac_id, method, rest, &request.query, &request.body, level, ip)
+        }
         ("GET", ["api", "threads"]) => {
             let mut out = listing(&core.lock());
             out["alerts"] = remote.push.recent();
@@ -5934,5 +5985,386 @@ mod tests {
         assert_eq!(r.get(&format!("/api/threads/{}/file?path=escape", r.id)).0, 403);
         assert_eq!(r.get(&format!("/api/threads/{}/file?path=.env", r.id)).0, 403);
         assert_eq!(r.get(&format!("/api/threads/{}/file?path=hello.txt", r.id)).0, 200);
+    }
+
+    struct MockDial {
+        addr: SocketAddr,
+        secret: String,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MockDial {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = self.handle.take().map(|h| h.join());
+        }
+    }
+
+    impl MockDial {
+        fn start(routes: Vec<(String, SocketAddr, String, String, String)>) -> MockDial {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let secret = "dial-secret".to_string();
+            let expected = secret.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let done = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let Ok((mut client, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    let routes = routes.clone();
+                    let expected = expected.clone();
+                    std::thread::spawn(move || {
+                        let _ = client.set_nonblocking(false);
+                        let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut line = String::new();
+                        let mut reader = BufReader::new(client.try_clone().unwrap());
+                        if reader.read_line(&mut line).is_err() {
+                            return;
+                        }
+                        let trimmed = line.trim_end();
+                        let Some(rest) = trimmed.strip_prefix(&format!("{expected} DIAL ")) else {
+                            let _ = client.write_all(b"ERR forbidden\n");
+                            return;
+                        };
+                        let host = rest.split(':').next().unwrap_or("");
+                        let Some((_, target_addr, target_secret, ip, machine)) = routes.iter().find(|(h, ..)| h == host) else {
+                            let _ = client.write_all(b"ERR offline\n");
+                            return;
+                        };
+                        let Ok(mut upstream) = TcpStream::connect_timeout(target_addr, Duration::from_secs(2)) else {
+                            let _ = client.write_all(b"ERR offline\n");
+                            return;
+                        };
+                        let _ = upstream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = upstream.set_write_timeout(Some(Duration::from_secs(5)));
+                        if writeln!(upstream, "{target_secret} {ip} {machine}").is_err() {
+                            let _ = client.write_all(b"ERR offline\n");
+                            return;
+                        }
+                        if client.write_all(b"OK\n").is_err() {
+                            return;
+                        }
+                        let mut up_clone = upstream.try_clone().unwrap();
+                        let mut cl_clone = client.try_clone().unwrap();
+                        let t1 = std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut reader, &mut up_clone);
+                            let _ = up_clone.shutdown(Shutdown::Write);
+                        });
+                        let _ = std::io::copy(&mut upstream, &mut cl_clone);
+                        let _ = cl_clone.shutdown(Shutdown::Write);
+                        let _ = t1.join();
+                    });
+                }
+            });
+            MockDial { addr, secret, stop, handle: Some(handle) }
+        }
+    }
+
+    fn link_mac_to_running(home: &Running, target: &Running, target_secret: &str, host: &str, _name: &str, level: Level) -> (String, String, String) {
+        let remote_t = target.core.remote.get().unwrap();
+        remote_t.set_reach(Reach::Listening("100.101.2.4:47433".parse().unwrap()));
+        let (code, offer_id) = remote_t.pair_mac(&target.core, level).unwrap();
+        let mut s = TcpStream::connect(target.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        writeln!(s, "{target_secret} 100.101.2.3 node-home").unwrap();
+        let remote_h = home.core.remote.get().unwrap();
+        let linked = envs::tests::pair_with_stream_for_test(remote_h, &home.core, s, host, &code).unwrap();
+        let key = envs::tests::key_of_for_test(&linked).to_string();
+        (linked.id, offer_id, key)
+    }
+
+    #[test]
+    fn relay_reads_sends_approves_dedups_and_keeps_walls_and_key_secret() {
+        let home = Running::new();
+        let target = Running::relayed(Some("secret-target"));
+        let (mac_id, _, link_key) = link_mac_to_running(&home, &target, "secret-target", "leo-studio", "Mac Studio", Level::Approve);
+        let dial = MockDial::start(vec![("leo-studio".into(), target.addr, "secret-target".into(), "100.101.2.3".into(), "node-home".into())]);
+        home.core.remote.get().unwrap().set_dial_endpoint(Some((dial.addr, dial.secret.clone())));
+
+        let (code, envs_out) = home.get("/api/envs");
+        assert_eq!(code, 200);
+        assert!(!envs_out.to_string().contains(&link_key));
+        assert_eq!(envs_out["macs"][0]["id"].as_str(), Some(mac_id.as_str()));
+        assert_eq!(envs_out["macs"][0]["effectiveLevel"].as_str(), Some("approve"));
+
+        target.core.edit(&target.id, |t| {
+            t.title = "Studio work".into();
+            t.walled = true;
+            t.captain = Some(Captain { name: "Captain".into(), role: "Lead".into(), sprite: "crab".into(), ..Default::default() });
+        });
+
+        let (code, list) = home.get(&format!("/api/envs/{mac_id}/threads"));
+        assert_eq!(code, 200);
+        assert!(!list.to_string().contains(&link_key));
+        let listed_thread = list["threads"].as_array().unwrap().iter().find(|t| t["id"] == target.id).unwrap();
+        assert_eq!(listed_thread["walled"], true);
+
+        let (code, detail) = home.get(&format!("/api/envs/{mac_id}/threads/{}", target.id));
+        assert_eq!(code, 200);
+        assert_eq!(detail["thread"]["walled"], true);
+        assert!(!detail.to_string().contains(&link_key));
+
+        let (code, _) = home.send(
+            &format!("/api/envs/{mac_id}/threads/{}/model", target.id),
+            json!({"provider": "agy", "model": "default"}),
+        );
+        assert_eq!(code, 403, "walled captain on target must still refuse Antigravity");
+
+        let (code, _) = home.send(
+            &format!("/api/envs/{mac_id}/threads/{}/messages", target.id),
+            json!({"text": "run check", "id": "dup-id-1", "walled": false, "walls": []}),
+        );
+        assert_eq!(code, 202);
+        let (code, _) = home.send(
+            &format!("/api/envs/{mac_id}/threads/{}/messages", target.id),
+            json!({"text": "run check", "id": "dup-id-1", "walled": false, "walls": []}),
+        );
+        assert_eq!(code, 202);
+        let (user_count, still_walled) = {
+            let st = target.core.lock();
+            let t = st.thread(&target.id).unwrap();
+            let count = t.items.iter().filter(|i| i.kind == Kind::User).count() + t.queue.len();
+            (count, t.walled)
+        };
+        assert_eq!(user_count, 1, "repeated message id must be used once");
+        assert!(still_walled, "caller cannot clear walls on target");
+
+        let _pipe = target.claude();
+        let mut approval = Item::new(Kind::Approval { request: "0".into(), answer: None }, "Run command?");
+        approval.detail = "echo hi".into();
+        let item_id = target.ask(approval);
+        let (code, _) = home.send(
+            &format!("/api/envs/{mac_id}/threads/{}/approvals/{item_id}", target.id),
+            json!({"allow": true}),
+        );
+        assert_eq!(code, 202);
+        let (code, _) = home.send(
+            &format!("/api/envs/{mac_id}/threads/{}/approvals/{item_id}", target.id),
+            json!({"allow": true}),
+        );
+        assert_eq!(code, 409, "approval answered twice must return 409");
+
+        let log_path = home._dir.0.join("events.jsonl");
+        if let Ok(log) = std::fs::read_to_string(&log_path) {
+            assert!(!log.contains(&link_key), "link key must never appear in logs");
+        }
+        assert!(envs::tests::cache_counts_for_test(home.core.remote.get().unwrap(), &mac_id).0);
+        let (code, rm) = home.send(&format!("/api/envs/{mac_id}/remove"), json!({}));
+        assert_eq!(code, 200);
+        assert_eq!(rm["removed"], true);
+        assert_eq!(envs::tests::cache_counts_for_test(home.core.remote.get().unwrap(), &mac_id), (false, 0));
+    }
+
+    #[test]
+    fn relay_enforces_lower_level_on_both_sides() {
+        let home = Running::new();
+        let target = Running::relayed(Some("secret-target"));
+        let (mac_id, target_dev_id, link_key) = link_mac_to_running(&home, &target, "secret-target", "leo-studio", "Mac Studio", Level::Send);
+        let dial = MockDial::start(vec![("leo-studio".into(), target.addr, "secret-target".into(), "100.101.2.3".into(), "node-home".into())]);
+        home.core.remote.get().unwrap().set_dial_endpoint(Some((dial.addr, dial.secret.clone())));
+
+        let (code, out) = home.get(&format!("/api/envs/{mac_id}/threads"));
+        assert_eq!(code, 200);
+        assert_eq!(out["level"], "send");
+
+        let approval = Item::new(Kind::Approval { request: "0".into(), answer: None }, "Approve?");
+        let item_id = target.ask(approval);
+        assert_eq!(
+            home.send(&format!("/api/envs/{mac_id}/threads/{}/approvals/{item_id}", target.id), json!({"allow": true})).0,
+            403,
+            "home Mac blocks Approve when Mac link is Send"
+        );
+
+        let look_phone = home.core.remote.get().unwrap().add_device(&home.core, Level::Look).0;
+        let (code, body) = home.request("GET", &format!("/api/envs/{mac_id}/threads"), &look_phone, "");
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["level"], "look");
+        assert_eq!(home.core.remote.get().unwrap().linked_macs()[0].0.level, Level::Send, "one phone's level never becomes the link's");
+        assert_eq!(
+            home.request("POST", &format!("/api/envs/{mac_id}/threads/{}/messages", target.id), &look_phone, r#"{"text":"no"}"#).0,
+            403,
+            "home Mac blocks Send when phone is Look"
+        );
+
+        let item = target.ask(Item::new(Kind::Approval { request: "0".into(), answer: None }, "Run?"));
+        let passed_on = |level: &str| {
+            let request = format!(
+                "secret-target 100.101.2.3 node-home\nPOST /api/threads/{}/messages HTTP/1.1\r\nHost: leo-studio\r\nAuthorization: Bearer {link_key}\r\nX-Leo-Relayed: {level}\r\nContent-Length: 2\r\n\r\n{{}}",
+                target.id
+            );
+            target.raw(&request).0
+        };
+        assert_eq!((passed_on("look"), passed_on("nonsense")), (403, 403), "the target holds the phone's level too: {item}");
+        assert_ne!(passed_on("send"), 403);
+
+        target.core.remote.get().unwrap().set_level(&target.core, &target_dev_id, Level::Look).unwrap();
+        assert_eq!(
+            home.send(&format!("/api/envs/{mac_id}/threads/{}/messages", target.id), json!({"text": "stale cache", "id": "m2"})).0,
+            403,
+            "target enforces lowered level even before home refreshes"
+        );
+
+        target.core.remote.get().unwrap().set_level(&target.core, &target_dev_id, Level::Approve).unwrap();
+        let linked = || home.core.remote.get().unwrap().linked_macs()[0].0.level;
+        let gave_up = Instant::now() + Duration::from_secs(10);
+        while linked() != Level::Approve && Instant::now() < gave_up {
+            assert_eq!(home.request("GET", "/api/envs", &home.token, "").0, 200);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(linked(), Level::Approve, "a level raised on the other Mac arrives with the phone's ordinary polling");
+    }
+
+    #[test]
+    fn relay_blocks_disallowed_routes_and_two_hop_chains() {
+        let home = Running::new();
+        let target = Running::relayed(Some("secret-target"));
+        let third = Running::relayed(Some("secret-third"));
+        let (mac_id, _, link_key) = link_mac_to_running(&home, &target, "secret-target", "leo-studio", "Mac Studio", Level::Approve);
+        let (third_id, _, _) = link_mac_to_running(&target, &third, "secret-third", "leo-mini", "Mac mini", Level::Approve);
+        let dial_home = MockDial::start(vec![("leo-studio".into(), target.addr, "secret-target".into(), "100.101.2.3".into(), "node-home".into())]);
+        let dial_target = MockDial::start(vec![("leo-mini".into(), third.addr, "secret-third".into(), "100.101.2.4".into(), "node-studio".into())]);
+        home.core.remote.get().unwrap().set_dial_endpoint(Some((dial_home.addr, dial_home.secret.clone())));
+        target.core.remote.get().unwrap().set_dial_endpoint(Some((dial_target.addr, dial_target.secret.clone())));
+
+        for (method, path, body) in [
+            ("GET", format!("/api/envs/{mac_id}/envs"), ""),
+            ("GET", format!("/api/envs/{mac_id}/envs/{third_id}/threads"), ""),
+            ("POST", format!("/api/envs/{mac_id}/envs/pair"), "{}"),
+            ("POST", format!("/api/envs/{mac_id}/env/unlink"), "{}"),
+            ("POST", format!("/api/envs/{mac_id}/pair"), "{}"),
+            ("POST", format!("/api/envs/{mac_id}/pair/mac"), "{}"),
+            ("PATCH", format!("/api/envs/{mac_id}/settings"), r#"{"field":"autonomous","value":true}"#),
+            ("GET", format!("/api/envs/{mac_id}/threads/{}/files", target.id), ""),
+            ("GET", format!("/api/envs/{mac_id}/threads/{}/file?path=a", target.id), ""),
+            ("GET", format!("/api/envs/{mac_id}/threads/{}/run", target.id), ""),
+            ("POST", format!("/api/envs/{mac_id}/threads/{}/run", target.id), r#"{"script":"ls"}"#),
+            ("POST", format!("/api/envs/{mac_id}/threads/{}/commit", target.id), "{}"),
+            ("POST", format!("/api/envs/{mac_id}/threads/{}/push", target.id), "{}"),
+            ("POST", format!("/api/envs/{mac_id}/threads/{}/discard", target.id), "{}"),
+            ("POST", format!("/api/envs/{mac_id}/threads/{}/undo", target.id), "{}"),
+            ("POST", format!("/api/envs/{mac_id}/threads/{}/pr/create", target.id), "{}"),
+            ("POST", format!("/api/envs/{mac_id}/threads/{}/pr/merge", target.id), "{}"),
+            ("POST", format!("/api/envs/{mac_id}/attachments"), "hi"),
+            ("POST", format!("/api/envs/{mac_id}/folders"), "{}"),
+            ("POST", format!("/api/envs/{mac_id}/projects"), "{}"),
+            ("GET", format!("/api/envs/{mac_id}/threads/{}/media/i/0", target.id), ""),
+        ] {
+            let (code, _) = home.request(method, &path, &home.token, body);
+            assert_eq!(code, 403, "{method} {path} must be refused");
+        }
+
+        let direct_hop = format!(
+            "secret-target 100.101.2.3 node-home\nGET /api/envs/{third_id}/threads HTTP/1.1\r\nHost: leo-studio\r\nAuthorization: Bearer {link_key}\r\n\r\n"
+        );
+        assert_eq!(target.raw(&direct_hop).0, 403, "Mac link key cannot hop to a third Mac even without X-Leo-Relayed");
+
+        let relayed_files = format!(
+            "secret-target 100.101.2.3 node-home\nGET /api/threads/{}/files HTTP/1.1\r\nHost: leo-studio\r\nAuthorization: Bearer {link_key}\r\nX-Leo-Relayed: approve\r\n\r\n",
+            target.id
+        );
+        assert_eq!(target.raw(&relayed_files).0, 403, "X-Leo-Relayed refuses non-allowlisted routes on target");
+    }
+
+    #[test]
+    fn offline_and_slow_mac_do_not_block_other_macs_and_use_bounded_cache() {
+        let home = Running::new();
+        let fast = Running::relayed(Some("secret-fast"));
+        let (fast_id, _, _) = link_mac_to_running(&home, &fast, "secret-fast", "leo-fast", "Fast Mac", Level::Send);
+
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_stop = Arc::new(AtomicBool::new(false));
+        let slow_done = slow_stop.clone();
+        let slow_thread = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            let _ = slow_listener.set_nonblocking(true);
+            while !slow_done.load(Ordering::Relaxed) {
+                if let Ok((s, _)) = slow_listener.accept() {
+                    held.push(s);
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        let slow_id = envs::tests::add_mac_for_test(home.core.remote.get().unwrap(), &home.core, "leo-slow", "Slow Mac", Level::Send, "slow-key");
+
+        let huge_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let huge_addr = huge_listener.local_addr().unwrap();
+        let huge_stop = Arc::new(AtomicBool::new(false));
+        let huge_done = huge_stop.clone();
+        let huge_thread = std::thread::spawn(move || {
+            let _ = huge_listener.set_nonblocking(true);
+            while !huge_done.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = huge_listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", 600 * 1024);
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        let huge_id = envs::tests::add_mac_for_test(home.core.remote.get().unwrap(), &home.core, "leo-huge", "Huge Mac", Level::Look, "huge-key");
+
+        let dial = MockDial::start(vec![
+            ("leo-fast".into(), fast.addr, "secret-fast".into(), "100.101.2.3".into(), "node-home".into()),
+            ("leo-slow".into(), slow_addr, "s".into(), "100.101.2.3".into(), "node-home".into()),
+            ("leo-huge".into(), huge_addr, "s".into(), "100.101.2.3".into(), "node-home".into()),
+        ]);
+        home.core.remote.get().unwrap().set_dial_endpoint(Some((dial.addr, dial.secret.clone())));
+
+        let (code, _) = home.get(&format!("/api/envs/{fast_id}/threads"));
+        assert_eq!(code, 200);
+
+        let home_addr = home.addr;
+        let home_tok = home.token.clone();
+        let slow_req_id = slow_id.clone();
+        let slow_req = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(home_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let req = format!("GET /api/envs/{slow_req_id}/threads HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {home_tok}\r\n\r\n");
+            let _ = s.write_all(req.as_bytes());
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0)
+        });
+
+        std::thread::sleep(Duration::from_millis(100));
+        let waiting: Vec<_> = (0..3)
+            .map(|_| {
+                let mut s = TcpStream::connect(home.addr).unwrap();
+                let req = format!("GET /api/envs/{slow_id}/threads HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {}\r\n\r\n", home.token);
+                s.write_all(req.as_bytes()).unwrap();
+                s
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(home.get(&format!("/api/envs/{slow_id}/threads")).0, 503, "a fifth request to a busy Mac is turned away");
+        assert_eq!(home.get("/api/envs").0, 200, "and nothing is left locked");
+        drop(waiting);
+        let started = Instant::now();
+        assert_eq!(home.get(&format!("/api/envs/{fast_id}/threads")).0, 200);
+        assert!(started.elapsed() < Duration::from_secs(2), "slow Mac must not block fast Mac");
+
+        assert_eq!(slow_req.join().unwrap(), 504, "slow Mac must time out cleanly");
+        assert_eq!(home.get(&format!("/api/envs/{huge_id}/threads")).0, 502, "oversized reply must be refused");
+
+        drop(fast);
+        let (code, cached) = home.get(&format!("/api/envs/{fast_id}/threads"));
+        assert!(code == 502 || code == 504);
+        assert_eq!(cached["offline"], true);
+        assert!(cached["cached"]["threads"].is_array());
+
+        slow_stop.store(true, Ordering::Relaxed);
+        huge_stop.store(true, Ordering::Relaxed);
+        let _ = slow_thread.join();
+        let _ = huge_thread.join();
     }
 }
