@@ -2,9 +2,10 @@
 //! built strictly from `theme.rs` palette tokens so dark and light modes stay cohesive.
 
 use crate::theme::p;
-use eframe::egui::{Color32, FontId, TextFormat, text::LayoutJob};
+use eframe::egui::{self, Color32, FontId, TextFormat, text::LayoutJob};
+use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Lang {
     Rust,
     JsTs,
@@ -195,6 +196,24 @@ fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+type Source<'a> = (&'a str, Lang, &'a FontId, [Color32; 8], &'a [(usize, usize)], usize);
+
+#[derive(Default)]
+struct Highlighter;
+
+impl<'a> egui::cache::ComputerMut<Source<'a>, Arc<LayoutJob>> for Highlighter {
+    fn compute(&mut self, (text, lang, font, _, matches, active_match): Source<'a>) -> Arc<LayoutJob> {
+        Arc::new(highlight_job(text, lang, font.clone(), f32::INFINITY, matches, active_match))
+    }
+}
+
+/// `highlight_job` without a wrap width, kept while something on screen still asks for it.
+pub(super) fn cached_job(ctx: &egui::Context, text: &str, lang: Lang, font: FontId, matches: &[(usize, usize)], active_match: usize) -> Arc<LayoutJob> {
+    let t = p();
+    let colors = [t.text, t.keyword(), t.good, t.faint, t.bad, t.muted, t.soft(), t.wash];
+    ctx.memory_mut(|m| m.caches.cache::<egui::cache::FrameCache<Arc<LayoutJob>, Highlighter>>().get((text, lang, &font, colors, matches, active_match)).clone())
+}
+
 /// Build an egui `LayoutJob` with syntax colors from `theme.rs` and optional find highlights.
 pub(super) fn highlight_job(
     text: &str,
@@ -333,5 +352,17 @@ mod tests {
         assert_eq!(cursor_line_col(sample, 13), (2, 1));
         let job = highlight_job(sample, Lang::Rust, FontId::monospace(12.0), f32::INFINITY, &m, 0);
         assert_eq!(job.text, sample);
+    }
+
+    #[test]
+    fn the_cached_job_is_reused_until_the_text_language_or_find_changes() {
+        let ctx = egui::Context::default();
+        let font = FontId::monospace(12.0);
+        let job = |text: &str, lang, matches: &[(usize, usize)]| cached_job(&ctx, text, lang, font.clone(), matches, 0);
+        let first = job("let a = 1;", Lang::Rust, &[]);
+        assert!(Arc::ptr_eq(&first, &job("let a = 1;", Lang::Rust, &[])));
+        assert_eq!(job("let b = 1;", Lang::Rust, &[]).text, "let b = 1;");
+        assert_ne!(job("let a = 1;", Lang::Plain, &[]).sections, first.sections);
+        assert_ne!(job("let a = 1;", Lang::Rust, &[(4, 5)]).sections, first.sections);
     }
 }

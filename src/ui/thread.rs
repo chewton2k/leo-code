@@ -828,9 +828,6 @@ impl App {
                 };
                 ui.set_width(300.0);
                 ui.spacing_mut().item_spacing.y = 9.0;
-                if limits.is_empty() {
-                    ui.label(tag("No usage limits reported yet"));
-                }
                 plan_rows(ui, limits);
                 ui.separator();
                 let (bar, _) = usage_row(ui, "Context", &format!("{} / {}", compact(t.context_tokens), compact(t.effective_context_window())));
@@ -2042,7 +2039,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         let text = if lang == super::syntax::Lang::Plain || code.len() > HIGHLIGHT_CAP {
                             egui::WidgetText::from(RichText::new(code).font(font).color(p().text))
                         } else {
-                            super::syntax::highlight_job(code, lang, font, ui.available_width(), &[], 0).into()
+                            super::syntax::cached_job(ui.ctx(), code, lang, font, &[], 0).into()
                         };
                         ui.add(egui::Label::new(text).selectable(true).wrap());
                         let area = egui::Rect::from_min_size(start, egui::vec2(available, ui.min_rect().height()));
@@ -2279,19 +2276,17 @@ pub(super) fn usage_row(ui: &mut Ui, name: &str, value: &str) -> (egui::Rect, eg
     (bar, response)
 }
 
-pub(super) fn plan_rows(ui: &mut Ui, limits: Vec<(String, f64, Option<i64>)>) {
+pub(super) fn plan_rows(ui: &mut Ui, limits: Vec<(String, Option<f64>, Option<i64>)>) {
     let now = crate::core::unix_now();
     for (window, remaining, reset) in limits {
-        let name = match window.as_str() {
-            "5h" => "Session",
-            "7d" => "Weekly",
-            other => other,
-        };
-        let (bar, response) = usage_row(ui, name, &format!("{remaining:.0}% left"));
-        plan_bar(ui, bar, remaining);
-        if let Some(even) = even_pace_left(&window, reset, now) {
-            let x = bar.left() + bar.width() * (even / 100.0) as f32;
-            ui.painter().vline(x, bar.center().y - 5.0..=bar.center().y + 5.0, Stroke::new(1.0, p().text));
+        let value = remaining.map_or_else(|| "Unknown".to_string(), |n| format!("{n:.0}% left"));
+        let (bar, response) = usage_row(ui, plan_label(&window), &value);
+        if let Some(remaining) = remaining {
+            plan_bar(ui, bar, remaining);
+            if let Some(even) = even_pace_left(&window, reset, now) {
+                let x = bar.left() + bar.width() * (even / 100.0) as f32;
+                ui.painter().vline(x, bar.center().y - 5.0..=bar.center().y + 5.0, Stroke::new(1.0, p().text));
+            }
         }
         if let Some(at) = reset {
             response.on_hover_text(format!("Resets {}. The mark is where an even pace would be.", clock(at)));

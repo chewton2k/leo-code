@@ -7,6 +7,7 @@ pub const EVERY: Duration = Duration::from_secs(3);
 const KEEP_SECONDS: i64 = 30 * 60;
 static DISK: Mutex<String> = Mutex::new(String::new());
 static HISTORY: Mutex<VecDeque<Sample>> = Mutex::new(VecDeque::new());
+static LATEST: Mutex<Option<Load>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sample {
@@ -44,11 +45,16 @@ pub fn record(dir: String) {
         loop {
             let dir = DISK.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let load = load(&dir);
+            *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(load);
             let sample = Sample { at: crate::core::unix_now(), cpu: load.cpu_percent as f32, memory: share(load.memory) as f32, disk: share(load.disk) as f32 };
             keep(&mut HISTORY.lock().unwrap_or_else(|e| e.into_inner()), sample);
             std::thread::sleep(EVERY);
         }
     });
+}
+
+pub fn latest() -> Option<Load> {
+    *LATEST.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn history() -> Vec<Sample> {

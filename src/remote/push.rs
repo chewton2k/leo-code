@@ -218,8 +218,9 @@ impl AlertTracker {
             return Vec::new();
         }
         let mut alerts = Vec::new();
+        let held = still_working(state);
         for t in &state.threads {
-            let status = if t.status == Status::Idle && still_working(state, t) { Status::Running } else { t.status };
+            let status = if held.contains(t.id.as_str()) { Status::Running } else { t.status };
             if self.last.get(&t.id) == Some(&status) {
                 continue;
             }
