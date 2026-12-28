@@ -970,16 +970,24 @@ impl App {
                                 });
                             });
                         });
+                        let waiting = t.busy() && t.items.last().is_some_and(|last| last.id == item.id);
                         if own {
-                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            ui.horizontal(|ui| {
                                 ui.set_min_height(18.0);
-                                // The buttons must fit that line, or the row grows under the pointer.
-                                ui.spacing_mut().interact_size.y = 18.0;
-                                ui.spacing_mut().button_padding.y = 0.0;
-                                if !t.busy() {
-                                    self.user_actions(ui, t, item, hovered);
+                                if let Some(sent) = &item.dispatch {
+                                    self.dispatch_line(ui, sent.provider, &sent.model, &sent.why, waiting);
                                 }
+                                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                    // The buttons must fit that line, or the row grows under the pointer.
+                                    ui.spacing_mut().interact_size.y = 18.0;
+                                    ui.spacing_mut().button_padding.y = 0.0;
+                                    if !t.busy() {
+                                        self.user_actions(ui, t, item, hovered);
+                                    }
+                                });
                             });
+                        } else if let Some(sent) = &item.dispatch {
+                            self.dispatch_line(ui, sent.provider, &sent.model, &sent.why, waiting);
                         }
                     });
                     if own {
@@ -1003,10 +1011,6 @@ impl App {
                         self.thread = Some(id);
                         self.sync_draft();
                         self.recall(&item.text);
-                    }
-                    if let Some(sent) = &item.dispatch {
-                        let waiting = t.busy() && t.items.last().is_some_and(|last| last.id == item.id);
-                        self.dispatch_line(ui, sent.provider, &sent.model, &sent.why, waiting);
                     }
                 }
                 Kind::Assistant => {
@@ -1508,13 +1512,14 @@ impl App {
 
     fn dispatch_line(&self, ui: &mut Ui, provider: Provider, model: &str, why: &str, live: bool) {
         let name = if model == "default" { provider.short_label().to_string() } else { model_label(&self.core.lock(), model) };
-        let (mark, fade) = if live { (p().agent, breathe(ui.ctx())) } else { (p().muted, 1.0) };
+        let fade = if live { breathe(ui.ctx()) } else { 1.0 };
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.add(egui::Label::new(ico(icon::SHUFFLE).size(13.0).color(mark.gamma_multiply(fade))).selectable(false));
-            ui.add(egui::Label::new(RichText::new(format!("Dispatching to {name}")).size(12.5).color(p().muted.gamma_multiply(fade))).selectable(false));
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.multiply_opacity(fade);
+            ui.add(crate::theme::provider_logo(provider, 14.0));
+            ui.add(egui::Label::new(RichText::new(format!("Dispatching to {name}")).font(medium(12.5)).color(p().muted)).selectable(false));
             if !why.is_empty() {
-                ui.add(egui::Label::new(RichText::new(why).size(12.5).color(p().faint)));
+                ui.add(egui::Label::new(RichText::new(format!("·  {why}")).size(12.5).color(p().faint)));
             }
         });
     }

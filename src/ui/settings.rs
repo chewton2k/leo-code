@@ -592,7 +592,15 @@ impl App {
                     ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
                 }
                 ui.add_space(10.0);
-                if switch_row(ui, provider.label(), note, &mut on).clicked() {
+                let toggled = ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.add_space(13.0);
+                        ui.add(crate::theme::provider_logo(provider, 18.0));
+                    });
+                    ui.add_space(6.0);
+                    switch_row(ui, provider.label(), note, &mut on).clicked()
+                });
+                if toggled.inner {
                     next.auto_skip.retain(|&p| p != provider);
                     if !on {
                         next.auto_skip.push(provider);

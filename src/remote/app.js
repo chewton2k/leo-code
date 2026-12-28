@@ -1319,7 +1319,7 @@ function updateComposerControls(animateLayout) {
   if (modelChip.dataset.sig !== chipSig) {
     modelChip.dataset.sig = chipSig;
     modelChip.replaceChildren();
-    if (choice.provider) modelChip.append(logo(choice.provider));
+    if (choice.provider) modelChip.append(choice.model === "auto" ? icon("shuffle") : logo(choice.provider));
     modelChip.append(el("span", "chip-model", modelText));
     if (effortText && choice.provider) modelChip.append(el("span", "chip-effort", effortText));
     modelChip.append(el("span", "caret"));
@@ -5002,8 +5002,8 @@ function userBubble(item) {
   const { provider, model, why } = item.dispatch;
   const name = model === "default" ? providerInfo(provider)?.short || provider : labelForModel(provider, model);
   const line = el("div", "dispatch");
-  line.append(icon("shuffle", ""), el("span", "", "Dispatching to " + name));
-  if (why) line.append(el("span", "dispatch-why", why));
+  line.append(logo(provider), el("span", "", "Dispatching to " + name));
+  if (why) line.append(el("span", "dispatch-why", "\u00a0· " + why));
   const turn = el("div", "user-turn");
   turn.append(bubble, line);
   return turn;
