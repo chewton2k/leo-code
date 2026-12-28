@@ -536,6 +536,8 @@ fn fatal(low: &str) -> bool {
 const OVERLOAD_WAIT: u64 = 30;
 const OVERLOAD_WAITS: usize = 10;
 pub(crate) const OVERLOAD_NOTE: &str = "overload:wait";
+/// `Item::detail` of the notice that offers to move an Auto thread that is running out.
+pub(crate) const ASK_MOVE_NOTE: &str = "ask-move";
 pub(crate) const BACKUP_NOTE: &str = "overload:backup";
 
 fn overloaded(why: &str) -> bool {
@@ -1275,12 +1277,14 @@ impl Core {
 
     pub fn new_captain(&self, project: &str, provider: Provider, model: &str, effort: Option<String>, captain: Captain) -> String {
         let in_repo = self.lock().project(project).is_some_and(|p| std::path::Path::new(&p.path).ancestors().any(|d| d.join(".git").exists()));
-        let id = self.new_thread(project, provider, model, None);
+        let walled = project.is_empty() || captain.home.is_some();
+        let (provider, model, auto) = resolve_auto(&self.lock(), provider, model, walled);
+        let id = self.new_thread(project, provider, &model, None);
         let home = project.is_empty().then(|| self.store.captain_home(&id).to_string_lossy().into_owned());
         self.update(|st| {
             if let Some(t) = st.thread_mut(&id) {
-                (t.effort, t.worktree_pending) = (effort, in_repo);
-                t.walled = home.is_some() || captain.home.is_some();
+                (t.effort, t.worktree_pending, t.auto) = (effort, in_repo, auto);
+                t.walled = walled;
                 t.cwd = home;
             }
             apply_captain(st, &id, captain);
@@ -1707,7 +1711,16 @@ impl Core {
         if !t.fixing() && crate::github::is_fix(&text) {
             t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, from: None });
         }
+        if t.auto && !t.is_worker() {
+            t.effort = None;
+        }
         let start = begin_turn_with(t, text, images);
+        if t.auto && !t.is_worker() {
+            let dispatch = Dispatch { provider: t.provider, model: t.model.clone(), why: String::new() };
+            if let Some(item) = t.items.last_mut() {
+                item.dispatch = Some(dispatch);
+            }
+        }
         if compact {
             self.compacting.lock().unwrap().insert(t.id.clone(), t.turn);
         }
@@ -1747,7 +1760,11 @@ impl Core {
                 t.queue_insert(t.queue.len(), text, images);
                 None
             } else {
+                let next = st.thread(thread).and_then(|t| auto_next(st, t));
+                let t = st.thread_mut(thread)?;
+                let why = self.auto_apply(t, next);
                 let start = self.start_request(t, text, images);
+                set_why(t, why);
                 self.save_thread(t);
                 Some(start)
             };
@@ -1981,15 +1998,22 @@ impl Core {
     /// Change an idle thread's model or effort. The same provider keeps its session (Claude restarts
     /// its process with the new flags on the next send); another provider starts over with a handoff.
     pub fn set_model(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> bool {
+        if model == AUTO {
+            return self.set_auto(thread);
+        }
         if !self.lock().thread(thread).is_some_and(|t| t.provider == provider) {
-            return self.switch_provider(thread, provider, model, effort);
+            let switched = self.switch_provider(thread, provider, model, effort);
+            if switched {
+                self.edit(thread, |t| t.auto = false);
+            }
+            return switched;
         }
         self.update(|st| {
             let Some(t) = st.thread_mut_if(thread, |t| !t.busy() && t.allows(provider)) else { return false };
             if t.provider != provider {
                 return false;
             }
-            (t.model, t.effort, t.context_window) = (model.into(), effort.map(str::to_string), 0);
+            (t.model, t.effort, t.context_window, t.auto) = (model.into(), effort.map(str::to_string), 0, false);
             if t.turn > 0 || !t.items.is_empty() {
                 t.items.push(Item::new(Kind::Notice, format!("Next turn uses {model} · {}", effort.unwrap_or("default effort"))));
             }
@@ -1998,6 +2022,51 @@ impl Core {
             self.store.save_meta(st);
             true
         })
+    }
+
+    /// The move an Auto thread set to ask is waiting on.
+    pub fn auto_offer(&self, thread: &str) -> Option<(Provider, String)> {
+        let st = self.lock();
+        let next = auto_next(&st, st.thread(thread)?)?;
+        Some((next.provider, next.model))
+    }
+
+    /// Let Leo pick this idle thread's model from now on.
+    fn set_auto(self: &Arc<Self>, thread: &str) -> bool {
+        self.ensure_loaded(thread);
+        self.update(|st| {
+            let t = st.thread(thread).filter(|t| !t.busy())?;
+            let (provider, model) = auto_start(st, |p| t.allows(p))?;
+            let t = st.thread_mut(thread)?;
+            if t.provider == provider {
+                (t.model, t.effort, t.context_window) = (model, None, 0);
+            } else {
+                move_to(t, provider, &model, None, None);
+            }
+            t.auto = true;
+            self.kill_agent(thread);
+            self.save_thread(t);
+            self.store.save_meta(st);
+            Some(())
+        })
+        .is_some()
+    }
+
+    /// Move an Auto thread that is running out before its next message; the reason, when it moved.
+    fn auto_apply(&self, t: &mut Thread, next: Option<AutoNext>) -> String {
+        let Some(next) = next else { return String::new() };
+        if next.ask {
+            let note = format!("{}. Switch to {}?", next.why, next.provider.short_label());
+            if !t.items.iter().any(|i| i.detail == ASK_MOVE_NOTE && i.text == note) {
+                let mut item = Item::new(Kind::Notice, note);
+                item.detail = ASK_MOVE_NOTE.into();
+                t.items.push(item);
+            }
+            return String::new();
+        }
+        move_to(t, next.provider, &next.model, None, None);
+        self.kill_agent(&t.id);
+        next.why
     }
 
     /// The state change of `switch_provider`; `None` means refused, `Some(resend)` means applied.
@@ -2017,15 +2086,7 @@ impl Core {
             }
             let resend = (t.status == Status::Failed).then(|| unfinished_request(t)).flatten();
             let started = t.turn > 0 || !t.items.is_empty();
-            t.handoff = if started {
-                Some(handoff(t, resend.as_ref().map(|(text, _)| text.as_str())))
-            } else {
-                t.inherited.as_deref().map(|carried| wrap_handoff(t.provider, carried))
-            };
-            t.reset_context();
-            t.context_window = 0;
-            (t.resume_at, t.resume_text) = (None, None);
-            (t.provider, t.model, t.effort, t.session) = (provider, model.into(), effort.map(str::to_string), None);
+            move_to(t, provider, model, effort, resend.as_ref().map(|(text, _)| text.as_str()));
             if started {
                 t.items.push(Item::new(Kind::Notice, format!("Continuing with {name}")));
             }
@@ -2584,7 +2645,7 @@ impl Core {
     /// its conversation before item `upto`, or all of it; `setup` adjusts it before it is saved.
     fn branch(&self, thread: &str, upto: Option<&str>, taken: impl FnOnce(&State) -> Option<String>, setup: impl FnOnce(&mut Thread)) -> Option<String> {
         self.ensure_loaded(thread);
-        let (project, provider, model, effort, cwd, walled, carried) = {
+        let (project, provider, model, effort, cwd, walled, auto, carried) = {
             let st = self.lock();
             let t = st.thread(thread)?;
             if t.worktree_pending || t.project.is_empty() {
@@ -2599,7 +2660,7 @@ impl Core {
                 (before.queue, before.touched_paths) = (vec![], vec![]);
             }
             before.items.drain(..floor.min(before.items.len()));
-            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), t.walled, handoff_body(&before, None))
+            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), t.walled, t.auto, handoff_body(&before, None))
         };
         Some(self.update(|st| {
             if let Some(id) = taken(st) {
@@ -2607,7 +2668,7 @@ impl Core {
             }
             let t = blank_thread(st, &project, provider, &model, None);
             (t.effort, t.cwd, t.handoff) = (effort, cwd, Some(wrap_handoff(provider, &carried)));
-            (t.walled, t.last_active) = (walled, unix_now());
+            (t.walled, t.auto, t.last_active) = (walled, auto, unix_now());
             t.inherited = (!carried.is_empty()).then_some(carried);
             setup(t);
             let id = t.id.clone();
@@ -2689,7 +2750,7 @@ impl Core {
     }
 
     pub fn open_side_chat(&self, source: &str) -> Option<String> {
-        let (source_title, (provider, model, effort)) = {
+        let (source_title, (provider, model, effort, auto)) = {
             let st = self.lock();
             let t = st.thread(source)?;
             if t.worktree_pending || t.project.is_empty() {
@@ -2699,14 +2760,15 @@ impl Core {
                 return Some(side.id.clone());
             }
             let project_model = st.model_override(&t.project).filter(|(provider, ..)| !(t.walled && *provider == Provider::Agy));
-            (t.title.clone(), project_model.cloned().unwrap_or_else(|| side_chat_defaults(&st.settings, t.walled)))
+            let (provider, model, effort) = project_model.cloned().unwrap_or_else(|| side_chat_defaults(&st.settings, t.walled));
+            let (provider, model, auto) = resolve_auto(&st, provider, &model, t.walled);
+            (t.title.clone(), (provider, model, effort, auto))
         };
         self.branch(source, None, |st| st.side_chat(source).map(|t| t.id.clone()), |t| {
             let carried = t.inherited.clone().unwrap_or_default();
             t.side_of = Some(source.to_string());
             t.scout = false;
-            t.provider = provider;
-            t.model = model;
+            (t.provider, t.model, t.auto) = (provider, model, auto);
             t.effort = Some(effort);
             t.handoff = Some(wrap_handoff(provider, &carried));
             t.title = format!("Side chat: {source_title}");
@@ -3379,6 +3441,8 @@ fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model:
     let id = uuid::Uuid::new_v4().to_string();
     let name = pick_name(st, project);
     let walled = parent.and_then(|p| st.thread(p)).is_some_and(|p| p.walled);
+    let (provider, model, chose_auto) = resolve_auto(st, provider, model, walled);
+    let auto = chose_auto || parent.and_then(|p| st.thread(p)).is_some_and(|p| p.auto);
     st.threads.push(Thread {
         id,
         name,
@@ -3386,8 +3450,9 @@ fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model:
         parent: parent.map(str::to_string),
         title: "New thread".into(),
         provider,
-        model: model.to_string(),
+        model,
         effort: None,
+        auto,
         cwd: None,
         worktree_pending: false,
         worktree_base: None,
@@ -3434,6 +3499,90 @@ fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model:
         touched: Some(std::time::Instant::now()),
     });
     st.threads.last_mut().expect("just pushed")
+}
+
+/// Auto leaves a provider once a usage window has this little left.
+const AUTO_LOW: f64 = 5.0;
+
+/// The provider's everyday model: hard and small work is dispatched to others.
+fn auto_model(st: &State, provider: Provider) -> String {
+    let listed = provider::Listed { codex_live: &Default::default(), codex: &st.codex_models, agy: &st.agy_models };
+    let prefs = st.settings.prefs(provider);
+    match provider {
+        Provider::Codex if !prefs.model.is_empty() => prefs.model.clone(),
+        Provider::Codex => st.codex_models.first().map_or_else(|| "default".into(), |(id, _)| id.clone()),
+        _ => provider::fallback_model(provider, true, crate::mcp::DEFAULT_TIER, &st.settings, listed).0,
+    }
+}
+
+/// The window that leaves the provider nearly or fully used: what is left and when it resets.
+fn running_out(st: &State, provider: Provider) -> Option<(f64, Option<i64>)> {
+    let low = crate::ui::plan_limits(st, provider).into_iter().take(2).filter_map(|(_, left, reset)| left.map(|n| (n, reset))).filter(|(n, _)| *n <= AUTO_LOW);
+    low.min_by(|a, b| a.0.total_cmp(&b.0)).or_else(|| st.spent(provider, unix_now()).then_some((0.0, None)))
+}
+
+/// The first provider Auto may use that has room, else the first it may use at all.
+fn auto_start(st: &State, allows: impl Fn(Provider) -> bool) -> Option<(Provider, String)> {
+    let may: Vec<Provider> = st.settings.auto_providers().into_iter().filter(|&p| allows(p)).collect();
+    let provider = may.iter().copied().find(|&p| running_out(st, p).is_none()).or_else(|| may.first().copied())?;
+    Some((provider, auto_model(st, provider)))
+}
+
+/// A real provider and model for a new thread, and whether it was asked for as Auto.
+fn resolve_auto(st: &State, provider: Provider, model: &str, walled: bool) -> (Provider, String, bool) {
+    if model != AUTO {
+        return (provider, model.into(), false);
+    }
+    let (provider, model) = auto_start(st, |p| !walled || p != Provider::Agy).unwrap_or_else(|| (provider, auto_model(st, provider)));
+    (provider, model, true)
+}
+
+/// Where Auto takes a thread before its next message, and why. Only when the current provider is
+/// running out (or was switched off for Auto) and another one has room.
+struct AutoNext {
+    provider: Provider,
+    model: String,
+    why: String,
+    ask: bool,
+}
+
+fn auto_next(st: &State, t: &Thread) -> Option<AutoNext> {
+    if !t.auto || t.is_worker() {
+        return None;
+    }
+    let skipped = !st.settings.auto_providers().contains(&t.provider);
+    let out = running_out(st, t.provider);
+    if !skipped && out.is_none() {
+        return None;
+    }
+    let provider = st.settings.auto_providers().into_iter().find(|&p| p != t.provider && t.allows(p) && running_out(st, p).is_none())?;
+    let name = t.provider.short_label();
+    let why = match out {
+        _ if skipped => format!("Auto no longer uses {name}"),
+        Some((left, reset)) => {
+            let until = reset.filter(|&at| at > unix_now()).map(|at| format!(" until {}", reset_label(at))).unwrap_or_default();
+            if left <= 0.0 { format!("{name} is at its limit{until}") } else { format!("{name} has {left:.0}% left{until}") }
+        }
+        None => return None,
+    };
+    let ask = !skipped
+        && match st.settings.auto_move {
+            AutoMove::Early => false,
+            AutoMove::AtLimit if st.spent(t.provider, unix_now()) => false,
+            AutoMove::AtLimit => return None,
+            AutoMove::Ask => true,
+        };
+    Some(AutoNext { model: auto_model(st, provider), provider, why, ask })
+}
+
+/// Hand the conversation to another provider: it starts a new session with a summary.
+fn move_to(t: &mut Thread, provider: Provider, model: &str, effort: Option<&str>, resend: Option<&str>) {
+    let started = t.turn > 0 || !t.items.is_empty();
+    t.handoff = if started { Some(handoff(t, resend)) } else { t.inherited.as_deref().map(|carried| wrap_handoff(t.provider, carried)) };
+    t.reset_context();
+    t.context_window = 0;
+    (t.resume_at, t.resume_text) = (None, None);
+    (t.provider, t.model, t.effort, t.session) = (provider, model.into(), effort.map(str::to_string), None);
 }
 
 fn side_chat_defaults(settings: &Settings, walled: bool) -> (Provider, String, String) {
@@ -3519,6 +3668,12 @@ fn peer_targets(
         }
     }
     out
+}
+
+fn set_why(t: &mut Thread, why: String) {
+    if let Some(dispatch) = t.items.last_mut().and_then(|i| i.dispatch.as_mut()) {
+        dispatch.why = why;
+    }
 }
 
 #[cfg(test)]
@@ -6270,6 +6425,70 @@ pub(crate) mod tests {
         });
         let s = core.lock().thread(&id).unwrap().summary();
         assert_eq!((s.handoff, s.resume_text, s.touched_paths.len()), (None, None, 50));
+    }
+
+    #[test]
+    fn auto_marks_each_message_and_moves_before_a_limit() {
+        let dir = TestDir::new();
+        let (core, pinned) = thread(&dir);
+        core.update(|st| (st.settings.codex.enabled, st.settings.agy.enabled) = (true, false));
+        let project = core.lock().thread(&pinned).unwrap().project.clone();
+        let id = core.new_thread(&project, Provider::Codex, AUTO, None);
+        let everyday = {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.auto, t.provider), (true, Provider::Claude));
+            assert!(auto_next(&st, t).is_none() && auto_next(&st, st.thread(&pinned).unwrap()).is_none());
+            t.model.clone()
+        };
+        assert_ne!(everyday, AUTO);
+
+        core.update(|st| st.claude_limits = vec![("five_hour".into(), 97.0, Some(unix_now() + 3600))]);
+        let next = |setting| {
+            core.update(|st| st.settings.auto_move = setting);
+            let st = core.lock();
+            auto_next(&st, st.thread(&id).unwrap())
+        };
+        assert!(next(AutoMove::AtLimit).is_none());
+        assert!(next(AutoMove::Ask).unwrap().ask);
+        assert_eq!(core.auto_offer(&id).unwrap().0, Provider::Codex);
+        let early = next(AutoMove::Early).unwrap();
+        assert!(!early.ask && early.why.starts_with("Claude has 3% left until "), "{}", early.why);
+
+        core.update(|st| {
+            let t = st.thread_mut(&id).unwrap();
+            t.effort = Some("high".into());
+            t.items.push(Item::new(Kind::User, "earlier"));
+            let why = core.auto_apply(t, Some(early));
+            core.start_request(t, "add a test".into(), vec![]);
+            set_why(t, why);
+        });
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            let sent = t.items.last().unwrap().dispatch.as_ref().unwrap();
+            assert_eq!((t.auto, t.provider, sent.provider), (true, Provider::Codex, Provider::Codex));
+            assert!(t.session.is_none() && t.handoff.is_some() && t.effort.is_none());
+            assert!(sent.why.starts_with("Claude has 3% left"));
+        }
+
+        core.edit(&id, |t| t.status = Status::Idle);
+        core.update(|st| st.settings.auto_skip = vec![Provider::Claude, Provider::Codex]);
+        assert!(core.auto_offer(&id).is_none());
+        assert!(core.set_model(&id, Provider::Codex, "gpt-w", None));
+        assert!(!core.lock().thread(&id).unwrap().auto);
+        core.update(|st| st.settings.auto_skip = vec![Provider::Claude]);
+        assert!(core.set_model(&id, Provider::Codex, AUTO, None));
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!((t.auto, t.provider), (true, Provider::Codex));
+        drop(st);
+
+        core.update(|st| (st.settings.auto_skip, st.settings.model, st.claude_limits) = (vec![], AUTO.into(), vec![]));
+        let side = core.open_side_chat(&pinned).unwrap();
+        let st = core.lock();
+        let t = st.thread(&side).unwrap();
+        assert!(t.auto && t.model != AUTO);
     }
 
     #[test]

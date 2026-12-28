@@ -230,7 +230,14 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
         "tools/list" => {
             let st = core.lock();
             let t = st.thread(thread);
-            let mut tool = tool_definition(&st.settings, t.is_some_and(Thread::is_worker));
+            let auto = t.is_some_and(|t| t.auto);
+            let mut settings = st.settings.clone();
+            settings.task_routing |= auto;
+            let mut tool = tool_definition(&settings, t.is_some_and(Thread::is_worker));
+            // Auto's main agent runs a mid model, so hard work has to be able to go above it.
+            if auto && let Some(api) = tool["description"].as_str() {
+                tool["description"] = api.replace(TIER_CAP, "Tier large may run a stronger model than yours: give it the hard work.").into();
+            }
             let captain_api = t.and_then(|t| if is_chief(t) { Some(CHIEF_API) } else { is_home(t).then_some(HOME_API) });
             let journal_api = t.filter(|t| State::is_captain_lead(t)).map(|_| JOURNAL_API);
             for extra in captain_api.into_iter().chain(journal_api) {
@@ -600,6 +607,8 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
     }
 }
 
+const TIER_CAP: &str = "Workers never run above your own model (tier_capped on the Result\n   *  says when leo lowered one); one scout at a time may go one tier higher, as an advisor for review or research.";
+
 /// `worker` threads cannot delegate, so their text leaves out the API from `delegate` through `cancel`.
 pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
     let names: Vec<String> = [("claude", &settings.claude), ("codex", &settings.codex), ("agy", &settings.agy)]
@@ -694,9 +703,9 @@ pub(crate) fn codex_tier_model(core: &Core, tier: &str) -> String {
     tier_model(tier, live, &core.lock().codex_models)
 }
 
-fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, gated: bool) -> Result<(Provider, String, &'static str, Option<String>), String> {
+fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, gated: bool, auto: bool) -> Result<(Provider, String, &'static str, Option<String>), String> {
     let st = core.lock();
-    let mut enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && !(gated && p == Provider::Agy)).collect();
+    let mut enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && !(gated && p == Provider::Agy) && !(auto && st.settings.auto_skip.contains(&p))).collect();
     if enabled.is_empty() {
         return Err("delegation is disabled in settings".into());
     }
@@ -706,7 +715,7 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, gated: bool
     }
     let forced = match provider {
         Some(p) if enabled.contains(&p) => Some(p),
-        _ if !st.settings.task_routing => Some(enabled[0]),
+        _ if !st.settings.task_routing && !auto => Some(enabled[0]),
         _ => {
             let (preferred, _, _) = route(tier, None, "default")?;
             if enabled.contains(&preferred) { Some(preferred) } else { Some(enabled[0]) }
@@ -1131,7 +1140,7 @@ fn delegate(
     let mut worktree = None;
     let result: Result<_, HostError> = (|| loop {
         let mut keys = coordination.keys.lock().unwrap();
-        let (project, siblings, lead_provider, lead_model, lead_effort, fixed, busy_models) = {
+        let (project, siblings, lead_provider, lead_model, lead_effort, fixed, busy_models, auto) = {
             let st = core.lock();
             if stopped(&st) {
                 return Err(STOPPED.to_string().into());
@@ -1174,14 +1183,16 @@ fn delegate(
             // Isolated workers cannot collide with a shared-tree one, so only shared-tree siblings count.
             let siblings: Vec<(String, String)> =
                 st.children(parent).filter(|c| c.busy() && st.own_worktree(c).is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
-            let busy_models: Vec<_> = st.children(parent).filter(|c| st.settings.task_routing && c.busy()).map(|c| (c.provider, c.model.clone())).collect();
-            let fixed = !st.settings.task_routing;
+            let auto = p.auto;
+            let routing = st.settings.task_routing || auto;
+            let busy_models: Vec<_> = st.children(parent).filter(|c| routing && c.busy()).map(|c| (c.provider, c.model.clone())).collect();
+            let fixed = !routing;
             if fixed && !st.settings.prefs(p.provider).enabled {
                 return Err(format!("{} is disabled in settings", p.provider.name()).into());
             }
-            (p.project.clone(), siblings, p.provider, p.model.clone(), p.effort.clone(), fixed, busy_models)
+            (p.project.clone(), siblings, p.provider, p.model.clone(), p.effort.clone(), fixed, busy_models, auto)
         };
-        let lead = if fixed { None } else { model_rank(core, lead_provider, &lead_model) };
+        let lead = if fixed || auto { None } else { model_rank(core, lead_provider, &lead_model) };
         // Check while dispatch is serialized, including after any asynchronous worktree preparation.
         let advising = lead.is_some_and(|lead| busy_models.iter().any(|(p, m)| model_rank(core, *p, m).is_some_and(|rank| rank > lead)));
         let advisor = scout && !advising;
@@ -1191,7 +1202,7 @@ fn delegate(
         let (prov, model, effort, redirect) = if fixed {
             (lead_provider, lead_model.clone(), "", None)
         } else {
-            worker_route(core, tier, provider, gated)?
+            worker_route(core, tier, provider, gated, auto)?
         };
         // A profile's model and effort apply only on the provider it was written for.
         let routed_profile = profile.filter(|p| !fixed && profile_provider(p).is_none_or(|w| w == prov));
@@ -1212,7 +1223,7 @@ fn delegate(
             if prov == lead_provider {
                 (lead_provider, lead_model, effort)
             } else {
-                let (own, model, effort, _) = worker_route(core, tier, Some(lead_provider), gated)?;
+                let (own, model, effort, _) = worker_route(core, tier, Some(lead_provider), gated, auto)?;
                 if own != lead_provider {
                     return Err(format!("No {} worker model could be verified within the lead's model limit", prov.name()).into());
                 }
@@ -2144,6 +2155,12 @@ mod tests {
     use crate::core::tests::TestDir;
 
     #[test]
+    fn the_cap_auto_lifts_is_in_the_tool_text() {
+        let tool = tool_definition(&Settings { task_routing: true, ..Default::default() }, false);
+        assert!(tool["description"].as_str().unwrap().contains(TIER_CAP));
+    }
+
+    #[test]
     fn a_fix_cannot_write_memory_or_see_this_mac() {
         let dir = TestDir::new();
         let (core, id) = crate::core::tests::thread(&dir);
@@ -2641,7 +2658,7 @@ mod tests {
         c.update(|st| st.settings.task_routing = true);
         let later = crate::core::unix_now() + 3600;
         let full = |resets_at| Some(Limits { used_percent: 100.0, window_mins: Some(300), resets_at: Some(resets_at) });
-        let routed = |tier: &str, asked| worker_route(&c, tier, asked, false).map(|(p, _, _, note)| (p, note)).unwrap();
+        let routed = |tier: &str, asked| worker_route(&c, tier, asked, false, false).map(|(p, _, _, note)| (p, note)).unwrap();
         c.update(|st| st.codex_limits = full(later));
         assert_eq!(routed("small", None), (Claude, None));
         assert_eq!(routed("small", Some(Codex)), (Claude, Some("codex is at its usage limit. Routed this worker to claude.".into())));
@@ -3191,10 +3208,10 @@ mod tests {
             let description = list["result"]["tools"][0]["description"].as_str().unwrap().to_ascii_lowercase();
             assert!(description.contains(enabled.name()) && !description.contains(disabled.name()));
             for tier in ["small", "medium", "large"] {
-                let (provider, model, effort, notice) = worker_route(&c, tier, None, false).unwrap();
+                let (provider, model, effort, notice) = worker_route(&c, tier, None, false, false).unwrap();
                 assert_eq!((provider, model.as_str(), effort), route(tier, Some(enabled), "default").unwrap());
                 assert!(notice.is_none());
-                let (provider, model, effort, notice) = worker_route(&c, tier, Some(disabled), false).unwrap();
+                let (provider, model, effort, notice) = worker_route(&c, tier, Some(disabled), false, false).unwrap();
                 assert_eq!((provider, model.as_str(), effort), route(tier, Some(enabled), "default").unwrap());
                 assert_eq!(notice.unwrap(), format!("{} is disabled. Routed this worker to {}.", disabled.name(), enabled.name()));
             }
@@ -3213,7 +3230,7 @@ mod tests {
         for (tier, model, effort) in
             [("small", "cached-terra", "high"), ("medium", "cached-sol", "medium"), ("large", "cached-astra", "high")]
         {
-            let (provider, picked, actual_effort, _) = worker_route(&c, tier, Some(Provider::Codex), false).unwrap();
+            let (provider, picked, actual_effort, _) = worker_route(&c, tier, Some(Provider::Codex), false, false).unwrap();
             assert_eq!((provider, picked.as_str(), actual_effort), (Provider::Codex, model, effort));
         }
         assert!(c.codex.lock().unwrap().is_none());
