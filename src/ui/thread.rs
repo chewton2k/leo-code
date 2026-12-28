@@ -35,6 +35,41 @@ const HIGHLIGHT_CAP: usize = 20_000;
 const QUOTE_LINES: usize = 12;
 const PROMPT_SLACK: f32 = 24.0;
 
+pub(super) fn transcript_area(
+    ui: &mut Ui,
+    salt: impl egui::AsIdSalt,
+    draw: impl FnOnce(&mut Ui),
+) -> (egui::scroll_area::ScrollAreaOutput<()>, bool) {
+    use egui::emath::GuiRounding as _;
+    let size_id = ui.make_persistent_id(("transcript-size", &salt));
+    let height = ui.data(|d| d.get_temp::<f32>(size_id));
+    let bounds = ui.available_rect_before_wrap();
+    let wheel = ui.input(|i| i.smooth_scroll_delta().y);
+    let area = egui::ScrollArea::vertical().id_salt(salt).min_scrolled_height(0.0).auto_shrink(false).stick_to_bottom(true);
+    let scroll = area.show_viewport(ui, |ui, view| {
+        let rect = ui.available_rect_before_wrap();
+        // egui applies the wheel after layout. Draw at that offset now without changing the measured height.
+        let mut shift = egui::Vec2::ZERO;
+        if wheel != 0.0 && ui.is_enabled() && ui.rect_contains_pointer(bounds) && ui.ctx().dragged_id().is_none()
+            && let Some(height) = height
+        {
+            let offset = (view.top() - wheel).clamp(0.0, (height - view.height()).max(0.0));
+            shift.y = (bounds.top() - offset).round_to_pixels(ui.pixels_per_point()) - rect.top();
+        }
+        let mut content = ui.new_child(egui::UiBuilder::new().max_rect(rect.translate(shift)));
+        draw(&mut content);
+        ui.advance_cursor_after_rect(content.min_rect().translate(-shift));
+    });
+    // Stick-to-bottom and clamping move the offset after this frame was drawn at the old one; when the content
+    // changed size, draw once more, or a shrink leaves the view blank until the next input.
+    let resized = height != Some(scroll.content_size.y);
+    if resized {
+        ui.data_mut(|d| d.insert_temp(size_id, scroll.content_size.y));
+        ui.ctx().request_repaint();
+    }
+    (scroll, resized)
+}
+
 fn jump_to_latest_id(thread: Option<&str>) -> egui::Id {
     egui::Id::new(("jump-to-latest", thread))
 }
@@ -254,23 +289,22 @@ impl App {
         let thread_id = thread.map(|t| t.id.as_str());
         let jump_id = jump_to_latest_id(thread_id);
         let jump = ui.data(|d| d.get_temp::<bool>(jump_id)).unwrap_or(false);
-        let area = egui::ScrollArea::vertical().id_salt(("transcript", thread_id)).min_scrolled_height(0.0).auto_shrink(false).stick_to_bottom(true);
-        let scroll = area.show(ui, |ui| {
-                column_beside(ui, covered, |ui| {
-                    ui.add_space(24.0);
-                    match thread {
-                        Some(t) if !t.loaded => loading_line(ui),
-                        Some(t) if !t.items.is_empty() || t.busy() => self.transcript(ui, t),
-                        _ => self.empty_state(ui),
-                    }
-                    ui.add_space(16.0);
-                    if jump {
-                        // Scroll to the real end of this frame's layout; rows measured on the way grow it, so the
-                        // flag stays until the bottom holds (checked below).
-                        ui.scroll_to_cursor_animation(Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
-                    }
-                });
+        let (scroll, resized) = transcript_area(ui, ("transcript", thread_id), |ui| {
+            column_beside(ui, covered, |ui| {
+                ui.add_space(24.0);
+                match thread {
+                    Some(t) if !t.loaded => loading_line(ui),
+                    Some(t) if !t.items.is_empty() || t.busy() => self.transcript(ui, t),
+                    _ => self.empty_state(ui),
+                }
+                ui.add_space(16.0);
+                if jump {
+                    // Scroll to the real end of this frame's layout; rows measured on the way grow it, so the
+                    // flag stays until the bottom holds (checked below).
+                    ui.scroll_to_cursor_animation(Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
+                }
             });
+        });
         self.prompt_step = None;
         // Set directly: egui drops a queued scroll when the wheel moves in the same frame.
         if let Some(t) = thread
@@ -301,14 +335,6 @@ impl App {
             } else {
                 ui.ctx().request_repaint();
             }
-        }
-        // Stick-to-bottom and clamping move the offset after this frame was drawn at the old one; when the content
-        // changed size, draw once more, or a shrink leaves the view blank until the next input.
-        let size_id = ui.make_persistent_id(("transcript-size", thread_id));
-        let resized = ui.data(|d| d.get_temp::<f32>(size_id)) != Some(scroll.content_size.y);
-        if resized {
-            ui.data_mut(|d| d.insert_temp(size_id, scroll.content_size.y));
-            ui.ctx().request_repaint();
         }
         // The first frame of a thread is drawn again until its end holds still, so it is never seen on its way there.
         if thread.is_some_and(|t| t.loaded) && ui.data(|d| d.get_temp(egui::Id::new(SETTLING)).unwrap_or(false)) {
@@ -2989,8 +3015,22 @@ mod tests {
         for _ in 0..30 {
             frame(&mut app, vec![]);
         }
+        let wheel = |y| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, y),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(380.0, 570.0))]).unwrap();
+        assert_eq!(frame(&mut app, vec![wheel(6.0)]), Some(start));
         frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(380.0, 250.0))]);
-        frame(&mut app, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 10.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE }]);
+        assert_eq!(frame(&mut app, vec![wheel(-4.0)]), Some(start));
+        let moved = frame(&mut app, vec![wheel(6.0)]).unwrap();
+        assert!((moved - start - 6.0).abs() <= 0.5, "input frame moved {} points", moved - start);
+        let reversed = frame(&mut app, vec![wheel(-3.0)]).unwrap();
+        assert!((reversed - start - 3.0).abs() <= 0.5);
+        assert_eq!(frame(&mut app, vec![]), Some(reversed));
+        frame(&mut app, vec![wheel(7.0)]);
         let mut before = None;
         for _ in 0..30 {
             before = frame(&mut app, vec![]);
