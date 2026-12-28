@@ -6993,7 +6993,7 @@ async function poll() {
   const at = view;
   try {
     art ||= await api("/art.json");
-    if (!envsData || (["home", "agents", "settings"].includes(at.name) || (at.name === "setting" && (at.arg === "environments" || at.arg.startsWith("mac:")))) && Date.now() - envsLastPoll > (linkedMacCount() ? 4000 : 10000)) {
+    if (!envsData || (isRemoteMac(activeMac()) || ["home", "agents", "settings"].includes(at.name) || (at.name === "setting" && (at.arg === "environments" || at.arg.startsWith("mac:")))) && Date.now() - envsLastPoll > (linkedMacCount() ? 4000 : 10000)) {
       fetchEnvsAndListings(at.name === "setting" && at.arg === "environments" && !envsData).then(() => {
         if (mine !== round) return;
         if (view.name === "home" && viewCache.get("home")) showHome(viewCache.get("home"));

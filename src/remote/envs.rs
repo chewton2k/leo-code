@@ -1018,17 +1018,16 @@ impl Remote {
                 let mut dirty = false;
                 let mut next = envs.list.clone();
                 for (id, latency_ms, res) in results {
+                    let Some(m) = next.iter_mut().find(|m| m.id == id) else { continue };
                     match res {
                         Ok((name, level, version)) => {
                             envs.statuses.insert(id.clone(), MacState::Online);
-                            envs.caches.entry(id.clone()).or_default().latency_ms = Some(latency_ms);
-                            if let Some(m) = next.iter_mut().find(|m| m.id == id) {
-                                dirty |= m.name != name || m.level != level || m.version != version;
-                                m.name = name;
-                                m.level = level;
-                                m.version = version;
-                                m.seen = now;
-                            }
+                            envs.caches.entry(id).or_default().latency_ms = Some(latency_ms);
+                            dirty |= m.name != name || m.level != level || m.version != version;
+                            m.name = name;
+                            m.level = level;
+                            m.version = version;
+                            m.seen = now;
                         }
                         Err((state, revoked)) => {
                             envs.statuses.insert(id.clone(), state);
