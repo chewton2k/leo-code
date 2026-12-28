@@ -575,6 +575,39 @@ impl App {
             choice(ui, &mut next.overload_backup, &[(false, "Wait and try again"), (true, "Use a backup model")]);
             ui.add_space(12.0);
         });
+        section(ui, "Auto may use", |ui| {
+            let mut rank = 0;
+            let mut providers = next.normalized_order();
+            providers.retain(|&p| next.prefs(p).enabled);
+            for (position, provider) in providers.into_iter().enumerate() {
+                let mut on = !next.auto_skip.contains(&provider);
+                let note = if on {
+                    rank += 1;
+                    ["First choice", "Second choice", "Third choice"][(rank - 1).min(2)]
+                } else {
+                    "Auto never picks it"
+                };
+                if position > 0 {
+                    let r = ui.cursor();
+                    ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+                }
+                ui.add_space(10.0);
+                if switch_row(ui, provider.label(), note, &mut on).clicked() {
+                    next.auto_skip.retain(|&p| p != provider);
+                    if !on {
+                        next.auto_skip.push(provider);
+                    }
+                }
+                ui.add_space(10.0);
+            }
+            let r = ui.cursor();
+            ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+            ui.add_space(12.0);
+            label_with_note(ui, "Change provider", "Auto only moves between your messages.");
+            ui.add_space(8.0);
+            choice(ui, &mut next.auto_move, &[(AutoMove::Early, "Just before a limit"), (AutoMove::AtLimit, "Only once it's hit"), (AutoMove::Ask, "Ask me first")]);
+            ui.add_space(12.0);
+        });
         let info = providers.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let needs_refresh = info.as_ref().is_some_and(|info| {
             info[0].path != saved.claude.path || info[1].path != saved.codex.path || info[2].path != saved.agy.path
@@ -1110,7 +1143,9 @@ impl App {
             if !global.0.efforts().contains(&global.2.as_str()) {
                 global.2 = "high".into();
             }
-            let describe = |choice: &(Provider, String, String)| format!("{} · {}", model_label(&st, &choice.1), effort_label(&choice.2));
+            let describe = |choice: &(Provider, String, String)| {
+                if choice.1 == AUTO { "Auto".to_string() } else { format!("{} · {}", model_label(&st, &choice.1), effort_label(&choice.2)) }
+            };
             let over = st.model_override(&project.id).cloned();
             let models = (describe(&global), project.overrides.model.as_ref().filter(|_| over.is_none()).map(|m| m.0));
             (st.settings.clone(), global, over, models)

@@ -609,7 +609,7 @@ pub(super) type Choice = (Provider, String, String);
 
 pub(super) fn shown_choice(t: &Thread) -> Choice {
     let effort = t.effort.clone().filter(|e| t.provider.efforts().contains(&e.as_str())).unwrap_or_else(|| "high".into());
-    (t.provider, t.model.clone(), effort)
+    (t.provider, if t.auto { AUTO.into() } else { t.model.clone() }, effort)
 }
 
 fn dashed_outline(ui: &Ui, rect: egui::Rect) {
@@ -1467,7 +1467,7 @@ impl App {
 
     pub(super) fn apply_choice(&self, t: &Thread, choice: &Choice) -> bool {
         let shown = shown_choice(t);
-        if *choice == shown {
+        if *choice == shown || (choice.1 == AUTO && shown.1 == AUTO) {
             return true;
         }
         // An untouched effort stays the provider's default rather than becoming the "high" shown for it.

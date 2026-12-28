@@ -160,6 +160,7 @@ const PATHS = {
   chevron: ["M9 5l7 7-7 7"],
   chevronDown: ["M6 9l6 6 6-6"],
   check: ["M5 12.5l4.5 4.5L19 7.5"],
+  shuffle: ["M3 7h12M12 4l3 3-3 3M21 17H9M12 14l-3 3 3 3"],
   star: ["M12 2.8l2.8 5.7 6.3.9-4.55 4.4 1.07 6.26L12 17.1l-5.62 2.96 1.07-6.26L2.9 9.4l6.3-.9z"],
   wrench: ["M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"],
   warning: ["M12 9v4", "M12 17h.01", "M10.3 3.9L1.8 18.2A2 2 0 0 0 3.5 21h17a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0z"],
@@ -1225,7 +1226,7 @@ function currentChoice() {
   if (activeThread) {
     return {
       provider: activeThread.engine,
-      model: activeThread.model,
+      model: activeThread.auto ? "auto" : activeThread.model,
       effort: activeThread.effort || "",
       modelLabel: activeThread.modelLabel,
       effortLabel: activeThread.effortLabel,
@@ -1235,6 +1236,7 @@ function currentChoice() {
 }
 
 function labelForModel(providerId, modelId, fallback) {
+  if (modelId === "auto") return "Auto";
   if (fallback) return fallback;
   const prov = providerInfo(providerId);
   const found = prov?.models.find((m) => m.id === modelId);
@@ -1311,7 +1313,7 @@ function updateComposerControls(animateLayout) {
   const choice = currentChoice();
   const prov = providerInfo(choice.provider);
   const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
-  const effortText = labelForEffort(choice.provider, choice.effort, choice.effortLabel);
+  const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel);
   const chipLabel = `Model: ${prov?.short || choice.provider} ${modelText} ${effortText}`.trim();
   const chipSig = `${choice.provider}|${modelText}|${effortText}|${Boolean(current && busy)}|${pickerOpen}`;
   if (modelChip.dataset.sig !== chipSig) {
@@ -1958,11 +1960,24 @@ function renderPicker() {
     tab.append(logo(prov.id));
     railButtons.push(tab);
   }
+  const autoTab = button("", "rail-btn", () => {
+    pickerTab = "auto";
+    pickerQuery = "";
+    pickerSearch.value = "";
+    renderPicker();
+  });
+  autoTab.setAttribute("role", "tab");
+  autoTab.setAttribute("aria-label", "Auto");
+  autoTab.setAttribute("aria-selected", String(!searching && pickerTab === "auto"));
+  autoTab.append(icon("shuffle", ""));
+  railButtons.splice(1, 0, autoTab);
   pickerRail.replaceChildren(...railButtons);
 
   pickerHeading.replaceChildren();
   if (searching) {
     pickerHeading.append(el("span", "", "Results"));
+  } else if (pickerTab === "auto") {
+    pickerHeading.append(el("span", "", "Auto"));
   } else if (pickerTab === "favorites") {
     pickerHeading.append(icon("star", ""), el("span", "", "Favorites"));
   } else {
@@ -2018,8 +2033,22 @@ function renderPicker() {
     );
   }
 
+  if (pickerTab === "auto" && !searching && providers.length) {
+    const auto = providerInfo(catalog.defaultProvider) || providers[0];
+    const selected = choice.model === "auto";
+    const wrap = el("div", selected ? "picker-model-row is-selected" : "picker-model-row");
+    const pick = button("", "picker-model-pick", () => applyModelChoice(auto.id, "auto", ""));
+    pick.setAttribute("aria-pressed", String(selected));
+    const name = el("span", "picker-model-name", "Auto");
+    name.append(el("small", "", "Leo picks the model for each job"));
+    pick.append(name);
+    if (selected) pick.append(icon("check", "picker-check"));
+    wrap.append(pick);
+    pickerModels.replaceChildren(wrap);
+  }
+
   const activeProv = providerInfo(choice.provider) || providers.find((p) => p.id === pickerTab) || providers[0];
-  if (!activeProv || !activeProv.efforts?.length) {
+  if (choice.model === "auto" || pickerTab === "auto" || !activeProv || !activeProv.efforts?.length) {
     pickerOptions.hidden = true;
     pickerEffort.replaceChildren();
     return;
@@ -4969,7 +4998,15 @@ function userBubble(item) {
     chips.append(...files.map((name) => el("span", "sent-file", name)));
     bubble.append(chips);
   }
-  return bubble;
+  if (!item.dispatch) return bubble;
+  const { provider, model, why } = item.dispatch;
+  const name = model === "default" ? providerInfo(provider)?.short || provider : labelForModel(provider, model);
+  const line = el("div", "dispatch");
+  line.append(icon("shuffle", ""), el("span", "", "Dispatching to " + name));
+  if (why) line.append(el("span", "dispatch-why", why));
+  const turn = el("div", "user-turn");
+  turn.append(bubble, line);
+  return turn;
 }
 
 function pendingBubble(entry) {

@@ -2832,6 +2832,8 @@ impl App {
             let st = self.core.lock();
             if let Some(t) = self.thread.as_ref().and_then(|id| st.thread(id)).filter(|t| t.provider == provider) {
                 (t.model.clone(), t.effort.clone())
+            } else if st.settings.model == AUTO {
+                ("default".into(), None)
             } else {
                 (st.settings.model.clone(), Some(st.settings.effort.clone()))
             }

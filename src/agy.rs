@@ -965,6 +965,7 @@ read line
             provider: Provider::Agy,
             model: "gemini-helium".into(),
             effort: Some("high".into()),
+            auto: false,
             cwd: None,
             worktree_pending: false,
             worktree_base: None,

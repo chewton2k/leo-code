@@ -296,7 +296,7 @@ impl Core {
         });
         if !queued {
             self.update(|st| unqueue_prompt(st, &Schedule { target: Some(thread.clone()), ..s.clone() }));
-            if self.lock().thread(&thread).is_some_and(|t| t.provider == s.provider && (t.model != s.model || t.effort != s.effort)) {
+            if self.lock().thread(&thread).is_some_and(|t| t.provider == s.provider && !(t.auto && s.model == AUTO) && (t.model != s.model || t.effort != s.effort)) {
                 self.set_model(&thread, s.provider, &s.model, s.effort.as_deref());
             }
         }

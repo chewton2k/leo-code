@@ -1004,6 +1004,10 @@ impl App {
                         self.sync_draft();
                         self.recall(&item.text);
                     }
+                    if let Some(sent) = &item.dispatch {
+                        let waiting = t.busy() && t.items.last().is_some_and(|last| last.id == item.id);
+                        self.dispatch_line(ui, sent.provider, &sent.model, &sent.why, waiting);
+                    }
                 }
                 Kind::Assistant => {
                     let width = ui.available_width();
@@ -1121,6 +1125,24 @@ impl App {
                 Kind::Notice if item.detail == crate::core::OVERLOAD_NOTE || item.detail == crate::core::BACKUP_NOTE => {
                     self.overload_notice(ui, t, item, old);
                 }
+                Kind::Notice if item.detail == crate::core::ASK_MOVE_NOTE => {
+                    let ink = arrive(ui, item, p().muted, old);
+                    ui.horizontal_top(|ui| {
+                        ui.label(ico(icon::SHUFFLE).color(p().warn));
+                        ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
+                    });
+                    let latest = t.items.iter().rev().find(|i| i.detail == item.detail).is_some_and(|i| i.id == item.id);
+                    if latest && !t.busy() && let Some((provider, model)) = self.core.auto_offer(&t.id) {
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            let switch = ui.button(format!("Switch to {}", provider.short_label()));
+                            self.hot.insert("auto-switch", switch.rect);
+                            if switch.clicked() {
+                                self.core.switch_provider(&t.id, provider, &model, None);
+                            }
+                        });
+                    }
+                }
                 Kind::Notice if !self.in_side_chat && t.items.last().is_some_and(|last| last.id == item.id) && super::composer::shown_failure(ui, t).is_some() => {}
                 Kind::Notice => {
                     let ink = arrive(ui, item, p().muted, old);
@@ -1131,7 +1153,13 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
                     });
                 }
-                Kind::Child { thread } => self.child_card(ui, item, thread),
+                Kind::Child { thread } => {
+                    let sent = t.auto.then(|| self.core.lock().thread(thread).map(|c| (c.provider, c.model.clone(), c.status == Status::Running))).flatten();
+                    if let Some((provider, model, running)) = sent {
+                        self.dispatch_line(ui, provider, &model, "", running);
+                    }
+                    self.child_card(ui, item, thread)
+                }
                 Kind::Review { by, state } => self.review_card(ui, item, *by, *state),
             }
             let used = ui.min_rect();
@@ -1476,6 +1504,19 @@ impl App {
                 }
             });
         }
+    }
+
+    fn dispatch_line(&self, ui: &mut Ui, provider: Provider, model: &str, why: &str, live: bool) {
+        let name = if model == "default" { provider.short_label().to_string() } else { model_label(&self.core.lock(), model) };
+        let (mark, fade) = if live { (p().agent, breathe(ui.ctx())) } else { (p().muted, 1.0) };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add(egui::Label::new(ico(icon::SHUFFLE).size(13.0).color(mark.gamma_multiply(fade))).selectable(false));
+            ui.add(egui::Label::new(RichText::new(format!("Dispatching to {name}")).size(12.5).color(p().muted.gamma_multiply(fade))).selectable(false));
+            if !why.is_empty() {
+                ui.add(egui::Label::new(RichText::new(why).size(12.5).color(p().faint)));
+            }
+        });
     }
 
     fn overload_notice(&mut self, ui: &mut Ui, t: &Thread, item: &Item, old: bool) {

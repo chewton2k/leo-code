@@ -1445,6 +1445,36 @@ input:focus,
   gap: 8px;
 }
 
+.user-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dispatch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.dispatch svg {
+  width: 14px;
+  height: 14px;
+}
+
+.dispatch-why {
+  color: var(--faint);
+}
+
+.picker-model-name small {
+  display: block;
+  font-size: 12px;
+  color: var(--faint);
+}
+
 .sent-files:not(:first-child) {
   margin-top: 10px;
 }

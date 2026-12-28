@@ -12,6 +12,7 @@ type Model = (Provider, String, String);
 #[derive(Clone, Default)]
 struct View {
     favorites: bool,
+    auto: bool,
     tab: Option<Provider>,
     query: String,
     focus: bool,
@@ -69,17 +70,17 @@ impl App {
             let st = self.core.lock();
             (model_label(&st, &self.model), st.settings.codex.enabled, st.settings.agy.enabled)
         };
-        let button = Button::new((
-            provider_logo(self.provider, 14.0),
-            RichText::new(&label).color(p().text).atom_shrink(true),
-            RichText::new(effort_label(&self.effort)).color(p().muted),
-            ico(icon::CARET_DOWN).color(p().muted),
-        ))
-        .truncate();
-        let chip = ui.add(button);
+        let name = RichText::new(&label).color(p().text).atom_shrink(true);
+        let caret = ico(icon::CARET_DOWN).color(p().muted);
+        let button = if self.model == AUTO {
+            Button::new((ico(icon::SHUFFLE).color(p().muted), name, caret))
+        } else {
+            Button::new((provider_logo(self.provider, 14.0), name, RichText::new(effort_label(&self.effort)).color(p().muted), caret))
+        };
+        let chip = ui.add(button.truncate());
         self.hot.insert("model-chip", chip.rect);
         if chip.clicked() {
-            let view = View { tab: Some(self.provider), focus: true, ..Default::default() };
+            let view = View { auto: self.model == AUTO, tab: Some(self.provider), focus: true, ..Default::default() };
             ui.data_mut(|d| d.insert_temp(chip.id, view));
             if codex_enabled {
                 crate::codex::load_models(&self.core);
@@ -118,16 +119,19 @@ impl App {
                 self.picker_rail(ui, &settings, &mut view);
             });
             ui.separator();
-            let list = WIDTH - RAIL - EFFORTS - 40.0;
+            let efforts = !view.auto && self.model != AUTO;
+            let list = WIDTH - RAIL - if efforts { EFFORTS + 40.0 } else { 24.0 };
             ui.vertical(|ui| {
                 ui.set_width(list);
                 self.picker_list(ui, &models, &settings, &mut view);
             });
-            ui.separator();
-            ui.vertical(|ui| {
-                ui.set_width(EFFORTS);
-                self.picker_efforts(ui, &settings);
-            });
+            if efforts {
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.set_width(EFFORTS);
+                    self.picker_efforts(ui, &settings);
+                });
+            }
         });
         if approvals {
             ui.separator();
@@ -156,17 +160,27 @@ impl App {
 
     fn picker_rail(&mut self, ui: &mut Ui, settings: &crate::state::Settings, view: &mut View) {
         let searching = !view.query.trim().is_empty();
-        let star = row_of(ui, RAIL, "Favorites", view.favorites && !searching, 0.0, |ui| {
+        let star = row_of(ui, RAIL, "Favorites", view.favorites && !view.auto && !searching, 0.0, |ui| {
             ui.add(Label::new(ico(icon::STAR).color(p().muted)).selectable(false));
         });
         self.hot.insert("picker-favorites", star.rect);
         if star.on_hover_text("Favorites").clicked() {
-            (view.favorites, view.focus) = (true, true);
+            (view.favorites, view.auto, view.focus) = (true, false, true);
             view.query.clear();
         }
         ui.separator();
+        if !settings.auto_providers().is_empty() {
+            let auto = row_of(ui, RAIL, "Auto", view.auto && !searching, 0.0, |ui| {
+                ui.add(Label::new(ico(icon::SHUFFLE).color(p().muted)).selectable(false));
+            });
+            self.hot.insert("picker-auto", auto.rect);
+            if auto.on_hover_text("Auto").clicked() {
+                (view.favorites, view.auto, view.focus) = (false, true, true);
+                view.query.clear();
+            }
+        }
         for provider in Provider::ALL.into_iter().filter(|&provider| settings.prefs(provider).enabled) {
-            let selected = !view.favorites && !searching && view.tab == Some(provider);
+            let selected = !view.favorites && !view.auto && !searching && view.tab == Some(provider);
             let tab = row_of(ui, RAIL, provider.short_label(), selected, 0.0, |ui| {
                 ui.add(provider_logo(provider, 18.0));
             });
@@ -177,7 +191,7 @@ impl App {
             };
             self.hot.insert(hot, tab.rect);
             if tab.on_hover_text(provider.short_label()).clicked() {
-                (view.favorites, view.focus) = (false, true);
+                (view.favorites, view.auto, view.focus) = (false, false, true);
                 view.tab = Some(provider);
                 view.query.clear();
             }
@@ -199,6 +213,10 @@ impl App {
         ui.add_space(4.0);
         if std::mem::take(&mut view.focus) {
             search.request_focus();
+        }
+        if view.auto && view.query.trim().is_empty() {
+            self.picker_auto(ui, settings);
+            return;
         }
         let shown = visible(models, view, &settings.favorite_models);
         let numbered = KEYS.iter().take(shown.len()).position(|&key| ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key)));
@@ -254,6 +272,34 @@ impl App {
                 }
             }
         });
+    }
+
+    fn picker_auto(&mut self, ui: &mut Ui, settings: &crate::state::Settings) {
+        let selected = self.model == AUTO;
+        let row = row_of(ui, 48.0, "Auto", selected, 4.0, |ui| {
+            ui.add(Label::new(ico(icon::SHUFFLE).color(p().muted)).selectable(false));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(8.0);
+                ui.add(text("Auto", p().text));
+                ui.add(Label::new(RichText::new("Leo picks the model for each job").size(12.0).color(p().faint)).selectable(false));
+            });
+            if selected {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(Label::new(ico(icon::CHECK).color(p().muted)).selectable(false));
+                });
+            }
+        });
+        self.hot.insert("picker-auto-row", row.rect);
+        if row.clicked() {
+            if let Some(&first) = settings.auto_providers().first() {
+                (self.provider, self.model) = (first, AUTO.into());
+                if !first.efforts().contains(&self.effort.as_str()) {
+                    self.effort = "high".into();
+                }
+            }
+            ui.close();
+        }
     }
 
     fn picker_efforts(&mut self, ui: &mut Ui, settings: &crate::state::Settings) {
