@@ -99,12 +99,12 @@ impl App {
     }
 
     fn picker_panel(&mut self, ui: &mut Ui, id: egui::Id, approvals: bool) {
-        let (mut models, mut settings, walled) = {
+        let (mut models, mut settings, walled, agy) = {
             let st = self.core.lock();
-            let walled = !self.show_settings && self.thread.as_ref().is_some_and(|id| st.thread(id).is_some_and(|t| t.walled));
-            (catalog(&st), st.settings.clone(), walled)
+            let thread = self.thread.as_ref().filter(|_| !self.show_settings).and_then(|id| st.thread(id));
+            (catalog(&st), st.settings.clone(), thread.is_some_and(|t| t.walled), thread.is_none_or(|t| t.allows(Provider::Agy)))
         };
-        if walled {
+        if !agy {
             models.retain(|(provider, ..)| *provider != Provider::Agy);
             settings.agy.enabled = false;
         }

@@ -40,13 +40,24 @@ impl Core {
             let mut fetching = self.plan_fetching.lock().unwrap_or_else(|e| e.into_inner());
             match failed {
                 Some(failed) => fetching.insert(provider, failed),
-                None => fetching.remove(&provider),
+                None => {
+                    *self.plan_updated.lock().unwrap_or_else(|e| e.into_inner()) = Some(unix_now());
+                    fetching.remove(&provider)
+                }
             };
         });
     }
 
     pub fn plan_fetching(&self, provider: Provider) -> Option<bool> {
         self.plan_fetching.lock().unwrap_or_else(|e| e.into_inner()).get(&provider).copied()
+    }
+
+    pub(crate) fn note_plan_updated(&self) {
+        *self.plan_updated.lock().unwrap_or_else(|e| e.into_inner()) = Some(unix_now());
+    }
+
+    pub fn plan_updated(&self) -> Option<i64> {
+        *self.plan_updated.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 

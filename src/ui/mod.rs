@@ -27,7 +27,9 @@ pub(crate) use history::past_matches;
 mod schedules;
 mod keys;
 mod import;
+mod issues;
 mod media;
+pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, resolve as media_resolve};
 mod palette;
 mod picker;
 mod preview;
@@ -162,6 +164,9 @@ pub struct App {
     /// The palette while it fades out.
     palette_leaving: Option<palette::Palette>,
     import: Option<import::Import>,
+    issues: Option<issues::Issues>,
+    /// Project -> the issue or pull request its next thread starts from.
+    picked: HashMap<String, crate::github::Picked>,
     cloning: Option<import::Cloning>,
     sidebar_hidden: bool,
     zoom: f32,
@@ -177,6 +182,7 @@ pub struct App {
     watch_sig: Option<(u64, usize, bool, bool)>,
     last_pending: usize,
     awake: Option<std::sync::mpsc::Sender<()>>,
+    reachable: Option<std::sync::mpsc::Sender<()>>,
     shown: Option<String>,
     git_project: Option<String>,
     git_thread: Option<String>,
@@ -225,6 +231,10 @@ pub struct App {
     shot_write: Option<Job<std::io::Result<()>>>,
     changes: Option<Result<crate::git::ChangeView, String>>,
     commit_msg: String,
+    /// (whose changes, for the pull request form, its job)
+    draft_job: Option<(egui::Id, bool, Job<changes::Drafted>)>,
+    draft_error: Option<(egui::Id, String)>,
+    pr_forms: HashMap<egui::Id, changes::PrForm>,
     git_note: Option<(egui::Id, Result<String, String>)>,
     terminal: Option<crate::terminal::Terminal>,
     parked_terminals: HashMap<String, crate::terminal::Terminal>,
@@ -406,6 +416,8 @@ impl App {
             palette: None,
             palette_leaving: None,
             import: None,
+            issues: None,
+            picked: HashMap::new(),
             cloning: None,
             sidebar_hidden: false,
             seen_turn,
@@ -420,6 +432,7 @@ impl App {
             watch_sig: None,
             last_pending: 0,
             awake: None,
+            reachable: None,
             shown: None,
             git_project: None,
             git_thread: None,
@@ -464,6 +477,9 @@ impl App {
             shot_write: None,
             changes: None,
             commit_msg: String::new(),
+            draft_job: None,
+            draft_error: None,
+            pr_forms: HashMap::new(),
             git_note: None,
             terminal: None,
             parked_terminals: HashMap::new(),
@@ -794,6 +810,8 @@ impl App {
             self.send_both(&project, second, &text, images);
             return;
         }
+        let picked = self.project.as_ref().filter(|_| self.thread.is_none()).and_then(|p| self.picked.remove(p));
+        let text = picked.as_ref().map_or_else(|| text.clone(), |p| format!("{}\n\n{text}", p.block));
         let id = match &self.thread {
             Some(t) => t.clone(),
             None => {
@@ -802,6 +820,10 @@ impl App {
                 self.core.edit(&t, |x| {
                     x.effort = Some(effort);
                     x.worktree_pending = self.worktree;
+                    if let Some(picked) = picked {
+                        x.title = picked.title;
+                        x.harness.from = self.worktree.then_some(picked.from);
+                    }
                 });
                 self.thread = Some(t.clone());
                 t
@@ -1416,6 +1438,7 @@ impl eframe::App for App {
         self.palette_ui(&ctx);
         self.poll_cloning();
         self.import_ui(&ctx);
+        self.issues_ui(&ctx);
         self.sidebar(ui);
         self.hold_view(&ctx);
         self.sync_draft();
@@ -1438,6 +1461,9 @@ impl eframe::App for App {
         }
         self.settings_modal(&ctx);
         self.removal_modal(&ctx);
+        for id in ["issues", "import-project", "schedule-form", sidebar::REMOVE] {
+            linger(&ctx, egui::Id::new(id));
+        }
         if let Some(text) = self.diag.take_copy() {
             ctx.copy_text(text);
             self.toast_as(Tone::Good, "Diagnostics copied");
@@ -1711,7 +1737,7 @@ impl App {
                     rev_mix = rev_mix.wrapping_add(t.rev.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (t.status as u64));
                 }
             }
-            (st.settings.notify, st.settings.keep_awake, self.first_frame, self.thread.as_deref()).hash(&mut h);
+            (st.settings.notify, st.settings.keep_awake, st.settings.remote, st.settings.stay_reachable, self.first_frame, self.thread.as_deref()).hash(&mut h);
             let sig = (h.finish() ^ rev_mix, busy_count, focused, visible);
             if all_seen && busy_count == self.seen_busy.len() && self.watch_sig == Some(sig) {
                 let notify_enabled = st.settings.notify;
@@ -1722,6 +1748,7 @@ impl App {
                     }
                     self.toast_usage(text);
                 }
+                self.show_settled_pulls();
                 for (thread, text) in self.core.take_steer_notices() {
                     if self.thread.as_deref() == Some(thread.as_str()) {
                         self.toast_as(Tone::Warn, text);
@@ -1798,6 +1825,7 @@ impl App {
             }
             self.toast_usage(text);
         }
+        self.show_settled_pulls();
         for (thread, text) in self.core.take_steer_notices() {
             if self.thread.as_deref() == Some(thread.as_str()) {
                 self.toast_as(Tone::Warn, text);
@@ -1805,20 +1833,16 @@ impl App {
         }
         let want_awake = keep_awake && !busy.is_empty();
         if want_awake && self.awake.is_none() {
-            // caffeinate exits by itself if leo dies (-w), so it can never outlive us.
-            let (stop, until_stopped) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                if let Ok(mut child) =
-                    std::process::Command::new("caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn()
-                {
-                    let _ = until_stopped.recv();
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            });
-            self.awake = Some(stop);
+            self.awake = Some(hold_caffeinate("-i"));
         } else if !want_awake {
             self.awake = None;
+        }
+        let want_reachable = wants_stay_reachable(settings.remote, settings.stay_reachable);
+        if want_reachable && self.reachable.is_none() {
+            // -s keeps the system awake only on AC power.
+            self.reachable = Some(hold_caffeinate("-s"));
+        } else if !want_reachable {
+            self.reachable = None;
         }
         self.seen_busy = busy;
         self.seen_stopping = stopping;
@@ -1827,6 +1851,25 @@ impl App {
         self.last_pending = pending;
         pending
     }
+}
+
+fn wants_stay_reachable(remote: bool, stay_reachable: bool) -> bool {
+    remote && stay_reachable
+}
+
+fn hold_caffeinate(flag: &'static str) -> std::sync::mpsc::Sender<()> {
+    // caffeinate exits by itself if leo dies (-w), so it can never outlive us.
+    let (stop, until_stopped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok(mut child) =
+            std::process::Command::new("caffeinate").args([flag, "-w", &std::process::id().to_string()]).spawn()
+        {
+            let _ = until_stopped.recv();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    });
+    stop
 }
 
 /// Unanswered approvals, for the Dock badge. Only busy threads can hold one: a finished turn expires them.
@@ -1974,6 +2017,19 @@ mod tests {
         let pending = time(&mut || { std::hint::black_box(pending_approvals(&app.core.lock())); });
         let watch = time(&mut || { app.watch_agents(true); });
         eprintln!("BENCH 500 threads x 200 items, median us: sidebar frame {sidebar}, pending scan {pending}, watch_agents {watch}");
+    }
+
+    #[test]
+    fn stay_reachable_defaults_on_and_requires_phone_access() {
+        assert!(Settings::default().stay_reachable);
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.stay_reachable);
+        let off: Settings = serde_json::from_str(r#"{"stay_reachable":false}"#).unwrap();
+        assert!(!off.stay_reachable);
+        assert!(wants_stay_reachable(true, true));
+        assert!(!wants_stay_reachable(false, true));
+        assert!(!wants_stay_reachable(true, false));
+        assert!(!wants_stay_reachable(false, false));
     }
 
     #[test]

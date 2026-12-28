@@ -451,6 +451,42 @@ pub(crate) fn reset_at(why: &str, now: i64) -> Option<i64> {
     wait.map(|wait| now.saturating_add(wait)).or_else(|| crate::claude::reset_at(why, now))
 }
 
+fn fetch_usage(core: &Arc<Core>, binary: &Path) {
+    core.plan_fetch(Provider::Agy, Some(false));
+    if let Ok((out, stdout, _)) = crate::env::run_capped(
+        Command::new(binary).arg("usage").stdin(Stdio::null()),
+        CLI_TIMEOUT,
+        32 * 1024,
+    ) && out.success()
+    {
+        let text = String::from_utf8_lossy(&stdout);
+        let limits = parse_usage(&text);
+        if !limits.is_empty() {
+            for (window, used, reset) in &limits {
+                if crate::ui::plan_window(window) == Some("7d") {
+                    core.week_reading(Provider::Agy, *used, *reset);
+                }
+            }
+            core.note_plan_updated();
+            core.update(|st| st.agy_limits = limits);
+            core.plan_fetch(Provider::Agy, None);
+        } else {
+            core.plan_fetch(Provider::Agy, Some(true));
+        }
+    } else {
+        core.plan_fetch(Provider::Agy, Some(true));
+    }
+}
+
+pub fn load_usage(core: &Arc<Core>) {
+    let core = core.clone();
+    std::thread::spawn(move || {
+        let override_path = core.lock().settings.agy.path.clone();
+        let Some(binary) = crate::env::resolve("agy", &override_path) else { return };
+        fetch_usage(&core, &binary);
+    });
+}
+
 /// Fetch live models and quota off the UI thread; leaves fallback table intact when signed out.
 pub fn load_models(core: &Arc<Core>) {
     let core = core.clone();
@@ -469,23 +505,7 @@ pub fn load_models(core: &Arc<Core>) {
                 core.update(|st| st.agy_models = parsed);
             }
         }
-        if let Ok((out, stdout, _)) = crate::env::run_capped(
-            Command::new(&binary).arg("usage").stdin(Stdio::null()),
-            CLI_TIMEOUT,
-            32 * 1024,
-        ) && out.success()
-        {
-            let text = String::from_utf8_lossy(&stdout);
-            let limits = parse_usage(&text);
-            if !limits.is_empty() {
-                for (window, used, reset) in &limits {
-                    if crate::ui::plan_window(window) == Some("7d") {
-                        core.week_reading(Provider::Agy, *used, *reset);
-                    }
-                }
-                core.update(|st| st.agy_limits = limits);
-            }
-        }
+        fetch_usage(&core, &binary);
     });
 }
 
@@ -680,8 +700,12 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
     if text.is_empty() && images.is_empty() {
         return Err("empty message".into());
     }
-    if core.lock().thread(id).is_some_and(|t| t.walled) {
-        return Err("Antigravity cannot keep a captain inside its project. Switch this thread to Claude or Codex.".into());
+    if let Some(walled) = core.lock().thread(id).filter(|t| !t.allows(Provider::Agy)).map(|t| t.walled) {
+        let why = if walled { "keep a captain inside its project" } else { "show leo each command of a fix before it runs" };
+        return Err(format!("Antigravity cannot {why}. Switch this thread to Claude or Codex."));
+    }
+    if core.runs_foreign_code(id) {
+        return Err("Antigravity would load this fork's own settings. Switch this thread to Claude or Codex.".into());
     }
     let Some(p) = ensure(core, id, turn)? else { return Ok(()) };
     *p.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();

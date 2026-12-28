@@ -3,6 +3,8 @@
 const byId = (id) => document.getElementById(id);
 const headerEl = byId("header");
 const content = byId("content");
+const ptrEl = byId("ptr");
+const ptrArc = ptrEl?.querySelector(".ptr-arc");
 const tabbar = byId("tabbar");
 const tabIndicator = byId("tab-indicator");
 const agentsDot = byId("agents-dot");
@@ -71,6 +73,13 @@ const projectList = byId("project-list");
 const infoSheetEl = byId("info-sheet");
 const infoBackdrop = byId("info-backdrop");
 const infoBody = byId("info-body");
+const mediaViewer = byId("media-viewer");
+const mediaViewerTitle = byId("media-viewer-title");
+const mediaViewerNote = byId("media-viewer-note");
+const mediaViewerZoom = byId("media-viewer-zoom");
+const mediaViewerFit = byId("media-viewer-fit");
+const mediaViewerStage = byId("media-viewer-stage");
+const mediaViewerClose = byId("media-viewer-close");
 const skyEl = byId("sky");
 const filterBtn = byId("filter-btn");
 const searchBtn = byId("search-btn");
@@ -89,6 +98,12 @@ const pendingFiles = new Map();
 const pendingChipNodes = new Map();
 const newChoices = new Map();
 const projectIcons = new Map();
+const mediaCache = new Map();
+const MEDIA_CACHE_CAP = 64;
+const MOCKUP_CSP = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; style-src \'unsafe-inline\'; img-src data:; font-src data:;">';
+let mediaViewerOpen = false;
+let mediaCloseTimer = 0;
+let mediaViewState = { scale: 1, x: 0, y: 0, img: null, lastTap: 0 };
 const seenItemIds = new Set();
 const pendingModelQueue = new Map();
 const optimisticModels = new Map();
@@ -180,6 +195,7 @@ const PATHS = {
 };
 const MAX_FILES = 4;
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const DESKTOP_MOCKUP_WIDTH = 980;
 const MAX_TOTAL_BYTES = 10 * 1024 * 1024;
 const LOW_PLAN_PERCENT = 10;
 const LEO_ONLY = "Commands starting with /leo: only work on your Mac.";
@@ -238,6 +254,12 @@ let catalogLoaded = false;
 let seededThread = "";
 let pendingKey = "";
 let usageCache = null;
+let usageMetaEl = null;
+let ptrState = { active: false, pulling: false, refreshing: false, startX: 0, startY: 0, pull: 0, runId: 0 };
+const PTR_THRESHOLD = 60;
+const PTR_MAX = 88;
+const PTR_CIRC = 50.27;
+const PTR_USAGE_TIMEOUT_MS = 12000;
 let navDir = "";
 let lastDepth = history.state?.depth || 0;
 let pinnedToBottom = true;
@@ -2093,9 +2115,270 @@ function renderTable(lines) {
   return wrap;
 }
 
-function markdown(text) {
+function safeHtmlSrcdoc(raw) {
+  const html = String(raw || "");
+  if (/<head(\s[^>]*)?>/i.test(html)) {
+    return html.replace(/<head(\s[^>]*)?>/i, (m) => m + MOCKUP_CSP);
+  }
+  if (/^<!doctype[^>]*>/i.test(html.trimStart())) {
+    return html.replace(/<!doctype[^>]*>/i, (m) => m + MOCKUP_CSP);
+  }
+  return MOCKUP_CSP + html;
+}
+
+function loadMedia(threadId, itemId, entry) {
+  const key = `${threadId}:${itemId}:${entry.index}`;
+  const cached = mediaCache.get(key);
+  if (cached) return cached;
+  if (mediaCache.size >= MEDIA_CACHE_CAP) {
+    const oldestKey = mediaCache.keys().next().value;
+    const oldest = mediaCache.get(oldestKey);
+    if (oldest?.url) URL.revokeObjectURL(oldest.url);
+    mediaCache.delete(oldestKey);
+  }
+  const slot = { key, kind: entry.kind, url: "", html: "", error: false, ready: false, promise: null };
+  slot.promise = authed(`/api/threads/${encodeURIComponent(threadId)}/media/${encodeURIComponent(itemId)}/${entry.index}`, {})
+    .then(async (res) => {
+      if (res.status === 401) {
+        signedOut();
+        throw 401;
+      }
+      if (!res.ok) throw res.status;
+      if (entry.kind === "html") {
+        slot.html = safeHtmlSrcdoc(await res.text());
+      } else {
+        const blob = await res.blob();
+        if (mediaCache.get(key) === slot) slot.url = URL.createObjectURL(blob);
+      }
+      slot.ready = true;
+    })
+    .catch(() => {
+      slot.error = true;
+      slot.ready = true;
+      if (mediaCache.get(key) === slot) mediaCache.delete(key);
+    });
+  mediaCache.set(key, slot);
+  return slot;
+}
+
+function mediaZoomLabel() {
+  if (!mediaViewerZoom) return;
+  const pct = Math.round(mediaViewState.scale * 100);
+  mediaViewerZoom.hidden = pct <= 102;
+  mediaViewerZoom.textContent = `${pct}%`;
+}
+
+function clampViewerPan() {
+  const img = mediaViewState.img;
+  if (!img || mediaViewState.scale <= 1) {
+    mediaViewState.x = 0;
+    mediaViewState.y = 0;
+    return;
+  }
+  const rect = mediaViewerStage.getBoundingClientRect();
+  const maxX = Math.max(0, (img.offsetWidth * mediaViewState.scale - rect.width) / 2);
+  const maxY = Math.max(0, (img.offsetHeight * mediaViewState.scale - rect.height) / 2);
+  mediaViewState.x = Math.max(-maxX, Math.min(maxX, mediaViewState.x));
+  mediaViewState.y = Math.max(-maxY, Math.min(maxY, mediaViewState.y));
+}
+
+function paintViewerTransform(animate) {
+  const img = mediaViewState.img;
+  if (!img) return;
+  clampViewerPan();
+  img.classList.toggle("is-settling", Boolean(animate && !reducedMotion()));
+  img.style.transform = `translate(${mediaViewState.x.toFixed(1)}px, ${mediaViewState.y.toFixed(1)}px) scale(${mediaViewState.scale.toFixed(3)})`;
+  mediaZoomLabel();
+}
+
+const hasViewport = (html) => /<meta\b[^>]*\bname\s*=\s*["']?viewport\b/i.test(html);
+
+function mockupFrame(html, title) {
+  const frame = el("iframe");
+  frame.setAttribute("sandbox", "");
+  frame.setAttribute("referrerpolicy", "no-referrer");
+  frame.title = title;
+  frame.srcdoc = html;
+  return frame;
+}
+
+function fitMockup(box, frame, desktop) {
+  if (!desktop || !box.clientWidth) {
+    frame.style.width = frame.style.height = frame.style.transform = "";
+    return;
+  }
+  const width = Math.max(box.clientWidth, DESKTOP_MOCKUP_WIDTH);
+  const scale = box.clientWidth / width;
+  frame.style.width = `${width}px`;
+  frame.style.height = `${box.clientHeight / scale}px`;
+  frame.style.transform = `scale(${scale})`;
+}
+
+function closeMediaViewer() {
+  if (!mediaViewerOpen || !mediaViewer) return;
+  mediaViewerOpen = false;
+  mediaViewer.classList.remove("is-open");
+  mediaViewer.setAttribute("aria-hidden", "true");
+  mediaViewState = { scale: 1, x: 0, y: 0, img: null, lastTap: 0 };
+  clearTimeout(mediaCloseTimer);
+  mediaCloseTimer = setTimeout(() => {
+    mediaViewerStage.replaceChildren();
+    mediaViewer.hidden = true;
+  }, reducedMotion() ? 0 : 180);
+  if (lastFocusedBeforeSheet?.focus) lastFocusedBeforeSheet.focus();
+}
+
+function openMediaViewer(slot, name) {
+  if (!mediaViewer || !slot || !slot.ready || slot.error) return;
+  lastFocusedBeforeSheet = document.activeElement;
+  mediaViewerTitle.textContent = name || (slot.kind === "html" ? "Mockup" : "Image");
+  mediaViewerNote.hidden = slot.kind !== "html";
+  mediaViewerNote.textContent = slot.kind === "html" ? "Scripts disabled" : "";
+  mediaViewerZoom.hidden = true;
+  mediaViewState = { scale: 1, x: 0, y: 0, img: null, lastTap: 0 };
+  clearTimeout(mediaCloseTimer);
+  mediaViewerStage.replaceChildren();
+  mediaViewerFit.hidden = slot.kind !== "html";
+  if (slot.kind === "html") {
+    const box = el("div", "media-fit");
+    const frame = mockupFrame(slot.html, name || "HTML mockup");
+    box.append(frame);
+    mediaViewerStage.append(box);
+    let desktop = !hasViewport(slot.html);
+    const paint = () => {
+      mediaViewerFit.textContent = desktop ? "Phone width" : "Desktop width";
+      fitMockup(box, frame, desktop);
+    };
+    mediaViewerFit.onclick = () => {
+      desktop = !desktop;
+      paint();
+    };
+    new ResizeObserver(paint).observe(box);
+  } else {
+    const img = el("img");
+    img.src = slot.url;
+    img.alt = name || "Image preview";
+    img.draggable = false;
+    mediaViewState.img = img;
+    mediaViewerStage.append(img);
+  }
+  mediaViewer.hidden = false;
+  mediaViewer.setAttribute("aria-hidden", "false");
+  mediaViewerOpen = true;
+  requestAnimationFrame(() => mediaViewer.classList.add("is-open"));
+  mediaViewerClose?.focus();
+}
+
+function mediaThumbNode(threadId, itemId, entry) {
+  const btn = el("button", "media-thumb");
+  btn.type = "button";
+  btn.setAttribute("aria-label", `View ${entry.name || "image"}`);
+  const placeholder = el("div", "media-placeholder is-loading");
+  btn.append(placeholder);
+  const slot = loadMedia(threadId, itemId, entry);
+  const apply = () => {
+    if (slot.error) {
+      placeholder.classList.remove("is-loading");
+      placeholder.textContent = "Unavailable";
+      btn.disabled = true;
+      return;
+    }
+    const img = el("img");
+    img.alt = entry.name || "Attached image";
+    img.onload = () => {
+      img.classList.add("is-loaded");
+      placeholder.remove();
+    };
+    img.onerror = () => {
+      placeholder.classList.remove("is-loading");
+      placeholder.textContent = "Unavailable";
+      btn.disabled = true;
+    };
+    img.src = slot.url;
+    btn.append(img);
+  };
+  if (slot.ready) apply();
+  else slot.promise.then(apply);
+  btn.addEventListener("click", () => openMediaViewer(slot, entry.name));
+  return btn;
+}
+
+function mediaCardNode(threadId, itemId, entry) {
+  const isHtml = entry.kind === "html";
+  const card = el("div", isHtml ? "media-card is-html" : "media-card");
+  const frameBox = el("div", "media-card-frame");
+  const placeholder = el("div", "media-placeholder is-loading");
+  const hit = el("button", "media-hit");
+  hit.type = "button";
+  hit.setAttribute("aria-label", `Open ${entry.name || (isHtml ? "mockup" : "image")}`);
+  hit.disabled = true;
+  frameBox.append(placeholder, hit);
+  const foot = el("div", "media-card-foot");
+  foot.append(el("span", "media-card-name", entry.name || (isHtml ? "Mockup" : "Image")));
+  if (isHtml) foot.append(el("span", "media-badge", "HTML"));
+  card.append(frameBox, foot);
+
+  const slot = loadMedia(threadId, itemId, entry);
+  const apply = () => {
+    if (slot.error) {
+      placeholder.classList.remove("is-loading");
+      placeholder.textContent = "Preview unavailable";
+      return;
+    }
+    hit.disabled = false;
+    if (isHtml) {
+      const iframe = mockupFrame(slot.html, entry.name || "HTML mockup");
+      iframe.setAttribute("tabindex", "-1");
+      placeholder.remove();
+      frameBox.insertBefore(iframe, hit);
+      const desktop = !hasViewport(slot.html);
+      new ResizeObserver(() => fitMockup(frameBox, iframe, desktop)).observe(frameBox);
+    } else {
+      const img = el("img");
+      img.alt = entry.name || "Image";
+      img.onload = () => {
+        img.classList.add("is-loaded");
+        placeholder.remove();
+      };
+      img.onerror = () => {
+        placeholder.classList.remove("is-loading");
+        placeholder.textContent = "Preview unavailable";
+        hit.disabled = true;
+      };
+      img.src = slot.url;
+      frameBox.insertBefore(img, hit);
+    }
+  };
+  if (slot.ready) apply();
+  else slot.promise.then(apply);
+  hit.addEventListener("click", () => openMediaViewer(slot, entry.name));
+  return card;
+}
+
+const FILE_LINE_RE = /^!?\[([^\]\n]*)\]\(([^)\n]+)\)$/;
+
+function parseFileLine(line) {
+  if (line.startsWith("    ") || line.startsWith("\t")) return null;
+  const trimmed = line.trim();
+  const m = trimmed.match(FILE_LINE_RE);
+  if (!m) return null;
+  const name = m[1];
+  let target = m[2];
+  if (target.startsWith("<") && target.endsWith(">")) target = target.slice(1, -1);
+  if (target.startsWith("file://")) target = target.slice(7);
+  if (target.includes("](") || target.includes("://")) return null;
+  const dot = target.lastIndexOf(".");
+  if (dot < 0) return null;
+  const ext = target.slice(dot + 1).toLowerCase();
+  if (!["png", "jpg", "jpeg", "gif", "webp", "html"].includes(ext)) return null;
+  return { name, isHtml: ext === "html" };
+}
+
+function markdown(text, mediaOpts) {
   const root = el("div", "assistant");
   const lines = text.split("\n");
+  const fileEntries = mediaOpts?.entries || [];
+  let fileIdx = 0;
   let list = null;
   let paragraph = [];
   let fence = null;
@@ -2120,6 +2403,12 @@ function markdown(text) {
     }
     if (fence) {
       fence.append(line + "\n");
+      continue;
+    }
+    if (mediaOpts && fileIdx < fileEntries.length && parseFileLine(line)) {
+      flush();
+      root.append(mediaCardNode(mediaOpts.threadId, mediaOpts.itemId, fileEntries[fileIdx]));
+      fileIdx += 1;
       continue;
     }
     if (line.includes("|") && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1])) {
@@ -2181,7 +2470,7 @@ function note(text, tone, retry, actionLabel) {
 }
 
 // A 401 for a token this tab has already replaced says nothing about the current one.
-async function authed(path, options) {
+async function authed(path, options = {}) {
   const used = token;
   const response = await fetch(path, { ...options, headers: { ...options.headers, Authorization: "Bearer " + used } });
   if (response.status === 401 && used !== token) throw 0;
@@ -2916,6 +3205,26 @@ function usageResetCopy(win, now) {
   return used > 0 ? `+${used}% in ${dur}` : `Resets in ${dur}`;
 }
 
+function usageMetaCopy(data) {
+  const failed = Array.isArray(data?.failed) ? data.failed.filter(Boolean) : [];
+  if (data?.refreshing) return { text: "Updating limits…", error: false };
+  if (failed.length) {
+    const names = failed.join(", ");
+    const base = `Could not refresh ${names}.`;
+    return { text: typeof data?.updatedAt === "number" ? `${base} Updated ${formatClock(data.updatedAt)}` : base, error: true };
+  }
+  if (typeof data?.updatedAt === "number") return { text: `Updated ${formatClock(data.updatedAt)}`, error: false };
+  return { text: "", error: false };
+}
+
+function syncUsageMeta(data) {
+  const meta = usageMetaCopy(data);
+  if (!usageMetaEl) return;
+  usageMetaEl.hidden = !meta.text;
+  usageMetaEl.textContent = meta.text;
+  usageMetaEl.classList.toggle("is-error", meta.error);
+}
+
 function showUsage(data) {
   usageCache = data;
   viewCache.set("usage", data);
@@ -2931,6 +3240,7 @@ function showUsage(data) {
   );
   const rebuilt = draw(data, () => {
     usageResetEls.clear();
+    usageMetaEl = el("p", "usage-updated");
     if (!hasAny) {
       const pills = providers.length ? el("div", "provider-pills") : null;
       if (pills) {
@@ -2943,9 +3253,9 @@ function showUsage(data) {
       const copy = providers.length
         ? "Plan limits appear here after Claude, Codex, or Antigravity runs on your Mac."
         : "Enable a provider in Settings on your Mac to see its plan limits.";
-      return [stateCard("No limit data yet", copy, stateIcon("gauge"), pills)];
+      return [usageMetaEl, stateCard("No limit data yet", copy, stateIcon("gauge"), pills)];
     }
-    return providers.map((prov) => {
+    const cards = providers.map((prov) => {
       const card = el("section", "usage-card");
       const head = el("div", "usage-head");
       head.append(logo(prov.id), el("h3", "", providerDisplayName(prov)));
@@ -3001,7 +3311,9 @@ function showUsage(data) {
       }
       return card;
     });
+    return [usageMetaEl, ...cards];
   }, drawKey);
+  syncUsageMeta(data);
   if (!rebuilt) {
     for (const prov of providers) {
       for (const win of prov.limits || []) {
@@ -4614,9 +4926,15 @@ function entry(item) {
     if (agent) child.append(el("span", "state", STATUS_LABELS[agent.status] || agent.status));
     return child;
   }
-  const pictures = item.attachments ? ` [${item.attachments} image${item.attachments > 1 ? "s" : ""}]` : "";
-  if (item.kind === "assistant") return markdown(item.text + pictures);
+  const media = Array.isArray(item.media) ? item.media : [];
+  if (item.kind === "assistant") {
+    const fileEntries = media.filter((m) => !m.attachment);
+    const opts = fileEntries.length ? { threadId: current, itemId: item.id, entries: fileEntries } : null;
+    const pictures = item.attachments ? ` [${item.attachments} image${item.attachments > 1 ? "s" : ""}]` : "";
+    return markdown(item.text + pictures, opts);
+  }
   if (item.kind === "user") return userBubble(item);
+  const pictures = item.attachments ? ` [${item.attachments} image${item.attachments > 1 ? "s" : ""}]` : "";
   return el("div", item.kind, item.text + pictures);
 }
 
@@ -4637,9 +4955,15 @@ function userBubble(item) {
       return "";
     })
     .trim();
-  if (item.attachments) files.push(item.attachments + (item.attachments > 1 ? " images" : " image"));
+  const images = Array.isArray(item.media) ? item.media.filter((m) => m.attachment) : [];
+  if (!images.length && item.attachments) files.push(item.attachments + (item.attachments > 1 ? " images" : " image"));
   const bubble = el("div", "user");
   if (text) bubble.append(el("div", "", text));
+  if (images.length) {
+    const grid = el("div", images.length === 1 ? "media-grid is-single" : "media-grid");
+    for (const img of images) grid.append(mediaThumbNode(current, item.id, img));
+    bubble.append(grid);
+  }
   if (files.length) {
     const chips = el("div", "sent-files");
     chips.append(...files.map((name) => el("span", "sent-file", name)));
@@ -5223,7 +5547,10 @@ function showThread(data) {
     let enriched = item;
     if (item.kind === "child") enriched = { ...item, agent: crew.get(item.thread) };
     else if ((locked || !may("approve")) && item.waiting) enriched = { ...item, locked: true };
-    nodes.push(cached(item.id, enriched, () => entry(enriched), isNew));
+    const node = cached(item.id, enriched, () => entry(enriched), isNew);
+    const echo = isNew && item.kind === "user" && outbound.find((o) => o.text === stripAttachmentRefs(item.text));
+    if (echo) node.style.animationDelay = `${Math.round(echo.at - performance.now())}ms`;
+    nodes.push(node);
     i += 1;
   }
   seededThread = current;
@@ -5369,6 +5696,11 @@ function revokeAllMedia() {
     if (cached.url) URL.revokeObjectURL(cached.url);
   }
   projectIcons.clear();
+  for (const slot of mediaCache.values()) {
+    if (slot.url) URL.revokeObjectURL(slot.url);
+  }
+  mediaCache.clear();
+  closeMediaViewer();
   for (const key of [...pendingFiles.keys()]) clearAllPendingFiles(key);
 }
 
@@ -5449,6 +5781,9 @@ function applyNavAnimation(dir) {
 }
 
 function route() {
+  ptrState.runId += 1;
+  ptrState.refreshing = false;
+  ptrReset(false);
   const hash = new URLSearchParams(location.hash.slice(1));
   if (hash.has("token")) {
     const candidate = (hash.get("token") || "").trim();
@@ -5608,6 +5943,176 @@ content.addEventListener("scroll", () => {
   }
 }, { passive: true });
 
+function ptrEligible() {
+  if (!token || pairing || ptrState.refreshing || mediaViewerOpen) return false;
+  if (pickerOpen || projectSheetOpen || actionSheetOpen || infoSheetOpen) return false;
+  return view.name === "home" || view.name === "usage" || view.name === "thread";
+}
+
+function ptrTopOffset() {
+  const rect = headerEl.getBoundingClientRect();
+  document.documentElement.style.setProperty("--ptr-top", `${Math.max(58, Math.round(rect.bottom))}px`);
+}
+
+function ptrPaintPull(pull) {
+  if (!ptrEl || !ptrArc) return;
+  const ratio = Math.min(1, pull / PTR_THRESHOLD);
+  const y = Math.round(pull * 0.85 - 40);
+  const scale = (0.75 + 0.25 * ratio).toFixed(3);
+  ptrEl.style.opacity = String(Math.min(1, ratio * 1.15));
+  ptrEl.style.transform = `translate(-50%, ${y}px) scale(${scale})`;
+  ptrArc.style.strokeDashoffset = String((PTR_CIRC * (1 - ratio * 0.82)).toFixed(2));
+  content.style.transform = pull > 0 && !reducedMotion() ? `translateY(${Math.round(pull * 0.45)}px)` : "";
+}
+
+function ptrReset(animate) {
+  ptrState.active = false;
+  ptrState.pulling = false;
+  ptrState.pull = 0;
+  if (!ptrEl) return;
+  ptrEl.classList.remove("is-pulling", "is-refreshing");
+  ptrEl.style.opacity = "";
+  ptrEl.style.transform = "";
+  if (ptrArc) ptrArc.style.strokeDashoffset = "";
+  content.classList.remove("is-ptr-pulling");
+  if (animate && !reducedMotion()) {
+    content.classList.add("is-ptr-settling");
+    content.style.transform = "";
+    setTimeout(() => content.classList.remove("is-ptr-settling"), 320);
+  } else {
+    content.classList.remove("is-ptr-settling");
+    content.style.transform = "";
+  }
+}
+
+async function ptrRunRefresh() {
+  if (ptrState.refreshing || !ptrEl) return;
+  const at = { ...view };
+  const threadId = current;
+  const runId = ++ptrState.runId;
+  ptrState.refreshing = true;
+  ptrTopOffset();
+  ptrEl.classList.remove("is-pulling");
+  ptrEl.classList.add("is-refreshing");
+  ptrEl.style.opacity = "";
+  ptrEl.style.transform = "";
+  content.classList.remove("is-ptr-pulling");
+  if (!reducedMotion()) {
+    content.classList.add("is-ptr-settling");
+    content.style.transform = "";
+    setTimeout(() => content.classList.remove("is-ptr-settling"), 320);
+  } else {
+    content.style.transform = "";
+  }
+  const done = () => {
+    if (runId !== ptrState.runId) return;
+    ptrState.refreshing = false;
+    ptrReset(true);
+  };
+  try {
+    if (at.name === "usage") {
+      let data = await api("/api/usage?refresh=1");
+      if (runId !== ptrState.runId || view.name !== "usage") return;
+      showUsage(data);
+      const deadline = Date.now() + PTR_USAGE_TIMEOUT_MS;
+      while (data.refreshing && Date.now() < deadline && runId === ptrState.runId && view.name === "usage") {
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        if (runId !== ptrState.runId || view.name !== "usage") break;
+        data = await api("/api/usage");
+        if (runId !== ptrState.runId || view.name !== "usage") break;
+        showUsage(data);
+      }
+      if (runId === ptrState.runId && view.name === "usage") {
+        const failed = Array.isArray(data.failed) ? data.failed.filter(Boolean) : [];
+        if (failed.length) note(`Could not refresh ${failed.join(", ")} limits.`, "error");
+        else if (data.refreshing) note("Still updating limits on your Mac.");
+      }
+    } else if (at.name === "thread") {
+      const data = await api(`/api/threads/${threadId}?rev=`);
+      if (runId === ptrState.runId && view.name === "thread" && current === threadId) {
+        showThread(data);
+      }
+    } else {
+      const data = await api("/api/threads");
+      if (runId === ptrState.runId && view.name === "home") {
+        showHome(data);
+      }
+    }
+    if (failures) {
+      failures = 0;
+      note("");
+    }
+  } catch (error) {
+    if (runId !== ptrState.runId) return;
+    const status = typeof error === "number" ? error : error?.status;
+    if (status === 401) {
+      done();
+      return signedOut();
+    }
+    note("Could not refresh. Check your Mac connection.", "error");
+  } finally {
+    done();
+  }
+}
+
+content.addEventListener("touchstart", (e) => {
+  if (!ptrEligible() || e.touches.length !== 1 || content.scrollTop > 0) return;
+  const t = e.touches[0];
+  ptrState.active = true;
+  ptrState.pulling = false;
+  ptrState.startX = t.clientX;
+  ptrState.startY = t.clientY;
+  ptrState.pull = 0;
+}, { passive: true });
+
+content.addEventListener("touchmove", (e) => {
+  if (!ptrState.active) return;
+  if (e.touches.length !== 1 || !ptrEligible()) {
+    ptrReset(true);
+    return;
+  }
+  const t = e.touches[0];
+  const dx = t.clientX - ptrState.startX;
+  const dy = t.clientY - ptrState.startY;
+  if (!ptrState.pulling) {
+    if (dy <= 0 || content.scrollTop > 0) {
+      ptrState.active = false;
+      return;
+    }
+    if (Math.abs(dx) > Math.abs(dy)) {
+      ptrState.active = false;
+      return;
+    }
+    if (dy < 8) return;
+    ptrState.pulling = true;
+    ptrTopOffset();
+    ptrEl?.classList.add("is-pulling");
+    content.classList.add("is-ptr-pulling");
+  }
+  if (dy <= 0) {
+    ptrReset(false);
+    return;
+  }
+  e.preventDefault();
+  const pull = PTR_MAX * (1 - Math.exp(-dy / 140));
+  ptrState.pull = pull;
+  ptrPaintPull(pull);
+}, { passive: false });
+
+const ptrEnd = () => {
+  if (!ptrState.active && !ptrState.pulling) return;
+  const trigger = ptrState.pulling && ptrState.pull >= PTR_THRESHOLD;
+  ptrState.active = false;
+  ptrState.pulling = false;
+  if (trigger) {
+    ptrRunRefresh();
+  } else {
+    ptrReset(true);
+  }
+};
+content.addEventListener("touchend", ptrEnd, { passive: true });
+content.addEventListener("touchcancel", ptrEnd, { passive: true });
+
 jumpLatestBtn.addEventListener("click", () => {
   pinnedToBottom = true;
   setJumpVisible(false);
@@ -5642,7 +6147,8 @@ for (const name of ["pointerup", "pointercancel", "blur"]) {
 }
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
-    if (bannerCurrent) dismissBanner();
+    if (mediaViewerOpen) closeMediaViewer();
+    else if (bannerCurrent) dismissBanner();
     else if (actionSheetOpen) closeActionSheet(true);
     else if (infoSheetOpen) closeInfoSheet(true);
     else if (pickerOpen) closePicker(true);
@@ -5688,6 +6194,75 @@ byId("back").addEventListener("click", () => {
   if (history.state?.depth > 0) history.back();
   else replace(view.name === "setting" ? "tab=settings" : view.name === "changes" ? "t=" + decodeURIComponent(current) : "", "back");
 });
+mediaViewerClose?.addEventListener("click", () => closeMediaViewer());
+if (mediaViewerStage) {
+  let pinchStartDist = 0;
+  let pinchStartScale = 1;
+  let panStartX = 0;
+  let panStartY = 0;
+  let panOriginX = 0;
+  let panOriginY = 0;
+  let panning = false;
+  const distOf = (a, b) => Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY);
+  mediaViewerStage.addEventListener("touchstart", (e) => {
+    if (!mediaViewState.img) return;
+    if (e.touches.length === 2) {
+      panning = false;
+      pinchStartDist = distOf(e.touches[0], e.touches[1]);
+      pinchStartScale = mediaViewState.scale;
+    } else if (e.touches.length === 1) {
+      const now = Date.now();
+      if (now - mediaViewState.lastTap < 280) {
+        mediaViewState.scale = mediaViewState.scale > 1.05 ? 1 : 2;
+        if (mediaViewState.scale === 1) {
+          mediaViewState.x = 0;
+          mediaViewState.y = 0;
+        }
+        mediaViewState.lastTap = 0;
+        paintViewerTransform(true);
+        return;
+      }
+      mediaViewState.lastTap = now;
+      if (mediaViewState.scale > 1) {
+        panning = true;
+        panStartX = e.touches[0].clientX;
+        panStartY = e.touches[0].clientY;
+        panOriginX = mediaViewState.x;
+        panOriginY = mediaViewState.y;
+      }
+    }
+  }, { passive: true });
+  mediaViewerStage.addEventListener("touchmove", (e) => {
+    if (!mediaViewState.img) return;
+    if (e.touches.length === 2 && pinchStartDist > 0) {
+      e.preventDefault();
+      const next = pinchStartScale * (distOf(e.touches[0], e.touches[1]) / pinchStartDist);
+      mediaViewState.scale = Math.max(1, Math.min(4, next));
+      paintViewerTransform(false);
+    } else if (panning && e.touches.length === 1) {
+      e.preventDefault();
+      mediaViewState.x = panOriginX + (e.touches[0].clientX - panStartX);
+      mediaViewState.y = panOriginY + (e.touches[0].clientY - panStartY);
+      paintViewerTransform(false);
+    }
+  }, { passive: false });
+  mediaViewerStage.addEventListener("touchend", (e) => {
+    if (e.touches.length < 2) pinchStartDist = 0;
+    if (e.touches.length === 0) {
+      panning = false;
+      if (mediaViewState.scale <= 1.02) {
+        mediaViewState.scale = 1;
+        mediaViewState.x = 0;
+        mediaViewState.y = 0;
+        paintViewerTransform(true);
+      }
+    }
+  }, { passive: true });
+  mediaViewerStage.addEventListener("touchcancel", () => {
+    pinchStartDist = 0;
+    panning = false;
+  }, { passive: true });
+}
 changesBtn.addEventListener("click", () => {
   if (current) go("changes=" + decodeURIComponent(current));
 });
@@ -5834,6 +6409,7 @@ composer.addEventListener("submit", async (event) => {
   const savedDraftText = message.value;
   const outItem = {
     id: reqId,
+    at: performance.now(),
     text,
     files: sentLabels,
     confirmed: false,

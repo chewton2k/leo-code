@@ -6,7 +6,9 @@ The Mac joins your tailnet as its own device named `leo-<computer name>`. Remove
 
 It is off by default. When on, a bundled helper listens on that device, port 47433, and passes each connection to Leo, which serves the page and the JSON API below. Tailscale encrypts the connection; the listener on port 47433 speaks plain HTTP. When your tailnet has MagicDNS and HTTPS Certificates on, the helper also serves HTTPS on port 443 with a Tailscale certificate, and **Pair a device** gives the `https://` link; **Use a plain http:// link** gives the other one if that will not open. Devices paired on the plain address keep working until you remove them.
 
-The Mac must be awake. macOS may ask you to allow incoming connections.
+The Mac must be awake. **Stay reachable while plugged in** (on by default, under **Settings → Environments**) stops it sleeping on mains power while phone access is on; closing the lid still sleeps it. macOS may ask you to allow incoming connections.
+
+Pictures you attach, and pictures and HTML mockups an agent shows in a reply, appear in the chat and open full screen. Mockups run no scripts. Drag down on the thread list, a thread or **Usage** to reload; on **Usage** this also fetches your plan limits again, at most every 15 seconds.
 
 ## Notifications
 
@@ -49,6 +51,8 @@ The **Settings** tab splits phone preferences from Mac settings. Under **This ph
 | Request | Body | Result |
 | --- | --- | --- |
 | `POST /api/pair` | | `{key, level}`; exchanges a pending one-time pairing secret for a new device key (consuming the link), or returns an existing device's own key. `401` if invalid, expired or already used, `500` if the device could not be saved |
+| `GET /api/threads/<id>/media/<item>/<index>` | | a picture or HTML mockup that item of that thread refers to (png, jpg, gif, webp or html, 5 MB). `403` for another type or a walled folder |
+| `GET /api/usage?refresh=1` | | usage, after asking the providers that are on for their limits again (at most every 15 s) |
 | `POST /api/pair/mac` | `{"code": "XXXX-XXXX", "name": "…"}` | `{key, level, id, name, version}`; exchanges an active one-time 8-character Mac pairing code (10 minutes, max 5 tries) for a link key bound to the caller's Tailscale machine ID from the helper (`WhoIs`). `401` if invalid, expired or exhausted, `403` without a verified machine ID |
 | `GET /api/env` | | `{api: 1, name, version, level}`; reports this Mac's name, Leo version, and the caller's access level |
 | `POST /api/env/unlink` | `{}` | `{removed}`; removes only the device matching the caller's own key and machine ID |

@@ -278,6 +278,22 @@ pub(super) fn expand_pastes(text: &str, pastes: &HashMap<String, String>) -> Str
     result
 }
 
+/// Text copied from GitHub goes back into a draft as chips, so the person never edits the raw copy.
+pub(super) fn fold_data(text: &str, pastes: &mut HashMap<String, String>) -> String {
+    if !crate::github::has_data(text) {
+        return text.to_string();
+    }
+    let chip = |part: crate::github::Part, pastes: &mut HashMap<String, String>| match part {
+        crate::github::Part::Text(t) => t.trim().to_string(),
+        crate::github::Part::Data { title, raw, .. } => {
+            let chip = format!("{} {title}", icon::QUOTES);
+            pastes.insert(chip.clone(), raw.to_string());
+            chip
+        }
+    };
+    crate::github::parts(text).into_iter().map(|part| chip(part, pastes)).collect::<Vec<_>>().join("\n\n")
+}
+
 type Answer = (Vec<String>, String);
 
 pub(super) fn pending_question(t: &Thread) -> Option<(&Item, Vec<Question>)> {
@@ -483,7 +499,23 @@ pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: boo
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
     let font = writing(15.0);
-    append_skill_spans(&mut job, text, names, allow_leading, &font, ink);
+    let mut after_chip = false;
+    for part in crate::github::parts(text) {
+        match part {
+            crate::github::Part::Text(t) if t.len() == text.len() => append_skill_spans(&mut job, t, names, allow_leading, &font, ink),
+            crate::github::Part::Text(t) => job.append(&format!("{}{} ", if after_chip { "\n" } else { "" }, t.trim()), 0.0, egui::TextFormat::simple(font.clone(), ink)),
+            crate::github::Part::Data { kind, title, .. } => {
+                let glyph = match kind {
+                    "issue" => icon::CIRCLE,
+                    "pull" => icon::GIT_PULL_REQUEST,
+                    _ => icon::QUOTES,
+                };
+                job.append(glyph, 0.0, egui::TextFormat::simple(icon_font(14.0), p().link));
+                job.append(&format!("\u{a0}{} ", if title.len() < 24 { title.replace(' ', "\u{a0}") } else { title.to_string() }), 0.0, egui::TextFormat::simple(font.clone(), p().link));
+                after_chip = true;
+            }
+        }
+    }
     job
 }
 
@@ -891,6 +923,7 @@ impl App {
                 ui.data_mut(|d| d.remove::<bool>(id));
             }
         }
+        linger(ui.ctx(), id);
         if !removable {
             return false;
         }
@@ -992,7 +1025,7 @@ impl App {
                 let composing = ime_composing(ui);
                 if let Some(m) = (!composing && (focused || had_text_escape)).then(|| self.menu(ui, &root, provider, edit_id)).flatten() {
                     let arrows = m.is_trigger
-                        || (m.rows.len() > 1 && m.end == self.draft.chars().count() && t.is_none_or(|t| recall(ui, t, &self.draft).1 == 0));
+                        || (m.rows.len() > 1 && m.end == self.draft.chars().count() && t.is_none_or(|t| recall(ui, t, &expand_pastes(&self.draft, &self.pastes)).1 == 0));
                     let (up, down, pick, esc) = ui.input_mut(|i| {
                         let mut take = |key| if m.is_trigger { i.consume_key(egui::Modifiers::NONE, key) } else { consume_bare(i, key) };
                         let pick = if m.is_trigger { take(Key::Enter) | take(Key::Tab) } else { take(Key::Tab) };
@@ -1032,6 +1065,7 @@ impl App {
                     self.prompt_history(ui, t, edit_id);
                 }
                 self.draft_images(ui);
+                self.picked_row(ui);
                 let skills = self.draft.contains('/').then(|| {
                     let ctx = ui.ctx().clone();
                     skills::known(&root, provider, move || ctx.request_repaint())
@@ -1340,6 +1374,9 @@ impl App {
             *preview = !*preview;
             self.focus_composer = !*preview;
         }
+        if t.is_none() {
+            self.issues_button(ui);
+        }
     }
 
     fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
@@ -1365,6 +1402,12 @@ impl App {
                 self.worktree = worktree;
             }
             self.model_picker(ui);
+            if let Some(branch) = self.picked_branch() {
+                if worktree {
+                    self.pill(ui, "issue-branch", icon::GIT_BRANCH, &branch, "This thread works on this branch, in its own worktree");
+                }
+                return;
+            }
             let tip = "Give this task to two models, each in its own worktree, and keep the better answer";
             let toggle = ui.selectable_label(both, "Try two").on_hover_text(tip);
             self.hot.insert("try-two", toggle.rect);
@@ -1390,20 +1433,24 @@ impl App {
             if ui.available_width() < 64.0 {
                 break;
             }
-            let pill = Frame::new()
-                .fill(p().tint)
-                .corner_radius(8)
-                .inner_margin(Margin::symmetric(8, 0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.add(egui::Label::new(ico(mark).size(12.0).color(p().muted)).selectable(false));
-                        ui.add(egui::Label::new(tag(&text)).truncate().selectable(false));
-                    });
-                });
-            self.hot.insert(name, pill.response.rect);
-            pill.response.on_hover_text(tip);
+            self.pill(ui, name, mark, &text, tip);
         }
+    }
+
+    fn pill(&mut self, ui: &mut Ui, name: &'static str, mark: &str, text: &str, tip: &str) {
+        let pill = Frame::new()
+            .fill(p().tint)
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(8, 0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.add(egui::Label::new(ico(mark).size(12.0).color(p().muted)).selectable(false));
+                    ui.add(egui::Label::new(tag(text)).truncate().selectable(false));
+                });
+            });
+        self.hot.insert(name, pill.response.rect);
+        pill.response.on_hover_text(tip);
     }
 
     /// The picker edits the draft's choice, so it borrows those fields and gives them back.
@@ -1582,7 +1629,7 @@ impl App {
 
     /// Up in an empty composer recalls earlier prompts of this thread, Down goes forward.
     fn prompt_history(&mut self, ui: &mut Ui, t: &Thread, edit_id: egui::Id) {
-        let (at, back) = recall(ui, t, &self.draft);
+        let (at, back) = recall(ui, t, &expand_pastes(&self.draft, &self.pastes));
         let press = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         let next = if (back > 0 || self.draft.is_empty()) && press(Key::ArrowUp) {
             back + 1
@@ -1593,7 +1640,7 @@ impl App {
         };
         let text = if next == 0 { Some(String::new()) } else { past_prompt(t, next).map(str::to_owned) };
         let Some(text) = text else { return };
-        self.draft = text;
+        self.draft = fold_data(&text, &mut self.pastes);
         ui.data_mut(|d| d.insert_temp(at, next));
         cursor_to_end(ui.ctx(), edit_id, &self.draft);
     }
@@ -1611,7 +1658,7 @@ impl App {
             for path in images {
                 add_image(&t.id, PathBuf::from(path));
             }
-            texts.push(text);
+            texts.push(fold_data(&text, &mut self.pastes));
         }
         if texts.is_empty() {
             return;
@@ -1632,7 +1679,7 @@ impl App {
                         let bubble = Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                             ui.set_max_width(width);
                             if !text.is_empty() {
-                                let mut job = egui::text::LayoutJob::simple(text.chars().take(600).collect(), writing(14.0), p().muted, width);
+                                let mut job = egui::text::LayoutJob::simple(crate::github::shown(text).chars().take(600).collect(), writing(14.0), p().muted, width);
                                 job.wrap.max_rows = 3;
                                 ui.add(egui::Label::new(job).halign(Align::LEFT));
                             }
@@ -1659,6 +1706,7 @@ impl App {
                             if button(ui, glyph(icon::PENCIL_SIMPLE), "Edit in the composer", None)
                                 && let Some((text, images)) = self.core.unqueue(&t.id, index, text, images)
                             {
+                                let text = fold_data(&text, &mut self.pastes);
                                 self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
                                 for path in images.into_iter().map(PathBuf::from) {
                                     add_image(&t.id, path);
@@ -1682,14 +1730,8 @@ impl App {
     }
 
     fn failure_banner(&self, ui: &mut Ui, t: &Thread, height: f32) {
-        if t.status != Status::Failed {
-            return;
-        }
-        let dismiss = ui.make_persistent_id(("dismissed-failure", &t.id));
-        if ui.data(|d| d.get_temp::<u64>(dismiss)) == Some(t.turn) {
-            return;
-        }
-        let Some(notice) = t.items.iter().rev().find(|item| item.kind == Kind::Notice) else { return };
+        let Some(notice) = shown_failure(ui, t) else { return };
+        let dismiss = dismissed_failure(t);
         card(p().raised).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
@@ -1742,6 +1784,17 @@ impl App {
             });
         });
     }
+}
+
+fn dismissed_failure(t: &Thread) -> egui::Id {
+    egui::Id::new(("dismissed-failure", &t.id))
+}
+
+pub(super) fn shown_failure<'a>(ui: &Ui, t: &'a Thread) -> Option<&'a Item> {
+    if t.status != Status::Failed || ui.data(|d| d.get_temp::<u64>(dismissed_failure(t))) == Some(t.turn) {
+        return None;
+    }
+    t.items.iter().rev().find(|item| item.kind == Kind::Notice)
 }
 
 #[cfg(test)]

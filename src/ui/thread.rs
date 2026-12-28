@@ -946,7 +946,7 @@ impl App {
                                 let label = RichText::new("sent mid-turn").font(mono(11.0)).color(p().faint);
                                 let label_width = if steered { ui.painter().layout_no_wrap("sent mid-turn".into(), mono(11.0), p().faint).size().x } else { 0.0 };
                                 let images_width = (item.attachments.len() as f32 * 72.0).min(width);
-                                let rich = is_markdown(&item.text);
+                                let rich = !crate::github::has_data(&item.text) && is_markdown(&item.text);
                                 let text_width = galley.size().x + if rich { 32.0 } else { 0.0 };
                                 ui.set_width(text_width.max(label_width).max(images_width).min(width));
                                 ui.vertical(|ui| {
@@ -991,7 +991,7 @@ impl App {
                     let mut fork = false;
                     area_menu(ui, row_id.with("menu"), row.response.rect, |ui| {
                         if ui.button("Copy message").clicked() {
-                            ui.ctx().copy_text(item.text.clone());
+                            ui.ctx().copy_text(crate::github::shown(&item.text).into_owned());
                             ui.close();
                         }
                         if own && !t.project.is_empty() && ui.add_enabled(!t.worktree_pending, egui::Button::new("Fork from here")).clicked() {
@@ -1121,6 +1121,7 @@ impl App {
                 Kind::Notice if item.detail == crate::core::OVERLOAD_NOTE || item.detail == crate::core::BACKUP_NOTE => {
                     self.overload_notice(ui, t, item, old);
                 }
+                Kind::Notice if !self.in_side_chat && t.items.last().is_some_and(|last| last.id == item.id) && super::composer::shown_failure(ui, t).is_some() => {}
                 Kind::Notice => {
                     let ink = arrive(ui, item, p().muted, old);
                     ui.horizontal_top(|ui| {
@@ -1351,7 +1352,8 @@ impl App {
     }
 
     fn recall(&mut self, text: &str) {
-        if !self.draft.starts_with(text) {
+        let text = &composer::fold_data(text, &mut self.pastes);
+        if !self.draft.starts_with(text.as_str()) {
             self.draft = if self.draft.trim().is_empty() { text.to_string() } else { format!("{text}\n\n{}", self.draft) };
         }
         self.focus_composer = true;
