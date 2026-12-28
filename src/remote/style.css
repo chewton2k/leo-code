@@ -3583,8 +3583,9 @@ pre code {
   flex: none;
 }
 
+
 main.sub.barred {
-  padding-bottom: calc(104px + env(safe-area-inset-bottom));
+  padding-bottom: calc(var(--bar-h, 68px) + 36px + env(safe-area-inset-bottom));
 }
 
 .row-link {
@@ -4597,6 +4598,14 @@ header[data-mode="sub"] #heading {
   text-align: center;
 }
 
+header[data-mode="sub"]:has(#undo-btn:not([hidden])) {
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+}
+
+header[data-mode="sub"]:has(#undo-btn:not([hidden])) #heading {
+  text-align: left;
+}
+
 header[data-mode="sub"] h1 {
   font-size: 18px;
   font-weight: 650;
@@ -5330,4 +5339,95 @@ main.sub {
     transition-duration: 0.01ms !important;
     animation: none !important;
   }
+}
+
+.readonly-bar.is-form.is-visible {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 26px;
+}
+
+.readonly-bar [hidden] {
+  display: none;
+}
+
+#commit-message {
+  width: 100%;
+  min-height: 46px;
+  padding: 0 14px;
+  background: var(--code);
+  border: 1px solid var(--card-line);
+  border-radius: 16px;
+  color: var(--text);
+  font-size: 16px;
+}
+
+#commit-message:focus {
+  border-color: var(--agent);
+  outline: none;
+}
+
+.readonly-bar.is-form button {
+  overflow: hidden;
+  padding: 0 16px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+#changes-bar-alt {
+  background: var(--tint);
+  color: var(--text);
+}
+
+.undo-pill {
+  white-space: nowrap;
+}
+
+.file-head {
+  display: flex;
+  align-items: stretch;
+}
+
+.group .disclosure-fold + .file-head {
+  border-top: 1px solid var(--card-line);
+}
+
+.file-head .row {
+  flex: 1;
+  min-width: 0;
+  padding-right: 6px;
+}
+
+.file-more {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 48px;
+  padding: 0;
+  background: transparent;
+  border-radius: 0;
+}
+
+.file-more .glyph {
+  color: var(--muted);
+  stroke-width: 3;
+}
+
+.commit-ok {
+  margin-bottom: 10px;
+  padding: 13px 16px;
+  color: var(--good);
+  font-weight: 600;
+  border: 1px solid color-mix(in srgb, var(--good) 35%, transparent);
+  border-radius: var(--radius-card);
+}
+
+.sheet-stack .sheet-btn:not(.primary) {
+  background: var(--tint);
+}
+
+.sheet-btn.danger {
+  color: var(--bad);
 }

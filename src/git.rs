@@ -708,6 +708,34 @@ pub fn review(target: &Target, action: Move) -> Result<Option<Discarded>, String
     Ok(Some(Discarded::Hunk { patch, staged: *staged, before, after }))
 }
 
+pub fn discard_file(root: &str, file: &FileChange) -> Result<String, String> {
+    let path = file.path.as_str();
+    if seen(root, path, file.renamed_from.as_deref()) != file.seen {
+        return Err(format!("{path} changed since this diff was read. Nothing was changed."));
+    }
+    let saved = snapshot(root, ACTION_TIMEOUT)?;
+    if file.untracked {
+        discard_new(root, path)?;
+    } else {
+        let paths: Vec<&str> = std::iter::once(path).chain(file.renamed_from.as_deref()).collect();
+        let (patch, cut) = diff_bytes(root, &[], &paths, READ_TIMEOUT)?;
+        if cut || patch.is_empty() {
+            return Err(format!("{path} is too large to discard from here. Nothing was changed."));
+        }
+        apply_patch(root, &patch, &["--reverse"]).map_err(|e| format!("{path} could not be changed, so nothing was. {e}"))?;
+    }
+    Ok(split_snap(&saved).0.to_string())
+}
+
+pub fn unpushed(cwd: &str) -> Option<usize> {
+    git_timed(cwd, &["remote", "get-url", "origin"], READ_TIMEOUT).ok()?;
+    git_timed(cwd, &["rev-list", "--count", "HEAD", "--not", "--remotes=origin"], READ_TIMEOUT).ok()?.trim().parse().ok()
+}
+
+pub fn push_head(cwd: &str) -> Result<(), String> {
+    git(cwd, &["push", "-u", "origin", "HEAD"]).map(drop)
+}
+
 fn read_saved(root: &str, path: &str) -> Result<Option<Saved>, String> {
     let file = Path::new(root).join(path);
     let read = |e: std::io::Error| format!("{path}: {e}");

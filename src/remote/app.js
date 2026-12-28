@@ -42,6 +42,9 @@ const unarchiveBtn = byId("unarchive");
 const changesBar = byId("changes-bar");
 const changesBarText = byId("changes-bar-text");
 const changesBarBtn = byId("changes-bar-btn");
+const changesBarAlt = byId("changes-bar-alt");
+const commitMessage = byId("commit-message");
+const undoBtn = byId("undo-btn");
 const fileBar = byId("file-bar");
 const fileAskBtn = byId("file-ask-btn");
 const actionSheet = byId("action-sheet");
@@ -262,6 +265,8 @@ let keepPick = "time";
 let keepTime = "23:00";
 let prDraft = { title: "", body: "" };
 let mergeSettle = true;
+const commitDrafts = new Map();
+let committed = null;
 let actionSheetToken = 0;
 const actionInFlight = new Set();
 let infoSheetOpen = false;
@@ -1105,6 +1110,11 @@ function syncNoteInset() {
 if (typeof ResizeObserver === "function") {
   new ResizeObserver(() => syncComposerInset()).observe(composer);
   new ResizeObserver(() => syncNoteInset()).observe(noteEl);
+  new ResizeObserver(() => {
+    const height = changesBar.offsetHeight;
+    if (height) document.documentElement.style.setProperty("--bar-h", `${height}px`);
+    else document.documentElement.style.removeProperty("--bar-h");
+  }).observe(changesBar);
 }
 
 function tile(name) {
@@ -5124,83 +5134,193 @@ function splitFilePath(path) {
   return [raw.slice(0, slash), raw.slice(slash + 1)];
 }
 
-function syncChangesBar(data) {
-  const show = Boolean(may("send") && view.name === "changes" && data && !data.readonly && data.hasRepo && !data.prError);
-  if (!show) {
-    changesBar.classList.remove("is-visible");
-    changesBar.setAttribute("aria-hidden", "true");
-    changesBar.inert = true;
-    return;
-  }
+function hideChangesBar() {
+  changesBar.classList.remove("is-visible");
+  changesBar.setAttribute("aria-hidden", "true");
+  changesBar.inert = true;
+}
+
+function prAction(data) {
+  if (!data.hasRepo || data.prError) return null;
   const pr = data.pr;
   const openPr = pr && pr.state === "OPEN" ? pr : null;
   const hasFiles = Array.isArray(data.files) && data.files.length > 0;
-  if (!openPr && !hasFiles) {
-    changesBar.classList.remove("is-visible");
-    changesBar.setAttribute("aria-hidden", "true");
-    changesBar.inert = true;
-    return;
-  }
-  let text = "";
-  let btnLabel = "";
-  let disabled = false;
-  let onClick = null;
+  if (!openPr && !hasFiles) return null;
   if (!openPr) {
-    if (data.walled) {
-      text = "Walled thread";
-      disabled = true;
-    } else if (data.onDefaultBranch) {
-      text = data.branch ? `On ${data.branch}` : "On default branch";
-      disabled = true;
-    } else {
-      text = pr ? "Ready for a new pull request" : "No pull request yet";
-      disabled = false;
-      onClick = () => openCreatePrSheet(data);
+    if (data.walled) return { text: "Walled thread", label: "Create PR" };
+    if (data.onDefaultBranch) return { text: data.branch ? `On ${data.branch}` : "On default branch", label: "Create PR" };
+    return { text: pr ? "Ready for a new pull request" : "No pull request yet", label: "Create PR", run: () => openCreatePrSheet(data) };
+  }
+  const failed = openPr.checks.filter((c) => c.state === "failed").length;
+  if (failed > 0) {
+    const fixing = Boolean(data.fixing) || (changesFixing && changesFixingThread === current);
+    return {
+      text: fixing ? `${data.provider || "Agent"} is fixing it` : `${failed} ${failed === 1 ? "check" : "checks"} failed`,
+      label: fixing ? "Fixing\u2026" : "Fix failing checks",
+      run: fixing ? null : () => runPrFix(openPr),
+    };
+  }
+  if (openPr.checks.some((c) => c.state === "pending")) return { text: "Checks running", label: "Merge" };
+  if (openPr.draft) return { text: "Draft pull request", label: "Merge" };
+  if (openPr.conflicting) return { text: "Merge conflicts", label: "Merge" };
+  if (data.walled) return { text: "Walled thread", label: "Merge" };
+  return { text: "Ready to merge", label: "Merge", run: () => openMergeSheet(openPr, data) };
+}
+
+function plural(n, word) {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+function gitStep(data) {
+  if (!may("approve") || data.gitBlocked || !data.hasRepo) return null;
+  if (data.toCommit > 0) return "commit";
+  if (data.unpushed > 0 && data.branch && data.localHead) return "push";
+  return null;
+}
+
+function syncChangesBar(data) {
+  const live = Boolean(view.name === "changes" && data && !data.readonly && may("send"));
+  const offered = live && may("approve") ? data.undo : null;
+  undoBtn.hidden = !offered;
+  undoBtn.onclick = offered ? () => openUndoSheet(offered) : null;
+  if (view.name === "changes") headerActions.hidden = !offered;
+  if (!live) return hideChangesBar();
+  const busy = actionInFlight.has(`git:${current}`);
+  const step = gitStep(data);
+  let action = prAction(data);
+  if (action?.run && action.label !== "Fix failing checks" && !may("approve")) {
+    action = { text: action.label === "Merge" ? "Merge on your Mac" : "Create it on your Mac", label: action.label };
+  }
+  if (!step && data.toCommit > 0 && data.gitBlocked && data.pr?.state !== "OPEN" && !data.walled) {
+    action = { text: "Commit once it stops", label: "Commit" };
+  }
+  if (!step && !action) return hideChangesBar();
+  changesBar.classList.toggle("is-form", Boolean(step));
+  changesBarText.hidden = Boolean(step);
+  commitMessage.hidden = step !== "commit";
+  changesBarAlt.hidden = !(step && action?.run);
+  changesBarAlt.textContent = step ? action?.label || "" : "";
+  changesBarAlt.onclick = step ? action?.run || null : null;
+  if (step === "commit") {
+    if (commitMessage.dataset.thread !== current || document.activeElement !== commitMessage) {
+      commitMessage.value = commitDrafts.get(current) ?? (data.title || "").slice(0, 200);
     }
-    btnLabel = "Create PR";
+    commitMessage.dataset.thread = current;
+    commitMessage.oninput = () => {
+      commitDrafts.set(current, commitMessage.value);
+      changesBarBtn.disabled = busy || !commitMessage.value.trim();
+    };
+    changesBarBtn.textContent = busy ? "Committing\u2026" : `Commit ${plural(data.toCommit, "file")}`;
+    changesBarBtn.disabled = busy || !commitMessage.value.trim();
+    changesBarBtn.onclick = () => runCommit(data);
+  } else if (step === "push") {
+    changesBarBtn.textContent = busy ? "Pushing\u2026" : `Push ${plural(data.unpushed, "commit")} to origin/${data.branch}`;
+    changesBarBtn.disabled = busy;
+    changesBarBtn.onclick = () => runPush(data);
   } else {
-    const failed = openPr.checks.filter((c) => c.state === "failed").length;
-    const pending = openPr.checks.filter((c) => c.state === "pending").length;
-    if (failed > 0) {
-      const fixing = Boolean(data.fixing) || (changesFixing && changesFixingThread === current);
-      text = fixing ? `${data.provider || "Agent"} is fixing it` : `${failed} ${failed === 1 ? "check" : "checks"} failed`;
-      btnLabel = fixing ? "Fixing\u2026" : "Fix failing checks";
-      disabled = fixing;
-      onClick = () => runPrFix(openPr);
-    } else if (pending > 0) {
-      text = "Checks running";
-      btnLabel = "Merge";
-      disabled = true;
-    } else if (openPr.draft) {
-      text = "Draft pull request";
-      btnLabel = "Merge";
-      disabled = true;
-    } else if (openPr.conflicting) {
-      text = "Merge conflicts";
-      btnLabel = "Merge";
-      disabled = true;
-    } else if (data.walled) {
-      text = "Walled thread";
-      btnLabel = "Merge";
-      disabled = true;
-    } else {
-      text = "Ready to merge";
-      btnLabel = "Merge";
-      disabled = false;
-      onClick = () => openMergeSheet(openPr, data);
-    }
+    changesBarText.textContent = action.text;
+    changesBarBtn.textContent = action.label;
+    changesBarBtn.disabled = !action.run;
+    changesBarBtn.onclick = action.run || null;
   }
-  if (!disabled && btnLabel !== "Fix" && !may("approve")) {
-    text = btnLabel === "Merge" ? "Merge on your Mac" : "Create it on your Mac";
-    disabled = true;
-  }
-  changesBarText.textContent = text;
-  changesBarBtn.textContent = btnLabel;
-  changesBarBtn.disabled = disabled;
-  changesBarBtn.onclick = onClick;
   changesBar.classList.add("is-visible");
   changesBar.setAttribute("aria-hidden", "false");
   changesBar.inert = false;
+}
+
+async function runGit(action, body) {
+  const thread = current;
+  const key = `git:${thread}`;
+  if (actionInFlight.has(key)) return null;
+  actionInFlight.add(key);
+  if (changesData) syncChangesBar(changesData);
+  let made = null;
+  try {
+    made = await apiAction(`/api/threads/${thread}/${action}`, body, 125000);
+  } catch (error) {
+    if (error?.status === 401) signedOut();
+    else note(error?.message || "That did not go through. Try again.", "error");
+  }
+  if (current === thread) await poll();
+  actionInFlight.delete(key);
+  if (current === thread && changesData) syncChangesBar(changesData);
+  return made;
+}
+
+async function runCommit(data) {
+  const thread = current;
+  const message = commitMessage.value.trim();
+  if (!message) return;
+  commitMessage.blur();
+  const files = data.toCommit;
+  const made = await runGit("commit", { message, version: data.version });
+  if (!made) return;
+  commitDrafts.delete(thread);
+  const [sha, ...subject] = String(made.commit || "").split(" ");
+  committed = { thread, sha, subject: subject.join(" "), files };
+  if (current === thread && changesData) showChanges(changesData);
+}
+
+async function runPush(data) {
+  const made = await runGit("push", { head: data.localHead, branch: data.branch });
+  if (!made) return;
+  committed = null;
+  note(`Pushed to origin/${made.branch}`, "good");
+  if (view.name === "changes" && changesData) showChanges(changesData);
+}
+
+function confirmSheet(title, ask, yes, no, run) {
+  const go = button(yes, "sheet-btn danger", () => {
+    closeActionSheet(true);
+    run();
+  });
+  const keep = button(no, "sheet-btn", () => closeActionSheet(true));
+  openActionSheet(title, [el("p", "sheet-ask", ask), go, keep]);
+}
+
+function openUndoSheet(undo) {
+  const one = undo.files === 1;
+  const said = String(undo.message || "").replace(/[.!?\s]+$/, "");
+  const before = said ? `before "${said}"` : "before the last turn";
+  confirmSheet(
+    "Undo the last turn?",
+    `${plural(undo.files, "file")} ${one ? "goes back to how it was" : "go back to how they were"} ${before}. Edits you made to ${one ? "it" : "them"} since are lost too.`,
+    `Undo ${plural(undo.files, "file")}`,
+    one ? "Keep it" : "Keep them",
+    async () => {
+      const made = await runGit("undo", { item: undo.item, files: undo.files });
+      if (made) note(`Undid ${plural(made.files, "file")}`, "good");
+    },
+  );
+}
+
+function openDiscardSheet(file) {
+  confirmSheet(
+    "Discard this file\u2019s changes?",
+    `${file.path} goes back to the last commit, and a new file is deleted. The thread notes how to get it back.`,
+    "Discard changes",
+    "Keep it",
+    async () => {
+      const made = await runGit("discard", { path: file.path, seen: file.seen });
+      if (made) note(`Discarded ${splitFilePath(made.path)[1]}`, "good");
+    },
+  );
+}
+
+function committedCard(data, done) {
+  const section = el("section", "block");
+  section.append(el("div", "commit-ok", `Committed ${done.sha}`));
+  const card = el("div", "group");
+  const row = el("div", "row");
+  const label = el("span", "label");
+  label.append(
+    el("span", "name", done.subject),
+    el("span", "meta", `${plural(done.files, "file")}, just now${data.unpushed > 0 ? ", not pushed" : ""}`),
+  );
+  row.append(label);
+  card.append(row);
+  section.append(card);
+  return section;
 }
 
 function checkVisual(state) {
@@ -5483,7 +5603,9 @@ function showChanges(data) {
   const filesMore = Math.max(0, Number(data.filesMore) || 0);
   const pr = data.pr;
   const syncWarn = localSyncWarning(data);
-  const drawKey = "changes:" + JSON.stringify([current, data]);
+  const done = committed && committed.thread === current ? committed : null;
+  const canDiscard = may("approve") && !data.gitBlocked;
+  const drawKey = "changes:" + JSON.stringify([current, data, done, canDiscard]);
   draw(data, () => {
     const browse = el("section", "block");
     const all = el("div", "group");
@@ -5491,10 +5613,10 @@ function showChanges(data) {
     open.append(icon("folder", "glyph"), el("span", "name", "All files"), icon("chevron", "row-chevron"));
     all.append(open);
     browse.append(all);
+    const blocks = done ? [committedCard(data, done)] : [];
     if (!pr && !files.length && !data.prError && !data.diffError) {
-      return [stateCard("No changes yet", "Files this thread edits show here.", stateIcon("file")), browse];
+      return done ? [...blocks, browse] : [stateCard("No changes yet", "Files this thread edits show here.", stateIcon("file")), browse];
     }
-    const blocks = [];
     if (pr || data.prError) {
       const prSection = el("section", "block");
       prSection.append(sectionLabel("Pull request"));
@@ -5638,12 +5760,24 @@ function showChanges(data) {
           else changesOpenFiles.delete(fileKey);
           toggleFold(row, fold, turn, next);
         });
-        card.append(row, fold);
+        if (canDiscard && file.discard) {
+          const head = el("div", "file-head");
+          const more = button("", "file-more", () => openDiscardSheet(file));
+          more.setAttribute("aria-label", `Discard changes to ${name}`);
+          more.append(icon("dots", "glyph"));
+          head.append(row, more);
+          card.append(head, fold);
+        } else {
+          card.append(row, fold);
+        }
       }
       if (filesMore > 0) {
         card.append(el("div", "diff-note files-more", `Showing first ${files.length} files (${filesMore} more not shown).`));
       }
       fileSection.append(card);
+      if (canDiscard && files.some((f) => f.discard)) {
+        fileSection.append(el("p", "setting-footer", "Tap the dots on a file to discard just that file."));
+      }
       blocks.push(fileSection);
     }
     blocks.push(browse);
@@ -6238,6 +6372,7 @@ function route() {
   filesBtn.hidden = true;
   changesBtn.hidden = true;
   changesBtn.dataset.sig = "";
+  undoBtn.hidden = true;
   stopBtn.hidden = true;
   pillDivider.hidden = true;
   chatNewBtn.hidden = true;
