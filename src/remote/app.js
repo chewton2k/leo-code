@@ -867,7 +867,8 @@ function pairCard(title, message) {
     submitBtn.disabled = false;
   });
   form.append(input, submitBtn);
-  return stateCard(title, message, null, form);
+  const tip = isStandalone() ? " Scanning the code opens your browser instead of this app, so use Copy link and paste it here." : "";
+  return stateCard(title, message + tip, null, form);
 }
 
 const tooLong = (text) => new TextEncoder().encode(text).length > 32000;
