@@ -287,14 +287,16 @@ func handleDial(
 	}
 }
 
-func peerShortName(ps *ipnstate.PeerStatus) string {
-	if dns := strings.TrimSuffix(ps.DNSName, "."); dns != "" {
-		short, _, _ := strings.Cut(dns, ".")
-		if short != "" {
-			return strings.ToLower(short)
-		}
+func ownName(st *ipnstate.Status, ps *ipnstate.PeerStatus) string {
+	if st.Self == nil {
+		return ""
 	}
-	return strings.ToLower(strings.TrimSpace(ps.HostName))
+	_, ours, _ := strings.Cut(strings.TrimSuffix(strings.ToLower(st.Self.DNSName), "."), ".")
+	short, suffix, _ := strings.Cut(strings.TrimSuffix(strings.ToLower(ps.DNSName), "."), ".")
+	if ours == "" || suffix != ours {
+		return ""
+	}
+	return short
 }
 
 func listLeoPeers(st *ipnstate.Status) []peerEntry {
@@ -304,8 +306,8 @@ func listLeoPeers(st *ipnstate.Status) []peerEntry {
 		if ps == nil || (st.Self != nil && ps.ID != "" && ps.ID == st.Self.ID) {
 			continue
 		}
-		name := peerShortName(ps)
-		if !strings.HasPrefix(name, "leo-") || name == "" {
+		name := ownName(st, ps)
+		if !strings.HasPrefix(name, "leo-") {
 			continue
 		}
 		if _, dup := seen[name]; dup {
@@ -371,9 +373,7 @@ func resolvePeerDial(st *ipnstate.Status, raw string) (string, error) {
 			}
 		} else {
 			dns := strings.TrimSuffix(strings.ToLower(ps.DNSName), ".")
-			short := peerShortName(ps)
-			hn := strings.ToLower(strings.TrimSpace(ps.HostName))
-			if host == dns || host == short || host == hn {
+			if dns != "" && (host == dns || host == ownName(st, ps)) {
 				matched = true
 			}
 		}

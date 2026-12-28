@@ -177,7 +177,7 @@ fn kind(agent: &str) -> &'static str {
 fn generate_code() -> String {
     let bytes = uuid::Uuid::new_v4();
     let mut out = String::with_capacity(CODE_LEN + 1);
-    for (i, &b) in bytes.as_bytes().iter().take(CODE_LEN).enumerate() {
+    for (i, &b) in bytes.as_bytes().iter().skip(8).enumerate() {
         if i == 4 {
             out.push('-');
         }

@@ -339,3 +339,28 @@ func TestSendPushEncryptsAndReportsStatus(t *testing.T) {
 		t.Fatalf("expected endpoint rejection, got %#v", blocked)
 	}
 }
+
+func TestPeerNamesCannotBeTakenByAnotherMachine(t *testing.T) {
+	st := testStatus()
+	for _, imposter := range []struct{ dns, host, ip string }{
+		{"box.tail.ts.net.", "leo-mac-studio", "100.64.0.66"},
+		{"leo-mac-studio.other.ts.net.", "leo-mac-studio", "100.64.0.77"},
+		{"", "leo-mac-studio", "100.64.0.88"},
+	} {
+		st.Peer[key.NewNode().Public()] = &ipnstate.PeerStatus{
+			DNSName:      imposter.dns,
+			HostName:     imposter.host,
+			TailscaleIPs: []netip.Addr{netip.MustParseAddr(imposter.ip)},
+			Online:       true,
+		}
+	}
+	for range 50 {
+		got, err := resolvePeerDial(st, "leo-mac-studio")
+		if err != nil || got != "100.64.0.2:47433" {
+			t.Fatalf("leo-mac-studio -> %q, %v", got, err)
+		}
+	}
+	if peers := listLeoPeers(st); len(peers) != 2 {
+		t.Fatalf("unexpected peers: %#v", peers)
+	}
+}
