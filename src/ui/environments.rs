@@ -83,6 +83,23 @@ fn format_code_input(raw: &str) -> (String, usize) {
     (formatted, len)
 }
 
+fn code_box(ui: &mut Ui, input: &mut String) -> egui::Response {
+    let edit = egui::TextEdit::singleline(input).font(mono(26.0)).horizontal_align(Align::Center).frame(Frame::NONE).desired_width(ui.available_width());
+    let response = ui.add(edit);
+    if response.changed() {
+        let (formatted, _) = format_code_input(input);
+        let grew = formatted.len() > input.len();
+        *input = formatted;
+        if grew {
+            super::composer::cursor_to_end(ui.ctx(), response.id, input);
+        }
+    }
+    if input.is_empty() {
+        ui.painter().text(response.rect.center(), egui::Align2::CENTER_CENTER, "XXXX-XXXX", mono(26.0), p().faint.gamma_multiply(0.5));
+    }
+    response
+}
+
 fn identity(ui: &Ui, rect: egui::Rect, glyph: &str, name: &str, status: &str, dot: Option<Color32>, right: f32) {
     let painter = ui.painter();
     let tile = egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), egui::Vec2::splat(36.0));
@@ -680,22 +697,12 @@ impl App {
                     let mut submitted = false;
                     Frame::new().fill(p().raised).stroke(Stroke::new(2.0, border)).corner_radius(12).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        let edit = egui::TextEdit::singleline(input)
-                            .font(mono(26.0))
-                            .horizontal_align(Align::Center)
-                            .frame(Frame::NONE)
-                            .desired_width(ui.available_width());
-                        let response = ui.add(edit);
-                        if input.is_empty() {
-                            ui.painter().text(response.rect.center(), egui::Align2::CENTER_CENTER, "XXXX-XXXX", mono(26.0), p().faint.gamma_multiply(0.5));
-                        }
+                        let response = code_box(ui, input);
                         if !*manual && ui.memory(|m| m.focused().is_none()) {
                             response.request_focus();
                         }
                         submitted = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if response.changed() {
-                            let (formatted, _) = format_code_input(input);
-                            *input = formatted;
                             *error = None;
                         }
                     });
@@ -849,5 +856,22 @@ impl App {
         } else if keep || modal.should_close() {
             self.environments.removing_mac = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_code_typed_one_key_at_a_time_keeps_its_order() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut input = String::new();
+        for key in [None, None].into_iter().chain("k7qfm3xd".chars().map(Some)) {
+            let events = key.map(|c| egui::Event::Text(c.to_string())).into_iter().collect();
+            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| code_box(ui, &mut input).request_focus());
+        }
+        assert_eq!(input, "K7QF-M3XD");
     }
 }
