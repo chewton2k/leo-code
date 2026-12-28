@@ -405,6 +405,10 @@ pub(super) fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
         ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
         ui.add_space(8.0);
     }
+    settings_card(ui, rows);
+}
+
+pub(super) fn settings_card(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
     Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;

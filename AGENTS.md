@@ -17,6 +17,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/main.rs` | window options, startup |
 | `src/update.rs` | verifies and installs signed macOS app updates |
 | `src/remote.rs` | opt-in phone access over Tailscale: listener, pairing token, JSON API and the page in `src/remote/` |
+| `src/remote/devices.rs` | paired devices, their keys and levels, and the level each phone route needs |
 | `src/remote/push.rs` | which thread changes alert the phone, push subscriptions and keys |
 | `tailnet/` | Go helper that joins the tailnet with `tsnet`, relays phone connections to the app and sends web push |
 | `src/state.rs` | `State`, `Thread`, `Item`, `Kind` — the UI/core contract |
@@ -70,6 +71,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/git_history.rs` | the side panel's Git history: commit graph, search, folding, commit details and diffs |
 | `src/ui/activity.rs` | the side panel's Agents, Pull requests and Usage views |
 | `src/ui/settings.rs` | settings tabs, provider checks |
+| `src/ui/environments.rs` | the Environments tab in Settings: phone access, paired devices, pairing and removal |
 | `src/ui/widgets.rs` | shared widgets: blot, row, keycap, switch, choice, column |
 | `src/ui/toast.rs` | toasts |
 | `src/ui/palette.rs` | ⌘K command palette |

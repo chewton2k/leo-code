@@ -6,7 +6,7 @@ Leo keeps its data in `~/Library/Application Support/leo-code`, or in `LEO_DATA_
 - `threads/<id>.jsonl` — one transcript per thread
 - `memory/<project>.json` — bounded per-project memory, swarm blackboard entries and worker routing trajectories (secret-filtered; clearable in Settings → Agents)
 - `logs/leo-YYYYMMDD.jsonl` — event log
-- `mcp/phone-token-hash` — a SHA-256 fingerprint of the phone pairing token, not the token itself
+- `mcp/phone-devices` — each paired device's name, level, last connection and a SHA-256 fingerprint of its key, not the key itself
 - `mcp/tailnet/` — only with phone access: this device's Tailscale keys and state
 - `mcp/push-vapid`, `mcp/push-subs` — only with phone notifications: the key that signs alerts and the phones that asked for them
 - `editor-drafts.json` — code edits that were not on disk when you quit; removed once nothing is unsaved
@@ -16,4 +16,4 @@ After an update, the old version stays next to the app as `Leo Code (previous).a
 
 The Claude Code and Codex CLIs send task context to their providers using your accounts. Enabling task-based routing can send work to both providers. Leo checks GitHub for updates. Set `LEO_NO_UPDATE=1` to disable update checks. Treat local transcripts and logs as private project data.
 
-Phone access is off unless you turn it on in Settings → Phone. A bundled helper then joins your tailnet as its own device, listens on port 47433 and passes each connection to Leo over loopback. The helper's log upload to Tailscale is turned off. If a phone turns notifications on, alerts go out through its browser's push service (Apple's on iPhone), encrypted so only that phone can read them. See [phone access](phone.md).
+Phone access is off unless you turn it on in Settings → Environments. A bundled helper then joins your tailnet as its own device, listens on port 47433 and passes each connection to Leo over loopback. The helper's log upload to Tailscale is turned off. If a phone turns notifications on, alerts go out through its browser's push service (Apple's on iPhone), encrypted so only that phone can read them. See [phone access](phone.md).

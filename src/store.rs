@@ -313,6 +313,10 @@ impl Store {
         fs::read_to_string(self.dir.join("mcp").join(name)).ok()
     }
 
+    pub fn remove_secret(&self, name: &str) {
+        let _ = fs::remove_file(self.dir.join("mcp").join(name));
+    }
+
     pub fn save_secret(&self, name: &str, value: &str) -> Result<(), String> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
         let folder = self.dir.join("mcp");

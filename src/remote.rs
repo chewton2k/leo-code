@@ -1,8 +1,10 @@
+mod devices;
 mod push;
 mod settings;
 
 use crate::core::Core;
 use crate::state::*;
+pub use devices::Level;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -16,7 +18,6 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 const PORT: u16 = 47433;
-const TOKEN_FILE: &str = "phone-token-hash";
 const HEAD_CAP: usize = 8 * 1024;
 const BODY_CAP: usize = 64 * 1024;
 const ATTACHMENT_FILE_CAP: usize = 5 * 1024 * 1024;
@@ -103,7 +104,7 @@ type GhMock = Arc<dyn Fn(&str, &GhCall<'_>) -> Result<GhReply, String> + Send + 
 pub struct Remote {
     reach: Mutex<Reach>,
     https_host: Mutex<Option<String>>,
-    token_hash: Mutex<Option<String>>,
+    devices: Mutex<devices::Devices>,
     run: String,
     home: PathBuf,
     sent: Mutex<VecDeque<String>>,
@@ -111,7 +112,6 @@ pub struct Remote {
     icons: Mutex<Icons>,
     skies: Mutex<Skies>,
     totals: Mutex<Totals>,
-    seen: Mutex<Option<Instant>>,
     storage: Mutex<(Option<Instant>, Option<settings::Usage>)>,
     push: push::PushHub,
     #[cfg(test)]
@@ -120,12 +120,12 @@ pub struct Remote {
 
 impl Remote {
     fn load(core: &Core) -> Remote {
-        let token_hash = core.store.read_secret(TOKEN_FILE).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-        let push = push::PushHub::load(&core.store, token_hash.as_deref().unwrap_or_default());
+        let devices = devices::Devices::load(&core.store);
+        let push = push::PushHub::load(&core.store, devices.hashes());
         Remote {
             reach: Mutex::new(Reach::Off),
             https_host: Mutex::new(None),
-            token_hash: Mutex::new(token_hash),
+            devices: Mutex::new(devices),
             run: uuid::Uuid::new_v4().simple().to_string(),
             home: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
             sent: Mutex::default(),
@@ -133,7 +133,6 @@ impl Remote {
             icons: Mutex::default(),
             skies: Mutex::default(),
             totals: Mutex::default(),
-            seen: Mutex::default(),
             storage: Mutex::default(),
             push,
             #[cfg(test)]
@@ -151,34 +150,6 @@ impl Remote {
 
     pub(crate) fn observe_state(&self, state: &State) {
         self.push.observe_state(state);
-    }
-
-    pub fn paired(&self) -> bool {
-        self.token_hash.lock().unwrap().is_some()
-    }
-
-    pub fn seen_ago(&self) -> Option<Duration> {
-        self.seen.lock().unwrap().map(|at| at.elapsed())
-    }
-
-    pub fn new_link(&self, core: &Core, plain: bool) -> Result<String, String> {
-        let Reach::Listening(address) = self.reach() else { return Err("phone access is not listening".into()) };
-        let origin = self.https_host().filter(|_| !plain).map_or_else(|| format!("http://{address}"), |host| format!("https://{host}"));
-        Ok(format!("{origin}/#token={}", self.new_token(core)?))
-    }
-
-    fn new_token(&self, core: &Core) -> Result<String, String> {
-        let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let hash = fingerprint(&token);
-        core.store.save_secret(TOKEN_FILE, &hash)?;
-        self.push.revoke(&core.store, &hash);
-        *self.token_hash.lock().unwrap() = Some(hash);
-        *self.seen.lock().unwrap() = None;
-        Ok(token)
-    }
-
-    fn accepts(&self, token: &str) -> bool {
-        self.token_hash.lock().unwrap().as_ref().is_some_and(|hash| same(fingerprint(token).as_bytes(), hash.as_bytes()))
     }
 
     fn first_time(&self, key: String) -> bool {
@@ -500,6 +471,7 @@ struct Request {
     path: String,
     query: String,
     token: String,
+    agent: String,
     file_name: String,
     thread_id: String,
     body: Vec<u8>,
@@ -509,6 +481,23 @@ type Reply = (u16, &'static str, Vec<u8>);
 
 fn answer(code: u16, body: Value) -> Reply {
     (code, "application/json", body.to_string().into_bytes())
+}
+
+fn lacking(level: Level, request: &Request) -> Option<Reply> {
+    let parts: Vec<&str> = request.path.split('/').skip(1).collect();
+    let needed = devices::needs(&request.method, &parts);
+    let why = "This device is not allowed to do that. Change it on your Mac in Settings → Environments.";
+    (level < needed).then(|| answer(403, json!({"needs": needed, "error": why})))
+}
+
+fn turned_away(core: &Core, request: &Request) -> Option<Reply> {
+    if !request.path.starts_with("/api/") {
+        return None;
+    }
+    match core.remote.get().and_then(|r| r.level_of(&request.token)) {
+        Some(level) => lacking(level, request),
+        None => Some(answer(401, json!({}))),
+    }
 }
 
 fn is_upload(request: &Request) -> bool {
@@ -524,8 +513,8 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: IpAddr) {
         Ok((mut request, mut body, length)) => {
             if !core.lock().settings.remote {
                 answer(403, json!({}))
-            } else if request.path.starts_with("/api/") && !core.remote.get().is_some_and(|r| r.accepts(&request.token)) {
-                answer(401, json!({}))
+            } else if let Some(refusal) = turned_away(core, &request) {
+                refusal
             } else if is_upload(&request) {
                 if length == 0 {
                     answer(400, json!({}))
@@ -622,12 +611,14 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
         return Err(400);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let (mut token, mut file_name, mut thread_id, mut length) = (String::new(), String::new(), String::new(), 0);
+    let (mut token, mut agent, mut file_name, mut thread_id, mut length) = (String::new(), String::new(), String::new(), String::new(), 0);
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
         let value = value.trim();
         if name.eq_ignore_ascii_case("authorization") {
             token = value.strip_prefix("Bearer ").unwrap_or_default().to_string();
+        } else if name.eq_ignore_ascii_case("user-agent") {
+            agent = value.chars().take(256).collect();
         } else if name.eq_ignore_ascii_case("x-file-name") {
             file_name = value.chars().take(256).collect();
         } else if name.eq_ignore_ascii_case("x-thread-id") {
@@ -638,7 +629,7 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
             return Err(400);
         }
     }
-    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, file_name, thread_id, body: vec![] }, length))
+    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, agent, file_name, thread_id, body: vec![] }, length))
 }
 
 fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
@@ -672,15 +663,16 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
     if request.method == "GET" && parts == ["art.json"] {
         return answer(200, crate::ui::web_art());
     }
-    let Some(remote) = core.remote.get().filter(|r| r.accepts(&request.token)) else { return answer(401, json!({})) };
-    let first = remote.seen.lock().unwrap().replace(Instant::now()).is_none();
-    if first {
-        core.update(|_| {});
+    let Some(remote) = core.remote.get() else { return answer(401, json!({})) };
+    let Some(level) = remote.admit(core, &request.token, &request.agent) else { return answer(401, json!({})) };
+    if let Some(refusal) = lacking(level, request) {
+        return refusal;
     }
     match (request.method.as_str(), parts.as_slice()) {
         ("GET", ["api", "threads"]) => {
             let mut out = listing(&core.lock());
             out["alerts"] = remote.push.recent();
+            out["level"] = json!(level);
             answer(200, out)
         }
         ("GET", ["api", "usage"]) => answer(200, usage_json(&core.lock())),
@@ -690,7 +682,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         })),
         ("PATCH", ["api", "push", "prefs"]) => {
             let body = serde_json::from_slice(&request.body).map_err(|_| 400);
-            match body.and_then(|body| remote.push.update_prefs(&core.store, &body)) {
+            match body.and_then(|body| remote.push.update_prefs(&core.store, &body, &fingerprint(&request.token))) {
                 Ok(out) => answer(200, out),
                 Err(code) => answer(code, json!({})),
             }
@@ -738,9 +730,9 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
                     ["favorites"] => set_favorite(core, &body, peer).map(|out| (200, out)).map_err(|c| (c, String::new())),
                     ["folders"] => folders(&remote.home, &body).map(|found| (200, found)).map_err(|c| (c, String::new())),
                     ["history"] => past(&core.lock(), &body).map(|found| (200, found)).map_err(|c| (c, String::new())),
-                    ["push", "status"] => remote.push.status(&body).map(|out| (200, out)).map_err(|c| (c, String::new())),
+                    ["push", "status"] => remote.push.status(&body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| (c, String::new())),
                     ["push", "subscribe"] => remote.push.subscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| (c, String::new())),
-                    ["push", "unsubscribe"] => remote.push.unsubscribe(&core.store, &body).map(|out| (200, out)).map_err(|c| (c, String::new())),
+                    ["push", "unsubscribe"] => remote.push.unsubscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| (c, String::new())),
                     _ => Err((404, String::new())),
                 },
             };
@@ -2163,7 +2155,7 @@ mod tests {
             remote.home = dir.0.join("home");
             std::fs::create_dir_all(&remote.home).unwrap();
             let _ = core.remote.set(remote);
-            let token = core.remote.get().unwrap().new_token(&core).unwrap();
+            let token = core.remote.get().unwrap().add_device(&core, Level::Approve).0;
             let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
             tcp.set_nonblocking(true).unwrap();
             let addr = tcp.local_addr().unwrap();
@@ -2317,7 +2309,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_current_token_reaches_the_api_and_turning_it_off_refuses_everything() {
+    fn only_a_paired_device_reaches_the_api_and_turning_it_off_refuses_everything() {
         let r = Running::new();
         assert_eq!(r.request("GET", "/api/threads", "", "").0, 401);
         assert_eq!(r.request("GET", "/api/threads", "wrong", "").0, 401);
@@ -2329,15 +2321,172 @@ mod tests {
             assert_eq!(r.request("GET", path, "", "").0, 401, "{path}");
         }
         let remote = r.core.remote.get().unwrap();
-        assert!(remote.seen_ago().is_some());
-        remote.new_token(&r.core).unwrap();
-        assert!(remote.seen_ago().is_none());
+        assert!(remote.devices()[0].seen > 0);
+        remote.remove_device(&r.core, &remote.devices()[0].id).unwrap();
         assert_eq!(r.request("GET", "/api/threads", &r.token, "").0, 401);
-        assert!(remote.seen_ago().is_none(), "a refused phone does not count");
+        assert!(remote.devices().is_empty(), "a removed phone does not come back");
+        let token = remote.add_device(&r.core, Level::Approve).0;
         assert_eq!(r.request("GET", "/", "", "").0, 200);
         r.core.update(|st| st.settings.remote = false);
-        assert_eq!(r.get("/api/threads").0, 403);
+        assert_eq!(r.request("GET", "/api/threads", &token, "").0, 403);
         assert_eq!(r.request("GET", "/", "", "").0, 403);
+    }
+
+    fn snapshot(r: &Running) -> String {
+        let remote = r.core.remote.get().unwrap();
+        let devices: Vec<_> = remote.devices().into_iter().map(|d| (d.id, d.name, d.level)).collect();
+        let subs = r.core.store.read_secret("push-subs");
+        let uploads = std::fs::read_dir(r.core.store.dir().join("attachments")).map_or(0, Iterator::count);
+        let logged = r.core.event_count("remote");
+        let state = r.core.lock();
+        let threads: Vec<_> = state.threads.iter().map(|t| format!("{:?} {:?} {:?} {:?} {:?}", t.items, t.queue, t.status, t.archived, t.harness.until)).collect();
+        format!("{} {threads:?} {devices:?} {subs:?} {uploads} {logged}", serde_json::to_string(&*state).unwrap())
+    }
+
+    #[test]
+    fn every_route_is_allowed_or_refused_by_the_device_level() {
+        use Level::{Approve, Look, Send};
+        let model = CLAUDE_MODELS[0].0;
+        let endpoint = "https://web.push.apple.com/table";
+        for level in Level::ALL {
+            let r = Running::new();
+            r.core.update(|st| {
+                st.settings.claude.path = "/usr/bin/false".into();
+                st.settings.codex.path = "/usr/bin/false".into();
+            });
+            let remote = r.core.remote.get().unwrap();
+            std::fs::create_dir_all(remote.home.join("code")).unwrap();
+            let token = remote.add_device(&r.core, level).0;
+            let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+            let _agent = r.claude();
+            let item = r.ask(command("ls"));
+            let thread = format!("/api/threads/{}", r.id);
+            let at = |tail: &str| format!("{thread}/{tail}");
+            let routes: Vec<(&str, String, Value, Level, u16)> = vec![
+                ("GET", "/api/threads".into(), Value::Null, Look, 200),
+                ("GET", "/api/usage".into(), Value::Null, Look, 200),
+                ("GET", "/api/push".into(), Value::Null, Look, 200),
+                ("GET", "/api/settings".into(), Value::Null, Look, 200),
+                ("GET", thread.clone(), Value::Null, Look, 200),
+                ("GET", at("changes"), Value::Null, Look, 200),
+                ("GET", format!("/api/projects/{project}/icon"), Value::Null, Look, 404),
+                ("GET", "/api/sky/galaxy".into(), Value::Null, Look, 200),
+                ("POST", "/api/history".into(), json!({}), Look, 200),
+                ("POST", "/api/push/status".into(), json!({"endpoint": endpoint}), Look, 200),
+                ("POST", "/api/push/subscribe".into(), json!({"endpoint": endpoint, "keys": {"p256dh": "a", "auth": "b"}}), Look, 200),
+                ("PATCH", "/api/push/prefs".into(), json!({"endpoint": endpoint, "prefs": {"failed": false}}), Look, 200),
+                ("POST", "/api/push/unsubscribe".into(), json!({"endpoint": endpoint}), Look, 200),
+                ("POST", at(&format!("approvals/{item}")), json!({"allow": false}), Approve, 202),
+                ("POST", "/api/attachments".into(), json!("a file"), Send, 200),
+                ("POST", "/api/keep-working".into(), json!({"mode": "off"}), Send, 200),
+                ("POST", at("messages"), json!({"text": "hi"}), Send, 202),
+                ("POST", at("stop"), Value::Null, Send, 202),
+                ("POST", at("model"), json!({"provider": "claude", "model": model}), Send, 202),
+                ("POST", at("archive"), Value::Null, Send, 202),
+                ("POST", at("unarchive"), Value::Null, Send, 202),
+                ("POST", at("pr/fix"), json!({}), Send, 409),
+                ("POST", format!("/api/projects/{project}/threads"), json!({"provider": "codex", "text": "go"}), Send, 200),
+                ("PATCH", "/api/settings".into(), json!({"field": "notify", "value": false}), Approve, 200),
+                ("POST", "/api/favorites".into(), json!({"provider": "claude", "model": model, "favorite": true}), Approve, 200),
+                ("POST", "/api/folders".into(), json!({"path": ""}), Approve, 200),
+                ("POST", "/api/projects".into(), json!({"path": "code"}), Approve, 200),
+                ("POST", at("pr/create"), json!({}), Approve, 409),
+                ("POST", at("pr/merge"), json!({}), Approve, 409),
+                ("GET", "/api/devices".into(), Value::Null, Approve, 404),
+                ("POST", "/api/devices".into(), json!({"level": "approve"}), Approve, 404),
+                ("PATCH", "/api/devices".into(), json!({"level": "approve"}), Approve, 404),
+                ("DELETE", thread.clone(), Value::Null, Approve, 404),
+                ("POST", at("something-new"), json!({}), Approve, 404),
+                ("GET", "//api/threads".into(), Value::Null, Approve, 404),
+            ];
+            let arrange = |path: &str| {
+                r.core.edit(&r.id, |t| {
+                    t.status = if path.ends_with("/model") { Status::Idle } else if path.contains("approvals") { Status::WaitingApproval } else { Status::Running };
+                    t.archived = path.ends_with("/unarchive");
+                    t.harness.until = Some(crate::state::Until { at: i64::MAX, started: 0, mission: String::new(), idle: 0 });
+                });
+            };
+            let ask = |method: &str, path: &str, body: &Value| {
+                let body = if body.is_null() { String::new() } else { body.to_string() };
+                r.request(method, path, &token, &body)
+            };
+
+            arrange("approvals");
+            let before = snapshot(&r);
+            for (method, path, body, needs, _) in routes.iter().filter(|route| level < route.3) {
+                let (code, out) = ask(method, path, body);
+                assert_eq!(code, 403, "{level:?} {method} {path}");
+                assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["needs"], json!(needs), "{level:?} {method} {path}");
+                assert_eq!(snapshot(&r), before, "{level:?} {method} {path} changed something");
+            }
+            for (method, path, body, _, expected) in routes.iter().filter(|route| level >= route.3) {
+                arrange(path);
+                assert_eq!(ask(method, path, body).0, *expected, "{level:?} {method} {path}");
+            }
+            assert_eq!(remote.devices().iter().map(|d| d.level).collect::<Vec<_>>(), [Approve, level], "no request changes a level");
+            let made: Vec<String> = r.core.lock().threads.iter().map(|t| t.id.clone()).collect();
+            made.iter().for_each(|id| r.core.cancel(id));
+        }
+    }
+
+    #[test]
+    fn a_level_is_refused_from_the_head_alone_and_changes_at_once() {
+        let r = Running::new();
+        let remote = r.core.remote.get().unwrap();
+        let (token, id) = remote.add_device(&r.core, Level::Look);
+        let head = format!("POST /api/attachments HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 5000\r\n\r\n");
+        assert_eq!(r.raw(&head).0, 403);
+        let send = || r.request("POST", &format!("/api/threads/{}/stop", r.id), &token, "").0;
+        let level = || serde_json::from_str::<Value>(&r.request("GET", "/api/threads", &token, "").1).unwrap()["level"].clone();
+        assert_eq!((send(), level()), (403, json!("look")));
+        remote.set_level(&r.core, &id, Level::Send).unwrap();
+        assert_eq!((send(), level()), (202, json!("send")));
+        remote.set_level(&r.core, &id, Level::Look).unwrap();
+        assert_eq!(send(), 403);
+    }
+
+    #[test]
+    fn removing_a_device_drops_only_its_key_and_its_notifications() {
+        let r = Running::new();
+        let remote = r.core.remote.get().unwrap();
+        let (token, id) = remote.add_device(&r.core, Level::Look);
+        let (mine, theirs) = ("https://web.push.apple.com/mine", "https://web.push.apple.com/theirs");
+        let keys = |endpoint: &str| json!({"endpoint": endpoint, "keys": {"p256dh": "a", "auth": "b"}}).to_string();
+        assert_eq!(r.request("POST", "/api/push/subscribe", &r.token, &keys(mine)).0, 200);
+        assert_eq!(r.request("POST", "/api/push/subscribe", &token, &keys(theirs)).0, 200);
+
+        let other = json!({"endpoint": mine, "prefs": {"failed": false}}).to_string();
+        assert_eq!(r.request("PATCH", "/api/push/prefs", &token, &other).0, 404);
+        assert_eq!(r.request("POST", "/api/push/unsubscribe", &token, &other).0, 200);
+        assert!(r.request("POST", "/api/push/status", &token, &other).1.contains("\"subscribed\":false"));
+        let (_, kept) = r.send("/api/push/status", json!({"endpoint": mine}));
+        assert_eq!((kept["subscribed"].as_bool(), kept["prefs"]["failed"].as_bool()), (Some(true), Some(true)));
+
+        remote.push.handle_helper_line(r#"{"vapid":{"public":"PUB","private":"PRIV"}}"#, &r.core.store);
+        let fail = || {
+            r.core.edit(&r.id, |t| t.status = Status::Running);
+            remote.observe_state(&r.core.lock());
+            r.core.edit(&r.id, |t| t.status = Status::Failed);
+            remote.observe_state(&r.core.lock());
+            remote.push.dispatch();
+        };
+        remote.observe_state(&r.core.lock());
+        fail();
+        remote.remove_device(&r.core, &id).unwrap();
+        let queued = remote.push.drain_commands();
+        assert!(queued.iter().any(|line| line.contains(mine)) && !queued.iter().any(|line| line.contains(theirs)), "{queued:?}");
+        fail();
+        let sent = remote.push.drain_commands();
+        assert!(sent.len() == 1 && sent[0].contains(mine), "{sent:?}");
+
+        assert_eq!(r.request("GET", "/api/threads", &token, "").0, 401);
+        assert_eq!(r.request("POST", "/api/push/subscribe", &token, &keys(theirs)).0, 401);
+        assert_eq!(r.get("/api/threads").0, 200);
+        let subs = r.core.store.read_secret("push-subs").unwrap();
+        assert!(subs.contains(mine) && !subs.contains(theirs));
+        let reloaded = Remote::load(&r.core);
+        assert_eq!(reloaded.level_of(&r.token), Some(Level::Approve));
+        assert_eq!(reloaded.level_of(&token), None);
     }
 
     #[test]
@@ -2600,34 +2749,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_fingerprint_of_the_token_is_kept_on_disk() {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fingerprint("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        let dir = TestDir::new();
-        let core = dir.core();
-        let remote = Remote::load(&core);
-        assert!(!remote.paired() && !remote.accepts(""));
-        let token = remote.new_token(&core).unwrap();
-        let file = dir.0.join("mcp").join(TOKEN_FILE);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), fingerprint(&token));
-        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::metadata(dir.0.join("mcp")).unwrap().permissions().mode() & 0o777, 0o700);
-        assert!(Remote::load(&core).accepts(&token));
-        std::fs::write(&file, "").unwrap();
-        assert!(!Remote::load(&core).paired());
-    }
-
-    #[test]
-    fn restarting_delegation_keeps_the_phone_token_and_never_follows_a_linked_folder() {
+    fn restarting_delegation_keeps_the_paired_devices_and_never_follows_a_linked_folder() {
         let dir = TestDir::new();
         let core = dir.core();
         let folder = dir.0.join("mcp");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("old.json"), "{}").unwrap();
-        std::fs::write(folder.join(TOKEN_FILE), "hash").unwrap();
+        std::fs::write(folder.join("phone-devices"), "[]").unwrap();
         crate::mcp::start(&core, folder.clone()).unwrap();
         assert!(!folder.join("old.json").exists());
-        assert!(folder.join(TOKEN_FILE).exists());
+        assert!(folder.join("phone-devices").exists());
         let other = dir.core();
         let linked = dir.0.join("linked");
         let elsewhere = dir.0.join("elsewhere");
@@ -3104,7 +3235,7 @@ mod tests {
         });
         let (code, body) = r.request("GET", "/api/settings", &r.token, "");
         assert_eq!(code, 200);
-        let hash = r.core.store.read_secret(TOKEN_FILE).unwrap();
+        let hash = fingerprint(&r.token);
         for secret in [r.token.as_str(), hash.as_str(), "/secret/bin", "secret-setup", "secret instructions"] {
             assert!(!body.contains(secret), "{secret}");
         }
@@ -3258,15 +3389,15 @@ mod tests {
         assert_eq!((code, prefs["prefs"]["failed"].as_bool()), (200, Some(false)));
 
         assert!(remote.set_reach(Reach::Listening("100.101.2.3:47433".parse().unwrap())));
-        let link = remote.new_link(&r.core, false).unwrap();
+        let link = remote.pair(&r.core, Level::Approve, false).unwrap().0;
         assert!(link.starts_with("https://leo-mac.tail1234.ts.net/#token="), "{link}");
-        assert_eq!(remote.push.status(&json!({"endpoint": ep})).unwrap()["subscribed"], false);
+        assert_eq!(remote.push.status(&json!({"endpoint": ep}), &fingerprint(&r.token)).unwrap()["subscribed"], true, "pairing another device signs nothing out");
 
         for https in [true, false] {
             if !https {
                 assert!(remote.set_https_host(None));
             }
-            let plain_link = remote.new_link(&r.core, https).unwrap();
+            let plain_link = remote.pair(&r.core, Level::Approve, https).unwrap().0;
             assert!(plain_link.starts_with("http://100.101.2.3:47433/#token="), "{plain_link}");
         }
 
@@ -3276,7 +3407,7 @@ mod tests {
         r.core.update(|st| st.settings.remote = true);
         r.core.edit(&r.id, |t| t.status = Status::Running);
         r.core.edit(&r.id, |t| (t.status, t.final_text) = (Status::Idle, Some("All green".into())));
-        let token = remote.new_token(&r.core).unwrap();
+        let token = remote.add_device(&r.core, Level::Look).0;
         let (code, body) = r.request("GET", "/api/threads", &token, "");
         let list: Value = serde_json::from_str(&body).unwrap();
         assert_eq!((code, list["alerts"][0]["kind"].as_str(), list["alerts"][0]["detail"].as_str()), (200, Some("finished"), Some("All green")));

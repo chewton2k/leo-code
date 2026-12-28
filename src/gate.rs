@@ -1263,6 +1263,7 @@ mod tests {
             ("gh repo delete me/repo --yes", "block"),
             ("cat ~/.ssh/id_ed25519", "block"),
             ("cat \"$HOME/Library/Application Support/leo-code/mcp/phone-token-hash\"", "block"),
+            ("cat \"$HOME/Library/Application Support/leo-code/mcp/phone-devices\"", "block"),
             ("echo x > ~/Library/Application\\ Support/leo-code/mcp/phone-token-hash", "block"),
             ("cat \"$HOME/Library/Application Support/leo-code/mcp/tailnet/tailscaled.state\"", "block"),
             ("echo x > \"${HOME}/Library/Application Support/leo-code/mcp/phone-token-hash\"", "block"),
