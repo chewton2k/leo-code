@@ -9,6 +9,7 @@ const agentsDot = byId("agents-dot");
 const composeFab = byId("compose-fab");
 const headerActions = byId("header-actions");
 const addProjectBtn = byId("add-project-btn");
+const changesBtn = byId("changes-btn");
 const stopBtn = byId("stop");
 const pillDivider = byId("pill-divider");
 const chatNewBtn = byId("chat-new-btn");
@@ -20,6 +21,13 @@ const attachInput = byId("attach-input");
 const attachBtn = byId("attach-btn");
 const readonlyBar = byId("readonly");
 const unarchiveBtn = byId("unarchive");
+const changesBar = byId("changes-bar");
+const changesBarText = byId("changes-bar-text");
+const changesBarBtn = byId("changes-bar-btn");
+const actionSheet = byId("action-sheet");
+const actionBackdrop = byId("action-backdrop");
+const actionTitle = byId("action-title");
+const actionBody = byId("action-body");
 const sendBtn = byId("send-btn");
 const modelChip = byId("model-chip");
 const composerHint = byId("composer-hint");
@@ -134,6 +142,10 @@ const PATHS = {
   gauge: ["M12 14l4-4", "M3.34 19a10 10 0 1 1 17.32 0"],
   lock: ["M7 11V8a5 5 0 0 1 10 0v3", "M5 11h14v10H5z"],
   cube: ["M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z", "M12 12l8-4.5", "M12 12v9", "M12 12L4 7.5"],
+  diff: ["M12 5v10", "M7 10h10", "M7 19h10"],
+  okCircle: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M8.5 12.5l2.5 2.5 4.5-5"],
+  badCircle: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M15 9l-6 6", "M9 9l6 6"],
+  clockCircle: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 7v5l3 2"],
   plug: ["M9 3v5", "M15 3v5", "M6.5 8h11v3a5.5 5.5 0 0 1-11 0z", "M12 16.5V21"],
   palette: ["M12 3.5a8.5 8.5 0 1 0 0 17c1.4 0 1.9-1 1.5-2-.6-1.5.3-2.7 1.8-2.7h2.2c1.8 0 3-1.3 3-3.3 0-5-3.8-9-8.5-9z", "M8 11h.01", "M11 7.8h.01", "M15.5 8.8h.01"],
   chat: ["M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z"],
@@ -186,6 +198,21 @@ let skyScene = "";
 let skyBlobUrl = "";
 let pickerOpen = false;
 let projectSheetOpen = false;
+let actionSheetOpen = false;
+let changesData = null;
+let changesThread = "";
+let changesChecksOpen = false;
+let changesFixing = false;
+let changesFixingThread = "";
+let changesErrorShown = false;
+const changesOpenFiles = new Set();
+let keepWorkingData = { mode: "off", at: null, time: "23:00", count: 0, running: 0 };
+let keepPick = "time";
+let keepTime = "23:00";
+let prDraft = { title: "", body: "" };
+let mergeSettle = true;
+let actionSheetToken = 0;
+const actionInFlight = new Set();
 let infoSheetOpen = false;
 let pickerTab = "";
 let pickerQuery = "";
@@ -789,7 +816,7 @@ function viewKey(v) {
 }
 
 function draftKey() {
-  if (current) return current;
+  if (view.name === "thread" && current) return current;
   if (view.name === "new") return "new:" + view.arg;
   return "";
 }
@@ -947,7 +974,7 @@ function setTabbarVisible(show) {
 }
 
 function setJumpVisible(show) {
-  const active = Boolean(show && current && !pinnedToBottom);
+  const active = Boolean(show && view.name === "thread" && current && !pinnedToBottom);
   jumpLatestBtn.classList.toggle("is-visible", active);
   jumpLatestBtn.setAttribute("aria-hidden", String(!active));
   jumpLatestBtn.inert = !active;
@@ -1190,7 +1217,7 @@ function syncComposerLayout(animate) {
 
 function updateComposerControls(animateLayout) {
   const key = draftKey();
-  const opened = current ? activeThread || rowPreview.get(decodeURIComponent(current)) : null;
+  const opened = view.name === "thread" && current ? activeThread || rowPreview.get(decodeURIComponent(current)) : null;
   const locked = Boolean(opened?.archived || opened?.closed);
   const visible = Boolean(key) && !locked;
   setComposerVisible(visible, locked);
@@ -1499,17 +1526,19 @@ async function uploadSelectedFiles(files) {
 }
 
 function setBackgroundInert(active) {
-  for (const node of [headerEl, content, tabbar, composer, noteEl, jumpLatestBtn]) {
+  for (const node of [headerEl, content, tabbar, composer, jumpLatestBtn, readonlyBar, changesBar]) {
     if (active) node.inert = true;
     else if (node === composer) node.inert = !composer.classList.contains("is-visible");
     else if (node === tabbar) node.inert = !tabbar.classList.contains("is-visible");
     else if (node === jumpLatestBtn) node.inert = !jumpLatestBtn.classList.contains("is-visible");
+    else if (node === readonlyBar) node.inert = !readonlyBar.classList.contains("is-visible");
+    else if (node === changesBar) node.inert = !changesBar.classList.contains("is-visible");
     else node.inert = false;
   }
 }
 
 function focusInsideSheet(sheetEl) {
-  const target = sheetEl.querySelector(".picker-model-pick, .chooser-row, .sheet-close, button");
+  const target = sheetEl.querySelector(".picker-model-pick, .chooser-row, input, textarea, .sheet-btn.primary, .sheet-close, button");
   if (target) target.focus({ preventScroll: true });
 }
 
@@ -1524,7 +1553,7 @@ function closePicker(returnFocus) {
   pickerEl.setAttribute("aria-hidden", "true");
   pickerBackdrop.setAttribute("aria-hidden", "true");
   modelChip.setAttribute("aria-expanded", "false");
-  setBackgroundInert(projectSheetOpen);
+  setBackgroundInert(projectSheetOpen || actionSheetOpen);
   if (returnFocus) {
     const target = lastFocusedBeforeSheet?.isConnected ? lastFocusedBeforeSheet : modelChip;
     target.focus({ preventScroll: true });
@@ -1552,7 +1581,7 @@ function closeInfoSheet(returnFocus = true) {
   infoBackdrop.setAttribute("aria-hidden", "true");
   infoSheetEl.classList.remove("is-open");
   infoSheetEl.setAttribute("aria-hidden", "true");
-  if (!pickerOpen && !projectSheetOpen) setBackgroundInert(false);
+  setBackgroundInert(pickerOpen || projectSheetOpen || actionSheetOpen);
   if (returnFocus && lastFocusedBeforeSheet?.isConnected) {
     lastFocusedBeforeSheet.focus({ preventScroll: true });
   }
@@ -1567,10 +1596,43 @@ function closeProjectSheet(returnFocus = true) {
   projectBackdrop.classList.remove("is-open");
   projectSheet.setAttribute("aria-hidden", "true");
   projectBackdrop.setAttribute("aria-hidden", "true");
-  setBackgroundInert(pickerOpen);
+  setBackgroundInert(pickerOpen || actionSheetOpen);
   if (returnFocus) {
     const target = lastFocusedBeforeSheet?.isConnected ? lastFocusedBeforeSheet : composeFab;
     target.focus({ preventScroll: true });
+  }
+  lastFocusedBeforeSheet = null;
+}
+
+function openActionSheet(title, nodes) {
+  if (!actionSheetOpen) lastFocusedBeforeSheet = document.activeElement;
+  actionSheetToken += 1;
+  const mine = actionSheetToken;
+  actionTitle.textContent = title;
+  actionBody.replaceChildren(...nodes);
+  actionSheetOpen = true;
+  actionSheet.setAttribute("aria-hidden", "false");
+  actionBackdrop.setAttribute("aria-hidden", "false");
+  actionSheet.classList.add("is-open");
+  actionBackdrop.classList.add("is-open");
+  setBackgroundInert(true);
+  focusInsideSheet(actionSheet);
+  return mine;
+}
+
+function closeActionSheet(returnFocus = true) {
+  if (!actionSheetOpen) return;
+  actionSheetOpen = false;
+  actionSheetToken += 1;
+  actionSheet.style.transform = "";
+  actionBackdrop.style.opacity = "";
+  actionSheet.classList.remove("is-open", "is-dragging");
+  actionBackdrop.classList.remove("is-open");
+  actionSheet.setAttribute("aria-hidden", "true");
+  actionBackdrop.setAttribute("aria-hidden", "true");
+  setBackgroundInert(pickerOpen || projectSheetOpen);
+  if (returnFocus && lastFocusedBeforeSheet?.isConnected) {
+    lastFocusedBeforeSheet.focus({ preventScroll: true });
   }
   lastFocusedBeforeSheet = null;
 }
@@ -2062,8 +2124,8 @@ async function authed(path, options) {
   return response;
 }
 
-async function api(path, body, method) {
-  const options = { signal: AbortSignal.timeout(10000) };
+async function api(path, body, method, timeoutMs) {
+  const options = { signal: AbortSignal.timeout(timeoutMs || 10000) };
   if (body) {
     options.method = method || "POST";
     options.body = JSON.stringify(body);
@@ -2073,6 +2135,24 @@ async function api(path, body, method) {
   const data = response.status === 202 ? null : await response.json();
   if (path === "/api/threads") observeAlerts(data);
   return data;
+}
+
+async function apiAction(path, body, timeoutMs) {
+  const options = { signal: AbortSignal.timeout(timeoutMs || 30000) };
+  if (body !== undefined) {
+    options.method = "POST";
+    options.body = JSON.stringify(body);
+  }
+  const response = await authed(path, options);
+  if (!response.ok) {
+    let message = "";
+    try {
+      const payload = await response.json();
+      if (payload && typeof payload.error === "string") message = payload.error;
+    } catch (_) {}
+    throw { status: response.status, message };
+  }
+  return response.status === 202 ? null : await response.json();
 }
 
 async function act(thread, action, body, key, refused) {
@@ -2387,6 +2467,156 @@ function showHome(data) {
   reveal = "";
 }
 
+function formatClockHHMM(value) {
+  const parts = String(value || "23:00").split(":");
+  const h = Number(parts[0] || 0);
+  const m = Number(parts[1] || 0);
+  return `${h % 12 || 12}:${String(m).padStart(2, "0")} ${h < 12 ? "am" : "pm"}`;
+}
+
+function keepWorkingSummary(kw) {
+  if (kw.mode === "time") return `Until ${formatClockHHMM(kw.time)}`;
+  if (kw.mode === "review") return "Until review passes";
+  return "Off";
+}
+
+function keepWorkingBlock(data) {
+  const kw = data.keepWorking || { mode: "off", at: null, time: null, count: 0, running: 0 };
+  keepWorkingData = kw;
+  const active = kw.mode && kw.mode !== "off";
+  const running = kw.running || 0;
+  const section = el("section", "block");
+  section.append(sectionLabel("While you\u2019re away", active ? { group: "working" } : {}));
+  const card = el("div", "group");
+  const row = button("", "row setting", () => openKeepWorkingSheet());
+  row.disabled = offline || (!running && !active);
+  const label = el("span", "label");
+  label.append(
+    el("span", "name", "Keep working"),
+    el("span", "meta", running ? `${running} ${running === 1 ? "thread is" : "threads are"} running` : "Nothing is running"),
+  );
+  const val = el("span", "setting-value" + (active ? " is-agent" : ""), keepWorkingSummary(kw));
+  row.append(label, val, chevron());
+  card.append(row);
+  section.append(card);
+  return section;
+}
+
+function openKeepWorkingSheet() {
+  const kw = keepWorkingData || { mode: "off", time: "23:00", running: 0, count: 0 };
+  const active = kw.mode && kw.mode !== "off";
+  keepPick = active ? kw.mode : "time";
+  keepTime = kw.time || keepTime || "23:00";
+  renderKeepWorkingSheet(active, kw.running || 0);
+}
+
+function renderKeepWorkingSheet(active, running) {
+  const intro = running === 2
+    ? "Both running threads carry on without waiting for you. Your approval settings don\u2019t change."
+    : running === 1
+      ? "The running thread carries on without waiting for you. Your approval settings don\u2019t change."
+      : running > 2
+        ? `All ${running} running threads carry on without waiting for you. Your approval settings don\u2019t change.`
+        : "Active threads carry on without waiting for you. Your approval settings don\u2019t change.";
+  const ask = el("p", "sheet-ask", intro);
+  const choices = el("div", "choices");
+  choices.setAttribute("role", "radiogroup");
+  choices.setAttribute("aria-label", "Keep working mode");
+
+  const makeChoice = (key, title, desc, extra) => {
+    const item = el("div", "choice");
+    item.setAttribute("role", "radio");
+    item.setAttribute("tabindex", "0");
+    item.setAttribute("aria-checked", String(keepPick === key));
+    item.setAttribute("aria-pressed", String(keepPick === key));
+    const select = () => {
+      keepPick = key;
+      for (const node of choices.children) {
+        const pickedNow = node.dataset.mode === key;
+        node.setAttribute("aria-checked", String(pickedNow));
+        node.setAttribute("aria-pressed", String(pickedNow));
+      }
+    };
+    item.dataset.mode = key;
+    item.addEventListener("click", (event) => {
+      if (event.target.tagName === "INPUT") {
+        select();
+        return;
+      }
+      select();
+    });
+    item.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        select();
+      }
+    });
+    const label = el("span", "label");
+    label.append(el("span", "name", title), el("span", "meta", desc));
+    item.append(label);
+    if (extra) item.append(extra);
+    return item;
+  };
+
+  const timeInput = el("input", "sheet-time");
+  timeInput.type = "time";
+  timeInput.value = keepTime;
+  timeInput.setAttribute("aria-label", "Stop at");
+  timeInput.addEventListener("input", () => {
+    keepTime = timeInput.value || "23:00";
+  });
+
+  choices.append(
+    makeChoice("time", "Until a time", "Then they stop after the current step", timeInput),
+    makeChoice("review", "Until review passes", "Stops when a read-only reviewer passes the changes"),
+  );
+
+  const footer = el("p", "setting-footer", "They also stop when a plan has 10% left.");
+  const actions = el("div", "sheet-actions");
+  let sheetToken = 0;
+  const busy = actionInFlight.has("keep");
+  const secondary = button(active ? "Turn off" : "Cancel", "sheet-btn", async () => {
+    if (!active) return closeActionSheet(true);
+    await submitKeepWorking({ mode: "off" }, "Back to normal", sheetToken);
+  });
+  secondary.disabled = busy;
+  const primary = button(active ? "Update" : "Start", "sheet-btn primary", async () => {
+    const body = keepPick === "time" ? { mode: "time", time: keepTime } : { mode: "review" };
+    const msg = keepPick === "time" ? `Working until ${formatClockHHMM(keepTime)}` : "Working until review passes";
+    await submitKeepWorking(body, msg, sheetToken);
+  });
+  primary.disabled = busy;
+  actions.append(secondary, primary);
+  sheetToken = openActionSheet("Keep working", [ask, choices, footer, actions]);
+}
+
+async function submitKeepWorking(body, successText, sheetToken) {
+  if (actionInFlight.has("keep")) return;
+  actionInFlight.add("keep");
+  for (const btn of actionBody.querySelectorAll(".sheet-btn")) btn.disabled = true;
+  try {
+    const updated = await apiAction("/api/keep-working", body, 15000);
+    actionInFlight.delete("keep");
+    keepWorkingData = updated;
+    const cached = viewCache.get("agents");
+    if (cached) {
+      cached.keepWorking = updated;
+      shown = "";
+      if (view.name === "agents") showAgents(cached);
+    }
+    if (actionSheetOpen && actionSheetToken === sheetToken) closeActionSheet(true);
+    note(successText, "good");
+    poll();
+  } catch (error) {
+    actionInFlight.delete("keep");
+    if (actionSheetOpen && actionSheetToken === sheetToken) {
+      for (const btn of actionBody.querySelectorAll(".sheet-btn")) btn.disabled = false;
+    }
+    if (error?.status === 401) return signedOut();
+    note(error?.message || "Could not update Keep working.", "error");
+  }
+}
+
 function showAgents(data) {
   viewCache.set("agents", data);
   storeCatalog(data);
@@ -2397,11 +2627,12 @@ function showAgents(data) {
   const active = threads.filter((t) => t.group === "needs" || t.group === "working").length;
   subtitle(threads.length ? (active ? `${active} active · ${threads.length} total` : `${threads.length} total · all quiet`) : "All quiet");
   draw(data, () => {
+    const blocks = [agentsSwitch("agents"), keepWorkingBlock(data)];
     if (!threads.length) {
-      return [agentsSwitch("agents"), stateCard("Quiet desk right now", "Agent activity across your projects will appear here.", stateIcon("cube"))];
+      blocks.push(stateCard("Quiet desk right now", "Agent activity across your projects will appear here.", stateIcon("cube")));
+      return blocks;
     }
     const names = new Map(projects.map((p) => [p.id, p.name]));
-    const blocks = [agentsSwitch("agents")];
     for (const def of AGENT_GROUPS) {
       const rows = threads
         .filter((t) => (t.group || "idle") === def.key)
@@ -4403,6 +4634,466 @@ function headerFromThread(thread) {
   byId("agent").hidden = false;
 }
 
+function renderChangesPill(thread) {
+  const show = Boolean(thread?.hasRepo);
+  changesBtn.hidden = !show;
+  if (!show) return;
+  const counts = thread.changes;
+  const added = counts?.added || 0;
+  const removed = counts?.removed || 0;
+  const sig = counts ? `${added}:${removed}` : "none";
+  if (changesBtn.dataset.sig === sig) return;
+  changesBtn.dataset.sig = sig;
+  if (counts && (added > 0 || removed > 0)) {
+    changesBtn.replaceChildren(
+      el("span", "add", `+${added}`),
+      el("span", "del", `\u2212${removed}`),
+    );
+    changesBtn.setAttribute("aria-label", `Changes and pull request, plus ${added}, minus ${removed}`);
+  } else {
+    changesBtn.replaceChildren(icon("diff"));
+    changesBtn.setAttribute("aria-label", "Changes and pull request");
+  }
+}
+
+function localSyncWarning(data) {
+  const pr = data?.pr;
+  if (!pr || pr.state !== "OPEN") return "";
+  const headDiff = Boolean(data.localHead && pr.head && data.localHead !== pr.head);
+  const dirty = Boolean(data.dirty);
+  if (headDiff && dirty) return "Local commits and uncommitted changes aren\u2019t in this PR yet. Merging won\u2019t include them.";
+  if (headDiff) return "Local commits aren\u2019t on this PR yet. Merging only merges what\u2019s pushed.";
+  if (dirty) return "Uncommitted local changes aren\u2019t in this PR yet. Merging won\u2019t include them.";
+  return "";
+}
+
+function splitFilePath(path) {
+  const raw = String(path || "");
+  const slash = raw.lastIndexOf("/");
+  if (slash === -1) return ["", raw];
+  return [raw.slice(0, slash), raw.slice(slash + 1)];
+}
+
+function syncChangesBar(data) {
+  const show = Boolean(view.name === "changes" && data && !data.readonly && data.hasRepo && !data.prError);
+  if (!show) {
+    changesBar.classList.remove("is-visible");
+    changesBar.setAttribute("aria-hidden", "true");
+    changesBar.inert = true;
+    return;
+  }
+  const pr = data.pr;
+  const openPr = pr && pr.state === "OPEN" ? pr : null;
+  const hasFiles = Array.isArray(data.files) && data.files.length > 0;
+  if (!openPr && !hasFiles) {
+    changesBar.classList.remove("is-visible");
+    changesBar.setAttribute("aria-hidden", "true");
+    changesBar.inert = true;
+    return;
+  }
+  let text = "";
+  let btnLabel = "";
+  let disabled = false;
+  let onClick = null;
+  if (!openPr) {
+    if (data.walled) {
+      text = "Walled thread";
+      disabled = true;
+    } else if (data.onDefaultBranch) {
+      text = data.branch ? `On ${data.branch}` : "On default branch";
+      disabled = true;
+    } else {
+      text = pr ? "Ready for a new pull request" : "No pull request yet";
+      disabled = false;
+      onClick = () => openCreatePrSheet(data);
+    }
+    btnLabel = "Create PR";
+  } else {
+    const failed = openPr.checks.filter((c) => c.state === "failed").length;
+    const pending = openPr.checks.filter((c) => c.state === "pending").length;
+    if (failed > 0) {
+      const fixing = Boolean(data.fixing) || (changesFixing && changesFixingThread === current);
+      text = fixing ? `${data.provider || "Agent"} is fixing it` : `${failed} ${failed === 1 ? "check" : "checks"} failed`;
+      btnLabel = fixing ? "Fixing\u2026" : "Fix";
+      disabled = fixing;
+      onClick = () => runPrFix(openPr);
+    } else if (pending > 0) {
+      text = "Checks running";
+      btnLabel = "Merge";
+      disabled = true;
+    } else if (openPr.draft) {
+      text = "Draft pull request";
+      btnLabel = "Merge";
+      disabled = true;
+    } else if (openPr.conflicting) {
+      text = "Merge conflicts";
+      btnLabel = "Merge";
+      disabled = true;
+    } else if (data.walled) {
+      text = "Walled thread";
+      btnLabel = "Merge";
+      disabled = true;
+    } else {
+      text = "Ready to merge";
+      btnLabel = "Merge";
+      disabled = false;
+      onClick = () => openMergeSheet(openPr, data);
+    }
+  }
+  changesBarText.textContent = text;
+  changesBarBtn.textContent = btnLabel;
+  changesBarBtn.disabled = disabled;
+  changesBarBtn.onclick = onClick;
+  changesBar.classList.add("is-visible");
+  changesBar.setAttribute("aria-hidden", "false");
+  changesBar.inert = false;
+}
+
+function checkVisual(state) {
+  if (state === "failed") return ["badCircle", "is-bad"];
+  if (state === "pending") return ["clockCircle", "is-warn"];
+  return ["okCircle", "is-good"];
+}
+
+function makeFold(startOpen, innerNode) {
+  const fold = el("div", "disclosure-fold" + (startOpen ? " is-open" : ""));
+  const inner = el("div", "disclosure-inner");
+  inner.append(innerNode);
+  fold.append(inner);
+  return fold;
+}
+
+function toggleFold(btn, fold, chevronNode, open) {
+  btn.setAttribute("aria-expanded", String(open));
+  fold.classList.toggle("is-open", open);
+  chevronNode.classList.toggle("is-open", open);
+}
+
+function showChanges(data) {
+  changesData = data;
+  viewCache.set("changes:" + current, data);
+  subtitle(data.title || "");
+  if (data.fixing && changesFixingThread === current) changesFixing = false;
+  if (data.prError) {
+    changesErrorShown = true;
+    note(data.prError, "error", () => poll());
+  } else if (data.diffError) {
+    changesErrorShown = true;
+    note(data.diffError, "error", () => poll());
+  } else if (changesErrorShown) {
+    changesErrorShown = false;
+    note("");
+  }
+  const files = Array.isArray(data.files) ? data.files : [];
+  const filesMore = Math.max(0, Number(data.filesMore) || 0);
+  const pr = data.pr;
+  const syncWarn = localSyncWarning(data);
+  const drawKey = "changes:" + JSON.stringify([current, data]);
+  draw(data, () => {
+    if (!pr && !files.length && !data.prError && !data.diffError) {
+      return [stateCard("No changes yet", "Files this thread edits show here.", stateIcon("file"))];
+    }
+    const blocks = [];
+    if (pr || data.prError) {
+      const prSection = el("section", "block");
+      prSection.append(sectionLabel("Pull request"));
+      const card = el("div", "group");
+      if (pr) {
+        const iconCls = pr.state === "MERGED" ? "is-merged" : pr.state === "CLOSED" ? "is-bad" : pr.draft ? "" : "is-link";
+        const meta = pr.state === "MERGED"
+          ? (pr.base ? `Merged into ${pr.base}` : "Merged")
+          : pr.state === "CLOSED"
+            ? "Closed"
+            : pr.draft
+              ? (pr.base ? `Draft, into ${pr.base}` : "Draft")
+              : (pr.base ? `Open, into ${pr.base}` : "Open");
+        const href = safeHref(pr.url);
+        const prRow = href ? el("a", "row row-link") : el("div", "row");
+        if (href) {
+          prRow.href = href;
+          prRow.target = "_blank";
+          prRow.rel = "noopener noreferrer";
+        }
+        const label = el("span", "label");
+        label.append(
+          el("span", "name", `#${pr.number} ${pr.title || "Pull request"}`),
+          el("span", "meta", meta),
+        );
+        prRow.append(icon("pr", "glyph " + iconCls), label);
+        if (href) prRow.append(chevron());
+        card.append(prRow);
+
+        if (pr.state === "OPEN" && pr.checks.length > 0) {
+          const failed = pr.checks.filter((c) => c.state === "failed").length;
+          const pending = pr.checks.filter((c) => c.state === "pending").length;
+          const passed = pr.checks.length - failed - pending;
+          const total = pr.checks.length;
+          const summaryText = failed
+            ? `${failed} of ${total} checks failed`
+            : pending
+              ? `${passed} of ${total} checks passing`
+              : `All ${total} checks passed`;
+          const [icName, icCls] = checkVisual(failed ? "failed" : pending ? "pending" : "passed");
+          const ckRow = button("", "row");
+          ckRow.setAttribute("aria-expanded", String(changesChecksOpen));
+          const ckLabel = el("span", "label");
+          ckLabel.append(el("span", "name", summaryText));
+          const ckTurn = icon("chevronDown", "row-chevron fold-turn" + (changesChecksOpen ? " is-open" : ""));
+          ckRow.append(icon(icName, "glyph " + icCls), ckLabel, ckTurn);
+
+          const list = el("div", "checks-list");
+          for (const check of pr.checks) {
+            const [ci, cc] = checkVisual(check.state);
+            const item = el("div", "check-item");
+            item.append(icon(ci, "glyph " + cc), el("span", "", check.name));
+            list.append(item);
+          }
+          const ckFold = makeFold(changesChecksOpen, list);
+          ckRow.addEventListener("click", () => {
+            changesChecksOpen = !changesChecksOpen;
+            toggleFold(ckRow, ckFold, ckTurn, changesChecksOpen);
+          });
+          card.append(ckRow, ckFold);
+        }
+
+        if (syncWarn) {
+          const warnRow = el("div", "row changes-warn-row");
+          const warnLabel = el("span", "label");
+          warnLabel.append(el("span", "meta", syncWarn));
+          warnRow.append(icon("clockCircle", "glyph is-warn"), warnLabel);
+          card.append(warnRow);
+        }
+      } else if (data.prError) {
+        const errRow = el("div", "row pr-error-row");
+        const label = el("span", "label");
+        label.append(el("span", "name", "Could not load pull request"), el("span", "meta", data.prError));
+        errRow.append(icon("badCircle", "glyph is-bad"), label);
+        card.append(errRow);
+      }
+      prSection.append(card);
+      blocks.push(prSection);
+    }
+
+    if (files.length > 0) {
+      const fileSection = el("section", "block");
+      fileSection.append(sectionLabel("Files", { count: files.length + filesMore }));
+      const card = el("div", "group");
+      for (const file of files) {
+        const fileKey = (file.staged ? "s:" : "u:") + file.path;
+        const isOpen = changesOpenFiles.has(fileKey);
+        const row = button("", "row");
+        row.setAttribute("aria-expanded", String(isOpen));
+        const [folder, name] = splitFilePath(file.path);
+        const label = el("span", "label");
+        label.append(el("span", "name", name));
+        if (folder) label.append(el("span", "meta meta-clip", folder));
+        const trailing = el("span", "row-trailing");
+        const counts = el("span", "diff-counts");
+        counts.append(el("span", "add", `+${file.added}`), el("span", "del", `\u2212${file.removed}`));
+        const turn = icon("chevronDown", "row-chevron fold-turn" + (isOpen ? " is-open" : ""));
+        trailing.append(counts, turn);
+        row.append(icon("file", "glyph"), label, trailing);
+
+        const diff = el("div", "diff-view");
+        if (Array.isArray(file.lines) && file.lines.length > 0) {
+          for (const [kind, text] of file.lines) {
+            const cls = kind === "p" ? "diff-line is-add" : kind === "m" ? "diff-line is-del" : kind === "h" ? "diff-line is-hunk" : "diff-line";
+            diff.append(el("div", cls, text || " "));
+          }
+        }
+        if (file.note) diff.append(el("div", "diff-note", file.note));
+        if (!file.lines?.length && !file.note) diff.append(el("div", "diff-note", "No textual diff."));
+        const fold = makeFold(isOpen, diff);
+        row.addEventListener("click", () => {
+          const next = !changesOpenFiles.has(fileKey);
+          if (next) changesOpenFiles.add(fileKey);
+          else changesOpenFiles.delete(fileKey);
+          toggleFold(row, fold, turn, next);
+        });
+        card.append(row, fold);
+      }
+      if (filesMore > 0) {
+        card.append(el("div", "diff-note files-more", `Showing first ${files.length} files (${filesMore} more not shown).`));
+      }
+      fileSection.append(card);
+      blocks.push(fileSection);
+    }
+    return blocks;
+  }, drawKey);
+  syncChangesBar(data);
+}
+
+function showChangesSkeleton() {
+  const mkSkel = (heading) => {
+    const section = el("section", "block");
+    section.append(sectionLabel(heading));
+    const card = el("div", "group");
+    const bars = el("div", "loading-bars skel-group");
+    bars.append(el("div", "loading-bar short"), el("div", "loading-bar"), el("div", "loading-bar short"));
+    card.append(bars);
+    section.append(card);
+    return section;
+  };
+  content.replaceChildren(mkSkel("Pull request"), mkSkel("Files"));
+}
+
+function openCreatePrSheet(data) {
+  const threadTitle = data.title || "";
+  if (!prDraft.title) prDraft.title = threadTitle;
+  const branchText = data.branch
+    ? data.onDefaultBranch
+      ? `Branch: ${data.branch}. Switch off the default branch before creating a pull request.`
+      : `Pushes branch ${data.branch} to GitHub.`
+    : "";
+  const intro = branchText ? el("p", data.onDefaultBranch ? "sheet-warn" : "sheet-ask", branchText) : null;
+
+  const titleWrap = el("label", "sheet-field");
+  titleWrap.append(el("span", "", "Title"));
+  const titleInput = el("input");
+  titleInput.value = prDraft.title;
+  titleInput.setAttribute("aria-label", "Title");
+  titleInput.addEventListener("input", () => {
+    prDraft.title = titleInput.value;
+  });
+  titleWrap.append(titleInput);
+
+  const bodyWrap = el("label", "sheet-field");
+  bodyWrap.append(el("span", "", "Description"));
+  const bodyInput = el("textarea");
+  bodyInput.rows = 4;
+  bodyInput.value = prDraft.body;
+  bodyInput.setAttribute("aria-label", "Description");
+  bodyInput.addEventListener("input", () => {
+    prDraft.body = bodyInput.value;
+  });
+  bodyWrap.append(bodyInput);
+
+  const footer = el("p", "setting-footer", "Goes to GitHub when you create it. Leave the title blank to fill from commits.");
+  const thread = current;
+  const busyKey = `create:${thread}`;
+  const busy = actionInFlight.has(busyKey);
+  let sheetToken = 0;
+  const submit = button(busy ? "Creating\u2026" : "Create PR", "sheet-btn primary", async () => {
+    if (actionInFlight.has(busyKey) || data.onDefaultBranch) return;
+    actionInFlight.add(busyKey);
+    submit.disabled = true;
+    submit.textContent = "Creating\u2026";
+    try {
+      const made = await apiAction(`/api/threads/${thread}/pr/create`, { title: prDraft.title.trim(), body: prDraft.body.trim() }, 125000);
+      actionInFlight.delete(busyKey);
+      prDraft = { title: "", body: "" };
+      if (actionSheetOpen && actionSheetToken === sheetToken) closeActionSheet(true);
+      const label = made?.pr?.number ? `Opened #${made.pr.number}` : "Pull request opened";
+      note(label, "good");
+      poll();
+    } catch (error) {
+      actionInFlight.delete(busyKey);
+      if (actionSheetOpen && actionSheetToken === sheetToken) {
+        submit.disabled = Boolean(data.onDefaultBranch);
+        submit.textContent = "Create PR";
+      }
+      if (error?.status === 401) return signedOut();
+      note(error?.message || "Could not create pull request.", "error");
+    }
+  });
+  submit.disabled = busy || Boolean(data.onDefaultBranch);
+  const nodes = intro ? [intro, titleWrap, bodyWrap, footer, submit] : [titleWrap, bodyWrap, footer, submit];
+  sheetToken = openActionSheet("New pull request", nodes);
+}
+
+function openMergeSheet(pr, data) {
+  const total = pr.checks.length;
+  const checkNote = total ? `All ${total} checks passed.` : "No checks reported.";
+  const target = pr.base ? `${pr.title || "This pull request"} goes into ${pr.base}.` : `${pr.title || "This pull request"} goes into its base branch.`;
+  const ask = el("p", "sheet-ask", `${target} ${checkNote}`);
+  const syncWarn = localSyncWarning(data);
+  const warnEl = syncWarn ? el("p", "sheet-warn", syncWarn) : null;
+
+  const card = el("div", "group flat");
+  const sw = button("", "row setting", () => {
+    mergeSettle = !mergeSettle;
+    sw.setAttribute("aria-checked", String(mergeSettle));
+  });
+  sw.setAttribute("role", "switch");
+  sw.setAttribute("aria-checked", String(mergeSettle));
+  const label = el("span", "label");
+  label.append(el("span", "name", "Settle the thread"), el("span", "meta", "It moves to History"));
+  sw.append(label, el("span", "switch"));
+  card.append(sw);
+
+  const thread = current;
+  const busyKey = `merge:${thread}:${pr.number}`;
+  const busy = actionInFlight.has(busyKey);
+  let sheetToken = 0;
+  const actions = el("div", "sheet-actions");
+  const cancel = button("Cancel", "sheet-btn", () => closeActionSheet(true));
+  cancel.disabled = busy;
+  const mergeBtn = button(busy ? "Merging\u2026" : "Merge", "sheet-btn primary", async () => {
+    if (actionInFlight.has(busyKey)) return;
+    actionInFlight.add(busyKey);
+    cancel.disabled = true;
+    mergeBtn.disabled = true;
+    mergeBtn.textContent = "Merging\u2026";
+    const settle = mergeSettle;
+    try {
+      const res = await apiAction(
+        `/api/threads/${thread}/pr/merge`,
+        { number: pr.number, head: pr.head, base: pr.base, confirm: true, settle },
+        125000,
+      );
+      actionInFlight.delete(busyKey);
+      if (actionSheetOpen && actionSheetToken === sheetToken) closeActionSheet(true);
+      note(
+        res?.settled
+          ? `Merged #${pr.number}. Thread settled.`
+          : settle
+            ? `Merged #${pr.number}. Thread left open.`
+            : `Merged #${pr.number}`,
+        "good",
+      );
+      poll();
+    } catch (error) {
+      actionInFlight.delete(busyKey);
+      if (actionSheetOpen && actionSheetToken === sheetToken) {
+        cancel.disabled = false;
+        mergeBtn.disabled = false;
+        mergeBtn.textContent = "Merge";
+      }
+      if (error?.status === 401) return signedOut();
+      note(error?.message || "Could not merge pull request. Nothing was merged.", "error", () => {
+        if (actionSheetOpen && actionSheetToken === sheetToken) closeActionSheet(false);
+        poll();
+      });
+    }
+  });
+  mergeBtn.disabled = busy;
+  actions.append(cancel, mergeBtn);
+  const nodes = warnEl ? [ask, warnEl, card, actions] : [ask, card, actions];
+  sheetToken = openActionSheet(`Merge #${pr.number}?`, nodes);
+}
+
+async function runPrFix(pr) {
+  if (changesFixing) return;
+  const thread = current;
+  changesFixing = true;
+  changesFixingThread = thread;
+  if (changesData) syncChangesBar(changesData);
+  try {
+    await apiAction(`/api/threads/${thread}/pr/fix`, { id: `fix-${pr.number}-${Date.now()}` }, 30000);
+    note(`Sent the failing checks to ${changesData?.provider || "the agent"}`, "good");
+    await poll();
+  } catch (error) {
+    if (error?.status === 401) return signedOut();
+    note(error?.message || "Could not send failing checks to the agent.", "error");
+  } finally {
+    if (changesFixingThread === thread) {
+      changesFixing = false;
+      changesFixingThread = "";
+    }
+    if (changesData) syncChangesBar(changesData);
+  }
+}
+
 function showThread(data) {
   viewCache.set("thread:" + current, data);
   const thread = data.thread;
@@ -4417,9 +5108,12 @@ function showThread(data) {
   const showStop = !locked && Boolean(thread.busy || workers);
   stopBtn.hidden = !showStop;
   stopBtn.disabled = sending.has("stop" + current);
-  pillDivider.hidden = !showStop;
-  chatNewBtn.hidden = Boolean(thread.closed);
-  headerActions.hidden = Boolean(thread.closed) && !showStop;
+  renderChangesPill(thread);
+  const showChangesBtn = !changesBtn.hidden;
+  const showNewBtn = !thread.closed;
+  chatNewBtn.hidden = !showNewBtn;
+  pillDivider.hidden = !((showChangesBtn || showStop) && showNewBtn);
+  headerActions.hidden = !showChangesBtn && !showStop && !showNewBtn;
   updateComposerControls(false);
   if (pickerOpen) renderPicker();
   if (data.items) {
@@ -4512,6 +5206,7 @@ const screens = {
   history: showHistory,
   usage: showUsage,
   thread: showThread,
+  changes: showChanges,
   new: showNew,
   add: showAdd,
   settings: showSettings,
@@ -4520,6 +5215,7 @@ const screens = {
 
 function fetched(at) {
   if (at.name === "thread") return api(`/api/threads/${at.arg}?rev=${rev}`);
+  if (at.name === "changes") return apiAction(`/api/threads/${at.arg}/changes`, undefined, 30000);
   if (at.name === "add") return api("/api/folders", { path: at.arg });
   if (at.name === "history") return api("/api/history", { query: historyQuery, shelf: historyShelf });
   if (at.name === "usage") return api("/api/usage");
@@ -4557,27 +5253,30 @@ async function poll() {
     }
   } catch (error) {
     if (mine !== round) return;
-    if (error === 401) return signedOut();
-    if (at.name === "add" && (error === 403 || error === 404)) {
+    const status = typeof error === "number" ? error : error?.status;
+    if (status === 401) return signedOut();
+    if (at.name === "add" && (status === 403 || status === 404)) {
       content.replaceChildren(
         stateCard(
           "Folder unavailable",
-          error === 403 ? "That folder cannot be opened from your phone." : "That folder no longer exists.",
+          status === 403 ? "That folder cannot be opened from your phone." : "That folder no longer exists.",
         ),
       );
       return;
     }
-    if (error === 404) return replace("");
+    if (status === 404) return replace("");
     failures += 1;
     if (at.name === "settings" || at.name === "setting") {
       offline = true;
       paintSettings();
       note(settingsData ? OFFLINE : "Cannot reach your Mac. Retrying…");
+    } else if (at.name === "changes") {
+      note(error?.message || "Cannot reach your Mac. Retrying…", "error", () => poll());
     } else {
       note("Cannot reach your Mac. Retrying…", "error");
     }
   }
-  const pause = at.name === "history" && !failures ? 10000 : failures < 10 ? 2000 : 30000;
+  const pause = (at.name === "history" || at.name === "changes") && !failures ? 10000 : failures < 10 ? 2000 : 30000;
   if (mine === round) timer = setTimeout(poll, held ? 500 : pause);
 }
 
@@ -4623,6 +5322,7 @@ function signedOut(reason) {
   closeInfoSheet(false);
   closePicker(false);
   closeProjectSheet(false);
+  closeActionSheet(false);
   revokeAllMedia();
   const body = reason === "manual"
     ? "You signed out of this phone. On your Mac, choose Pair a phone to get back in, then scan the code or paste the link below."
@@ -4632,6 +5332,7 @@ function signedOut(reason) {
   activeThread = null;
   setComposerVisible(false);
   syncReadonly(null);
+  syncChangesBar(null);
   setTabbarVisible(false);
   headerActions.hidden = true;
   settingsData = null;
@@ -4639,6 +5340,7 @@ function signedOut(reason) {
 }
 
 function parse(hash) {
+  if (hash.get("changes")) return { name: "changes", arg: encodeURIComponent(hash.get("changes")) };
   if (hash.get("t")) return { name: "thread", arg: encodeURIComponent(hash.get("t")) };
   if (hash.get("new")) return { name: "new", arg: hash.get("new") };
   if (hash.has("add")) return { name: "add", arg: hash.get("add") };
@@ -4678,10 +5380,22 @@ function route() {
   closeInfoSheet(false);
   closePicker(false);
   closeProjectSheet(false);
+  closeActionSheet(false);
   if (shown && view.name !== "thread") scrolled.set(view.name + view.arg, content.scrollTop);
   const prevView = view;
   view = parse(new URLSearchParams(location.hash.slice(1)));
-  current = view.name === "thread" ? view.arg : "";
+  current = (view.name === "thread" || view.name === "changes") ? view.arg : "";
+  if (view.name === "changes" && changesThread !== current) {
+    changesThread = current;
+    changesData = null;
+    changesChecksOpen = false;
+    changesFixing = false;
+    changesFixingThread = "";
+    changesErrorShown = false;
+    changesOpenFiles.clear();
+    prDraft = { title: "", body: "" };
+    mergeSettle = true;
+  }
   activeThread = null;
   seededThread = "";
   seenItemIds.clear();
@@ -4698,8 +5412,10 @@ function route() {
   headerEl.dataset.mode = tabView ? "tab" : chatView ? "chat" : "sub";
   headerEl.classList.remove("is-scrolled");
   content.classList.toggle("chat", chatView);
-  content.classList.toggle("sub", view.name === "add" || view.name === "setting");
+  content.classList.toggle("sub", view.name === "add" || view.name === "setting" || view.name === "changes");
   content.classList.remove("tabbed");
+  content.classList.toggle("barred", view.name === "changes");
+  if (view.name !== "changes") syncChangesBar(null);
   applyNavAnimation(navDir);
   navDir = "";
 
@@ -4710,6 +5426,8 @@ function route() {
   byId("agent").dataset.face = "";
   subtitle("");
   addProjectBtn.hidden = !(view.name === "home" && token);
+  changesBtn.hidden = true;
+  changesBtn.dataset.sig = "";
   stopBtn.hidden = true;
   pillDivider.hidden = true;
   chatNewBtn.hidden = true;
@@ -4722,6 +5440,7 @@ function route() {
     settings: "Settings",
     setting: "Settings",
     thread: "",
+    changes: "Changes",
     new: "New thread",
     add: "Add project",
   }[view.name];
@@ -4736,6 +5455,9 @@ function route() {
   } else if (view.name === "thread") {
     const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get(viewKey(view))?.thread;
     if (preview) headerFromThread(preview);
+  } else if (view.name === "changes") {
+    const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get("thread:" + current)?.thread;
+    if (preview) subtitle(preview.captain?.name || preview.title || "");
   }
 
   if (bannerCurrent && threadOpen(bannerCurrent.thread)) dismissBanner();
@@ -4746,6 +5468,8 @@ function route() {
       showUsage(cachedData || usageCache);
     } else if (cachedData && screens[view.name]) {
       screens[view.name](cachedData);
+    } else if (view.name === "changes") {
+      showChangesSkeleton();
     } else {
       content.replaceChildren(loadingSkeleton());
     }
@@ -4827,10 +5551,11 @@ for (const name of ["pointerup", "pointercancel", "blur"]) {
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if (bannerCurrent) dismissBanner();
+    else if (actionSheetOpen) closeActionSheet(true);
     else if (infoSheetOpen) closeInfoSheet(true);
     else if (pickerOpen) closePicker(true);
     else if (projectSheetOpen) closeProjectSheet(true);
-    else if (view.name === "setting") byId("back").click();
+    else if (view.name === "setting" || view.name === "changes") byId("back").click();
     else if (view.name === "settings" && searching) toggleSearch();
   }
 });
@@ -4869,8 +5594,14 @@ searchField.addEventListener("input", () => {
 byId("back").addEventListener("click", () => {
   navDir = "back";
   if (history.state?.depth > 0) history.back();
-  else replace(view.name === "setting" ? "tab=settings" : "", "back");
+  else replace(view.name === "setting" ? "tab=settings" : view.name === "changes" ? "t=" + decodeURIComponent(current) : "", "back");
 });
+changesBtn.addEventListener("click", () => {
+  if (current) go("changes=" + decodeURIComponent(current));
+});
+byId("action-close").addEventListener("click", () => closeActionSheet(true));
+actionBackdrop.addEventListener("click", () => closeActionSheet(true));
+bindSheetDrag(actionSheet, actionBackdrop, () => closeActionSheet(true));
 stopBtn.addEventListener("click", () => {
   if (workers && !confirm(`Stop this agent and its ${workers} working agent${workers > 1 ? "s" : ""}?`)) return;
   stopBtn.disabled = true;

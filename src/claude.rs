@@ -19,6 +19,7 @@ pub struct Proc {
     turn: Mutex<ProcTurn>,
     background: Mutex<BackgroundTasks>,
     walls: Vec<std::path::PathBuf>,
+    backup: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -137,8 +138,8 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     ]
     .map(String::from)
     .into();
-    if t.model != "default" {
-        a.extend(["--model".into(), t.model.clone()]);
+    if t.run_model() != "default" {
+        a.extend(["--model".into(), t.run_model().to_string()]);
     }
     if let Some(s) = &t.session {
         a.extend(["--resume".into(), s.clone()]);
@@ -167,7 +168,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if t.walled {
         settings["permissions"]["ask"] = json!(["Bash", "Edit", "Write", "NotebookEdit"]);
     }
-    if let Some(effort) = &t.effort {
+    if let Some(effort) = t.run_effort() {
         a.extend(["--effort".into(), effort.clone()]);
     }
     if let Some(hints) = system_hints(prefs.terse_replies, t.is_worker()) {
@@ -216,7 +217,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
         let walls = st.walls(t, core.store.dir());
-        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls) {
+        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls && p.backup == t.overload.backup) {
             *p.turn.lock().unwrap() = ProcTurn { number: turn, ..ProcTurn::default() };
             return Ok(Some(p.clone()));
         }
@@ -226,6 +227,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         }
         (t.summary(), cwd, st.settings.clone(), walls)
     };
+    let backup = t.overload.backup.clone();
     core.kill_agent(id);
     core.edit(id, Thread::stop_helpers);
     // Every thread gets leo's tools: workers for leo.context, leads also to delegate.
@@ -253,6 +255,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         turn: Mutex::new(ProcTurn { number: turn, ..ProcTurn::default() }),
         background: Mutex::default(),
         walls,
+        backup,
     });
     let registered = {
         let st = core.lock();
@@ -498,10 +501,17 @@ fn upsert_limit(limits: &mut Vec<(String, f64, Option<i64>)>, window: String, pe
     }
 }
 
+fn record_window(core: &Core, window: String, percent: f64, resets_at: Option<i64>) {
+    core.usage_warn("Claude", &window, percent, resets_at);
+    if window == "seven_day" {
+        core.week_reading(Provider::Claude, percent, resets_at);
+    }
+    core.update(|st| upsert_limit(&mut st.claude_limits, window, percent, resets_at));
+}
+
 fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
     for (window, percent, resets_at) in rate_windows(v) {
-        core.usage_warn("Claude", &window, percent, resets_at);
-        core.update(|st| upsert_limit(&mut st.claude_limits, window, percent, resets_at));
+        record_window(core, window, percent, resets_at);
     }
     // Claude starts a turn of its own when a background task finishes after the last one ended.
     if v["type"] == "system" && v["subtype"] == "init" {
@@ -878,6 +888,7 @@ pub fn load_usage(core: &Arc<Core>) {
     std::thread::spawn(move || {
         let path = core.lock().settings.claude.path.clone();
         let Some(binary) = crate::env::resolve("claude", &path) else { return };
+        core.plan_fetch(Provider::Claude, Some(false));
         let mut command = std::process::Command::new(binary);
         command
             .args(["-p", "/usage", "--output-format", "json", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--tools", ""])
@@ -888,9 +899,11 @@ pub fn load_usage(core: &Arc<Core>) {
             && let Ok(v) = serde_json::from_slice::<Value>(&stdout)
         {
             for (window, percent, resets_at) in usage_windows(v["result"].as_str().unwrap_or_default(), crate::core::unix_now()) {
-                core.usage_warn("Claude", &window, percent, resets_at);
-                core.update(|st| upsert_limit(&mut st.claude_limits, window, percent, resets_at));
+                record_window(&core, window, percent, resets_at);
             }
+            core.plan_fetch(Provider::Claude, None);
+        } else {
+            core.plan_fetch(Provider::Claude, Some(true));
         }
     });
 }
@@ -1345,6 +1358,7 @@ pub(crate) mod tests {
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
             walls: vec![],
+            backup: None,
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| (t.provider, t.status, t.turn) = (Provider::Claude, Status::Running, 1));
@@ -1371,6 +1385,7 @@ pub(crate) mod tests {
             turn: Mutex::new(ProcTurn { number: 1, ready: true, interrupt: Some("stop".into()), ..ProcTurn::default() }),
             background: Mutex::default(),
             walls: vec![],
+            backup: None,
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| {
@@ -1557,6 +1572,7 @@ pub(crate) mod tests {
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
             walls: vec![],
+            backup: None,
         };
         core.edit(&id, |t| {
             t.provider = Provider::Claude;
@@ -1612,6 +1628,7 @@ pub(crate) mod tests {
             ask_push: false,
             routed_note: None,
             tried_providers: Vec::new(),
+            overload: Default::default(),
             resume_at: None,
             resume_text: None,
             handoff: None,
@@ -1713,6 +1730,7 @@ pub(crate) mod tests {
             turn: Mutex::new(ProcTurn { number: 1, ready, ..ProcTurn::default() }),
             background: Mutex::default(),
             walls: vec![],
+            backup: None,
         });
         core.claude.lock().unwrap().insert(id.into(), proc.clone());
         core.edit(id, |t| {

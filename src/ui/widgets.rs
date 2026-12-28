@@ -257,7 +257,6 @@ pub(super) fn clock(secs: i64) -> String {
     format!("{day}{}", crate::theme::format_time(h, tm.tm_min, false))
 }
 
-pub(super) const REVIEW_PROMPT: &str = "Review the uncommitted changes in this repository (run `git diff HEAD` and `git status`). List concrete bugs, risky changes and missing tests, most severe first, with file:line. Do not edit files.";
 
 pub(super) fn dialog(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
     egui::Modal::new(id).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(24))
