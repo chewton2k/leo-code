@@ -300,7 +300,7 @@ impl App {
             });
 
         let scroll_salt = ("side-transcript", side_id.as_deref().unwrap_or(source_id.as_str()));
-        let scroll = egui::ScrollArea::vertical().id_salt(scroll_salt).min_scrolled_height(0.0).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+        let (scroll, _) = super::thread::transcript_area(ui, scroll_salt, |ui| {
             Frame::new().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 match side_thread {
