@@ -631,6 +631,7 @@ pub struct Core {
     reviews: Mutex<HashSet<String>>,
     plan_ran: Mutex<HashSet<(Provider, String)>>,
     plan_fetching: Mutex<HashMap<Provider, bool>>,
+    plan_updated: Mutex<Option<i64>>,
     /// Persistent per-project memory, swarm blackboard and outcome trajectories (Ruflo-inspired).
     pub(crate) memory: crate::memory::Memory,
 }
@@ -757,6 +758,7 @@ impl Core {
             reviews: Mutex::default(),
             plan_ran: Mutex::default(),
             plan_fetching: Mutex::default(),
+            plan_updated: Mutex::default(),
             memory: crate::memory::Memory::default(),
         });
         claude::start_reaper(&core);

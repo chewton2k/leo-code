@@ -27,6 +27,7 @@ const UPLOAD_CACHE_CAP: usize = 64;
 const ICON_CACHE_CAP: usize = 128;
 const ICON_TTL: Duration = Duration::from_secs(60);
 const TOTALS_TTL: Duration = Duration::from_secs(15);
+const USAGE_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
 const DIFF_FILES_CAP: usize = 200;
 const DIFF_LINES_CAP: usize = 400;
 const DIFF_LINE_BYTES: usize = 500;
@@ -59,7 +60,9 @@ const TEXT_EXTS: &[&str] = &[
     "txt", "md", "markdown", "json", "csv", "tsv", "log", "yaml", "yml", "toml", "xml",
     "rs", "js", "ts", "jsx", "tsx", "py", "go", "sh", "css", "html", "sql", "diff", "patch",
 ];
-const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'";
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'";
+const HTML_MEDIA_POLICY: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'none'; sandbox";
+const MEDIA_IMAGE_CAP: u64 = ATTACHMENT_FILE_CAP as u64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reach {
@@ -113,9 +116,12 @@ pub struct Remote {
     skies: Mutex<Skies>,
     totals: Mutex<Totals>,
     storage: Mutex<(Option<Instant>, Option<settings::Usage>)>,
+    usage_refresh: Mutex<Option<Instant>>,
     push: push::PushHub,
     #[cfg(test)]
     gh_mock: Mutex<Option<GhMock>>,
+    #[cfg(test)]
+    usage_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Remote {
@@ -134,9 +140,12 @@ impl Remote {
             skies: Mutex::default(),
             totals: Mutex::default(),
             storage: Mutex::default(),
+            usage_refresh: Mutex::default(),
             push,
             #[cfg(test)]
             gh_mock: Mutex::default(),
+            #[cfg(test)]
+            usage_hook: Mutex::default(),
         }
     }
 
@@ -524,8 +533,10 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: IpAddr) {
         return;
     }
     let deadline = Instant::now() + REQUEST_LIMIT;
+    let mut media_path = false;
     let reply = match read_head(&mut stream, deadline) {
         Ok((mut request, mut body, length)) => {
+            media_path = request.path.starts_with("/api/threads/");
             if !core.lock().settings.remote {
                 answer(403, json!({}))
             } else if let Some(refusal) = turned_away(core, &request) {
@@ -559,8 +570,13 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: IpAddr) {
         Err(code) => answer(code, json!({})),
     };
     let (code, kind, body) = reply;
+    let csp = if kind.starts_with("text/html") && media_path {
+        HTML_MEDIA_POLICY
+    } else {
+        POLICY
+    };
     let head = format!(
-        "HTTP/1.1 {code} Leo\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nContent-Security-Policy: {POLICY}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} Leo\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nContent-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(&body));
@@ -697,7 +713,12 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
             out["level"] = json!(level);
             answer(200, out)
         }
-        ("GET", ["api", "usage"]) => answer(200, usage_json(&core.lock())),
+        ("GET", ["api", "usage"]) => {
+            if request.query.split('&').any(|part| part == "refresh=1") {
+                maybe_refresh_usage(core, remote);
+            }
+            answer(200, usage_json(&core.lock(), core))
+        },
         ("GET", ["api", "push"]) => answer(200, json!({
             "httpsHost": remote.https_host(),
             "publicKey": remote.push.public_key(),
@@ -724,6 +745,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         ("GET", ["api", "threads", id, "changes"]) => match thread_changes_json(core, remote, id) {
             Ok(out) => answer(200, out),
             Err((code, msg)) => answer(code, json!({"error": msg})),
+        },
+        ("GET", ["api", "threads", id, "media", item_id, idx]) => match serve_media(core, id, item_id, idx) {
+            Ok((kind, bytes)) => (200, kind, bytes),
+            Err(code) => answer(code, json!({})),
         },
         ("GET", ["api", "projects", id, "icon"]) => match project_icon_png(core, remote, id) {
             Ok(bytes) => (200, "image/png", bytes),
@@ -1250,12 +1275,39 @@ fn set_keep_working(core: &Arc<Core>, body: &Value, peer: IpAddr) -> Result<Valu
     }
 }
 
-fn usage_json(state: &State) -> Value {
+fn maybe_refresh_usage(core: &Arc<Core>, remote: &Remote) -> bool {
+    {
+        let mut last = remote.usage_refresh.lock().unwrap();
+        if last.is_some_and(|at| at.elapsed() < USAGE_REFRESH_COOLDOWN) {
+            return false;
+        }
+        *last = Some(Instant::now());
+    }
+    #[cfg(test)]
+    {
+        if let Some(hook) = remote.usage_hook.lock().unwrap().clone() {
+            hook();
+        }
+        let _ = core;
+    }
+    #[cfg(not(test))]
+    core.load_usage();
+    true
+}
+
+fn usage_json(state: &State, core: &Core) -> Value {
     let now = crate::core::unix_now();
+    let mut refreshing = false;
+    let mut failed = Vec::new();
     let providers: Vec<Value> = Provider::ALL
         .into_iter()
         .filter(|&p| state.settings.prefs(p).enabled)
         .map(|p| {
+            match core.plan_fetching(p) {
+                Some(false) => refreshing = true,
+                Some(true) => failed.push(p.short_label()),
+                None => {}
+            }
             let limits: Vec<Value> = crate::ui::plan_limits(state, p)
                 .into_iter()
                 .map(|(window, remaining, reset)| {
@@ -1278,7 +1330,13 @@ fn usage_json(state: &State) -> Value {
             })
         })
         .collect();
-    json!({ "now": now, "providers": providers })
+    json!({
+        "now": now,
+        "updatedAt": core.plan_updated(),
+        "refreshing": refreshing,
+        "failed": failed,
+        "providers": providers,
+    })
 }
 
 fn set_favorite(core: &Core, body: &Value, peer: IpAddr) -> Result<Value, u16> {
@@ -1496,6 +1554,125 @@ fn recent(items: &[Item]) -> Vec<Item> {
     out
 }
 
+struct MediaRef {
+    path: PathBuf,
+    name: String,
+    is_html: bool,
+    attachment: bool,
+}
+
+fn media_kind_of(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("png"),
+        "jpg" | "jpeg" => Some("jpeg"),
+        "gif" => Some("gif"),
+        "webp" => Some("webp"),
+        "html" => Some("html"),
+        _ => None,
+    }
+}
+
+fn media_refs(state: &State, t: &Thread, i: &Item) -> Vec<MediaRef> {
+    let mut out = Vec::new();
+    for raw in &i.attachments {
+        let path = PathBuf::from(raw);
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_string();
+        out.push(MediaRef { path, name, is_html: false, attachment: true });
+    }
+    if i.kind == Kind::Assistant && (i.done || !t.busy()) {
+        let cwd = crate::state::thread_dir(state, t);
+        for (name, target) in crate::ui::media_file_refs(&i.text) {
+            let path = crate::ui::media_resolve(target, &cwd);
+            let is_html = media_kind_of(&path) == Some("html");
+            let label = if name.is_empty() {
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string()
+            } else {
+                name.to_string()
+            };
+            out.push(MediaRef { path, name: label, is_html, attachment: false });
+        }
+    }
+    out
+}
+
+fn media_json(refs: &[MediaRef]) -> Vec<Value> {
+    refs.iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            json!({
+                "index": index,
+                "kind": if entry.is_html { "html" } else { "image" },
+                "name": entry.name,
+                "attachment": entry.attachment,
+            })
+        })
+        .collect()
+}
+
+fn mime_matching_bytes(expected: &str, bytes: &[u8]) -> Option<&'static str> {
+    match expected {
+        "png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => Some("image/png"),
+        "jpeg" if bytes.starts_with(b"\xff\xd8\xff") => Some("image/jpeg"),
+        "gif" if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") => Some("image/gif"),
+        "webp" if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" => Some("image/webp"),
+        "html" if std::str::from_utf8(bytes).is_ok() => Some("text/html; charset=utf-8"),
+        _ => None,
+    }
+}
+
+fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(&'static str, Vec<u8>), u16> {
+    let idx: usize = idx.parse().map_err(|_| 400u16)?;
+    core.ensure_loaded(id);
+    let (entry, walled, walls, attachments_dir) = {
+        let state = core.lock();
+        let t = readable(&state, id).ok_or(404u16)?;
+        let item = t.items.iter().find(|it| it.id == item_id).ok_or(404u16)?;
+        let mut refs = media_refs(&state, t, item);
+        if idx >= refs.len() {
+            return Err(404);
+        }
+        let entry = refs.swap_remove(idx);
+        let walls = if t.walled { state.walls(t, core.store.dir()) } else { vec![] };
+        let attachments_dir = if t.walled { core.store.dir().join("attachments").canonicalize().ok() } else { None };
+        (entry, t.walled, walls, attachments_dir)
+    };
+    let declared = media_kind_of(&entry.path).ok_or(403u16)?;
+    if entry.attachment && declared == "html" {
+        return Err(403);
+    }
+    let real = entry.path.canonicalize().map_err(|_| 404u16)?;
+    let meta = std::fs::metadata(&real).map_err(|_| 404u16)?;
+    if !meta.is_file() {
+        return Err(403);
+    }
+    let actual = media_kind_of(&real).ok_or(403u16)?;
+    if actual != declared {
+        return Err(403);
+    }
+    if walled {
+        if entry.attachment {
+            let allowed = attachments_dir.as_ref().is_some_and(|dir| real.starts_with(dir));
+            if !allowed {
+                return Err(403);
+            }
+        } else if walls.iter().any(|w| real.starts_with(w)) {
+            return Err(403);
+        }
+    }
+    let cap = if actual == "html" { crate::ui::MEDIA_PAGE_CAP } else { MEDIA_IMAGE_CAP };
+    if meta.len() > cap {
+        return Err(413);
+    }
+    let file = std::fs::File::open(&real).map_err(|_| 404u16)?;
+    let mut bytes = Vec::with_capacity(meta.len().min(cap) as usize);
+    file.take(cap + 1).read_to_end(&mut bytes).map_err(|_| 500u16)?;
+    if bytes.len() as u64 > cap {
+        return Err(413);
+    }
+    let mime = mime_matching_bytes(actual, &bytes).ok_or(403u16)?;
+    Ok((mime, bytes))
+}
+
 fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) -> Option<Value> {
     let revision = |t: &Thread| format!("{}-{}", remote.run, t.rev);
     {
@@ -1511,21 +1688,32 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) 
         }
     }
     core.ensure_loaded(id);
-    let (thread, provider, background, rev, items) = {
+    let (thread, background, rev, rendered) = {
         let state = core.lock();
         let t = readable(&state, id)?;
+        let provider = t.provider;
+        let rendered: Vec<Value> = recent(&t.items)
+            .into_iter()
+            .map(|i| {
+                let mut val = item(provider, &i);
+                let refs = media_refs(&state, t, &i);
+                if !refs.is_empty() {
+                    val["media"] = json!(media_json(&refs));
+                }
+                val
+            })
+            .collect();
         (
             opened(core, remote, &state, t),
-            t.provider,
             phone_sky(&state.settings.background),
             revision(t),
-            recent(&t.items),
+            rendered,
         )
     };
     Some(json!({
         "thread": thread,
         "rev": rev,
-        "items": items.iter().map(|i| item(provider, i)).collect::<Vec<_>>(),
+        "items": rendered,
         "background": background,
     }))
 }
@@ -3122,6 +3310,172 @@ mod tests {
         assert_eq!(agy["limits"][0]["remaining"], 90.0);
         assert_eq!(agy["limits"][1]["label"], "Weekly");
         assert_eq!(agy["limits"][1]["remaining"], 60.0);
+    }
+
+    #[test]
+    fn usage_refresh_is_rate_limited_and_reports_status() {
+        let r = Running::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        *r.core.remote.get().unwrap().usage_hook.lock().unwrap() = Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        assert_eq!(r.get("/api/usage").0, 200);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let (code, first) = r.get("/api/usage?refresh=1");
+        assert_eq!(code, 200);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(first["refreshing"], false);
+        assert_eq!(first["failed"], json!([]));
+        assert!(first["updatedAt"].is_null());
+
+        assert_eq!(r.get("/api/usage?refresh=1").0, 200);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        r.core.plan_fetch(Provider::Claude, Some(false));
+        r.core.plan_fetch(Provider::Codex, Some(true));
+        let (_, mid) = r.get("/api/usage");
+        assert_eq!(mid["refreshing"], true);
+        assert_eq!(mid["failed"], json!(["Codex"]));
+
+        r.core.plan_fetch(Provider::Claude, None);
+        let (_, done) = r.get("/api/usage");
+        assert_eq!(done["refreshing"], false);
+        assert!(done["updatedAt"].as_i64().is_some());
+
+        *r.core.remote.get().unwrap().usage_refresh.lock().unwrap() = Instant::now().checked_sub(USAGE_REFRESH_COOLDOWN);
+        assert_eq!(r.get("/api/usage?refresh=1").0, 200);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn media_serves_only_referenced_validated_files_and_sandboxes_html() {
+        let r = Running::new();
+        let look = r.core.remote.get().unwrap().add_device(&r.core, Level::Look).0;
+        let dir = r._dir.0.join("media");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+        let shot = dir.join("shot.png");
+        std::fs::write(&shot, png_bytes).unwrap();
+        let attached = crate::store::Store::save_attachment_as(r.core.store.dir(), png_bytes, "png").unwrap();
+        let mockup = dir.join("mockup.html");
+        std::fs::write(&mockup, "<!doctype html><html><head><style>body{color:red}</style></head><body>hi<script>window.bad=1</script></body></html>").unwrap();
+        let fake_png = dir.join("fake.png");
+        std::fs::write(&fake_png, b"not really a png").unwrap();
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, b"secret").unwrap();
+        let link_to_txt = dir.join("smuggle.png");
+        std::os::unix::fs::symlink(&secret, &link_to_txt).unwrap();
+        let link_to_html = dir.join("page_as_img.png");
+        std::os::unix::fs::symlink(&mockup, &link_to_html).unwrap();
+        let big = dir.join("big.png");
+        let mut big_bytes = png_bytes.to_vec();
+        big_bytes.resize(MEDIA_IMAGE_CAP as usize + 1, 0);
+        std::fs::write(&big, big_bytes).unwrap();
+        let unreferenced = dir.join("unreferenced.png");
+        std::fs::write(&unreferenced, png_bytes).unwrap();
+
+        let mut user_item = Item::new(Kind::User, "look at this");
+        user_item.attachments = vec![attached.to_string_lossy().into_owned()];
+        let user_id = user_item.id.clone();
+
+        let mut assistant_item = Item::new(
+            Kind::Assistant,
+            format!(
+                "Shot:\n![shot]({})\nMockup:\n[mockup]({})\nFake:\n![fake]({})\nLink1:\n![l1]({})\nLink2:\n![l2]({})\nBig:\n![big]({})\n",
+                shot.display(),
+                mockup.display(),
+                fake_png.display(),
+                link_to_txt.display(),
+                link_to_html.display(),
+                big.display(),
+            ),
+        );
+        let assistant_id = assistant_item.id.clone();
+        assistant_item.done = true;
+
+        r.core.edit(&r.id, |t| {
+            t.items.push(user_item);
+            t.items.push(assistant_item);
+        });
+
+        let (code, tx) = r.get(&format!("/api/threads/{}", r.id));
+        assert_eq!(code, 200);
+        let items = tx["items"].as_array().unwrap();
+        let u = items.iter().find(|i| i["id"] == user_id).unwrap();
+        assert_eq!(u["media"].as_array().unwrap().len(), 1);
+        assert_eq!(u["media"][0]["attachment"], true);
+        let a = items.iter().find(|i| i["id"] == assistant_id).unwrap();
+        assert_eq!(a["media"].as_array().unwrap().len(), 6);
+
+        let fetch = |method: &str, path: &str, tok: &str| {
+            let req = format!("{method} {path} HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {tok}\r\nContent-Length: 0\r\n\r\n");
+            let mut stream = r.connect();
+            let _ = stream.write_all(req.as_bytes());
+            let mut out = vec![];
+            let _ = stream.read_to_end(&mut out);
+            let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&out[..split]).into_owned();
+            let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+            (code, head, out[split + 4..].to_vec())
+        };
+
+        let (code, head, body) = fetch("GET", &format!("/api/threads/{}/media/{user_id}/0", r.id), &look);
+        assert_eq!(code, 200);
+        assert!(head.contains("Content-Type: image/png"));
+        assert_eq!(body, png_bytes);
+
+        let (code, head, body) = fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/0", r.id), &look);
+        assert_eq!(code, 200);
+        assert!(head.contains("Content-Type: image/png"));
+        assert_eq!(body, png_bytes);
+
+        let (code, head, _) = fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/1", r.id), &look);
+        assert_eq!(code, 200);
+        assert!(head.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(head.contains("script-src 'none'"));
+        assert!(head.contains("sandbox"));
+
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/0", r.id), "wrong").0, 401);
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/0", r.id), "").0, 401);
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/2", r.id), &look).0, 403, "wrong magic bytes");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/3", r.id), &look).0, 403, "symlink to txt");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/4", r.id), &look).0, 403, "symlink to html");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/5", r.id), &look).0, 413, "oversized image");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/6", r.id), &look).0, 404, "unreferenced index");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/..%2f..%2fetc%2fpasswd", r.id), &look).0, 400, "encoded traversal");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/missing/0", r.id), &look).0, 404, "missing item");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{}/0", r.id, unreferenced.display()), &look).0, 403, "unreferenced path refused at Look level");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{}/0", r.id, unreferenced.display()), &r.token).0, 404, "unreferenced path not found");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{assistant_id}/../../etc/passwd", r.id), &look).0, 403, "raw traversal blocked by default Approve level");
+
+        let wall_dir = r._dir.0.join("other-project");
+        std::fs::create_dir_all(&wall_dir).unwrap();
+        let walled_shot = wall_dir.join("walled.png");
+        std::fs::write(&walled_shot, png_bytes).unwrap();
+        let mut wall_item = Item::new(Kind::Assistant, format!("![w]({})\n", walled_shot.display()));
+        wall_item.done = true;
+        let wall_item_id = wall_item.id.clone();
+        r.core.update(|st| {
+            st.projects.push(Project {
+                id: "other".into(),
+                name: "Other".into(),
+                path: wall_dir.to_string_lossy().into_owned(),
+                archived: false,
+                setup: String::new(),
+                scripts: vec![],
+                muted: false,
+                overrides: Overrides::default(),
+            });
+            let t = st.thread_mut(&r.id).unwrap();
+            t.walled = true;
+            t.items.push(wall_item);
+        });
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{wall_item_id}/0", r.id), &look).0, 403, "walled thread blocks other project");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{user_id}/0", r.id), &look).0, 200, "walled thread allows uploaded image attachment");
     }
 
     #[test]

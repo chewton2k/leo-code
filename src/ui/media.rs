@@ -4,7 +4,7 @@ use eframe::egui::{RichText, Sense, Ui};
 use std::path::{Path, PathBuf};
 
 const PICTURE_MAX: u32 = 1120;
-const PAGE_CAP: u64 = 5 * 1024 * 1024;
+pub(crate) const PAGE_CAP: u64 = 5 * 1024 * 1024;
 const CARDS_PER_REPLY: usize = 8;
 const PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 const CARD_HEIGHT: f32 = 180.0;
@@ -49,6 +49,20 @@ pub(super) enum Part<'a> {
 }
 
 pub(super) fn parts(text: &str, live: bool) -> Vec<Part<'_>> {
+    parts_with(text, live, |path| is_page(path).is_some())
+}
+
+pub(crate) fn file_refs(text: &str) -> Vec<(&str, &str)> {
+    parts_with(text, false, is_phone_media)
+        .into_iter()
+        .filter_map(|part| match part {
+            Part::File { name, target } => Some((name, target)),
+            Part::Text(_) => None,
+        })
+        .collect()
+}
+
+fn parts_with<'a>(text: &'a str, live: bool, allow: impl Fn(&Path) -> bool) -> Vec<Part<'a>> {
     let (mut parts, mut cards) = (Vec::new(), 0);
     let (mut at, mut rest, mut fence) = (0, 0, None);
     for line in text.split_inclusive('\n') {
@@ -58,7 +72,7 @@ pub(super) fn parts(text: &str, live: bool) -> Vec<Part<'_>> {
         if thread::code_fence(line, &mut fence) || fenced || cards == CARDS_PER_REPLY || (live && !line.ends_with('\n')) {
             continue;
         }
-        let Some(file) = file_line(line) else { continue };
+        let Some(file) = file_line(line, &allow) else { continue };
         if !text[rest..start].trim().is_empty() {
             parts.push(Part::Text(&text[rest..start]));
         }
@@ -72,7 +86,7 @@ pub(super) fn parts(text: &str, live: bool) -> Vec<Part<'_>> {
     parts
 }
 
-fn file_line(line: &str) -> Option<Part<'_>> {
+fn file_line(line: &str, allow: impl Fn(&Path) -> bool) -> Option<Part<'_>> {
     if line.starts_with("    ") || line.starts_with('\t') {
         return None;
     }
@@ -81,7 +95,14 @@ fn file_line(line: &str) -> Option<Part<'_>> {
     let target = target.strip_prefix('<').and_then(|t| t.strip_suffix('>')).unwrap_or(target);
     let target = target.strip_prefix("file://").unwrap_or(target);
     let local = !name.contains(']') && !target.contains("](") && !target.contains("://");
-    (local && is_page(Path::new(target)).is_some()).then_some(Part::File { name, target })
+    (local && allow(Path::new(target))).then_some(Part::File { name, target })
+}
+
+fn is_phone_media(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "html")
+    )
 }
 
 pub(super) fn is_page(path: &Path) -> Option<bool> {
@@ -92,7 +113,7 @@ pub(super) fn is_page(path: &Path) -> Option<bool> {
     }
 }
 
-pub(super) fn resolve(target: &str, cwd: &str) -> PathBuf {
+pub(crate) fn resolve(target: &str, cwd: &str) -> PathBuf {
     let target = target.replace("%20", " ");
     match target.strip_prefix("~/") {
         Some(rest) => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest),

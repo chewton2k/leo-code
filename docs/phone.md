@@ -6,7 +6,9 @@ The Mac joins your tailnet as its own device named `leo-<computer name>`. Remove
 
 It is off by default. When on, a bundled helper listens on that device, port 47433, and passes each connection to Leo, which serves the page and the JSON API below. Tailscale encrypts the connection; the listener on port 47433 speaks plain HTTP. When your tailnet has MagicDNS and HTTPS Certificates on, the helper also serves HTTPS on port 443 with a Tailscale certificate, and **Pair a device** gives the `https://` link; **Use a plain http:// link** gives the other one if that will not open. Devices paired on the plain address keep working until you remove them.
 
-The Mac must be awake. macOS may ask you to allow incoming connections.
+The Mac must be awake. **Stay reachable while plugged in** (on by default, under **Settings → Environments**) stops it sleeping on mains power while phone access is on; closing the lid still sleeps it. macOS may ask you to allow incoming connections.
+
+Pictures you attach, and pictures and HTML mockups an agent shows in a reply, appear in the chat and open full screen. Mockups run no scripts. Drag down on the thread list, a thread or **Usage** to reload; on **Usage** this also fetches your plan limits again, at most every 15 seconds.
 
 ## Notifications
 
@@ -48,6 +50,8 @@ The **Settings** tab splits phone preferences from Mac settings. Under **This ph
 | Request | Body | Result |
 | --- | --- | --- |
 | `POST /api/pair` | | `{key, level}`; exchanges a pending one-time pairing secret for a new device key (consuming the link), or returns an existing device's own key. `401` if invalid, expired or already used, `500` if the device could not be saved |
+| `GET /api/threads/<id>/media/<item>/<index>` | | a picture or HTML mockup that item of that thread refers to (png, jpg, gif, webp or html, 5 MB). `403` for another type or a walled folder |
+| `GET /api/usage?refresh=1` | | usage, after asking the providers that are on for their limits again (at most every 15 s) |
 | `GET /api/threads` | | `{api: 1, level: "look"\|"send"\|"approve", threads, alerts: [{seq, kind, thread, title, detail, command}], keepWorking: {mode, at, time, count, running}, projects: [{id, name}], providers: [{id, label, short, models: [{id, label}], efforts: [{id, label}], defaultModel, defaultEffort}], favorites, provider, defaultModel, defaultEffort, background, theme, reduceMotion, steerMidTurn}`. A thread is `{id, parent, home, project, title, provider, engine, model, modelLabel, effort, effortLabel, walled, archived, closed, branch, status, group, groupLabel, statusLabel, activity, lastActive, stepsDone, stepsTotal, queueCount, contextPercent, art, who, captain, keepWorking, keepWorkingAt}`; `project` is a project id |
 | `POST /api/keep-working` | `{"mode": "time", "time": "23:00"}`, `{"mode": "review"}` or `{"mode": "off"}` | `{mode, at, time, count, running}`; lets running threads carry on until a local time or until a read-only review passes. Also stops when a reported plan window has 10% or less left. Keeps walled rules and approval settings unchanged, and cannot pause schedules. `409` when turning on with nothing running |
 | `GET /api/push` | | `{httpsHost, publicKey}`; either is null until it is known |

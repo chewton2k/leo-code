@@ -47,6 +47,25 @@ pub(super) fn fading_modal(ctx: &egui::Context, id: egui::Id, frame: Frame, show
     None
 }
 
+/// Fades out a modal that stopped drawing, by repainting what it drew last. Call it after the modal, every frame.
+pub(super) fn linger(ctx: &egui::Context, id: egui::Id) {
+    let layer = egui::LayerId::new(egui::Order::Foreground, id);
+    let drawn: Vec<_> = ctx.graphics(|g| g.get(layer).map(|list| list.all_entries().cloned().collect()).unwrap_or_default());
+    let shown = presence(ctx, id, !drawn.is_empty());
+    let key = id.with("last-drawn");
+    if !drawn.is_empty() {
+        ctx.data_mut(|d| d.insert_temp(key, Arc::new(drawn)));
+    } else if shown == 0.0 {
+        ctx.data_mut(|d| d.remove::<Arc<Vec<egui::epaint::ClippedShape>>>(key));
+    } else if let Some(last) = ctx.data(|d| d.get_temp::<Arc<Vec<egui::epaint::ClippedShape>>>(key)) {
+        let mut painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, id.with("ghost")));
+        painter.set_opacity(shown);
+        for clipped in last.iter() {
+            painter.with_clip_rect(clipped.clip_rect).add(clipped.shape.clone());
+        }
+    }
+}
+
 /// The dimmed backdrop of an overlay; true when it was clicked.
 pub(super) fn scrim(ctx: &egui::Context, id: &str, shown: f32, open: bool) -> bool {
     let rect = ctx.content_rect();
@@ -790,6 +809,36 @@ mod tests {
 #[cfg(test)]
 mod label_tests {
     use super::*;
+
+    #[test]
+    fn a_closed_dialog_fades_instead_of_vanishing() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("dialog");
+        let ghost = egui::LayerId::new(egui::Order::Foreground, id.with("ghost"));
+        let mut time = 0.0;
+        let mut frame = |open: bool| {
+            time += 1.0 / 60.0;
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut painted = 0;
+            ctx.run_ui(input, |ui| {
+                if open {
+                    egui::Modal::new(id).show(ui.ctx(), |ui| ui.label("Hello"));
+                }
+                linger(ui.ctx(), id);
+                painted = ui.ctx().graphics(|g| g.get(ghost).map_or(0, |list| list.all_entries().len()));
+            })
+            .textures_delta
+            .clear();
+            painted
+        };
+        assert_eq!(frame(true), 0);
+        frame(true);
+        assert!(frame(false) > 0);
+        for _ in 0..30 {
+            frame(false);
+        }
+        assert_eq!(frame(false), 0);
+    }
 
     #[test]
     fn tool_rows_name_the_action_and_shorten_paths_inside_the_folder() {

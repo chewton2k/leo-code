@@ -1121,6 +1121,7 @@ impl App {
                 Kind::Notice if item.detail == crate::core::OVERLOAD_NOTE || item.detail == crate::core::BACKUP_NOTE => {
                     self.overload_notice(ui, t, item, old);
                 }
+                Kind::Notice if !self.in_side_chat && t.items.last().is_some_and(|last| last.id == item.id) && super::composer::shown_failure(ui, t).is_some() => {}
                 Kind::Notice => {
                     let ink = arrive(ui, item, p().muted, old);
                     ui.horizontal_top(|ui| {

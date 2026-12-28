@@ -923,6 +923,7 @@ impl App {
                 ui.data_mut(|d| d.remove::<bool>(id));
             }
         }
+        linger(ui.ctx(), id);
         if !removable {
             return false;
         }
@@ -1729,14 +1730,8 @@ impl App {
     }
 
     fn failure_banner(&self, ui: &mut Ui, t: &Thread, height: f32) {
-        if t.status != Status::Failed {
-            return;
-        }
-        let dismiss = ui.make_persistent_id(("dismissed-failure", &t.id));
-        if ui.data(|d| d.get_temp::<u64>(dismiss)) == Some(t.turn) {
-            return;
-        }
-        let Some(notice) = t.items.iter().rev().find(|item| item.kind == Kind::Notice) else { return };
+        let Some(notice) = shown_failure(ui, t) else { return };
+        let dismiss = dismissed_failure(t);
         card(p().raised).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
@@ -1789,6 +1784,17 @@ impl App {
             });
         });
     }
+}
+
+fn dismissed_failure(t: &Thread) -> egui::Id {
+    egui::Id::new(("dismissed-failure", &t.id))
+}
+
+pub(super) fn shown_failure<'a>(ui: &Ui, t: &'a Thread) -> Option<&'a Item> {
+    if t.status != Status::Failed || ui.data(|d| d.get_temp::<u64>(dismissed_failure(t))) == Some(t.turn) {
+        return None;
+    }
+    t.items.iter().rev().find(|item| item.kind == Kind::Notice)
 }
 
 #[cfg(test)]
