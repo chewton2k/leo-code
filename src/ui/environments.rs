@@ -344,9 +344,11 @@ impl App {
             ui.add(egui::Label::new(RichText::new(format!("Remove {}?", device.name)).font(medium(16.0)).color(p().text)).wrap());
             quiet(ui, "It is signed out and gets no more notifications. Nothing on this Mac is deleted, and other devices stay connected.", p().muted);
             ui.add_space(10.0);
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
-                remove = ui.add(action_button(icon::TRASH, &format!("Remove {}", device.name), p().danger)).clicked();
-                keep = ui.add(egui::Button::new("Keep it").corner_radius(8).min_size(egui::vec2(0.0, 32.0))).clicked();
+            ui.columns(2, |halves| {
+                let size = egui::vec2(halves[0].available_width(), 36.0);
+                keep = halves[0].add_sized(size, egui::Button::new("Keep it").corner_radius(8)).clicked();
+                let verb = RichText::new(format!("Remove {}", device.name)).font(medium(14.0)).color(p().page);
+                remove = halves[1].add_sized(size, egui::Button::new(verb).fill(p().danger).stroke(Stroke::NONE).corner_radius(8).truncate()).clicked();
             });
         });
         if remove {
