@@ -451,10 +451,6 @@ pub struct Fixing {
 pub struct PullWatch {
     pub number: u64,
     pub fix: bool,
-    pub cap: u8,
-    pub tries: u8,
-    /// Automatic fixing gave up at `cap`; only the person starts it again.
-    pub stopped: bool,
     /// The commit and comments the last fix was about, so none is sent twice.
     pub tried_head: String,
     pub tried_comments: Vec<u64>,
@@ -469,7 +465,7 @@ pub struct PullWatch {
 
 impl Default for PullWatch {
     fn default() -> Self {
-        Self { number: 0, fix: false, cap: 3, tries: 0, stopped: false, tried_head: String::new(), tried_comments: vec![], merge: false, merge_head: String::new(), merge_base: String::new(), fixing: None, committed: String::new() }
+        Self { number: 0, fix: false, tried_head: String::new(), tried_comments: vec![], merge: false, merge_head: String::new(), merge_base: String::new(), fixing: None, committed: String::new() }
     }
 }
 
