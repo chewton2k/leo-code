@@ -2480,7 +2480,6 @@ fn pr_check_log_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Res
         "name": name,
         "prNumber": pr.number,
         "log": found.log,
-        "note": found.note,
         "cut": found.cut,
         "outside": found.outside,
     }))
@@ -5250,7 +5249,6 @@ mod tests {
         *remote.check_log_mock.lock().unwrap() = Some(Arc::new(|_, pr, name| {
             Ok(crate::github::CheckLog {
                 log: format!("tail for #{} {name}", pr.number),
-                note: "untrusted note".into(),
                 cut: true,
                 outside: false,
             })
@@ -5277,11 +5275,10 @@ mod tests {
                 parsed["name"].as_str(),
                 parsed["prNumber"].as_u64(),
                 parsed["log"].as_str(),
-                parsed["note"].as_str(),
                 parsed["cut"].as_bool(),
                 parsed["outside"].as_bool(),
             ),
-            (Some("ci"), Some(42), Some("tail for #42 ci"), Some("untrusted note"), Some(true), Some(false))
+            (Some("ci"), Some(42), Some("tail for #42 ci"), Some(true), Some(false))
         );
     }
 

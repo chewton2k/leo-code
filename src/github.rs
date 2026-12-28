@@ -229,7 +229,6 @@ fn log_block(check: &Check, body: &str) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckLog {
     pub log: String,
-    pub note: String,
     pub cut: bool,
     pub outside: bool,
 }
@@ -239,7 +238,6 @@ pub fn check_log(cwd: &str, pr: &Pr, name: &str) -> Result<CheckLog, String> {
     let Some(job) = job_of(&check.link, pr) else {
         return Ok(CheckLog {
             log: format!("This check keeps its log outside GitHub Actions. Its page: {}", one_line(&check.link, 300)),
-            note: NOTE.into(),
             cut: false,
             outside: true,
         });
@@ -251,7 +249,6 @@ pub fn check_log(cwd: &str, pr: &Pr, name: &str) -> Result<CheckLog, String> {
     let cut = text.starts_with("[earlier lines cut]\n");
     Ok(CheckLog {
         log: text,
-        note: NOTE.into(),
         cut,
         outside: false,
     })
@@ -482,7 +479,6 @@ mod tests {
         assert!(check_log(".", &pr, "unknown").is_err());
         let got = check_log(".", &pr, "deploy").unwrap();
         assert!(got.outside && !got.cut);
-        assert_eq!(got.note, NOTE);
         assert!(got.log.contains("https://ci.example.com/build/9") && !got.log.contains('\u{1b}'));
     }
 

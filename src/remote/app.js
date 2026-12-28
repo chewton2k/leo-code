@@ -5391,7 +5391,7 @@ function renderCheckLogContent(box, name) {
     return;
   }
   const data = state.data || {};
-  if (data.note) box.append(el("p", "check-log-note", data.note));
+  box.append(el("p", "check-log-note", "From GitHub"));
   if (data.cut) box.append(el("p", "check-log-cut", "Earlier lines were cut to fit your phone."));
   const text = typeof data.log === "string" ? data.log : "";
   if (!text.trim()) {
@@ -5448,8 +5448,14 @@ function showChanges(data) {
   const syncWarn = localSyncWarning(data);
   const drawKey = "changes:" + JSON.stringify([current, data]);
   draw(data, () => {
+    const browse = el("section", "block");
+    const all = el("div", "group");
+    const open = button("", "row", () => go(filesHash(current, "")));
+    open.append(icon("folder", "glyph"), el("span", "name", "All files"), icon("chevron", "row-chevron"));
+    all.append(open);
+    browse.append(all);
     if (!pr && !files.length && !data.prError && !data.diffError) {
-      return [stateCard("No changes yet", "Files this thread edits show here.", stateIcon("file"))];
+      return [stateCard("No changes yet", "Files this thread edits show here.", stateIcon("file")), browse];
     }
     const blocks = [];
     if (pr || data.prError) {
@@ -5603,6 +5609,7 @@ function showChanges(data) {
       fileSection.append(card);
       blocks.push(fileSection);
     }
+    blocks.push(browse);
     return blocks;
   }, drawKey);
   syncChangesBar(data);
@@ -5793,7 +5800,7 @@ function showThread(data) {
   const showStop = may("send") && !locked && Boolean(thread.busy || workers);
   stopBtn.hidden = !showStop;
   stopBtn.disabled = sending.has("stop" + current);
-  const showFilesBtn = Boolean(thread.hasFolder);
+  const showFilesBtn = Boolean(thread.hasFolder) && !thread.hasRepo;
   filesBtn.hidden = !showFilesBtn;
   renderChangesPill(thread);
   const showChangesBtn = !changesBtn.hidden;
