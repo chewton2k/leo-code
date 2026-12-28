@@ -23,6 +23,7 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 const NAME_CAP: usize = 64;
+const RECHECK_AFTER: Duration = Duration::from_secs(20);
 const HOST_CAP: usize = 253;
 const SEG_CAP: usize = 128;
 const TARGET_LEVEL_REFUSED: &str = "That Mac does not allow this Mac to do that. Change it on that Mac in Settings → Environments.";
@@ -147,6 +148,7 @@ pub(super) struct Envs {
     peers_loading: bool,
     peers_error: Option<String>,
     refreshing: bool,
+    checked: Option<Instant>,
 }
 
 impl Envs {
@@ -960,6 +962,17 @@ impl Remote {
     }
 
     pub fn refresh_mac_statuses(&self, core: &Arc<Core>) {
+        self.check_macs(core, true);
+    }
+
+    /// Asks again while a phone is looking, so a level changed on the other Mac arrives without a manual refresh.
+    pub(super) fn recheck_mac_statuses(&self, core: &Arc<Core>) {
+        if self.envs.lock().unwrap().checked.is_none_or(|at| at.elapsed() >= RECHECK_AFTER) {
+            self.check_macs(core, false);
+        }
+    }
+
+    fn check_macs(&self, core: &Arc<Core>, announce: bool) {
         let (endpoint, macs) = {
             let mut envs = self.envs.lock().unwrap();
             if envs.refreshing || envs.list.is_empty() {
@@ -973,9 +986,12 @@ impl Remote {
                 return;
             };
             envs.refreshing = true;
-            let ids: Vec<String> = envs.list.iter().map(|m| m.id.clone()).collect();
-            for id in ids {
-                envs.statuses.insert(id, MacState::Checking);
+            envs.checked = Some(Instant::now());
+            if announce {
+                let ids: Vec<String> = envs.list.iter().map(|m| m.id.clone()).collect();
+                for id in ids {
+                    envs.statuses.insert(id, MacState::Checking);
+                }
             }
             (endpoint, envs.list.clone())
         };

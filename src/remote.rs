@@ -819,7 +819,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             "version": env!("CARGO_PKG_VERSION"),
             "level": level,
         })),
-        ("GET", ["api", "envs"]) => answer(200, envs::envs_json(core, remote, level)),
+        ("GET", ["api", "envs"]) => {
+            remote.recheck_mac_statuses(core);
+            answer(200, envs::envs_json(core, remote, level))
+        }
         ("POST", ["api", "envs", "refresh"]) => {
             remote.refresh_mac_statuses(core);
             answer(200, envs::envs_json(core, remote, level))
@@ -6206,6 +6209,15 @@ mod tests {
             403,
             "target enforces lowered level even before home refreshes"
         );
+
+        target.core.remote.get().unwrap().set_level(&target.core, &target_dev_id, Level::Approve).unwrap();
+        let linked = || home.core.remote.get().unwrap().linked_macs()[0].0.level;
+        let gave_up = Instant::now() + Duration::from_secs(10);
+        while linked() != Level::Approve && Instant::now() < gave_up {
+            assert_eq!(home.request("GET", "/api/envs", &home.token, "").0, 200);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(linked(), Level::Approve, "a level raised on the other Mac arrives with the phone's ordinary polling");
     }
 
     #[test]
