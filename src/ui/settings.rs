@@ -12,7 +12,7 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky bamboo temple none strength subtle bright accent color blue green violet amber rose compact sidebar rows comfortable tools activity folded open code terminal text size plan usage clock time 12 24 hour reduce motion zoom scale transcript font size chat width reading"),
     (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone remove project model effort approvals permissions worktree local branch prefix override"),
-    (icon::DEVICES, "Environments", "tab-environments", "tailscale remote access phone tablet device pair pairing link connect built-in sign in remove level look send approve"),
+    (icon::DEVICES, "Environments", "tab-environments", "tailscale remote access mac phone tablet device pair pairing link connect built-in sign in remove level look send approve"),
     (icon::CALENDAR_BLANK, "Scheduled tasks", "tab-schedules", "schedules recurring automation cron repeat daily weekly hourly interval once later missed"),
 ];
 

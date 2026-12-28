@@ -1,18 +1,24 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	webpush "github.com/SherClockHolmes/webpush-go"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tailcfg"
+	"tailscale.com/types/key"
 )
 
 func TestRelayNamesThePeerThenPassesBytesBothWays(t *testing.T) {
@@ -29,7 +35,7 @@ func TestRelayNamesThePeerThenPassesBytesBothWays(t *testing.T) {
 	go func() {
 		conn, err := front.Accept()
 		if err == nil {
-			relay(conn, leo.Addr().String(), "s3cret")
+			relay(conn, leo.Addr().String(), "s3cret", func(context.Context, string) string { return "node-abc123" })
 		}
 	}()
 	phone, err := net.Dial("tcp", front.Addr().String())
@@ -42,7 +48,7 @@ func TestRelayNamesThePeerThenPassesBytesBothWays(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "s3cret 127.0.0.1\nping"
+	want := "s3cret 127.0.0.1 node-abc123\nping"
 	got := make([]byte, len(want))
 	if _, err := io.ReadFull(inside, got); err != nil || string(got) != want {
 		t.Fatalf("leo got %q, %v", got, err)
@@ -52,6 +58,179 @@ func TestRelayNamesThePeerThenPassesBytesBothWays(t *testing.T) {
 	back, err := io.ReadAll(phone)
 	if err != nil || string(back) != "pong" {
 		t.Fatalf("phone got %q, %v", back, err)
+	}
+}
+
+func TestSanitizeMachineID(t *testing.T) {
+	for _, ok := range []string{"n123ABC", "node-1.2_3"} {
+		if got := sanitizeMachineID(ok); got != ok {
+			t.Errorf("%q -> %q", ok, got)
+		}
+	}
+	for _, bad := range []string{"", "bad space", "bad\nline", strings.Repeat("a", 129), "a/b"} {
+		if got := sanitizeMachineID(bad); got != "-" {
+			t.Errorf("%q -> %q", bad, got)
+		}
+	}
+}
+
+func testStatus() *ipnstate.Status {
+	return &ipnstate.Status{
+		Self: &ipnstate.PeerStatus{
+			DNSName:      "leo-self.tail.ts.net.",
+			HostName:     "leo-self",
+			TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")},
+			Online:       true,
+		},
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			key.NewNode().Public(): {
+				ID:           tailcfg.StableNodeID("nStudio"),
+				DNSName:      "leo-mac-studio.tail.ts.net.",
+				HostName:     "leo-mac-studio",
+				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.2")},
+				Online:       true,
+			},
+			key.NewNode().Public(): {
+				ID:           tailcfg.StableNodeID("nMini"),
+				DNSName:      "leo-mac-mini.tail.ts.net.",
+				HostName:     "leo-mac-mini",
+				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.3")},
+				Online:       false,
+			},
+			key.NewNode().Public(): {
+				DNSName:      "iphone.tail.ts.net.",
+				HostName:     "iphone",
+				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.4")},
+				Online:       true,
+			},
+		},
+	}
+}
+
+func TestListLeoPeersReturnsNamesAndOnlineOnly(t *testing.T) {
+	peers := listLeoPeers(testStatus())
+	if len(peers) != 2 || peers[0].Name != "leo-mac-mini" || peers[0].Online || peers[1].Name != "leo-mac-studio" || !peers[1].Online {
+		t.Fatalf("unexpected peers: %#v", peers)
+	}
+	raw, err := json.Marshal(peers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "100.64") || strings.Contains(string(raw), "nStudio") {
+		t.Fatalf("leaked extra fields: %s", raw)
+	}
+}
+
+func TestResolvePeerDialEnforcesTailnetAndPort(t *testing.T) {
+	st := testStatus()
+	for _, ok := range []string{
+		"leo-mac-studio",
+		"leo-mac-studio:47433",
+		"LEO-MAC-STUDIO.tail.ts.net.",
+		"100.64.0.2",
+		"100.64.0.2:47433",
+	} {
+		got, err := resolvePeerDial(st, ok)
+		if err != nil || got != "100.64.0.2:47433" {
+			t.Errorf("%q -> %q, %v", ok, got, err)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"localhost",
+		"127.0.0.1",
+		"127.0.0.1:47433",
+		"192.168.1.5:47433",
+		"8.8.8.8:47433",
+		"leo-self",
+		"leo-mac-studio:22",
+		"leo-mac-studio:443",
+		"unknown-mac",
+		"100.64.0.99",
+		"leo-mac-studio\n",
+	} {
+		if got, err := resolvePeerDial(st, bad); err == nil {
+			t.Errorf("%q expected error, got %q", bad, got)
+		}
+	}
+}
+
+func TestHandleDialRequiresSecretAndRelaysOnlyAllowedPeers(t *testing.T) {
+	st := testStatus()
+	statusFn := func(context.Context) (*ipnstate.Status, error) { return st, nil }
+	echoServer, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoServer.Close()
+	go func() {
+		for {
+			c, err := echoServer.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				buf := make([]byte, 4)
+				if _, err := io.ReadFull(c, buf); err == nil {
+					_, _ = c.Write(buf)
+				}
+			}()
+		}
+	}()
+	dialFn := func(_ context.Context, addr string) (net.Conn, error) {
+		if addr != "100.64.0.2:47433" {
+			return nil, errors.New("offline")
+		}
+		return net.Dial("tcp", echoServer.Addr().String())
+	}
+	send := func(line string, payload string) string {
+		client, server := net.Pipe()
+		defer client.Close()
+		_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+		go handleDial(server, "top-secret", statusFn, dialFn)
+		_, _ = io.WriteString(client, line)
+		if payload != "" {
+			head := make([]byte, 3)
+			if _, err := io.ReadFull(client, head); err != nil {
+				return string(head)
+			}
+			if string(head) == "OK\n" {
+				_, _ = io.WriteString(client, payload)
+				rest, _ := io.ReadAll(client)
+				return "OK\n" + string(rest)
+			}
+			rest, _ := io.ReadAll(client)
+			return string(head) + string(rest)
+		}
+		out, _ := io.ReadAll(client)
+		return string(out)
+	}
+
+	if got := send("PEERS\n", ""); got != "" {
+		t.Fatalf("missing secret got %q", got)
+	}
+	if got := send("wrong PEERS\n", ""); got != "" {
+		t.Fatalf("wrong secret got %q", got)
+	}
+	if got := send("wrong DIAL leo-mac-studio:47433\n", ""); got != "" {
+		t.Fatalf("wrong secret dial got %q", got)
+	}
+	if got := send("top-secret DIAL leo-mac-studio:22\n", ""); got != "ERR forbidden\n" {
+		t.Fatalf("bad port got %q", got)
+	}
+	if got := send("top-secret DIAL 127.0.0.1:47433\n", ""); got != "ERR forbidden\n" {
+		t.Fatalf("loopback got %q", got)
+	}
+	if got := send("top-secret DIAL leo-mac-mini:47433\n", ""); got != "ERR offline\n" {
+		t.Fatalf("offline got %q", got)
+	}
+	peersReply := send("top-secret PEERS\n", "")
+	if !strings.HasPrefix(peersReply, "OK\n") || !strings.Contains(peersReply, "leo-mac-studio") {
+		t.Fatalf("peers reply %q", peersReply)
+	}
+	if got := send("top-secret DIAL leo-mac-studio:47433\n", "ping"); got != "OK\nping" {
+		t.Fatalf("dial relay got %q", got)
 	}
 }
 
