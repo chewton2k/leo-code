@@ -11,6 +11,24 @@ pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
 /// Below this height the menu scrolls with the threads and usage takes one line, or no thread would fit.
 const SHORT_WINDOW: f32 = 640.0;
 
+pub(super) struct SidebarList {
+    revision: u64,
+    projects: Vec<Project>,
+    threads: Vec<Thread>,
+    index: HashMap<String, usize>,
+    agents: HashMap<String, (usize, usize)>,
+}
+
+impl SidebarList {
+    fn get(&self, id: &str) -> Option<&Thread> {
+        self.index.get(id).map(|&at| &self.threads[at])
+    }
+
+    fn agents(&self, lead: &str) -> (usize, usize) {
+        self.agents.get(lead).copied().unwrap_or_default()
+    }
+}
+
 type Slot = Arc<Mutex<Option<Result<(), String>>>>;
 type Run = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
 
@@ -182,12 +200,16 @@ impl App {
 
 pub(super) fn matching_threads<'a>(threads: &[&'a Thread], projects: &[Project], query: &str) -> HashSet<&'a str> {
     let query = query.to_lowercase();
+    if query.is_empty() {
+        return threads.iter().map(|t| t.id.as_str()).collect();
+    }
+    let by_id: HashMap<&str, &Thread> = threads.iter().map(|t| (t.id.as_str(), *t)).collect();
     let named: HashSet<&str> = projects.iter().filter(|p| p.name.to_lowercase().contains(&query)).map(|p| p.id.as_str()).collect();
     let mut visible = HashSet::new();
-    for t in threads.iter().copied().filter(|t| query.is_empty() || named.contains(t.project.as_str()) || t.title.to_lowercase().contains(&query)) {
+    for t in threads.iter().copied().filter(|t| named.contains(t.project.as_str()) || t.title.to_lowercase().contains(&query)) {
         let mut ancestor = Some(t);
         while let Some(thread) = ancestor.filter(|thread| visible.insert(thread.id.as_str())) {
-            ancestor = thread.parent.as_deref().and_then(|id| threads.iter().copied().find(|parent| parent.id == id));
+            ancestor = thread.parent.as_deref().and_then(|id| by_id.get(id).copied());
         }
     }
     visible
@@ -195,13 +217,22 @@ pub(super) fn matching_threads<'a>(threads: &[&'a Thread], projects: &[Project],
 
 const OLDER_SECS: i64 = 7 * 86_400;
 
-/// (working, waiting for the person) among every agent below `lead`.
-pub(super) fn agent_counts(lead: &str, threads: &[Thread]) -> (usize, usize) {
-    threads.iter().filter(|t| t.parent.as_deref() == Some(lead)).fold((0, 0), |(running, waiting), t| {
-        let (below_running, below_waiting) = agent_counts(&t.id, threads);
+/// (working, waiting for the person) among every agent below each lead; leads with neither are left out.
+pub(super) fn agent_counts(threads: &[Thread]) -> HashMap<&str, (usize, usize)> {
+    let parents: HashMap<&str, Option<&str>> = threads.iter().map(|t| (t.id.as_str(), t.parent.as_deref())).collect();
+    let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
+    for t in threads.iter().filter(|t| t.busy()) {
         let needs = t.status == Status::WaitingApproval;
-        (running + below_running + usize::from(t.busy() && !needs), waiting + below_waiting + usize::from(needs))
-    })
+        let mut lead = t.parent.as_deref();
+        for _ in 0..threads.len() {
+            let Some(id) = lead else { break };
+            let (running, waiting) = counts.entry(id).or_default();
+            *running += usize::from(!needs);
+            *waiting += usize::from(needs);
+            lead = parents.get(id).copied().flatten();
+        }
+    }
+    counts
 }
 
 fn pair_ids(t: &Thread, all: &[Thread]) -> Vec<String> {
@@ -273,6 +304,26 @@ impl App {
         if r.on_hover_text(format!("{verb} sidebar")).clicked() {
             self.sidebar_hidden = !self.sidebar_hidden;
         }
+    }
+
+    fn sidebar_list(&mut self) -> Arc<SidebarList> {
+        if let Some(list) = self.listed.as_ref().filter(|list| list.revision == self.core.revision()) {
+            return list.clone();
+        }
+        let list = {
+            let st = self.core.lock();
+            let threads: Vec<Thread> = st.threads.iter().map(|t| {
+                let mut summary = t.list_entry();
+                // The sidebar needs to know whether an answer exists without copying its text.
+                summary.final_text = t.final_text.as_ref().map(|_| String::new());
+                summary
+            }).collect();
+            let index = threads.iter().enumerate().map(|(at, t)| (t.id.clone(), at)).collect();
+            let agents = agent_counts(&threads).into_iter().map(|(id, counts)| (id.to_string(), counts)).collect();
+            Arc::new(SidebarList { revision: self.core.revision(), projects: st.projects.clone(), threads, index, agents })
+        };
+        self.listed = Some(list.clone());
+        list
     }
 
     pub(super) fn thread_unread(&self, t: &Thread) -> bool {
@@ -507,16 +558,8 @@ impl App {
         if edit.changed() {
             ui.data_mut(|data| data.remove::<(String, String)>(rename_id));
         }
-        let (projects, threads): (Vec<Project>, Vec<Thread>) = {
-            let st = self.core.lock();
-            let threads = st.threads.iter().map(|t| {
-                let mut summary = t.list_entry();
-                // The sidebar needs to know whether an answer exists without copying its text.
-                summary.final_text = t.final_text.as_ref().map(|_| String::new());
-                summary
-            }).collect();
-            (st.projects.clone(), threads)
-        };
+        let listed = self.sidebar_list();
+        let (projects, threads) = (&listed.projects, &listed.threads);
         let closed: HashSet<&str> = projects.iter().filter(|p| p.archived).map(|p| p.id.as_str()).collect();
         let filtering = !filter.is_empty();
         let scope: Vec<_> = threads.iter().filter(|t| filtering || !(t.archived || closed.contains(t.project.as_str()))).collect();
@@ -525,7 +568,7 @@ impl App {
         let is_captain: HashSet<&str> = threads.iter().filter(|t| standing(t)).map(|t| t.id.as_str()).collect();
         let captains: Vec<&Thread> = scope.iter().copied().filter(|t| standing(t)).collect();
         let scope: Vec<&Thread> = scope.into_iter().filter(|t| !t.is_side_chat() && !is_captain.contains(t.id.as_str()) && !t.parent.as_deref().is_some_and(|p| is_captain.contains(p))).collect();
-        let visible = matching_threads(&scope, &projects, &filter);
+        let visible = matching_threads(&scope, projects, &filter);
         let query = filter.to_lowercase();
         if filtering {
             let hit = !visible.is_empty() || shown_projects.iter().any(|proj| proj.name.to_lowercase().contains(&query));
@@ -552,13 +595,13 @@ impl App {
         let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
         let list = |ui: &mut Ui| {
             if !filtering {
-                self.captain_rows(ui, &captains, &threads);
+                self.captain_rows(ui, &captains, threads);
             }
             for proj in shown_projects {
                 if !filtering || proj.name.to_lowercase().contains(&query)
                     || scope.iter().any(|t| t.project == proj.id && visible.contains(t.id.as_str()))
                 {
-                    self.project_section(ui, proj, &scope, &threads, &visible, filtering, &mut collapsed);
+                    self.project_section(ui, proj, &scope, &listed, &visible, filtering, &mut collapsed);
                 }
             }
         };
@@ -599,7 +642,7 @@ impl App {
         ui: &mut Ui,
         proj: &Project,
         threads: &[&Thread],
-        all: &[Thread],
+        list: &SidebarList,
         visible: &HashSet<&str>,
         filtering: bool,
         collapsed: &mut HashSet<String>,
@@ -739,10 +782,10 @@ impl App {
         }
         fold.set_open(filtering || !collapsed.contains(&proj.id));
         fold.show_body_unindented(ui, |ui| {
-            let archived_leads = all.iter().filter(|t| t.project == proj.id && t.parent.is_none() && !t.is_side_chat() && t.archived).count();
+            let archived_leads = list.threads.iter().filter(|t| t.project == proj.id && t.parent.is_none() && !t.is_side_chat() && t.archived).count();
             let leads = project_threads.into_iter().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).rev().collect();
             let sort = self.core.lock().settings.sidebar_sort;
-            let leads = arrange(leads, sort, |t| agent_counts(&t.id, all).1 > 0, |t| self.thread_unread(t));
+            let leads = arrange(leads, sort, |t| list.agents(&t.id).1 > 0, |t| self.thread_unread(t));
             if leads.is_empty() {
                 let empty_msg = if archived_leads > 0 && !filtering {
                     format!("No active threads · {archived_leads} in History")
@@ -756,11 +799,11 @@ impl App {
             }
             let now = crate::core::unix_now();
             let stale = |t: &Thread| {
-                !filtering && is_older(t, now) && self.thread.as_deref() != Some(t.id.as_str()) && !self.thread_unread(t) && agent_counts(&t.id, all) == (0, 0)
+                !filtering && is_older(t, now) && self.thread.as_deref() != Some(t.id.as_str()) && !self.thread_unread(t) && list.agents(&t.id) == (0, 0)
             };
             let (pinned, leads): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| t.pinned);
             let (older, recent): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| {
-                stale(t) && all.iter().filter(|x| x.id != t.id && t.pair.is_some() && x.pair == t.pair).all(&stale)
+                stale(t) && (t.pair.is_none() || list.threads.iter().filter(|x| x.id != t.id && x.pair == t.pair).all(&stale))
             });
             if !pinned.is_empty() {
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.0), Layout::left_to_right(Align::Center), |ui| {
@@ -768,13 +811,13 @@ impl App {
                     ui.label(ico(icon::PUSH_PIN).size(12.0).color(p().faint));
                     ui.label(RichText::new("Pinned").size(11.5).color(p().faint));
                 });
-                self.thread_rows(ui, &pinned, all);
+                self.thread_rows(ui, &pinned, list);
                 if !recent.is_empty() {
                     let (gap, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::hover());
                     ui.painter().hline(gap.shrink2(egui::vec2(8.0, 0.0)).x_range(), gap.center().y, Stroke::new(1.0, p().line));
                 }
             }
-            self.thread_rows(ui, &recent, all);
+            self.thread_rows(ui, &recent, list);
             if !older.is_empty() {
                 egui::CollapsingHeader::new(RichText::new(format!("Show {} older", older.len())).size(12.0).color(p().muted))
                     .id_salt((&proj.id, "older-threads"))
@@ -782,18 +825,18 @@ impl App {
                         let glyph = if openness > 0.5 { icon::CARET_DOWN } else { icon::CARET_RIGHT };
                         ui.painter().text(response.rect.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(12.0), p().faint);
                     })
-                    .show(ui, |ui| self.thread_rows(ui, &older, all));
+                    .show(ui, |ui| self.thread_rows(ui, &older, list));
             }
         });
     }
 
-    fn thread_rows(&mut self, ui: &mut Ui, list: &[&Thread], all: &[Thread]) {
-        for (i, t) in list.iter().enumerate() {
-            let paired = t.pair.is_some() && list.iter().any(|x| x.id != t.id && x.pair == t.pair);
-            if paired && (i == 0 || list[i - 1].pair != t.pair) {
+    fn thread_rows(&mut self, ui: &mut Ui, rows: &[&Thread], list: &SidebarList) {
+        for (i, t) in rows.iter().enumerate() {
+            let paired = t.pair.is_some() && rows.iter().any(|x| x.id != t.id && x.pair == t.pair);
+            if paired && (i == 0 || rows[i - 1].pair != t.pair) {
                 self.pair_row(ui, t);
             }
-            self.thread_row(ui, t, all, paired);
+            self.thread_row(ui, t, list, paired);
         }
     }
 
@@ -815,12 +858,7 @@ impl App {
         }
     }
 
-    fn thread_row(&mut self, ui: &mut Ui, t: &Thread, all: &[Thread], paired: bool) {
-        let open = self.picked_thread();
-        let selected = open.is_some_and(|open| {
-            std::iter::successors(all.iter().find(|x| x.id == open), |x| all.iter().find(|p| Some(&p.id) == x.parent.as_ref()))
-                .any(|x| x.id == t.id)
-        });
+    fn thread_row(&mut self, ui: &mut Ui, t: &Thread, list: &SidebarList, paired: bool) {
         let rename_id = egui::Id::new(RENAME);
         let edit_id = rename_id.with(&t.id);
         let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &t.id).map(|(_, title)| title);
@@ -839,6 +877,9 @@ impl App {
             ui.skip_ahead_auto_ids(1);
             return;
         }
+        let selected = self.picked_thread().is_some_and(|open| {
+            std::iter::successors(list.get(open), |x| list.get(x.parent.as_deref()?)).any(|x| x.id == t.id)
+        });
         let model = paired.then(|| model_label(&self.core.lock(), &t.model));
         let mut title_rect = None;
         let mut edit = None;
@@ -846,7 +887,7 @@ impl App {
         let unread = !t.archived && (t.unread || (!selected && self.thread_unread(t)));
         let (show_status, show_plan, show_branch) = self.row_fields;
         let branch = show_branch.then(|| worktree_branch(&self.core.lock(), t)).flatten();
-        let (working, waiting) = agent_counts(&t.id, all);
+        let (working, waiting) = list.agents(&t.id);
         let word = match t.status {
             _ if t.archived => None,
             Status::Running => Some(("Working", p().muted)),
@@ -977,7 +1018,7 @@ impl App {
             if ui.button(if t.pinned { "Unpin" } else { "Pin to top" }).clicked() {
                 self.pinned_at = Some((t.id.clone(), Instant::now()));
                 let pinned = !t.pinned;
-                for id in pair_ids(t, all) {
+                for id in pair_ids(t, &list.threads) {
                     self.core.set_thread(&id, |t| t.pinned = pinned);
                 }
                 ui.close();
@@ -1114,6 +1155,27 @@ mod tests {
     }
 
     #[test]
+    fn the_kept_list_follows_every_state_change() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(crate::core::Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let lead = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let first = app.sidebar_list();
+        assert!(Arc::ptr_eq(&first, &app.sidebar_list()), "unchanged state is not copied again");
+        app.core.rename(&lead, "Renamed");
+        assert_eq!(app.sidebar_list().get(&lead).unwrap().title, "Renamed");
+        let worker = app.core.new_thread(&project, Provider::Claude, "default", Some(&lead));
+        app.core.edit(&worker, |t| t.status = Status::Running);
+        assert_eq!(app.sidebar_list().agents(&lead), (1, 0));
+        app.core.edit(&worker, |t| t.status = Status::Idle);
+        assert_eq!(app.sidebar_list().agents(&lead), (0, 0));
+        app.core.rename_project(&project, "Other");
+        assert_eq!(app.sidebar_list().projects[0].name, "Other");
+    }
+
+    #[test]
     fn working_modal_survives_escape() {
         let ctx = egui::Context::default();
         let id = egui::Id::new(DELETE);
@@ -1144,7 +1206,7 @@ mod tests {
             thread("nested", Some("worker"), "WaitingApproval"),
             thread("done", Some("lead"), "Idle"),
         ];
-        assert_eq!(agent_counts("lead", &threads), (1, 1));
+        assert_eq!(agent_counts(&threads).get("lead"), Some(&(1, 1)));
         assert!(!is_older(&threads[0], OLDER_SECS * 2));
         threads[0].last_active = 1;
         assert!(is_older(&threads[0], OLDER_SECS + 1));

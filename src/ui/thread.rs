@@ -2042,7 +2042,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         let text = if lang == super::syntax::Lang::Plain || code.len() > HIGHLIGHT_CAP {
                             egui::WidgetText::from(RichText::new(code).font(font).color(p().text))
                         } else {
-                            super::syntax::highlight_job(code, lang, font, ui.available_width(), &[], 0).into()
+                            super::syntax::cached_job(ui.ctx(), code, lang, font, &[], 0).into()
                         };
                         ui.add(egui::Label::new(text).selectable(true).wrap());
                         let area = egui::Rect::from_min_size(start, egui::vec2(available, ui.min_rect().height()));

@@ -20,9 +20,7 @@ pub(super) struct Side {
     git_job: Option<Job<GitInfo>>,
     git: GitInfo,
     git_at: Option<Instant>,
-    load_job: Option<Job<Load>>,
     load: Option<Load>,
-    load_at: Option<Instant>,
     chart: super::usage::Chart,
     pub(super) order: Option<Vec<super::sections::Section>>,
     merge_job: Option<(u64, Job<Result<(), String>>)>,
@@ -116,6 +114,9 @@ impl App {
     pub(super) fn poll_side(&mut self, ctx: &egui::Context) {
         let dir = self.git_dir();
         if self.side.dir != dir {
+            if let Some(dir) = &dir {
+                crate::machine::watch(dir);
+            }
             self.side = Side {
                 dir,
                 editors: self.side.editors.take(),
@@ -129,10 +130,7 @@ impl App {
             self.side.git = info;
             self.side.git_job = None;
         }
-        if let Some(load) = self.side.load_job.as_ref().and_then(take) {
-            self.side.load = Some(load);
-            self.side.load_job = None;
-        }
+        self.side.load = crate::machine::latest().or(self.side.load);
         if let Some((number, result)) = self.side.merge_job.as_ref().and_then(|(n, job)| take(job).map(|r| (*n, r))) {
             self.side.merge_job = None;
             self.side.git_at = None;
@@ -150,11 +148,6 @@ impl App {
                 pr: crate::git::pr_status(&cwd).ok().flatten(),
                 totals: crate::git::branch_totals(&cwd).ok(),
             }));
-        }
-        if self.side.load_job.is_none() && self.side.load_at.is_none_or(|at| at.elapsed() >= LOAD_EVERY) {
-            self.side.load_at = Some(Instant::now());
-            crate::machine::watch(&dir);
-            self.side.load_job = Some(spawn_job(ctx, move || crate::machine::load(&dir)));
         }
     }
 
