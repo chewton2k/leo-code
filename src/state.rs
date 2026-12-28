@@ -446,7 +446,7 @@ pub struct Fixing {
 }
 
 /// What the person asked leo to do about pull request `number` of this thread.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PullWatch {
     pub number: u64,
@@ -461,12 +461,6 @@ pub struct PullWatch {
     pub fixing: Option<Fixing>,
     /// The pull request's commit leo last committed a fix on; automatic fixing waits there until it is pushed.
     pub committed: String,
-}
-
-impl Default for PullWatch {
-    fn default() -> Self {
-        Self { number: 0, fix: false, tried_head: String::new(), tried_comments: vec![], merge: false, merge_head: String::new(), merge_base: String::new(), fixing: None, committed: String::new() }
-    }
 }
 
 impl PullWatch {
