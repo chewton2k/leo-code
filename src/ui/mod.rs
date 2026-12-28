@@ -1037,6 +1037,7 @@ impl App {
         if !terminal_focused && self.keys.consume(ctx, Action::Details) {
             self.details = !self.details;
             self.tool_toggles.clear();
+            self.remote_ui.tool_toggles.clear();
         }
         if enter && !self.remote_open() && !self.page_open() && !self.show_settings && !terminal_focused
             && ctx.memory(|m| m.focused()).is_none_or(|id| self.draft_key().is_some_and(|key| id == composer::draft_id().with(key)))

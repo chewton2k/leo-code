@@ -86,7 +86,7 @@ pub(super) struct RemoteUi {
     parsed_listings: HashMap<String, (u64, Arc<ParsedListing>)>,
     parsed_transcript: Option<(String, String, u64, Arc<RemoteTranscript>)>,
     heights: HashMap<String, f32>,
-    heights_for: (u32, bool, bool),
+    heights_for: (u32, bool, bool, u32),
     jump: Option<String>,
     flash: Option<(String, f64)>,
     md: egui_commonmark::CommonMarkCache,
@@ -601,6 +601,7 @@ impl App {
                 Some(ver) if held != Some(ver) => {
                     if let Some((ver, at, val)) = remote.cached_transcript(&sel.mac_id, &sel.thread_id) && let Some(parsed) = parse_transcript(at, &val) {
                         self.remote_ui.parsed_transcript = Some((sel.mac_id, sel.thread_id, ver, Arc::new(parsed)));
+                        self.remote_ui.heights.clear();
                     }
                 }
                 Some(_) => {}
@@ -660,10 +661,11 @@ impl App {
                         let projects = &listing.projects;
                         let threads = &listing.threads;
                         // Captains belong to no project.
+                        let mac_hit = snap.mac.name.to_lowercase().contains(&query);
                         let captains: Vec<&RemoteThreadSummary> = threads
                             .iter()
                             .filter(|t| t.parent.is_none() && !projects.iter().any(|p| p.id == t.project))
-                            .filter(|t| !filtering || t.title.to_lowercase().contains(&query))
+                            .filter(|t| !filtering || mac_hit || t.title.to_lowercase().contains(&query))
                             .collect();
                         if !captains.is_empty() {
                             matched_threads += captains.len();
@@ -679,7 +681,7 @@ impl App {
                             let proj_threads: Vec<&RemoteThreadSummary> = threads
                                 .iter()
                                 .filter(|t| t.project == proj.id && t.parent.is_none())
-                                .filter(|t| !filtering || t.title.to_lowercase().contains(&query) || proj.name.to_lowercase().contains(&query))
+                                .filter(|t| !filtering || mac_hit || t.title.to_lowercase().contains(&query) || proj.name.to_lowercase().contains(&query))
                                 .collect();
                             if filtering && proj_threads.is_empty() && !proj.name.to_lowercase().contains(&query) {
                                 continue;
@@ -1073,7 +1075,7 @@ impl App {
         let shown: Vec<&RemoteItem> = tr.items.iter().filter(|i| self.details || i.item.kind != Kind::Thinking).collect();
         let view = ui.clip_rect();
         let margin = view.height() * 0.5;
-        let heights_for = (ui.available_width().round() as u32, self.details, self.tools_open);
+        let heights_for = (ui.available_width().round() as u32, self.details, self.tools_open, crate::theme::code_size(13.0).to_bits());
         if self.remote_ui.heights_for != heights_for {
             self.remote_ui.heights.clear();
             self.remote_ui.heights_for = heights_for;
