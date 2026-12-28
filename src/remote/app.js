@@ -2152,6 +2152,7 @@ function loadMedia(threadId, itemId, entry) {
     .catch(() => {
       slot.error = true;
       slot.ready = true;
+      if (mediaCache.get(key) === slot) mediaCache.delete(key);
     });
   mediaCache.set(key, slot);
   return slot;

@@ -1579,7 +1579,7 @@ fn media_refs(state: &State, t: &Thread, i: &Item) -> Vec<MediaRef> {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_string();
         out.push(MediaRef { path, name, is_html: false, attachment: true });
     }
-    if i.kind == Kind::Assistant {
+    if i.kind == Kind::Assistant && (i.done || !t.busy()) {
         let cwd = crate::state::thread_dir(state, t);
         for (name, target) in crate::ui::media_file_refs(&i.text) {
             let path = crate::ui::media_resolve(target, &cwd);
