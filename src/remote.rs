@@ -6,7 +6,12 @@ mod settings;
 use crate::core::Core;
 use crate::state::*;
 pub use devices::Level;
-pub use envs::{LinkedMac, MacSnapshot, MacState, PairError, display_mac_name as envs_display_name};
+#[cfg(test)]
+pub(crate) use envs::DesktopActionError;
+#[cfg(test)]
+pub(crate) use envs::tests::{add_mac_for_test as envs_add_mac_for_test, set_status_for_test as envs_set_status_for_test};
+
+pub use envs::{DesktopAction, DesktopActionKind, DesktopActionResult, LinkedMac, MacSnapshot, MacState, PairError, display_mac_name as envs_display_name};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -164,6 +169,11 @@ impl Remote {
             #[cfg(test)]
             usage_hook: Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_for_test(core: &Core) -> Remote {
+        Self::load(core)
     }
 
     pub fn reach(&self) -> Reach {
