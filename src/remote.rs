@@ -6,7 +6,7 @@ mod settings;
 use crate::core::Core;
 use crate::state::*;
 pub use devices::Level;
-pub use envs::{LinkedMac, MacState, PairError, display_mac_name as envs_display_name};
+pub use envs::{LinkedMac, MacSnapshot, MacState, PairError, display_mac_name as envs_display_name};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1264,6 +1264,7 @@ fn summary(state: &State, t: &Thread) -> Value {
         "project": t.project,
         "title": if t.title.is_empty() { &t.name } else { &t.title },
         "provider": t.provider.short_label(),
+        "providerId": t.provider.name(),
         "engine": t.provider.name(),
         "model": t.model,
         "modelLabel": model_label(state, &t.model),
@@ -1287,6 +1288,8 @@ fn summary(state: &State, t: &Thread) -> Value {
         "art": art.split(' ').next(),
         "who": who,
         "captain": captain.filter(|_| State::is_captain_lead(t)).map(|c| json!({"name": c.name, "role": c.role, "chief": c.chief})),
+        "pinned": t.pinned,
+        "turn": t.turn,
         "keepWorking": keep_working_eligible(state, t).then(|| thread_keep_mode(t)).flatten(),
         "keepWorkingAt": keep_working_eligible(state, t).then(|| t.harness.until.as_ref().map(|u| u.at)).flatten(),
     })
@@ -1592,6 +1595,16 @@ fn set_cached_totals(remote: &Remote, cwd: &str, found: Option<(usize, usize)>) 
 fn opened(core: &Arc<Core>, remote: &Remote, state: &State, t: &Thread) -> Value {
     let workers = state.descendants(&t.id).iter().filter(|w| state.thread(w).is_some_and(Thread::busy)).count();
     let cwd = crate::state::thread_dir(state, t);
+    let home = std::env::var("HOME").unwrap_or_default();
+    let folder = if cwd.is_empty() {
+        String::new()
+    } else if t.project.is_empty() {
+        "Captain's folder".into()
+    } else if t.cwd.is_some() {
+        std::path::Path::new(&cwd).file_name().map_or_else(|| cwd.clone(), |n| n.to_string_lossy().into_owned())
+    } else {
+        crate::ui::tilde(&cwd, &home)
+    };
     let (has_repo, totals) = cached_totals(core, remote, &cwd);
     let mut out = summary(state, t);
     out["busy"] = json!(t.busy() || t.harness.measuring);
@@ -1599,6 +1612,9 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, t: &Thread) -> Value
     out["queue"] = json!(t.queue);
     out["hasRepo"] = json!(has_repo);
     out["hasFolder"] = json!(!cwd.is_empty());
+    out["folder"] = json!(folder);
+    out["contextTokens"] = json!(t.context_tokens);
+    out["contextWindow"] = json!(t.effective_context_window());
     out["hasScripts"] = json!(!t.walled && state.project(&t.project).is_some_and(|p| !p.scripts.is_empty()));
     out["scriptRunning"] = json!(core.script_run(&t.id).is_some_and(|r| r.running()));
     out["changes"] = totals.map_or(Value::Null, |(added, removed)| json!({"added": added, "removed": removed}));
@@ -1690,6 +1706,10 @@ fn item(provider: Provider, i: &Item) -> Value {
         Kind::Child { thread } => Some(thread),
         _ => None,
     };
+    let (review_by, review_state) = match &i.kind {
+        Kind::Review { by, state } => (Some(by.name()), Some(*state)),
+        _ => (None, None),
+    };
     let questions = if open { i.questions() } else { None };
     let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
     let detail = if questions.is_some() { String::new() } else { detail };
@@ -1700,9 +1720,12 @@ fn item(provider: Provider, i: &Item) -> Value {
         "detail": detail,
         "diff": truncate(&i.diff, DETAIL_CAP),
         "dispatch": i.dispatch,
+        "done": i.done,
         "attachments": i.attachments.len(),
         "failed": i.kind == Kind::Tool && tool_failed(provider, i),
         "thread": child,
+        "reviewBy": review_by,
+        "reviewState": review_state,
         "question": approval && i.text == QUESTION,
         "questions": questions,
         "waiting": open,

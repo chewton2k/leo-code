@@ -85,6 +85,7 @@ enum Cmd {
     Search(Mode),
     Insert(String),
     Thread(String, String),
+    RemoteThread(String, String),
     NewThread,
     OpenProject,
     Settings,
@@ -115,6 +116,7 @@ fn subsequence(hay: &str, needle: &str) -> bool {
 impl App {
     /// Actions first, then live threads (newest first, project name faint), filtered by `query`.
     fn palette_items(&self, mode: Mode, query: &str) -> Vec<(Cmd, String, String)> {
+        let remote_open = self.remote_open();
         let actions = [
             (Cmd::Search(Mode::Threads), "Switch thread"),
             (Cmd::NewThread, "New thread"),
@@ -134,9 +136,20 @@ impl App {
             (Cmd::OpenProject, "Open project"),
             (Cmd::Settings, "Settings"),
         ];
+        let local_only = |cmd: &Cmd| {
+            matches!(
+                cmd,
+                Cmd::Search(Mode::Files | Mode::Symbols) | Cmd::Changes | Cmd::CodeEditor | Cmd::CodeWorkspace | Cmd::Terminal
+            )
+        };
         let st = self.core.lock();
         let matches_draft = mode == Mode::Threads && subsequence("draft", query);
-        actions.into_iter().filter(|(_, label)| mode == Mode::Commands && subsequence(label, query))
+        let remote_threads: Vec<(Cmd, String, String)> = self
+            .remote_palette_threads(query)
+            .into_iter()
+            .map(|(mac_id, tid, title, detail)| (Cmd::RemoteThread(mac_id, tid), title, detail))
+            .collect();
+        actions.into_iter().filter(|(cmd, label)| mode == Mode::Commands && !(remote_open && local_only(cmd)) && subsequence(label, query))
             .map(|(cmd, label)| (cmd, label.to_string(), String::new()))
             .chain(st.threads.iter().rev().filter(|t| !t.archived && !t.is_side_chat()).filter_map(|t| {
                 let (place, false) = st.place(t)? else { return None };
@@ -154,13 +167,22 @@ impl App {
                     (Cmd::Thread(t.project.clone(), t.id.clone()), t.title.clone(), detail)
                 })
             }))
+            .chain(remote_threads)
             .collect()
     }
 
     fn run_palette(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Search(mode) => self.palette = Some(Palette::new(mode)),
+            Cmd::Search(mode) => {
+                if self.remote_open() && matches!(mode, Mode::Files | Mode::Symbols) {
+                    return;
+                }
+                self.palette = Some(Palette::new(mode));
+            }
             Cmd::Insert(text) => {
+                if self.remote_open() {
+                    return;
+                }
                 (self.compare, self.captain_form) = (None, None);
                 self.show_agents = false;
                 self.show_settings = false;
@@ -174,12 +196,24 @@ impl App {
             Cmd::Thread(project, id) => {
                 self.open_thread(project, id);
             }
+            Cmd::RemoteThread(mac_id, id) => {
+                self.open_remote_thread(mac_id, id);
+            }
             Cmd::NewThread => self.new_thread(),
-            Cmd::Prompt(back) => self.prompt_step = (!self.show_settings && !self.page_open()).then_some(back),
+            Cmd::Prompt(back) => {
+                if self.remote_open() {
+                    self.remote_ui.prompt_step = (!self.show_settings && !self.page_open()).then_some(back);
+                } else {
+                    self.prompt_step = (!self.show_settings && !self.page_open()).then_some(back);
+                }
+            }
             Cmd::OpenProject => self.open_project(),
             Cmd::Settings => self.toggle_settings(),
             Cmd::Changes => self.toggle_changes(),
             Cmd::CodeEditor => {
+                if self.remote_open() {
+                    return;
+                }
                 (self.compare, self.captain_form) = (None, None);
                 self.show_agents = false;
                 self.show_settings = false;
@@ -187,6 +221,9 @@ impl App {
                 self.editor.tab = changes::RightTab::Code;
             }
             Cmd::CodeWorkspace => {
+                if self.remote_open() {
+                    return;
+                }
                 (self.compare, self.captain_form) = (None, None);
                 self.show_agents = false;
                 self.show_settings = false;
@@ -197,6 +234,7 @@ impl App {
             Cmd::Details => {
                 self.details = !self.details;
                 self.tool_toggles.clear();
+                self.remote_ui.tool_toggles.clear();
             }
             Cmd::Terminal => self.toggle_terminal(),
             Cmd::Waiting => self.jump_waiting(),
@@ -370,6 +408,13 @@ impl App {
             self.palette_leaving = Some(palette);
             ctx.request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+impl App {
+    pub(super) fn palette_labels_for_test(&self) -> Vec<String> {
+        self.palette_items(Mode::Commands, "").into_iter().map(|(_, label, _)| label).collect()
     }
 }
 

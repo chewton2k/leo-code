@@ -19,7 +19,7 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
 const SETTINGS_NAV: [(&str, &[usize]); 5] = [("", &[0, 5]), ("Agents", &[1, 2, SCHEDULES_TAB]), ("Connections", &[ENVIRONMENTS_TAB]), ("Code", &[6]), ("Leo Code", &[3, 4])];
 
 const AGENTS_TAB: usize = 2;
-const ENVIRONMENTS_TAB: usize = 7;
+pub(super) const ENVIRONMENTS_TAB: usize = 7;
 pub(super) const SHORTCUTS_TAB: usize = 3;
 const PROJECTS_TAB: usize = 6;
 const SCHEDULES_TAB: usize = 8;

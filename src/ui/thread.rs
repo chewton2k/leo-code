@@ -15,8 +15,8 @@ pub(super) struct ChildLine {
 /// The find-in-thread bar: the query, the current match, and whether its field has taken focus yet.
 #[derive(Default)]
 pub(super) struct Find {
-    query: String,
-    at: usize,
+    pub(super) query: String,
+    pub(super) at: usize,
     pub(super) focused: bool,
 }
 
@@ -103,7 +103,7 @@ fn quoted(text: &str) -> String {
 }
 
 /// Positions in `texts` that contain `query`, ignoring case; none for an empty query.
-fn find_matches<'a>(texts: impl Iterator<Item = &'a str>, query: &str) -> Vec<usize> {
+pub(super) fn find_matches<'a>(texts: impl Iterator<Item = &'a str>, query: &str) -> Vec<usize> {
     let query = query.to_lowercase();
     if query.is_empty() {
         return vec![];
@@ -112,7 +112,7 @@ fn find_matches<'a>(texts: impl Iterator<Item = &'a str>, query: &str) -> Vec<us
 }
 
 /// The match after `at` (before it when `back`) among `len`, wrapping at both ends.
-fn find_step(at: usize, len: usize, back: bool) -> usize {
+pub(super) fn find_step(at: usize, len: usize, back: bool) -> usize {
     let at = at.min(len.saturating_sub(1));
     match (len, back) {
         (0, _) => 0,
@@ -1400,6 +1400,9 @@ impl App {
 
     /// Put a message back in the composer, ahead of anything the person is already typing.
     pub(super) fn quote(&mut self, ctx: &egui::Context, text: &str) {
+        if self.remote_open() {
+            return;
+        }
         if composer::insert_cite(&mut self.draft, &mut self.pastes, text).is_none() {
             return;
         }
@@ -1410,6 +1413,9 @@ impl App {
     }
 
     fn recall(&mut self, text: &str) {
+        if self.remote_open() {
+            return;
+        }
         let text = &composer::fold_data(text, &mut self.pastes);
         if !self.draft.starts_with(text.as_str()) {
             self.draft = if self.draft.trim().is_empty() { text.to_string() } else { format!("{text}\n\n{}", self.draft) };
@@ -2193,9 +2199,9 @@ fn markdown_table(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, row
 
 /// Laid-out row heights for one thread at one column width; unmeasured rows are estimated by the mean.
 #[derive(Clone, Default)]
-struct RowHeights {
-    width: u32,
-    known: usize,
+pub(super) struct RowHeights {
+    pub(super) width: u32,
+    pub(super) known: usize,
     n: u32,
     avg: f32,
     /// An unmeasured row keeps its first guess. Following the moving mean, every new row would resize all the
@@ -2204,7 +2210,7 @@ struct RowHeights {
 }
 
 impl RowHeights {
-    fn estimate(&mut self, id: &str) -> f32 {
+    pub(super) fn estimate(&mut self, id: &str) -> f32 {
         if let Some(&(h, _)) = self.by_id.get(id) {
             return h;
         }
@@ -2213,7 +2219,7 @@ impl RowHeights {
         guess
     }
 
-    fn measure(&mut self, id: &str, height: f32) {
+    pub(super) fn measure(&mut self, id: &str, height: f32) {
         if let Some((value, measured)) = self.by_id.get_mut(id) {
             *value = height;
             if *measured {
@@ -2292,7 +2298,7 @@ fn working_step(summary: &str) -> String {
 }
 
 /// One line for a folded run of tool rows, e.g. "Read 4 files, edited 2, ran 3 commands, 1 failed".
-fn activity_summary(provider: Provider, run: &[&Item]) -> String {
+pub(super) fn activity_summary(provider: Provider, run: &[&Item]) -> String {
     let (mut read, mut searched, mut edited, mut ran, mut other, mut failed) = (0, 0, 0, 0, 0, 0);
     for item in run {
         match item.text.split(' ').next().unwrap_or("") {
@@ -2317,7 +2323,7 @@ fn activity_summary(provider: Provider, run: &[&Item]) -> String {
     line[..1].to_uppercase() + &line[1..]
 }
 
-fn tool_failed(provider: Provider, item: &Item) -> bool {
+pub(super) fn tool_failed(provider: Provider, item: &Item) -> bool {
     if !item.done {
         return false;
     }

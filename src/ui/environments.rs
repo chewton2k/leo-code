@@ -409,6 +409,13 @@ impl App {
         }
     }
 
+    pub(super) fn open_environment(&mut self, mac_id: &str) {
+        self.settings_search.clear();
+        self.settings_tab = ENVIRONMENTS_TAB;
+        self.show_settings = true;
+        self.environments.open_mac = Some(mac_id.to_string());
+    }
+
     pub(super) fn leave_environments(&mut self) {
         self.close_pairing();
         self.environments.add_mac = None;
@@ -843,6 +850,7 @@ impl App {
         if remove {
             match remote.remove_linked_mac(&core, &mac.id) {
                 Ok(Some((name, host, key))) => {
+                    self.on_remote_mac_removed(&mac.id);
                     let (tx, rx) = mpsc::channel();
                     let core_bg = core.clone();
                     std::thread::spawn(move || {

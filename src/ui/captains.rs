@@ -140,6 +140,7 @@ impl App {
         if form.editing.is_none() {
             form.choice = (self.provider, self.model.clone(), self.effort.clone());
         }
+        self.clear_remote();
         self.show_agents = false;
         self.show_settings = false;
         self.compare = None;
