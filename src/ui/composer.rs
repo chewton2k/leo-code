@@ -923,6 +923,7 @@ impl App {
                 ui.data_mut(|d| d.remove::<bool>(id));
             }
         }
+        linger(ui.ctx(), id);
         if !removable {
             return false;
         }
