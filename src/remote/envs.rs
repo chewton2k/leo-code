@@ -367,6 +367,12 @@ fn clean_text(raw: &str, cap: usize, fallback: &str) -> String {
     }
 }
 
+/// Another Mac's word for itself as it will be shown, unless it repeats the key to it.
+fn their_text(raw: Option<&str>, key: &str, cap: usize, fallback: &str) -> String {
+    let text = clean_text(raw.unwrap_or(""), cap, fallback);
+    if echoes(&text, key) { fallback.into() } else { text }
+}
+
 fn read_line_before(stream: &mut TcpStream, limit: usize, deadline: Instant) -> Result<String, String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
@@ -564,12 +570,11 @@ fn pair_over_stream(stream: TcpStream, host: &str, display_name: &str, code: &st
     let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     match status {
         200 => {
-            let usable = |key: &&str| !key.is_empty() && key.len() <= 128 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            let usable = |key: &&str| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit());
             let key = parsed["key"].as_str().filter(usable).ok_or_else(|| PairError::Refused("Invalid pairing reply.".into()))?;
             let level: Level = serde_json::from_value(parsed["level"].clone()).map_err(|_| PairError::Refused("Invalid pairing reply.".into()))?;
-            let said = |field: &str, fallback: &str, cap| clean_text(parsed[field].as_str().filter(|text| !echoes(text, key)).unwrap_or(fallback), cap, fallback);
-            let name = said("name", display_name, NAME_CAP);
-            let version = said("version", "", 32);
+            let name = their_text(parsed["name"].as_str(), key, NAME_CAP, display_name);
+            let version = their_text(parsed["version"].as_str(), key, 32, "");
             Ok(LinkedMac {
                 id: uuid::Uuid::new_v4().simple().to_string(),
                 name,
@@ -609,9 +614,8 @@ fn check_over_stream(stream: TcpStream, mac: &LinkedMac) -> Result<(String, Leve
         200 => {
             let parsed: Value = serde_json::from_str(&text).map_err(|_| (MacState::Offline("Invalid response".into()), false))?;
             let level: Level = serde_json::from_value(parsed["level"].clone()).map_err(|_| (MacState::Offline("Invalid response".into()), false))?;
-            let said = |field: &str, fallback: &str, cap| clean_text(parsed[field].as_str().filter(|text| !echoes(text, &mac.key)).unwrap_or(fallback), cap, fallback);
-            let name = said("name", &mac.name, NAME_CAP);
-            let version = said("version", &mac.version, 32);
+            let name = their_text(parsed["name"].as_str(), &mac.key, NAME_CAP, &mac.name);
+            let version = their_text(parsed["version"].as_str(), &mac.key, 32, &mac.version);
             Ok((name, level, version))
         }
         401 => Err((MacState::Offline("Removed on the other Mac".into()), true)),
@@ -847,60 +851,27 @@ pub(super) fn forward(
     if parsed.to_string().contains(&mac.key) {
         return answer(502, json!({"error": "Refused unsafe response from target Mac."}));
     }
-    let mut dirty = false;
     {
         let mut envs = remote.envs.lock().unwrap();
         envs.statuses.insert(mac.id.clone(), MacState::Online);
-        let mut target_level_update = None;
-        let mut name_update = None;
-        let mut ver_update = None;
+        let cache = envs.caches.entry(mac.id.clone()).or_default();
+        cache.latency_ms = Some(latency);
+        if (status == 200 || status == 202) && matches!(spec.kind, ForwardKind::Env | ForwardKind::Threads) {
+            // The reply speaks for this phone only; the link's own level is read by the status check.
+            if let Ok(target_level) = serde_json::from_value::<Level>(parsed["level"].clone()) {
+                parsed["level"] = json!(phone_level.min(target_level));
+            }
+            if matches!(spec.kind, ForwardKind::Threads) {
+                cache.store_listing(now, &parsed);
+            }
+        }
+        if status == 200
+            && let ForwardKind::Thread(ref tid) = spec.kind
         {
-            let cache = envs.caches.entry(mac.id.clone()).or_default();
-            cache.latency_ms = Some(latency);
-            if (status == 200 || status == 202) && matches!(spec.kind, ForwardKind::Env | ForwardKind::Threads) {
-                if let Ok(target_level) = serde_json::from_value::<Level>(parsed["level"].clone()) {
-                    parsed["level"] = json!(phone_level.min(target_level));
-                    target_level_update = Some(target_level);
-                }
-                if matches!(spec.kind, ForwardKind::Env)
-                    && let Some(name) = parsed["name"].as_str().filter(|name| !echoes(name, &mac.key))
-                {
-                    name_update = Some(clean_text(name, NAME_CAP, &mac.name));
-                }
-                if matches!(spec.kind, ForwardKind::Env)
-                    && let Some(ver) = parsed["version"].as_str().filter(|ver| !echoes(ver, &mac.key))
-                {
-                    ver_update = Some(clean_text(ver, 32, &mac.version));
-                }
-                if matches!(spec.kind, ForwardKind::Threads) {
-                    cache.store_listing(now, &parsed);
-                }
-            }
-            if status == 200
-                && let ForwardKind::Thread(ref tid) = spec.kind
-            {
-                cache.store_transcript(tid, now, &parsed);
-            }
+            cache.store_transcript(tid, now, &parsed);
         }
         if let Some(m) = envs.list.iter_mut().find(|m| m.id == mac.id) {
             m.seen = now;
-            if let Some(clean) = name_update {
-                dirty |= m.name != clean;
-                m.name = clean;
-            }
-            if let Some(clean) = ver_update {
-                dirty |= m.version != clean;
-                m.version = clean;
-            }
-            if let Some(lv) = target_level_update
-                && m.level != lv
-            {
-                m.level = lv;
-                dirty = true;
-            }
-        }
-        if dirty {
-            let _ = save_macs(&core.store, &envs.list);
         }
     }
     core.log_event("remote", "", json!({"action": "forward", "mac": mac.id, "method": method, "path": spec.log_path, "status": status, "peer": peer_ip.to_string()}));
@@ -1098,6 +1069,30 @@ pub(super) fn pair_mac_reply(core: &Arc<Core>, remote: &Remote, body: &Value, ph
 
 #[cfg(test)]
 pub(super) mod tests {
+    #[test]
+    fn a_paired_mac_cannot_name_itself_after_its_key() {
+        use std::io::{Read, Write};
+        let pair = |key: &str, name: &str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = serde_json::json!({"key": key, "level": "send", "name": name}).to_string();
+            let served = std::thread::spawn(move || {
+                let mut stream = listener.accept().unwrap().0;
+                let _ = stream.read(&mut [0; 2048]);
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                stream
+            });
+            let linked = super::pair_over_stream(std::net::TcpStream::connect(addr).unwrap(), "other", "Other", "123456", "Home");
+            drop(served.join().unwrap());
+            linked.map(|mac| mac.name).ok()
+        };
+        let key = "0123456789abcdef".repeat(4);
+        assert_eq!(pair(&key, "Studio"), Some("Studio".into()));
+        assert_eq!(pair(&key, &key), Some("Other".into()));
+        assert_eq!(pair(&key, &format!("{}\u{7}{}", &key[..12], &key[12..24])), Some("Other".into()), "checked as it will be shown");
+        assert_eq!(pair("shortkey", "Studio"), None, "only a key shaped like the ones leo issues");
+    }
+
     use super::*;
     use crate::core::tests::TestDir;
     use std::io::{BufRead, Read};

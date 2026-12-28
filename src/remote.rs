@@ -6182,6 +6182,7 @@ mod tests {
         let (code, body) = home.request("GET", &format!("/api/envs/{mac_id}/threads"), &look_phone, "");
         assert_eq!(code, 200);
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["level"], "look");
+        assert_eq!(home.core.remote.get().unwrap().linked_macs()[0].0.level, Level::Send, "one phone's level never becomes the link's");
         assert_eq!(
             home.request("POST", &format!("/api/envs/{mac_id}/threads/{}/messages", target.id), &look_phone, r#"{"text":"no"}"#).0,
             403,

@@ -7498,7 +7498,7 @@ async function ptrRunRefresh() {
       const data = await api("/api/threads");
       if (runId === ptrState.runId && view.name === "home") {
         showHome(data);
-        fetchEnvsAndListings(true).then(() => view.name === "home" && showHome(data));
+        fetchEnvsAndListings(true).then(() => view.name === "home" && showHome(viewCache.get("home")));
       }
     }
     if (failures) {
