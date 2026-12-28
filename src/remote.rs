@@ -1245,11 +1245,7 @@ fn usage_json(state: &State) -> Value {
             let limits: Vec<Value> = crate::ui::plan_limits(state, p)
                 .into_iter()
                 .map(|(window, remaining, reset)| {
-                    let label = match window.as_str() {
-                        "5h" => "Session",
-                        "7d" => "Weekly",
-                        other => other,
-                    };
+                    let label = crate::ui::plan_label(&window);
                     let pace_left = crate::ui::even_pace_left(&window, reset, now);
                     json!({
                         "window": window,
@@ -2920,7 +2916,7 @@ mod tests {
         assert_eq!(code, 200);
         let providers = empty["providers"].as_array().unwrap();
         assert_eq!(providers.len(), 2);
-        assert!(providers.iter().all(|p| p["limits"].as_array().unwrap().is_empty()));
+        assert!(providers.iter().all(|p| p["limits"].as_array().unwrap().iter().all(|w| w["remaining"].is_null())));
 
         let now = crate::core::unix_now();
         let future_5h = now + 2 * 3600;
@@ -2933,7 +2929,7 @@ mod tests {
                 ("seven_day".into(), 44.0, Some(future_7d)),
             ];
             st.codex_limits = Some(Limits { used_percent: 80.0, window_mins: Some(300), resets_at: Some(future_5h) });
-            st.agy_limits = vec![("Session".into(), 10.0, Some(future_5h))];
+            st.agy_limits = vec![("Weekly".into(), 40.0, Some(future_7d)), ("Session".into(), 10.0, Some(future_5h))];
         });
 
         let (code, data) = r.get("/api/usage");
@@ -2948,7 +2944,10 @@ mod tests {
         assert_eq!(claude["limits"][1]["label"], "Weekly");
         assert_eq!(claude["limits"][1]["remaining"], 56.0);
         let agy = providers.iter().find(|p| p["id"] == "agy").unwrap();
+        assert_eq!(agy["limits"][0]["label"], "Session");
         assert_eq!(agy["limits"][0]["remaining"], 90.0);
+        assert_eq!(agy["limits"][1]["label"], "Weekly");
+        assert_eq!(agy["limits"][1]["remaining"], 60.0);
     }
 
     #[test]

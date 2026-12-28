@@ -860,6 +860,8 @@ pub struct PlanUse {
     pub claude: WeekUse,
     #[serde(default)]
     pub codex: WeekUse,
+    #[serde(default)]
+    pub agy: WeekUse,
 }
 
 impl PlanUse {
@@ -867,14 +869,14 @@ impl PlanUse {
         match provider {
             Provider::Claude => Some(&self.claude),
             Provider::Codex => Some(&self.codex),
-            Provider::Agy => None,
+            Provider::Agy => Some(&self.agy),
         }
     }
     pub fn week_mut(&mut self, provider: Provider) -> Option<&mut WeekUse> {
         match provider {
             Provider::Claude => Some(&mut self.claude),
             Provider::Codex => Some(&mut self.codex),
-            Provider::Agy => None,
+            Provider::Agy => Some(&mut self.agy),
         }
     }
 }
@@ -932,6 +934,8 @@ pub struct State {
     /// Latest Codex plan window, from `account/rateLimits/updated`.
     #[serde(default)]
     pub codex_limits: Option<Limits>,
+    #[serde(default)]
+    pub codex_windows: Vec<Limits>,
     #[serde(default)]
     pub claude_limits: Vec<(String, f64, Option<i64>)>,
     #[serde(default)]

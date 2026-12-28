@@ -115,45 +115,10 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
     outcome
 }
 
-/// Where the sidebar toggle sits, shown or hidden: after the traffic lights, which leave in full screen.
-type PlanLimit = (Provider, Option<(String, f64, Option<i64>)>);
-
-fn limit_hint(provider: Provider, (window, remaining, reset): &(String, f64, Option<i64>)) -> String {
+fn limit_hint(provider: Provider, (window, remaining, reset): &(String, Option<f64>, Option<i64>)) -> String {
     let reset = reset.map(|at| format!(", resets {}", clock(at))).unwrap_or_default();
-    format!("{} {window}: {remaining:.0}% left{reset}", provider.name())
-}
-
-/// Every plan window on one line. When they do not all fit, the fullest ones are left out.
-fn usage_line(ui: &mut Ui, limits: &[PlanLimit]) {
-    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
-    let row = row.shrink2(egui::vec2(8.0, 0.0));
-    let mut parts: Vec<_> = limits
-        .iter()
-        .filter_map(|(provider, limit)| limit.as_ref().map(|limit| (*provider, limit)))
-        .map(|(provider, limit)| {
-            let low = limit.1 <= LOW_PLAN_PERCENT;
-            let text = format!("{} {:.0}%{}", limit.0, limit.1, if low { " left" } else { "" });
-            (provider, limit, ui.painter().layout_no_wrap(text, mono(11.0), if low { p().bad } else { p().faint }))
-        })
-        .collect();
-    let width = |galley: &egui::Galley| galley.size().x + 17.0;
-    let mut used = parts.iter().map(|(.., galley)| width(galley)).sum::<f32>();
-    while parts.len() > 1
-        && used + 10.0 * (parts.len() - 1) as f32 > row.width()
-        && let Some(fullest) = (0..parts.len()).max_by(|a, b| parts[*a].1.1.total_cmp(&parts[*b].1.1))
-    {
-        used -= width(&parts.remove(fullest).2);
-    }
-    let gap = if parts.len() > 1 { (row.width() - used) / (parts.len() - 1) as f32 } else { 0.0 };
-    let mut x = row.left();
-    for (provider, limit, galley) in parts {
-        let rect = egui::Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(width(&galley), row.height()));
-        x = rect.right() + gap;
-        provider_logo(provider, 12.0).paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 6.0, rect.center().y), egui::Vec2::splat(12.0)));
-        let ink = egui::pos2(rect.left() + 17.0, rect.center().y - galley.size().y / 2.0);
-        ui.painter().galley(ink, galley, p().faint);
-        ui.interact(rect, ui.id().with(("plan", provider.name(), &limit.0)), Sense::hover()).on_hover_text(limit_hint(provider, limit));
-    }
+    let value = remaining.map_or_else(|| "unknown".to_string(), |n| format!("{n:.0}% left"));
+    format!("{} {window}: {value}{reset}", provider.name())
 }
 
 pub(super) fn toggle_x(ui: &Ui) -> f32 {
@@ -391,24 +356,16 @@ impl App {
                 let short = ui.max_rect().height() < SHORT_WINDOW;
                 let signed_in = self.signed_in();
                 let show_usage = self.core.lock().settings.sidebar_usage;
-                let mut limits: Vec<_> = if show_usage {
+                let limits: Vec<_> = if show_usage {
                     let st = self.core.lock();
-                    Provider::ALL.into_iter().zip(signed_in).filter(|(pr, _)| st.settings.prefs(*pr).enabled).flat_map(|(pr, signed_in)| {
-                        let mut rows: Vec<_> = plan_limits(&st, pr).into_iter().map(|l| (pr, Some(l))).collect();
-                        if rows.is_empty() && signed_in {
-                            rows.push((pr, None));
-                        }
-                        rows
-                    }).collect()
+                    Provider::ALL.into_iter().zip(signed_in).filter(|(pr, signed)| st.settings.prefs(*pr).enabled && (*signed || plan_limits(&st, *pr).iter().any(|(_, remaining, _)| remaining.is_some())))
+                        .flat_map(|(pr, _)| plan_limits(&st, pr).into_iter().map(move |limit| (pr, limit))).collect()
                 } else {
                     Vec::new()
                 };
-                if short {
-                    limits.retain(|(_, limit)| limit.is_some());
-                }
-                let usage = match limits.len() {
+                let per_provider: Vec<_> = limits.chunk_by(|a, b| a.0 == b.0).collect();
+                let usage = match if short { per_provider.len() } else { limits.len() } {
                     0 => 0.0,
-                    _ if short => 28.0,
                     n => n as f32 * 24.0 + 4.0,
                 };
                 let room = (ui.available_height() - usage - 52.0).max(0.0);
@@ -419,24 +376,32 @@ impl App {
                     self.sidebar_body(ui, Some(end));
                 }
                 // What is left of each plan, always in view, so a spent window is never a surprise.
-                if short && !limits.is_empty() {
-                    usage_line(ui, &limits);
-                } else if !limits.is_empty() {
+                if !limits.is_empty() {
                     ui.add_space(4.0);
+                }
+                for rows in per_provider.iter().filter(|_| short) {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
+                    let y = rect.center().y;
+                    provider_logo(rows[0].0, 12.0).paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, y), egui::vec2(12.0, 12.0)));
+                    let mut x = rect.left() + 26.0;
+                    for (_, (window, remaining, _)) in rows.iter().take(2) {
+                        let text = remaining.map_or_else(|| format!("{window} unknown"), |n| format!("{window} {n:.0}%"));
+                        let color = if remaining.is_some_and(|n| n <= LOW_PLAN_PERCENT) { p().bad } else { p().faint };
+                        x = ui.painter().text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, text, mono(11.0), color).right() + 14.0;
+                    }
+                    resp.on_hover_text(rows.iter().map(|(provider, limit)| limit_hint(*provider, limit)).collect::<Vec<_>>().join("\n"));
                 }
                 for (provider, limit) in limits.iter().filter(|_| !short) {
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
                     let y = rect.center().y;
                     provider_logo(*provider, 12.0).paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, y), egui::vec2(12.0, 12.0)));
-                    let Some(limit @ (window, remaining, _)) = limit else {
-                        ui.painter().text(egui::pos2(rect.left() + 26.0, y), egui::Align2::LEFT_CENTER, "no usage yet", mono(11.0), p().faint);
-                        resp.on_hover_text(format!("{} is signed in; its limits show after it has run", provider.name()));
-                        continue;
-                    };
+                    let (window, remaining, _) = limit;
                     ui.painter().text(egui::pos2(rect.left() + 26.0, y), egui::Align2::LEFT_CENTER, window, mono(11.0), p().faint);
-                    let pct = format!("{remaining:.0}% left");
-                    ui.painter().text(egui::pos2(rect.right() - 8.0, y), egui::Align2::RIGHT_CENTER, &pct, mono(11.0), if *remaining <= LOW_PLAN_PERCENT { p().bad } else { p().faint });
-                    plan_bar(ui, egui::Rect::from_min_max(egui::pos2(rect.left() + 64.0, y - 2.0), egui::pos2(rect.right() - 76.0, y + 2.0)), *remaining);
+                    let pct = remaining.map_or_else(|| "Unknown".to_string(), |n| format!("{n:.0}% left"));
+                    ui.painter().text(egui::pos2(rect.right() - 8.0, y), egui::Align2::RIGHT_CENTER, &pct, mono(11.0), if remaining.is_some_and(|n| n <= LOW_PLAN_PERCENT) { p().bad } else { p().faint });
+                    if let Some(remaining) = remaining {
+                        plan_bar(ui, egui::Rect::from_min_max(egui::pos2(rect.left() + 64.0, y - 2.0), egui::pos2(rect.right() - 76.0, y + 2.0)), *remaining);
+                    }
                     resp.on_hover_text(limit_hint(*provider, limit));
                 }
                 ui.add_space(4.0);
@@ -1235,16 +1200,5 @@ mod tests {
         assert_eq!(matching_threads(&threads, &[project], "acm").len(), 4);
     }
 
-    #[test]
-    fn the_usage_line_never_drops_its_only_limit() {
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        let limits = [(Provider::Claude, Some(("seven day overage included".to_string(), 40.0, None)))];
-        let mut out = ctx.run_ui(Default::default(), |ui| {
-            ui.set_max_width(184.0);
-            usage_line(ui, &limits);
-        });
-        out.textures_delta.clear();
-        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("40%"))));
-    }
+
 }

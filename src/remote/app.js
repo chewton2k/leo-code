@@ -2858,7 +2858,7 @@ function showUsage(data) {
   const drawKey = "usage:" + JSON.stringify(
     providers.map((p) => [
       p.id,
-      (p.limits || []).map((w) => [w.window, w.label, Math.round(Number(w.remaining) || 0), w.resetsAt]),
+      (p.limits || []).map((w) => [w.window, w.label, w.remaining === null ? null : Math.round(Number(w.remaining) || 0), w.resetsAt]),
     ]),
   );
   const rebuilt = draw(data, () => {
@@ -2887,17 +2887,17 @@ function showUsage(data) {
         return card;
       }
       for (const win of prov.limits) {
-        const rem = Math.max(0, Math.min(100, Number(win.remaining) || 0));
-        const low = rem <= LOW_PLAN_PERCENT;
+        const rem = typeof win.remaining === "number" ? Math.max(0, Math.min(100, win.remaining)) : null;
+        const low = rem !== null && rem <= LOW_PLAN_PERCENT;
         const wrap = el("div", "usage-window");
         const top = el("div", "usage-row");
         top.append(
           el("span", "usage-label", win.label || win.window || "Plan"),
-          el("span", low ? "usage-pct is-low" : "usage-pct", `${Math.round(rem)}% left`),
+          el("span", low ? "usage-pct is-low" : "usage-pct", rem === null ? "Unknown" : `${Math.round(rem)}% left`),
         );
         const track = el("div", "usage-track");
         const fill = el("div", `usage-fill ${prov.id}${low ? " is-low" : ""}`);
-        fill.style.width = `${rem}%`;
+        fill.style.width = `${rem ?? 0}%`;
         track.append(fill);
         let markEl = null;
         if (typeof win.paceLeft === "number") {
@@ -2907,7 +2907,7 @@ function showUsage(data) {
         }
         wrap.append(top, track);
         const resetCopy = usageResetCopy(win, now);
-        const pace = paceText(rem, win.paceLeft);
+        const pace = rem === null ? null : paceText(rem, win.paceLeft);
         let paceEl = null;
         if (resetCopy || pace) {
           const meta = el("div", "usage-meta");
