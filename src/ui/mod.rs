@@ -20,6 +20,7 @@ mod compare;
 mod composer;
 mod details;
 mod diff;
+mod environments;
 mod git_history;
 mod history;
 pub(crate) use history::past_matches;
@@ -252,7 +253,7 @@ pub struct App {
     diag: Diag,
     keys: Keys,
     recording: Option<Action>,
-    pairing: Option<qrcode::QrCode>,
+    environments: environments::Panel,
     rebind_refused: Option<String>,
 }
 
@@ -355,7 +356,7 @@ impl App {
         let mut app = App {
             keys: Keys::new(&settings.shortcuts),
             recording: None,
-            pairing: None,
+            environments: Default::default(),
             rebind_refused: None,
             core,
             _lock: lock,

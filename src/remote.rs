@@ -1,8 +1,10 @@
+mod devices;
 mod push;
 mod settings;
 
 use crate::core::Core;
 use crate::state::*;
+pub use devices::Level;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -16,7 +18,6 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 const PORT: u16 = 47433;
-const TOKEN_FILE: &str = "phone-token-hash";
 const HEAD_CAP: usize = 8 * 1024;
 const BODY_CAP: usize = 64 * 1024;
 const ATTACHMENT_FILE_CAP: usize = 5 * 1024 * 1024;
@@ -103,7 +104,7 @@ type GhMock = Arc<dyn Fn(&str, &GhCall<'_>) -> Result<GhReply, String> + Send + 
 pub struct Remote {
     reach: Mutex<Reach>,
     https_host: Mutex<Option<String>>,
-    token_hash: Mutex<Option<String>>,
+    devices: Mutex<devices::Devices>,
     run: String,
     home: PathBuf,
     sent: Mutex<VecDeque<String>>,
@@ -111,7 +112,6 @@ pub struct Remote {
     icons: Mutex<Icons>,
     skies: Mutex<Skies>,
     totals: Mutex<Totals>,
-    seen: Mutex<Option<Instant>>,
     storage: Mutex<(Option<Instant>, Option<settings::Usage>)>,
     push: push::PushHub,
     #[cfg(test)]
@@ -120,12 +120,12 @@ pub struct Remote {
 
 impl Remote {
     fn load(core: &Core) -> Remote {
-        let token_hash = core.store.read_secret(TOKEN_FILE).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-        let push = push::PushHub::load(&core.store, token_hash.as_deref().unwrap_or_default());
+        let devices = devices::Devices::load(&core.store);
+        let push = push::PushHub::load(&core.store, devices.hashes());
         Remote {
             reach: Mutex::new(Reach::Off),
             https_host: Mutex::new(None),
-            token_hash: Mutex::new(token_hash),
+            devices: Mutex::new(devices),
             run: uuid::Uuid::new_v4().simple().to_string(),
             home: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
             sent: Mutex::default(),
@@ -133,7 +133,6 @@ impl Remote {
             icons: Mutex::default(),
             skies: Mutex::default(),
             totals: Mutex::default(),
-            seen: Mutex::default(),
             storage: Mutex::default(),
             push,
             #[cfg(test)]
@@ -151,34 +150,6 @@ impl Remote {
 
     pub(crate) fn observe_state(&self, state: &State) {
         self.push.observe_state(state);
-    }
-
-    pub fn paired(&self) -> bool {
-        self.token_hash.lock().unwrap().is_some()
-    }
-
-    pub fn seen_ago(&self) -> Option<Duration> {
-        self.seen.lock().unwrap().map(|at| at.elapsed())
-    }
-
-    pub fn new_link(&self, core: &Core, plain: bool) -> Result<String, String> {
-        let Reach::Listening(address) = self.reach() else { return Err("phone access is not listening".into()) };
-        let origin = self.https_host().filter(|_| !plain).map_or_else(|| format!("http://{address}"), |host| format!("https://{host}"));
-        Ok(format!("{origin}/#token={}", self.new_token(core)?))
-    }
-
-    fn new_token(&self, core: &Core) -> Result<String, String> {
-        let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let hash = fingerprint(&token);
-        core.store.save_secret(TOKEN_FILE, &hash)?;
-        self.push.revoke(&core.store, &hash);
-        *self.token_hash.lock().unwrap() = Some(hash);
-        *self.seen.lock().unwrap() = None;
-        Ok(token)
-    }
-
-    fn accepts(&self, token: &str) -> bool {
-        self.token_hash.lock().unwrap().as_ref().is_some_and(|hash| same(fingerprint(token).as_bytes(), hash.as_bytes()))
     }
 
     fn first_time(&self, key: String) -> bool {
@@ -500,6 +471,7 @@ struct Request {
     path: String,
     query: String,
     token: String,
+    agent: String,
     file_name: String,
     thread_id: String,
     body: Vec<u8>,
@@ -509,6 +481,38 @@ type Reply = (u16, &'static str, Vec<u8>);
 
 fn answer(code: u16, body: Value) -> Reply {
     (code, "application/json", body.to_string().into_bytes())
+}
+
+const LEVEL_REFUSED: &str = "This device is not allowed to do that. Change it on your Mac in Settings → Environments.";
+
+fn lacking(level: Level, request: &Request) -> Option<Reply> {
+    let parts: Vec<&str> = request.path.split('/').skip(1).collect();
+    let needed = devices::needs(&request.method, &parts);
+    (level < needed).then(|| answer(403, json!({"needs": needed, "error": LEVEL_REFUSED})))
+}
+
+fn ensure_allowed(core: &Core, remote: &Remote, token: &str, needed: Level) -> Result<(), Reply> {
+    if !core.lock().settings.remote {
+        return Err(answer(403, json!({})));
+    }
+    match remote.level_of(token) {
+        Some(level) if level >= needed => Ok(()),
+        Some(_) => Err(answer(403, json!({"needs": needed, "error": LEVEL_REFUSED}))),
+        None => Err(answer(401, json!({}))),
+    }
+}
+
+fn turned_away(core: &Core, request: &Request) -> Option<Reply> {
+    if !request.path.starts_with("/api/") {
+        return None;
+    }
+    if request.method == "POST" && request.path == "/api/pair" {
+        return (!core.remote.get().is_some_and(|r| r.can_pair(&request.token))).then(|| answer(401, json!({})));
+    }
+    match core.remote.get().and_then(|r| r.level_of(&request.token)) {
+        Some(level) => lacking(level, request),
+        None => Some(answer(401, json!({}))),
+    }
 }
 
 fn is_upload(request: &Request) -> bool {
@@ -524,8 +528,8 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: IpAddr) {
         Ok((mut request, mut body, length)) => {
             if !core.lock().settings.remote {
                 answer(403, json!({}))
-            } else if request.path.starts_with("/api/") && !core.remote.get().is_some_and(|r| r.accepts(&request.token)) {
-                answer(401, json!({}))
+            } else if let Some(refusal) = turned_away(core, &request) {
+                refusal
             } else if is_upload(&request) {
                 if length == 0 {
                     answer(400, json!({}))
@@ -622,12 +626,14 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
         return Err(400);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let (mut token, mut file_name, mut thread_id, mut length) = (String::new(), String::new(), String::new(), 0);
+    let (mut token, mut agent, mut file_name, mut thread_id, mut length) = (String::new(), String::new(), String::new(), String::new(), 0);
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
         let value = value.trim();
         if name.eq_ignore_ascii_case("authorization") {
             token = value.strip_prefix("Bearer ").unwrap_or_default().to_string();
+        } else if name.eq_ignore_ascii_case("user-agent") {
+            agent = value.chars().take(256).collect();
         } else if name.eq_ignore_ascii_case("x-file-name") {
             file_name = value.chars().take(256).collect();
         } else if name.eq_ignore_ascii_case("x-thread-id") {
@@ -638,7 +644,7 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
             return Err(400);
         }
     }
-    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, file_name, thread_id, body: vec![] }, length))
+    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, agent, file_name, thread_id, body: vec![] }, length))
 }
 
 fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
@@ -672,15 +678,23 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
     if request.method == "GET" && parts == ["art.json"] {
         return answer(200, crate::ui::web_art());
     }
-    let Some(remote) = core.remote.get().filter(|r| r.accepts(&request.token)) else { return answer(401, json!({})) };
-    let first = remote.seen.lock().unwrap().replace(Instant::now()).is_none();
-    if first {
-        core.update(|_| {});
+    let Some(remote) = core.remote.get() else { return answer(401, json!({})) };
+    if request.method == "POST" && parts == ["api", "pair"] {
+        return match remote.claim(core, &request.token, &request.agent) {
+            Ok(Some((key, level))) => answer(200, json!({"key": key, "level": level})),
+            Ok(None) => answer(401, json!({})),
+            Err(why) => answer(500, json!({"error": why})),
+        };
+    }
+    let Some(level) = remote.admit(core, &request.token) else { return answer(401, json!({})) };
+    if let Some(refusal) = lacking(level, request) {
+        return refusal;
     }
     match (request.method.as_str(), parts.as_slice()) {
         ("GET", ["api", "threads"]) => {
             let mut out = listing(&core.lock());
             out["alerts"] = remote.push.recent();
+            out["level"] = json!(level);
             answer(200, out)
         }
         ("GET", ["api", "usage"]) => answer(200, usage_json(&core.lock())),
@@ -690,7 +704,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         })),
         ("PATCH", ["api", "push", "prefs"]) => {
             let body = serde_json::from_slice(&request.body).map_err(|_| 400);
-            match body.and_then(|body| remote.push.update_prefs(&core.store, &body)) {
+            match body.and_then(|body| remote.push.update_prefs(&core.store, &body, &fingerprint(&request.token))) {
                 Ok(out) => answer(200, out),
                 Err(code) => answer(code, json!({})),
             }
@@ -725,29 +739,29 @@ fn route(core: &Arc<Core>, request: &Request, peer: IpAddr) -> Reply {
         },
         ("POST", ["api", rest @ ..]) => {
             let body = if request.body.is_empty() { Ok(Value::Null) } else { serde_json::from_slice(&request.body).map_err(|_| 400) };
+            let reply_err = |(code, msg): (u16, String)| if msg.is_empty() { answer(code, json!({})) } else { answer(code, json!({"error": msg})) };
             let outcome = match body {
-                Err(code) => Err((code, "Invalid JSON request body.".into())),
+                Err(code) => Err(answer(code, json!({"error": "Invalid JSON request body."}))),
                 Ok(body) => match rest {
-                    ["threads", id, "pr", "create"] => pr_create(core, remote, id, &body, peer).map(|out| (200, out)),
-                    ["threads", id, "pr", "fix"] => pr_fix(core, remote, id, &body, peer).map(|()| (202, json!({}))),
-                    ["threads", id, "pr", "merge"] => pr_merge(core, remote, id, &body, peer).map(|out| (200, out)),
-                    ["keep-working"] => set_keep_working(core, &body, peer).map(|out| (200, out)),
-                    ["threads", id, action @ ..] => act(core, remote, id, action, &body, peer).map(|()| (202, json!({}))).map_err(|c| (c, String::new())),
-                    ["projects", id, "threads"] => begin(core, remote, id, &body, peer).map(|made| (200, made)).map_err(|c| (c, String::new())),
-                    ["projects"] => add_project(core, &remote.home, &body, peer).map(|made| (200, made)).map_err(|c| (c, String::new())),
-                    ["favorites"] => set_favorite(core, &body, peer).map(|out| (200, out)).map_err(|c| (c, String::new())),
-                    ["folders"] => folders(&remote.home, &body).map(|found| (200, found)).map_err(|c| (c, String::new())),
-                    ["history"] => past(&core.lock(), &body).map(|found| (200, found)).map_err(|c| (c, String::new())),
-                    ["push", "status"] => remote.push.status(&body).map(|out| (200, out)).map_err(|c| (c, String::new())),
-                    ["push", "subscribe"] => remote.push.subscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| (c, String::new())),
-                    ["push", "unsubscribe"] => remote.push.unsubscribe(&core.store, &body).map(|out| (200, out)).map_err(|c| (c, String::new())),
-                    _ => Err((404, String::new())),
+                    ["threads", id, "pr", "create"] => pr_create(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
+                    ["threads", id, "pr", "fix"] => pr_fix(core, remote, id, &body, &request.token, peer).map(|()| (202, json!({}))),
+                    ["threads", id, "pr", "merge"] => pr_merge(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
+                    ["keep-working"] => set_keep_working(core, &body, peer).map(|out| (200, out)).map_err(reply_err),
+                    ["threads", id, action @ ..] => act(core, remote, id, action, &body, peer).map(|()| (202, json!({}))).map_err(|c| answer(c, json!({}))),
+                    ["projects", id, "threads"] => begin(core, remote, id, &body, peer).map(|made| (200, made)).map_err(|c| answer(c, json!({}))),
+                    ["projects"] => add_project(core, &remote.home, &body, peer).map(|made| (200, made)).map_err(|c| answer(c, json!({}))),
+                    ["favorites"] => set_favorite(core, &body, peer).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
+                    ["folders"] => folders(&remote.home, &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
+                    ["history"] => past(&core.lock(), &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
+                    ["push", "status"] => remote.push.status(&body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
+                    ["push", "subscribe"] => remote.push.subscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
+                    ["push", "unsubscribe"] => remote.push.unsubscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
+                    _ => Err(answer(404, json!({}))),
                 },
             };
             match outcome {
                 Ok((code, out)) => answer(code, out),
-                Err((code, msg)) if msg.is_empty() => answer(code, json!({})),
-                Err((code, msg)) => answer(code, json!({"error": msg})),
+                Err(reply) => reply,
             }
         }
         _ => answer(404, json!({})),
@@ -1754,50 +1768,53 @@ fn pr_thread_cwd(core: &Core, id: &str, allow_walled: bool) -> Result<(String, b
     Ok((cwd, state.settings.prefs(t.provider).enabled))
 }
 
-fn pr_create(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, peer: IpAddr) -> Result<Value, (u16, String)> {
-    let (cwd, _) = pr_thread_cwd(core, id, false)?;
+fn pr_create(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: IpAddr) -> Result<Value, Reply> {
+    let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
+    let (cwd, _) = pr_thread_cwd(core, id, false).map_err(|(c, m)| err(c, &m))?;
     let title = match body.get("title") {
         None | Some(Value::Null) => "",
         Some(Value::String(s)) => s.trim(),
-        Some(_) => return Err((400, "Title must be text.".into())),
+        Some(_) => return Err(err(400, "Title must be text.")),
     };
     let description = match body.get("body") {
         None | Some(Value::Null) => "",
         Some(Value::String(s)) => s.trim(),
-        Some(_) => return Err((400, "Description must be text.".into())),
+        Some(_) => return Err(err(400, "Description must be text.")),
     };
     if title.len() > PR_TITLE_CAP || title.chars().any(char::is_control) {
-        return Err((400, "Title is too long or contains control characters.".into()));
+        return Err(err(400, "Title is too long or contains control characters."));
     }
     if description.len() > PR_BODY_CAP {
-        return Err((400, "Description is too long.".into()));
+        return Err(err(400, "Description is too long."));
     }
     if let (Some(branch), Some(default)) = (crate::git::current_branch(&cwd), crate::git::default_branch(&cwd))
         && branch == default
     {
-        return Err((409, format!("Switch off the default branch ({branch}) before creating a pull request.")));
+        return Err(err(409, &format!("Switch off the default branch ({branch}) before creating a pull request.")));
     }
     if let Ok(Some(pr)) = gh_pr_status(remote, &cwd)
         && pr.state == "OPEN"
     {
-        return Err((409, "A pull request already exists for this branch.".into()));
+        return Err(err(409, "A pull request already exists for this branch."));
     }
-    let url = gh_create_pr(remote, &cwd, title, description).map_err(|e| (502, e))?;
+    ensure_allowed(core, remote, token, Level::Approve)?;
+    let url = gh_create_pr(remote, &cwd, title, description).map_err(|e| err(502, &e))?;
     let pr = gh_pr_status(remote, &cwd).ok().flatten().map(|p| pr_json(&p));
     core.log_event("remote", id, json!({"action": "pr create", "url": url, "peer": peer.to_string()}));
     Ok(json!({"url": url, "pr": pr}))
 }
 
-fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, peer: IpAddr) -> Result<(), (u16, String)> {
-    let (cwd, provider_on) = pr_thread_cwd(core, id, true)?;
+fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: IpAddr) -> Result<(), Reply> {
+    let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
+    let (cwd, provider_on) = pr_thread_cwd(core, id, true).map_err(|(c, m)| err(c, &m))?;
     if !provider_on {
-        return Err((409, "That provider is turned off in Settings on your Mac.".into()));
+        return Err(err(409, "That provider is turned off in Settings on your Mac."));
     }
     let pr = gh_pr_status(remote, &cwd)
-        .map_err(|e| (502, e))?
-        .ok_or((404, "No pull request found for this branch.".into()))?;
+        .map_err(|e| err(502, &e))?
+        .ok_or_else(|| err(404, "No pull request found for this branch."))?;
     if pr.state != "OPEN" {
-        return Err((409, "This pull request is no longer open.".into()));
+        return Err(err(409, "This pull request is no longer open."));
     }
     let failed: Vec<String> = pr
         .checks
@@ -1808,8 +1825,9 @@ fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, peer: IpAdd
         .take(20)
         .collect();
     if failed.is_empty() {
-        return Err((409, "No failing checks found on this pull request.".into()));
+        return Err(err(409, "No failing checks found on this pull request."));
     }
+    ensure_allowed(core, remote, token, Level::Send)?;
     if remote.repeated(&format!("fix {id}"), body) {
         return Ok(());
     }
@@ -1827,52 +1845,54 @@ fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, peer: IpAdd
     Ok(())
 }
 
-fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, peer: IpAddr) -> Result<Value, (u16, String)> {
-    let (cwd, _) = pr_thread_cwd(core, id, false)?;
+fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: IpAddr) -> Result<Value, Reply> {
+    let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
+    let (cwd, _) = pr_thread_cwd(core, id, false).map_err(|(c, m)| err(c, &m))?;
     if body["confirm"].as_bool() != Some(true) {
-        return Err((400, "Confirm before merging this pull request.".into()));
+        return Err(err(400, "Confirm before merging this pull request."));
     }
-    let number = body["number"].as_u64().filter(|n| *n > 0).ok_or((400, "Missing pull request number.".into()))?;
+    let number = body["number"].as_u64().filter(|n| *n > 0).ok_or_else(|| err(400, "Missing pull request number."))?;
     let head = body["head"]
         .as_str()
         .filter(|h| (7..=64).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or((400, "Missing pull request commit.".into()))?;
+        .ok_or_else(|| err(400, "Missing pull request commit."))?;
     let base = body["base"]
         .as_str()
         .map(str::trim)
         .filter(|b| !b.is_empty() && b.len() <= 255 && !b.chars().any(char::is_control))
-        .ok_or((400, "Missing pull request base branch.".into()))?;
+        .ok_or_else(|| err(400, "Missing pull request base branch."))?;
     let settle = body["settle"].as_bool().unwrap_or(false);
     let pr = gh_pr_status(remote, &cwd)
-        .map_err(|e| (502, e))?
-        .ok_or((404, "No pull request found for this branch.".into()))?;
+        .map_err(|e| err(502, &e))?
+        .ok_or_else(|| err(404, "No pull request found for this branch."))?;
     if pr.number != number {
-        return Err((409, "The pull request on this branch changed. Refresh before merging.".into()));
+        return Err(err(409, "The pull request on this branch changed. Refresh before merging."));
     }
     if pr.state != "OPEN" {
-        return Err((409, "This pull request is no longer open.".into()));
+        return Err(err(409, "This pull request is no longer open."));
     }
     if pr.head != head {
-        return Err((409, "The pull request moved to a new commit. Refresh before merging.".into()));
+        return Err(err(409, "The pull request moved to a new commit. Refresh before merging."));
     }
     if pr.base != base {
-        return Err((409, "The pull request target branch changed. Refresh before merging.".into()));
+        return Err(err(409, "The pull request target branch changed. Refresh before merging."));
     }
     if pr.draft {
-        return Err((409, "Draft pull requests cannot be merged.".into()));
+        return Err(err(409, "Draft pull requests cannot be merged."));
     }
     if pr.conflicting {
-        return Err((409, "This pull request has merge conflicts.".into()));
+        return Err(err(409, "This pull request has merge conflicts."));
     }
     if pr.count(crate::git::CheckState::Failed) > 0 {
-        return Err((409, "Cannot merge while checks are failing.".into()));
+        return Err(err(409, "Cannot merge while checks are failing."));
     }
     if pr.count(crate::git::CheckState::Pending) > 0 {
-        return Err((409, "Cannot merge while checks are still running.".into()));
+        return Err(err(409, "Cannot merge while checks are still running."));
     }
+    ensure_allowed(core, remote, token, Level::Approve)?;
     gh_merge_pr(remote, &cwd, pr.number, &pr.head).map_err(|e| {
         let code = if e.to_lowercase().contains("head") || e.to_lowercase().contains("conflict") { 409 } else { 502 };
-        (code, e)
+        err(code, &e)
     })?;
     let settle_info = if settle {
         let state = core.lock();
@@ -2159,7 +2179,7 @@ mod tests {
             remote.home = dir.0.join("home");
             std::fs::create_dir_all(&remote.home).unwrap();
             let _ = core.remote.set(remote);
-            let token = core.remote.get().unwrap().new_token(&core).unwrap();
+            let token = core.remote.get().unwrap().add_device(&core, Level::Approve).0;
             let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
             tcp.set_nonblocking(true).unwrap();
             let addr = tcp.local_addr().unwrap();
@@ -2313,7 +2333,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_current_token_reaches_the_api_and_turning_it_off_refuses_everything() {
+    fn only_a_paired_device_reaches_the_api_and_turning_it_off_refuses_everything() {
         let r = Running::new();
         assert_eq!(r.request("GET", "/api/threads", "", "").0, 401);
         assert_eq!(r.request("GET", "/api/threads", "wrong", "").0, 401);
@@ -2325,15 +2345,172 @@ mod tests {
             assert_eq!(r.request("GET", path, "", "").0, 401, "{path}");
         }
         let remote = r.core.remote.get().unwrap();
-        assert!(remote.seen_ago().is_some());
-        remote.new_token(&r.core).unwrap();
-        assert!(remote.seen_ago().is_none());
+        assert!(remote.devices()[0].seen > 0);
+        remote.remove_device(&r.core, &remote.devices()[0].id).unwrap();
         assert_eq!(r.request("GET", "/api/threads", &r.token, "").0, 401);
-        assert!(remote.seen_ago().is_none(), "a refused phone does not count");
+        assert!(remote.devices().is_empty(), "a removed phone does not come back");
+        let token = remote.add_device(&r.core, Level::Approve).0;
         assert_eq!(r.request("GET", "/", "", "").0, 200);
         r.core.update(|st| st.settings.remote = false);
-        assert_eq!(r.get("/api/threads").0, 403);
+        assert_eq!(r.request("GET", "/api/threads", &token, "").0, 403);
         assert_eq!(r.request("GET", "/", "", "").0, 403);
+    }
+
+    fn snapshot(r: &Running) -> String {
+        let remote = r.core.remote.get().unwrap();
+        let devices: Vec<_> = remote.devices().into_iter().map(|d| (d.id, d.name, d.level)).collect();
+        let subs = r.core.store.read_secret("push-subs");
+        let uploads = std::fs::read_dir(r.core.store.dir().join("attachments")).map_or(0, Iterator::count);
+        let logged = r.core.event_count("remote");
+        let state = r.core.lock();
+        let threads: Vec<_> = state.threads.iter().map(|t| format!("{:?} {:?} {:?} {:?} {:?}", t.items, t.queue, t.status, t.archived, t.harness.until)).collect();
+        format!("{} {threads:?} {devices:?} {subs:?} {uploads} {logged}", serde_json::to_string(&*state).unwrap())
+    }
+
+    #[test]
+    fn every_route_is_allowed_or_refused_by_the_device_level() {
+        use Level::{Approve, Look, Send};
+        let model = CLAUDE_MODELS[0].0;
+        let endpoint = "https://web.push.apple.com/table";
+        for level in Level::ALL {
+            let r = Running::new();
+            r.core.update(|st| {
+                st.settings.claude.path = "/usr/bin/false".into();
+                st.settings.codex.path = "/usr/bin/false".into();
+            });
+            let remote = r.core.remote.get().unwrap();
+            std::fs::create_dir_all(remote.home.join("code")).unwrap();
+            let token = remote.add_device(&r.core, level).0;
+            let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+            let _agent = r.claude();
+            let item = r.ask(command("ls"));
+            let thread = format!("/api/threads/{}", r.id);
+            let at = |tail: &str| format!("{thread}/{tail}");
+            let routes: Vec<(&str, String, Value, Level, u16)> = vec![
+                ("GET", "/api/threads".into(), Value::Null, Look, 200),
+                ("GET", "/api/usage".into(), Value::Null, Look, 200),
+                ("GET", "/api/push".into(), Value::Null, Look, 200),
+                ("GET", "/api/settings".into(), Value::Null, Look, 200),
+                ("GET", thread.clone(), Value::Null, Look, 200),
+                ("GET", at("changes"), Value::Null, Look, 200),
+                ("GET", format!("/api/projects/{project}/icon"), Value::Null, Look, 404),
+                ("GET", "/api/sky/galaxy".into(), Value::Null, Look, 200),
+                ("POST", "/api/history".into(), json!({}), Look, 200),
+                ("POST", "/api/push/status".into(), json!({"endpoint": endpoint}), Look, 200),
+                ("POST", "/api/push/subscribe".into(), json!({"endpoint": endpoint, "keys": {"p256dh": "a", "auth": "b"}}), Look, 200),
+                ("PATCH", "/api/push/prefs".into(), json!({"endpoint": endpoint, "prefs": {"failed": false}}), Look, 200),
+                ("POST", "/api/push/unsubscribe".into(), json!({"endpoint": endpoint}), Look, 200),
+                ("POST", at(&format!("approvals/{item}")), json!({"allow": false}), Approve, 202),
+                ("POST", "/api/attachments".into(), json!("a file"), Send, 200),
+                ("POST", "/api/keep-working".into(), json!({"mode": "off"}), Send, 200),
+                ("POST", at("messages"), json!({"text": "hi"}), Send, 202),
+                ("POST", at("stop"), Value::Null, Send, 202),
+                ("POST", at("model"), json!({"provider": "claude", "model": model}), Send, 202),
+                ("POST", at("archive"), Value::Null, Send, 202),
+                ("POST", at("unarchive"), Value::Null, Send, 202),
+                ("POST", at("pr/fix"), json!({}), Send, 409),
+                ("POST", format!("/api/projects/{project}/threads"), json!({"provider": "codex", "text": "go"}), Send, 200),
+                ("PATCH", "/api/settings".into(), json!({"field": "notify", "value": false}), Approve, 200),
+                ("POST", "/api/favorites".into(), json!({"provider": "claude", "model": model, "favorite": true}), Approve, 200),
+                ("POST", "/api/folders".into(), json!({"path": ""}), Approve, 200),
+                ("POST", "/api/projects".into(), json!({"path": "code"}), Approve, 200),
+                ("POST", at("pr/create"), json!({}), Approve, 409),
+                ("POST", at("pr/merge"), json!({}), Approve, 409),
+                ("GET", "/api/devices".into(), Value::Null, Approve, 404),
+                ("POST", "/api/devices".into(), json!({"level": "approve"}), Approve, 404),
+                ("PATCH", "/api/devices".into(), json!({"level": "approve"}), Approve, 404),
+                ("DELETE", thread.clone(), Value::Null, Approve, 404),
+                ("POST", at("something-new"), json!({}), Approve, 404),
+                ("GET", "//api/threads".into(), Value::Null, Approve, 404),
+            ];
+            let arrange = |path: &str| {
+                r.core.edit(&r.id, |t| {
+                    t.status = if path.ends_with("/model") { Status::Idle } else if path.contains("approvals") { Status::WaitingApproval } else { Status::Running };
+                    t.archived = path.ends_with("/unarchive");
+                    t.harness.until = Some(crate::state::Until { at: i64::MAX, started: 0, mission: String::new(), idle: 0 });
+                });
+            };
+            let ask = |method: &str, path: &str, body: &Value| {
+                let body = if body.is_null() { String::new() } else { body.to_string() };
+                r.request(method, path, &token, &body)
+            };
+
+            arrange("approvals");
+            let before = snapshot(&r);
+            for (method, path, body, needs, _) in routes.iter().filter(|route| level < route.3) {
+                let (code, out) = ask(method, path, body);
+                assert_eq!(code, 403, "{level:?} {method} {path}");
+                assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["needs"], json!(needs), "{level:?} {method} {path}");
+                assert_eq!(snapshot(&r), before, "{level:?} {method} {path} changed something");
+            }
+            for (method, path, body, _, expected) in routes.iter().filter(|route| level >= route.3) {
+                arrange(path);
+                assert_eq!(ask(method, path, body).0, *expected, "{level:?} {method} {path}");
+            }
+            assert_eq!(remote.devices().iter().map(|d| d.level).collect::<Vec<_>>(), [Approve, level], "no request changes a level");
+            let made: Vec<String> = r.core.lock().threads.iter().map(|t| t.id.clone()).collect();
+            made.iter().for_each(|id| r.core.cancel(id));
+        }
+    }
+
+    #[test]
+    fn a_level_is_refused_from_the_head_alone_and_changes_at_once() {
+        let r = Running::new();
+        let remote = r.core.remote.get().unwrap();
+        let (token, id) = remote.add_device(&r.core, Level::Look);
+        let head = format!("POST /api/attachments HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 5000\r\n\r\n");
+        assert_eq!(r.raw(&head).0, 403);
+        let send = || r.request("POST", &format!("/api/threads/{}/stop", r.id), &token, "").0;
+        let level = || serde_json::from_str::<Value>(&r.request("GET", "/api/threads", &token, "").1).unwrap()["level"].clone();
+        assert_eq!((send(), level()), (403, json!("look")));
+        remote.set_level(&r.core, &id, Level::Send).unwrap();
+        assert_eq!((send(), level()), (202, json!("send")));
+        remote.set_level(&r.core, &id, Level::Look).unwrap();
+        assert_eq!(send(), 403);
+    }
+
+    #[test]
+    fn removing_a_device_drops_only_its_key_and_its_notifications() {
+        let r = Running::new();
+        let remote = r.core.remote.get().unwrap();
+        let (token, id) = remote.add_device(&r.core, Level::Look);
+        let (mine, theirs) = ("https://web.push.apple.com/mine", "https://web.push.apple.com/theirs");
+        let keys = |endpoint: &str| json!({"endpoint": endpoint, "keys": {"p256dh": "a", "auth": "b"}}).to_string();
+        assert_eq!(r.request("POST", "/api/push/subscribe", &r.token, &keys(mine)).0, 200);
+        assert_eq!(r.request("POST", "/api/push/subscribe", &token, &keys(theirs)).0, 200);
+
+        let other = json!({"endpoint": mine, "prefs": {"failed": false}}).to_string();
+        assert_eq!(r.request("PATCH", "/api/push/prefs", &token, &other).0, 404);
+        assert_eq!(r.request("POST", "/api/push/unsubscribe", &token, &other).0, 200);
+        assert!(r.request("POST", "/api/push/status", &token, &other).1.contains("\"subscribed\":false"));
+        let (_, kept) = r.send("/api/push/status", json!({"endpoint": mine}));
+        assert_eq!((kept["subscribed"].as_bool(), kept["prefs"]["failed"].as_bool()), (Some(true), Some(true)));
+
+        remote.push.handle_helper_line(r#"{"vapid":{"public":"PUB","private":"PRIV"}}"#, &r.core.store);
+        let fail = || {
+            r.core.edit(&r.id, |t| t.status = Status::Running);
+            remote.observe_state(&r.core.lock());
+            r.core.edit(&r.id, |t| t.status = Status::Failed);
+            remote.observe_state(&r.core.lock());
+            remote.push.dispatch();
+        };
+        remote.observe_state(&r.core.lock());
+        fail();
+        remote.remove_device(&r.core, &id).unwrap();
+        let queued = remote.push.drain_commands();
+        assert!(queued.iter().any(|line| line.contains(mine)) && !queued.iter().any(|line| line.contains(theirs)), "{queued:?}");
+        fail();
+        let sent = remote.push.drain_commands();
+        assert!(sent.len() == 1 && sent[0].contains(mine), "{sent:?}");
+
+        assert_eq!(r.request("GET", "/api/threads", &token, "").0, 401);
+        assert_eq!(r.request("POST", "/api/push/subscribe", &token, &keys(theirs)).0, 401);
+        assert_eq!(r.get("/api/threads").0, 200);
+        let subs = r.core.store.read_secret("push-subs").unwrap();
+        assert!(subs.contains(mine) && !subs.contains(theirs));
+        let reloaded = Remote::load(&r.core);
+        assert_eq!(reloaded.level_of(&r.token), Some(Level::Approve));
+        assert_eq!(reloaded.level_of(&token), None);
     }
 
     #[test]
@@ -2611,34 +2788,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_fingerprint_of_the_token_is_kept_on_disk() {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fingerprint("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        let dir = TestDir::new();
-        let core = dir.core();
-        let remote = Remote::load(&core);
-        assert!(!remote.paired() && !remote.accepts(""));
-        let token = remote.new_token(&core).unwrap();
-        let file = dir.0.join("mcp").join(TOKEN_FILE);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), fingerprint(&token));
-        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::metadata(dir.0.join("mcp")).unwrap().permissions().mode() & 0o777, 0o700);
-        assert!(Remote::load(&core).accepts(&token));
-        std::fs::write(&file, "").unwrap();
-        assert!(!Remote::load(&core).paired());
-    }
-
-    #[test]
-    fn restarting_delegation_keeps_the_phone_token_and_never_follows_a_linked_folder() {
+    fn restarting_delegation_keeps_the_paired_devices_and_never_follows_a_linked_folder() {
         let dir = TestDir::new();
         let core = dir.core();
         let folder = dir.0.join("mcp");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("old.json"), "{}").unwrap();
-        std::fs::write(folder.join(TOKEN_FILE), "hash").unwrap();
+        std::fs::write(folder.join("phone-devices"), "[]").unwrap();
         crate::mcp::start(&core, folder.clone()).unwrap();
         assert!(!folder.join("old.json").exists());
-        assert!(folder.join(TOKEN_FILE).exists());
+        assert!(folder.join("phone-devices").exists());
         let other = dir.core();
         let linked = dir.0.join("linked");
         let elsewhere = dir.0.join("elsewhere");
@@ -3118,7 +3277,7 @@ mod tests {
         });
         let (code, body) = r.request("GET", "/api/settings", &r.token, "");
         assert_eq!(code, 200);
-        let hash = r.core.store.read_secret(TOKEN_FILE).unwrap();
+        let hash = fingerprint(&r.token);
         for secret in [r.token.as_str(), hash.as_str(), "/secret/bin", "secret-setup", "secret instructions"] {
             assert!(!body.contains(secret), "{secret}");
         }
@@ -3272,15 +3431,15 @@ mod tests {
         assert_eq!((code, prefs["prefs"]["failed"].as_bool()), (200, Some(false)));
 
         assert!(remote.set_reach(Reach::Listening("100.101.2.3:47433".parse().unwrap())));
-        let link = remote.new_link(&r.core, false).unwrap();
+        let link = remote.pair(&r.core, Level::Approve, false).unwrap().0;
         assert!(link.starts_with("https://leo-mac.tail1234.ts.net/#token="), "{link}");
-        assert_eq!(remote.push.status(&json!({"endpoint": ep})).unwrap()["subscribed"], false);
+        assert_eq!(remote.push.status(&json!({"endpoint": ep}), &fingerprint(&r.token)).unwrap()["subscribed"], true, "pairing another device signs nothing out");
 
         for https in [true, false] {
             if !https {
                 assert!(remote.set_https_host(None));
             }
-            let plain_link = remote.new_link(&r.core, https).unwrap();
+            let plain_link = remote.pair(&r.core, Level::Approve, https).unwrap().0;
             assert!(plain_link.starts_with("http://100.101.2.3:47433/#token="), "{plain_link}");
         }
 
@@ -3290,7 +3449,7 @@ mod tests {
         r.core.update(|st| st.settings.remote = true);
         r.core.edit(&r.id, |t| t.status = Status::Running);
         r.core.edit(&r.id, |t| (t.status, t.final_text) = (Status::Idle, Some("All green".into())));
-        let token = remote.new_token(&r.core).unwrap();
+        let token = remote.add_device(&r.core, Level::Look).0;
         let (code, body) = r.request("GET", "/api/threads", &token, "");
         let list: Value = serde_json::from_str(&body).unwrap();
         assert_eq!((code, list["alerts"][0]["kind"].as_str(), list["alerts"][0]["detail"].as_str()), (200, Some("finished"), Some("All green")));
@@ -3789,5 +3948,109 @@ mod tests {
         let page = include_str!("remote/page.html");
         let script = include_str!("remote/app.js");
         assert!(!page.to_lowercase().contains("pause schedules") && !script.to_lowercase().contains("pause schedules"));
+    }
+
+    #[test]
+    fn pairing_link_works_once_and_mints_a_separate_device_key() {
+        let r = Running::new();
+        let remote = r.core.remote.get().unwrap();
+        assert!(remote.set_reach(Reach::Listening("100.101.2.3:47433".parse().unwrap())));
+        let (link, id) = remote.pair(&r.core, Level::Look, true).unwrap();
+        let offer = link.split_once("#token=").unwrap().1.to_string();
+
+        assert_eq!(remote.level_of(&offer), None);
+        assert_eq!(r.request("GET", "/api/threads", &offer, "").0, 401);
+        assert_eq!(r.request("GET", "/api/pair", &offer, "").0, 401);
+        assert_eq!(r.request("POST", "/api/pair", "", "").0, 401);
+        assert_eq!(r.request("POST", "/api/pair", "wrong", "").0, 401);
+        assert_eq!(
+            r.raw(&format!("POST /api/pair HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer wrong\r\nContent-Length: {}\r\n\r\n", BODY_CAP + 1)).0,
+            401
+        );
+
+        let path = r._dir.0.join("mcp").join("phone-devices");
+        let saved_devices = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("block")).unwrap();
+        assert_eq!(r.request("POST", "/api/pair", &offer, "").0, 500);
+        assert!(remote.pairing_left(&id).is_some());
+        assert!(!remote.devices().iter().any(|d| d.id == id));
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, saved_devices).unwrap();
+
+        let (code, body) = r.request("POST", "/api/pair", &offer, "");
+        assert_eq!(code, 200);
+        let paired: Value = serde_json::from_str(&body).unwrap();
+        let key = paired["key"].as_str().unwrap().to_string();
+        assert_eq!(paired["level"], json!("look"));
+        assert_ne!(key, offer);
+        assert!(remote.pairing_left(&id).is_none());
+        assert!(remote.devices().iter().any(|d| d.id == id));
+
+        assert_eq!(r.request("POST", "/api/pair", &offer, "").0, 401);
+        assert_eq!(r.request("GET", "/api/threads", &offer, "").0, 401);
+        assert_eq!(r.request("GET", "/api/threads", &key, "").0, 200);
+
+        let (code, same_body) = r.request("POST", "/api/pair", &key, "");
+        assert_eq!(code, 200);
+        let same: Value = serde_json::from_str(&same_body).unwrap();
+        assert_eq!((same["key"].as_str(), same["level"].clone()), (Some(key.as_str()), json!("look")));
+        let stored = r.core.store.read_secret("phone-devices").unwrap();
+        assert!(stored.contains(&fingerprint(&key)) && !stored.contains(&key) && !stored.contains(&offer));
+    }
+
+    #[test]
+    fn pr_actions_recheck_device_level_and_removal_before_side_effects() {
+        let r = Running::new();
+        let repo = r._dir.0.join("repo-recheck");
+        init_git_repo(&repo);
+        git_in(&repo, &["checkout", "-b", "feat/recheck"]);
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+
+        for (action, initial, lowered, needs, pr_reply, body) in [
+            ("create", Level::Approve, Level::Send, json!("approve"), None, json!({"title": "T"})),
+            ("fix", Level::Send, Level::Look, json!("send"), Some(sample_pr("aaaa1111bbbb", "OPEN", vec![("ci", crate::git::CheckState::Failed)])), json!({"id": "f1"})),
+            ("merge", Level::Approve, Level::Send, json!("approve"), Some(sample_pr("aaaa1111bbbb", "OPEN", vec![("ci", crate::git::CheckState::Passed)])), json!({"number": 42, "head": "aaaa1111bbbb", "base": "main", "confirm": true})),
+        ] {
+            for revoke in [false, true] {
+                let remote = r.core.remote.get().unwrap();
+                let (token, id) = remote.add_device(&r.core, initial);
+                let side_effects = Arc::new(Mutex::new(0usize));
+                let (se, core_ref, dev_id, reply) = (side_effects.clone(), r.core.clone(), id.clone(), pr_reply.clone());
+                *remote.gh_mock.lock().unwrap() = Some(Arc::new(move |_, call| match call {
+                    GhCall::Status => {
+                        if let Some(rem) = core_ref.remote.get() {
+                            if revoke {
+                                rem.remove_device(&core_ref, &dev_id).unwrap();
+                            } else {
+                                rem.set_level(&core_ref, &dev_id, lowered).unwrap();
+                            }
+                        }
+                        Ok(GhReply::Status(reply.clone()))
+                    }
+                    GhCall::Create { .. } => {
+                        *se.lock().unwrap() += 1;
+                        Ok(GhReply::Created("https://github.com/org/repo/pull/42".into()))
+                    }
+                    GhCall::Merge { .. } => {
+                        *se.lock().unwrap() += 1;
+                        Ok(GhReply::Merged)
+                    }
+                }));
+                let items_before = r.core.lock().thread(&r.id).unwrap().items.len();
+                let queue_before = r.core.lock().thread(&r.id).unwrap().queue.len();
+                let (code, out) = r.request("POST", &format!("/api/threads/{}/pr/{action}", r.id), &token, &body.to_string());
+                if revoke {
+                    assert_eq!(code, 401, "{action} revoke");
+                } else {
+                    assert_eq!(code, 403, "{action} downgrade");
+                    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["needs"], needs, "{action} downgrade");
+                }
+                assert_eq!(*side_effects.lock().unwrap(), 0, "{action} revoke={revoke}");
+                let st = r.core.lock();
+                let t = st.thread(&r.id).unwrap();
+                assert_eq!((t.items.len(), t.queue.len()), (items_before, queue_before), "{action} revoke={revoke}");
+            }
+        }
     }
 }
