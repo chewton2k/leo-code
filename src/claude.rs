@@ -1671,6 +1671,7 @@ pub(crate) mod tests {
             provider: Provider::Claude,
             model: "haiku".into(),
             effort: Some("medium".into()),
+            auto: false,
             cwd: None,
             worktree_pending: false,
             worktree_base: None,
