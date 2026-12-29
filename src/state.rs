@@ -437,9 +437,6 @@ pub struct Harness {
     /// Automatic follow-up turns since the person last wrote.
     #[serde(skip)]
     pub pokes: u32,
-    /// (fingerprint of the open plan steps, plan nudges spent on it).
-    #[serde(skip)]
-    pub nudged: (u64, u32),
     /// A goal metric is running; the next turn waits for it.
     #[serde(skip)]
     pub measuring: bool,

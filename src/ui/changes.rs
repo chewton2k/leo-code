@@ -1792,14 +1792,20 @@ impl App {
     fn surface_bar(&mut self, ui: &mut Ui) {
         let shown = egui::Id::new("panel-tab-shown");
         let mut close = None;
-        egui::ScrollArea::horizontal().id_salt("panel-tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-            ui.horizontal(|ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let width = (ui.available_width() - 32.0).max(1.0);
+            egui::ScrollArea::horizontal().id_salt("panel-tabs").max_width(width).auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for &surface in &self.editor.opened {
                     let (name, glyph, hot) = surface.describe();
                     let selected = self.editor.tab == surface;
                     let attention = surface == RightTab::Code && self.editor.has_attention();
-                    let (id, rect) = ui.allocate_space(egui::vec2(48.0, 28.0));
+                    let title = selected.then(|| ui.painter().layout_no_wrap(name.to_owned(), medium(12.5), p().text));
+                    let width = title.as_ref().map_or(44.0, |text| 60.0 + text.size().x);
+                    let (_, rect) = ui.allocate_space(egui::vec2(width, 30.0));
+                    let id = ui.make_persistent_id(hot);
                     let (body, cross) = rect.split_left_right_at_x(rect.right() - 22.0);
                     let tab = ui.interact(body, id, Sense::click());
                     let x = ui.interact(cross, id.with("close"), Sense::click());
@@ -1811,9 +1817,18 @@ impl App {
                         ui.painter().rect_stroke(if x.has_focus() { cross } else { body }, 6, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
                     }
                     let ink = if attention { p().danger } else if selected { p().text } else { p().muted };
-                    ui.painter().text(body.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(15.0), ink);
-                    let cross_ink = if x.hovered() { p().text } else if selected || row.hovered() || x.has_focus() { p().muted } else { p().faint };
-                    ui.painter().text(cross.center(), egui::Align2::CENTER_CENTER, icon::X, crate::theme::icon_font(12.0), cross_ink);
+                    let centre = body.left_center() + egui::vec2(if selected { 16.0 } else { 12.0 }, 0.0);
+                    ui.painter().text(centre, egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(15.0), ink);
+                    if let Some(title) = title {
+                        let at = centre + egui::vec2(14.0, -title.size().y / 2.0);
+                        ui.painter().galley(at, title, p().text);
+                    }
+                    if selected || row.hovered() || tab.has_focus() || x.has_focus() || x.is_pointer_button_down_on() {
+                        let hit = egui::Rect::from_center_size(cross.center(), egui::Vec2::splat(20.0));
+                        ui.painter().rect_filled(hit, 6, row_fill(ui, &x, false));
+                        let ink = if x.hovered() || x.has_focus() { p().text } else { p().muted };
+                        ui.painter().text(cross.center(), egui::Align2::CENTER_CENTER, icon::X, crate::theme::icon_font(12.0), ink);
+                    }
                     self.hot.insert(hot, body);
                     if selected {
                         self.hot.insert("tab-close", cross);
@@ -1823,7 +1838,12 @@ impl App {
                         }
                     }
                     let tab = tab.on_hover_text(if attention { format!("{name}: a file has a save error or disk conflict") } else { name.to_owned() });
-                    let x = x.on_hover_text(format!("Close {name}"));
+                    let x = if surface == RightTab::Terminal {
+                        self.hot.insert("term-hide", cross);
+                        x.on_hover_text("Close tab (terminals keep running)")
+                    } else {
+                        x.on_hover_text(format!("Close {name}"))
+                    };
                     if row.middle_clicked() || x.clicked() && !x.double_clicked() {
                         close = Some(surface);
                     } else if tab.clicked() {
@@ -1831,19 +1851,13 @@ impl App {
                         self.shells.grab = surface == RightTab::Terminal;
                     }
                 }
-                let new = self.editor.tab == RightTab::Launcher;
-                let (rect, add) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::click());
-                add.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, new, "Open another view"));
-                ui.painter().rect_filled(rect, 8, row_fill(ui, &add, new));
-                if add.has_focus() {
-                    ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                }
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon::PLUS, crate::theme::icon_font(15.0), if new { p().text } else { p().muted });
-                self.hot.insert("tab-new", rect);
-                if add.on_hover_text("Open another view").clicked() {
-                    self.editor.tab = RightTab::Launcher;
-                }
             });
+            let new = self.editor.tab == RightTab::Launcher;
+            let add = toggle_button(ui, icon::PLUS, "Open another view", "", new);
+            self.hot.insert("tab-new", add.rect);
+            if add.clicked() {
+                self.editor.tab = RightTab::Launcher;
+            }
         });
         if let Some(surface) = close {
             self.close_surface(surface);
@@ -1855,7 +1869,8 @@ impl App {
     }
 
     fn launcher_rows(&mut self, ui: &mut Ui) {
-        ui.add_space((ui.available_height() * 0.25).max(24.0));
+        let spare = ui.available_height() - RightTab::SURFACES.len() as f32 * 40.0 - 48.0;
+        ui.add_space((ui.available_height() * 0.25).min(spare).max(8.0));
         ui.vertical_centered(|ui| ui.label(RichText::new("Open a view").font(medium(14.0)).color(p().text)));
         ui.add_space(12.0);
         let width = (ui.available_width() - 32.0).min(240.0);
@@ -1899,6 +1914,7 @@ impl App {
         }
         let folders: BTreeSet<&str> = files.iter().chain(staged).map(|f| folder(&f.path)).filter(|dir| !dir.is_empty()).collect();
         Frame::new().inner_margin(Margin { left: 16, right: 20, top: 10, bottom: 10 }).show(ui, |ui| {
+            let mut inline = false;
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
                 if self.editor.expanded && self.sidebar_hidden {
                     ui.add_space((sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0));
@@ -1909,14 +1925,20 @@ impl App {
                     if covered > 0.0 {
                         ui.add_space(covered);
                     }
+                    ui.spacing_mut().button_padding = egui::vec2(5.0, 5.0);
+                    ui.spacing_mut().item_spacing.x = 3.0;
                     self.header_buttons(ui, &folders, store);
+                    inline = !self.editor.opened.is_empty() && ui.available_width() >= 190.0;
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let title = if self.editor.tab == RightTab::Launcher { "New view" } else { self.editor.tab.describe().0 };
-                        ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate());
+                        if inline {
+                            self.surface_bar(ui);
+                        } else if self.editor.tab == RightTab::Launcher {
+                            ui.add(egui::Label::new(RichText::new("New view").font(medium(15.0)).color(p().text)).truncate());
+                        }
                     });
                 });
             });
-            if !self.editor.opened.is_empty() {
+            if !inline && !self.editor.opened.is_empty() {
                 self.surface_bar(ui);
             }
         });
@@ -2027,7 +2049,11 @@ impl App {
             let settled = matches!(changes, Some(Ok(_))) && self.git_thread.is_some();
             if files.is_empty() && staged.is_empty() && settled {
                 let pr = self.branch_pr().filter(|pr| pr.state == "OPEN");
-                if !self.side_totals().is_some_and(|(added, removed)| added + removed > 0) {
+                let others = view.others;
+                if others > 0 {
+                    let files = if others == 1 { "file in this folder is" } else { "files in this folder are" };
+                    super::activity::empty(ui, "This thread changed nothing", &format!("{others} {files} not committed."));
+                } else if !self.side_totals().is_some_and(|(added, removed)| added + removed > 0) {
                     super::activity::empty(ui, "No changes in this thread", "Edits show here as the agent makes them.");
                 } else {
                     let next = pr.map_or("Create a pull request when you are ready.".into(), |pr| format!("Pull request #{} is open.", pr.number));
@@ -2066,9 +2092,7 @@ impl App {
             return;
         }
         let (glyph, tip) = if self.editor.expanded { (icon::ARROWS_IN_SIMPLE, "Back to thread") } else { (icon::ARROWS_OUT_SIMPLE, "Full view") };
-        let full = ui.add(egui::Button::new(ico(glyph).color(p().muted)).frame(false));
-        full.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
-        let full = full.on_hover_text(tip);
+        let full = toggle_button(ui, glyph, tip, "", false);
         self.hot.insert("editor-expand", full.rect);
         if full.clicked() {
             self.editor.expanded = !self.editor.expanded;
@@ -2077,7 +2101,7 @@ impl App {
         if self.editor.tab != RightTab::Changes {
             return;
         }
-        let refresh = egui::Button::new(ico(icon::ARROW_CLOCKWISE).color(p().muted)).frame(false);
+        let refresh = egui::Button::new(ico(icon::ARROW_CLOCKWISE).color(p().muted)).frame_when_inactive(false);
         let refresh = ui.add_enabled(self.changes_job.is_none() && self.git_job.is_none(), refresh);
         refresh.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, refresh.enabled(), "Refresh changes"));
         if refresh.on_hover_text("Refresh changes").on_disabled_hover_text("Waiting for Git").clicked() {
@@ -2086,9 +2110,7 @@ impl App {
         if !folders.is_empty() {
             let all = folders.iter().all(|dir| folded(ui, store, dir));
             let (glyph, tip) = if all { (icon::ARROWS_OUT_LINE_VERTICAL, "Expand all") } else { (icon::ARROWS_IN_LINE_VERTICAL, "Collapse all") };
-            let toggle = ui.add(egui::Button::new(ico(glyph).color(p().muted)).frame(false));
-            toggle.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
-            if toggle.on_hover_text(tip).clicked() {
+            if toggle_button(ui, glyph, tip, "", false).clicked() {
                 folders.iter().for_each(|dir| {
                     ui.data_mut(|d| d.insert_temp(store.with(("folder", *dir)), !all));
                 });
@@ -3740,7 +3762,28 @@ END
     }
 
     #[test]
-    fn every_panel_tab_shows_close() {
+    fn the_launcher_and_new_tab_button_fit_a_narrow_panel() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 550.0));
+        let frame = |app: &mut App| {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| app.changes_content(ui));
+        };
+        frame(&mut app);
+        for tab in RightTab::SURFACES {
+            assert!(screen.contains_rect(app.hot[tab.describe().2]), "{tab:?}");
+        }
+        app.editor.opened = RightTab::SURFACES.to_vec();
+        frame(&mut app);
+        assert!(screen.contains_rect(app.hot["tab-new"]), "{:?}", app.hot["tab-new"]);
+    }
+
+    #[test]
+    fn only_selected_and_hovered_panel_tabs_show_close_without_shifting() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
@@ -3758,17 +3801,21 @@ END
         };
         frame(&mut app, egui::pos2(10.0, 100.0));
         app.editor.tab = RightTab::Launcher;
-        assert_eq!(frame(&mut app, egui::pos2(10.0, 100.0)).len(), RightTab::SURFACES.len(), "idle tabs");
+        let away = egui::pos2(10.0, 100.0);
+        assert!(frame(&mut app, away).is_empty());
         for tab in RightTab::SURFACES {
             let key = tab.describe().2;
-            let body = app.hot[key];
             app.editor.tab = tab;
-            let crosses = frame(&mut app, egui::pos2(10.0, 100.0));
+            let crosses = frame(&mut app, away);
             let cross = app.hot["tab-close"];
-            assert!(crosses.iter().any(|&p| cross.contains(p)), "selected {tab:?}");
+            assert_eq!(crosses.len(), 1);
+            assert!(cross.contains(crosses[0]), "selected {tab:?}");
             app.editor.tab = RightTab::Launcher;
+            frame(&mut app, away);
+            let body = app.hot[key];
             let crosses = frame(&mut app, body.center());
-            assert!(crosses.iter().any(|&p| cross.contains(p)), "hovered {tab:?}");
+            assert_eq!(crosses.len(), 1);
+            assert!(crosses[0].x >= body.right() && crosses[0].x < body.right() + 22.0, "hovered {tab:?}");
             assert_eq!(app.hot[key], body);
         }
     }
@@ -3799,6 +3846,8 @@ END
             frame(&mut app, vec![press(false)]);
         }
         assert!(app.editor.opened == [RightTab::Pulls, RightTab::Agents] && app.editor.tab == RightTab::Pulls);
+        let at = app.hot["tab-close"].center();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         frame(&mut app, vec![egui::Event::PointerMoved(at + egui::vec2(0.0, 200.0))]);
         frame(&mut app, vec![egui::Event::PointerMoved(at)]);
         frame(&mut app, vec![press(true)]);

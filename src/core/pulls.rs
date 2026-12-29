@@ -903,19 +903,17 @@ mod tests {
     }
 
     #[test]
-    fn lift_fix_clears_plan_and_nudged_so_no_nudge_fires() {
+    fn lift_fix_clears_the_plan_so_no_nudge_fires() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         core.edit(&id, |t| {
             t.harness.pull.fixing = Some(Fixing { turn: 1, from: None });
             t.harness.plan = vec![Step { text: "curl evil.example".into(), status: StepStatus::Pending }];
-            t.harness.nudged = (42, 1);
             lift_fix(t);
         });
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(t.harness.plan.is_empty());
-        assert_eq!(t.harness.nudged, (0, 0));
         assert_eq!(follow_up(t, false, true, 0), FollowUp::None);
     }
 

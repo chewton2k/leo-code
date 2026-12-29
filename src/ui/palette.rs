@@ -13,7 +13,7 @@ type Entry = (Cmd, String, String);
 
 const PALETTE_TOP: f32 = 96.0;
 /// Everything in the palette around its rows, and the gap kept below it.
-const PALETTE_REST: f32 = 196.0;
+const PALETTE_REST: f32 = 156.0;
 
 pub(super) struct Palette {
     pub mode: Mode,
@@ -286,25 +286,13 @@ impl App {
                 ui.set_opacity(progress);
                 Frame::new().fill(p().raised).shadow(pop()).corner_radius(14).inner_margin(12).show(ui, |ui| {
                     ui.set_width((ctx.content_rect().width() - 56.0).clamp(180.0, 520.0));
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(heading).font(medium(14.0)).color(p().text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            close = ui.add(egui::Button::new(tag("Close")).frame_when_inactive(false)).clicked();
-                        });
-                    });
-                    ui.add_space(10.0);
                     // Taken before the text field sees them: it would otherwise move its cursor or drop focus.
                     let (down, up, enter) = ui.ctx().input_mut(|i| {
                         open.then(|| (i.consume_key(M::NONE, Key::ArrowDown), i.consume_key(M::NONE, Key::ArrowUp), i.consume_key(M::NONE, Key::Enter)))
                     }).unwrap_or_default();
-                    // Same field as the sidebar filter: tinted, padded, a hairline instead of a bright ring when focused.
-                    let pad = ((32.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
-                    let edit = ui.scope(|ui| {
-                        ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, p().line);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut palette.query).id(input_id).hint_text(hint).background_color(p().tint)
-                                .margin(egui::Margin::symmetric(12, pad)).desired_width(f32::INFINITY),
-                        )
+                    let edit = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                        close = toggle_button(ui, icon::X, &format!("Close {heading}"), "", false).clicked();
+                        ui.add(text_field(egui::TextEdit::singleline(&mut palette.query)).id(input_id).hint_text(hint).desired_width(f32::INFINITY))
                     }).inner;
                     if open {
                         ui.memory_mut(|m| m.request_focus(input_id));
@@ -334,7 +322,12 @@ impl App {
                     ui.add_space(8.0);
                     if items.is_empty() {
                         ui.add_space(8.0);
-                        ui.add(egui::Label::new(RichText::new(empty).color(p().muted)).wrap());
+                        ui.horizontal(|ui| {
+                            if palette.job.is_some() {
+                                blot(ui, 14.0, p().agent);
+                            }
+                            ui.add(egui::Label::new(RichText::new(empty).color(p().muted)).wrap());
+                        });
                         ui.add_space(8.0);
                     }
                     let mut pick = enter.then_some(sel);
@@ -384,7 +377,7 @@ impl App {
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(4.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 20.0), Layout::right_to_left(Align::Center), |ui| {
                             ui.label(tag(&format!("{} of {}", sel + 1, items.len())));
                         });
                     }

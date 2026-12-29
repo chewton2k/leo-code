@@ -307,6 +307,10 @@ pub fn palette(light: bool) -> &'static Palette {
 
 impl Palette {
     /// The chosen option on a `tint` track: lighter than the track in both appearances.
+    pub fn knob(&self) -> Color32 {
+        Color32::WHITE
+    }
+
     pub fn pill(&self) -> Color32 {
         if self.dark { self.soft() } else { self.raised }
     }

@@ -37,6 +37,7 @@ pub struct ChangeView {
     pub staged: Vec<FileChange>,
     pub index: String,
     pub root: String,
+    pub others: usize,
 }
 
 impl ChangeView {
@@ -605,7 +606,7 @@ pub fn review_view(cwd: &str, thread: Option<ChangeView>) -> Result<ChangeView, 
     let index = if staged.is_empty() { String::new() } else { staged_mark(&root)? };
     let Some(thread) = thread else {
         let committable = unstaged.iter().flat_map(|f| std::iter::once(f.path.clone()).chain(f.renamed_from.clone())).collect();
-        return Ok(ChangeView { files: unstaged, committable, staged, index, root });
+        return Ok(ChangeView { files: unstaged, committable, staged, index, root, others: 0 });
     };
     let in_index: HashSet<_> = staged.iter().flat_map(|f| std::iter::once(&f.path).chain(&f.renamed_from)).collect();
     let mut live: HashMap<_, _> = unstaged.into_iter().map(|f| (f.path.clone(), f)).collect();
@@ -621,7 +622,7 @@ pub fn review_view(cwd: &str, thread: Option<ChangeView>) -> Result<ChangeView, 
             None => Some(saved),
         }
     }).collect();
-    Ok(ChangeView { files, committable: thread.committable, staged, index, root })
+    Ok(ChangeView { files, committable: thread.committable, staged, index, root, others: live.len() })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3387,6 +3388,19 @@ mod tests {
         git(d, &["checkout", "-q", "--detach", "HEAD"]).unwrap();
         let detached = current_branch(d).unwrap();
         assert!(detached.starts_with('@') && detached.len() >= 5, "{detached}");
+    }
+
+    #[test]
+    fn a_thread_review_counts_the_uncommitted_files_it_does_not_list() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = dir.to_str().unwrap();
+        initial_commit(cwd);
+        std::fs::write(dir.join("by-hand.txt"), "user work\n").unwrap();
+        let view = review_view(cwd, Some(ChangeView::default())).unwrap();
+        assert!(view.files.is_empty());
+        assert_eq!(view.others, 1);
+        assert_eq!(review_view(cwd, None).unwrap().others, 0);
     }
 
     #[test]

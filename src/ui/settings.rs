@@ -33,6 +33,88 @@ pub(super) fn quiet(ui: &mut Ui, text: &str, color: Color32) {
     ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
 }
 
+pub(super) fn loading_spinner(ui: &mut Ui, size: f32) {
+    if ui.style().animation_time > 0.0 {
+        ui.add(egui::Spinner::new().size(size).color(p().muted));
+    } else {
+        ui.add_sized([size, size], egui::Label::new(ico(icon::CIRCLE_NOTCH).size(size).color(p().muted)));
+    }
+}
+
+pub(super) fn tip_icon_button(ui: &mut Ui, glyph: &str, label: &str, enabled: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
+    let hover = enabled && (resp.hovered() || resp.has_focus());
+    let down = enabled && resp.is_pointer_button_down_on();
+    let t = if ui.style().animation_time == 0.0 {
+        f32::from(u8::from(hover))
+    } else {
+        ui.ctx().animate_bool_responsive(resp.id.with("hover"), hover)
+    };
+    let bg = if down {
+        p().soft()
+    } else if t > 0.0 {
+        p().tint.gamma_multiply(t)
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 8, bg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+    }
+    let ink = if !enabled {
+        p().faint.gamma_multiply(0.5)
+    } else {
+        p().muted.lerp_to_gamma(p().text, t)
+    };
+    let galley = ui.painter().layout_no_wrap(glyph.to_string(), crate::theme::icon_font(15.0), ink);
+    let pos = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.mesh_bounds.center().y);
+    ui.painter().galley(pos, galley, ink);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label)
+    } else {
+        resp.on_disabled_hover_text(label)
+    }
+}
+
+pub(super) fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, tooltip: &str) -> bool {
+    let text = ui.painter().layout_no_wrap(label.to_string(), medium(12.5), p().text);
+    let pad = egui::vec2(20.0, 10.0);
+    let size = egui::vec2(text.size().x + pad.x, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let clicked = resp.clicked();
+    if clicked {
+        *on = !*on;
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, resp.enabled(), *on, label));
+    let on_t = if ui.style().animation_time == 0.0 {
+        f32::from(u8::from(*on))
+    } else {
+        ui.ctx().animate_bool_responsive(resp.id.with("on"), *on)
+    };
+    let hov_t = if ui.style().animation_time == 0.0 {
+        f32::from(u8::from(resp.hovered()))
+    } else {
+        ui.ctx().animate_bool_responsive(resp.id.with("hov"), resp.hovered())
+    };
+    let bg = p().tint.lerp_to_gamma(p().link, on_t);
+    let bg = if hov_t > 0.0 && !*on { bg.lerp_to_gamma(p().wash, hov_t * 0.5) } else { bg };
+    ui.painter().rect_filled(rect, 8, bg);
+    if !*on {
+        ui.painter().rect_stroke(rect, 8, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+    }
+    let ink = p().muted.lerp_to_gamma(p().text, hov_t).lerp_to_gamma(p().page, on_t);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, medium(12.5), ink);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !tooltip.is_empty() {
+        resp.on_hover_text(tooltip);
+    }
+    clicked
+}
+
 fn override_lead(ui: &mut Ui, title: &str, id: (&str, &str), on: bool, notes: impl FnOnce(&mut Ui)) -> bool {
     let shown = ui.ctx().animate_bool_responsive(egui::Id::new(("override", id)), on);
     ui.vertical(|ui| {
@@ -67,18 +149,48 @@ fn stacked(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
     ui.add_space(12.0);
 }
 
+const LEAD_MIN: f32 = 220.0;
+
 fn setting_choice(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), control: impl FnOnce(&mut Ui)) {
     if !first {
         let r = ui.cursor();
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
     }
+    let width = ui.available_width();
+    let id = ui.next_auto_id().with("setting_choice");
+    let (known, known_lead): (egui::Vec2, f32) = ui.data(|d| d.get_temp(id)).unwrap_or((egui::vec2(0.0, 32.0), 20.0));
+    let lead_width = width - known.x - 16.0;
+    let unwrapped = |ui: &mut Ui, min: egui::Pos2| ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(min, egui::vec2(width, known.y))).layout(Layout::left_to_right(Align::Center)));
+    let mut size = known;
+    let lead_height;
     ui.add_space(12.0);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 8.0;
-        lead(ui);
-        control(ui);
-    });
+    if lead_width >= LEAD_MIN {
+        let height = known.y.max(known_lead);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+        let lead_rect = egui::Rect::from_min_size(egui::pos2(rect.left(), rect.center().y - known_lead / 2.0), egui::vec2(lead_width, known_lead));
+        let mut left = ui.new_child(egui::UiBuilder::new().max_rect(lead_rect).layout(Layout::top_down(Align::Min)));
+        lead(&mut left);
+        lead_height = left.min_rect().height();
+        let mut right = unwrapped(ui, egui::pos2(rect.right() - known.x, rect.center().y - known.y / 2.0));
+        control(&mut right);
+        size = right.min_rect().size();
+    } else {
+        lead_height = ui.scope(lead).response.rect.height();
+        ui.add_space(8.0);
+        if known.x <= width {
+            let mut child = unwrapped(ui, ui.cursor().min);
+            control(&mut child);
+            size = child.min_rect().size();
+            ui.allocate_rect(child.min_rect(), Sense::hover());
+        } else {
+            ui.horizontal_wrapped(control);
+        }
+    }
     ui.add_space(12.0);
+    if (size - known).length() > 0.5 || (lead_height - known_lead).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, (size, lead_height)));
+        ui.ctx().request_discard("setting_choice size");
+    }
 }
 
 fn accent_swatches(ui: &mut Ui, current: &str) -> Option<&'static str> {
@@ -124,17 +236,25 @@ fn unused_name<'a>(base: &str, from: usize, taken: impl Iterator<Item = &'a str>
 
 fn disclosure(ui: &mut Ui, title: &str, note: &str, force: bool) -> (egui::Rect, bool) {
     let id = egui::Id::new(("settings-disclosure", title));
-    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    if force {
+        fold.set_open(true);
+    }
+    let open = fold.is_open();
+    let openness = fold.openness(ui.ctx());
     ui.add_space(24.0);
-    let caret = if open || force { icon::CARET_DOWN } else { icon::CARET_RIGHT };
     let response = row_of(ui, 34.0, title, false, 0.0, |ui| {
-        ui.add_sized([16.0, 16.0], egui::Label::new(ico(caret).color(p().muted)));
+        let (caret_rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
+        let glyph = ui.painter().layout_no_wrap(icon::CARET_RIGHT.to_string(), crate::theme::icon_font(13.0), p().muted);
+        let turned = egui::epaint::TextShape::new(caret_rect.center() - glyph.size() / 2.0, glyph, p().muted)
+            .with_angle_and_anchor(openness * std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER);
+        ui.painter().add(turned);
         ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
         ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p().faint)).truncate());
     });
-    if response.clicked() {
-        open = !open;
-        ui.data_mut(|d| d.insert_temp(id, open));
+    if response.clicked() && !force {
+        fold.set_open(!open);
+        fold.store(ui.ctx());
     }
     (response.rect, open || force)
 }
@@ -162,20 +282,23 @@ fn pick_card(ui: &mut Ui, label: &str, on: bool, size: egui::Vec2, paint: impl F
     let (area, response) = ui.allocate_exact_size(size + egui::vec2(0.0, 24.0), Sense::click());
     let rect = egui::Rect::from_min_size(area.min, size);
     paint(ui, rect);
+    let hover_t = if ui.style().animation_time == 0.0 {
+        f32::from(u8::from(response.hovered()))
+    } else {
+        ui.ctx().animate_bool_responsive(response.id.with("hover"), response.hovered())
+    };
     let stroke = if response.has_focus() {
         Stroke::new(2.0, p().text)
     } else if on {
         Stroke::new(2.0, p().accent)
-    } else if response.hovered() {
-        Stroke::new(1.0, p().faint)
     } else {
-        Stroke::new(1.0, p().line)
+        Stroke::new(1.0, p().line.lerp_to_gamma(p().faint, hover_t))
     };
     ui.painter().rect_stroke(rect, 8, stroke, egui::StrokeKind::Outside);
-    let ink = if on { p().text } else { p().muted };
+    let ink = if on { p().text } else { p().muted.lerp_to_gamma(p().text, hover_t * 0.5) };
     ui.painter().text(egui::pos2(rect.center().x, rect.bottom() + 8.0), egui::Align2::CENTER_TOP, label, medium(12.5), ink);
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, response.enabled(), on, label));
-    response
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn scheme_preview(painter: &egui::Painter, rect: egui::Rect, palette: &crate::theme::Palette) {
@@ -491,12 +614,6 @@ fn provider_default(ui: &mut Ui, id: (&str, &str), value: &mut String, selected:
     });
 }
 
-const SELECTED_PROVIDER: &str = "settings-provider";
-
-fn selected_provider(ui: &Ui) -> Provider {
-    ui.data(|d| d.get_temp::<Provider>(egui::Id::new(SELECTED_PROVIDER))).unwrap_or(Provider::Claude)
-}
-
 fn provider_index(provider: Provider) -> usize {
     PROVIDERS.iter().position(|(p, _)| *p == provider).unwrap_or(0)
 }
@@ -553,93 +670,140 @@ impl App {
             (st.settings.clone(), st.codex_models.clone(), st.agy_models.clone())
         };
         let mut next = saved.clone();
-        section(ui, "When a provider can't answer", |ui| {
+        section(ui, "Auto & fallback", |ui| {
             setting(
                 ui,
                 true,
-                |ui| label_with_note(ui, "Auto-switch on limit", "Move to the next enabled provider in order when a usage limit is hit. Honors pinned worker profiles and task routing."),
+                |ui| label_with_note(ui, "Auto-switch on limit", "Move to the next enabled provider in order when a limit hits. Honors pinned profiles and task routing."),
                 |ui| {
                     switch(ui, "Auto-switch on limit", &mut next.auto_switch);
                 },
             );
-            let r = ui.cursor();
-            ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
-            ui.add_space(12.0);
-            let note = if next.overload_backup {
-                "The next model down answers that turn, then your model is back. The thread says when."
+            setting_choice(
+                ui,
+                false,
+                |ui| label_with_note(ui, "Change provider", "Auto only moves between your messages."),
+                |ui| {
+                    choice(ui, &mut next.auto_move, &[(AutoMove::Early, "Just before a limit"), (AutoMove::AtLimit, "Only once it's hit"), (AutoMove::Ask, "Ask me first")]);
+                },
+            );
+            let overload_note = if next.overload_backup {
+                "The next model down answers that turn, then your model returns."
             } else {
-                "Leo waits and tries the same model again, for up to 5 minutes."
+                "Waits and retries the same model for up to 5 minutes."
             };
-            label_with_note(ui, "When a model is overloaded", note);
-            ui.add_space(8.0);
-            choice(ui, &mut next.overload_backup, &[(false, "Wait and try again"), (true, "Use a backup model")]);
-            ui.add_space(12.0);
+            setting_choice(
+                ui,
+                false,
+                |ui| label_with_note(ui, "When overloaded", overload_note),
+                |ui| {
+                    choice(ui, &mut next.overload_backup, &[(false, "Wait and try again"), (true, "Use a backup model")]);
+                },
+            );
         });
-        section(ui, "Auto may use", |ui| {
-            let mut rank = 0;
-            let mut providers = next.normalized_order();
-            providers.retain(|&p| next.prefs(p).enabled);
-            for (position, provider) in providers.into_iter().enumerate() {
-                let mut on = !next.auto_skip.contains(&provider);
-                let note = if on {
-                    rank += 1;
-                    ["First choice", "Second choice", "Third choice"][(rank - 1).min(2)]
+
+        let checks = providers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let needs_refresh = checks.as_ref().is_some_and(|info| {
+            info[0].path != saved.claude.path || info[1].path != saved.codex.path || info[2].path != saved.agy.path
+        });
+
+        ui.add_space(24.0);
+        let mut check_again = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Providers").font(medium(14.0)).color(p().text));
+            info(ui, "Drag to set priority order. Auto and auto-switch follow this order.");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if checks.is_some() {
+                    check_again = ui
+                        .add(egui::Button::new((ico(icon::ARROW_COUNTER_CLOCKWISE).size(13.0).color(p().muted), RichText::new("Check again").size(12.5).color(p().text))).corner_radius(8).min_size(egui::vec2(0.0, 28.0)))
+                        .on_hover_text("Re-check CLI versions and sign-in status")
+                        .clicked();
                 } else {
-                    "Auto never picks it"
-                };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        loading_spinner(ui, 12.0);
+                        ui.label(RichText::new("Checking…").size(12.5).color(p().muted));
+                    });
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        let mut sign = None;
+        let order = next.normalized_order();
+        let enabled_count = order.iter().filter(|&&p| next.prefs(p).enabled).count();
+        let drag_id = egui::Id::new("provider-order-drag");
+        let dragging = ui.data(|d| d.get_temp::<Provider>(drag_id));
+        let mut row_rects: Vec<(Provider, egui::Rect)> = Vec::with_capacity(order.len());
+        let mut key_move: Option<(usize, usize)> = None;
+
+        settings_card(ui, |ui| {
+            let mut auto_rank = 0usize;
+            let ranks: [Option<usize>; 3] = std::array::from_fn(|i| {
+                let p = order[i];
+                if next.prefs(p).enabled && !next.auto_skip.contains(&p) {
+                    auto_rank += 1;
+                    Some(auto_rank)
+                } else {
+                    None
+                }
+            });
+            for (position, &provider) in order.iter().enumerate() {
                 if position > 0 {
                     let r = ui.cursor();
                     ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
                 }
-                ui.add_space(10.0);
-                let toggled = ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.add_space(13.0);
-                        ui.add(crate::theme::provider_logo(provider, 18.0));
-                    });
-                    ui.add_space(6.0);
-                    switch_row(ui, provider.label(), note, &mut on).clicked()
-                });
-                if toggled.inner {
-                    next.auto_skip.retain(|&p| p != provider);
-                    if !on {
-                        next.auto_skip.push(provider);
-                    }
+                let (rect, moved_by_key, cmd) = self.provider_row(ui, &mut next, provider, position, order.len(), enabled_count, ranks[position], dragging == Some(provider), checks.as_ref(), &codex_models, &agy_models);
+                row_rects.push((provider, rect));
+                if moved_by_key.is_some() {
+                    key_move = moved_by_key;
                 }
-                ui.add_space(10.0);
+                if cmd.is_some() {
+                    sign = cmd;
+                }
             }
-            let r = ui.cursor();
-            ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
-            ui.add_space(12.0);
-            label_with_note(ui, "Change provider", "Auto only moves between your messages.");
-            ui.add_space(8.0);
-            choice(ui, &mut next.auto_move, &[(AutoMove::Early, "Just before a limit"), (AutoMove::AtLimit, "Only once it's hit"), (AutoMove::Ask, "Ask me first")]);
-            ui.add_space(12.0);
         });
-        let info = providers.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let needs_refresh = info.as_ref().is_some_and(|info| {
-            info[0].path != saved.claude.path || info[1].path != saved.codex.path || info[2].path != saved.agy.path
-        });
-        if ui.available_width() >= 600.0 {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-                ui.allocate_ui_with_layout(egui::vec2(220.0, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(220.0);
-                    ui.add_space(24.0);
-                    self.provider_list(ui, &mut next, info.as_ref());
-                });
-                ui.vertical(|ui| self.provider_detail(ui, &mut next, info.as_ref(), &codex_models, &agy_models));
-            });
-        } else {
-            ui.add_space(24.0);
-            self.provider_list(ui, &mut next, info.as_ref());
-            self.provider_detail(ui, &mut next, info.as_ref(), &codex_models, &agy_models);
+
+        if let Some((from, to)) = key_move {
+            let mut reordered = order;
+            reordered.swap(from, to);
+            next.provider_order = reordered;
+        } else if let Some(dragged) = dragging {
+            let pointer_down = ui.input(|i| i.pointer.primary_down());
+            if !pointer_down {
+                ui.data_mut(|d| d.remove::<Provider>(drag_id));
+            } else if let Some(pointer_y) = ui.input(|i| i.pointer.interact_pos().map(|pos| pos.y))
+                && let Some(from) = row_rects.iter().position(|(p, _)| *p == dragged)
+            {
+                let mut target = from;
+                if from > 0 && pointer_y < row_rects[from - 1].1.center().y {
+                    target = from - 1;
+                } else if from + 1 < row_rects.len() && pointer_y > row_rects[from + 1].1.center().y {
+                    target = from + 1;
+                }
+                if target != from {
+                    let mut reordered = order;
+                    reordered.swap(from, target);
+                    next.provider_order = reordered;
+                    ui.ctx().request_repaint();
+                }
+            }
         }
-        ui.add_space(12.0);
+
         if next != saved {
             self.core.save_settings(next);
         }
-        let check_again = ui.add_enabled(info.is_some(), egui::Button::new("Check again")).clicked();
+        if let Some(command) = sign {
+            self.terminal_cmd = Some(command);
+            self.show_settings = false;
+            self.show_agents = false;
+            (self.compare, self.captain_form) = (None, None);
+            if !self.show_terminal {
+                self.toggle_terminal();
+            } else if self.terminal.as_ref().is_some_and(|t| t.failed_to_start()) {
+                self.terminal = None;
+            }
+        }
         if needs_refresh || check_again {
             *providers.lock().unwrap_or_else(|e| e.into_inner()) = None;
             check_provider_paths(&providers, ui.ctx(), [saved.claude.path, saved.codex.path, saved.agy.path]);
@@ -655,156 +819,258 @@ impl App {
         }
     }
 
-    fn provider_list(&self, ui: &mut Ui, next: &mut Settings, info: Option<&[ProviderInfo; 3]>) {
-        let selected = selected_provider(ui);
-        let enabled_count = next.normalized_order().into_iter().filter(|&p| next.prefs(p).enabled).count();
-        for (position, provider) in next.normalized_order().into_iter().enumerate() {
-            let mut enabled = next.prefs(provider).enabled;
-            let status = match info.map(|info| &info[provider_index(provider)]) {
-                None => "Checking".to_string(),
-                Some(x) if !x.installed => "Not installed".into(),
-                Some(x) if x.signed_in => format!("Signed in · {}", x.version),
-                Some(x) => format!("Signed out · {}", x.version),
-            };
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), Sense::click());
-            let on = selected == provider;
-            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, provider.label()));
-            let fill = if on { p().tint } else if response.hovered() { p().wash } else { Color32::TRANSPARENT };
-            let edge = if response.has_focus() { Stroke::new(2.0, p().text) } else if on { Stroke::new(1.0, p().line) } else { Stroke::NONE };
-            ui.painter().rect(rect, 10, fill, edge, egui::StrokeKind::Inside);
-            if response.clicked() {
-                ui.data_mut(|d| d.insert_temp(egui::Id::new(SELECTED_PROVIDER), provider));
-                ui.ctx().request_repaint();
-            }
-            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(10.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
-            row.spacing_mut().item_spacing.x = 8.0;
-            row.label(RichText::new(format!("{}", position + 1)).font(mono(12.0)).color(p().faint));
-            row.add(provider_logo(provider, 18.0));
-            row.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(enabled_count > usize::from(enabled) || !enabled, |ui| switch(ui, &format!("Enable {}", provider.label()), &mut enabled))
-                    .response
-                    .on_disabled_hover_text("At least one provider must stay enabled");
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.add_space(9.0);
-                    let ink = if enabled { p().text } else { p().faint };
-                    ui.add(egui::Label::new(RichText::new(provider.label()).color(ink)).truncate().selectable(false));
-                    ui.add(egui::Label::new(RichText::new(status).size(11.5).color(p().faint)).truncate().selectable(false));
-                });
-            });
-            next.prefs_mut(provider).enabled = enabled;
-        }
-    }
-
-    fn provider_detail(&mut self, ui: &mut Ui, next: &mut Settings, info: Option<&[ProviderInfo; 3]>, codex_models: &[(String, String)], agy_models: &[(String, String)]) {
-        let provider = selected_provider(ui);
+    #[allow(clippy::too_many_arguments)]
+    fn provider_row(
+        &self,
+        ui: &mut Ui,
+        next: &mut Settings,
+        provider: Provider,
+        position: usize,
+        total: usize,
+        enabled_count: usize,
+        auto_rank: Option<usize>,
+        being_dragged: bool,
+        info: Option<&[ProviderInfo; 3]>,
+        codex_models: &[(String, String)],
+        agy_models: &[(String, String)],
+    ) -> (egui::Rect, Option<(usize, usize)>, Option<String>) {
         let index = provider_index(provider);
         let name = PROVIDERS[index].1;
-        let mut order = next.normalized_order();
-        let position = order.iter().position(|&p| p == provider).unwrap_or(0);
-        let last = order.len() - 1;
-        let prefs = next.prefs_mut(provider);
-        let info = info.map(|info| &info[index]);
-        let status = info.filter(|info| info.path == prefs.path);
-        let note = match status {
-            None => "Checking".into(),
-            Some(x) if !x.installed && !x.path.is_empty() => "Could not run the configured CLI".into(),
-            Some(x) if !x.installed => format!("Not installed. Install the {} CLI to use it", provider.name()),
-            Some(x) if x.signed_in => format!("Signed in {} · {}", x.how, x.version),
-            Some(x) => format!("Not signed in · {}", x.version),
+        let fold_id = egui::Id::new(("provider-fold", provider.name()));
+        let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), fold_id, false);
+        let open = fold.is_open();
+        let openness = fold.openness(ui.ctx());
+
+        let mut enabled = next.prefs(provider).enabled;
+        let prefs_path = next.prefs(provider).path.clone();
+        let status = info.map(|i| &i[index]).filter(|i| i.path == prefs_path);
+        let (dot_color, short_status) = match status {
+            None => (None, "Checking…".to_string()),
+            Some(x) if !x.installed && !x.path.is_empty() => (Some(p().bad), "CLI path invalid".into()),
+            Some(x) if !x.installed => (Some(p().faint), "Not installed".into()),
+            Some(x) if x.signed_in => (Some(p().good), format!("Signed in · {}", x.version)),
+            Some(x) => (Some(p().warn), format!("Signed out · {}", x.version)),
         };
-        let listed = |models: &[(&str, &str)]| models.iter().map(|&(id, name)| (id.to_string(), name.to_string())).collect::<Vec<_>>();
-        let models = match provider {
-            Provider::Claude => listed(CLAUDE_MODELS),
-            Provider::Codex => codex_models.to_vec(),
-            Provider::Agy if agy_models.is_empty() => listed(AGY_MODELS),
-            Provider::Agy => agy_models.to_vec(),
-        };
-        let mut sign = None;
-        let mut moved = None;
-        section(ui, "", |ui| {
-            setting(
-                ui,
-                true,
-                |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(provider_logo(provider, 22.0));
-                        ui.vertical(|ui| label_with_note(ui, name, &note));
-                    });
-                },
-                |ui| {
-                    if let Some(status) = status
-                        && let Some(binary) = &status.binary
-                    {
-                        let (login, logout) = match provider {
-                            Provider::Claude => ("auth login", "auth logout"),
-                            Provider::Codex | Provider::Agy => ("login", "logout"),
-                        };
-                        let args = if status.signed_in {
-                            let button = ui.button("Sign out");
-                            egui::Popup::menu(&button)
-                                .show(|ui| {
-                                    ui.label(format!("Sign out of {name}?"));
-                                    ui.button("Sign out").clicked()
-                                })
-                                .is_some_and(|response| response.inner)
-                                .then_some(logout)
-                        } else {
-                            ui.add(primary_button("Sign in"))
-                                .on_hover_text("Runs the provider's own sign-in in the terminal")
-                                .clicked()
-                                .then_some(login)
-                        };
-                        if let Some(args) = args {
-                            let binary = if status.path.is_empty() { Path::new(provider.name()) } else { binary };
-                            sign = Some(auth_command(binary, args));
-                        }
-                    }
-                },
-            );
-            setting(ui, false, |ui| label_with_note(ui, "CLI path", ""), |ui| {
-                cli_path_field(ui, provider, &prefs.path, info.map_or("Use PATH", |info| &info.path_hint));
-            });
-            setting(ui, false, |ui| label_with_note(ui, "Default model", ""), |ui| {
-                let selected = models.iter().find(|(id, _)| id == &prefs.model).map_or_else(
-                    || if prefs.model.is_empty() { "CLI default".into() } else { prefs.model.clone() },
-                    |(_, label)| label.clone(),
-                );
-                provider_default(ui, (provider.name(), "model"), &mut prefs.model, selected, models.clone());
-            });
-            setting(ui, false, |ui| label_with_note(ui, "Default effort", ""), |ui| {
-                let selected = match prefs.effort.as_str() {
-                    "" => "CLI default".into(),
-                    effort if provider.efforts().contains(&effort) => effort_label(effort),
-                    effort => effort.to_string(),
-                };
-                let efforts = provider.efforts().iter().map(|&effort| (effort.to_string(), effort_label(effort)));
-                provider_default(ui, (provider.name(), "effort"), &mut prefs.effort, selected, efforts);
-            });
-            setting(ui, false, |ui| label_with_note(ui, "Priority", "Auto-switch follows this order"), |ui| {
-                if ui.add_enabled(position < last, egui::Button::new("Move down")).clicked() {
-                    moved = Some(position + 1);
-                }
-                if ui.add_enabled(position > 0, egui::Button::new("Move up")).clicked() {
-                    moved = Some(position - 1);
-                }
-            });
-        });
-        if let Some(to) = moved {
-            order.swap(position, to);
-            next.provider_order = order;
+
+        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::hover());
+        let handle_rect = egui::Rect::from_min_size(row_rect.min, egui::vec2(26.0, row_rect.height()));
+        let handle_resp = ui.interact(handle_rect, ui.id().with(("prov-drag", provider.name())), Sense::click_and_drag());
+        handle_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Reorder {name}")));
+        if handle_resp.drag_started() {
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("provider-order-drag"), provider));
         }
-        if let Some(command) = sign {
-            self.terminal_cmd = Some(command);
-            self.show_settings = false;
-            self.show_agents = false;
-            (self.compare, self.captain_form) = (None, None);
-            if !self.show_terminal {
-                self.toggle_terminal();
-            } else if self.terminal.as_ref().is_some_and(|t| t.failed_to_start()) {
-                self.terminal = None;
+        let mut key_move = None;
+        if handle_resp.has_focus() {
+            if position > 0 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
+                key_move = Some((position, position - 1));
+            } else if position + 1 < total && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
+                key_move = Some((position, position + 1));
             }
         }
+
+        let controls_w = if enabled { 164.0 } else { 82.0 };
+        let body_rect = egui::Rect::from_min_max(
+            egui::pos2(handle_rect.right(), row_rect.top()),
+            egui::pos2((row_rect.right() - controls_w).max(handle_rect.right() + 40.0), row_rect.bottom()),
+        );
+        let controls_rect = egui::Rect::from_min_max(egui::pos2(body_rect.right(), row_rect.top()), row_rect.right_top() + egui::vec2(0.0, row_rect.height()));
+        let body_resp = ui.interact(body_rect, ui.id().with(("prov-body", provider.name())), Sense::click());
+        body_resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, name));
+
+        let hover_bg = if being_dragged {
+            p().tint
+        } else {
+            row_fill(ui, &body_resp, open)
+        };
+        let card_rect = row_rect.expand2(egui::vec2(8.0, -4.0));
+        ui.painter().rect_filled(card_rect, 8, hover_bg);
+        if being_dragged {
+            ui.painter().rect_stroke(card_rect, 8, Stroke::new(1.5, p().accent), egui::StrokeKind::Inside);
+        } else if body_resp.has_focus() {
+            ui.painter().rect_stroke(card_rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+        }
+        if handle_resp.has_focus() {
+            ui.painter().rect_stroke(handle_rect.shrink2(egui::vec2(2.0, 8.0)), 6, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+        }
+
+        let grip_color = if being_dragged || handle_resp.hovered() { p().text } else { p().faint };
+        let grip = ui.painter().layout_no_wrap(icon::DOTS_SIX_VERTICAL.into(), crate::theme::icon_font(14.0), grip_color);
+        ui.painter().galley(
+            egui::pos2(handle_rect.center().x - grip.size().x / 2.0, handle_rect.center().y - grip.mesh_bounds.center().y),
+            grip,
+            grip_color,
+        );
+        handle_resp
+            .on_hover_cursor(if being_dragged { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab })
+            .on_hover_text("Drag to reorder (or focus and press Up/Down)");
+
+        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect.shrink2(egui::vec2(4.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+        body_ui.spacing_mut().item_spacing.x = 10.0;
+        body_ui.label(RichText::new(format!("{}", position + 1)).font(mono(12.0)).color(p().faint));
+        body_ui.add(provider_logo(provider, 20.0));
+        body_ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_space(9.0);
+            let ink = if enabled { p().text } else { p().faint };
+            ui.add(egui::Label::new(RichText::new(name).font(medium(13.5)).color(ink)).truncate().selectable(false));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if let Some(dot_c) = dot_color {
+                    let (d, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), Sense::hover());
+                    ui.painter().circle_filled(d.center(), 3.2, dot_c);
+                } else {
+                    loading_spinner(ui, 11.0);
+                }
+                ui.add(egui::Label::new(RichText::new(&short_status).size(11.5).color(p().faint)).truncate().selectable(false));
+            });
+        });
+
+        let mut toggle_expand = body_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+        let mut ctrl_ui = ui.new_child(egui::UiBuilder::new().max_rect(controls_rect).layout(Layout::right_to_left(Align::Center)));
+        ctrl_ui.spacing_mut().item_spacing.x = 10.0;
+        let chevron_resp = ctrl_ui.allocate_exact_size(egui::vec2(24.0, 28.0), Sense::click()).1;
+        let glyph = ctrl_ui.painter().layout_no_wrap(icon::CARET_RIGHT.into(), crate::theme::icon_font(12.0), if chevron_resp.hovered() { p().text } else { p().faint });
+        let turned = egui::epaint::TextShape::new(chevron_resp.rect.center() - glyph.size() / 2.0, glyph, if chevron_resp.hovered() { p().text } else { p().faint })
+            .with_angle_and_anchor(openness * std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER);
+        ctrl_ui.painter().add(turned);
+        chevron_resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, format!("{name} details")));
+        toggle_expand |= chevron_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if open { "Collapse" } else { "Expand" }).clicked();
+
+        let can_disable = enabled_count > usize::from(enabled) || !enabled;
+        let sw_resp = ctrl_ui
+            .add_enabled_ui(can_disable, |ui| {
+                if !can_disable {
+                    ui.multiply_opacity(0.45);
+                }
+                switch(ui, &format!("Enable {name}"), &mut enabled);
+            })
+            .response;
+        sw_resp.on_disabled_hover_text("At least one provider must stay enabled");
+        next.prefs_mut(provider).enabled = enabled;
+
+        if enabled {
+            let mut in_auto = auto_rank.is_some();
+            let auto_label = match auto_rank {
+                Some(r) => format!("Auto #{r}"),
+                None => "Auto off".into(),
+            };
+            let tip = match auto_rank {
+                Some(r) => format!("Included in Auto (choice #{r}). Click to exclude."),
+                None => "Excluded from Auto. Click to allow Auto to pick it.".into(),
+            };
+            if pill_toggle(&mut ctrl_ui, &auto_label, &mut in_auto, &tip) {
+                next.auto_skip.retain(|&p| p != provider);
+                if !in_auto {
+                    next.auto_skip.push(provider);
+                }
+            }
+        }
+
+        if toggle_expand {
+            fold.set_open(!open);
+            fold.store(ui.ctx());
+        }
+
+        let mut sign = None;
+        fold.show_body_unindented(ui, |ui| {
+            let detail_note = match status {
+                None => "Checking CLI…".into(),
+                Some(x) if !x.installed && !x.path.is_empty() => "Could not run the configured CLI".into(),
+                Some(x) if !x.installed => format!("Install the {} CLI to use it", provider.name()),
+                Some(x) if x.signed_in => format!("Signed in {} · {}", x.how, x.version),
+                Some(x) => format!("Not signed in · {}", x.version),
+            };
+            let listed = |models: &[(&str, &str)]| models.iter().map(|&(id, name)| (id.to_string(), name.to_string())).collect::<Vec<_>>();
+            let models = match provider {
+                Provider::Claude => listed(CLAUDE_MODELS),
+                Provider::Codex => codex_models.to_vec(),
+                Provider::Agy if agy_models.is_empty() => listed(AGY_MODELS),
+                Provider::Agy => agy_models.to_vec(),
+            };
+
+            ui.push_id(provider.name(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(28.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let prefs = next.prefs_mut(provider);
+                        setting(
+                            ui,
+                            true,
+                            |ui| label_with_note(ui, "Account", &detail_note),
+                            |ui| {
+                                if let Some(status) = status
+                                    && let Some(binary) = &status.binary
+                                {
+                                    let (login, logout) = match provider {
+                                        Provider::Claude => ("auth login", "auth logout"),
+                                        Provider::Codex | Provider::Agy => ("login", "logout"),
+                                    };
+                                    let args = if status.signed_in {
+                                        let button = ui.button("Sign out");
+                                        egui::Popup::menu(&button)
+                                            .show(|ui| {
+                                                ui.label(format!("Sign out of {name}?"));
+                                                ui.button("Sign out").clicked()
+                                            })
+                                            .is_some_and(|response| response.inner)
+                                            .then_some(logout)
+                                    } else {
+                                        ui.add(primary_button("Sign in"))
+                                            .on_hover_text("Runs the provider's own sign-in in the terminal")
+                                            .clicked()
+                                            .then_some(login)
+                                    };
+                                    if let Some(args) = args {
+                                        let binary = if status.path.is_empty() { Path::new(provider.name()) } else { binary };
+                                        sign = Some(auth_command(binary, args));
+                                    }
+                                } else {
+                                    quiet(ui, &detail_note, p().faint);
+                                }
+                            },
+                        );
+                        setting(
+                            ui,
+                            false,
+                            |ui| label_with_note(ui, "CLI path", ""),
+                            |ui| {
+                                cli_path_field(ui, provider, &prefs.path, info.map_or("Use PATH", |info| &info[index].path_hint));
+                            },
+                        );
+                        setting(
+                            ui,
+                            false,
+                            |ui| label_with_note(ui, "Default model", ""),
+                            |ui| {
+                                let selected = models.iter().find(|(id, _)| id == &prefs.model).map_or_else(
+                                    || if prefs.model.is_empty() { "CLI default".into() } else { prefs.model.clone() },
+                                    |(_, label)| label.clone(),
+                                );
+                                provider_default(ui, (provider.name(), "model"), &mut prefs.model, selected, models.clone());
+                            },
+                        );
+                        setting(
+                            ui,
+                            false,
+                            |ui| label_with_note(ui, "Default effort", ""),
+                            |ui| {
+                                let selected = match prefs.effort.as_str() {
+                                    "" => "CLI default".into(),
+                                    effort if provider.efforts().contains(&effort) => effort_label(effort),
+                                    effort => effort.to_string(),
+                                };
+                                let efforts = provider.efforts().iter().map(|&effort| (effort.to_string(), effort_label(effort)));
+                                provider_default(ui, (provider.name(), "effort"), &mut prefs.effort, selected, efforts);
+                            },
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+            });
+        });
+
+        (row_rect, key_move, sign)
     }
 
     fn notification_settings(&mut self, ui: &mut Ui, next: &mut crate::state::Settings) {
@@ -813,50 +1079,66 @@ impl App {
             setting(ui, true, |ui| label_with_note(ui, "Notify me", "System banners while Leo Code is in the background"), |ui| {
                 switch(ui, "Notify me", &mut next.notify);
             });
+            if next.notify && crate::mac::notifications_denied() {
+                let r = ui.cursor();
+                ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+                ui.add_space(10.0);
+                Frame::new()
+                    .fill(p().warn.gamma_multiply(0.10))
+                    .stroke(Stroke::new(1.0, p().warn.gamma_multiply(0.35)))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(ico(icon::WARNING).color(p().warn));
+                            ui.label(RichText::new("macOS notifications are off for Leo Code.").size(12.5).color(p().text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Open System Settings").clicked() {
+                                    std::thread::spawn(|| {
+                                        let _ = Command::new("open").arg("x-apple.systempreferences:com.apple.preference.notifications").status();
+                                    });
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(10.0);
+            }
             ui.add_enabled_ui(next.notify, |ui| {
+                if !next.notify {
+                    ui.multiply_opacity(0.45);
+                }
                 ui.spacing_mut().item_spacing.y = 0.0;
+                setting_choice(
+                    ui,
+                    false,
+                    |ui| label_with_note(ui, "Notify when", "Choose which agent events send a banner"),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            pill_toggle(ui, "Finishes", &mut next.notify_finished, "Turn ended with a reply ready");
+                            pill_toggle(ui, "Needs approval", &mut next.notify_approval, "Agent paused to ask a question or for approval");
+                            pill_toggle(ui, "Agent fails", &mut next.notify_failed, "Error, crash, or limit with no fallback");
+                        });
+                    },
+                );
                 setting(ui, false, |ui| label_with_note(ui, "Play sound", "A macOS tone with each banner"), |ui| {
                     switch(ui, "Play sound", &mut next.notify_sound);
                 });
                 setting_choice(
                     ui,
                     false,
+                    |ui| label_with_note(ui, "Sound", ""),
                     |ui| {
                         ui.horizontal(|ui| {
-                            label_with_note(ui, "Sound", "");
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                test = ui.add(egui::Button::new("Test").min_size(egui::vec2(0.0, 32.0))).clicked();
-                            });
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            choice(ui, &mut next.sound_name, &SOUNDS.map(|(file, label)| (file.to_string(), label)));
+                            test = tip_icon_button(ui, icon::SPEAKER_HIGH, "Preview sound", true).clicked();
                         });
                     },
-                    |ui| {
-                        choice(ui, &mut next.sound_name, &SOUNDS.map(|(file, label)| (file.to_string(), label)));
-                    },
                 );
-                for (label, note, on) in [
-                    ("Agent finishes", "A turn ended with a reply ready", &mut next.notify_finished),
-                    ("Needs approval", "An agent paused to ask a question or for approval", &mut next.notify_approval),
-                    ("Agent fails", "An error, crash, or a limit with no fallback", &mut next.notify_failed),
-                ] {
-                    setting(ui, false, |ui| label_with_note(ui, label, note), |ui| {
-                        switch(ui, label, on);
-                    });
-                }
             });
         });
-        if next.notify && crate::mac::notifications_denied() {
-            ui.add_space(12.0);
-            card(p().raised).stroke(Stroke::new(1.0, p().warn)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                label_with_note(ui, "macOS notifications are off for Leo Code", "Banners will not appear until they are allowed in System Settings.");
-                ui.add_space(4.0);
-                if ui.button("Open System Settings").clicked() {
-                    std::thread::spawn(|| {
-                        let _ = Command::new("open").arg("x-apple.systempreferences:com.apple.preference.notifications").status();
-                    });
-                }
-            });
-        }
         if test {
             play_sound(&next.sound_name);
             let label = SOUNDS.iter().find(|(file, _)| *file == next.sound_name).map_or(SOUNDS[0].1, |(_, label)| label);
@@ -865,17 +1147,41 @@ impl App {
     }
 
     fn reading_settings(&mut self, ui: &mut Ui, next: &mut crate::state::Settings) {
-        section(ui, "Reading & scale", |ui| {
-            setting_choice(ui, true, |ui| label_with_note(ui, "Interface zoom", "Scales the sidebar, panels and pages"), |ui| {
+        let defaults = crate::state::Settings::default();
+        let changed = next.ui_zoom != defaults.ui_zoom
+            || next.transcript_font != defaults.transcript_font
+            || next.transcript_size != defaults.transcript_size
+            || next.chat_width != defaults.chat_width;
+        ui.add_space(24.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Reading").font(medium(14.0)).color(p().text));
+            if changed {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new((ico(icon::ARROW_COUNTER_CLOCKWISE).size(12.5).color(p().muted), RichText::new("Reset").size(12.5).color(p().muted))).frame_when_inactive(false))
+                        .on_hover_text("Reset zoom, font, size, and width to defaults")
+                        .clicked()
+                    {
+                        next.ui_zoom = defaults.ui_zoom;
+                        next.transcript_font = defaults.transcript_font.clone();
+                        next.transcript_size = defaults.transcript_size;
+                        next.chat_width = defaults.chat_width;
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+        settings_card(ui, |ui| {
+            setting_choice(ui, true, |ui| label_with_note(ui, "Interface zoom", "Scales the sidebar, panels, and pages"), |ui| {
                 choice(ui, &mut next.ui_zoom, &[(0.9, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")]);
             });
-            setting_choice(ui, false, |ui| label_with_note(ui, "Transcript font", "Messages, replies and the composer"), |ui| {
+            setting_choice(ui, false, |ui| label_with_note(ui, "Transcript font", "Messages, replies, and the composer"), |ui| {
                 choice(ui, &mut next.transcript_font, &TRANSCRIPT_FONTS.map(|(key, label)| (key.to_string(), label)));
             });
-            setting_choice(ui, false, |ui| label_with_note(ui, "Font size", "The default is 14 px"), |ui| {
+            setting_choice(ui, false, |ui| label_with_note(ui, "Font size", "Default is 14 px"), |ui| {
                 choice(ui, &mut next.transcript_size, &[(13.0, "13"), (14.0, "14"), (15.0, "15"), (16.0, "16"), (18.0, "18")]);
             });
-            setting_choice(ui, false, |ui| label_with_note(ui, "Chat width", "The widest the transcript column gets"), |ui| {
+            setting_choice(ui, false, |ui| label_with_note(ui, "Chat width", "Widest the transcript column gets"), |ui| {
                 choice(ui, &mut next.chat_width, &[(640.0, "640"), (DEFAULT_CHAT_WIDTH, "760"), (WIDE_CHAT, "Wide")]);
             });
         });
@@ -900,45 +1206,48 @@ impl App {
                 });
             });
         });
-        let defaults = crate::state::Settings::default();
-        let changed = next.ui_zoom != defaults.ui_zoom
-            || next.transcript_font != defaults.transcript_font
-            || next.transcript_size != defaults.transcript_size
-            || next.chat_width != defaults.chat_width;
-        let id = egui::Id::new("reading-reset");
-        let asking = changed && ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-        if changed {
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                let mut ask = asking;
-                if asking {
-                    ui.label(RichText::new("Reset zoom, font, size and width?").color(p().muted));
-                    if ui.button("Cancel").clicked() {
-                        ask = false;
-                    }
-                    if ui.button("Reset").clicked() {
-                        next.ui_zoom = defaults.ui_zoom;
-                        next.transcript_font = defaults.transcript_font.clone();
-                        next.transcript_size = defaults.transcript_size;
-                        next.chat_width = defaults.chat_width;
-                        ask = false;
-                    }
-                } else if ui.button("Reset to defaults").clicked() {
-                    ask = true;
-                }
-                if ask != asking {
-                    ui.data_mut(|d| d.insert_temp(id, ask));
-                    ui.ctx().request_repaint();
-                }
-            });
-        }
     }
 
     fn appearance_page(&mut self, ui: &mut Ui) {
         let saved = self.core.lock().settings.clone();
         let mut next = saved.clone();
-        section(ui, "Background", |ui| {
+        section(ui, "Theme", |ui| {
             ui.add_space(14.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(14.0, 14.0);
+                for (value, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
+                    let response = pick_card(ui, label, saved.theme == value, egui::vec2(168.0, 102.0), |ui, rect| {
+                        if value == "system" {
+                            let middle = rect.center().x;
+                            let left = ui.painter().with_clip_rect(rect.with_max_x(middle).intersect(ui.clip_rect()));
+                            scheme_preview(&left, rect, crate::theme::palette(false));
+                            let right = ui.painter().with_clip_rect(rect.with_min_x(middle).intersect(ui.clip_rect()));
+                            scheme_preview(&right, rect, crate::theme::palette(true));
+                        } else {
+                            scheme_preview(ui.painter(), rect, crate::theme::palette(value == "light"));
+                        }
+                    });
+                    if response.clicked() {
+                        next.theme = value.to_string();
+                    }
+                }
+            });
+            ui.add_space(14.0);
+            setting(
+                ui,
+                false,
+                |ui| label_with_note(ui, "Accent color", "Send button and selected items"),
+                |ui| {
+                    if let Some(id) = accent_swatches(ui, &next.accent) {
+                        next.accent = id.to_string();
+                    }
+                },
+            );
+            let r = ui.cursor();
+            ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+            ui.add_space(12.0);
+            label_with_note(ui, "Background", "Scene shown behind threads in dark mode");
+            ui.add_space(10.0);
             let gap = 12.0;
             let cols = if ui.available_width() < 420.0 { 2 } else { 3 };
             let card_w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).max(96.0);
@@ -959,7 +1268,11 @@ impl App {
                 ui.add_space(12.0);
             }
             let mut strength = super::sky::strength(&saved.background_strength).to_string();
-            ui.add_enabled_ui(current_scene != "none", |ui| {
+            let scene_on = current_scene != "none";
+            ui.add_enabled_ui(scene_on, |ui| {
+                if !scene_on {
+                    ui.multiply_opacity(0.45);
+                }
                 setting_choice(
                     ui,
                     false,
@@ -973,66 +1286,31 @@ impl App {
                 );
             });
         });
-        section(ui, "Make it yours", |ui| {
-            setting(
-                ui,
-                true,
-                |ui| label_with_note(ui, "Accent color", "Send button and selected items"),
-                |ui| {
-                    if let Some(id) = accent_swatches(ui, &next.accent) {
-                        next.accent = id.to_string();
-                    }
-                },
-            );
-            setting_choice(ui, false, |ui| label_with_note(ui, "Sidebar rows", ""), |ui| {
+        section(ui, "Interface", |ui| {
+            setting_choice(ui, true, |ui| label_with_note(ui, "Sidebar rows", ""), |ui| {
                 choice(ui, &mut next.compact_sidebar, &[(false, "Comfortable"), (true, "Compact")]);
             });
             setting_choice(ui, false, |ui| label_with_note(ui, "Tool activity", "Whether commands and edits start open"), |ui| {
                 choice(ui, &mut next.tools_open, &[(false, "Folded"), (true, "Open")]);
             });
             let mut code_size = crate::theme::code_size_id(&next.code_size).to_string();
-            setting_choice(ui, false, |ui| label_with_note(ui, "Code and terminal text size", "Applies to code blocks, diffs and the terminal drawer"), |ui| {
+            setting_choice(ui, false, |ui| label_with_note(ui, "Code & terminal size", "Applies to code blocks, diffs, and the terminal"), |ui| {
                 let options = crate::theme::CODE_SIZES.map(|(id, label)| (id.to_string(), label));
                 if choice(ui, &mut code_size, &options) {
                     next.code_size = code_size;
                 }
             });
-            setting(ui, false, |ui| label_with_note(ui, "Usage button in the sidebar", ""), |ui| {
-                switch(ui, "Usage button in the sidebar", &mut next.sidebar_usage);
+            setting(ui, false, |ui| label_with_note(ui, "Sidebar usage button", ""), |ui| {
+                switch(ui, "Sidebar usage button", &mut next.sidebar_usage);
             });
-            setting_choice(ui, false, |ui| label_with_note(ui, "Times", "Schedules, history and reset times"), |ui| {
+            setting_choice(ui, false, |ui| label_with_note(ui, "Times", "Schedules, history, and reset times"), |ui| {
                 choice(ui, &mut next.clock_24h, &[(false, "12-hour"), (true, "24-hour")]);
             });
-        });
-        section(ui, "Color scheme", |ui| {
-            ui.add_space(14.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(14.0, 14.0);
-                for (value, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
-                    let response = pick_card(ui, label, saved.theme == value, egui::vec2(176.0, 108.0), |ui, rect| {
-                        if value == "system" {
-                            let middle = rect.center().x;
-                            let left = ui.painter().with_clip_rect(rect.with_max_x(middle).intersect(ui.clip_rect()));
-                            scheme_preview(&left, rect, crate::theme::palette(false));
-                            let right = ui.painter().with_clip_rect(rect.with_min_x(middle).intersect(ui.clip_rect()));
-                            scheme_preview(&right, rect, crate::theme::palette(true));
-                        } else {
-                            scheme_preview(ui.painter(), rect, crate::theme::palette(value == "light"));
-                        }
-                    });
-                    if response.clicked() {
-                        next.theme = value.to_string();
-                    }
-                }
-            });
-            ui.add_space(14.0);
-        });
-        self.reading_settings(ui, &mut next);
-        section(ui, "Motion", |ui| {
-            setting(ui, true, |ui| label_with_note(ui, "Reduce motion", "Skip transitions and pulsing activity indicators"), |ui| {
+            setting(ui, false, |ui| label_with_note(ui, "Reduce motion", "Skip transitions and pulsing indicators"), |ui| {
                 switch(ui, "Reduce motion", &mut next.reduce_motion);
             });
         });
+        self.reading_settings(ui, &mut next);
         if next != saved {
             self.core.save_settings(next);
         }
@@ -1066,14 +1344,16 @@ impl App {
         };
         let saved = ui.data(|d| d.get_temp::<Instant>(egui::Id::new(SAVED_AT))).filter(|at| at.elapsed() < Duration::from_secs(2));
         ui.add_space(24.0);
-        Frame::new().stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+        Frame::new().stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(ico(icon::LOCK).color(p().faint));
-                ui.label(RichText::new("Stored in Leo Code's own data. Nothing is written inside the repository.").size(12.0).color(p().muted));
+                ui.label(ico(icon::LOCK).size(13.0).color(p().faint));
+                ui.label(RichText::new("Stored locally in Leo Code. Nothing is written inside the repository.").size(12.0).color(p().muted));
                 if let Some(at) = saved {
                     let shown = reveal(ui.ctx(), at, 150);
-                    ui.label(RichText::new("Saved").size(12.0).color(p().good.gamma_multiply(shown)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("Saved").size(12.0).color(p().good.gamma_multiply(shown)));
+                    });
                     ui.ctx().request_repaint_after(Duration::from_secs(2).saturating_sub(at.elapsed()));
                 }
             });
@@ -1229,8 +1509,8 @@ impl App {
             }
             let inherited = if settings.autonomous { "Run freely" } else { "Ask first" };
             let note = match next.autonomous {
-                None => format!("Inherits the global setting, {inherited}."),
-                Some(_) => "Applies to every thread in this project.".into(),
+                None => format!("Inherits {inherited}. Captains and walled threads never auto-approve."),
+                Some(_) => "Captains and walled threads never auto-approve.".into(),
             };
             let overridden = next.autonomous.is_some();
             let (mut reset, mut mode) = (false, next.autonomous);
@@ -1239,7 +1519,7 @@ impl App {
                 false,
                 |ui| {
                     reset = override_lead(ui, "Approval mode", ("approval", &project.id), overridden, |ui| {
-                        quiet(ui, &format!("{note} Global captains and walled threads never auto-approve."), p().faint);
+                        quiet(ui, &note, p().faint);
                     });
                 },
                 |ui| {
@@ -1258,7 +1538,7 @@ impl App {
                 true,
                 |ui| {
                     reset = override_lead(ui, "Where new threads start", ("worktree", &project.id), overridden, |ui| {
-                        quiet(ui, "In the project folder, or each in its own worktree", p().faint);
+                        quiet(ui, "Project folder or separate worktree", p().faint);
                     });
                 },
                 |ui| {
@@ -1273,9 +1553,7 @@ impl App {
                 .data(|d| d.get_temp::<(String, Option<String>)>(field))
                 .unwrap_or_else(|| (stored.clone().unwrap_or_default(), stored.clone()));
             stacked(ui, |ui| {
-                let reset = override_lead(ui, "Branch prefix", ("branch", &project.id), next.branch_prefix.is_some(), |ui| {
-                    quiet(ui, "Leave empty to use leo/. A missing / is added for you.", p().faint);
-                });
+                let reset = override_lead(ui, "Branch prefix", ("branch", &project.id), next.branch_prefix.is_some(), |_| {});
                 if reset {
                     next.branch_prefix = None;
                     draft = String::new();
@@ -1311,8 +1589,11 @@ impl App {
             let pending = egui::Id::new(SETUP_DRAFT);
             let mut command = ui.data(|d| d.get_temp::<(String, String)>(pending)).map_or_else(|| project.setup.clone(), |(_, draft)| draft);
             stacked(ui, |ui| {
-                ui.label(RichText::new("Worktree setup command").color(p().text));
-                quiet(ui, "Runs once in each new worktree, after your .env files are copied in", p().faint);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("Worktree setup command").color(p().text));
+                    info(ui, "Runs once in each new worktree after .env files are copied in.");
+                });
                 ui.add_space(5.0);
                 let edit = egui::TextEdit::singleline(&mut command).id_salt(("project-setup", &project.id)).font(mono(12.5)).hint_text("npm ci");
                 let response = ui.add(text_field(edit).desired_width(f32::INFINITY));
@@ -1396,7 +1677,7 @@ impl App {
         let id = egui::Id::new("settings-shortcut-search");
         let mut query = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
         ui.add_space(20.0);
-        ui.add(text_field(egui::TextEdit::singleline(&mut query)).hint_text("Search shortcuts").desired_width(f32::INFINITY));
+        search_bar(ui, egui::Id::new("settings-shortcut-search-input"), &mut query, "Search shortcuts");
         let needle = query.trim().to_lowercase();
         ui.data_mut(|d| d.insert_temp(id, query));
         ui.add_space(10.0);
@@ -1430,7 +1711,7 @@ impl App {
                     ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
                 }
                 ui.horizontal(|ui| {
-                    ui.set_min_height(40.0);
+                    ui.set_min_height(42.0);
                     ui.label(RichText::new(*what).color(p().text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -1444,6 +1725,7 @@ impl App {
                             return;
                         };
                         let waiting = self.recording == Some(action);
+                        let bg_idx = ui.painter().add(egui::Shape::Noop);
                         let target = ui.scope_builder(egui::UiBuilder::new().id_salt(("rebind", action)).sense(Sense::click()), |ui| {
                             if waiting {
                                 keycap(ui, "Press keys");
@@ -1451,6 +1733,10 @@ impl App {
                                 caps(ui);
                             }
                         });
+                        let bg = row_fill(ui, &target.response, waiting);
+                        if bg != Color32::TRANSPARENT {
+                            ui.painter().set(bg_idx, egui::Shape::rect_filled(target.response.rect.expand2(egui::vec2(4.0, 3.0)), 6, bg));
+                        }
                         let target = target.response.on_hover_text("Change this shortcut").on_hover_cursor(egui::CursorIcon::PointingHand);
                         if action == Action::NewThread {
                             self.hot.insert("rebind-new-thread", target.rect);
@@ -1461,7 +1747,7 @@ impl App {
                         }
                         if self.keys.changed(action) {
                             ui.add_space(8.0);
-                            let reset = ui.add(egui::Button::new(tag("Reset")));
+                            let reset = ui.add(egui::Button::new(tag("Reset"))).on_hover_text("Reset to default");
                             if action == Action::NewThread {
                                 self.hot.insert("reset-new-thread", reset.rect);
                             }
@@ -1476,8 +1762,9 @@ impl App {
     }
 
     fn settings_nav(&mut self, ui: &mut Ui) {
-        let search = ui.add(text_field(egui::TextEdit::singleline(&mut self.settings_search)).hint_text("Search settings").desired_width(f32::INFINITY));
-        self.hot.insert("settings-search", search.rect);
+        let before = ui.cursor().min;
+        search_bar(ui, egui::Id::new("settings-nav-search"), &mut self.settings_search, "Search settings");
+        self.hot.insert("settings-search", egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), 36.0)));
         let shown: Vec<usize> = SETTINGS_NAV.iter().flat_map(|(_, tabs)| tabs.iter().copied()).filter(|&i| tab_matches(i, &self.settings_search)).collect();
         if let Some(&first) = shown.first()
             && !shown.contains(&self.settings_tab)
@@ -1667,41 +1954,63 @@ impl App {
             setting(
                 ui,
                 true,
-                |ui| label_with_note(ui, "Shared memory and adaptive routing", &note),
+                |ui| {
+                    if cache.stats.is_none() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Shared memory and adaptive routing").color(p().text));
+                            loading_spinner(ui, 12.0);
+                        });
+                    } else {
+                        label_with_note(ui, "Shared memory and adaptive routing", &note);
+                    }
+                },
                 |ui| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let clear_ink = if has_data { p().danger } else { p().faint };
+                        if ui
+                            .add_enabled(has_data, egui::Button::new(RichText::new("Clear").color(clear_ink)))
+                            .on_hover_text("Clear all saved project memory and routing data")
+                            .clicked()
+                        {
+                            cleared = true;
+                        }
                         if ui.button(if cache.open { "Hide" } else { "Inspect" }).clicked() {
                             cache.open = !cache.open;
                             toggled = true;
-                        }
-                        if ui.add_enabled(has_data, egui::Button::new("Clear")).clicked() {
-                            cleared = true;
                         }
                     });
                 },
             );
             if cache.open {
                 ui.add_space(6.0);
-                ui.add(text_field(egui::TextEdit::singleline(&mut cache.query)).hint_text("Search key, value, or tag…").desired_width(f32::INFINITY));
-                ui.add_space(4.0);
+                search_bar(ui, egui::Id::new("memory-inspector-search"), &mut cache.query, "Search key, value, or tag…");
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     ui.selectable_value(&mut cache.ns, None, "All");
                     for ns in crate::memory::NAMESPACES {
                         ui.selectable_value(&mut cache.ns, Some(ns.to_string()), ns);
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 if cache.rows.is_empty() {
                     ui.label(RichText::new("No matching memory entries.").size(12.0).color(p().faint));
+                    ui.add_space(8.0);
                 } else {
                     egui::ScrollArea::vertical().id_salt("memory-inspector-scroll").max_height(240.0).show(ui, |ui| {
                         for row in &cache.rows {
                             ui.horizontal(|ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Delete").clicked() {
+                                    if tip_icon_button(ui, icon::TRASH, "Delete memory entry", true).clicked() {
                                         mutate_del = Some(row.clone());
                                     }
-                                    if ui.small_button(if row.pin { "Unpin" } else { "Pin" }).clicked() {
+                                    if ui
+                                        .small_button(if row.pin { "Unpin" } else { "Pin" })
+                                        .on_hover_text(if row.pin { "Unpin entry" } else { "Pin entry so it stays in memory" })
+                                        .clicked()
+                                    {
                                         mutate_pin = Some((row.clone(), !row.pin));
                                     }
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1876,8 +2185,11 @@ impl App {
                     ui.label(RichText::new(value).font(mono(12.0)).color(p().muted));
                 });
             }
-            setting(ui, false, |ui| label_with_note(ui, "Copy diagnostics", "Versions, counts and recent log lines; never prompts or tokens"), |ui| {
-                copy = ui.add_enabled(self.diag.copy.is_none(), egui::Button::new("Copy")).clicked();
+            setting(ui, false, |ui| label_with_note(ui, "Copy diagnostics", "Versions, counts, and recent log lines; never prompts or tokens"), |ui| {
+                copy = ui
+                    .add_enabled(self.diag.copy.is_none(), egui::Button::new("Copy"))
+                    .on_hover_text("Copy versions, counts, and recent log lines")
+                    .clicked();
             });
         });
         if copy {
@@ -1905,7 +2217,7 @@ impl App {
         }
     }
 
-    fn storage_section(&self, ui: &mut Ui, auto_clear: &mut bool) {
+    fn context_and_storage_section(&self, ui: &mut Ui, next: &mut crate::state::Settings) {
         type Usage = (Option<u64>, Vec<(String, Option<u64>)>);
         type Storage = Arc<Mutex<(std::time::Instant, bool, Option<Usage>)>>;
 
@@ -1915,27 +2227,43 @@ impl App {
         }).clone());
         let (scanned, pending, usage) = cache.lock().unwrap().clone();
         let mut clear = false;
-        section(ui, "Storage", |ui| {
-            setting(ui, true, |ui| label_with_note(ui, "Clear idle build files automatically", "After 7 days, removes ignored target and node_modules folders in idle worktrees."), |ui| {
-                switch(ui, "Clear idle build files automatically", auto_clear);
+        section(ui, "Context & storage", |ui| {
+            setting_choice(
+                ui,
+                true,
+                |ui| label_with_note(ui, "Lead cache duration", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to new agents."),
+                |ui| {
+                    choice(ui, &mut next.lead_cache_1h, &[(false, "5 min"), (true, "1 hour")]);
+                },
+            );
+            setting(ui, false, |ui| label_with_note(ui, "Let agents manage context", "Agents can summarize earlier events and retrieve originals by tag."), |ui| {
+                switch(ui, "Let agents manage context", &mut next.agent_context);
+            });
+            setting(ui, false, |ui| label_with_note(ui, "Auto-clear idle build files", "After 7 days, removes ignored target and node_modules folders in idle worktrees."), |ui| {
+                switch(ui, "Auto-clear idle build files", &mut next.auto_clear_build_files);
             });
             setting(ui, false, |ui| label_with_note(ui, "Worktree build files", "Clears ignored build folders in idle worktrees."), |ui| {
-                clear = ui.add_enabled_ui(!pending, |ui| ui.button("Clear build files").clicked()).inner;
+                clear = ui.add_enabled(!pending, egui::Button::new("Clear build files")).clicked();
             });
             let size = |bytes: Option<u64>| match bytes {
                 Some(bytes) if bytes >= 1 << 30 => format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64),
                 Some(bytes) => format!("{:.1} MiB", bytes as f64 / (1u64 << 20) as f64),
                 None => "Unavailable".into(),
             };
+            ui.add_space(6.0);
             if let Some((data, worktrees)) = &usage {
-                ui.label(format!("Leo data · {}", size(*data)));
+                ui.label(RichText::new(format!("Leo data · {}", size(*data))).size(12.0).color(p().muted));
                 for (path, bytes) in worktrees {
-                    ui.label(format!("{path} · {}", size(*bytes)));
+                    ui.label(RichText::new(format!("{path} · {}", size(*bytes))).size(12.0).color(p().faint));
                 }
             } else {
-                ui.label("Calculating storage…");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    loading_spinner(ui, 12.0);
+                    ui.label(RichText::new("Calculating storage…").size(12.0).color(p().faint));
+                });
             }
-            ui.add_space(12.0);
+            ui.add_space(10.0);
         });
         let refresh = Duration::from_secs(30);
         if !pending && (clear || usage.is_none() || scanned.elapsed() >= refresh) {
@@ -1964,7 +2292,7 @@ impl App {
                 ui.label(RichText::new("Settings  /").font(medium(15.0)).color(p().faint));
                 ui.label(RichText::new(SETTINGS_TABS[tab].1).font(medium(15.0)).color(p().text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let close = icon_button(ui, icon::X, "Close settings", false, true);
+                    let close = tip_icon_button(ui, icon::X, "Close settings", true);
                     self.hot.insert("settings-close", close.rect);
                     if close.clicked() {
                         self.show_settings = false;
@@ -2002,9 +2330,9 @@ impl App {
                         choice(ui, &mut sending.send_on_enter, &[(false, "⌘↵"), (true, "Enter")]);
                     });
                     let note = match (sending.steer_mid_turn, sending.send_on_enter) {
-                        (false, _) => "Messages wait in the queue until the turn ends; ⌘↵ sends one in now",
-                        (true, true) => "Messages reach the agent after its current step; ⌘↵ queues instead",
-                        (true, false) => "⌘↵ sends into the running turn; ↵ still queues",
+                        (false, _) => "Messages wait in queue until turn ends; ⌘↵ sends now",
+                        (true, true) => "Messages reach the agent after its current step; ⌘↵ queues",
+                        (true, false) => "⌘↵ sends into the running turn; ↵ queues",
                     };
                     setting_choice(ui, false, |ui| label_with_note(ui, "While agent is working", note), |ui| {
                         choice(ui, &mut sending.steer_mid_turn, &[(false, "Queue"), (true, "Steer")]);
@@ -2014,11 +2342,11 @@ impl App {
                     let current = self.core.lock().settings.clone();
                     self.core.save_settings(crate::state::Settings { send_on_enter: sending.send_on_enter, steer_mid_turn: sending.steer_mid_turn, ..current });
                 }
-                section(ui, "New threads", |ui| {
+                section(ui, "Threads", |ui| {
                     setting(
                         ui,
                         true,
-                        |ui| label_with_note(ui, "Model and effort", "Each thread keeps its own; this is where new ones start"),
+                        |ui| label_with_note(ui, "Default model & effort", "Each thread keeps its own; new ones start here"),
                         |ui| {
                             self.model_picker(ui);
                             if let Some(&chip) = self.hot.get("model-chip") {
@@ -2026,27 +2354,24 @@ impl App {
                             }
                         },
                     );
-                });
-                let picked = (self.provider, std::mem::replace(&mut self.model, draft.1), std::mem::replace(&mut self.effort, draft.2));
-                self.provider = draft.0;
-                if picked.1 != saved.model || picked.2 != saved.effort {
-                    self.unseed_choice();
-                    (self.provider, self.model, self.effort) = picked.clone();
-                    let current = self.core.lock().settings.clone();
-                    self.core.save_settings(crate::state::Settings { model: picked.1, effort: picked.2, ..current });
-                }
-
-                section(ui, "Replies", |ui| {
-                    setting_choice(ui, true, |ui| label_with_note(ui, "Reply style", "Applies to both agents"), |ui| {
+                    let picked = (self.provider, std::mem::replace(&mut self.model, draft.1), std::mem::replace(&mut self.effort, draft.2));
+                    self.provider = draft.0;
+                    if picked.1 != saved.model || picked.2 != saved.effort {
+                        self.unseed_choice();
+                        (self.provider, self.model, self.effort) = picked.clone();
+                        let current = self.core.lock().settings.clone();
+                        self.core.save_settings(crate::state::Settings { model: picked.1, effort: picked.2, ..current });
+                    }
+                    setting_choice(ui, false, |ui| label_with_note(ui, "Reply style", "Applies to all agents"), |ui| {
                         let mut terse_replies = saved.terse_replies;
                         if choice(ui, &mut terse_replies, &[(true, "Short"), (false, "Standard")]) {
                             let current = self.core.lock().settings.clone();
                             self.core.save_settings(crate::state::Settings { terse_replies, ..current });
                         }
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Keep agents going while their plan has open steps", "leo nudges an agent that stops early, up to 3 times per unchanged plan"), |ui| {
+                    setting(ui, false, |ui| label_with_note(ui, "Continue open plans", "Nudges an agent that stops early, up to 10 automatic turns per message"), |ui| {
                         let mut auto_continue = saved.auto_continue;
-                        if switch(ui, "Keep agents going while their plan has open steps", &mut auto_continue) {
+                        if switch(ui, "Continue open plans", &mut auto_continue) {
                             let current = self.core.lock().settings.clone();
                             self.core.save_settings(crate::state::Settings { auto_continue, ..current });
                         }
@@ -2059,96 +2384,40 @@ impl App {
                         AGENTS_TAB => {
                 let mut next = self.core.lock().settings.clone();
                 section(ui, "Permissions", |ui| {
-                    setting_choice(ui, true, |ui| label_with_note(ui, "Command approvals", "Risky commands are blocked. Other commands can run freely or wait for your approval when required."), |ui| {
-                        choice(ui, &mut next.autonomous, &[(false, "Ask first"), (true, "Run freely")]);
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Let agents use this Mac", "Screenshots, clicks and typing through leo_run. Leo Code needs Screen Recording and Accessibility permission."), |ui| {
-                        switch(ui, "Let agents use this Mac", &mut next.computer_use);
-                    });
+                    setting_choice(
+                        ui,
+                        true,
+                        |ui| label_with_note(ui, "Command approvals", "Risky commands stay blocked. Run freely skips approval prompts for other commands."),
+                        |ui| {
+                            choice(ui, &mut next.autonomous, &[(false, "Ask first"), (true, "Run freely")]);
+                        },
+                    );
+                    setting(
+                        ui,
+                        false,
+                        |ui| label_with_note(ui, "Let agents use this Mac", "Screenshots, clicks, and typing via leo_run. Needs Screen Recording & Accessibility permissions."),
+                        |ui| {
+                            switch(ui, "Let agents use this Mac", &mut next.computer_use);
+                        },
+                    );
                 });
                 self.notification_settings(ui, &mut next);
-                section(ui, "While agents work", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Keep the Mac awake", "Only while an agent is working, so long runs aren't cut off by sleep"), |ui| {
-                        switch(ui, "Keep the Mac awake", &mut next.keep_awake);
+                section(ui, "Workers", |ui| {
+                    setting(ui, true, |ui| label_with_note(ui, "Keep Mac awake", "Only while an agent works, so long runs aren't interrupted"), |ui| {
+                        switch(ui, "Keep Mac awake", &mut next.keep_awake);
                     });
-                    setting_choice(ui, false, |ui| label_with_note(ui, "Close idle agents after", "Frees their memory; the next message picks up where they left off. Codex closes after 2 min"), |ui| {
+                    setting_choice(ui, false, |ui| label_with_note(ui, "Close idle agents after", "Frees memory and resumes on next message. Codex closes after 2 min."), |ui| {
                         choice(ui, &mut next.idle_minutes, &[(5, "5 min"), (10, "10 min"), (30, "30 min")]);
                     });
                     setting_choice(ui, false, |ui| label_with_note(ui, "Plan usage warning", "Warns once per plan window when allowance is low"), |ui| {
                         choice(ui, &mut next.usage_warn, &[(0, "Off"), (75, "25% left"), (90, "10% left")]);
                     });
-                });
-                section(ui, "Workers", |ui| {
-                    setting(ui, true, |ui| label_with_note(ui, "Choose models by task", "Workers use this thread’s model and effort by default. Enable to allow other models and plans, including retries after usage limits."), |ui| {
-                        switch(ui, "Choose models by task", &mut next.task_routing);
-                    });
-                    setting_choice(ui, false, |ui| label_with_note(ui, "Agents running at once", "Delegated work and automatic resumes wait past this; your own messages always start"), |ui| {
+                    setting_choice(ui, false, |ui| label_with_note(ui, "Agents running at once", "Delegations and auto-resumes wait past this; your messages always start"), |ui| {
                         choice(ui, &mut next.max_procs, &[(4, "4"), (10, "10"), (20, "20")]);
                     });
-                });
-                let default_provider = next.provider();
-                section(ui, "Worker profiles", |ui| {
-                    let mut add = false;
-                    setting(ui, true, |ui| label_with_note(ui, "Profiles", "Save instructions and permissions for repeat tasks."), |ui| add = ui.button("Add profile").clicked());
-                    if add {
-                        let name = unused_name("profile", 1, next.profiles.iter().map(|p| p.name.as_str()));
-                        next.profiles.push(crate::state::Profile { name, ..Default::default() });
-                    }
-                    let mut remove = None;
-                    let mut renamed = None;
-                    let edited = egui::Id::new(RENAMED);
-                    let names: Vec<String> = next.profiles.iter().map(|p| p.name.clone()).collect();
-                    for (i, prof) in next.profiles.iter_mut().enumerate() {
-                        let efforts = prof.provider.unwrap_or(default_provider).efforts();
-                        let (name, provider, model, effort, scout) = (&mut prof.name, &mut prof.provider, &mut prof.model, &mut prof.effort, &mut prof.scout);
-                        let taken = name.trim().is_empty() || names.iter().enumerate().any(|(other, used)| other != i && used == name);
-                        let why = if name.trim().is_empty() { "Needs a name" } else { "Name already used" };
-                        setting(ui, false, |ui| {
-                            let field = ui.add(text_field(egui::TextEdit::singleline(name)).hint_text("Name").desired_width(ui.available_width().clamp(80.0, 180.0)));
-                            if field.changed() {
-                                ui.data_mut(|d| d.insert_temp(edited, i));
-                            }
-                            if field.lost_focus() && taken {
-                                renamed = Some(i);
-                            }
-                        }, |ui| {
-                            if ui.button("Remove").clicked() {
-                                remove = Some(i);
-                            }
-                            if taken {
-                                ui.label(RichText::new(why).size(12.0).color(p().warn));
-                            }
-                        });
-                        if next.task_routing {
-                            setting_choice(ui, false, |ui| label_with_note(ui, "Provider", ""), |ui| {
-                                choice(ui, provider, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex"), (Some(Provider::Agy), "AGY")]);
-                            });
-                            let mut text = model.clone().unwrap_or_default();
-                            setting(ui, false, |ui| label_with_note(ui, "Model", "Blank: leo picks by tier"), |ui| {
-                                ui.add(text_field(egui::TextEdit::singleline(&mut text)).hint_text("Default").desired_width(ui.available_width().clamp(80.0, 160.0)));
-                            });
-                            *model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
-                            let mut options: Vec<(Option<String>, &str)> = vec![(None, "Auto")];
-                            options.extend(efforts.iter().map(|e| (Some(e.to_string()), *e)));
-                            setting_choice(ui, false, |ui| label_with_note(ui, "Effort", ""), |ui| {
-                                choice(ui, effort, &options);
-                            });
-                        }
-                        setting_choice(ui, false, |ui| label_with_note(ui, "Worker access", ""), |ui| {
-                            choice(ui, scout, &[(true, "Read only"), (false, "Read and edit")]);
-                        });
-                        ui.add(text_field(egui::TextEdit::multiline(&mut prof.instructions)).hint_text("Instructions for this worker").desired_rows(3).desired_width(f32::INFINITY));
-                        ui.add_space(10.0);
-                    }
-                    if let Some(i) = renamed
-                        && let Some(name) = replacement_name(&next.profiles, i)
-                    {
-                        next.profiles[i].name = name;
-                    }
-                    if let Some(i) = remove {
-                        ui.data_mut(|d| d.remove::<usize>(edited));
-                        next.profiles.remove(i);
-                    }
+                    setting(ui, false, |ui| label_with_note(ui, "Choose models by task", "Allows workers to route across models and plans, including limit retries."), |ui| {
+                        switch(ui, "Choose models by task", &mut next.task_routing);
+                    });
                 });
                 let enabled_providers: Vec<Provider> = next.normalized_order().into_iter().filter(|&p| next.prefs(p).enabled).collect();
                 if next.task_routing && !enabled_providers.is_empty() {
@@ -2175,20 +2444,150 @@ impl App {
                         }
                     });
                 }
-                let searched = self.settings_search.trim().to_lowercase();
-                let found = !searched.is_empty() && "advanced context lead cache storage build files memory worker recent runs".contains(&searched);
-                let (toggle, advanced) = disclosure(ui, "Advanced", "Context, cache, storage, memory and recent runs", found);
-                self.hot.insert("settings-advanced", toggle);
-                if advanced {
-                section(ui, "Context and cache", |ui| {
-                    setting_choice(ui, true, |ui| label_with_note(ui, "Lead cache duration", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to newly started agents."), |ui| {
-                        choice(ui, &mut next.lead_cache_1h, &[(false, "5 min"), (true, "1 hour")]);
-                    });
-                    setting(ui, false, |ui| label_with_note(ui, "Let agents manage their context", "Agents can summarize earlier events and retrieve the originals by tag."), |ui| {
-                        switch(ui, "Let agents manage their context", &mut next.agent_context);
+                let default_provider = next.provider();
+                ui.add_space(24.0);
+                let mut add_profile = false;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Worker profiles").font(medium(14.0)).color(p().text));
+                    info(ui, "Reusable presets with custom instructions and permissions for delegated workers.");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        add_profile = ui
+                            .add(egui::Button::new((ico(icon::PLUS).size(13.0).color(p().muted), RichText::new("Add profile").size(12.5).color(p().text))).corner_radius(8).min_size(egui::vec2(0.0, 28.0)))
+                            .clicked();
                     });
                 });
-                self.storage_section(ui, &mut next.auto_clear_build_files);
+                ui.add_space(8.0);
+                settings_card(ui, |ui| {
+                    if add_profile {
+                        let name = unused_name("profile", 1, next.profiles.iter().map(|p| p.name.as_str()));
+                        let new_idx = next.profiles.len();
+                        next.profiles.push(crate::state::Profile { name, ..Default::default() });
+                        let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), egui::Id::new(("worker-profile", new_idx)), true);
+                        fold.set_open(true);
+                        fold.store(ui.ctx());
+                    }
+                    if next.profiles.is_empty() {
+                        ui.add_space(12.0);
+                        quiet(ui, "No worker profiles yet.", p().faint);
+                        ui.add_space(12.0);
+                    }
+                    let mut remove = None;
+                    let mut renamed = None;
+                    let edited = egui::Id::new(RENAMED);
+                    let names: Vec<String> = next.profiles.iter().map(|p| p.name.clone()).collect();
+                    for (i, prof) in next.profiles.iter_mut().enumerate() {
+                        if i > 0 {
+                            let r = ui.cursor();
+                            ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+                        }
+                        let efforts = prof.provider.unwrap_or(default_provider).efforts();
+                        let (name, provider, model, effort, scout) = (&mut prof.name, &mut prof.provider, &mut prof.model, &mut prof.effort, &mut prof.scout);
+                        let taken = name.trim().is_empty() || names.iter().enumerate().any(|(other, used)| other != i && used == name);
+                        let why = if name.trim().is_empty() { "Needs a name" } else { "Name already used" };
+
+                        let fold_id = egui::Id::new(("worker-profile", i));
+                        let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), fold_id, false);
+                        let open = fold.is_open();
+                        let openness = fold.openness(ui.ctx());
+
+                        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), Sense::hover());
+                        let right_w = 68.0;
+                        let body_rect = row_rect.with_max_x((row_rect.right() - right_w).max(row_rect.left() + 40.0));
+                        let ctrl_rect = egui::Rect::from_min_max(egui::pos2(body_rect.right(), row_rect.top()), row_rect.right_top() + egui::vec2(0.0, row_rect.height()));
+                        let body_resp = ui.interact(body_rect, ui.id().with(("prof-body", i)), Sense::click());
+                        body_resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, name.as_str()));
+                        ui.painter().rect_filled(row_rect.expand2(egui::vec2(8.0, -3.0)), 8, row_fill(ui, &body_resp, open));
+
+                        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect).layout(Layout::left_to_right(Align::Center)));
+                        body_ui.spacing_mut().item_spacing.x = 8.0;
+                        let shown_name = if name.trim().is_empty() { "Unnamed profile" } else { name.as_str() };
+                        body_ui.add(egui::Label::new(RichText::new(shown_name).font(medium(13.5)).color(if taken { p().warn } else { p().text })).truncate().selectable(false));
+                        let access = if *scout { "Read only" } else { "Read & edit" };
+                        Frame::new().fill(p().tint).corner_radius(6).inner_margin(Margin::symmetric(6, 2)).show(&mut body_ui, |ui| {
+                            ui.label(RichText::new(access).size(11.0).color(p().muted));
+                        });
+                        if next.task_routing
+                            && let Some(prov) = *provider
+                        {
+                            body_ui.add(provider_logo(prov, 13.0));
+                        }
+                        if taken {
+                            body_ui.label(RichText::new(why).size(11.5).color(p().warn));
+                        }
+
+                        let mut ctrl_ui = ui.new_child(egui::UiBuilder::new().max_rect(ctrl_rect).layout(Layout::right_to_left(Align::Center)));
+                        ctrl_ui.spacing_mut().item_spacing.x = 6.0;
+                        let chevron = ctrl_ui.allocate_exact_size(egui::vec2(24.0, 28.0), Sense::click()).1;
+                        let glyph = ctrl_ui.painter().layout_no_wrap(icon::CARET_RIGHT.into(), crate::theme::icon_font(12.0), if chevron.hovered() { p().text } else { p().faint });
+                        let turned = egui::epaint::TextShape::new(chevron.rect.center() - glyph.size() / 2.0, glyph, if chevron.hovered() { p().text } else { p().faint })
+                            .with_angle_and_anchor(openness * std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER);
+                        ctrl_ui.painter().add(turned);
+                        if tip_icon_button(&mut ctrl_ui, icon::TRASH, "Remove profile", true).clicked() {
+                            remove = Some(i);
+                        }
+                        if body_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                            || chevron.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if open { "Collapse" } else { "Expand" }).clicked()
+                        {
+                            fold.set_open(!open);
+                            fold.store(ui.ctx());
+                        }
+
+                        fold.show_body_unindented(ui, |ui| {
+                            ui.push_id(("prof-detail", i), |ui| {
+                                setting(
+                                    ui,
+                                    true,
+                                    |ui| label_with_note(ui, "Name", ""),
+                                    |ui| {
+                                        let field = ui.add(text_field(egui::TextEdit::singleline(name)).hint_text("Name").desired_width(ui.available_width().clamp(80.0, 200.0)));
+                                        if field.changed() {
+                                            ui.data_mut(|d| d.insert_temp(edited, i));
+                                        }
+                                        if field.lost_focus() && taken {
+                                            renamed = Some(i);
+                                        }
+                                    },
+                                );
+                                if next.task_routing {
+                                    setting_choice(ui, false, |ui| label_with_note(ui, "Provider", ""), |ui| {
+                                        choice(ui, provider, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex"), (Some(Provider::Agy), "AGY")]);
+                                    });
+                                    let mut text = model.clone().unwrap_or_default();
+                                    setting(ui, false, |ui| label_with_note(ui, "Model", "Blank: leo picks by tier"), |ui| {
+                                        ui.add(text_field(egui::TextEdit::singleline(&mut text)).hint_text("Default").desired_width(ui.available_width().clamp(80.0, 180.0)));
+                                    });
+                                    *model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
+                                    let mut options: Vec<(Option<String>, &str)> = vec![(None, "Auto")];
+                                    options.extend(efforts.iter().map(|e| (Some(e.to_string()), *e)));
+                                    setting_choice(ui, false, |ui| label_with_note(ui, "Effort", ""), |ui| {
+                                        choice(ui, effort, &options);
+                                    });
+                                }
+                                setting_choice(ui, false, |ui| label_with_note(ui, "Worker access", ""), |ui| {
+                                    choice(ui, scout, &[(true, "Read only"), (false, "Read and edit")]);
+                                });
+                                ui.add_space(6.0);
+                                ui.add(text_field(egui::TextEdit::multiline(&mut prof.instructions)).hint_text("Instructions for this worker").desired_rows(3).desired_width(f32::INFINITY));
+                                ui.add_space(12.0);
+                            });
+                        });
+                    }
+                    if let Some(i) = renamed
+                        && let Some(name) = replacement_name(&next.profiles, i)
+                    {
+                        next.profiles[i].name = name;
+                    }
+                    if let Some(i) = remove {
+                        ui.data_mut(|d| d.remove::<usize>(edited));
+                        next.profiles.remove(i);
+                    }
+                });
+                let searched = self.settings_search.trim().to_lowercase();
+                let found = !searched.is_empty() && "advanced context lead cache storage build files memory worker recent runs".contains(&searched);
+                let (toggle, advanced) = disclosure(ui, "Advanced", "Context, storage, memory, and recent runs", found);
+                self.hot.insert("settings-advanced", toggle);
+                if advanced {
+                    self.context_and_storage_section(ui, &mut next);
                 }
                 if next != self.core.lock().settings {
                     self.core.save_settings(next);
@@ -2205,8 +2604,9 @@ impl App {
                         ENVIRONMENTS_TAB => self.environments_page(ui),
                         _ => {
                 section(ui, "About", |ui| {
+                    let checking_update = matches!(self.updates.as_ref().map(|w| &w.state), Some(UpdateState::Checking));
                     let result = match self.updates.as_ref().map(|watch| &watch.state) {
-                        None => "Update checks are disabled".into(),
+                        None => "Update checks disabled".into(),
                         Some(UpdateState::Checking) => "Checking for updates…".into(),
                         Some(UpdateState::Checked(Err(_))) => "Update check failed".into(),
                         Some(UpdateState::Checked(Ok(Outcome::Current))) => "Up to date".into(),
@@ -2214,41 +2614,62 @@ impl App {
                         Some(UpdateState::Checked(Ok(Outcome::Ready(version, _)))) => format!("Restart to update to Leo Code {version}"),
                     };
                     let version = format!("Version {} · {result}", env!("CARGO_PKG_VERSION"));
-                    setting(ui, true, |ui| label_with_note(ui, "Updates", &version), |ui| {
-                        if let Some(watch) = &mut self.updates {
-                            if let UpdateState::Checked(Ok(Outcome::Ready(_, bundle))) = &watch.state {
-                                if ui.button("Restart").clicked() {
-                                    let bundle = bundle.clone();
-                                    self.restart_into(ui.ctx(), bundle);
+                    setting(
+                        ui,
+                        true,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                label_with_note(ui, "Updates", &version);
+                                if checking_update {
+                                    loading_spinner(ui, 12.0);
                                 }
-                                return;
+                            });
+                        },
+                        |ui| {
+                            if let Some(watch) = &mut self.updates {
+                                if let UpdateState::Checked(Ok(Outcome::Ready(_, bundle))) = &watch.state {
+                                    if ui.add(primary_button("Restart")).clicked() {
+                                        let bundle = bundle.clone();
+                                        self.restart_into(ui.ctx(), bundle);
+                                    }
+                                    return;
+                                }
+                                let checked = matches!(&watch.state, UpdateState::Checked(_));
+                                if ui.add_enabled(checked, egui::Button::new("Check now")).clicked() && watch.check.try_send(()).is_ok() {
+                                    watch.state = UpdateState::Checking;
+                                }
+                                if matches!(&watch.state, UpdateState::Checked(Ok(Outcome::Available(_)))) {
+                                    ui.hyperlink_to("View release", update::RELEASES);
+                                }
                             }
-                            let checked = matches!(&watch.state, UpdateState::Checked(_));
-                            if ui.add_enabled(checked, egui::Button::new("Check now")).clicked() && watch.check.try_send(()).is_ok() {
-                                watch.state = UpdateState::Checking;
-                            }
-                            if matches!(&watch.state, UpdateState::Checked(Ok(Outcome::Available(_)))) {
-                                ui.hyperlink_to("View release", update::RELEASES);
-                            }
-                        }
-                    });
+                        },
+                    );
                     let mut prefs = self.core.lock().settings.clone();
                     let saved = prefs.auto_update;
+                    let can_update = update::enabled();
                     setting(ui, false, |ui| label_with_note(ui, "Install updates automatically", ""), |ui| {
-                        ui.add_enabled_ui(update::enabled(), |ui| switch(ui, "Install updates automatically", &mut prefs.auto_update));
+                        ui.add_enabled_ui(can_update, |ui| {
+                            if !can_update {
+                                ui.multiply_opacity(0.45);
+                            }
+                            switch(ui, "Install updates automatically", &mut prefs.auto_update);
+                        });
                     });
                     if prefs.auto_update != saved {
                         self.core.save_settings(prefs);
                     }
                     let dir = crate::store::Store::default_dir();
+                    let dir_str = dir.to_string_lossy().to_string();
                     setting(
                         ui,
                         false,
                         |ui| {
                             ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.label(RichText::new("Data folder").color(p().text));
-                                ui.add(egui::Label::new(RichText::new(dir.to_string_lossy()).size(12.0).color(p().faint)).truncate());
+                                ui.add(egui::Label::new(RichText::new(&dir_str).size(12.0).color(p().faint)).truncate())
+                                    .on_hover_text(&dir_str);
                             });
                         },
                         |ui| {
@@ -2412,5 +2833,95 @@ mod tests {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(RESET_CONFIRM), "p".to_string()));
         let key = egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
         assert!(frame(&mut app, vec![key]));
+    }
+
+    #[test]
+    fn setting_choice_is_single_row_when_wide_and_stacks_when_narrow() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let run = |width: f32| {
+            let mut val = false;
+            let (mut lead_rect, mut ctrl_rect) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0))),
+                ..Default::default()
+            };
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(input.clone(), |ui| {
+                    ui.set_width(width);
+                    ui.push_id(width as i32, |ui| {
+                        setting_choice(
+                            ui,
+                            true,
+                            |ui| {
+                                lead_rect = ui.label("Send message with").rect;
+                            },
+                            |ui| {
+                                ctrl_rect = ui.scope(|ui| choice(ui, &mut val, &[(false, "⌘↵"), (true, "Enter")])).response.rect;
+                            },
+                        );
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            (lead_rect, ctrl_rect)
+        };
+        let (wide_lead, wide_ctrl) = run(680.0);
+        assert!((wide_lead.center().y - wide_ctrl.center().y).abs() <= 1.0, "{wide_lead:?} vs {wide_ctrl:?}");
+        assert!(wide_ctrl.left() > wide_lead.right(), "{wide_lead:?} vs {wide_ctrl:?}");
+        let (narrow_lead, narrow_ctrl) = run(320.0);
+        assert!(narrow_ctrl.top() >= narrow_lead.bottom(), "{narrow_lead:?} vs {narrow_ctrl:?}");
+    }
+
+    #[test]
+    fn setting_choice_settles_at_every_width() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for width in (300..760).step_by(4) {
+            let (mut picked, mut passes) = (0, 0);
+            for _ in 0..4 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, 400.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    ui.push_id(width, |ui| {
+                        setting_choice(
+                            ui,
+                            true,
+                            |ui| {
+                                override_lead(ui, "Where new threads start", ("test", "test"), false, |ui| quiet(ui, "Project folder or separate worktree", p().faint));
+                            },
+                            |ui| {
+                                choice(ui, &mut picked, &[(0, "Global"), (1, "Local"), (2, "Worktree")]);
+                            },
+                        );
+                    });
+                });
+                out.textures_delta.clear();
+                passes = out.platform_output.num_completed_passes;
+            }
+            assert_eq!(passes, 1, "still relaying out at width {width}");
+        }
+    }
+
+    #[test]
+    fn all_settings_tabs_render_without_overflow_with_reduced_motion() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        crate::theme::follow_system(&ctx, "system", true);
+        app.show_settings = true;
+        for tab in 0..SETTINGS_TABS.len() {
+            app.settings_tab = tab;
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 720.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.settings_modal(ui.ctx()));
+                out.textures_delta.clear();
+            }
+        }
     }
 }

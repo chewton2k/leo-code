@@ -77,7 +77,8 @@ impl App {
         } else {
             Button::new((provider_logo(self.provider, 14.0), name, RichText::new(effort_label(&self.effort)).color(p().muted), caret))
         };
-        let chip = ui.add(button.truncate());
+        let chip = ui.add(button.truncate().frame_when_inactive(false).corner_radius(8));
+        chip.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, chip.enabled(), format!("Choose model · {label}")));
         self.hot.insert("model-chip", chip.rect);
         if chip.clicked() {
             let view = View { auto: self.model == AUTO, tab: Some(self.provider), focus: true, ..Default::default() };
@@ -111,7 +112,9 @@ impl App {
         }
         let mut view: View = ui.data(|d| d.get_temp(id)).unwrap_or_default();
         menu_rows(ui);
-        ui.set_width(WIDTH);
+        let width = (ui.ctx().content_rect().width() - 48.0).clamp(240.0, WIDTH);
+        let narrow = width < 450.0;
+        ui.set_width(width);
         ui.horizontal_top(|ui| {
             ui.set_height(HEIGHT);
             ui.vertical(|ui| {
@@ -119,8 +122,8 @@ impl App {
                 self.picker_rail(ui, &settings, &mut view);
             });
             ui.separator();
-            let efforts = !view.auto && self.model != AUTO;
-            let list = WIDTH - RAIL - if efforts { EFFORTS + 40.0 } else { 24.0 };
+            let efforts = !narrow && !view.auto && self.model != AUTO;
+            let list = width - RAIL - if efforts { EFFORTS + 40.0 } else { 24.0 };
             ui.vertical(|ui| {
                 ui.set_width(list);
                 self.picker_list(ui, &models, &settings, &mut view);
@@ -133,12 +136,21 @@ impl App {
                 });
             }
         });
+        if narrow && !view.auto && self.model != AUTO {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(tag("Reasoning"));
+                ui.menu_button(effort_label(&self.effort), |ui| {
+                    ui.set_width(EFFORTS);
+                    self.picker_efforts(ui, &settings);
+                });
+            });
+        }
         if approvals {
             ui.separator();
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_space(4.0);
-                ui.add(text("Approvals, all threads", p().muted));
+            ui.horizontal_wrapped(|ui| {
+                ui.add(text("Approvals · all threads", p().muted));
                 let mut autonomous = settings.autonomous;
                 let area = ui.scope(|ui| segmented(ui, &mut autonomous, &[(false, "Ask first"), (true, "Run freely")], Some("Approvals for all threads")));
                 self.hot.insert("picker-approvals", area.response.rect);
@@ -152,7 +164,11 @@ impl App {
                     None if autonomous && !walled => "Destructive commands are refused",
                     None => "Risky commands wait for you",
                 };
-                ui.add(Label::new(RichText::new(note).size(12.0).color(p().faint)).truncate());
+                if project.is_some() {
+                    ui.label(tag(note));
+                } else {
+                    info(ui, note);
+                }
             });
         }
         ui.data_mut(|d| d.insert_temp(id, view));
@@ -231,11 +247,16 @@ impl App {
                 } else if view.favorites {
                     "Star a model to keep it here"
                 } else if view.tab.is_some_and(|tab| settings.prefs(tab).enabled) {
-                    "Loading models"
+                    "Loading models…"
                 } else {
                     "No providers enabled"
                 };
-                ui.add(text(why, p().faint));
+                ui.horizontal(|ui| {
+                    if why == "Loading models…" {
+                        blot(ui, 14.0, p().agent);
+                    }
+                    ui.add(text(why, p().muted).wrap());
+                });
             }
             for (index, model) in shown.iter().enumerate() {
                 let (provider, id, name) = *model;
@@ -244,18 +265,23 @@ impl App {
                 let mut star = false;
                 let row = row_of(ui, 32.0, name, selected, 0.0, |ui| {
                     ui.add(provider_logo(*provider, 14.0));
-                    ui.add(text(name, p().text));
-                    if selected {
-                        ui.add(Label::new(ico(icon::CHECK).color(p().muted)).selectable(false));
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let tip = if favorite { "Remove from favorites" } else { "Add to favorites" };
                         let glyph = ico(icon::STAR).color(if favorite { p().warn } else { p().faint });
-                        let button = ui.add(Button::new(glyph).frame(false)).on_hover_text(tip);
+                        ui.spacing_mut().button_padding = egui::vec2(5.0, 4.0);
+                        ui.spacing_mut().interact_size.y = 26.0;
+                        let button = ui.add(Button::new(glyph).frame_when_inactive(false)).on_hover_text(tip);
+                        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{tip} · {name}")));
                         if index == 0 {
                             self.hot.insert("picker-star", button.rect);
                         }
                         star = button.clicked();
+                        if selected {
+                            ui.add(Label::new(ico(icon::CHECK).color(p().muted)).selectable(false));
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(text(name, p().text).truncate()).on_hover_text(name);
+                        });
                     });
                 });
                 view.focus |= star || row.clicked();
@@ -282,7 +308,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(8.0);
                 ui.add(text("Auto", p().text));
-                ui.add(Label::new(RichText::new("Leo picks the model for each job").size(12.0).color(p().faint)).selectable(false));
+                ui.add(Label::new(RichText::new("Pick a model per job").size(12.0).color(p().muted)).selectable(false).truncate());
             });
             if selected {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
