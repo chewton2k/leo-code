@@ -12,6 +12,7 @@ pub(crate) struct Session {
     pub posting: bool,
     pub posted: HashMap<usize, String>,
     pub failed_post: Option<(Preview, String)>,
+    pub unsent: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,33 +87,36 @@ pub(crate) struct Answer {
     pub question: String,
     pub text: String,
     pub issues: Vec<Issue>,
+    pub skipped: usize,
 }
 
-fn issues(reply: &str, diff: &str) -> Result<Vec<Issue>, String> {
-    let mut issues: Vec<Issue> =
-        serde_json::from_str(crate::draft::unfenced(reply)).map_err(|_| "The reviewer did not return a list of findings.")?;
+fn issues(reply: &str, diff: &str) -> Result<(Vec<Issue>, usize), String> {
+    let mut issues = reply
+        .match_indices('[')
+        .filter_map(|(at, _)| serde_json::Deserializer::from_str(&reply[at..]).into_iter::<Vec<Issue>>().next()?.ok())
+        .max_by_key(Vec::len)
+        .ok_or("The reviewer did not return a list of findings.")?;
     let files = crate::git::parse_diff(diff);
     issues.sort_by_key(|i| i.severity);
-    issues.truncate(30);
-    for i in &mut issues {
-        let missing = "A finding didn’t match a line in this diff. Try reviewing again.";
-        let file = files.iter().find(|f| f.path == i.file).ok_or(missing)?;
-        let at = file
-            .nums
-            .iter()
-            .position(|&(old, new)| i.line > 0 && if i.deleted { old == i.line && new == 0 } else { new == i.line })
-            .ok_or(missing)?;
+    let total = issues.len();
+    issues.retain_mut(|i| {
+        let Some(file) = files.iter().find(|f| f.path == i.file) else { return false };
+        let on_line = |&(old, new): &(usize, usize)| i.line > 0 && if i.deleted { old == i.line && new == 0 } else { new == i.line };
+        let Some(at) = file.nums.iter().position(on_line) else { return false };
         i.comment = github::post_text(&i.comment, 2000);
-        if i.comment.is_empty() {
-            return Err("The reviewer returned an empty finding.".into());
-        }
         for n in at.saturating_sub(3)..(at + 4).min(file.lines.len()) {
             let (old, new) = file.nums[n];
             let text = &file.lines[n];
             i.lines.push((if new > 0 { new } else { old }, truncate(text, 400)));
         }
+        !i.comment.is_empty()
+    });
+    if issues.is_empty() && total > 0 {
+        return Err("No finding matched a line in this diff. Try reviewing again.".into());
     }
-    Ok(issues)
+    let skipped = total - issues.len();
+    issues.truncate(30);
+    Ok((issues, skipped))
 }
 
 fn prompt(action: Action, pull: &PullInfo, diff: &str, cut: bool, history: &[Arc<Answer>], question: &str) -> String {
@@ -229,9 +233,9 @@ impl Core {
                 if text.is_empty() {
                     return Err("The provider returned an empty answer.".into());
                 }
-                let mut findings = vec![];
+                let (mut findings, mut skipped) = (vec![], 0);
                 if action == Action::Review {
-                    findings = issues(&text, &diff)?;
+                    (findings, skipped) = issues(&text, &diff)?;
                     text = findings
                         .iter()
                         .enumerate()
@@ -244,14 +248,17 @@ impl Core {
                         text.split_once('\n').map(|(_, s)| s.trim()).filter(|s| !s.is_empty()).ok_or("Missing draft description.")?;
                     text = format!("{title}\n\n{body}");
                 }
-                Ok(Answer { action, by, head: pull.pr.head.clone(), cut, question, text: truncate(&text, 32_000), issues: findings })
+                Ok(Answer { action, by, head: pull.pr.head.clone(), cut, question: question.clone(), text: truncate(&text, 32_000), issues: findings, skipped })
             };
             let result = run();
             let mut s = session.lock().unwrap();
             s.running = None;
             match result {
                 Ok(answer) => s.answers.push(Arc::new(answer)),
-                Err(e) => s.error = Some(e),
+                Err(e) => {
+                    s.error = Some(e);
+                    s.unsent = (!question.is_empty()).then_some(question);
+                }
             }
             drop(s);
             (core.repaint)();
@@ -413,6 +420,7 @@ mod tests {
             question: String::new(),
             text: "Change the title\n\nThanks @org/team and @user<!-- secret -->".into(),
             issues: vec![],
+            skipped: 0,
         }
     }
 
@@ -463,12 +471,12 @@ mod tests {
     #[test]
     fn review_comments_require_real_diff_lines_and_the_reviewed_head() {
         let mut a = answer(Action::Review);
-        a.issues = issues(REVIEW, DIFF).unwrap();
+        a.issues = issues(&format!("Found [3] problems:\n{REVIEW}"), DIFF).unwrap().0;
         assert_eq!(a.issues.iter().map(|i| i.severity).collect::<Vec<_>>(), [Severity::Bug, Severity::Risk, Severity::Note]);
         assert_eq!(a.issues[0].lines.last().unwrap(), &(8, "+new".into()));
         assert!(issues(&REVIEW.replace("bug", "other"), DIFF).is_err());
         assert!(issues(&REVIEW.replace("a.rs", "b.rs"), DIFF).is_err());
-        assert!(issues(&REVIEW.replace(":8", ":99"), DIFF).is_err());
+        assert_eq!(issues(&REVIEW.replace(":8", ":99"), DIFF).unwrap().1, 2);
         let history = [Arc::new(a)];
         let question = prompt(Action::Ask(Some((0, 0))), &pull(), DIFF, false, &history, "What should change?");
         assert!(

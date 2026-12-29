@@ -12,6 +12,7 @@ pub(super) struct Browser {
     list: Option<Result<Vec<PullInfo>, String>>,
     listing: Option<Job<Result<Vec<PullInfo>, String>>>,
     limit: usize,
+    stale: bool,
     detail: Option<Detail>,
 }
 
@@ -117,7 +118,9 @@ impl Browser {
     fn sync(&mut self, project: String, thread: Option<String>) {
         let owner = Some((project, thread));
         if owner != self.owner {
-            *self = Self { owner, limit: 100, ..Default::default() };
+            let same_project = self.owner.as_ref().map(|o| &o.0) == owner.as_ref().map(|o| &o.0);
+            let list = self.list.take().filter(|_| same_project);
+            *self = Self { owner, list, limit: 100, stale: true, ..Default::default() };
         }
     }
 
@@ -129,7 +132,7 @@ impl Browser {
         if let Some(detail) = &mut self.detail {
             if detail.show(ui, app, Target { project, thread: app.thread.clone(), cwd }) {
                 self.detail = None;
-                self.list = None;
+                self.stale = true;
             }
             return;
         }
@@ -137,7 +140,7 @@ impl Browser {
             self.list = Some(result);
             self.listing = None;
         }
-        if self.list.is_none() && self.listing.is_none() {
+        if self.listing.is_none() && (std::mem::take(&mut self.stale) || self.list.is_none()) {
             let limit = self.limit;
             self.listing = Some(spawn_job(ui.ctx(), move || github::pull_list(&cwd, limit)));
         }
@@ -239,7 +242,8 @@ impl Browser {
             }
         });
         if refresh {
-            self.list = None;
+            self.stale = true;
+            self.list = self.list.take().filter(Result::is_ok);
         }
         if let Some(url) = picked {
             let number = url.rsplit('/').next().and_then(|n| n.parse().ok());
@@ -303,6 +307,11 @@ impl Detail {
         };
         let signed = app.signed_in();
         let session = app.core.pull_session(&target.project, &pull.pr.url);
+        if let Some(question) = session.lock().unwrap().unsent.take()
+            && self.question.is_empty()
+        {
+            self.question = question;
+        }
         let state = session.lock().unwrap().clone();
         let busy = state.running.is_some() || state.posting;
         let mut start = self.command.take();
@@ -435,6 +444,9 @@ impl Detail {
         }
         if answer.cut {
             ui.colored_label(p().warn, "Large diff cut short. This answer covers only the first part.");
+        }
+        if answer.skipped > 0 {
+            ui.colored_label(p().warn, format!("Findings left out because they pointed outside the diff: {}", answer.skipped));
         }
         if !answer.question.is_empty() {
             ui.add(egui::Label::new(RichText::new(&answer.question).font(medium(13.0))).wrap());
@@ -690,6 +702,7 @@ mod tests {
                 question: String::new(),
                 text: text.into(),
                 issues: vec![],
+                skipped: 0,
             })];
             let detail = draw(&mut app, &mut browser, width);
             assert!(
@@ -711,6 +724,7 @@ mod tests {
                     deleted: false,
                     lines: vec![(87, "+start();".into())],
                 }],
+                skipped: 1,
             });
             session.lock().unwrap().answers = vec![review.clone()];
             let finding = draw(&mut app, &mut browser, width);
