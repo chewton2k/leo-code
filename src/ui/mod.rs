@@ -17,6 +17,7 @@ pub(crate) use avatar::find as project_icon;
 mod captains;
 mod changes;
 mod checks;
+mod opinion;
 mod compare;
 mod composer;
 mod details;

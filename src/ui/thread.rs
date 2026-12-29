@@ -1430,6 +1430,7 @@ impl App {
                 }
                 Kind::Review { by, state } => self.review_card(ui, item, *by, *state),
                 Kind::Check { .. } => self.check_card(ui, t, run),
+                Kind::Opinion { by, state } => self.opinion_card(ui, t, item, *by, *state),
             }
             let used = ui.min_rect();
             let ui = transcript;
@@ -1496,6 +1497,7 @@ impl App {
         rows.known = shown.len();
         ui.data_mut(|d| d.insert_temp(cache_id, rows));
         self.ran_card(ui, t);
+        self.plan_offer_card(ui, t);
         self.working_row(ui, t);
         if let Some(id) = prompt {
             ui.data_mut(|d| {

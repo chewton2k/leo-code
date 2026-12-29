@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod checks;
+pub(crate) mod opinion;
 mod plan;
 mod provider;
 pub(crate) mod pulls;

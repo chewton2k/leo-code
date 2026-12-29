@@ -1858,7 +1858,7 @@ fn item(provider: Provider, i: &Item) -> Value {
         _ => None,
     };
     let (review_by, review_state) = match &i.kind {
-        Kind::Review { by, state } => (Some(by.name()), Some(*state)),
+        Kind::Review { by, state } | Kind::Opinion { by, state } => (Some(by.name()), Some(*state)),
         _ => (None, None),
     };
     let questions = if open { i.questions() } else { None };

@@ -447,6 +447,10 @@ fn parse_item(v: &Value) -> Option<RemoteItem> {
             let (by, state) = review.unwrap_or((Provider::Claude, Reviewed::Running));
             Kind::Review { by, state }
         }
+        Some("opinion") => {
+            let (by, state) = review.unwrap_or((Provider::Claude, Reviewed::Running));
+            Kind::Opinion { by, state }
+        }
         Some("check") => Kind::Check {
             state: serde_json::from_value(v["check"]["state"].clone()).unwrap_or(crate::state::Checked::Stopped),
             ms: v["check"]["ms"].as_u64().unwrap_or(0),
@@ -2778,6 +2782,12 @@ impl App {
                         });
                         ui.label(RichText::new(format!("{} · read only{comments}", by.short_label())).size(12.0).color(p().muted));
                     });
+                }
+                Kind::Opinion { by, state } => {
+                    let opinion = item.opinion();
+                    let running = *state == Reviewed::Running;
+                    let check = super::opinion::PlanCheck { by: *by, state: Some(*state), running, opinion: &opinion, reviewers: &[], act: false };
+                    super::opinion::show(ui, ui.make_persistent_id(("remote-plan", &item.id)), check);
                 }
                 Kind::Check { state, .. } => {
                     let running = *state == crate::state::Checked::Running;

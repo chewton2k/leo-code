@@ -54,17 +54,17 @@ impl Core {
         let Some((cwd, walls, settings)) = started else { return };
         let (core, thread) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
-            let outcome = core.read_only_reply(by, &settings, &walls, &cwd, prompt(&files))
+            let outcome = core.read_only_reply(by, &settings, &walls, &cwd, prompt(&files), &|| true)
                 .and_then(|reply| findings(&reply, &files).ok_or_else(|| "it did not answer with a list of comments".into()));
             core.finish_review(&thread, &id, by, outcome);
         });
     }
 
-    pub(super) fn read_only_reply(self: &Arc<Self>, by: Provider, settings: &Settings, walls: &[PathBuf], cwd: &str, prompt: String) -> Result<String, String> {
+    pub(super) fn read_only_reply(self: &Arc<Self>, by: Provider, settings: &Settings, walls: &[PathBuf], cwd: &str, prompt: String, wanted: &dyn Fn() -> bool) -> Result<String, String> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let hidden = off_limits(home.as_deref(), Path::new(cwd), Some(&self.store.dir().join("mcp")));
         let (program, args) = command(by, settings, walls, &hidden, prompt)?;
-        let (out, err) = self.run_reviewer(program, &args, cwd)?;
+        let (out, err) = self.run_reviewer(program, &args, cwd, wanted)?;
         reply(by, &out, &err)
     }
 
@@ -89,7 +89,7 @@ impl Core {
         });
     }
 
-    fn run_reviewer(self: &Arc<Self>, program: &str, args: &[String], cwd: &str) -> Result<(String, String), String> {
+    fn run_reviewer(self: &Arc<Self>, program: &str, args: &[String], cwd: &str, wanted: &dyn Fn() -> bool) -> Result<(String, String), String> {
         let (mut child, stderr) = spawn(self, program, args, cwd, &[])?;
         drop(child.stdin.take());
         let stdout = child.stdout.take().ok_or("it has no output")?;
@@ -100,7 +100,7 @@ impl Core {
         });
         let pid = child.id();
         let end = Instant::now() + REVIEW_LIMIT;
-        while matches!(child.try_wait(), Ok(None)) && Instant::now() < end {
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < end && wanted() {
             std::thread::sleep(Duration::from_millis(100));
         }
         let late = matches!(child.try_wait(), Ok(None));
@@ -118,7 +118,7 @@ impl Core {
         self.ensure_loaded(thread);
         self.update(|st| {
             self.reviews.lock().unwrap().remove(item);
-            let resets = st.codex_limits.as_ref().filter(|l| l.used_percent >= 100.0).and_then(|l| l.resets_at);
+            let resets = spent_until(st);
             let Some(t) = st.thread_mut(thread) else { return };
             let Some(i) = t.item_mut(item) else { return };
             let (state, detail) = match outcome {
@@ -130,6 +130,10 @@ impl Core {
             self.save_thread(t);
         });
     }
+}
+
+pub(super) fn spent_until(st: &State) -> Option<i64> {
+    st.codex_limits.as_ref().filter(|l| l.used_percent >= 100.0).and_then(|l| l.resets_at)
 }
 
 fn off_limits(home: Option<&Path>, cwd: &Path, tokens: Option<&Path>) -> Vec<PathBuf> {
@@ -229,6 +233,19 @@ fn reply(by: Provider, stdout: &str, stderr: &str) -> Result<String, String> {
     outcome.unwrap_or_else(|| Err(stderr.trim().lines().last().unwrap_or("it stopped without answering").to_string()))
 }
 
+pub(super) fn json_list<T: serde::de::DeserializeOwned>(reply: &str) -> Option<Vec<T>> {
+    let mut empty = false;
+    let found = reply
+        .match_indices('[')
+        .filter(|(at, _)| !reply[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+        .filter_map(|(at, _)| serde_json::Deserializer::from_str(&reply[at..]).into_iter::<Vec<T>>().next()?.ok())
+        .find(|list| {
+            empty |= list.is_empty();
+            !list.is_empty()
+        });
+    found.or_else(|| empty.then(Vec::new))
+}
+
 fn findings(reply: &str, files: &[FileChange]) -> Option<Vec<Finding>> {
     #[derive(Deserialize)]
     struct Raw {
@@ -236,21 +253,7 @@ fn findings(reply: &str, files: &[FileChange]) -> Option<Vec<Finding>> {
         line: usize,
         comment: String,
     }
-    let mut empty = None;
-    let raw = reply
-        .match_indices('[')
-        .filter(|(at, _)| !reply[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
-        .filter_map(|(at, _)| serde_json::Deserializer::from_str(&reply[at..]).into_iter::<Vec<Raw>>().next()?.ok())
-        .find(|list| {
-            if list.is_empty() {
-                empty = Some(());
-            }
-            !list.is_empty()
-        });
-    let raw = match raw {
-        Some(raw) => raw,
-        None => empty.map(|()| Vec::new())?,
-    };
+    let raw = json_list::<Raw>(reply)?;
     let anchor = |file: &FileChange, idx: usize, note: String| {
         let (old, new) = file.nums[idx];
         let text = file.lines[idx].get(1..).unwrap_or("").trim().to_owned();
@@ -278,7 +281,7 @@ fn findings(reply: &str, files: &[FileChange]) -> Option<Vec<Finding>> {
     )
 }
 
-fn failure(by: Provider, why: &str, codex_reset: Option<i64>, now: i64) -> String {
+pub(super) fn failure(by: Provider, why: &str, codex_reset: Option<i64>, now: i64) -> String {
     let name = by.short_label();
     if !usage_spent(why) {
         return format!("{name} could not review: {}. Nothing was reviewed.", truncate(why.trim().lines().next().unwrap_or_default(), 160).trim_end_matches('.'));
