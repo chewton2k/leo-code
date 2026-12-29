@@ -1291,7 +1291,7 @@ impl Detail {
                     {
                         let extra_issue = extra.and_then(|e| e.issues.get(idx));
                         let (session, ctx) = (call.session.clone(), ui.ctx().clone());
-                        call.app.core.fix_pull_finding(&t.id, &call.target.cwd, &call.pull.pr, &pr_fix_text(issue, extra_issue), move || {
+                        call.app.core.fix_pull_finding(&t.id, &call.target.cwd, &call.pull.pr, &helper::pr_fix_text(issue, extra_issue), move || {
                             session.lock().unwrap().sent_fixes.entry(index).or_default().insert(idx);
                             ctx.request_repaint();
                         });
@@ -1369,24 +1369,6 @@ struct ReviewCall<'a> {
     index: usize,
     busy: bool,
     start: &'a mut Option<(Action, String)>,
-}
-
-fn pr_fix_text(issue: &helper::Issue, extra: Option<&helper::IssueExtra>) -> String {
-    let mut msg = format!("{}:{}", issue.file, issue.line);
-    if issue.deleted {
-        msg.push_str(" (removed line)");
-    }
-    if let Some(title) = extra.map(|e| e.title.as_str()).filter(|s| !s.is_empty()) {
-        msg.push_str(&format!(" — {title}"));
-    }
-    if !issue.code_line.is_empty() {
-        msg.push_str(&format!("\n```\n{}\n```", issue.code_line));
-    }
-    msg.push_str(&format!("\n{}", issue.comment));
-    if let Some(suggestion) = extra.and_then(|e| e.suggestion.as_deref()).filter(|s| !s.is_empty()) {
-        msg.push_str(&format!("\nSuggested change:\n```\n{suggestion}\n```"));
-    }
-    msg
 }
 
 fn diff_line_pair(n: usize, text: &str) -> (usize, usize) {
