@@ -115,12 +115,6 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
     outcome
 }
 
-fn limit_hint(provider: Provider, (window, remaining, reset): &(String, Option<f64>, Option<i64>)) -> String {
-    let reset = reset.map(|at| format!(", resets {}", clock(at))).unwrap_or_default();
-    let value = remaining.map_or_else(|| "unknown".to_string(), |n| format!("{n:.0}% left"));
-    format!("{} {window}: {value}{reset}", provider.name())
-}
-
 pub(super) fn toggle_x(ui: &Ui) -> f32 {
     let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
     if full || !cfg!(target_os = "macos") { 20.0 } else { 84.0 / ui.ctx().zoom_factor().min(1.0) }
@@ -354,69 +348,35 @@ impl App {
                 blot(&mut head_ui, 18.0, ink);
                 head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
                 let short = ui.max_rect().height() < SHORT_WINDOW;
-                let signed_in = self.signed_in();
-                let show_usage = self.core.lock().settings.sidebar_usage;
-                let limits: Vec<_> = if show_usage {
-                    let st = self.core.lock();
-                    Provider::ALL.into_iter().zip(signed_in).filter(|(pr, signed)| st.settings.prefs(*pr).enabled && (*signed || plan_limits(&st, *pr).iter().any(|(_, remaining, _)| remaining.is_some())))
-                        .flat_map(|(pr, _)| plan_limits(&st, pr).into_iter().map(move |limit| (pr, limit))).collect()
-                } else {
-                    Vec::new()
-                };
-                let per_provider: Vec<_> = limits.chunk_by(|a, b| a.0 == b.0).collect();
-                let usage = match if short { per_provider.len() } else { limits.len() } {
-                    0 => 0.0,
-                    n => n as f32 * 24.0 + 4.0,
-                };
-                let room = (ui.available_height() - usage - 52.0).max(0.0);
+                let room = (ui.available_height() - 52.0).max(0.0);
                 if short {
                     egui::ScrollArea::vertical().id_salt("sidebar-short").max_height(room).auto_shrink(false).show(ui, |ui| self.sidebar_body(ui, None));
                 } else {
                     let end = ui.cursor().top() + room;
                     self.sidebar_body(ui, Some(end));
                 }
-                // What is left of each plan, always in view, so a spent window is never a surprise.
-                if !limits.is_empty() {
-                    ui.add_space(4.0);
-                }
-                for rows in per_provider.iter().filter(|_| short) {
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
-                    let y = rect.center().y;
-                    provider_logo(rows[0].0, 12.0).paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, y), egui::vec2(12.0, 12.0)));
-                    let mut x = rect.left() + 26.0;
-                    for (_, (window, remaining, _)) in rows.iter().take(2) {
-                        let text = remaining.map_or_else(|| format!("{window} unknown"), |n| format!("{window} {n:.0}%"));
-                        let color = if remaining.is_some_and(|n| n <= LOW_PLAN_PERCENT) { p().bad } else { p().faint };
-                        x = ui.painter().text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, text, mono(11.0), color).right() + 14.0;
-                    }
-                    resp.on_hover_text(rows.iter().map(|(provider, limit)| limit_hint(*provider, limit)).collect::<Vec<_>>().join("\n"));
-                }
-                for (provider, limit) in limits.iter().filter(|_| !short) {
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
-                    let y = rect.center().y;
-                    provider_logo(*provider, 12.0).paint_at(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, y), egui::vec2(12.0, 12.0)));
-                    let (window, remaining, _) = limit;
-                    ui.painter().text(egui::pos2(rect.left() + 26.0, y), egui::Align2::LEFT_CENTER, window, mono(11.0), p().faint);
-                    let pct = remaining.map_or_else(|| "Unknown".to_string(), |n| format!("{n:.0}% left"));
-                    ui.painter().text(egui::pos2(rect.right() - 8.0, y), egui::Align2::RIGHT_CENTER, &pct, mono(11.0), if remaining.is_some_and(|n| n <= LOW_PLAN_PERCENT) { p().bad } else { p().faint });
-                    if let Some(remaining) = remaining {
-                        plan_bar(ui, egui::Rect::from_min_max(egui::pos2(rect.left() + 64.0, y - 2.0), egui::pos2(rect.right() - 76.0, y + 2.0)), *remaining);
-                    }
-                    resp.on_hover_text(limit_hint(*provider, limit));
-                }
                 ui.add_space(4.0);
                 let (divider, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
                 ui.painter().hline(divider.x_range(), divider.center().y, Stroke::new(1.0, p().line));
                 let attention = schedules::attention(&self.core.lock());
-                if row(ui, "Settings", self.show_settings, 0.0, |ui| {
-                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::GEAR_SIX).color(p().faint)));
-                    ui.label(RichText::new("Settings").color(p().muted));
-                    schedules::badge(ui, attention);
-                })
-                .clicked()
-                {
-                    self.toggle_settings();
-                }
+                let usage = self.core.lock().settings.sidebar_usage;
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if usage {
+                        self.usage_button(ui);
+                    }
+                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::top_down(Align::Min), |ui| {
+                        if row(ui, "Settings", self.show_settings, 0.0, |ui| {
+                            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::GEAR_SIX).color(p().faint)));
+                            ui.label(RichText::new("Settings").color(p().muted));
+                            schedules::badge(ui, attention);
+                        })
+                        .clicked()
+                        {
+                            self.toggle_settings();
+                        }
+                    });
+                });
             });
     }
 

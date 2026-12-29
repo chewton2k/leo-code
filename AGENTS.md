@@ -51,6 +51,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |
 | `src/ui/keys.rs` | every keyboard shortcut, its default and the person's changes |
 | `src/ui/sidebar.rs` | project and thread list |
+| `src/ui/limits.rs` | the sidebar's usage button and the Usage window: plan limits, weekly use, tokens |
 | `src/ui/schedules.rs` | the Scheduled tasks tab in Settings, its form and missed-run banners |
 | `src/ui/history.rs` | settled and archived threads, searchable |
 | `src/ui/avatar.rs` | a project's own icon from its folder, or a lettered tile |
@@ -88,7 +89,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 - Never block the UI thread on a provider: spawn a thread. Never call `core.update`/`edit`/`new_thread` while holding `core.lock()` (std mutex, not reentrant).
 - Provider failures become a per-thread `Notice` item and `Status::Failed`; there is no global error banner.
 - Persist with `store` only; never write state files directly.
-- UI colors and fonts come from `theme.rs` tokens; `p().agent` marks running agents and approvals; `good`, `bad`, `warn`, `merged` and `link` mark state (branches, PRs, checks, line counts, limits). Decorative icons stay muted, except the file-type icons in the file explorer.
+- UI colors and fonts come from `theme.rs` tokens; `p().agent` marks running agents and approvals; `good`, `bad`, `warn`, `merged` and `link` mark state (branches, PRs, checks, line counts, limits). Decorative icons stay muted, except the file-type icons in the file explorer. Commit authors in Git history each keep a color from `theme::author_color`.
 - Global captains and their jobs are walled (`Thread.walled`): providers get `State::walls` as denied folders, nothing auto-approves, and Antigravity refuses them. Every new provider or way of creating a thread from another must keep this.
 - While leo fixes a pull request (`Thread::fixing`), strangers' text drives the agent: its sandbox has no network, `gate::fix_guard` refuses every way out of it, no project settings, hooks or rules load, and workers inherit all of it. The agent only edits files; leo commits (`git::commit_fix`) from the project's own Git folder, running nothing the agent could have written, and never pushes: the person reviews and pushes. The next request starts a new session (`lift_fix`). Antigravity cannot run fixes. Every new provider or tool must keep this.
 - Workers (threads with a parent) run lean: no user MCP servers; their Bash output is compacted by the RTK hook when `rtk` is installed, else by leo's own.

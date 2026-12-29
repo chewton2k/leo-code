@@ -28,6 +28,7 @@ mod schedules;
 mod keys;
 mod import;
 mod issues;
+mod limits;
 mod media;
 pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, resolve as media_resolve};
 mod palette;
@@ -156,6 +157,7 @@ pub struct App {
     settings_tab: usize,
     usage_provider: Option<Provider>,
     usage_day: Option<i64>,
+    usage_window: Option<limits::UsageTab>,
     project_review: Option<(String, String)>,
     review_cli: HashMap<Provider, (Instant, String, bool)>,
     review_notes: Option<(String, String, Vec<diff::DiffNote>)>,
@@ -412,6 +414,7 @@ impl App {
             settings_tab: 0,
             usage_provider: None,
             usage_day: None,
+            usage_window: None,
             project_review: None,
             review_cli: Default::default(),
             review_notes: None,
@@ -1512,7 +1515,8 @@ impl eframe::App for App {
         }
         self.settings_modal(&ctx);
         self.removal_modal(&ctx);
-        for id in ["issues", "import-project", "schedule-form", "pair-device", "add-mac", "remove-mac", sidebar::REMOVE] {
+        self.usage_ui(&ctx);
+        for id in ["usage-window", "issues", "import-project", "schedule-form", "pair-device", "add-mac", "remove-mac", sidebar::REMOVE] {
             linger(&ctx, egui::Id::new(id));
         }
         if let Some(text) = self.diag.take_copy() {
