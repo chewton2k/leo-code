@@ -36,10 +36,12 @@ pub(super) enum CardAction {
     JumpFile(String),
 }
 
+pub(super) type FindingStatus = Option<(&'static str, Color32, Option<String>)>;
+
 pub(super) struct CommentItem<'a> {
     pub(super) id: usize,
     pub(super) finding: &'a Finding,
-    pub(super) status: Option<(&'static str, Color32, Option<String>)>,
+    pub(super) status: FindingStatus,
     pub(super) fix_enabled: bool,
     pub(super) fix_tip: &'a str,
     pub(super) sent: bool,

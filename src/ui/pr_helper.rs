@@ -1138,7 +1138,7 @@ impl Detail {
         let sent_fixes = call.state.sent_fixes.get(&index);
         let loaded_diff = self.diff.as_ref().and_then(|r| r.as_ref().ok()).map(|(files, _)| files.as_slice());
         let files = merge_review_files(extra, &answer.issues, loaded_diff);
-        let visible_entries: Vec<(usize, Finding, Option<(&'static str, Color32, Option<String>)>)> = answer
+        let visible_entries: Vec<(usize, Finding, review::FindingStatus)> = answer
             .issues
             .iter()
             .enumerate()
@@ -1181,6 +1181,7 @@ impl Detail {
         let fix_target = matching(call.app, call.pull);
         let (fix_enabled, fix_tip) = match &fix_target {
             None => (false, "Open this pull request's branch thread to fix it."),
+            Some(t) if !crate::core::pulls::may_watch(t) => (false, "leo does not run fixes in this kind of thread."),
             Some(t) if !t.provider.can_fix() => (false, "Antigravity cannot run a fix. Switch this thread to Claude or Codex."),
             Some(t) if call.app.core.lock().working(&t.id) => (false, "Waiting for the agent to finish"),
             Some(t) if t.uncommitted() => (false, "Commit or discard changes before fixing."),
@@ -1279,8 +1280,11 @@ impl Detail {
                         && let Some(issue) = answer.issues.get(idx)
                     {
                         let extra_issue = extra.and_then(|e| e.issues.get(idx));
-                        call.session.lock().unwrap().sent_fixes.entry(index).or_default().insert(idx);
-                        call.app.core.fix_pull_finding(&t.id, &call.target.cwd, &call.pull.pr, &pr_fix_text(issue, extra_issue));
+                        let (session, ctx) = (call.session.clone(), ui.ctx().clone());
+                        call.app.core.fix_pull_finding(&t.id, &call.target.cwd, &call.pull.pr, &pr_fix_text(issue, extra_issue), move || {
+                            session.lock().unwrap().sent_fixes.entry(index).or_default().insert(idx);
+                            ctx.request_repaint();
+                        });
                     }
                 }
                 review::CardAction::Ask(idx) => {
@@ -1736,6 +1740,8 @@ mod tests {
                 pull: Some(info.clone()),
                 url: Some(info.pr.url.clone()),
                 checked: Some(Instant::now()),
+                diff_head: Some(info.pr.head.clone()),
+                diff: Some(Ok((vec![], false))),
                 ..Default::default()
             });
             session.lock().unwrap().answers = vec![Arc::new(Answer {
@@ -1977,7 +1983,7 @@ mod tests {
         ctx.all_styles_mut(|s| s.animation_time = 0.0);
         let draw = |app: &mut App, browser: &mut Browser, width: f32| {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 4000.0))),
                 ..Default::default()
             };
             let out = ctx.run_ui(input, |ui| {

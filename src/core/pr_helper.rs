@@ -468,7 +468,7 @@ fn parse_review(reply: &str, diff: &str) -> Result<(Vec<Issue>, ReviewExtra, usi
             let text = &file.lines[n];
             lines.push((if new > 0 { new } else { old }, truncate(text, 400)));
         }
-        let title = r.title.as_deref().map(|t| github::one_line(t, 120)).unwrap_or_default();
+        let title = r.title.as_deref().map(|t| github::one_line(&github::clean_text(t, 400), 120)).unwrap_or_default();
         let suggestion = r.suggestion.as_deref().map(|s| github::clean_text(s, 600)).filter(|s| !s.is_empty());
         paired.push((
             Issue {
@@ -508,7 +508,7 @@ fn parse_review(reply: &str, diff: &str) -> Result<(Vec<Issue>, ReviewExtra, usi
             let file_summary = raw_files
                 .iter()
                 .find(|rf| rf.file == f.path)
-                .map(|rf| github::one_line(&rf.summary, 160))
+                .map(|rf| github::one_line(&github::clean_text(&rf.summary, 400), 160))
                 .unwrap_or_default();
             let hits: Vec<&Finding> = find_models.iter().filter(|c| c.path == f.path).collect();
             let (lines, nums) = review::keep_hunks(f, &hits, &mut budget);

@@ -378,6 +378,11 @@ pub fn is_fix(text: &str) -> bool {
     text.starts_with(FIX) && has_data(text)
 }
 
+/// One review finding to fix. It starts like `fix_request`, so sending it again keeps the guard.
+pub fn finding_request(number: u64, finding: &str) -> String {
+    format!("{FIX}review finding below on #{number}.\n{}", block("finding", "Review finding", finding, 4000))
+}
+
 /// What to fix. With `trusted_only`, only what people who can write to the repository said.
 pub fn fix_request(pr: &Pr, logs: &[String], trusted_only: bool) -> String {
     let open = pr.open_comments(trusted_only);
