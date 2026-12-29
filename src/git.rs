@@ -994,6 +994,37 @@ fn points_at(url: &str, (host, owner, name): (&str, &str, &str)) -> bool {
     host && path.strip_suffix(".git").unwrap_or(path).eq_ignore_ascii_case(&format!("{owner}/{name}"))
 }
 
+fn canonical_repo_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let at = match raw.split_once("://") {
+        Some(("https" | "http" | "ssh", rest)) => rest.split_once('/'),
+        Some(_) => return None,
+        None => raw.split_once(':'),
+    }?;
+    let host = at.0.rsplit('@').next()?.split(':').next()?;
+    let path = at.1.trim_matches('/').strip_suffix(".git").unwrap_or(at.1.trim_matches('/'));
+    let mut parts = path.split('/');
+    let (owner, name) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() || !github_part(host) || !github_part(owner) || !github_part(name) {
+        return None;
+    }
+    Some(format!("https://{host}/{owner}/{name}"))
+}
+
+pub fn repo_url(cwd: &str) -> Option<String> {
+    if let Ok(origin) = git_timed(cwd, &["remote", "get-url", "origin"], READ_TIMEOUT)
+        && let Some(url) = canonical_repo_url(&origin)
+    {
+        return Some(url);
+    }
+    let remotes = git_timed(cwd, &["remote", "-v"], READ_TIMEOUT).ok()?;
+    remotes.lines().find_map(|l| {
+        let (_, rest) = l.split_once('\t')?;
+        let url = rest.split(' ').next()?;
+        canonical_repo_url(url)
+    })
+}
+
 /// Submodule paths in `git ls-files -s -z` output.
 fn submodules(staged: &str) -> impl Iterator<Item = &str> {
     staged.split_terminator('\0').filter(|e| e.starts_with("160000 ")).filter_map(|e| Some(e.split_once('\t')?.1))
@@ -2329,6 +2360,21 @@ mod pr_tests {
         run(&["commit", "-qm", "second"]);
         let (_, diff) = branch_work(cwd).unwrap();
         assert!(diff.contains("fn a()") && !diff.contains("secret"), "{diff}");
+    }
+
+    #[test]
+    fn repo_url_parses_https_and_ssh_remotes() {
+        assert_eq!(canonical_repo_url("https://github.com/orbit/web.git").as_deref(), Some("https://github.com/orbit/web"));
+        assert_eq!(canonical_repo_url("git@github.com:orbit/web.git").as_deref(), Some("https://github.com/orbit/web"));
+        assert_eq!(canonical_repo_url("ssh://git@github.com:22/orbit/web").as_deref(), Some("https://github.com/orbit/web"));
+        assert_eq!(canonical_repo_url("file:///tmp/repo"), None);
+        assert_eq!(canonical_repo_url("https://github.com/orbit/web/extra"), None);
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let cwd = dir.0.to_str().unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(cwd).status().unwrap().success());
+        assert!(Command::new("git").args(["remote", "add", "origin", "git@github.com:orbit/web.git"]).current_dir(cwd).status().unwrap().success());
+        assert_eq!(repo_url(cwd).as_deref(), Some("https://github.com/orbit/web"));
     }
 }
 

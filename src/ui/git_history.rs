@@ -54,6 +54,7 @@ enum Act {
     Ask(String),
     Copied,
     Thread(String, String),
+    Pull(String),
 }
 
 struct Made {
@@ -900,7 +901,7 @@ impl GitHistory {
             if let Some(pull) = info.pull.map(|k| &graph.pulls[k]).filter(|p| p.url.starts_with("https://"))
                 && ui.add(plain(&format!("Open #{}", pull.number))).on_hover_text(&pull.url).clicked()
             {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(&pull.url));
+                act = Some(Act::Pull(pull.url.clone()));
             }
         });
         act
@@ -1067,6 +1068,7 @@ impl App {
             Some(Act::Changes) => self.editor.tab = changes::RightTab::Changes,
             Some(Act::Copied) => self.toast_as(Tone::Good, "Copied"),
             Some(Act::Thread(project, id)) => self.open_thread(project, id),
+            Some(Act::Pull(url)) => self.open_pull(url),
             Some(Act::Ask(text)) => {
                 self.quote(ui.ctx(), &text);
                 self.editor.expanded = false;

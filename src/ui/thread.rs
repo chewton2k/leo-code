@@ -143,6 +143,21 @@ pub(super) fn under_toggles(ui: &Ui) -> f32 {
     toggles.filter(|t| t.y_range().intersects(ui.max_rect().y_range())).map_or(0.0, |t| (right - t.left() + 8.0).max(0.0))
 }
 
+fn take_repo_pull_url(ctx: &egui::Context, start: usize, home: Option<&str>) -> Option<String> {
+    let home = home?;
+    ctx.output_mut(|out| {
+        let idx = out.commands.iter().enumerate().skip(start).find_map(|(i, cmd)| {
+            let egui::OutputCommand::OpenUrl(open) = cmd else { return None };
+            match crate::github::pasted(&open.url, home) {
+                Some(Ok(entry)) if entry.pull => Some((i, entry.url)),
+                _ => None,
+            }
+        })?;
+        out.commands.remove(idx.0);
+        Some(idx.1)
+    })
+}
+
 impl App {
     pub(super) fn transcript_unloaded(&self, id: &str) -> bool {
         self.core.lock().thread(id).is_some_and(|t| !t.loaded)
@@ -286,14 +301,22 @@ impl App {
         let jump_id = jump_to_latest_id(thread_id);
         let jump = ui.data(|d| d.get_temp::<bool>(jump_id)).unwrap_or(false);
         let mut start_action = None;
+        let home_repo = {
+            let ctx = ui.ctx().clone();
+            self.poll_repo_url(&ctx);
+            self.home_repo()
+        };
+        let mut clicked_pr = None;
         let (scroll, resized) = transcript_area(ui, ("transcript", thread_id), |ui| {
             column_beside(ui, covered, |ui| {
                 ui.add_space(24.0);
+                let cmd_start = ui.ctx().output(|o| o.commands.len());
                 match thread {
                     Some(t) if !t.loaded => loading_line(ui),
                     Some(t) if !t.items.is_empty() || t.busy() => self.transcript(ui, t),
                     _ => start_action = self.empty_state(ui),
                 }
+                clicked_pr = take_repo_pull_url(ui.ctx(), cmd_start, home_repo.as_deref());
                 ui.add_space(16.0);
                 if jump {
                     // Scroll to the real end of this frame's layout; rows measured on the way grow it, so the
@@ -302,6 +325,9 @@ impl App {
                 }
             });
         });
+        if let Some(url) = clicked_pr {
+            self.open_pull(url);
+        }
         self.prompt_step = None;
         // Set directly: egui drops a queued scroll when the wheel moves in the same frame.
         if let Some(t) = thread
@@ -719,6 +745,22 @@ impl App {
                         if toggle_button(ui, icon::GIT_DIFF, "Changes", counts, self.show_changes && self.editor.tab == super::changes::RightTab::Changes).clicked() {
                             self.toggle_changes();
                         }
+                        if let Some(pr) = self.branch_pr().filter(|_| ui.available_width() > 300.0) {
+                            let label = format!("#{}", pr.number);
+                            let (glyph, color) = match pr.state.as_str() {
+                                "MERGED" => (icon::GIT_MERGE, p().merged),
+                                "CLOSED" => (icon::GIT_PULL_REQUEST, p().bad),
+                                _ if pr.draft => (icon::GIT_PULL_REQUEST, p().faint),
+                                _ => (icon::GIT_PULL_REQUEST, p().link),
+                            };
+                            let btn = egui::Button::new((ico(glyph).size(13.0).color(color), RichText::new(&label).font(medium(12.0)).color(color)))
+                                .fill(color.gamma_multiply(0.12))
+                                .corner_radius(7)
+                                .min_size(egui::vec2(0.0, 26.0));
+                            if ui.add(btn).on_hover_text(crate::github::one_line(&pr.title, 120)).clicked() {
+                                self.open_pull(pr.url);
+                            }
+                        }
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
@@ -994,6 +1036,13 @@ impl App {
                     self.show_changes = true;
                     self.editor.tab = super::changes::RightTab::Overview;
                     ui.close();
+                }
+                if let Some(pr) = self.branch_pr() {
+                    let label = format!("#{} {}", pr.number, crate::github::one_line(&pr.title, 80));
+                    if ui.add(egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().link), tag(&label))).truncate().frame(false)).on_hover_text("Open pull request").clicked() {
+                        self.open_pull(pr.url);
+                        ui.close();
+                    }
                 }
                 if self.details {
                     ui.label(tag("Thinking and tool output expanded"));
@@ -4391,5 +4440,21 @@ mod tests {
 
         click_at(&mut app, schedules.center());
         assert!(app.show_settings && app.settings_tab == SCHEDULES_TAB);
+    }
+
+    #[test]
+    fn transcript_intercepts_only_this_repositorys_pull_request_links() {
+        let ctx = egui::Context::default();
+        let home = Some("https://github.com/orbit/web");
+        ctx.output_mut(|out| {
+            out.commands.push(egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://github.com/other/repo/pull/9")));
+            out.commands.push(egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://github.com/orbit/web/issues/5")));
+            out.commands.push(egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://github.com/orbit/web/pull/128/files")));
+        });
+        assert_eq!(take_repo_pull_url(&ctx, 0, home).as_deref(), Some("https://github.com/orbit/web/pull/128"));
+        let left = ctx.output(|out| out.commands.len());
+        assert_eq!(left, 2);
+        assert_eq!(take_repo_pull_url(&ctx, 0, home), None);
+        assert_eq!(take_repo_pull_url(&ctx, 0, None), None);
     }
 }
